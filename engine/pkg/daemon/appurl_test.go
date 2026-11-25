@@ -275,7 +275,7 @@ func TestInstallRecord_Broken(t *testing.T) {
 // a DigitalOcean Space over https. Without the block a local caller may
 // name any URL and a remote caller none.
 func TestApps_InstallAllowHosts(t *testing.T) {
-	env := newCallerEnv(t, Config{HTTPAddr: "0.0.0.0:7433", Token: "t"})
+	env := newCallerEnv(t, Config{Hub: handlerTestHub{NewTestHub()}, HTTPAddr: "0.0.0.0:7433", Token: "t"})
 	var calls appCalls
 	appDeps(env, &calls)
 	ctx := context.Background()
