@@ -292,22 +292,22 @@ describe('leases.json', () => {
     try {
       assert.deepEqual(lf.loadLeases(), [])
       const future = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z')
-      lf.recordLease('http://hub:7433', { id: 'l1', device: 'd1@hub', expiresAt: future, ttlSec: 600, holder: 'me' })
-      lf.recordLease('http://hub:7433', { id: 'l2', device: 'd2@hub', expiresAt: '', ttlSec: 0 })
-      lf.recordLease('unix:hub', { id: 'l3', device: 'd1@hub', expiresAt: future, ttlSec: 600 })
+      await lf.recordLease('http://hub:7433', { id: 'l1', device: 'd1@hub', expiresAt: future, ttlSec: 600, holder: 'me' })
+      await lf.recordLease('http://hub:7433', { id: 'l2', device: 'd2@hub', expiresAt: '', ttlSec: 0 })
+      await lf.recordLease('unix:hub', { id: 'l3', device: 'd1@hub', expiresAt: future, ttlSec: 600 })
       // Re-recording a lease id replaces its entry.
-      lf.recordLease('http://hub:7433', { id: 'l1', device: 'd1@hub', expiresAt: future, ttlSec: 900 })
+      await lf.recordLease('http://hub:7433', { id: 'l1', device: 'd1@hub', expiresAt: future, ttlSec: 900 })
       assert.equal(lf.findLease('http://hub:7433', 'd1@hub').id, 'l1')
       assert.equal(lf.findLease('http://hub:7433', 'd1@hub').ttlSec, 900)
       assert.equal(lf.loadLeases().filter((r) => r.hub === 'http://hub:7433').length, 2)
       const file = JSON.parse(fs.readFileSync(lf.leasesPath(), 'utf8'))
       assert.deepEqual(Object.keys(file.leases.find((r) => r.id === 'l2')), ['hub', 'device', 'id'])
       assert.equal(fs.statSync(lf.leasesPath()).mode & 0o777, 0o600)
-      lf.dropLease('http://hub:7433', 'l1')
-      lf.dropLease('http://hub:7433', 'nothing')
+      await lf.dropLease('http://hub:7433', 'l1')
+      await lf.dropLease('http://hub:7433', 'nothing')
       assert.equal(lf.findLease('http://hub:7433', 'd1@hub'), undefined)
       assert.equal(lf.findLease('unix:hub', 'd1@hub').id, 'l3')
-      lf.recordLease('unix:hub', { id: 'old', device: 'd9', expiresAt: new Date(Date.now() - 8 * 24 * 3600_000).toISOString(), ttlSec: 1 })
+      await lf.recordLease('unix:hub', { id: 'old', device: 'd9', expiresAt: new Date(Date.now() - 8 * 24 * 3600_000).toISOString(), ttlSec: 1 })
       assert.equal(lf.findLease('unix:hub', 'd9'), undefined, 'a week-old entry is pruned')
       fs.writeFileSync(lf.leasesPath(), '{')
       assert.deepEqual(lf.loadLeases(), [])
@@ -359,6 +359,46 @@ describe('release', () => {
     } finally {
       process.env.MAESTRO_D_HOME = saved
       if (saved === undefined) delete process.env.MAESTRO_D_HOME
+    }
+  })
+
+  test('a client binary that cannot write leases.json leaves the lease usable and warns', async () => {
+    const saved = { home: process.env.MAESTRO_D_HOME, bin: process.env.MAESTRO_D_BIN }
+    const home = path.join(tmp, 'old-client-home')
+    fs.mkdirSync(home, { recursive: true })
+    process.env.MAESTRO_D_HOME = home
+    // A 3.x client has no lease-file-update command.
+    const old = path.join(tmp, 'old-maestro-d')
+    fs.writeFileSync(old, '#!/bin/sh\necho "unknown command \"$1\" for \"maestro-d\"" >&2\nexit 1\n', { mode: 0o755 })
+    asHub = true
+    const warnings = []
+    const onWarning = (w) => warnings.push(w)
+    process.on('warning', onWarning)
+    try {
+      const lf = await import('../dist/esm/leasefile.js')
+      await assert.rejects(() => lf.recordLease('h', { id: 'x', device: 'd' }, undefined, true, undefined, old), /lease-file-update could not update .*unknown command/)
+      // An update larger than the pipe buffer is still being written when the
+      // binary exits, so the write fails with EPIPE; that comes back through
+      // the promise, not as an uncaught exception.
+      await assert.rejects(() => lf.recordLease('h', { id: 'x', device: 'd'.repeat(1 << 20) }, undefined, true, undefined, old), /lease-file-update could not update .*unknown command/)
+      const md = await MaestroD.connect({ url: `http://${addr}` })
+      process.env.MAESTRO_D_BIN = old
+      const dev = await md.lease({ select: { platform: 'mock' }, attach: false })
+      assert.equal(dev.lease.id, 'lease-1')
+      await dev.release()
+      await md.close()
+      await new Promise((resolve) => setImmediate(resolve))
+      const ours = warnings.filter((w) => w.code === 'MAESTRO_D_LEASE_FILE').map((w) => w.message)
+      assert.equal(ours.length, 2, ours.join('\n'))
+      assert.match(ours[0], /could not record lease lease-1: .*unknown command/)
+      assert.match(ours[1], /could not drop lease lease-1: /)
+      assert.deepEqual(lf.loadLeases(), [])
+    } finally {
+      process.off('warning', onWarning)
+      for (const [key, value] of [['MAESTRO_D_HOME', saved.home], ['MAESTRO_D_BIN', saved.bin]]) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
     }
   })
 })
