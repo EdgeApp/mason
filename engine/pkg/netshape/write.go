@@ -17,7 +17,7 @@ import (
 
 // DeviceFields describes an edit. An omitted description keeps its old value.
 type DeviceFields struct {
-	Description *string
+	Description *string `json:"description,omitempty"`
 }
 
 // UpsertDevice updates a listed device in place or appends a new one.
@@ -54,13 +54,22 @@ type editableConfig struct {
 	InstallApp json.RawMessage  `json:"installApp,omitempty"`
 }
 
+// ErrInvalidDeviceID matches, with errors.Is, an edit refused for its device
+// id before config.json is touched: a caller's usage error.
+var ErrInvalidDeviceID = errors.New("invalid device id")
+
+type deviceIDError string
+
+func (e deviceIDError) Error() string        { return string(e) }
+func (e deviceIDError) Is(target error) bool { return target == ErrInvalidDeviceID }
+
 func editDevice(path, id string, fields *DeviceFields, aliases []string) (Device, error) {
 	id = strings.TrimSpace(id)
 	if !utf8.ValidString(id) {
-		return Device{}, errors.New("device id must be valid UTF-8")
+		return Device{}, deviceIDError("device id must be valid UTF-8")
 	}
 	if id == "" {
-		return Device{}, errors.New("a device id is required")
+		return Device{}, deviceIDError("a device id is required")
 	}
 	path, err := ResolveConfigPath(path)
 	if err != nil {

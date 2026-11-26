@@ -69,15 +69,20 @@ func TestConfigDeviceFieldsAndWindows(t *testing.T) {
 	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", Holder: "Grace", StartAt: env.at(2 * time.Minute), TTLSec: 60})
 	configRequest(t, env.local, "PUT", "/mock-1@other", "{}", 400)
 	configRequest(t, env.local, "PUT", "/mock-1", "{", 400)
+	// An id that is not UTF-8 is the caller's mistake, not a hub fault.
+	var bad daemon.Envelope
+	if err := json.Unmarshal(configRequest(t, env.local, "PUT", "/%FF", "{}", 400), &bad); err != nil || bad.Error == nil || bad.Error.Code != daemon.CodeUsage {
+		t.Fatal(bad, err)
+	}
 	configRequest(t, env.local, "PUT", "/mock-1@hubtest", `{"description":"rack A"}`, 200)
 	configRequest(t, env.local, "PUT", "/offline", `{"description":"later"}`, 201)
-	list := func() configListing {
+	list := func() daemon.HubConfigListing {
 		t.Helper()
 		b := configRequest(t, env.local, "GET", "", "", 200)
 		if bytes.Contains(b, []byte("lab.invalid")) || bytes.Contains(b, []byte("setTrafficShape")) {
 			t.Fatalf("shaping request in listing: %s", b)
 		}
-		var res configListing
+		var res daemon.HubConfigListing
 		if err := json.Unmarshal(b, &res); err != nil {
 			t.Fatal(err)
 		}
