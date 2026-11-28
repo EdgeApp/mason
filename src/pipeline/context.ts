@@ -13,6 +13,7 @@ import type {
   RunInfo,
   Stage,
 } from '../../types/mason/index.js'
+import { watchStdin } from '../childInput.js'
 import { globExpression } from '../master/rules.js'
 import { seconds } from './graph.js'
 import type { StepChannel } from './steps.js'
@@ -239,6 +240,14 @@ export function createContext(
                   seconds(options.timeout) * 1000,
                 )
           signal.addEventListener('abort', kill, { once: true })
+          let closed = false
+          // A stdin error other than EPIPE or ECONNRESET stops the command;
+          // the step fails with that error once the command has closed.
+          const stdinFailure = watchStdin(child.stdin, () => {
+            if (closed) return
+            clearTimeout(timer)
+            kill()
+          })
           child.stdout!.on('data', (data: Buffer) => {
             if (stdout.length < captureLimit) stdout += data.toString()
             if (options.quiet !== true) process.stdout.write(data)
@@ -256,6 +265,7 @@ export function createContext(
             reject(error)
           })
           child.once('close', (code, killedBy) => {
+            closed = true
             clearTimeout(timer)
             signal.removeEventListener('abort', kill)
             const result = {
@@ -263,7 +273,9 @@ export function createContext(
               stdout: stdout.slice(0, captureLimit),
               stderr: stderr.slice(0, captureLimit),
             }
+            const failure = stdinFailure()
             if (signal.aborted) reject(abortError(signal))
+            else if (failure != null) reject(failure)
             else if (result.code !== 0 && options.allowFailure !== true) {
               const tail = recent.trimEnd().split('\n').slice(-40).join('\n')
               if (tail !== '')
