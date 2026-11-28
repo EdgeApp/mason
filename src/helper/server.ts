@@ -4,6 +4,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
+import { watchStdin } from '../childInput.js'
 import { HELPER_LABEL } from '../node/service.js'
 import { perform, Refused, type HelperContext } from './catalog.js'
 
@@ -41,8 +42,15 @@ const execProgram: HelperExec = async (file, args, options) => {
     ...(options.cwd == null ? {} : { cwd: options.cwd }),
     maxBuffer: 64 * 1024 * 1024,
   })
+  // A stdin error other than EPIPE or ECONNRESET stops the program; the
+  // request fails with that error only once the program has exited.
+  const stdinFailure = watchStdin(child.child.stdin, () => child.child.kill())
   if (options.input != null) child.child.stdin?.end(options.input)
-  const { stdout, stderr } = await child
+  const { stdout, stderr } = await child.catch((error: unknown) => {
+    throw stdinFailure() ?? error
+  })
+  const failure = stdinFailure()
+  if (failure != null) throw failure
   return { stdout: String(stdout), stderr: String(stderr) }
 }
 

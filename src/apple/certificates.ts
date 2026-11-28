@@ -17,6 +17,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { watchStdin } from '../childInput.js'
 import type { MasterDatabase } from '../master/database.js'
 import type { AppStoreConnect } from './connect.js'
 
@@ -75,7 +76,9 @@ export const runTool: Tool = async (file, args, options = {}) =>
         env: { PATH: process.env.PATH, ...options.env },
       },
       (error, stdout, stderr) => {
-        if (error != null)
+        const failure = stdinFailure()
+        if (failure != null) reject(failure)
+        else if (error != null)
           reject(
             new Error(
               `${path.basename(file)} ${args[0]} failed: ${stderr.toString().trim().split('\n').pop() ?? error.message}`,
@@ -84,6 +87,9 @@ export const runTool: Tool = async (file, args, options = {}) =>
         else resolve(stdout)
       },
     )
+    // A stdin error other than EPIPE or ECONNRESET stops the tool; the
+    // callback above, which runs once it has exited, fails with that error.
+    const stdinFailure = watchStdin(child.stdin, () => child.kill())
     child.stdin?.end(options.input ?? '')
   })
 
