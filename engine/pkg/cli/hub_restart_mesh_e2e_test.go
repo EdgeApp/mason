@@ -91,6 +91,39 @@ func waitRestartPeers(t *testing.T, h *restartHub) {
 	}
 	t.Fatal("isolated peers did not link")
 }
+
+// meshLeases lists the entry hub's mesh-wide leases once every peer
+// answers. Under host load a just-restarted owner can miss the 3 s fan-out
+// and be listed as unreachable, with its leases left out; that listing
+// says nothing about the owner's leases, so it is retried.
+func meshLeases(t *testing.T, h *restartHub) []daemon.Lease {
+	t.Helper()
+	for deadline := time.Now().Add(18 * time.Second); ; {
+		req, err := http.NewRequest(http.MethodGet, "http://"+h.info.HTTPAddr+"/v1/leases", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer restart-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out daemon.LeasesResult
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("$ GET /v1/leases\nHTTP %d %+v unreachable=%+v", resp.StatusCode, out.Leases, out.Unreachable)
+		if len(out.Unreachable) == 0 {
+			return out.Leases
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("peers still unreachable: %+v", out.Unreachable)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
 func testLostMeshGrant(t *testing.T, e *e2e, betweenHubs bool) {
 	t.Helper()
 	a := newRestartHub(t, e, "entry", "mock-a")
@@ -158,7 +191,7 @@ func testLostMeshGrant(t *testing.T, e *e2e, betweenHubs bool) {
 	if !replay.OK || replay.Lease.ID != orig.ID || replay.Lease.Device != "mock-b@owner" || replay.Lease.ExpiresAt != orig.ExpiresAt {
 		t.Fatalf("lost peer grant: %+v want %+v", replay, orig)
 	}
-	if grants := a.leases(); len(grants) != 1 || grants[0].ID != orig.ID {
+	if grants := meshLeases(t, a); len(grants) != 1 || grants[0].ID != orig.ID {
 		t.Fatalf("duplicate owner grant: %+v", grants)
 	}
 	a.acquire("mock-a", 60)
