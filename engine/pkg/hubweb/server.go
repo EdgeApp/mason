@@ -100,7 +100,21 @@ func (s *Server) Close() error {
 	return err
 }
 
-var hashedAsset = regexp.MustCompile(`[-.][a-zA-Z0-9_]{8,}\.[a-zA-Z0-9]+$`)
+// hashedAsset matches only esbuild's content hash ([name]-[hash], eight
+// base32 characters), so the fonts and theme-boot.js, whose names carry no
+// hash, are revalidated rather than cached for a year.
+var hashedAsset = regexp.MustCompile(`-[A-Z2-7]{8}\.[a-z0-9]+$`)
+
+// assetTypes are the dashboard's own types, the same on every host: Go's
+// built-in table has neither .woff2 nor .md.
+var assetTypes = map[string]string{
+	".html":  "text/html; charset=utf-8",
+	".js":    "text/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".woff2": "font/woff2",
+	".md":    "text/markdown; charset=utf-8",
+	".txt":   "text/plain; charset=utf-8",
+}
 
 func serveFile(files fs.FS, w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/")
@@ -120,7 +134,15 @@ func serveFile(files fs.FS, w http.ResponseWriter, r *http.Request) {
 		cache = "public, max-age=31536000, immutable"
 	}
 	w.Header().Set("Cache-Control", cache)
-	w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
+	ext := strings.ToLower(path.Ext(name))
+	kind, ok := assetTypes[ext]
+	if !ok {
+		kind = mime.TypeByExtension(ext)
+	}
+	// With no Content-Type set, ServeContent sniffs one from the body.
+	if kind != "" {
+		w.Header().Set("Content-Type", kind)
+	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(body))
 }
 
