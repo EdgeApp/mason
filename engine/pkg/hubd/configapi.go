@@ -73,6 +73,15 @@ func (s *Server) getConfigDevices(w http.ResponseWriter, r *http.Request) {
 	daemon.WriteJSON(w, http.StatusOK, res)
 }
 
+// configEditErr answers a failed config.json write: a refused device id is
+// the caller's usage error, anything else the hub's fault.
+func configEditErr(err error) *daemon.Error {
+	if errors.Is(err, netshape.ErrInvalidDeviceID) {
+		return daemon.WrapErr(daemon.CodeUsage, err)
+	}
+	return daemon.WrapErr(daemon.CodeInternal, err)
+}
+
 func (s *Server) putConfigDevice(w http.ResponseWriter, r *http.Request) {
 	var fields netshape.DeviceFields
 	if e := daemon.DecodeBody(r, &fields); e != nil {
@@ -93,7 +102,7 @@ func (s *Server) putConfigDevice(w http.ResponseWriter, r *http.Request) {
 		return err
 	}, s.configChanged)
 	if err != nil {
-		daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
+		daemon.WriteError(w, configEditErr(err))
 		return
 	}
 	status := http.StatusCreated

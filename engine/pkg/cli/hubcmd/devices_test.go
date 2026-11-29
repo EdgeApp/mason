@@ -118,7 +118,7 @@ func TestHubDevicesOffline(t *testing.T) {
 	if got := mustDevices(t, deps, "list", "--config", path); !strings.Contains(got, "two") || strings.Contains(got, "one") {
 		t.Fatal(got)
 	}
-	for _, args := range [][]string{{"list", "one"}, {"set", "two"}, {"remove", "two", "--description", "x"}, {"add", "x", "--end-leases"}, {"foo"}, {"add"}, {"add", "one@wrong"}} {
+	for _, args := range [][]string{{"list", "one"}, {"set", "two"}, {"remove", "two", "--description", "x"}, {"add", "x", "--end-leases"}, {"foo"}, {"add"}, {"add", "one@wrong"}, {"add", "\xff"}} {
 		_, err := devicesCLI(t, deps, args...)
 		requireCode(t, err, daemon.CodeUsage, 2)
 	}

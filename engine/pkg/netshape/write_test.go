@@ -188,12 +188,15 @@ func TestEditDeviceErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"", " \t", "\xff"} {
-		if _, err := UpsertDevice(path, id, DeviceFields{}); err == nil {
-			t.Fatal("upsert accepted an invalid id")
+		if _, err := UpsertDevice(path, id, DeviceFields{}); !errors.Is(err, ErrInvalidDeviceID) {
+			t.Fatalf("upsert of an invalid id: %v", err)
 		}
-		if err := RemoveDevice(path, id); err == nil {
-			t.Fatal("remove accepted an invalid id")
+		if err := RemoveDevice(path, id); !errors.Is(err, ErrInvalidDeviceID) {
+			t.Fatalf("remove of an invalid id: %v", err)
 		}
+	}
+	if _, err := UpsertDevice(dir, "d", DeviceFields{}); errors.Is(err, ErrInvalidDeviceID) {
+		t.Fatal("a write failure matched ErrInvalidDeviceID")
 	}
 	if err := RemoveDevice(path, "unknown"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unknown device: %v", err)

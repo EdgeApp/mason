@@ -90,7 +90,7 @@ func (f *OfflineConfig) Listing() *daemon.HubConfigListing {
 func (f *OfflineConfig) Put(id string, fields netshape.DeviceFields) (*daemon.HubConfigPutResult, error) {
 	entry, err := netshape.UpsertDevice(f.path, id, fields)
 	if err != nil {
-		return nil, daemon.WrapErr(daemon.CodeInternal, err)
+		return nil, configEditErr(err)
 	}
 	return &daemon.HubConfigPutResult{OK: true, Device: f.row(id, entry)}, nil
 }
