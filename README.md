@@ -394,6 +394,11 @@ Later 3.4.x fixes come in from maestro-d with a subtree pull:
 git subtree pull --prefix=engine https://github.com/EdgeApp/maestro-d.git maestro-d-v<VERSION>
 ```
 
+maestro-d's own workflows (`engine/.github/`) and `engine/.goreleaser.yml`
+are deleted here, since GitHub runs only the root's workflows and the root
+`.goreleaser.yml` replaces it. When a pull edits one of them, keep the
+deletion.
+
 The root `Makefile` drives the engine:
 
 | Target                  | What it does                                                                                          |
@@ -409,3 +414,9 @@ The root `Makefile` drives the engine:
 
 The binaries report the engine's version, `Version` in
 `engine/pkg/version`.
+
+Mason's CI runs the engine's checks on every push: the `engine` job runs
+gen-check, the build, vet, lint, the Go suite and the JavaScript library's
+tests on Linux, `engine-dashboard` the hub dashboard's tests and bundle
+check, `engine-windows` the Windows file-lock tests, and
+`engine-release-build` the snapshot build.
