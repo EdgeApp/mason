@@ -117,7 +117,7 @@ Everything else is new:
 | `pkg/cli/daemon_e2e_test.go` | Binary-level test against the mock driver |
 | `npm/maestro-d/` | The JavaScript library |
 | `npm/build-maestro-d-npm.sh` | Cross-compiles the binary into per-platform npm packages and packs the library (`npm/build-npm.sh` is upstream's, for maestro-runner's own package) |
-| `.github/workflows/maestro-d.yml` | The fork's checks and `maestro-d-v*` release workflow (`ci.yml` is upstream's) |
+| Mason's `.github/workflows/ci.yml` (the `engine*` jobs) | The engine's checks, run from Mason's root on every push. There is no release workflow |
 | `docs/daemon/` | These docs |
 
 ## Upstream seams the daemon depends on
