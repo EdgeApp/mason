@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
   existsSync,
@@ -16,6 +16,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
 import { isLegacyCommand, retiredCommand, run } from '../cli.js'
+import { localOperator } from '../master/roles.js'
 import { parseArgs, parseRoleCommand, port, single } from './args.js'
 import { createCertificate, publicKeyPin } from './certificate.js'
 import { controlRequest } from './control.js'
@@ -514,6 +515,69 @@ describe('Configuration-free nodes', function () {
     await after.node
     after.stop()
     assert.equal(await ok, 0)
+  })
+
+  it('prints a master’s backups on a Backup line once they are configured: the last push, then unchanged', async () => {
+    const data = path.join(root, 'bm')
+    const bare = path.join(root, 'backup.git')
+    execFileSync('git', ['init', '-q', '--bare', bare])
+    const io = testIO()
+    const done = nodeMain(
+      [
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
+      io,
+    )
+    const node = await io.node
+    const master = node.master!
+    const backupLines = async (): Promise<string[]> => {
+      const out = testIO()
+      assert.equal(await nodeMain(['status', '--data', data], out), 0)
+      return out.lines.filter((line) => line.startsWith('Backup'))
+    }
+    try {
+      // Not configured: no Backup line.
+      assert.deepEqual(await backupLines(), [])
+      assert.equal(node.status().backup, undefined)
+      await master.settings.set(localOperator, 'backup', {
+        repository: bare,
+        branch: 'backups',
+      })
+      // The save that made the deploy key backs up on Back up now.
+      assert.equal(master.backups.status().nextAt, undefined)
+      const pushed = (await master.backups.backup()).lastSuccess!
+      const at = new Date(pushed.at).toISOString()
+      const sha = pushed.commit.slice(0, 8)
+      assert.deepEqual(await backupLines(), [
+        `Backup: last pushed ${at} (${sha})`,
+      ])
+      // Nothing changed since: the next backup pushes nothing.
+      const quiet = await master.backups.backup()
+      assert.equal(quiet.lastSuccess?.commit, pushed.commit)
+      const unchanged = new Date(quiet.lastUnchanged!.at).toISOString()
+      assert.deepEqual(await backupLines(), [
+        `Backup: unchanged as of ${unchanged}, last pushed ${at} (${sha})`,
+      ])
+      const json = testIO()
+      assert.equal(
+        await nodeMain(['status', '--data', data, '--json'], json),
+        0,
+      )
+      assert.equal(
+        JSON.parse(json.lines[0]!).backup,
+        `unchanged as of ${unchanged}, last pushed ${at} (${sha})`,
+      )
+    } finally {
+      io.stop()
+      assert.equal(await done, 0)
+    }
   })
 
   it('reports status from a running node, from a stopped one, and without secrets', async () => {

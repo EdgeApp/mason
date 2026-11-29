@@ -98,7 +98,7 @@ describe('Master sign-in in a real browser', () => {
           css: 'form[name="setup"] button[type="submit"]',
         })
         // The worker computed the client hash in the page's CSP; the account exists.
-        await visible('Every hour the master encrypts a snapshot')
+        await visible('The master encrypts a snapshot of its database')
         await screenshot('master-backup-prompt.png')
         assert.equal(node.master!.configured(), true)
         // The account menu holds Sign out, which loads sign-in afresh.
