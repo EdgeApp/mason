@@ -293,6 +293,43 @@ func TestHubDevicesConfigPathAndEndLeases(t *testing.T) {
 	}
 }
 
+// A second command that finds hub.lock held by another command's offline edit
+// takes it once it is released and edits offline, rather than waiting for a
+// hub socket that never appears.
+func TestHubDevicesOfflineEditWaitsForAnotherOfflineEdit(t *testing.T) {
+	t.Setenv(daemon.EnvHome, t.TempDir())
+	path := daemon.DeviceConfigPath("")
+	daemontest.WriteDevices(t, path, "one")
+	lock, err := fsage.TryHubLock(daemon.Home())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- runHubDevices(t.Context(), &daemonOpts{}, []string{"add", "two"}) }()
+	time.Sleep(250 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatal("finished while the lock was held:", err)
+	default:
+	}
+	fsage.UnlockFile(lock)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting after the lock was released")
+	}
+	if got := storedBytes(t, path); !strings.Contains(got, `"two"`) {
+		t.Fatal(got)
+	}
+	if lock, err = fsage.TryHubLock(daemon.Home()); err != nil {
+		t.Fatal("the offline edit kept hub.lock:", err)
+	}
+	fsage.UnlockFile(lock)
+}
+
 func TestHubDevicesHeldLockWithoutReadySocket(t *testing.T) {
 	t.Setenv(daemon.EnvHome, t.TempDir())
 	path := daemon.DeviceConfigPath("")
