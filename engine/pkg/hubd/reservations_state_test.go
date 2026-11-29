@@ -2,8 +2,10 @@ package hubd
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -155,11 +157,26 @@ func TestReservationsState_UnreadableFile(t *testing.T) {
 	if _, err := os.Stat(path + ".bad"); err != nil {
 		t.Fatalf("not moved aside: %v", err)
 	}
+	emptyJournal := func() {
+		t.Helper()
+		var f leaseFile
+		if err := json.Unmarshal(mustRead(t, path), &f); err != nil || !reflect.DeepEqual(f, leaseFile{Version: 2, Leases: []leaseRecord{}}) {
+			t.Fatalf("journal after the quarantine: %+v %v", f, err)
+		}
+	}
+	emptyJournal()
 	if ls, _ := env.local.Leases(context.Background()); len(ls) != 0 {
 		t.Fatalf("leases: %+v", ls)
 	}
-	// No file at all is no reservations.
+	// The empty journal is no reservations, and nothing is moved aside again.
 	if err := env.s.loadLeases(); err != nil {
+		t.Fatal(err)
+	}
+	emptyJournal()
+	if _, err := os.Stat(path + ".bad.1"); err == nil {
+		t.Fatal("the empty journal was quarantined")
+	}
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	// A plain daemon writes nothing.
