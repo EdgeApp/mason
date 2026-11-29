@@ -226,9 +226,9 @@ export class MaestroDevice {
     return grant === undefined ? `/v1/devices/${encodeURIComponent(this.id)}` : (signal) => this.verifyLease(grant, signal)
   }
   private reattach?: (base: DeviceBase, signal?: AbortSignal) => Promise<DeviceInfo>
-  private onRebind?: (lease: Lease) => void
-  private onRenew?: (lease: Lease) => void
-  private onRelease?: (dev: MaestroDevice, lease: Lease) => void
+  private onRebind?: (lease: Lease) => void | Promise<void>
+  private onRenew?: (lease: Lease) => void | Promise<void>
+  private onRelease?: (dev: MaestroDevice, lease: Lease) => void | Promise<void>
 
   /** @internal Use `MaestroD.attach()`. */
   constructor(transport: Transport, daemon: { readonly name: string }, info: DeviceInfo, signal?: AbortSignal) {
@@ -248,7 +248,7 @@ export class MaestroDevice {
       found = await this.transport.json<Envelope & { lease: Lease; device?: DeviceInfo }>(`/v1/leases/${encodeURIComponent(grant)}`, { signal })
     } catch (err) {
       // The hub ended this grant: drop its credential and record, not a sibling's.
-      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED' && this.lease?.id === grant) this.forgetLease()
+      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED' && this.lease?.id === grant) await this.forgetLease()
       throw err
     }
     const { lease, device } = found
@@ -260,7 +260,7 @@ export class MaestroDevice {
     this.lease = lease
     if (old !== lease.device) {
       this.info = device ?? { ...this.info, id: lease.device, attached: false }
-      this.onRebind?.(lease)
+      await this.onRebind?.(lease)
     }
     return lease
   }
@@ -642,10 +642,10 @@ export class MaestroDevice {
   holdLease(
     lease: Lease,
     opts: {
-      onRenew?: (lease: Lease) => void
-      onRelease?: (dev: MaestroDevice, lease: Lease) => void
+      onRenew?: (lease: Lease) => void | Promise<void>
+      onRelease?: (dev: MaestroDevice, lease: Lease) => void | Promise<void>
       reattach?: (base: DeviceBase, signal?: AbortSignal) => Promise<DeviceInfo>
-      onRebind?: (lease: Lease) => void
+      onRebind?: (lease: Lease) => void | Promise<void>
     } = {},
   ): void {
     this.lease = lease
@@ -677,10 +677,10 @@ export class MaestroDevice {
       // A restored emulator renewed while absent has no device; it keeps its target.
       const renewed = res.lease.device ? res.lease : { ...res.lease, device: lease.device }
       if (this.lease === lease) this.lease = renewed
-      this.onRenew?.(renewed)
+      await this.onRenew?.(renewed)
       return renewed
     } catch (err) {
-      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED') this.forgetLease()
+      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED') await this.forgetLease()
       throw err
     }
   }
@@ -706,13 +706,13 @@ export class MaestroDevice {
     } catch (err) {
       if (!(err instanceof MaestroError && err.code === 'LEASE_EXPIRED')) throw err
     }
-    if (this.lease?.id === lease.id) this.forgetLease()
+    if (this.lease?.id === lease.id) await this.forgetLease()
     this.info = { ...this.info, attached: false }
     // A cloud device the lease launched reports the minutes it used.
     return minutes ? { deviceMinutes: minutes } : {}
   }
 
-  private forgetLease(): void {
+  private async forgetLease(): Promise<void> {
     const lease = this.lease
     if (!lease) return
     this.lease = undefined
@@ -720,7 +720,7 @@ export class MaestroDevice {
     for (const [target, id] of this.transport.leases) {
       if (id === lease.id) this.transport.leases.delete(target)
     }
-    this.onRelease?.(this, lease)
+    await this.onRelease?.(this, lease)
   }
 
   /**
