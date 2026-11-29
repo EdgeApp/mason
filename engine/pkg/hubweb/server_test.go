@@ -37,9 +37,11 @@ func testListener(t *testing.T, ping time.Duration) (*Server, *http.Client, []by
 	}
 	source := source{scan: func(context.Context) inventory { return inventory{} }, project: func(inventory) Snapshot { return project("self", "machine", nil, inventory{}) }}
 	server := newServer(ln, configured, source, daemon.NewEventBus(0), fstest.MapFS{
-		"index.html":             {Data: []byte("<h1>Hub</h1>")},
-		"assets/app-ABCD1234.js": {Data: []byte("app")},
-		"assets/theme-boot.js":   {Data: []byte("theme")},
+		"index.html":                  {Data: []byte("<h1>Hub</h1>")},
+		"assets/app-ABCD2345.js":      {Data: []byte("app")},
+		"assets/app-ABCD1234.js":      {Data: []byte("not a hash")},
+		"assets/inter-variable.woff2": {Data: []byte("font")},
+		"assets/theme-boot.js":        {Data: []byte("theme")},
 	})
 	server.feed.ping = ping
 	done := make(chan error, 1)
@@ -70,7 +72,9 @@ func TestWebTLSAndRoutes(t *testing.T) {
 		body, cache          string
 	}{
 		{"GET", "https", "/", 200, "<h1>Hub</h1>", "no-cache"},
-		{"GET", "https", "/assets/app-ABCD1234.js", 200, "app", "public, max-age=31536000, immutable"},
+		{"GET", "https", "/assets/app-ABCD2345.js", 200, "app", "public, max-age=31536000, immutable"},
+		{"GET", "https", "/assets/app-ABCD1234.js", 200, "not a hash", "no-cache"},
+		{"GET", "https", "/assets/inter-variable.woff2", 200, "font", "no-cache"},
 		{"GET", "https", "/assets/theme-boot.js", 200, "theme", "no-cache"},
 		{"GET", "https", "/assets/missing.js", 404, "", ""},
 		{"GET", "https", "/assets/%2e%2e/index.html", 404, "", ""},

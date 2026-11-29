@@ -29,12 +29,14 @@ func TestCertificateNames(t *testing.T) {
 		addrs = append(addrs, network)
 	}
 	dns, ips := certificateNames("Bench", "Mesh.Example:7433", addrs)
-	wantIPs := []netip.Addr{netip.MustParseAddr("192.0.2.42"), netip.MustParseAddr("2001:db8::8")}
+	// The IPv6 interface address is left out; an advertised IPv6 literal
+	// is named.
+	wantIPs := []netip.Addr{netip.MustParseAddr("192.0.2.42")}
 	if !slices.Equal(dns, []string{"bench", "bench.local", "mesh.example"}) || !slices.Equal(ips, wantIPs) {
 		t.Fatal(dns, ips)
 	}
 	dns, ips = certificateNames("bench.local", "[2001:db8::8]:7433", addrs)
-	if !slices.Equal(dns, []string{"bench.local"}) || !slices.Equal(ips, wantIPs) {
+	if !slices.Equal(dns, []string{"bench.local"}) || !slices.Equal(ips, append(slices.Clone(wantIPs), netip.MustParseAddr("2001:db8::8"))) {
 		t.Fatal(dns, ips)
 	}
 	dns, ips = certificateNames("bench", "https://mesh.example:7433", addrs)
@@ -93,9 +95,52 @@ func TestStoredCertificate(t *testing.T) {
 	if bytes.Equal(second.Certificate[0], third.Certificate[0]) {
 		t.Fatal("IP change did not regenerate certificate")
 	}
+	// The re-issue keeps the key and still names the earlier network, so
+	// moving back to it (A, then B, then A) keeps the last certificate.
+	thirdLeaf, err := x509.ParseCertificate(third.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !thirdLeaf.PublicKey.(*ecdsa.PublicKey).Equal(second.PrivateKey.(*ecdsa.PrivateKey).Public()) {
+		t.Fatal("the address change minted a new key")
+	}
+	// It also keeps the stored expiry, so a hub that keeps seeing new
+	// addresses still renews on schedule.
+	secondLeaf, err := x509.ParseCertificate(second.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !thirdLeaf.NotAfter.Equal(secondLeaf.NotAfter) || !thirdLeaf.NotBefore.Equal(when.Add(-5*time.Minute)) {
+		t.Fatalf("the re-issue runs %v to %v, want to %v", thirdLeaf.NotBefore, thirdLeaf.NotAfter, secondLeaf.NotAfter)
+	}
+	for _, host := range []string{"hub", "hub.local", "192.0.2.4", "192.0.2.5"} {
+		if err := thirdLeaf.VerifyHostname(host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ips[0] = netip.MustParseAddr("192.0.2.4")
+	if !bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
+		t.Fatal("returning to an earlier network re-issued the certificate")
+	}
+	ips[0] = netip.MustParseAddr("192.0.2.5")
+	if !bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
+		t.Fatal("switching networks again re-issued the certificate")
+	}
 	dns[0] = "different"
-	if bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
+	fourth := read(when)
+	if bytes.Equal(third.Certificate[0], fourth.Certificate[0]) {
 		t.Fatal("hostname change did not regenerate certificate")
+	}
+	if !fourth.Leaf.NotAfter.Equal(secondLeaf.NotAfter) {
+		t.Fatalf("the hostname re-issue expires %v, want %v", fourth.Leaf.NotAfter, secondLeaf.NotAfter)
+	}
+	// The renewal on that schedule names only the current names: the
+	// earlier network and hostname are dropped.
+	renewedAt := secondLeaf.NotAfter.Add(-30 * 24 * time.Hour)
+	renewed := read(renewedAt).Leaf
+	if renewed.NotAfter.Sub(renewed.NotBefore) != 825*24*time.Hour || !slices.Equal(renewed.DNSNames, []string{"different", "hub.local"}) ||
+		len(renewed.IPAddresses) != 1 || !renewed.IPAddresses[0].Equal(net.ParseIP("192.0.2.5")) {
+		t.Fatalf("renewal runs %v to %v over %v %v", renewed.NotBefore, renewed.NotAfter, renewed.DNSNames, renewed.IPAddresses)
 	}
 }
 
