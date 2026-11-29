@@ -226,6 +226,7 @@ func main() {
 	pkg := pkgs["flow"]
 	if pkg == nil {
 		must(fmt.Errorf("package flow not found in %s", flowDir))
+		return
 	}
 
 	structs := map[string]*structInfo{}
@@ -268,6 +269,7 @@ func main() {
 	}
 	if decode == nil {
 		must(fmt.Errorf("decodeStep not found"))
+		return
 	}
 
 	var cmds []Command

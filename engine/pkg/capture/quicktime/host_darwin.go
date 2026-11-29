@@ -445,6 +445,13 @@ func (h *Host) closeSource(s *source) {
 	}
 }
 
+// controlOp is one JSON line the Host writes on the control connection.
+type controlOp struct {
+	Op   string `json:"op"` // "open" or "close"
+	UDID string `json:"udid"`
+	Name string `json:"name,omitempty"`
+}
+
 // sendLocked writes one control line.
 func (h *Host) sendLocked(hp *helper, op controlOp) {
 	b, _ := json.Marshal(op)

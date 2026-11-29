@@ -504,14 +504,16 @@ func (s *Server) commitAcquisition(w http.ResponseWriter, r *http.Request, e *le
 	if key != "" {
 		if err := t.makeJournalRoom(key); err != nil {
 			t.mu.Unlock()
-			s.endLease(e, endReleased)
+			// The request answers with its own error.
+			_ = s.endLease(e, endReleased)
 			daemon.WriteError(w, daemon.WrapErr(daemon.CodeBusy, err))
 			return false
 		}
 		response, err := json.Marshal(result)
 		if err != nil {
 			t.mu.Unlock()
-			s.endLease(e, endReleased)
+			// The request answers with its own error.
+			_ = s.endLease(e, endReleased)
 			daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
 			return false
 		}
@@ -528,7 +530,8 @@ func (s *Server) commitAcquisition(w http.ResponseWriter, r *http.Request, e *le
 			delete(t.replays, key)
 		}
 		t.mu.Unlock()
-		s.endLease(e, endReleased)
+		// The request answers with its own error.
+		_ = s.endLease(e, endReleased)
 		daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
 		return false
 	}

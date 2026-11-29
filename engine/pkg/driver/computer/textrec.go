@@ -1,10 +1,6 @@
 package computer
 
-import (
-	"context"
-	"encoding/json"
-	"fmt"
-)
+import "context"
 
 // TextBox is one line of text recognised on the screen. X, Y, W and H are
 // fractions of the screen, origin top-left.
@@ -30,12 +26,4 @@ type RecognizerFunc func(ctx context.Context, image []byte) ([]TextBox, error)
 
 func (f RecognizerFunc) Recognize(ctx context.Context, image []byte) ([]TextBox, error) {
 	return f(ctx, image)
-}
-
-func parseBoxes(out []byte) ([]TextBox, error) {
-	var boxes []TextBox
-	if err := json.Unmarshal(out, &boxes); err != nil {
-		return nil, fmt.Errorf("text recognition output: %w", err)
-	}
-	return boxes, nil
 }

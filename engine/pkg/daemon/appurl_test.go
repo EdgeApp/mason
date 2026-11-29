@@ -369,7 +369,7 @@ func TestApps_InstallAllowHosts(t *testing.T) {
 	if got := (&refusedRedirect{host: "evil.example"}).Error(); got != "redirect to evil.example is not allowed" {
 		t.Fatalf("refusedRedirect: %s", got)
 	}
-	res, err = install(env.remote, mason.URL+"/d?to="+url.QueryEscape("http://edge.nyc3.digitaloceanspaces.com/x.apk"))
+	_, err = install(env.remote, mason.URL+"/d?to="+url.QueryEscape("http://edge.nyc3.digitaloceanspaces.com/x.apk"))
 	wantErrCode(t, err, CodeForbidden)
 	// The local caller is held to the block too.
 	res, err = install(env.local, mason.URL+"/d?to="+url.QueryEscape("http://evil.example/x.apk"))
@@ -389,7 +389,7 @@ func TestApps_InstallAllowHosts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(Home(), netshape.ConfigFileName), []byte(`{"installApp": {}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err = install(env.local, direct)
+	_, err = install(env.local, direct)
 	wantErrCode(t, err, CodeInternal)
 	if len(calls.installs) != 4 {
 		t.Fatalf("installs: %v", calls.installs)

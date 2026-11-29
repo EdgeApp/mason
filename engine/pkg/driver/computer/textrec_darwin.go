@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -114,4 +115,12 @@ func buildTextHelper(ctx context.Context, srcDir, cacheDir string) (string, erro
 		}
 	}
 	return bin, nil
+}
+
+func parseBoxes(out []byte) ([]TextBox, error) {
+	var boxes []TextBox
+	if err := json.Unmarshal(out, &boxes); err != nil {
+		return nil, fmt.Errorf("text recognition output: %w", err)
+	}
+	return boxes, nil
 }
