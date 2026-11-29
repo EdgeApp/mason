@@ -393,8 +393,8 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, id s
 		if stopped {
 			// It shut the device down before the delete failed: its
 			// lease ends as a stop's does, and the teardown does not stop
-			// it again.
-			s.deviceStopped(r.Context(), false, id, info.ID)
+			// it again. The delete's own error is the one reported.
+			_ = s.deviceStopped(r.Context(), false, id, info.ID)
 			s.events.Publish(Event{Type: "device.stopped", Device: info.ID})
 		}
 		WriteError(w, e)

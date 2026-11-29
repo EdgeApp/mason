@@ -403,12 +403,13 @@ func (s *Server) watchRemote(rd *remoteDevice) {
 			return
 		case now := <-tick.C:
 			if !rd.alloc.Expires.IsZero() && !now.Before(rd.alloc.Expires.Add(-rd.timing.capMargin)) {
-				go s.releaseRemote(rd, "session-limit")
+				// finishRemote logs a failed release and keeps retrying it.
+				go func() { _, _ = s.releaseRemote(rd, "session-limit") }()
 				return
 			}
 			release, ping := rd.due(now)
 			if release {
-				go s.releaseRemote(rd, "idle")
+				go func() { _, _ = s.releaseRemote(rd, "idle") }()
 				return
 			}
 			if ping {
@@ -506,7 +507,8 @@ func (s *Server) endRemote(rd *remoteDevice, reason string) {
 	logger.Info("cloud device %s ended: %s", rd.id, reason)
 	go func() {
 		// Read the minutes and drop the ledger entry; the session is over.
-		s.finishRemote(rd, "ended", false)
+		// finishRemote logs a failed release and keeps retrying it.
+		_, _ = s.finishRemote(rd, "ended", false)
 		rd.notifyOwner("ended")
 	}()
 }

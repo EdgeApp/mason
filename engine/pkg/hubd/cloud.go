@@ -73,7 +73,9 @@ func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cl
 		e.releaseCloud = func() *cloudprov.DeviceMinutes {
 			return allocation.Release(true)
 		}
-		allocation.OnEnd(func() { s.endLease(e, endCloudReleased) })
+		// A failed journal save has no caller here; the next save rewrites
+		// the whole journal.
+		allocation.OnEnd(func() { _ = s.endLease(e, endCloudReleased) })
 	})
 	if le != nil {
 		allocation.Release(false)

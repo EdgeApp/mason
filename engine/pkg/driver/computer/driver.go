@@ -216,7 +216,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	switch s := step.(type) {
 	case *flow.TapOnStep:
 		if !s.Selector.IsEmpty() || s.Point == "" {
-			return fail(fmt.Errorf(noHierarchy))
+			return fail(errors.New(noHierarchy))
 		}
 		// repeat is the executor's: it calls Execute once per tap
 		// (tap_options.go), 100 ms apart, which macOS counts as a
@@ -238,7 +238,7 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		return d.scroll(s.Direction)
 	case *flow.InputTextStep:
 		if !s.Selector.IsEmpty() {
-			return fail(fmt.Errorf(noHierarchy))
+			return fail(errors.New(noHierarchy))
 		}
 		return result(d.typeText(s.Text), "typed %d characters", len([]rune(s.Text)))
 	case *flow.EraseTextStep:
@@ -256,12 +256,12 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		return d.pressKey(s.Key)
 	case *flow.TakeScreenshotStep:
 		if s.CropOn != nil {
-			return fail(fmt.Errorf(noHierarchy))
+			return fail(errors.New(noHierarchy))
 		}
 		return d.screenshotResult()
 	case *flow.AssertScreenshotStep:
 		if s.CropOn != nil || len(s.Mask) > 0 {
-			return fail(fmt.Errorf(noHierarchy))
+			return fail(errors.New(noHierarchy))
 		}
 		return d.screenshotResult()
 	case *flow.WaitForAnimationToEndStep:

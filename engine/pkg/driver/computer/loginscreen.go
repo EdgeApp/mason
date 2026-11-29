@@ -189,10 +189,11 @@ func (d *Driver) logIn(ctx context.Context) error {
 	return errors.New("the login screen did not accept the macOS password")
 }
 
-// clickBox clicks the centre of a recognised text box.
+// clickBox clicks the centre of a recognised text box. A click that fails
+// shows in the screen check that follows it.
 func (d *Driver) clickBox(b TextBox) {
 	w, h := d.client.Size()
-	d.click(image.Pt(int(b.CenterX()*float64(w)), int(b.CenterY()*float64(h))), maskLeft, 1)
+	_ = d.click(image.Pt(int(b.CenterX()*float64(w)), int(b.CenterY()*float64(h))), maskLeft, 1)
 }
 
 // typeSecret types text without ever logging it.

@@ -640,7 +640,8 @@ func TestLastLaunchFile(t *testing.T) {
 }
 
 func TestDefaultHost(t *testing.T) {
-	if Default() != Default() || Default().cfg.connectTimeout != 10*time.Second {
+	a, b := Default(), Default()
+	if a != b || a.cfg.connectTimeout != 10*time.Second {
 		t.Fatal("one process-wide host")
 	}
 }

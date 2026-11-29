@@ -11,13 +11,6 @@ import (
 // Android phones now list with a name, model and Android version. Code
 // that matches on name and osVersion sees them.
 
-func labPixels() []DeviceInfo {
-	return []DeviceInfo{
-		{ID: "PHONE-A", Platform: "android", Kind: "device", Name: "Pixel 8", Model: "Pixel 8", OSVersion: "16", State: "device", Ready: true},
-		{ID: "PHONE-B", Platform: "android", Kind: "device", Name: "Pixel 8", Model: "Pixel 8", OSVersion: "16", State: "device", Ready: true},
-	}
-}
-
 func TestDeviceInfoModelJSON(t *testing.T) {
 	b, _ := json.Marshal(DeviceInfo{ID: "x", Platform: "android"})
 	if strings.Contains(string(b), "model") {

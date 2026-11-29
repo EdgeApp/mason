@@ -357,7 +357,7 @@ func TestPolicy_BlobRefs(t *testing.T) {
 }
 
 func TestPolicy_Helpers(t *testing.T) {
-	if CallerPolicyFrom(nil) != nil || CallerPolicyFrom(context.Background()) != nil {
+	if CallerPolicyFrom(nil) != nil || CallerPolicyFrom(context.Background()) != nil { //nolint:staticcheck // SA1012: a nil context is the case under test
 		t.Fatal("no policy in a bare context")
 	}
 	var nilPolicy *CallerPolicy

@@ -629,7 +629,7 @@ func TestScreenshotsAndInfo(t *testing.T) {
 	}
 	d.SetFindTimeout(1)
 	_ = d.SetWaitForIdleTimeout(1)
-	d.SetContext(nil)
+	d.SetContext(nil) //nolint:staticcheck // SA1012: a nil context is the case under test
 }
 
 func TestCapturesRetryAcrossAResize(t *testing.T) {

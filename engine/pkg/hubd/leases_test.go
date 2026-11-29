@@ -893,7 +893,7 @@ func TestLeases_Selector(t *testing.T) {
 		t.Fatalf("stopped: %v", env.stopped)
 	}
 	// ...and so does expiry.
-	d = env.lease(env.remote, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Name: "SIM-DOWN", Boot: true}, TTLSec: 1})
+	env.lease(env.remote, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Name: "SIM-DOWN", Boot: true}, TTLSec: 1})
 	env.clock.advance(2 * time.Second)
 	env.sweep()
 	if len(env.stopped) != 2 {
