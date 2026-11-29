@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,6 +27,7 @@ import {
   Backups,
   contentDigest,
   DIGEST_LEAVES_OUT,
+  EARLIER_DUE,
   formatBackupKey,
   gitMinutes,
   open,
@@ -520,6 +522,14 @@ describe('The content digest of a snapshot', function () {
       [
         'backup_reminded_at',
         "INSERT INTO meta(key,value) VALUES('backup_reminded_at','5')",
+      ],
+      [
+        'backup_due_at',
+        "INSERT INTO meta(key,value) VALUES('backup_due_at','5')",
+      ],
+      [
+        'backup_untried_key',
+        "INSERT INTO meta(key,value) VALUES('backup_untried_key','ssh-ed25519 x')",
       ],
       [
         'automatic_branches.last_checked',
@@ -1374,6 +1384,959 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
   })
 })
 
+describe('Backups after settings edits, and retries of failed backups', function () {
+  this.timeout(120_000)
+  /** Timers the test fires by hand, each with the fake-clock time it is due. */
+  interface Timer {
+    fn: () => void
+    ms: number
+    at: number
+    cleared: boolean
+    fired: boolean
+  }
+  const setup = async (
+    options: {
+      configure?: boolean
+      debounceSeconds?: number
+      /** Registers the area as the running master does, through `Backups.area()`. */
+      asMaster?: boolean
+    } = {},
+  ): Promise<{
+    dir: string
+    bare: string
+    database: MasterDatabase
+    settings: Settings
+    backups: Backups
+    timers: Timer[]
+    live: () => Timer[]
+    clock: { now: number }
+    failing: { push: boolean }
+    during: { push?: () => void }
+    edit: () => void
+    fire: (timer: Timer) => Promise<void>
+    advance: (ms: number) => Promise<number[]>
+    runs: () => Array<{ status: string; started_at: number }>
+    commits: () => number
+    logged: string[]
+    make: () => Backups
+  }> => {
+    const dir = root('backup-triggers-')
+    const bare = path.join(dir, 'backup.git')
+    git(dir, 'init', '-q', '--bare', bare)
+    mkdirSync(path.join(dir, 'master'), { mode: 0o700 })
+    const clock = { now: Date.UTC(2026, 9, 1, 12) }
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(dir, 'master', 'master.sqlite')),
+      () => clock.now,
+    )
+    const settings = new Settings(database)
+    const timers: Timer[] = []
+    const failing = { push: false }
+    const during: { push?: () => void } = {}
+    const logged: string[] = []
+    const make = (): Backups =>
+      new Backups({
+        master: database,
+        dir: path.join(dir, 'master'),
+        scratch: path.join(dir, 'master', 'scratch'),
+        setting: (): BackupSetting | undefined =>
+          settings.value('backup') as BackupSetting | undefined,
+        fingerprint: 'mldsa65:test',
+        attempts: 1,
+        timers: {
+          set: (fn, ms): Timer => {
+            const timer = {
+              fn,
+              ms,
+              at: clock.now + ms,
+              cleared: false,
+              fired: false,
+            }
+            timers.push(timer)
+            return timer
+          },
+          clear: (handle): void => {
+            ;(handle as Timer).cleared = true
+          },
+        },
+        log: (line) => logged.push(line),
+        git: async (args, { cwd, env }): Promise<string> => {
+          if (args.includes('push')) during.push?.()
+          if (failing.push && args.some((arg) => /^(push|fetch)$/.test(arg)))
+            throw Object.assign(new Error('Command failed: git push'), {
+              stderr: 'fatal: unable to access the backup repository\n',
+            })
+          return execFileSync('git', args, {
+            cwd,
+            env,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        },
+      })
+    const backups = make()
+    settings.register(
+      'backup',
+      options.asMaster === true
+        ? backups.area()
+        : {
+            ...backupArea,
+            changed: (): void => {
+              backups.key()
+            },
+          },
+    )
+    // As on a running master: every audited edit touches.
+    database.edits.add(() => {
+      backups.touch()
+    })
+    if (options.configure !== false)
+      await settings.set(localOperator, 'backup', {
+        repository: bare,
+        branch: 'backups',
+        ...(options.debounceSeconds == null
+          ? {}
+          : { debounceSeconds: options.debounceSeconds }),
+      })
+    const live = (): Timer[] =>
+      timers.filter((timer) => !timer.cleared && !timer.fired)
+    let edits = 0
+    const fire = async (timer: Timer): Promise<void> => {
+      timer.fired = true
+      timer.fn()
+      // The timer's backup is the one queued; this shares it.
+      await backups.backup().catch(() => undefined)
+    }
+    const runs = (): Array<{ status: string; started_at: number }> =>
+      database.db
+        .prepare('SELECT status,started_at FROM backup_runs ORDER BY id')
+        .all()
+        .map((row) => ({ ...row })) as Array<{
+        status: string
+        started_at: number
+      }>
+    return {
+      dir,
+      bare,
+      database,
+      settings,
+      backups,
+      timers,
+      live,
+      clock,
+      failing,
+      during,
+      logged,
+      make,
+      edit: (): void => {
+        database.db
+          .prepare(
+            "INSERT INTO meta(key,value) VALUES('edit',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          )
+          .run(String(++edits))
+      },
+      fire,
+      /** Moves the clock on by `ms`, firing each timer as its time comes; the start times of the runs it fired. */
+      advance: async (ms: number): Promise<number[]> => {
+        const end = clock.now + ms
+        const started: number[] = []
+        for (;;) {
+          const next = live()
+            .filter((timer) => timer.at <= end)
+            .sort((a, b) => a.at - b.at)[0]
+          if (next == null) break
+          clock.now = Math.max(clock.now, next.at)
+          started.push(clock.now)
+          await fire(next)
+        }
+        clock.now = end
+        return started
+      },
+      runs,
+      commits: (): number =>
+        Number(
+          git(dir, '--git-dir', bare, 'rev-list', '--count', 'backups').trim(),
+        ),
+    }
+  }
+  const dueAt = (database: MasterDatabase): number | undefined => {
+    const row = database.db
+      .prepare("SELECT value FROM meta WHERE key='backup_due_at'")
+      .get() as { value: string } | undefined
+    return row == null ? undefined : Number(row.value)
+  }
+
+  it('U13.19 an edit backs up at once after two quiet minutes, never in the caller’s turn or transaction', async () => {
+    const t = await setup()
+    // Configuring backups is itself an edit: no backup yet, so it starts at once.
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0)
+    assert.deepEqual(t.runs(), [])
+    await t.fire(t.live()[0]!)
+    assert.deepEqual(
+      t.runs().map((run) => run.status),
+      ['succeeded'],
+    )
+    assert.equal(dueAt(t.database), undefined, 'the run covered the edit')
+    // Two minutes later an edit inside a transaction starts nothing in it.
+    t.clock.now += 120_000
+    t.database.transaction(() => {
+      t.edit()
+      t.database.audit(localOperator, 'settings.set', 'x')
+      assert.equal(t.runs().length, 1, 'nothing ran in the transaction')
+    })
+    assert.equal(t.runs().length, 1, 'nothing ran in the caller’s turn')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0)
+    assert.equal(dueAt(t.database), t.clock.now)
+    assert.equal(t.backups.status().nextAt, t.clock.now)
+    await t.fire(t.live()[0]!)
+    assert.deepEqual(
+      t.runs().map((run) => run.status),
+      ['succeeded', 'succeeded'],
+    )
+    assert.equal(t.commits(), 2)
+    assert.equal(t.backups.status().nextAt, undefined)
+  })
+
+  it('U13.19 an edit within two minutes of the last backup waits for them; later edits join it, and a stream backs up every two minutes', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 30_000
+    t.edit()
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 90_000)
+    const scheduled = t.timers.length
+    t.clock.now += 20_000
+    t.backups.touch()
+    t.clock.now += 20_000
+    t.backups.touch()
+    assert.equal(t.timers.length, scheduled, 'the edits joined it')
+    assert.equal(t.backups.status().nextAt, t.live()[0]!.at)
+    const started = await t.advance(50_000)
+    assert.equal(started.length, 1)
+    assert.equal(t.runs().length, 2)
+    assert.equal(t.commits(), 2, 'it pushed once')
+    // A stream: an edit every 20 s for ten minutes backs up every 120 s.
+    const pushes: number[] = []
+    t.clock.now += 200_000
+    for (let second = 0; second < 600; second += 20) {
+      pushes.push(...(await t.advance(20_000)))
+      t.edit()
+      t.backups.touch()
+    }
+    pushes.push(...(await t.advance(130_000)))
+    assert(pushes.length >= 5, String(pushes.length))
+    const finishes = (
+      t.database.db
+        .prepare(
+          "SELECT started_at,finished_at FROM backup_runs WHERE status='succeeded' ORDER BY id",
+        )
+        .all() as Array<{ started_at: number; finished_at: number }>
+    ).slice(2)
+    assert.equal(finishes.length, pushes.length)
+    for (let i = 1; i < finishes.length; i++)
+      assert.equal(
+        finishes[i]!.started_at - finishes[i - 1]!.finished_at,
+        120_000,
+      )
+    // The first edit of the stream found the last backup old enough: at once.
+    assert.equal(finishes[0]!.started_at, pushes[0])
+    assert.equal(t.live().length, 0, 'the last backup held the last edit')
+  })
+
+  it('U13.19 an edit during a backup is scheduled from that run; a plain backup cancels a scheduled one; a change counts as the previous backup', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 300_000
+    const running = t.backups.backup()
+    // An edit queued before the backup starts is in its snapshot.
+    t.edit()
+    t.backups.touch()
+    // One made after its snapshot, while it pushes, is not.
+    let marked = false
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+      marked = t.live().length === 0
+    }
+    await running
+    assert(marked, 'marked, not scheduled')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after that run')
+    assert.equal(dueAt(t.database), t.clock.now + 120_000)
+    // A plain backup that starts holds every edit so far: the timer goes.
+    const timer = t.live()[0]!
+    await t.backups.backup()
+    assert(timer.cleared)
+    assert.equal(t.backups.status().nextAt, undefined)
+    assert.equal(dueAt(t.database), undefined)
+    // A change that pushes is the previous backup.
+    t.clock.now += 300_000
+    await t.backups.change(async (push) => {
+      await push(() => undefined)
+    })
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000)
+  })
+
+  it('U13.19 debounceSeconds sets the wait, between 10 and 3600, and a save without it keeps it; unconfigured backups ignore edits', async () => {
+    const t = await setup({ debounceSeconds: 30 })
+    await t.fire(t.live()[0]!)
+    t.backups.touch()
+    assert.equal(t.live()[0]!.ms, 30_000)
+    for (const debounceSeconds of [5, 4000, 12.5, '60'])
+      await assert.rejects(
+        t.settings.set(localOperator, 'backup', {
+          repository: t.bare,
+          branch: 'backups',
+          debounceSeconds,
+        }),
+        /backup\.debounceSeconds is a whole number of seconds from 10 to 3600/,
+      )
+    // The Backups page saves only the repository and branch.
+    await t.settings.set(localOperator, 'backup', {
+      repository: t.bare,
+      branch: 'backups',
+    })
+    assert.equal(
+      (t.settings.value('backup') as BackupSetting).debounceSeconds,
+      30,
+    )
+    // Unset, the field is not stored.
+    const fresh = await setup()
+    assert(!('debounceSeconds' in fresh.settings.value('backup')!))
+    // With no backups configured an edit does nothing.
+    const none = await setup({ configure: false })
+    none.edit()
+    none.backups.touch()
+    none.database.audit(localOperator, 'person.create', '1')
+    assert.equal(none.timers.length, 0)
+    assert.equal(dueAt(none.database), undefined)
+    none.backups.start()
+    assert.equal(none.timers.length, 0)
+  })
+
+  it('U13.19 backup_due_at is written by an edit, cleared by the backup that holds it, and a backup still due runs when the next Backups starts', async () => {
+    const t = await setup()
+    assert.equal(dueAt(t.database), t.clock.now)
+    await t.fire(t.live()[0]!)
+    // The snapshot was taken while the edit was due; a master restored from
+    // it owes no backup, since the snapshot holds the edit.
+    const target = path.join(t.dir, 'restored.sqlite')
+    await restoreBackup({
+      repository: t.bare,
+      branch: 'backups',
+      key: t.backups.keyText(),
+      target,
+      scratch: path.join(t.dir, 'restore-scratch'),
+    })
+    const restored = new MasterDatabase(new DatabaseSync(target))
+    assert.equal(dueAt(restored), undefined)
+    restored.db.close()
+    t.clock.now += 60_000
+    t.edit()
+    t.backups.touch()
+    const at = t.clock.now + 60_000
+    assert.equal(dueAt(t.database), at)
+    // The master stops before the backup runs.
+    await t.backups.stop()
+    assert(t.timers.at(-1)!.cleared)
+    assert.equal(dueAt(t.database), at)
+    // The next start schedules it for the same time.
+    const next = t.make()
+    next.start()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.at, at)
+    assert.equal(next.status().nextAt, at)
+    await next.stop()
+    // Once the time has passed, it runs at once.
+    t.clock.now = at + 600_000
+    const later = t.make()
+    later.start()
+    assert.equal(t.live()[0]!.ms, 0)
+    const timer = t.live()[0]!
+    timer.fired = true
+    timer.fn()
+    await later.backup()
+    assert.equal(
+      t.runs().at(-1)!.status,
+      'succeeded',
+      'it pushed the edit made before the stop',
+    )
+    assert.equal(dueAt(t.database), undefined)
+    // A start with nothing due schedules nothing.
+    const quiet = t.make()
+    quiet.start()
+    assert.equal(t.live().length, 0)
+  })
+
+  it('U13.20 a failed backup retries after 1, 2, 4, 8, 16, then every 30 minutes; a success resets it; edits join the wait', async () => {
+    const t = await setup()
+    t.failing.push = true
+    const waits: number[] = []
+    await t.fire(t.live()[0]!)
+    for (let failure = 1; failure <= 7; failure++) {
+      assert.equal(t.runs().at(-1)!.status, 'failed')
+      const retry = t.live()
+      assert.equal(retry.length, 1)
+      waits.push(retry[0]!.ms / 60_000)
+      const status = t.backups.status()
+      assert.equal(status.nextAt, t.clock.now + retry[0]!.ms)
+      assert.match(
+        t.backups.summary()!,
+        new RegExp(
+          `^failed \\S+Z: .*; next try ${new Date(status.nextAt!).toISOString()}$`,
+        ),
+      )
+      assert.match(t.backups.notice()!, /^The last backup failed: /)
+      assert.equal(dueAt(t.database), status.nextAt)
+      if (failure === 3) {
+        // An edit during the wait joins the retry.
+        const scheduled = t.timers.length
+        t.edit()
+        t.backups.touch()
+        assert.equal(t.timers.length, scheduled)
+        assert.equal(t.backups.status().nextAt, status.nextAt)
+      }
+      if (failure < 7) await t.advance(retry[0]!.ms)
+    }
+    assert.deepEqual(waits, [1, 2, 4, 8, 16, 30, 30])
+    // The repository is back: the retry pushes, and the sequence starts over.
+    t.failing.push = false
+    await t.advance(30 * 60_000)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+    assert.equal(t.backups.status().nextAt, undefined)
+    assert.equal(t.backups.notice(), undefined)
+    assert.equal(dueAt(t.database), undefined)
+    t.failing.push = true
+    t.clock.now += 300_000
+    t.edit()
+    t.backups.touch()
+    await t.fire(t.live()[0]!)
+    assert.equal(t.live()[0]!.ms, 60_000)
+    // A change whose push fails schedules the retry too.
+    t.failing.push = true
+    await t.backups.backup()
+    const before = t.live()[0]!.ms
+    await assert.rejects(
+      t.backups.change(async (push) => {
+        await push(() => undefined)
+      }),
+      BackupFailed,
+    )
+    assert.equal(t.live().length, 1)
+    assert(t.live()[0]!.ms > before, 'the next wait in the sequence')
+  })
+
+  it('U13.19 a save that makes a deploy key holds edits back, across a restart, until a backup succeeds with it', async () => {
+    const t = await setup({ asMaster: true })
+    const untried = (): string | undefined =>
+      (
+        t.database.db
+          .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+          .get() as { value: string } | undefined
+      )?.value
+    const key = (t.settings.value('backup') as BackupSetting).deployKey
+    assert(key != null, 'a deploy key was made')
+    assert.equal(untried(), `${key.publicKey}\n${t.bare}`)
+    assert.equal(t.timers.length, 0, 'no backup with a key the remote lacks')
+    assert.equal(dueAt(t.database), undefined)
+    assert.deepEqual(t.runs(), [])
+    assert.equal(t.backups.status().nextAt, undefined)
+    assert.match(t.backups.keyText(), /^mason-backup-key-v1:/)
+    // Confirming the backup key next, as the first-run page offers, and any
+    // other edit, wait for the key too.
+    t.database.audit(localOperator, 'backup.confirm', '1')
+    t.edit()
+    t.database.audit(localOperator, 'settings.set', 'x')
+    await t.settings.set(localOperator, 'backup', { branch: 'backups' })
+    assert.equal(t.timers.length, 0)
+    assert.equal(dueAt(t.database), undefined)
+    // So does a restarted master, even one a stopped master's edit owes.
+    t.database.db.prepare(EARLIER_DUE).run(String(t.clock.now))
+    await t.backups.stop()
+    const next = t.make()
+    next.start()
+    next.touch()
+    assert.equal(t.timers.length, 0)
+    // A backup that fails leaves the key untried; its retry is scheduled.
+    t.failing.push = true
+    await next.backup()
+    assert.equal(t.runs().at(-1)!.status, 'failed')
+    assert.equal(untried(), `${key.publicKey}\n${t.bare}`)
+    assert.equal(t.live().length, 1)
+    // The retry succeeds with the key: edits back up again.
+    t.failing.push = false
+    const retry = t.live()[0]!
+    assert.equal(retry.ms, 60_000)
+    t.clock.now = retry.at
+    retry.fired = true
+    retry.fn()
+    await next.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    assert.equal(dueAt(t.database), undefined)
+    t.edit()
+    next.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after that backup')
+    // The snapshot pushed with the key held it as untried; a restore does not.
+    const target = path.join(t.dir, 'restored.sqlite')
+    await restoreBackup({
+      repository: t.bare,
+      branch: 'backups',
+      key: next.keyText(),
+      target,
+      scratch: path.join(t.dir, 'restore-scratch'),
+    })
+    const restored = new MasterDatabase(new DatabaseSync(target))
+    assert.equal(
+      restored.db
+        .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+        .get(),
+      undefined,
+    )
+    restored.db.close()
+    await next.stop()
+  })
+
+  it('U13.19 an edit made during the first push with an untried key is scheduled by the run that makes the key tried', async () => {
+    const t = await setup({ asMaster: true })
+    const untried = (): unknown =>
+      t.database.db
+        .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+        .get()
+    assert(untried() != null)
+    // The first push fails: the edit made during it joins the retry.
+    t.failing.push = true
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+      assert.equal(dueAt(t.database), t.clock.now, 'marked, due now')
+    }
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'failed')
+    assert(untried() != null)
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 60_000, 'the retry, and only the retry')
+    // The push that makes the key tried schedules an edit made during it at its debounce.
+    t.failing.push = false
+    t.clock.now += 30_000
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+    }
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after that push')
+    assert.equal(dueAt(t.database), t.live()[0]!.at)
+  })
+
+  it('U13.19 a save that keeps the deploy key for another repository holds edits back until a backup succeeds there', async () => {
+    const t = await setup({ asMaster: true })
+    const untried = (): string | undefined =>
+      (
+        t.database.db
+          .prepare("SELECT value FROM meta WHERE key='backup_untried_key'")
+          .get() as { value: string } | undefined
+      )?.value
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    const key = (t.settings.value('backup') as BackupSetting).deployKey!
+    const moved = path.join(t.dir, 'moved.git')
+    git(t.dir, 'init', '-q', '--bare', moved)
+    t.clock.now += 300_000
+    await t.settings.set(localOperator, 'backup', { repository: moved })
+    assert.equal(
+      (t.settings.value('backup') as BackupSetting).deployKey!.publicKey,
+      key.publicKey,
+      'the key is kept',
+    )
+    assert.equal(untried(), `${key.publicKey}\n${moved}`)
+    // The last backup is old enough to run at once, but the key is not on the new repository yet.
+    t.edit()
+    t.backups.touch()
+    t.database.audit(localOperator, 'settings.set', 'x')
+    assert.equal(
+      t.live().length,
+      0,
+      'no backup the new repository would refuse',
+    )
+    assert.equal(dueAt(t.database), undefined)
+    assert.equal(t.runs().length, 1)
+    // A backup that succeeds against it makes the pair tried.
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(untried(), undefined)
+    t.edit()
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000)
+    // A save that changes only the branch keeps the pair tried.
+    await t.settings.set(localOperator, 'backup', { branch: 'elsewhere' })
+    assert.equal(untried(), undefined)
+  })
+
+  it('U13.19 a save that moves the deploy key to another repository cancels a debounce scheduled before it; a retry stays', async () => {
+    const t = await setup({ asMaster: true })
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    // An edit 30 s after the backup is scheduled two minutes after it.
+    t.clock.now += 30_000
+    t.edit()
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(dueAt(t.database), t.live()[0]!.at)
+    // The move, saved while that debounce waits, cancels it.
+    t.clock.now += 30_000
+    const moved = path.join(t.dir, 'moved.git')
+    git(t.dir, 'init', '-q', '--bare', moved)
+    await t.settings.set(localOperator, 'backup', { repository: moved })
+    assert.equal(t.live().length, 0, 'no push with the untried key')
+    assert.equal(dueAt(t.database), undefined)
+    assert.deepEqual(await t.advance(600_000), [])
+    assert.equal(t.runs().length, 1)
+    // A retry already counting failures is left as it was.
+    t.failing.push = true
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'failed')
+    assert.equal(t.live().length, 1)
+    const retry = t.live()[0]!
+    const third = path.join(t.dir, 'third.git')
+    git(t.dir, 'init', '-q', '--bare', third)
+    await t.settings.set(localOperator, 'backup', { repository: third })
+    assert.deepEqual(t.live(), [retry])
+    assert.equal(dueAt(t.database), retry.at)
+    await t.backups.stop()
+  })
+
+  it('U13.19 an edit made after a backup is recorded, before it ends, is scheduled as it ends', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 30_000
+    // As a settings.set resuming from its validate between the run's
+    // record and the end of the shared backup.
+    const inner = t.backups as unknown as { settled: (failed: boolean) => void }
+    const settled = inner.settled.bind(t.backups)
+    let after: (() => void) | undefined
+    inner.settled = (failed): void => {
+      settled(failed)
+      after?.()
+    }
+    after = (): void => {
+      after = undefined
+      t.edit()
+      t.backups.touch()
+      assert.equal(t.live().length, 0, 'marked, not scheduled')
+    }
+    t.edit()
+    const status = await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after that backup')
+    assert.equal(status.nextAt, t.live()[0]!.at)
+    assert.equal(dueAt(t.database), t.live()[0]!.at)
+    // When that scheduling write throws, the backup still resolves; the
+    // next edit schedules again.
+    await t.fire(t.live()[0]!)
+    const db = t.database.db
+    const prepare = db.prepare.bind(db)
+    let refuse = false
+    db.prepare = ((sql: string) => {
+      if (refuse && sql.includes("VALUES('backup_due_at'"))
+        throw new Error('database is locked')
+      return prepare(sql)
+    }) as typeof db.prepare
+    after = (): void => {
+      after = undefined
+      t.backups.touch()
+      refuse = true
+    }
+    const again = await t.backups.backup()
+    assert.equal(again.nextAt, undefined)
+    assert.equal(t.live().length, 0)
+    assert.match(
+      t.logged.at(-1)!,
+      /^The next backup could not be scheduled: database is locked/,
+    )
+    refuse = false
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+  })
+
+  it('U13.19 an edit made during a change refused on the copy waits while the key is untried', async () => {
+    const t = await setup({ asMaster: true })
+    await assert.rejects(
+      t.backups.change(async (push) => {
+        t.edit()
+        t.backups.touch()
+        await push(() => {
+          throw new Error('refused on the copy')
+        })
+      }),
+      /refused on the copy/,
+    )
+    assert.deepEqual(t.runs(), [])
+    assert.equal(t.live().length, 0, 'no backup with a key the remote lacks')
+  })
+
+  it('U13.19 an edit while a backup runs is due no later than now, whatever later debounce was stored', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 30_000
+    t.edit()
+    t.backups.touch()
+    const later = t.clock.now + 90_000
+    assert.equal(dueAt(t.database), later)
+    let seen: number | undefined
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+      seen = dueAt(t.database)
+    }
+    await t.backups.backup()
+    assert.equal(seen, t.clock.now, 'the edit made during the push is due now')
+    // A later time never replaces an earlier one.
+    t.database.db
+      .prepare("UPDATE meta SET value='5' WHERE key='backup_due_at'")
+      .run()
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.backups.touch()
+      seen = dueAt(t.database)
+    }
+    await t.backups.backup()
+    assert.equal(seen, 5)
+  })
+
+  it('U13.19 an edit made during a change that records no run is scheduled when the change ends', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 300_000
+    // As a secret change for a project deleted while it waited: its work
+    // throws before it pushes.
+    await assert.rejects(
+      t.backups.change(async () => {
+        t.edit()
+        t.backups.touch()
+        assert.equal(t.live().length, 0, 'marked, not scheduled')
+        throw new Error('No project named gone')
+      }),
+      /No project named gone/,
+    )
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0, 'the last backup is old enough: at once')
+    await t.fire(t.live()[0]!)
+    assert.equal(t.runs().length, 2)
+    // As a secret change refused on the snapshot copy.
+    await assert.rejects(
+      t.backups.change(async (push) => {
+        t.edit()
+        t.backups.touch()
+        await push(() => {
+          throw new Error('refused on the copy')
+        })
+      }),
+      /refused on the copy/,
+    )
+    assert.equal(t.runs().length, 2, 'no run is kept for it')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after the last backup')
+    // A change that ends with nothing pending schedules nothing.
+    await t.advance(120_000)
+    await t.backups.change(async () => undefined)
+    assert.equal(t.live().length, 0)
+  })
+
+  it('U13.20 a change that pushes while a retry is scheduled clears backup_due_at with the retry', async () => {
+    const t = await setup()
+    t.failing.push = true
+    await t.fire(t.live()[0]!)
+    assert.equal(t.runs().at(-1)!.status, 'failed')
+    assert.equal(t.live().length, 1)
+    assert.equal(dueAt(t.database), t.clock.now + 60_000)
+    t.failing.push = false
+    await t.backups.change(async (push) => {
+      await push(() => undefined)
+    })
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0, 'the retry is cancelled')
+    assert.equal(dueAt(t.database), undefined, 'the change held every edit')
+    await t.backups.stop()
+    const next = t.make()
+    next.start()
+    assert.equal(t.live().length, 0, 'the next start owes nothing')
+  })
+
+  it('U13.20 a pushed or unchanged backup whose scheduling write throws stays recorded as it ran, with no retry', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    const db = t.database.db
+    const prepare = db.prepare.bind(db)
+    let refuse: RegExp | undefined
+    db.prepare = ((sql: string) => {
+      if (refuse?.test(sql)) throw new Error('database is locked')
+      return prepare(sql)
+    }) as typeof db.prepare
+    // The push lands; clearing backup_due_at after it throws.
+    t.clock.now += 300_000
+    t.edit()
+    t.database.audit(localOperator, 'settings.set', 'x')
+    refuse = /DELETE FROM meta WHERE key='backup_due_at'/
+    await t.fire(t.live()[0]!)
+    // Nothing changed since: the remote check passes, and the same write throws.
+    await t.backups.backup()
+    assert.deepEqual(
+      t.runs().map((run) => run.status),
+      ['succeeded', 'succeeded', 'unchanged'],
+    )
+    assert.equal(t.live().length, 0, 'no retry')
+    assert(t.backups.status().backedUp)
+    assert.equal(
+      t.logged.filter((line) =>
+        line.startsWith(
+          'The next backup could not be scheduled: database is locked',
+        ),
+      ).length,
+      2,
+    )
+    // An edit made during a push is scheduled after it; when that write
+    // throws, nothing is left scheduled, so the next edit schedules again.
+    refuse = undefined
+    t.clock.now += 300_000
+    t.edit()
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+      refuse = /VALUES\('backup_due_at'/
+    }
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+    assert.equal(t.backups.status().nextAt, undefined)
+    refuse = undefined
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000)
+  })
+
+  it('U13.20 a backup that cannot start records no run but still retries, at the next wait in the sequence', async () => {
+    const t = await setup()
+    t.failing.push = true
+    await t.fire(t.live()[0]!)
+    assert.equal(t.live()[0]!.ms, 60_000)
+    const runs = t.runs().length
+    const scratch = path.join(t.dir, 'master', 'scratch')
+    chmodSync(scratch, 0o755)
+    await t.advance(60_000)
+    assert.equal(t.runs().length, runs, 'no run was recorded')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000)
+    assert.equal(t.backups.status().nextAt, t.live()[0]!.at)
+    assert.equal(dueAt(t.database), t.live()[0]!.at)
+    assert.match(
+      t.logged.at(-1)!,
+      /^The scheduled backup did not run: State directories require private ownership/,
+    )
+    // An edit made meanwhile joins that retry, which pushes it.
+    t.edit()
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    chmodSync(scratch, 0o700)
+    t.failing.push = false
+    await t.advance(120_000)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+    assert.equal(dueAt(t.database), undefined)
+  })
+
+  it('U13.20 a backup that cannot start, whose retry cannot be written either, surfaces its own error and still retries', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    const db = t.database.db
+    const prepare = db.prepare.bind(db)
+    let refuse = true
+    db.prepare = ((sql: string) => {
+      if (refuse && sql.startsWith('INSERT INTO backup_runs'))
+        throw new Error('database or disk is full')
+      if (refuse && sql.includes("VALUES('backup_due_at'"))
+        throw new Error('database is locked')
+      return prepare(sql)
+    }) as typeof db.prepare
+    const runs = t.runs().length
+    await assert.rejects(
+      t.backups.backup(),
+      /^Error: database or disk is full$/,
+    )
+    assert.equal(t.runs().length, runs, 'no run was recorded')
+    assert.match(
+      t.logged.at(-1)!,
+      /^The next backup could not be scheduled: database is locked/,
+    )
+    assert.equal(t.live().length, 1, 'the retry is held in memory')
+    assert.equal(t.live()[0]!.ms, 60_000)
+    assert.equal(t.backups.status().nextAt, t.live()[0]!.at)
+    // The retry runs once the database is back.
+    refuse = false
+    t.edit()
+    await t.advance(60_000)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+  })
+
+  it('U13.20 stop() clears the timers and resolves with a retry scheduled; after it nothing schedules, and nothing is an unhandled rejection', async () => {
+    const t = await setup()
+    t.failing.push = true
+    await t.fire(t.live()[0]!)
+    const retry = t.live()[0]!
+    assert.equal(retry.ms, 60_000)
+    const unhandled: unknown[] = []
+    const spy = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', spy)
+    try {
+      await t.backups.stop()
+      assert(retry.cleared)
+      assert.equal(t.backups.status().nextAt, undefined)
+      t.failing.push = false
+      t.database.db.prepare("DELETE FROM meta WHERE key='backup_due_at'").run()
+      // Backups are configured and the last backup is old: an edit would start one at once.
+      t.clock.now += 600_000
+      const count = t.timers.length
+      t.edit()
+      t.backups.touch()
+      t.database.audit(localOperator, 'settings.set', 'x')
+      t.backups.start()
+      assert.equal(t.timers.length, count)
+      assert.equal(dueAt(t.database), undefined)
+      // A backup refused because the master is stopping schedules no retry.
+      await assert.rejects(t.backups.backup(), /the master is stopping/)
+      // The cleared retry's callback, had it fired, refuses quietly.
+      retry.fn()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(t.timers.length, count)
+      assert.equal(dueAt(t.database), undefined)
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(t.logged, [])
+    } finally {
+      process.off('unhandledRejection', spy)
+    }
+  })
+})
+
 describe('Backups on a running master', function () {
   this.timeout(180_000)
   let c: Cluster
@@ -1637,5 +2600,30 @@ describe('Backups on a running master', function () {
     } finally {
       await next.close()
     }
+  })
+
+  it('U13.19 a PUT of the Backups page’s body keeps the stored debounceSeconds', async () => {
+    const setting = (): Json => c.master.master!.settings.value('backup')
+    const branch = setting().branch as string
+    const set = await c.api('PUT', '/api/v2/settings/backup', {
+      repository: bare,
+      branch,
+      debounceSeconds: 30,
+    })
+    assert.equal(set.status, 200, set.text)
+    assert.equal(setting().debounceSeconds, 30)
+    const refused = await c.api('PUT', '/api/v2/settings/backup', {
+      repository: bare,
+      branch,
+      debounceSeconds: 4000,
+    })
+    assert.equal(refused.status, 400, refused.text)
+    // The Backups page sends only the repository and the branch.
+    const page = await c.api('PUT', '/api/v2/settings/backup', {
+      repository: bare,
+      branch,
+    })
+    assert.equal(page.status, 200, page.text)
+    assert.equal(setting().debounceSeconds, 30)
   })
 })
