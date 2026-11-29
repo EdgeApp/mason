@@ -867,20 +867,31 @@ export class Backups {
     if (this.stopping) throw new BackupFailed('the master is stopping')
     const setting = this.options.setting()
     if (setting == null) throw new Error('Backups are not configured')
+    let work: string | undefined
+    let id: number
+    try {
+      privateDirectory(this.options.scratch)
+      work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
+      id = Number(
+        this.db
+          .prepare(
+            "INSERT INTO backup_runs(started_at,status) VALUES(?,'running')",
+          )
+          .run(this.now()).lastInsertRowid,
+      )
+    } catch (error) {
+      // No run could be recorded (a full scratch disk, a locked database):
+      // a plain backup still retries as a failed one does, and the edits it
+      // would have held join the retry.
+      if (work != null) rmSync(work, { recursive: true, force: true })
+      if (mutate == null) this.settled(true, true)
+      throw error
+    }
     if (mutate == null) {
       // Its snapshot holds every edit made so far.
       this.pending = false
       this.cancel()
     }
-    privateDirectory(this.options.scratch)
-    const work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
-    const id = Number(
-      this.db
-        .prepare(
-          "INSERT INTO backup_runs(started_at,status) VALUES(?,'running')",
-        )
-        .run(this.now()).lastInsertRowid,
-    )
     let attempts = 0
     let failure: Error | undefined
     let plain: Buffer | undefined

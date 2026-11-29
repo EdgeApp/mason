@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -1858,6 +1859,36 @@ describe('Backups after settings edits, and retries of failed backups', function
       t.runs().map((run) => run.status),
       ['succeeded', 'succeeded'],
     )
+  })
+
+  it('U13.20 a backup that cannot start records no run but still retries, at the next wait in the sequence', async () => {
+    const t = await setup()
+    t.failing.push = true
+    await t.fire(t.live()[0]!)
+    assert.equal(t.live()[0]!.ms, 60_000)
+    const runs = t.runs().length
+    const scratch = path.join(t.dir, 'master', 'scratch')
+    chmodSync(scratch, 0o755)
+    await t.advance(60_000)
+    assert.equal(t.runs().length, runs, 'no run was recorded')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000)
+    assert.equal(t.backups.status().nextAt, t.live()[0]!.at)
+    assert.equal(dueAt(t.database), t.live()[0]!.at)
+    assert.match(
+      t.logged.at(-1)!,
+      /^The scheduled backup did not run: State directories require private ownership/,
+    )
+    // An edit made meanwhile joins that retry, which pushes it.
+    t.edit()
+    t.backups.touch()
+    assert.equal(t.live().length, 1)
+    chmodSync(scratch, 0o700)
+    t.failing.push = false
+    await t.advance(120_000)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+    assert.equal(dueAt(t.database), undefined)
   })
 
   it('U13.20 stop() clears the timers and resolves with a retry scheduled; after it nothing schedules, and nothing is an unhandled rejection', async () => {
