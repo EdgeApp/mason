@@ -28,6 +28,7 @@ func TestWebPush(t *testing.T) {
 			return s
 		},
 	})
+	f.gap = 0
 	base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	var elapsed atomic.Int64
 	now := func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
@@ -88,6 +89,59 @@ func TestWebPush(t *testing.T) {
 	case body := <-client:
 		t.Fatalf("duplicate local update: %s", body)
 	default:
+	}
+	f.remove <- client
+	cancel()
+	<-f.done
+}
+
+// A burst of polls and device events while a scan runs, or within the gap
+// after one started, is answered by one more scan, not one each.
+func TestWebPushCoalescesScans(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events := make(chan daemon.Event)
+	ticks := make(chan time.Time)
+	var scans atomic.Int32
+	release := make(chan struct{})
+	scanned := make(chan struct{}, 16)
+	f := newFeed(source{
+		scan: func(context.Context) inventory {
+			n := scans.Add(1)
+			if n == 1 {
+				<-release
+			}
+			scanned <- struct{}{}
+			return inventory{}
+		},
+		project: func(inventory) Snapshot { return project("self", "machine", nil, inventory{}) },
+	})
+	f.gap = 100 * time.Millisecond
+	go f.run(ctx, events, ticks, time.Now)
+	client := make(chan []byte, 1)
+	f.add <- client
+	for i := 0; i < 3; i++ {
+		events <- daemon.Event{Type: "device.booted"}
+		ticks <- time.Now()
+	}
+	close(release)
+	<-scanned
+	<-client
+	// The burst during the first scan waits out the gap, then scans once.
+	<-scanned
+	time.Sleep(3 * f.gap)
+	if n := scans.Load(); n != 2 {
+		t.Fatalf("%d scans for one burst, want 2", n)
+	}
+	// A later burst scans at once, and the rest of it once more afterwards.
+	for i := 0; i < 3; i++ {
+		events <- daemon.Event{Type: "device.stopped"}
+	}
+	<-scanned
+	<-scanned
+	time.Sleep(3 * f.gap)
+	if n := scans.Load(); n != 4 {
+		t.Fatalf("%d scans after a second burst, want 4", n)
 	}
 	f.remove <- client
 	cancel()
