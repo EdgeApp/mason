@@ -272,9 +272,9 @@ VERSION=0.1.0 ./npm/build-maestro-d-npm.sh --targets darwin/arm64  # just this o
 
 Output is `npm/dist-maestro-d/<VERSION>/*.tgz`; the script prints the
 `npm install` line to try them locally and the `npm publish` order
-(platform packages first). Pushing a `maestro-d-v<VERSION>` tag makes
-`.github/workflows/maestro-d.yml` do the same and attach the tarballs to a
-GitHub release, publishing to npm when the `NPM_TOKEN` secret is set.
+(platform packages first). The script is run by hand: no workflow builds
+or publishes the packages, and a `maestro-d-v<VERSION>` tag publishes
+nothing until Mason's release takes the engine over.
 
 ## Using a locally built binary
 
