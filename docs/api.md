@@ -2139,11 +2139,11 @@ Until the first account exists, the master's pages create it with these
 routes, gated by the six-digit setup code the master prints. They refuse
 forwarded requests.
 
-| Method and path           | What it does                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                |
-| `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201. |
-| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup. 202.                     |
+| Method and path           | What it does                                                                                                                                                                                       |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                                                                                         |
+| `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201.                                                                          |
+| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: `latest.enc`, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not

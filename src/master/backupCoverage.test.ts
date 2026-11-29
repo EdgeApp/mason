@@ -595,5 +595,74 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(head(), pushed)
       assert.equal(master.backups.status().lastUnchanged!.commit, pushed)
     })
+
+    it('U13.22f restoreBackup --date falls back to the newest earlier daily snapshot', async () => {
+      const master = c.master.master!
+      const db = master.database.db
+      const daily = (): string[] =>
+        execFileSync(
+          'git',
+          ['--git-dir', bare, 'ls-tree', '--name-only', 'backups', 'daily/'],
+          { encoding: 'utf8' },
+        )
+          .split('\n')
+          .filter((line) => line !== '')
+          .sort()
+      const earlier = daily()
+      const quiet = earlier.at(-1)!
+      // Three days later a change pushes the next daily snapshot.
+      clock += 3 * 24 * 3_600_000
+      const dayOf = (time: number): string =>
+        new Date(time).toISOString().slice(0, 10)
+      db.prepare(
+        "UPDATE accounts SET name='Dated-Restore-Marker' WHERE id=(SELECT MIN(id) FROM accounts)",
+      ).run()
+      const status = await master.backups.backup()
+      assert.equal(status.lastSuccess!.at, clock, JSON.stringify(status))
+      assert.deepEqual(daily(), [...earlier, `daily/${dayOf(clock)}.enc`])
+      const target = path.join(c.root, 'dated.sqlite')
+      const restore = async (
+        date: string,
+      ): Promise<{ source: string; marked: boolean }> => {
+        rmSync(target, { force: true })
+        const { source } = await restoreBackup({
+          repository: bare,
+          branch: 'backups',
+          key: master.backups.keyText(),
+          date,
+          target,
+          scratch: path.join(c.root, 'restore-scratch'),
+        })
+        const restored = new DatabaseSync(target)
+        try {
+          return {
+            source,
+            marked:
+              restored
+                .prepare(
+                  "SELECT 1 FROM accounts WHERE name='Dated-Restore-Marker'",
+                )
+                .get() != null,
+          }
+        } finally {
+          restored.close()
+        }
+      }
+      // The day before the change has no file: the quiet days' snapshot holds it.
+      assert.deepEqual(await restore(dayOf(clock - 24 * 3_600_000)), {
+        source: quiet,
+        marked: false,
+      })
+      assert.deepEqual(await restore(dayOf(clock)), {
+        source: `daily/${dayOf(clock)}.enc`,
+        marked: true,
+      })
+      const first = earlier[0]!.slice('daily/'.length, 'daily/'.length + 10)
+      const before = dayOf(Date.parse(first) - 24 * 3_600_000)
+      await assert.rejects(
+        restore(before),
+        new RegExp(`No backup on or before ${before}`),
+      )
+    })
   })
 })

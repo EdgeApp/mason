@@ -255,6 +255,14 @@ export function contentDigest(file: string, key: Buffer): string {
   return hmac.digest('hex')
 }
 
+/** The `YYYY-MM-DD.enc` files of a `daily/` directory, oldest first. */
+function dailyFiles(daily: string): string[] {
+  if (!existsSync(daily)) return []
+  return readdirSync(daily)
+    .filter((name) => /^\d{4}-\d{2}-\d{2}\.enc$/.test(name))
+    .sort()
+}
+
 const dayOf = (time: number): string =>
   new Date(time).toISOString().slice(0, 10)
 const monthOf = (time: number): string =>
@@ -955,10 +963,11 @@ export class Backups {
     const today = dayOf(this.now())
     writeFileSync(path.join(repo, 'latest.enc'), sealed)
     writeFileSync(path.join(daily, `${today}.enc`), sealed)
+    // Keep 30 days back from today's file, and the newest file before
+    // them: it holds the contents for the quiet days the window starts with.
     const oldest = dayOf(this.now() - DAILY_DAYS * DAY)
-    for (const name of readdirSync(daily))
-      if (/^\d{4}-\d{2}-\d{2}\.enc$/.test(name) && name.slice(0, 10) < oldest)
-        rmSync(path.join(daily, name))
+    const older = dailyFiles(daily).filter((name) => name.slice(0, 10) < oldest)
+    for (const name of older.slice(0, -1)) rmSync(path.join(daily, name))
     await g('add', '-A', '.')
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
     const tree = (await g('write-tree')).trim()
@@ -980,8 +989,9 @@ export class Backups {
 
 /**
  * Rebuilds a master database from its backup: clones the branch, opens
- * `latest.enc` or the dated daily snapshot with the key, checks the
- * database, and writes it to `target`.
+ * `latest.enc` or, with a date, the newest daily snapshot on or before it
+ * with the key, checks the database, and writes it to `target`. `source`
+ * names the file it opened.
  */
 export async function restoreBackup(options: {
   repository: string
@@ -992,7 +1002,11 @@ export async function restoreBackup(options: {
   scratch: string
   env?: NodeJS.ProcessEnv
   git?: Git
-}): Promise<{ file: string; tables: Record<string, number> }> {
+}): Promise<{
+  file: string
+  source: string
+  tables: Record<string, number>
+}> {
   const key = parseBackupKey(options.key)
   const repository = asRepository(options.repository)
   const branch = asBranch(options.branch ?? 'master')
@@ -1021,17 +1035,19 @@ export async function restoreBackup(options: {
       ],
       { cwd: work, env },
     )
-    const name =
-      options.date == null
-        ? 'latest.enc'
-        : path.join('daily', `${options.date}.enc`)
-    const sealedFile = path.join(work, 'repo', name)
+    let source = 'latest.enc'
+    if (options.date != null) {
+      // A day with no change has no file: the newest earlier one holds it.
+      const date = options.date
+      const day = dailyFiles(path.join(work, 'repo', 'daily'))
+        .filter((name) => name.slice(0, 10) <= date)
+        .at(-1)
+      if (day == null) throw new Error(`No backup on or before ${date}`)
+      source = `daily/${day}`
+    }
+    const sealedFile = path.join(work, 'repo', source)
     if (!existsSync(sealedFile))
-      throw new Error(
-        options.date == null
-          ? 'The backup branch has no latest.enc'
-          : `No backup from ${options.date}`,
-      )
+      throw new Error('The backup branch has no latest.enc')
     const plain = open(key, readFileSync(sealedFile))
     const restored = path.join(work, 'restored.sqlite')
     writeFileSync(restored, plain, { mode: 0o600 })
@@ -1067,7 +1083,7 @@ export async function restoreBackup(options: {
       db.close()
     }
     renameSync(restored, options.target)
-    return { file: options.target, tables }
+    return { file: options.target, source, tables }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
