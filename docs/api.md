@@ -1429,9 +1429,28 @@ Once backups are configured, an administrator also gets `backupKey` (the key
 that opens the snapshots) and `keyConfirmed`. `confirm` answers
 `{ "keyConfirmed": true }`; 400 when backups are not configured or the caller
 has no account (a key with no creator). `GET /api/v2/backups` and
-`POST /api/v2/backups` answer the status (`configured`, `backedUp`,
-`lastSuccess`, `lastFailure`); `POST` waits for the push, and is 400 when
-backups are not configured.
+`POST /api/v2/backups` answer the status; `POST` waits for the backup, and is
+400 when backups are not configured. The status fields:
+
+| Field           | What it says                                                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `configured`    | Whether the `backup` setting is saved.                                                                                                  |
+| `backedUp`      | Whether the latest backup pushed, or found nothing changed since the last push and the branch still ending at it.                       |
+| `lastSuccess`   | The last push: `at`, `commit`, `kind` (`commit`, or `orphan` for the first backup of a month) and `auth` (`deployKey` or `github`).     |
+| `lastUnchanged` | The newest backup that found nothing changed: `at`, and `commit`, the branch's head it saw. Present only when newer than `lastSuccess`. |
+| `nextAt`        | When the next scheduled backup runs, while one is scheduled.                                                                            |
+| `lastFailure`   | The newest failed backup: `at` and `error`, git's reason.                                                                               |
+
+Before a backup seals anything it takes a keyed digest of the snapshot's rows
+(HMAC-SHA-256 under a key derived from the backup key; the backup runs
+themselves, columns that only record when something was last looked at,
+such as a node's last connection, and what a worker reports of itself are
+left out). A backup whose digest matches the last push's pushes nothing: it
+checks with `git ls-remote`, through the same deploy key or GitHub connection
+a push uses, that the branch still ends at that push, and is recorded as
+unchanged. A revoked key or a removed repository therefore still fails the
+backup, and a branch that was deleted or moved is pushed again. A backup that carries a project secret
+change always pushes.
 
 ## 12. Settings
 

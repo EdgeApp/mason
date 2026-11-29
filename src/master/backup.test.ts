@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -7,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -21,6 +23,8 @@ import {
   backupArea,
   BackupFailed,
   Backups,
+  contentDigest,
+  DIGEST_LEAVES_OUT,
   formatBackupKey,
   gitMinutes,
   open,
@@ -32,6 +36,7 @@ import {
 } from './backup.js'
 import { MasterDatabase } from './database.js'
 import { localOperator } from './roles.js'
+import { migrateMaster } from './schema.js'
 import { Settings } from './settings.js'
 
 // API responses are read field by field in assertions.
@@ -104,6 +109,13 @@ describe('Encrypted git backups', function () {
     git(out, 'clone', '-q', '--branch', 'backups', bare, 'repo')
     return path.join(out, 'repo')
   }
+  /** Changes a row, so the next backup has something to push. */
+  let edits = 0
+  const edit = (): void => {
+    database.db
+      .prepare("UPDATE accounts SET email=? WHERE username='ann'")
+      .run(`ann${++edits}@example.test`)
+  }
 
   it('U13.7/U13.10 is not backed up until configured; the setting makes a deploy key and a backup key', async () => {
     assert.equal(backups.notice(), 'This master is not backed up')
@@ -164,6 +176,7 @@ describe('Encrypted git backups', function () {
     // No plaintext stays behind.
     assert.deepEqual(readdirSync(path.join(dir, 'master', 'scratch')), [])
     clock += DAY
+    edit()
     const second = await backups.backup()
     assert.equal(second.lastSuccess!.kind, 'commit')
     repo = clone()
@@ -174,6 +187,7 @@ describe('Encrypted git backups', function () {
     ])
     // A month later: one orphan commit, and daily files older than 30 days go.
     clock = Date.UTC(2026, 10, 5, 12)
+    edit()
     const third = await backups.backup()
     assert.equal(third.lastSuccess!.kind, 'orphan')
     repo = clone()
@@ -196,6 +210,7 @@ describe('Encrypted git backups', function () {
       'Not a backup',
     )
     git(repo, 'push', '-q', 'origin', 'backups')
+    edit()
     const refused = await backups.backup()
     assert.equal(refused.backedUp, false)
     assert.match(refused.lastFailure!.error, /did not write/)
@@ -333,6 +348,136 @@ describe('Encrypted git backups', function () {
     )
     assert(!existsSync(path.join(configured, PENDING_RESTORE)))
     assert.match(lines.join('\n'), /already set up/)
+  })
+})
+
+describe('The content digest of a snapshot', function () {
+  this.timeout(60_000)
+
+  it('U13.16 follows every row that a restore brings back, and nothing else', () => {
+    const dir = root('digest-')
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(dir, 'master.sqlite')),
+      () => 0,
+    )
+    database.db.exec(`
+      INSERT INTO accounts(id,name,username,password,role,created_at) VALUES(1,'Ann','ann','{}','admin',0);
+      INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(1,'app','App','https://github.com/a/b.git','pipeline',60,0);
+      INSERT INTO automatic_branches(project_id,branch,last_checked,observed_commit) VALUES(1,'master',1,'abc');
+      INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen) VALUES('fp','pk','ch','worker','127.0.0.1',1,'w1',0,1);
+      INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp','{"freeDisk":1}',NULL,1);`)
+    database.change('project', 'app')
+    const key = randomBytes(32)
+    let copies = 0
+    const copy = (change?: string): string => {
+      const file = path.join(dir, `copy-${copies++}.sqlite`)
+      database.db.prepare('VACUUM INTO ?').run(file)
+      if (change != null) {
+        const db = new DatabaseSync(file)
+        try {
+          db.exec(change)
+        } finally {
+          db.close()
+        }
+      }
+      return file
+    }
+    const digest = (change?: string): string => contentDigest(copy(change), key)
+    const base = digest()
+    assert.match(base, /^[0-9a-f]{64}$/)
+    assert.equal(digest(), base)
+    for (const [what, change] of [
+      ['a configuration row', "UPDATE accounts SET name='Anne'"],
+      [
+        'a history row',
+        "INSERT INTO audit(actor,action,target,at,via) VALUES(NULL,'x','y',1,'test')",
+      ],
+      ['sqlite_sequence', 'UPDATE sqlite_sequence SET seq=seq+1'],
+      ['another meta row', "INSERT INTO meta(key,value) VALUES('other','1')"],
+      [
+        'what a poll observed',
+        "UPDATE automatic_branches SET observed_commit='def'",
+      ],
+      ["a node's name", "UPDATE nodes SET name='w2'"],
+      ["a worker's quarantine", "UPDATE worker_inventory SET quarantine='x'"],
+      [
+        'a quarantined worker',
+        "INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp2','{}','x',2)",
+      ],
+    ])
+      assert.notEqual(digest(change), base, what)
+    for (const [what, change] of [
+      [
+        'a backup run',
+        "INSERT INTO backup_runs(started_at,status) VALUES(1,'running')",
+      ],
+      [
+        'backup_reminded_at',
+        "INSERT INTO meta(key,value) VALUES('backup_reminded_at','5')",
+      ],
+      [
+        'automatic_branches.last_checked',
+        'UPDATE automatic_branches SET last_checked=2',
+      ],
+      ['nodes.last_seen', 'UPDATE nodes SET last_seen=2'],
+      [
+        'worker_inventory.inventory and updated',
+        `UPDATE worker_inventory SET inventory='{"freeDisk":4097}',updated=2`,
+      ],
+      [
+        "a newly paired worker's first report",
+        "INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp2','{}',NULL,2)",
+      ],
+      ["a worker's report not yet made", 'DELETE FROM worker_inventory'],
+      [
+        'a session',
+        "INSERT INTO master_sessions(hash,account_id,permission_version,csrf,address,created_at,expires_at) VALUES('h',1,0,'c','a',0,1)",
+      ],
+      [
+        'a lockout',
+        "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,0)",
+      ],
+    ])
+      assert.equal(digest(change), base, what)
+    assert.deepEqual(DIGEST_LEAVES_OUT.columns, {
+      automatic_branches: ['last_checked'],
+      nodes: ['last_seen'],
+      worker_inventory: ['inventory', 'updated'],
+    })
+    // Another backup key, another digest.
+    assert.notEqual(contentDigest(copy(), randomBytes(32)), base)
+    // A table with no primary key is read in the order of its columns, so
+    // rows inserted in another order, or renumbered by VACUUM, digest alike.
+    const unordered = digest(
+      "CREATE TABLE loose(a TEXT, b INTEGER); INSERT INTO loose VALUES('x',1),('y',2),('z',3)",
+    )
+    assert.notEqual(unordered, base)
+    const reordered = copy(
+      "CREATE TABLE loose(a TEXT, b INTEGER); INSERT INTO loose VALUES('z',3),('x',1),('q',9),('y',2); DELETE FROM loose WHERE a='q'",
+    )
+    const vacuumed = path.join(dir, 'vacuumed.sqlite')
+    const db = new DatabaseSync(reordered)
+    db.prepare('VACUUM INTO ?').run(vacuumed)
+    db.close()
+    assert.equal(contentDigest(reordered, key), unordered)
+    assert.equal(contentDigest(vacuumed, key), unordered)
+    // Integers are read whole: 2^53 and 2^53 + 1 differ.
+    assert.notEqual(
+      digest(
+        'CREATE TABLE big(n INTEGER); INSERT INTO big VALUES(9007199254740992)',
+      ),
+      digest(
+        'CREATE TABLE big(n INTEGER); INSERT INTO big VALUES(9007199254740993)',
+      ),
+    )
+    // Each type is told apart: text, a blob, a real and a null of the same bytes.
+    const typed = new Set(
+      ["'1'", "X'31'", '1.0', '1', 'NULL'].map((value) =>
+        digest(`CREATE TABLE typed(v); INSERT INTO typed VALUES(${value})`),
+      ),
+    )
+    assert.equal(typed.size, 5)
+    database.db.close()
   })
 })
 
@@ -851,6 +996,276 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
       /^Mason backup /,
     )
   })
+
+  const head = (bare: string): string =>
+    git(path.dirname(bare), '--git-dir', bare, 'rev-parse', 'backups').trim()
+  const commits = (bare: string): number =>
+    Number(
+      git(
+        path.dirname(bare),
+        '--git-dir',
+        bare,
+        'rev-list',
+        '--count',
+        'backups',
+      ).trim(),
+    )
+  const lastRun = (database: MasterDatabase): Json => ({
+    ...database.db
+      .prepare(
+        'SELECT status,commit_sha,auth,error,content_digest FROM backup_runs ORDER BY id DESC LIMIT 1',
+      )
+      .get(),
+  })
+
+  it('U13.17 a plain backup of unchanged contents records unchanged, pushes nothing and checks the remote', async () => {
+    const t = await setup()
+    const first = await t.backups.backup()
+    assert.equal(first.lastSuccess!.kind, 'orphan')
+    const pushed = head(t.bare)
+    assert.match(lastRun(t.database).content_digest, /^[0-9a-f]{64}$/)
+    assert.match(t.backups.summary()!, /^last pushed \S+Z \([0-9a-f]{8}\)$/)
+    t.calls.length = 0
+    const second = await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'unchanged')
+    assert.equal(lastRun(t.database).commit_sha, pushed)
+    assert.equal(lastRun(t.database).auth, 'deployKey')
+    assert.equal(commits(t.bare), 1)
+    // It asked the remote for the branch's head, and fetched and pushed nothing.
+    assert.deepEqual(
+      t.calls.filter((call) => call.startsWith('key:')),
+      ['key:ls-remote'],
+    )
+    assert.equal(second.backedUp, true)
+    assert.equal(second.lastSuccess!.commit, pushed)
+    assert.equal(second.lastUnchanged!.commit, pushed)
+    assert(second.lastUnchanged!.at >= second.lastSuccess!.at)
+    assert.equal(second.nextAt, undefined)
+    assert.equal(t.backups.notice(), undefined)
+    assert.match(
+      t.backups.summary()!,
+      new RegExp(
+        `^unchanged as of \\S+Z, last pushed \\S+Z \\(${pushed.slice(0, 8)}\\)$`,
+      ),
+    )
+    // A changed row pushes again, and the status is the push's.
+    t.database.db.prepare("INSERT INTO meta(key,value) VALUES('x','1')").run()
+    const third = await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    assert.equal(commits(t.bare), 2)
+    assert.equal(third.lastUnchanged, undefined)
+    assert.equal(third.lastSuccess!.commit, head(t.bare))
+    // A digest that fails counts as changed, and pushes.
+    const options = (t.backups as unknown as { options: Json }).options
+    options.digest = (): string => {
+      throw new Error('cannot read the snapshot')
+    }
+    await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    assert.equal(lastRun(t.database).content_digest, null)
+    assert.equal(commits(t.bare), 3)
+    delete options.digest
+    // With no digest to compare against, the next plain backup pushes too.
+    await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    assert.equal(commits(t.bare), 4)
+    // A change always pushes, even when it changes nothing.
+    await t.backups.change(async (push) => {
+      await push(() => undefined)
+    })
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    assert.equal(commits(t.bare), 5)
+    // Its digest is the one the next plain backup compares against.
+    await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'unchanged')
+    assert.equal(commits(t.bare), 5)
+  })
+
+  it('U13.17 a branch that was deleted or moved is pushed again; a foreign commit is refused', async () => {
+    const t = await setup()
+    await t.backups.backup()
+    const first = head(t.bare)
+    t.database.db.prepare("INSERT INTO meta(key,value) VALUES('x','1')").run()
+    await t.backups.backup()
+    const second = head(t.bare)
+    // The branch moved back to an earlier commit the master wrote.
+    git(t.dir, '--git-dir', t.bare, 'update-ref', 'refs/heads/backups', first)
+    await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    const third = head(t.bare)
+    assert.notEqual(third, second)
+    assert.equal(
+      git(t.dir, '--git-dir', t.bare, 'rev-parse', 'backups^').trim(),
+      first,
+    )
+    // The branch deleted: written again, as a new orphan.
+    git(t.dir, '--git-dir', t.bare, 'update-ref', '-d', 'refs/heads/backups')
+    const status = await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'succeeded')
+    assert.equal(status.lastSuccess!.kind, 'orphan')
+    assert.equal(commits(t.bare), 1)
+    // A commit the master did not write.
+    const repo = t.clone()
+    writeFileSync(path.join(repo, 'note.txt'), 'someone else')
+    git(repo, 'add', '.')
+    git(
+      repo,
+      '-c',
+      'user.name=Someone',
+      '-c',
+      'user.email=someone@example.test',
+      'commit',
+      '-qm',
+      'Not a backup',
+    )
+    git(repo, 'push', '-q', 'origin', 'backups')
+    const refused = await t.backups.backup()
+    assert.equal(refused.backedUp, false)
+    assert.match(refused.lastFailure!.error, /did not write/)
+    assert.equal(lastRun(t.database).status, 'failed')
+  })
+
+  it('U13.17 the remote check falls back to the GitHub connection, and a failed check is a failed backup', async () => {
+    const t = await setup({
+      repository: () => 'git@github.com:EdgeApp/backup-test.git',
+      rule: (args) =>
+        args.includes('git@github.com:EdgeApp/backup-test.git')
+          ? refusal()
+          : undefined,
+    })
+    assert.equal((await t.backups.backup()).lastSuccess!.auth, 'github')
+    t.calls.length = 0
+    const status = await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'unchanged')
+    assert.equal(lastRun(t.database).auth, 'github')
+    assert.equal(status.backedUp, true)
+    assert.deepEqual(
+      t.calls.filter((call) => /ls-remote|fetch|push/.test(call)),
+      ['key:ls-remote', 'github:ls-remote'],
+    )
+    // The remote cannot be reached: the run fails with git's reason, after its attempts.
+    let down = true
+    const broken = await setup({
+      rule: (args) =>
+        down && args.includes('ls-remote')
+          ? Object.assign(new Error('Command failed: git ls-remote'), {
+              stderr:
+                'ssh: Could not resolve host: backups.example.test\nfatal: Could not read from remote repository.\n',
+            })
+          : undefined,
+    })
+    down = false
+    await broken.backups.backup()
+    down = true
+    broken.calls.length = 0
+    const failed = await broken.backups.backup()
+    assert.equal(failed.backedUp, false)
+    assert.equal(lastRun(broken.database).status, 'failed')
+    assert.match(failed.lastFailure!.error, /Command failed: git ls-remote/)
+    assert.match(
+      broken.backups.notice()!,
+      /^The last backup failed: Command failed: git ls-remote/,
+    )
+    assert.match(
+      broken.backups.summary()!,
+      /^failed \S+Z: Command failed: git ls-remote/,
+    )
+    assert.deepEqual(broken.calls, ['key:ls-remote', 'key:ls-remote'])
+    // Reachable again: unchanged since the last push, and backed up.
+    down = false
+    assert.equal((await broken.backups.backup()).backedUp, true)
+    assert.equal(lastRun(broken.database).status, 'unchanged')
+    assert.equal(broken.backups.notice(), undefined)
+  })
+
+  it('U13.17 a long quiet stretch never prunes the last push away', async () => {
+    const t = await setup()
+    // The digest is not what this case is about: keep it cheap.
+    const options = (t.backups as unknown as { options: Json }).options
+    options.digest = (): string => 'quiet'
+    await t.backups.backup()
+    const pushed = head(t.bare)
+    await t.backups.backup()
+    for (let run = 0; run < 150; run++) await t.backups.backup()
+    const rows = t.database.db
+      .prepare('SELECT status,commit_sha FROM backup_runs ORDER BY id')
+      .all() as Json[]
+    assert.equal(rows.length, 101)
+    assert.equal(rows[0].status, 'succeeded')
+    assert.equal(rows[0].commit_sha, pushed)
+    assert(rows.slice(1).every((row: Json) => row.status === 'unchanged'))
+    const status = await t.backups.backup()
+    assert.equal(lastRun(t.database).status, 'unchanged')
+    assert.equal(status.lastSuccess!.commit, pushed)
+    assert.equal(commits(t.bare), 1)
+  })
+
+  it('U13.17 migration 36 keeps every backup run and its id, with no digest', () => {
+    const dir = root('backup-migration-')
+    const db = new DatabaseSync(path.join(dir, 'master.sqlite'))
+    migrateMaster(db)
+    // The schema-35 table, as a master before this migration has it.
+    db.exec(`
+      DROP TABLE backup_runs;
+      CREATE TABLE backup_runs (
+        id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+        status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')),
+        kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+        commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1
+      ) STRICT;
+      ALTER TABLE backup_runs ADD COLUMN auth TEXT;
+      INSERT INTO backup_runs VALUES(7,1,2,'succeeded','orphan','aaa',NULL,1,'deployKey');
+      INSERT INTO backup_runs VALUES(9,3,4,'failed','commit',NULL,'down',2,NULL);
+      UPDATE meta SET value='35' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert.deepEqual(
+      db
+        .prepare('SELECT * FROM backup_runs ORDER BY id')
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        {
+          id: 7,
+          started_at: 1,
+          finished_at: 2,
+          status: 'succeeded',
+          kind: 'orphan',
+          commit_sha: 'aaa',
+          error: null,
+          attempts: 1,
+          auth: 'deployKey',
+          content_digest: null,
+        },
+        {
+          id: 9,
+          started_at: 3,
+          finished_at: 4,
+          status: 'failed',
+          kind: 'commit',
+          commit_sha: null,
+          error: 'down',
+          attempts: 2,
+          auth: null,
+          content_digest: null,
+        },
+      ],
+    )
+    db.prepare(
+      "INSERT INTO backup_runs(started_at,status) VALUES(5,'unchanged')",
+    ).run()
+    assert.equal(
+      (db.prepare('SELECT MAX(id) id FROM backup_runs').get() as Json).id,
+      10,
+    )
+    // Replaying the migration leaves the table as it is.
+    db.prepare("UPDATE meta SET value='35' WHERE key='master_schema'").run()
+    migrateMaster(db)
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) n FROM backup_runs').get() as Json).n,
+      3,
+    )
+    db.close()
+  })
 })
 
 describe('Backups on a running master', function () {
@@ -1011,6 +1426,47 @@ describe('Backups on a running master', function () {
       1,
     )
     assert.match(running.lines.join('\n'), /Stop the master/)
+  })
+
+  it('U13.17 mason backup after an unchanged run prints the last push, and after a failed remote check says why', async () => {
+    const master = c.master.master!
+    const last = (): Json => ({
+      ...master.database.db
+        .prepare(
+          'SELECT status,commit_sha FROM backup_runs ORDER BY id DESC LIMIT 1',
+        )
+        .get(),
+    })
+    const out = io()
+    assert.equal(await nodeMain(['backup', '--data', c.master.dir], out), 0)
+    assert.equal(last().status, 'unchanged')
+    const pushed = master.backups.status().lastSuccess!.commit
+    assert.equal(last().commit_sha, pushed)
+    assert.deepEqual(out.lines, [`Backed up: ${pushed}`])
+    // The repository is gone: the remote check fails, and says why.
+    renameSync(bare, `${bare}.away`)
+    try {
+      const failed = io()
+      assert.equal(
+        await nodeMain(['backup', '--data', c.master.dir], failed),
+        1,
+      )
+      assert.equal(last().status, 'failed')
+      assert.match(
+        failed.lines.join('\n'),
+        /^The backup failed: The deploy key was refused \(.*does not appear to be a git repository/,
+      )
+      assert.match(
+        master.notices().join('\n'),
+        /The last backup failed: The deploy key was refused/,
+      )
+    } finally {
+      renameSync(`${bare}.away`, bare)
+    }
+    const again = io()
+    assert.equal(await nodeMain(['backup', '--data', c.master.dir], again), 0)
+    assert.equal(last().status, 'unchanged')
+    assert.deepEqual(again.lines, [`Backed up: ${pushed}`])
   })
 
   it('U13.15 the running master offers the GitHub fallback only once a GitHub connection is saved', async () => {
