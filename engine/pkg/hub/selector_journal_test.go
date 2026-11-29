@@ -103,6 +103,85 @@ func TestKeyedSelectorJoinsAndReplays(t *testing.T) {
 		t.Fatalf("replays %d", replayed)
 	}
 }
+func selectorWaiters(m *Mesh, id string) int {
+	m.selectorMu.Lock()
+	defer m.selectorMu.Unlock()
+	if call := m.selectors[id]; call != nil {
+		return call.waiters
+	}
+	return -1
+}
+
+// The first caller's connection closing does not abort the acquisition a
+// retry is waiting on; it is cancelled only once every caller has gone.
+func TestKeyedSelectorOutlivesTheFirstCaller(t *testing.T) {
+	for _, joinerStays := range []bool{true, false} {
+		t.Run(map[bool]string{true: "joiner waits", false: "everyone leaves"}[joinerStays], func(t *testing.T) {
+			called := make(chan context.Context, 1)
+			finish := make(chan struct{})
+			mesh := New(Config{Name: "alpha", SelectorJournal: &testSelectorJournal{}})
+			h := mesh.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called <- r.Context()
+				select {
+				case <-finish:
+				case <-r.Context().Done():
+					return
+				}
+				mockSelectorGrant(w)
+			}), false)
+			firstCtx, dropFirst := context.WithCancel(context.Background())
+			deadline := time.Now().Add(time.Minute)
+			firstCtx, cancelDeadline := context.WithDeadline(firstCtx, deadline)
+			defer cancelDeadline()
+			firstDone := make(chan struct{})
+			go func() {
+				defer close(firstDone)
+				h.ServeHTTP(httptest.NewRecorder(), selectorRequest().WithContext(firstCtx))
+			}()
+			ownerCtx := <-called
+			if d, ok := ownerCtx.Deadline(); !ok || !d.Equal(deadline) {
+				t.Fatalf("owner deadline %v %v", d, ok)
+			}
+			joinCtx, dropJoiner := context.WithCancel(context.Background())
+			defer dropJoiner()
+			joined := httptest.NewRecorder()
+			joinerDone := make(chan struct{})
+			go func() {
+				defer close(joinerDone)
+				h.ServeHTTP(joined, selectorRequest().WithContext(joinCtx))
+			}()
+			for selectorWaiters(mesh, "selector-01") != 2 {
+				time.Sleep(time.Millisecond)
+			}
+			dropFirst()
+			for selectorWaiters(mesh, "selector-01") != 1 {
+				time.Sleep(time.Millisecond)
+			}
+			if ownerCtx.Err() != nil {
+				t.Fatal("the first caller's drop cancelled the acquisition")
+			}
+			if joinerStays {
+				close(finish)
+				<-joinerDone
+				if joined.Code != 200 || joined.Header().Get(daemon.HeaderReplayed) != "true" || !strings.Contains(joined.Body.String(), "one@alpha") {
+					t.Fatal(joined.Code, joined.Body.String())
+				}
+			} else {
+				dropJoiner()
+				<-joinerDone
+				select {
+				case <-ownerCtx.Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("the acquisition outlived every caller")
+				}
+			}
+			<-firstDone
+			if selectorWaiters(mesh, "selector-01") != -1 {
+				t.Fatal("call left registered")
+			}
+		})
+	}
+}
 func TestKeyedSelectorResumesExactAttempt(t *testing.T) {
 	j := &testSelectorJournal{}
 	pending := daemon.SelectorAttempt{RequestID: "selector-01", Owner: "alpha", Pass: "boot", AttemptID: "persisted-key", Path: "/v1/leases", ForwardedBody: json.RawMessage(`{"select":{"name":"saved","boot":true}}`), StartedAt: time.Now()}
