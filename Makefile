@@ -37,10 +37,17 @@ engine-lint: $(LINT_BIN)
 engine-test:
 	cd engine && go test -race -timeout 30m ./...
 
-# Coverage of the lines changed since the last maestro-d import, the latest
-# merge on the first-parent line. Fails below 90%.
+# Coverage of the lines changed since the last maestro-d import. Fails below
+# 90%. An import (git subtree add or pull) is the latest first-parent merge
+# whose engine/ tree is its second parent's tree; a pull request's merge is
+# not one.
+ENGINE_IMPORT = $$(git log --first-parent --merges --format=%H | while read -r c; do \
+	if [ "$$(git rev-parse -q --verify $$c:engine)" = "$$(git rev-parse $$c^2^{tree})" ]; then echo $$c; break; fi; done)
+
 engine-cover:
-	$(MAKE) -C engine cover-changed COVER_BASE=$$(git log -1 --first-parent --merges --format=%H)
+	@base=$(ENGINE_IMPORT); if [ -z "$$base" ]; then echo "engine-cover: no maestro-d import on the first-parent line" >&2; exit 1; fi; \
+	echo "engine-cover: changes since import $$base"; \
+	$(MAKE) -C engine cover-changed COVER_BASE=$$base
 
 # The release pipeline (binaries, archives, checksums) into dist/goreleaser.
 # --snapshot skips announcing, publishing and validation, and the release is
