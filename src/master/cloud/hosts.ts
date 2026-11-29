@@ -533,6 +533,7 @@ export class CloudHosts {
         now,
         now,
       )
+    this.options.master.edited()
     void this.reconcile(input.name).catch(() => undefined)
     return this.get(input.name)!
   }
@@ -578,6 +579,7 @@ export class CloudHosts {
         now,
         now,
       )
+    this.options.master.edited()
     void this.reconcile(input.name, 'worker').catch(() => undefined)
     return this.get(input.name, 'worker')!
   }
@@ -1071,6 +1073,7 @@ export class CloudHosts {
         ? {}
         : { space_owned: 0, space_key_id: null, space_secret: null }),
     })
+    this.options.master.edited()
     return reconcile ? await this.reconcile(name) : this.get(name)!
   }
 
@@ -1092,6 +1095,7 @@ export class CloudHosts {
         `Type the ${roleWord(role)}'s name, ${name}, to remove it`,
       )
     this.update(name, { state: 'removing' })
+    this.options.master.edited()
     const provider = this.provider(row.account)
     if (provider != null) {
       if (row.provider_id != null) await provider.destroy(row.provider_id)
@@ -1118,6 +1122,7 @@ export class CloudHosts {
       await this.options.hostSettings.set(undefined)
     this.firewallFor.delete(name)
     this.update(name, { state: 'removed' })
+    this.options.master.edited()
     this.log(`Removed ${roleWord(role)} ${name}`)
   }
 }

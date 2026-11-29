@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -11,6 +12,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
+import { nodeMain, type MainIO } from '../node/main.js'
 import {
   clientParameters,
   DEFAULT_PASSWORD_COSTS,
@@ -21,6 +23,7 @@ import { FakeCloud } from '../test/fakeCloud.js'
 import {
   contentDigest,
   DIGEST_LEAVES_OUT,
+  open,
   parseBackupKey,
   restoreBackup,
 } from './backup.js'
@@ -33,7 +36,7 @@ import { localOperator } from './roles.js'
  * change to it is backed up. A table that a settings write path writes is
  * Configuration.
  */
-/** What the settings write paths write, backed up by the hourly tick (project secrets: before they save). */
+/** Backed up within the debounce of the settings edit that writes them (project secrets: before they save). */
 const CONFIGURATION = [
   'accounts',
   'account_emails',
@@ -61,7 +64,7 @@ const CONFIGURATION = [
 /**
  * History and state no settings edit writes, backed up by the hourly tick.
  * `build_numbers` and `build_number_last` are mostly the numbers runs
- * issue; a seed writes them too.
+ * issue; a seed writes them too, and its audit row backs it up.
  */
 const HOURLY = [
   'account_devices',
@@ -254,6 +257,15 @@ describe('Backup coverage of the 1.x master schema', function () {
     let bare: string
     let clock = Date.now()
     const TEAM = 'ABCDE12345'
+    /** The master's backup timers, fired by hand on the fake clock. */
+    interface Timer {
+      fn: () => void
+      ms: number
+      at: number
+      cleared: boolean
+      fired: boolean
+    }
+    const timers: Timer[] = []
     before(async () => {
       const dir = root('coverage-cluster-')
       bare = path.join(dir, 'backup.git')
@@ -271,6 +283,22 @@ describe('Backup coverage of the 1.x master schema', function () {
         ],
         masterOptions: {
           now: () => clock,
+          backupTimers: {
+            set: (fn, ms): Timer => {
+              const timer = {
+                fn,
+                ms,
+                at: clock + ms,
+                cleared: false,
+                fired: false,
+              }
+              timers.push(timer)
+              return timer
+            },
+            clear: (handle): void => {
+              ;(handle as Timer).cleared = true
+            },
+          },
           cloudHosts: {
             provider: () => cloud,
             publicAddress: async () => '203.0.113.7',
@@ -680,6 +708,283 @@ describe('Backup coverage of the 1.x master schema', function () {
         restore(before),
         new RegExp(`No backup on or before ${before}`),
       )
+    })
+
+    const live = (): Timer[] =>
+      timers.filter((timer) => !timer.cleared && !timer.fired)
+    /** Fires a backup timer and waits for its backup. */
+    const fire = async (timer: Timer): Promise<void> => {
+      timer.fired = true
+      timer.fn()
+      await c.master.master!.backups.backup()
+    }
+    /** Moves the clock on by `ms`, firing each timer as its time comes; the times the backups started. */
+    const advance = async (ms: number): Promise<number[]> => {
+      const end = clock + ms
+      const started: number[] = []
+      for (;;) {
+        const next = live()
+          .filter((timer) => timer.at <= end)
+          .sort((a, b) => a.at - b.at)[0]
+        if (next == null) break
+        clock = Math.max(clock, next.at)
+        started.push(clock)
+        await fire(next)
+      }
+      clock = end
+      return started
+    }
+    const commits = (): number =>
+      Number(
+        execFileSync(
+          'git',
+          ['--git-dir', bare, 'rev-list', '--count', 'backups'],
+          { encoding: 'utf8' },
+        ).trim(),
+      )
+    /**
+     * Configures backups when no earlier case did (a case run on its own),
+     * then settles whatever is scheduled, so each case starts quiet.
+     */
+    const quiet = async (): Promise<void> => {
+      const master = c.master.master!
+      if (!master.backups.status().configured) {
+        await master.settings.set(localOperator, 'backup', {
+          repository: bare,
+          branch: 'backups',
+        })
+        // The save's new deploy key is untried, so it schedules nothing: a
+        // plain backup tries it and writes the branch, as the hourly one would.
+        await master.backups.backup()
+      }
+      for (const timer of live()) await fire(timer)
+      clock += 3_600_000
+    }
+    const secretIn = (name: string, from: DatabaseSync): boolean =>
+      from.prepare('SELECT 1 FROM project_secrets WHERE name=?').get(name) !=
+      null
+    /** The newest pushed snapshot, opened with the backup key. */
+    const pushedSnapshot = (): DatabaseSync => {
+      const file = path.join(c.root, `pushed-${Math.random()}.sqlite`)
+      writeFileSync(
+        file,
+        open(
+          parseBackupKey(c.master.master!.backups.keyText()),
+          execFileSync('git', [
+            '--git-dir',
+            bare,
+            'show',
+            'backups:latest.enc',
+          ]),
+        ),
+      )
+      return new DatabaseSync(file)
+    }
+
+    it('U13.22g a project-secret change pushes before it saves, and is refused with nothing saved when the push fails', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      const caller = { actor: localOperator, address: '127.0.0.1' }
+      const repo = c.repo('fixtures/secret-coverage')
+      repo.commit({ 'README.md': 'Secret coverage fixture' })
+      master.saveProject(localOperator, 'secret-coverage', {
+        repository: repo.url,
+      })
+      await quiet()
+      const pushes = commits()
+      await master.secrets.add(caller, 'secret-coverage', {
+        name: 'PUSHED_FIRST',
+        kind: 'value',
+        value: 'pushed-value',
+        configs: '',
+      })
+      assert.equal(commits(), pushes + 1)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      const pushed = pushedSnapshot()
+      try {
+        assert(secretIn('PUSHED_FIRST', pushed), 'the push carried it')
+      } finally {
+        pushed.close()
+      }
+      assert(secretIn('PUSHED_FIRST', db), 'then it saved')
+      // The repository is gone: the change is refused and nothing saved.
+      renameSync(bare, `${bare}.away`)
+      try {
+        await assert.rejects(
+          master.secrets.add(caller, 'secret-coverage', {
+            name: 'NEVER_SAVED',
+            kind: 'value',
+            value: 'never-saved',
+            configs: '',
+          }),
+          /^BackupRefused: Not saved: the backup could not be pushed \(|Not saved: the backup could not be pushed \(/,
+        )
+      } finally {
+        renameSync(`${bare}.away`, bare)
+      }
+      assert(!secretIn('NEVER_SAVED', db))
+      assert.equal(commits(), pushes + 1)
+      assert.equal(runs().at(-1)!.status, 'failed')
+      // The failure is retried a minute later, and the retry pushes.
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 60_000)
+      await advance(60_000)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(live().length, 0)
+    })
+
+    it('U13.22h a settings change backs up at once when the previous backup is two minutes old or more', async () => {
+      await quiet()
+      const master = c.master.master!
+      const pushes = commits()
+      clock += 120_000
+      await master.settings.set(localOperator, 'buildNumbers', {
+        countBase: 1,
+      })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      assert.equal(master.backups.status().nextAt, clock)
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.deepEqual(
+          JSON.parse(
+            (
+              snapshot
+                .prepare("SELECT value FROM settings WHERE area='buildNumbers'")
+                .get() as { value: string }
+            ).value,
+          ),
+          master.settings.value('buildNumbers'),
+        )
+      } finally {
+        snapshot.close()
+      }
+    })
+
+    it('U13.22i otherwise it backs up two minutes after the previous backup, and a stream of edits backs up every two minutes', async () => {
+      await quiet()
+      const master = c.master.master!
+      await master.backups.backup()
+      const previous = clock
+      clock += 30_000
+      master.people.createGroup(localOperator, { name: 'Debounced group' })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.at, previous + 120_000)
+      const scheduled = timers.length
+      clock += 20_000
+      master.keys.create(localOperator, { role: 'developer', name: 'joined' })
+      assert.equal(timers.length, scheduled, 'the second edit joined it')
+      const pushes = commits()
+      assert.deepEqual(await advance(70_000), [previous + 120_000])
+      assert.equal(commits(), pushes + 1)
+      // A stream of edits every 20 s for six minutes.
+      const started: number[] = []
+      for (let second = 0; second < 360; second += 20) {
+        started.push(...(await advance(20_000)))
+        await master.settings.set(localOperator, 'buildNumbers', {
+          countBase: 100 + second,
+        })
+      }
+      started.push(...(await advance(130_000)))
+      assert(started.length >= 3, String(started))
+      for (let i = 1; i < started.length; i++)
+        assert.equal(started[i]! - started[i - 1]!, 120_000)
+      assert.equal(live().length, 0, 'the last backup held the last edit')
+      assert.equal(
+        (master.settings.value('buildNumbers') as { countBase: number })
+          .countBase,
+        440,
+      )
+    })
+
+    it('U13.22j the hourly tick pushes only when the contents changed, and checks the remote with ls-remote when they did not', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      await master.backupTick()
+      // Run history, which no settings edit writes, changed: the tick pushes it.
+      db.prepare(
+        "INSERT INTO meta(key,value) VALUES('hourly-history',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      ).run(String(clock))
+      const pushes = commits()
+      clock += 3_600_000
+      await master.backupTick()
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      // Nothing changed: the tick pushes nothing, and asks the remote.
+      clock += 3_600_000
+      await master.backupTick()
+      assert.equal(runs().at(-1)!.status, 'unchanged')
+      assert.equal(runs().at(-1)!.commit_sha, head())
+      assert.equal(commits(), pushes + 1)
+      // A remote that went away fails the unchanged tick: it did ask.
+      renameSync(bare, `${bare}.away`)
+      try {
+        clock += 3_600_000
+        await master.backupTick()
+        assert.equal(runs().at(-1)!.status, 'failed')
+        assert.match(
+          master.backups.notice()!,
+          /^The last backup failed: .*backup\.git/,
+        )
+      } finally {
+        renameSync(`${bare}.away`, bare)
+      }
+    })
+
+    it('U13.22k an unchanged database records unchanged and pushes nothing, whichever trigger ran it', async () => {
+      await quiet()
+      const master = c.master.master!
+      await master.backups.backup()
+      assert.equal(runs().at(-1)!.status, 'unchanged')
+      const pushes = commits()
+      const unchanged = (trigger: string): void => {
+        assert.equal(runs().at(-1)!.status, 'unchanged', trigger)
+        assert.equal(commits(), pushes, trigger)
+      }
+      // An edit's timer, with nothing in it that a restore brings back.
+      clock += 600_000
+      master.database.edited()
+      await fire(live()[0]!)
+      unchanged('debounced')
+      // A retry, after a failure.
+      renameSync(bare, `${bare}.away`)
+      try {
+        await master.backups.backup()
+      } finally {
+        renameSync(`${bare}.away`, bare)
+      }
+      assert.equal(runs().at(-1)!.status, 'failed')
+      await advance(60_000)
+      unchanged('retry')
+      // The hourly tick.
+      clock += 3_600_000
+      await master.backupTick()
+      unchanged('hourly')
+      // mason backup.
+      const lines: string[] = []
+      const io: MainIO = {
+        out: (line) => lines.push(line),
+        err: (line) => lines.push(line),
+        system: (): never => {
+          throw new Error('unused')
+        },
+        stopped: async () => undefined,
+        program: () => [],
+      }
+      assert.equal(await nodeMain(['backup', '--data', c.master.dir], io), 0)
+      assert.deepEqual(lines, [`Backed up: ${head()}`])
+      unchanged('mason backup')
+      // POST /api/v2/backups.
+      const posted = await c.api('POST', '/api/v2/backups', {})
+      assert.equal(posted.status, 200, posted.text)
+      assert.equal(posted.json.lastUnchanged.commit, head())
+      unchanged('POST /api/v2/backups')
+      assert.equal(live().length, 0)
     })
   })
 })

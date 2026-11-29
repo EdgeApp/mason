@@ -21,6 +21,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { privateDirectory } from '../config.js'
+import { DEBOUNCE_SECONDS } from '../shared/api/backups.js'
 import { restoreIdentity } from './identity.js'
 import type { MasterDatabase } from './database.js'
 import { generateSshKey, githubRepositoryName, gitReason } from './github.js'
@@ -35,6 +36,52 @@ const DAY = 24 * 60 * 60 * 1000
 /** Daily snapshots older than this are deleted in the next commit. */
 export const DAILY_DAYS = 30
 const WEEK = 7 * DAY
+/** Minutes before each retry of a failed backup in a row; the last repeats. */
+export const RETRY_MINUTES: readonly number[] = [1, 2, 4, 8, 16, 30]
+
+/** Records `backup_due_at`, replacing what is stored. */
+const REPLACE_DUE =
+  "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+/**
+ * Records `backup_due_at` unless an earlier time is stored: an edit made
+ * while a backup runs, or while the master is stopped, is due no later than
+ * now, whatever debounce or retry was stored before it.
+ */
+export const EARLIER_DUE =
+  "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(excluded.value AS INTEGER) < CAST(meta.value AS INTEGER)"
+/**
+ * Records a deploy key and its repository, as `untriedPairing` writes them,
+ * in `backup_untried_key` until a backup succeeds with that setting: the key
+ * cannot be on the repository yet.
+ */
+const UNTRIED_KEY =
+  "INSERT INTO meta(key,value) VALUES('backup_untried_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+/**
+ * A setting's deploy key with the repository it backs up to: GitHub takes a
+ * deploy key on one repository only, so a key kept for a new repository is
+ * as untried as a new key.
+ */
+function untriedPairing(setting: BackupSetting): string | undefined {
+  return setting.deployKey == null
+    ? undefined
+    : `${setting.deployKey.publicKey}\n${setting.repository}`
+}
+
+/** How backups are scheduled: `setTimeout` by default; tests drive it with the master's fake clock. */
+export interface BackupTimers {
+  set(fn: () => void, ms: number): unknown
+  clear(handle: unknown): void
+}
+const realTimers: BackupTimers = {
+  set: (fn, ms) => {
+    const timer = setTimeout(fn, ms)
+    timer.unref()
+    return timer
+  },
+  clear: (handle) => {
+    clearTimeout(handle as NodeJS.Timeout)
+  },
+}
 
 /** The `backup` setting: where snapshots go and the deploy key that pushes them. */
 export interface BackupSetting extends SettingValue {
@@ -43,6 +90,8 @@ export interface BackupSetting extends SettingValue {
   /** `deployKey`: the master's generated SSH key; `github`: its GitHub connection. */
   auth: 'deployKey' | 'github'
   deployKey?: { privateKey: string; publicKey: string }
+  /** Seconds after the previous backup that a settings edit backs up; `DEBOUNCE_SECONDS` while unset. */
+  debounceSeconds?: number
 }
 
 /** A git URL: SSH, HTTPS or (for tests) a local path or `file://`. */
@@ -84,6 +133,18 @@ export const backupArea: SettingsArea = {
     const auth = value.auth ?? stored?.auth ?? 'deployKey'
     if (auth !== 'deployKey' && auth !== 'github')
       throw new Error('backup.auth is deployKey or github')
+    // A save that leaves it out (the Backups page sends only the repository and branch) keeps it.
+    const debounce = value.debounceSeconds ?? stored?.debounceSeconds
+    if (
+      debounce != null &&
+      (typeof debounce !== 'number' ||
+        !Number.isInteger(debounce) ||
+        debounce < 10 ||
+        debounce > 3600)
+    )
+      throw new Error(
+        'backup.debounceSeconds is a whole number of seconds from 10 to 3600',
+      )
     return {
       repository: asRepository(value.repository ?? stored?.repository),
       branch: asBranch(value.branch ?? stored?.branch ?? 'master'),
@@ -91,6 +152,7 @@ export const backupArea: SettingsArea = {
       ...(auth === 'deployKey'
         ? { deployKey: stored?.deployKey ?? generateSshKey() }
         : {}),
+      ...(debounce == null ? {} : { debounceSeconds: debounce }),
     } satisfies BackupSetting
   },
   secrets: [],
@@ -161,7 +223,10 @@ export const DIGEST_LEAVES_OUT: {
   // lockouts belong to the master that made them.
   tables: ['backup_runs', 'master_sessions', 'sign_in_failures'],
   rows: {
-    meta: { column: 'key', values: ['backup_reminded_at'] },
+    meta: {
+      column: 'key',
+      values: ['backup_reminded_at', 'backup_due_at', 'backup_untried_key'],
+    },
     // A worker that is not quarantined has nothing in its row but what it
     // reports, so its first report after pairing changes nothing; a
     // quarantine set or cleared does.
@@ -375,7 +440,7 @@ class MutationFailed extends Error {
 }
 
 /**
- * The hourly encrypted backup: a `VACUUM INTO` snapshot sealed with
+ * The encrypted backup: a `VACUUM INTO` snapshot sealed with
  * AES-256-GCM under the backup key, committed as `latest.enc` and
  * `daily/YYYY-MM-DD.enc` to the backup repository and pushed. The first
  * backup of each month replaces the branch with one orphan commit and
@@ -384,14 +449,29 @@ class MutationFailed extends Error {
  * pushes nothing: it checks with `git ls-remote` that the branch still ends
  * at that push and is recorded as `unchanged`. The plaintext never stays on
  * disk and the key never leaves the data directory.
+ *
+ * A settings edit calls `touch()`: it backs up at once when the previous
+ * backup is `debounceSeconds` old or more, and otherwise that long after
+ * the previous one, which later edits join. A failed backup is retried
+ * after `RETRY_MINUTES`. The master also backs up hourly.
  */
 export class Backups {
   /** Every backup and every change waits here for the one before it. */
   private queue: Promise<unknown> = Promise.resolve()
   /** A plain backup queued or running, which later `backup()` calls share. */
-  private shared: Promise<BackupStatus> | undefined
+  private shared: Promise<void> | undefined
   /** Set by `stop`: every backup from then on is refused. */
   private stopping = false
+  /** The next backup on a timer: a settings edit's, or the retry of a failed one. */
+  private scheduled: { handle: unknown; at: number; retry: boolean } | undefined
+  /** An edit made while a backup was queued or running, after its snapshot. */
+  private pending = false
+  /** Backups queued or running. */
+  private inFlight = 0
+  /** Failed backups in a row, which set the next retry's wait. */
+  private failures = 0
+  /** The deploy key and repository a save has just paired (`untriedPairing`), until that save's edit. */
+  private newPairing: string | undefined
   constructor(
     private readonly options: {
       master: MasterDatabase
@@ -414,8 +494,15 @@ export class Backups {
       attempts?: number
       /** The content digest; tests replace it. */
       digest?: (file: string, key: Buffer) => string
+      /** The timers scheduled backups wait on; `setTimeout` by default. */
+      timers?: BackupTimers
+      /** Where a scheduled backup that could not run is logged; the console by default. */
+      log?: (line: string) => void
     },
   ) {}
+  private get timers(): BackupTimers {
+    return this.options.timers ?? realTimers
+  }
   private get db(): MasterDatabase['db'] {
     return this.options.master.db
   }
@@ -519,6 +606,7 @@ export class Backups {
               commit: unchanged.commit_sha,
             },
           }),
+      ...(this.scheduled == null ? {} : { nextAt: this.scheduled.at }),
       ...(failure == null
         ? {}
         : { lastFailure: { at: failure.finished_at, error: failure.error } }),
@@ -578,9 +666,43 @@ export class Backups {
    */
   async stop(): Promise<void> {
     this.stopping = true
+    // A scheduled backup never holds a stopping master; the next start finds backup_due_at.
+    this.cancel()
+    this.pending = false
     for (let tail = this.queue; ; tail = this.queue) {
       await tail
       if (tail === this.queue) return
+    }
+  }
+
+  /**
+   * The `backup` settings area as the master registers it: a save that
+   * makes a deploy key, or keeps one for another repository, does not back
+   * up at once, and the backup key is made when backups are first
+   * configured.
+   */
+  area(): SettingsArea {
+    return {
+      ...backupArea,
+      validate: async (input, previous, context): Promise<SettingValue> => {
+        const value = (await backupArea.validate(
+          input,
+          previous,
+          context,
+        )) as BackupSetting
+        const pairing = untriedPairing(value)
+        const before = previous as BackupSetting | undefined
+        if (
+          pairing != null &&
+          pairing !== (before == null ? undefined : untriedPairing(before))
+        )
+          this.newPairing = pairing
+        return value
+      },
+      changed: (): void => {
+        this.newPairing = undefined
+        this.key()
+      },
     }
   }
 
@@ -593,13 +715,203 @@ export class Backups {
 
   /** Takes, encrypts, commits and pushes a backup; one at a time, after any change in progress. */
   async backup(): Promise<BackupStatus> {
-    this.shared ??= this.exclusive(async () => {
-      await this.once()
-      return this.status()
-    }).finally(() => {
-      this.shared = undefined
-    })
-    return await this.shared
+    if (this.shared == null) {
+      this.inFlight++
+      this.shared = this.exclusive(async () => {
+        await this.once()
+      }).finally(() => {
+        this.shared = undefined
+        this.inFlight--
+        // An edit made after its snapshot, even one made after it was recorded.
+        this.scheduling(() => {
+          this.schedulePending()
+        })
+      })
+    }
+    await this.shared
+    // Read after the run's end, so `nextAt` holds the edit it scheduled.
+    return this.status()
+  }
+
+  /**
+   * A settings edit was written: backs up at once when the previous backup
+   * finished `debounceSeconds` ago or more, or that long after it otherwise.
+   * An edit joins a backup already scheduled; one made while a backup is
+   * queued or running is scheduled from that run's end. The backup always
+   * starts on a timer, after the edit's transaction has committed, so no
+   * edit waits on git. The due time is kept in `meta` `backup_due_at` for
+   * a master that stops first.
+   *
+   * The save that makes a deploy key, or keeps it for another repository,
+   * records the pair as untried, in the save's transaction: the key cannot
+   * be on the repository yet, so a backup now
+   * would only fail. Until a backup succeeds with it (the hourly one,
+   * `POST /api/v2/backups`, or a change), edits do not back up, and the
+   * save cancels a debounce scheduled before it, with its `backup_due_at`;
+   * a retry already counting failures stays. An edit
+   * made while a backup is queued or running is marked all the same: when
+   * that run makes the key tried, it schedules the edit.
+   */
+  touch(): void {
+    const setting = this.options.setting()
+    if (setting == null) return
+    const pairing = untriedPairing(setting)
+    if (pairing != null && pairing === this.newPairing) {
+      this.newPairing = undefined
+      this.db.prepare(UNTRIED_KEY).run(pairing)
+      // A debounce set before the save would push with the untried key;
+      // the snapshot it owed waits with the other held edits. A retry
+      // already counting failures stays.
+      if (this.scheduled?.retry === false) {
+        this.db.prepare("DELETE FROM meta WHERE key='backup_due_at'").run()
+        this.cancel()
+      }
+      return
+    }
+    if (this.stopping) return
+    if (this.inFlight > 0) {
+      this.pending = true
+      this.due(this.now(), false)
+      return
+    }
+    if (this.scheduled != null || this.untried(setting)) return
+    this.schedule(this.debouncedAt(setting), false)
+  }
+
+  /**
+   * Schedules the backup a master that stopped first still owed: at its
+   * `backup_due_at`, or at once when that has passed; none while the deploy
+   * key is untried.
+   */
+  start(): void {
+    const setting = this.options.setting()
+    if (
+      this.stopping ||
+      this.scheduled != null ||
+      setting == null ||
+      this.untried(setting)
+    )
+      return
+    const row = this.db
+      .prepare("SELECT value FROM meta WHERE key='backup_due_at'")
+      .get() as { value: string } | undefined
+    if (row == null) return
+    const due = Number(row.value)
+    this.schedule(Number.isFinite(due) ? due : this.now(), false)
+  }
+
+  /**
+   * Whether a save paired the setting's deploy key with its repository and
+   * no backup has succeeded with that pair since.
+   */
+  private untried(setting: BackupSetting): boolean {
+    const pairing = untriedPairing(setting)
+    return (
+      pairing != null &&
+      this.db
+        .prepare(
+          "SELECT 1 FROM meta WHERE key='backup_untried_key' AND value=?",
+        )
+        .get(pairing) != null
+    )
+  }
+
+  /** When an edit made now backs up: `debounceSeconds` after the previous backup, or now. */
+  private debouncedAt(setting: BackupSetting): number {
+    const wait = (setting.debounceSeconds ?? DEBOUNCE_SECONDS) * 1000
+    const previous = this.db
+      .prepare(
+        "SELECT finished_at FROM backup_runs WHERE status IN ('succeeded','unchanged') ORDER BY id DESC LIMIT 1",
+      )
+      .get() as { finished_at: number } | undefined
+    const now = this.now()
+    return previous == null || now - previous.finished_at >= wait
+      ? now
+      : previous.finished_at + wait
+  }
+
+  /**
+   * Records when the next backup is due; with `replace` false the earlier of
+   * the stored time and `at` stays, so an edit is never left behind a later
+   * debounce or retry.
+   */
+  private due(at: number, replace: boolean): void {
+    this.db.prepare(replace ? REPLACE_DUE : EARLIER_DUE).run(String(at))
+  }
+
+  /**
+   * Puts the next backup on a timer at `at`, replacing the one scheduled.
+   * `backup_due_at` is written first: for an edit, a write that throws
+   * leaves the scheduled timer as it was. A retry's timer is set even so,
+   * a retry held only in memory being better than none, and the write's
+   * error is thrown after it.
+   */
+  private schedule(at: number, retry: boolean): void {
+    if (this.stopping) return
+    let unwritten: { error: unknown } | undefined
+    try {
+      this.due(at, true)
+    } catch (error) {
+      if (!retry) throw error
+      unwritten = { error }
+    }
+    this.cancel()
+    const entry: { handle: unknown; at: number; retry: boolean } = {
+      handle: undefined,
+      at,
+      retry,
+    }
+    this.scheduled = entry
+    entry.handle = this.timers.set(
+      () => {
+        if (this.scheduled === entry) this.scheduled = undefined
+        void this.scheduledBackup()
+      },
+      Math.max(0, at - this.now()),
+    )
+    if (unwritten != null) throw unwritten.error
+  }
+
+  private cancel(): void {
+    if (this.scheduled == null) return
+    this.timers.clear(this.scheduled.handle)
+    this.scheduled = undefined
+  }
+
+  /** A backup a timer started; it is never an unhandled rejection. */
+  private async scheduledBackup(): Promise<void> {
+    try {
+      await this.backup()
+    } catch (error) {
+      if (this.stopping) return
+      ;(this.options.log ?? console.log)(
+        `The scheduled backup did not run: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
+  }
+
+  /**
+   * After each recorded run: a failure schedules the retry; a backup that
+   * finished leaves an edit made after its snapshot to `schedulePending()`
+   * at the run's end, or, with nothing pending or scheduled, clears
+   * `backup_due_at`: its snapshot, a plain backup's or a change's, holds
+   * every edit made before it.
+   */
+  private settled(failed: boolean): void {
+    if (this.stopping) return
+    if (failed) {
+      this.failures++
+      // Edits made since join the retry.
+      this.pending = false
+      const minutes =
+        RETRY_MINUTES[Math.min(this.failures, RETRY_MINUTES.length) - 1]!
+      this.schedule(this.now() + minutes * 60_000, true)
+      return
+    }
+    this.failures = 0
+    if (this.scheduled?.retry === true) this.cancel()
+    if (this.scheduled == null && !this.pending)
+      this.db.prepare("DELETE FROM meta WHERE key='backup_due_at'").run()
   }
 
   /**
@@ -611,13 +923,41 @@ export class Backups {
   async change<T>(
     work: (push: (mutate: BackupMutation) => Promise<void>) => Promise<T>,
   ): Promise<T> {
-    return await this.exclusive(
-      async () =>
-        await work(async (mutate) => {
-          const error = await this.once(mutate)
-          if (error != null) throw new BackupFailed(gitReason(error))
-        }),
+    this.inFlight++
+    try {
+      return await this.exclusive(
+        async () =>
+          await work(async (mutate) => {
+            const error = await this.once(mutate)
+            if (error != null) throw new BackupFailed(gitReason(error))
+          }),
+      )
+    } finally {
+      this.inFlight--
+      this.scheduling(() => {
+        this.schedulePending()
+      })
+    }
+  }
+
+  /**
+   * Schedules an edit still pending once nothing is queued or running and
+   * nothing is scheduled: `backup()` and `change()` call it as each ends,
+   * whether or not it recorded a run. A key still untried holds the edit
+   * back, as `touch()` does.
+   */
+  private schedulePending(): void {
+    if (
+      this.stopping ||
+      this.inFlight > 0 ||
+      !this.pending ||
+      this.scheduled != null
     )
+      return
+    const setting = this.options.setting()
+    if (setting == null) return
+    this.pending = false
+    if (!this.untried(setting)) this.schedule(this.debouncedAt(setting), false)
   }
 
   /**
@@ -631,15 +971,34 @@ export class Backups {
     if (this.stopping) throw new BackupFailed('the master is stopping')
     const setting = this.options.setting()
     if (setting == null) throw new Error('Backups are not configured')
-    privateDirectory(this.options.scratch)
-    const work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
-    const id = Number(
-      this.db
-        .prepare(
-          "INSERT INTO backup_runs(started_at,status) VALUES(?,'running')",
-        )
-        .run(this.now()).lastInsertRowid,
-    )
+    let work: string | undefined
+    let id: number
+    try {
+      privateDirectory(this.options.scratch)
+      work = mkdtempSync(path.join(this.options.scratch, 'backup-'))
+      id = Number(
+        this.db
+          .prepare(
+            "INSERT INTO backup_runs(started_at,status) VALUES(?,'running')",
+          )
+          .run(this.now()).lastInsertRowid,
+      )
+    } catch (error) {
+      // No run could be recorded (a full scratch disk, a locked database):
+      // a plain backup still retries as a failed one does, and the edits it
+      // would have held join the retry. Its own error is the one thrown.
+      if (work != null) rmSync(work, { recursive: true, force: true })
+      if (mutate == null)
+        this.scheduling(() => {
+          this.settled(true)
+        })
+      throw error
+    }
+    if (mutate == null) {
+      // Its snapshot holds every edit made so far.
+      this.pending = false
+      this.cancel()
+    }
     let attempts = 0
     let failure: Error | undefined
     let plain: Buffer | undefined
@@ -730,7 +1089,40 @@ export class Backups {
         )
         .run()
     }
+    this.afterRun(failure != null, setting)
     return failure
+  }
+
+  /**
+   * Schedules from a recorded run's outcome, after the run is recorded: only
+   * the push or the remote check decides its status, so a scheduling write
+   * that throws is logged and never turns a pushed backup into a failed one.
+   * A backup that succeeded with the setting's deploy key, or through the
+   * GitHub connection it falls back to, makes that key tried for its
+   * repository; one that ran against a repository since replaced does not.
+   */
+  private afterRun(failed: boolean, setting: BackupSetting): void {
+    this.scheduling(() => {
+      const pairing = untriedPairing(setting)
+      if (!failed && pairing != null)
+        this.db
+          .prepare(
+            "DELETE FROM meta WHERE key='backup_untried_key' AND value=?",
+          )
+          .run(pairing)
+      this.settled(failed)
+    })
+  }
+
+  /** Runs `work`, which schedules the next backup, logging a write that throws rather than failing what ran. */
+  private scheduling(work: () => void): void {
+    try {
+      work()
+    } catch (error) {
+      ;(this.options.log ?? console.log)(
+        `The next backup could not be scheduled: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
   }
 
   /** The commit the backup branch ends at, or undefined when it does not exist. */
@@ -1091,8 +1483,12 @@ export async function restoreBackup(options: {
           (db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number })
             .n,
         )
-      // Sessions belong to the master that made them.
-      db.exec('DELETE FROM master_sessions; DELETE FROM sign_in_failures')
+      // Sessions belong to the master that made them, and so does its
+      // schedule: a due backup in a snapshot is for edits the snapshot
+      // holds, and an untried deploy key in it pushed the snapshot.
+      db.exec(
+        "DELETE FROM master_sessions; DELETE FROM sign_in_failures; DELETE FROM meta WHERE key IN ('backup_due_at','backup_untried_key')",
+      )
     } finally {
       db.close()
     }

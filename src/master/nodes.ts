@@ -158,7 +158,9 @@ export function asAssignment(value: unknown): NodeAssignment {
 }
 /**
  * The master's nodes: pairing, the links it dials to every paired node, and
- * redialing with jittered, capped backoff while a node is away.
+ * redialing with jittered, capped backoff while a node is away. It emits
+ * `'edited'` after each pairing, assignment and removal: they have no audit
+ * row, and the master backs up after them as after any settings edit.
  */
 export class NodeRegistry extends EventEmitter {
   private links = new Map<string, Link>()
@@ -338,6 +340,7 @@ export class NodeRegistry extends EventEmitter {
           now,
           peer.version,
         )
+      this.emit('edited')
       await this.attach(peer.fingerprint, wire, role, peer.version)
       return this.get(peer.fingerprint)!
     } catch (error) {
@@ -395,6 +398,7 @@ export class NodeRegistry extends EventEmitter {
         JSON.stringify(assigned.labels),
         fingerprint,
       )
+    this.emit('edited')
     await this.link(fingerprint)
       ?.request('node.configure', assigned)
       .catch(() => undefined)
@@ -410,6 +414,7 @@ export class NodeRegistry extends EventEmitter {
     this.db
       .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
       .run(fingerprint)
+    this.emit('edited')
     clearTimeout(this.timers.get(fingerprint))
     this.timers.delete(fingerprint)
     const link = this.links.get(fingerprint)
