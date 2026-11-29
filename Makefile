@@ -1,7 +1,7 @@
 # Mason's engine: maestro-d, imported at engine/ with git subtree. These
 # targets drive engine/ from the root and pin the tools they use.
 
-.PHONY: engine-build engine-gen-check engine-vet engine-lint engine-test engine-cover engine-snapshot engine-check
+.PHONY: engine-build engine-gen-check engine-vet engine-lint engine-test engine-cover engine-import-test engine-snapshot engine-check
 
 # The binaries report the engine's own version, not Mason's tags.
 ENGINE_VERSION := $(shell sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' engine/pkg/version/version.go)
@@ -40,22 +40,18 @@ engine-test:
 	cd engine && go test -race -timeout 30m ./...
 
 # Coverage of the lines changed since the last maestro-d import. Fails below
-# 90%. An import (git subtree add or pull) is a merge whose first parent is a
-# Mason commit (no go.mod at its root) and whose second parent is a maestro-d
-# commit (go.mod at its root and no engine/). The walk follows every parent,
-# not only the first: once this branch lands through a pull request's merge,
-# the imports sit on that merge's second parent. maestro-d's own merges have
-# go.mod in their first parent, and Mason's pull request merges have none in
-# their second, so neither matches. --topo-order lists a later import before
-# the one it pulled on top of. A pull's resolved engine/ tree may differ from
-# the tag's, so the trees are not compared.
-ENGINE_IMPORT = $$(git rev-list --merges --topo-order HEAD | while read -r c; do \
-	if ! git cat-file -e $$c^1:go.mod 2>/dev/null && git cat-file -e $$c^2:go.mod 2>/dev/null && ! git cat-file -e $$c^2:engine 2>/dev/null; then echo $$c; break; fi; done)
-
+# 90%. engine/.maestro-d-import records the maestro-d commit of the last
+# import (git subtree add or pull), and scripts/engine-import.sh finds the
+# merge whose second parent is that commit. It fails, naming the record, when
+# the record is missing or no merge matches, so the gate never passes
+# silently. engine-import-test checks that lookup on fixture histories.
 engine-cover:
-	@base=$(ENGINE_IMPORT); if [ -z "$$base" ]; then echo "engine-cover: no maestro-d import in the history" >&2; exit 1; fi; \
+	@base=$$(scripts/engine-import.sh) || exit 1; \
 	echo "engine-cover: changes since import $$base"; \
 	$(MAKE) -C engine cover-changed COVER_BASE=$$base
+
+engine-import-test:
+	scripts/engine-import.test.sh
 
 # The release pipeline (binaries, archives, checksums) into dist/goreleaser.
 # --snapshot skips announcing, publishing and validation, and the release is
@@ -63,4 +59,4 @@ engine-cover:
 engine-snapshot:
 	$(GORELEASER) release --snapshot --clean
 
-engine-check: engine-gen-check engine-vet engine-lint engine-test
+engine-check: engine-gen-check engine-vet engine-lint engine-test engine-import-test
