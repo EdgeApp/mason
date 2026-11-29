@@ -301,7 +301,9 @@ func (s *Server) loadLeases() error {
 			over++
 			if ends, err := time.Parse(time.RFC3339, r.ExpiresAt); err == nil && !t.now().Before(ends) && r.Booted && r.Device != "" {
 				d := bootDuty{Device: r.Device, AVD: r.AVD}
+				t.mu.Lock()
 				t.bootDuties[d.key()] = d
+				t.mu.Unlock()
 			}
 			changed = true
 			continue
@@ -318,7 +320,13 @@ func (s *Server) loadLeases() error {
 		}
 	}
 	logger.Info("leases: %d active restored, %d scheduled kept, %d started, %d over", restored, kept, started, over)
+	t.mu.Lock()
+	duties := make([]bootDuty, 0, len(t.bootDuties))
 	for _, d := range t.bootDuties {
+		duties = append(duties, d)
+	}
+	t.mu.Unlock()
+	for _, d := range duties {
 		if t.transferDuty(d) {
 			changed = true
 		}
@@ -328,7 +336,9 @@ func (s *Server) loadLeases() error {
 			return err
 		}
 	}
-	s.retryBootDuties()
+	// The recorded boots are shut down by the lease sweeper, in a goroutine on
+	// its first tick, once the hub is serving: a start never waits on them, and
+	// a start that fails after this leaves them for the next one.
 	return s.queueLeases(false).wait()
 }
 

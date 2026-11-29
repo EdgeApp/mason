@@ -929,3 +929,23 @@ func TestOfflineRemovalLeavesOtherAVDBootDuty(t *testing.T) {
 		t.Fatal(state, err)
 	}
 }
+
+// A restart never waits on a recorded boot's teardown: loading the journal
+// keeps the duty, and the sweeper's retry discharges it once the hub serves.
+func TestLoadLeasesLeavesBootDutiesToTheSweeper(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+	const serial = "emulator-5554"
+	duty := bootDuty{Device: serial, AVD: "android:lab"}
+	env.phones = []daemon.DeviceInfo{{ID: serial, Platform: "android", Kind: "emulator", Name: "Lab", State: "device", Ready: true}}
+	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{duty}})
+	if state := stateOnDisk(t, env.s.Server); !slices.Equal(state.BootDuties, []bootDuty{duty}) || len(env.stopped) != 0 {
+		t.Fatal("startup discharged a boot duty", state, env.stopped)
+	}
+	env.s.retryBootDuties()
+	if err := env.s.queueLeases(false).wait(); err != nil {
+		t.Fatal(err)
+	}
+	if state := stateOnDisk(t, env.s.Server); len(state.BootDuties) != 0 || !slices.Equal(env.stopped, []string{serial}) {
+		t.Fatal(state, env.stopped)
+	}
+}
