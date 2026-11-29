@@ -1,0 +1,599 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { after, before, describe, it } from 'mocha'
+import { clientPasswordHash } from '../auth/passwordKdf.js'
+import {
+  clientParameters,
+  DEFAULT_PASSWORD_COSTS,
+} from '../auth/passwordProtocol.js'
+import { cluster, type Cluster } from '../test/cluster.js'
+import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
+import { FakeCloud } from '../test/fakeCloud.js'
+import {
+  contentDigest,
+  DIGEST_LEAVES_OUT,
+  parseBackupKey,
+  restoreBackup,
+} from './backup.js'
+import { MasterDatabase } from './database.js'
+import { localOperator } from './roles.js'
+
+/**
+ * The §11 backup-coverage test for the 1.x schema: every table of
+ * `master.sqlite` is in exactly one list below, and the lists say when a
+ * change to it is backed up. A table that a settings write path writes is
+ * Configuration.
+ */
+/** Backed up within the debounce of the settings edit that writes them (project secrets: before they save). */
+const CONFIGURATION = [
+  'accounts',
+  'account_emails',
+  'api_keys',
+  'apple_certificates',
+  'apps',
+  'backup_confirmations',
+  'branch_rules',
+  'build_number_schemes',
+  'channels',
+  'cloud_hosts',
+  'groups',
+  'group_apps',
+  'group_members',
+  'identities',
+  'invitations',
+  'nodes',
+  'person_invitations',
+  'project_apps',
+  'project_secrets',
+  'projects',
+  'settings',
+  'storage_locations',
+]
+/**
+ * History and state no settings edit writes, backed up by the hourly tick.
+ * `build_numbers` and `build_number_last` are mostly the numbers runs
+ * issue; a seed writes them too, and its audit row backs it up.
+ */
+const HOURLY = [
+  'account_devices',
+  'apple_bundle_ids',
+  'apple_cache',
+  'apple_profiles',
+  'apple_submissions',
+  'apple_uploads',
+  'audit',
+  'automatic_attempts',
+  'automatic_branches',
+  'build_number_last',
+  'build_number_reservations',
+  'build_numbers',
+  'build_provisioning',
+  'build_publications',
+  'build_reservations',
+  'builds',
+  'change_log',
+  'cloud_machines',
+  'cloud_snapshots',
+  'device_build_requests',
+  'device_challenges',
+  'devices',
+  'graphs',
+  'host_receipts',
+  'install_grants',
+  'job_stages',
+  'job_steps',
+  'jobs',
+  'masonfiles',
+  'meta',
+  'oauth_transactions',
+  'push_triggers',
+  'reservations',
+  'resource_locks',
+  'run_artifacts',
+  'run_tests',
+  'schedule_fires',
+  'secret_audit',
+  'sessions',
+  'sqlite_sequence',
+  'stashes',
+  'worker_inventory',
+  'xcode_mirrors',
+]
+/** The backup's own record. */
+const BOOKKEEPING = ['backup_runs']
+/** Emptied by a restore: sessions and lockouts belong to the master that made them. */
+const CLEARED_ON_RESTORE = ['master_sessions', 'sign_in_failures']
+/** Every settings area a running master registers. */
+const SETTINGS_AREAS = [
+  'apple',
+  'backup',
+  'buildNumbers',
+  'cloud',
+  'cloudAccounts',
+  'github',
+  'host',
+  'master',
+  'nodeTypes',
+  'signIn',
+  'storage',
+]
+/** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
+const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
+
+const LISTS: Record<string, string[]> = {
+  configuration: CONFIGURATION,
+  hourly: HOURLY,
+  bookkeeping: BOOKKEEPING,
+  'cleared on restore': CLEARED_ON_RESTORE,
+}
+
+const root = (name: string): string =>
+  mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
+const tablesOf = (db: DatabaseSync): string[] =>
+  (
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+      )
+      .all() as Array<{ name: string }>
+  ).map((row) => row.name)
+const columnsOf = (db: DatabaseSync, table: string): string[] =>
+  (
+    db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{
+      name: string
+    }>
+  ).map((row) => row.name)
+/** A table's rows in a stable order, without the columns the digest leaves out. */
+const rowsOf = (db: DatabaseSync, table: string): unknown[] => {
+  const leftOut = DIGEST_LEAVES_OUT.columns[table] ?? []
+  const columns = columnsOf(db, table).filter((name) => !leftOut.includes(name))
+  const list = columns.map((name) => `"${name}"`).join(',')
+  return db
+    .prepare(`SELECT ${list} FROM "${table}" ORDER BY ${list}`)
+    .all()
+    .map((row) => ({ ...row }))
+}
+/**
+ * Where each list's problems are; empty when every table is in exactly one
+ * list and every listed table exists.
+ */
+function classificationProblems(tables: string[]): string[] {
+  const problems: string[] = []
+  for (const table of tables) {
+    const lists = Object.keys(LISTS).filter((list) =>
+      LISTS[list]!.includes(table),
+    )
+    if (lists.length === 0) problems.push(`${table} is in no list`)
+    if (lists.length > 1) problems.push(`${table} is in ${lists.join(' and ')}`)
+  }
+  for (const [list, names] of Object.entries(LISTS))
+    for (const name of names)
+      if (!tables.includes(name))
+        problems.push(`${name} (${list}) is not in the schema`)
+  return problems
+}
+
+describe('Backup coverage of the 1.x master schema', function () {
+  this.timeout(180_000)
+
+  it('U13.22a every table of a freshly migrated master.sqlite is in exactly one list, and every listed table exists', () => {
+    const dir = root('coverage-schema-')
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(dir, 'master.sqlite')),
+    )
+    try {
+      assert.deepEqual(classificationProblems(tablesOf(database.db)), [])
+      // A new table, or a listed one that went away, fails the test.
+      assert.deepEqual(
+        classificationProblems([...tablesOf(database.db), 'new_table']),
+        ['new_table is in no list'],
+      )
+      assert.deepEqual(
+        classificationProblems(
+          tablesOf(database.db).filter((name) => name !== 'nodes'),
+        ),
+        ['nodes (configuration) is not in the schema'],
+      )
+      HOURLY.push('nodes')
+      try {
+        assert.deepEqual(classificationProblems(tablesOf(database.db)), [
+          'nodes is in configuration and hourly',
+        ])
+      } finally {
+        HOURLY.pop()
+      }
+    } finally {
+      database.db.close()
+    }
+  })
+
+  it('U13.22c no log table is in master.sqlite, and every column and table the digest leaves out exists', () => {
+    const dir = root('coverage-logs-')
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(dir, 'master.sqlite')),
+    )
+    try {
+      const tables = tablesOf(database.db)
+      assert.deepEqual(
+        LOG_TABLES.filter((table) => tables.includes(table)),
+        [],
+      )
+      for (const table of DIGEST_LEAVES_OUT.tables)
+        assert(tables.includes(table), table)
+      for (const [table, rows] of Object.entries(DIGEST_LEAVES_OUT.rows))
+        assert(columnsOf(database.db, table).includes(rows.column), table)
+      for (const [table, columns] of Object.entries(DIGEST_LEAVES_OUT.columns))
+        for (const column of columns)
+          assert(
+            columnsOf(database.db, table).includes(column),
+            `${table}.${column}`,
+          )
+      // A log table in master.sqlite is caught.
+      database.db.exec('CREATE TABLE log_outbox (id INTEGER PRIMARY KEY)')
+      assert.deepEqual(
+        LOG_TABLES.filter((table) => tablesOf(database.db).includes(table)),
+        ['log_outbox'],
+      )
+    } finally {
+      database.db.close()
+    }
+  })
+
+  describe('on a running master', function () {
+    let c: Cluster
+    let cloud: FakeCloud
+    let bare: string
+    let clock = Date.now()
+    const TEAM = 'ABCDE12345'
+    before(async () => {
+      const dir = root('coverage-cluster-')
+      bare = path.join(dir, 'backup.git')
+      execFileSync('git', ['init', '-q', '--bare', bare])
+      cloud = new FakeCloud(dir)
+      c = await cluster(path.join(dir, 'cluster'), {
+        workers: [
+          {
+            name: 'w1',
+            type: 'mac',
+            labels: ['coverage'],
+            slots: 2,
+            workspaceRoots: [path.join(dir, 'workspaces')],
+          },
+        ],
+        masterOptions: {
+          now: () => clock,
+          cloudHosts: {
+            provider: () => cloud,
+            publicAddress: async () => '203.0.113.7',
+            tickMs: 3_600_000,
+            settleMs: 50,
+          },
+        },
+      })
+    })
+    after(async () => {
+      await c?.close()
+      await cloud?.close()
+    })
+    const digest = (): string => {
+      const master = c.master.master!
+      const file = path.join(c.root, `digest-${Math.random()}.sqlite`)
+      master.database.db.prepare('VACUUM INTO ?').run(file)
+      try {
+        return contentDigest(file, parseBackupKey(master.backups.keyText()))
+      } finally {
+        rmSync(file, { force: true })
+      }
+    }
+    const runs = (): Array<{ status: string; commit_sha: string | null }> =>
+      c.master
+        .master!.database.db.prepare(
+          'SELECT status,commit_sha FROM backup_runs ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row })) as Array<{
+        status: string
+        commit_sha: string | null
+      }>
+    const head = (): string =>
+      execFileSync('git', ['--git-dir', bare, 'rev-parse', 'backups'], {
+        encoding: 'utf8',
+      }).trim()
+
+    it('U13.22b every settings area the running master registers is listed, and every listed area is registered', () => {
+      assert.deepEqual(
+        c.master.master!.settings.names(),
+        [...SETTINGS_AREAS].sort(),
+      )
+    })
+
+    it('U13.22d a backup of a master with a row in every configuration table restores every row, every settings area and every node unchanged', async () => {
+      const master = c.master.master!
+      const db = master.database.db
+      // People: an administrator with an email, a tester invited, a group with a member.
+      const parameters = clientParameters(
+        '1f'.repeat(16),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      const ann = await master.people.create(localOperator, {
+        name: 'Ann Coverage',
+        username: 'ann',
+        role: 'admin',
+        emails: ['ann@example.test'],
+        password: {
+          clientHash: await clientPasswordHash('Ann-Horse-9-long', parameters),
+          clientParameters: parameters,
+        },
+      })
+      const tess = await master.people.create(localOperator, {
+        name: 'Tess Tester',
+        emails: ['tess@example.test'],
+      })
+      master.people.invite(localOperator, tess.id)
+      // Sign-in identities and email invitations come from the host's sign-in.
+      db.prepare(
+        "INSERT INTO identities(account_id,provider,issuer,subject,email,email_verified) VALUES(?,'google','https://accounts.google.com','sub-1','tess@example.test',1)",
+      ).run(tess.id)
+      db.prepare(
+        "INSERT INTO invitations(provider,issuer,email,creator,created_at,expires_at) VALUES('google','https://accounts.google.com','new@example.test',?,?,?)",
+      ).run(ann.id, clock, clock + 86_400_000)
+      // A project with an app (its channels) and rules, a build-number scheme and a secret.
+      const repo = c.repo('fixtures/coverage')
+      // No Masonfile: its pushes build nothing, so polls only look at it.
+      repo.commit({ 'README.md': 'Coverage fixture' })
+      master.saveProject(localOperator, 'coverage', {
+        repository: repo.url,
+        apps: [
+          { bundleId: 'test.coverage', name: 'Coverage', platforms: ['ios'] },
+        ],
+        rules: [
+          { pattern: 'master', mode: 'automatic' },
+          { pattern: '*', mode: 'request' },
+        ],
+      })
+      const project = master.projects.get('coverage') as { id: number }
+      db.prepare(
+        'INSERT INTO build_number_schemes(project_id,key,scheme) VALUES(?,\'ios\',\'{"format":"#"}\')',
+      ).run(project.id)
+      master.people.createGroup(localOperator, {
+        name: 'Coverage testers',
+        apps: [
+          (
+            db
+              .prepare("SELECT id FROM apps WHERE slug='test.coverage'")
+              .get() as {
+              id: number
+            }
+          ).id,
+        ],
+        members: [tess.id],
+      })
+      master.keys.create(localOperator, { role: 'developer', name: 'ci' })
+      // An Apple certificate, imported as a .p12.
+      const made = fakeSigningCertificate(
+        `Apple Distribution: Fake Team (${TEAM})`,
+        TEAM,
+      )
+      writeFileSync(
+        path.join(c.root, 'identity.pem'),
+        made.privateKey! + made.certificate,
+      )
+      execFileSync(
+        'openssl',
+        [
+          'pkcs12',
+          '-export',
+          '-in',
+          'identity.pem',
+          '-out',
+          'identity.p12',
+          '-passout',
+          'pass:pw',
+        ],
+        { cwd: c.root, stdio: 'ignore' },
+      )
+      await master.appleSigning.certificates.importP12(
+        TEAM,
+        readFileSync(path.join(c.root, 'identity.p12')),
+        'pw',
+      )
+      // Every settings area, a storage location and a cloud host.
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'c'.repeat(64),
+          },
+        ],
+      })
+      await master.settings.set(localOperator, 'cloud', { pools: [] })
+      await master.settings.set(localOperator, 'nodeTypes', { mac: {} })
+      await master.settings.set(localOperator, 'buildNumbers', {
+        countBase: 0,
+      })
+      await master.settings.set(localOperator, 'host', {
+        origin: 'https://mason.example.test',
+      })
+      await master.settings.set(localOperator, 'master', {
+        origin: 'https://master.example.test',
+      })
+      await master.settings.set(localOperator, 'signIn', { methods: [] })
+      await master.settings.set(localOperator, 'apple', { teams: {} })
+      // Stored as the settings API stores a checked connection and a checked Space.
+      const storage = {
+        driver: 's3',
+        s3: {
+          endpoint: 'https://sfo3.digitaloceanspaces.com',
+          bucket: 'mason-coverage',
+          region: 'sfo3',
+          accessKeyId: 'DO00COVERAGE',
+          secretAccessKey: 'coverage-secret',
+        },
+      }
+      db.prepare(
+        "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('github',?,?,'test'),('storage',?,?,'test')",
+      ).run(
+        JSON.stringify({ kind: 'token', token: 'ghp_fixture' }),
+        clock,
+        JSON.stringify(storage),
+        clock,
+      )
+      master.storageLocations.remember(
+        storage as Parameters<typeof master.storageLocations.remember>[0],
+      )
+      await master.cloudHosts.create({
+        name: 'coverage',
+        account: 'do',
+        region: 'sfo3',
+        size: 's-1vcpu-1gb',
+      })
+      await master.settings.set(localOperator, 'backup', {
+        repository: bare,
+        branch: 'backups',
+      })
+      master.backups.confirm(ann.id)
+      // A project secret, saved once the backup carrying it is pushed.
+      await master.secrets.add(
+        { actor: localOperator, address: '127.0.0.1' },
+        'coverage',
+        {
+          name: 'TOKEN',
+          kind: 'value',
+          value: 'coverage-token',
+          configs: '',
+        },
+      )
+      // Sessions and lockouts, which a restore clears.
+      db.prepare(
+        "INSERT INTO master_sessions(hash,account_id,permission_version,csrf,address,created_at,expires_at) VALUES('h',?,0,'c','127.0.0.1',?,?)",
+      ).run(ann.id, clock, clock + 3_600_000)
+      db.prepare(
+        "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,?)",
+      ).run(clock)
+      for (const table of [...CONFIGURATION, ...CLEARED_ON_RESTORE])
+        assert(
+          db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() != null,
+          `${table} has a row`,
+        )
+      for (const area of SETTINGS_AREAS)
+        assert(master.settings.value(area) != null, `${area} is set`)
+
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, 'restored.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        for (const table of CONFIGURATION)
+          assert.deepEqual(
+            rowsOf(restored.db, table),
+            rowsOf(db, table),
+            `${table} is restored unchanged`,
+          )
+        const settings = (from: DatabaseSync): Record<string, unknown> =>
+          Object.fromEntries(
+            (
+              from.prepare('SELECT area,value FROM settings').all() as Array<{
+                area: string
+                value: string
+              }>
+            ).map((row) => [row.area, JSON.parse(row.value)]),
+          )
+        const values = settings(restored.db)
+        for (const area of SETTINGS_AREAS)
+          assert.deepEqual(values[area], master.settings.value(area), area)
+        for (const table of CLEARED_ON_RESTORE)
+          assert.deepEqual(rowsOf(restored.db, table), [], table)
+        // The 1.x stand-in for §11's node_devices check.
+        const nodes = (from: DatabaseSync): unknown[] =>
+          from
+            .prepare(
+              'SELECT name,type,labels,slots,workspace_roots FROM nodes ORDER BY fingerprint',
+            )
+            .all()
+            .map((row) => ({ ...row }))
+        assert.deepEqual(nodes(restored.db), nodes(db))
+        assert.deepEqual(
+          {
+            ...restored.db
+              .prepare("SELECT type,labels,slots FROM nodes WHERE name='w1'")
+              .get(),
+          },
+          { type: 'mac', labels: '["setup","coverage"]', slots: 2 },
+        )
+      } finally {
+        restored.db.close()
+      }
+    })
+
+    it('U13.22e an hour of an idle master keeps its digest, and the hourly tick records unchanged and checks the remote', async () => {
+      const master = c.master.master!
+      const db = master.database.db
+      // Whatever settles after the setup (the project's first poll) is in the last push.
+      await master.poller.poll()
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      await master.backups.backup()
+      const pushed = head()
+      const before = digest()
+      const inventory = (): string =>
+        (
+          db
+            .prepare(
+              'SELECT inventory FROM worker_inventory WHERE fingerprint=?',
+            )
+            .get(c.fingerprint('w1')) as { inventory: string }
+        ).inventory
+      const reported = inventory()
+      const lastChecked = (): unknown =>
+        db.prepare('SELECT last_checked FROM automatic_branches').get()
+      const checked = lastChecked()
+      for (let minute = 0; minute < 60; minute += 15) {
+        clock += 15 * 60_000
+        // Repository polls, a worker reconnecting and reporting, and the hourly chores.
+        await master.poller.poll()
+        await c.drop('w1', 0)
+        master.auth.prune()
+        master.retention.cleanup()
+        master.changes.compact()
+      }
+      // The reconnect's report differs: the worker's free disk moved.
+      const report = JSON.parse(reported) as { freeDisk: number }
+      await master.scheduler.connected(c.fingerprint('w1'), {
+        request: async (method: string) => {
+          assert.equal(method, 'worker.state')
+          return {
+            inventory: { ...report, freeDisk: report.freeDisk + 4096 },
+            runs: [],
+          }
+        },
+      } as unknown as Parameters<typeof master.scheduler.connected>[1])
+      assert.notEqual(inventory(), reported)
+      assert.notDeepEqual(lastChecked(), checked)
+      assert.equal(digest(), before)
+      await master.backupTick()
+      const last = runs().at(-1)!
+      assert.equal(last.status, 'unchanged', JSON.stringify(runs()))
+      // The remote was checked: the run holds the branch's head, which did not move.
+      assert.equal(last.commit_sha, pushed)
+      assert.equal(head(), pushed)
+      assert.equal(master.backups.status().lastUnchanged!.commit, pushed)
+    })
+  })
+})

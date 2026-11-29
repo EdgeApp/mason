@@ -3,6 +3,8 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
+  hkdfSync,
   randomBytes,
 } from 'node:crypto'
 import {
@@ -141,6 +143,118 @@ export function parseBackupKey(text: string): Buffer {
 export const formatBackupKey = (key: Buffer): string =>
   KEY_PREFIX + key.toString('base64url')
 
+/**
+ * What the content digest leaves out: the backup's own bookkeeping, what a
+ * restore clears, and columns that only record when something was last
+ * looked at; an idle master rewrites them without changing what a restore
+ * brings back.
+ */
+export const DIGEST_LEAVES_OUT: {
+  tables: readonly string[]
+  rows: Readonly<Record<string, { column: string; values: readonly string[] }>>
+  columns: Readonly<Record<string, readonly string[]>>
+} = {
+  // The backup's own record, and what a restore clears: sessions and
+  // lockouts belong to the master that made them.
+  tables: ['backup_runs', 'master_sessions', 'sign_in_failures'],
+  rows: {
+    meta: { column: 'key', values: ['backup_reminded_at', 'backup_due_at'] },
+  },
+  columns: {
+    // Written on every repository poll.
+    automatic_branches: ['last_checked'],
+    // Written on every reconnect.
+    nodes: ['last_seen'],
+    // Rewritten whole on every connect and report; its free disk is exact
+    // bytes, and the worker reports it again on its next connect.
+    worker_inventory: ['inventory', 'updated'],
+  },
+}
+
+const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`
+
+/**
+ * A keyed HMAC-SHA-256 of a snapshot's rows: every table in name order,
+ * its name and columns, then every row in primary-key order (all columns
+ * for a table with no declared key, whose rowids `VACUUM` may renumber),
+ * each value as a type tag and a length-prefixed byte string. The key is
+ * derived from the backup key, so the digest tells nothing about the data.
+ */
+export function contentDigest(file: string, key: Buffer): string {
+  const hmac = createHmac(
+    'sha256',
+    Buffer.from(
+      hkdfSync('sha256', key, Buffer.alloc(0), 'mason-backup-digest-v1', 32),
+    ),
+  )
+  const length = Buffer.alloc(8)
+  const feed = (tag: number, bytes: Uint8Array): void => {
+    length.writeBigUInt64BE(BigInt(bytes.length))
+    hmac.update(Buffer.from([tag]))
+    hmac.update(length)
+    hmac.update(bytes)
+  }
+  const text = (value: string): void => feed(3, Buffer.from(value, 'utf8'))
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const tables = (
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+        )
+        .all() as Array<{ name: string }>
+    )
+      .map((row) => row.name)
+      .filter((name) => !DIGEST_LEAVES_OUT.tables.includes(name))
+    for (const table of tables) {
+      const info = db
+        .prepare(`PRAGMA table_info(${quoted(table)})`)
+        .all() as Array<{ name: string; pk: number }>
+      const leftOut = DIGEST_LEAVES_OUT.columns[table] ?? []
+      const columns = info
+        .map((column) => column.name)
+        .filter((name) => !leftOut.includes(name))
+      const keys = info
+        .filter((column) => column.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((column) => column.name)
+      const order = keys.length > 0 ? keys : columns
+      const rows = DIGEST_LEAVES_OUT.rows[table]
+      text(table)
+      feed(1, Buffer.from(String(columns.length)))
+      for (const column of columns) text(column)
+      const select = db.prepare(
+        `SELECT ${columns.map(quoted).join(',')} FROM ${quoted(table)}` +
+          (rows == null
+            ? ''
+            : ` WHERE ${quoted(rows.column)} NOT IN (${rows.values.map(() => '?').join(',')})`) +
+          ` ORDER BY ${order.map(quoted).join(',')}`,
+      )
+      select.setReadBigInts(true)
+      select.setReturnArrays(true)
+      for (const row of select.iterate(...(rows?.values ?? [])) as Iterable<
+        unknown[]
+      >)
+        for (const value of row) {
+          if (value == null) feed(0, Buffer.alloc(0))
+          else if (typeof value === 'bigint')
+            feed(1, Buffer.from(value.toString()))
+          else if (typeof value === 'number') {
+            const real = Buffer.alloc(8)
+            real.writeDoubleBE(value)
+            feed(2, real)
+          } else if (typeof value === 'string') text(value)
+          else feed(4, value as Uint8Array)
+        }
+      // Ends the table, so its rows never run into the next table's name.
+      feed(5, Buffer.alloc(0))
+    }
+  } finally {
+    db.close()
+  }
+  return hmac.digest('hex')
+}
+
 const dayOf = (time: number): string =>
   new Date(time).toISOString().slice(0, 10)
 const monthOf = (time: number): string =>
@@ -192,17 +306,26 @@ const realGit: Git = async (args, options) =>
 
 export interface BackupStatus {
   configured: boolean
-  /** Whether the latest backup succeeded. */
+  /** Whether the latest backup pushed, or found nothing changed since the last push. */
   backedUp: boolean
-  /** `auth` is what pushed it: the deploy key or the GitHub connection. */
+  /** The last push; `auth` is what pushed it: the deploy key or the GitHub connection. */
   lastSuccess?: {
     at: number
     commit: string
     kind: string
     auth?: 'deployKey' | 'github'
   }
+  /**
+   * The newest backup that found the contents unchanged since the last push,
+   * and the branch's head it saw then; only when newer than `lastSuccess`.
+   */
+  lastUnchanged?: { at: number; commit: string }
+  /** When the next scheduled backup runs, while one is scheduled. */
+  nextAt?: number
   lastFailure?: { at: number; error: string }
 }
+
+const iso = (time: number): string => new Date(time).toISOString()
 
 /** A change a backup carries: applied to the snapshot copy before it is sealed. */
 export type BackupMutation = (db: DatabaseSync) => void
@@ -242,8 +365,10 @@ class MutationFailed extends Error {
  * `daily/YYYY-MM-DD.enc` to the backup repository and pushed. The first
  * backup of each month replaces the branch with one orphan commit and
  * force-pushes it, refusing when the branch holds a commit the master did
- * not write. The plaintext never stays on disk and the key never leaves
- * the data directory.
+ * not write. A plain backup whose content digest matches the last push's
+ * pushes nothing: it checks with `git ls-remote` that the branch still ends
+ * at that push and is recorded as `unchanged`. The plaintext never stays on
+ * disk and the key never leaves the data directory.
  */
 export class Backups {
   /** Every backup and every change waits here for the one before it. */
@@ -272,6 +397,8 @@ export class Backups {
       git?: Git
       /** Push attempts with each credential (the deploy key, then the GitHub connection) before it is given up. */
       attempts?: number
+      /** The content digest; tests replace it. */
+      digest?: (file: string, key: Buffer) => string
     },
   ) {}
   private get db(): MasterDatabase['db'] {
@@ -324,15 +451,23 @@ export class Backups {
   status(): BackupStatus {
     const success = this.db
       .prepare(
-        "SELECT finished_at,commit_sha,kind,auth FROM backup_runs WHERE status='succeeded' ORDER BY id DESC LIMIT 1",
+        "SELECT id,finished_at,commit_sha,kind,auth FROM backup_runs WHERE status='succeeded' ORDER BY id DESC LIMIT 1",
       )
       .get() as
       | {
+          id: number
           finished_at: number
           commit_sha: string
           kind: string
           auth: string | null
         }
+      | undefined
+    const unchanged = this.db
+      .prepare(
+        "SELECT finished_at,commit_sha FROM backup_runs WHERE status='unchanged' AND id>? ORDER BY id DESC LIMIT 1",
+      )
+      .get(success?.id ?? 0) as
+      | { finished_at: number; commit_sha: string }
       | undefined
     const failure = this.db
       .prepare(
@@ -347,7 +482,8 @@ export class Backups {
     return {
       configured: this.options.setting() != null,
       backedUp:
-        this.options.setting() != null && latest?.status === 'succeeded',
+        this.options.setting() != null &&
+        (latest?.status === 'succeeded' || latest?.status === 'unchanged'),
       ...(success == null
         ? {}
         : {
@@ -360,10 +496,36 @@ export class Backups {
                 : {}),
             },
           }),
+      ...(unchanged == null
+        ? {}
+        : {
+            lastUnchanged: {
+              at: unchanged.finished_at,
+              commit: unchanged.commit_sha,
+            },
+          }),
       ...(failure == null
         ? {}
         : { lastFailure: { at: failure.finished_at, error: failure.error } }),
     }
+  }
+
+  /** The line `mason status` prints after `Backup:`; none while backups are not configured. */
+  summary(): string | undefined {
+    const status = this.status()
+    if (!status.configured) return undefined
+    const pushed =
+      status.lastSuccess == null
+        ? undefined
+        : `last pushed ${iso(status.lastSuccess.at)} (${status.lastSuccess.commit.slice(0, 8)})`
+    if (!status.backedUp && status.lastFailure != null)
+      return (
+        `failed ${iso(status.lastFailure.at)}: ${status.lastFailure.error}` +
+        (status.nextAt == null ? '' : `; next try ${iso(status.nextAt)}`)
+      )
+    if (status.lastUnchanged != null)
+      return `unchanged as of ${iso(status.lastUnchanged.at)}, ${pushed ?? 'never pushed'}`
+    return pushed ?? 'none yet'
   }
 
   /** What `mason status` and the master's pages say about backups. */
@@ -465,19 +627,62 @@ export class Backups {
     )
     let attempts = 0
     let failure: Error | undefined
+    let plain: Buffer | undefined
+    let digest: string | undefined
     try {
-      const sealed = this.snapshot(work, mutate)
-      const pushed = await this.pushSealed(
+      ;({ plain, digest } = this.snapshot(work, mutate))
+      const attempt = (): void => {
+        attempts++
+      }
+      // A plain backup of the contents the last push holds pushes nothing
+      // while the branch still ends at that push; a change always pushes.
+      if (mutate == null && digest != null) {
+        const last = this.db
+          .prepare(
+            "SELECT commit_sha,content_digest FROM backup_runs WHERE status='succeeded' ORDER BY id DESC LIMIT 1",
+          )
+          .get() as
+          | { commit_sha: string | null; content_digest: string | null }
+          | undefined
+        if (last?.content_digest === digest && last.commit_sha != null) {
+          const seen = await this.withCredential(
+            setting,
+            work,
+            async (access) => await this.remoteHead(setting, work, access),
+            attempt,
+          )
+          if (seen.value === last.commit_sha) {
+            this.db
+              .prepare(
+                "UPDATE backup_runs SET status='unchanged',finished_at=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
+              )
+              .run(this.now(), seen.value, attempts, seen.auth, digest, id)
+            return undefined
+          }
+          // A deleted or replaced branch is written again.
+        }
+      }
+      const sealed = seal(this.key(), plain)
+      const pushed = await this.withCredential(
         setting,
         work,
-        sealed,
-        () => attempts++,
+        async (access) =>
+          await this.commit(setting, access.url, access.env, sealed),
+        attempt,
       )
       this.db
         .prepare(
-          "UPDATE backup_runs SET status='succeeded',finished_at=?,kind=?,commit_sha=?,attempts=?,auth=? WHERE id=?",
+          "UPDATE backup_runs SET status='succeeded',finished_at=?,kind=?,commit_sha=?,attempts=?,auth=?,content_digest=? WHERE id=?",
         )
-        .run(this.now(), pushed.kind, pushed.commit, attempts, pushed.auth, id)
+        .run(
+          this.now(),
+          pushed.value.kind,
+          pushed.value.commit,
+          attempts,
+          pushed.auth,
+          digest ?? null,
+          id,
+        )
     } catch (error) {
       // The change failed on the copy: not a failed backup, so no run is kept.
       if (error instanceof MutationFailed) {
@@ -487,45 +692,70 @@ export class Backups {
       failure = error as Error
       this.db
         .prepare(
-          "UPDATE backup_runs SET status='failed',finished_at=?,error=?,attempts=? WHERE id=?",
+          "UPDATE backup_runs SET status='failed',finished_at=?,error=?,attempts=?,content_digest=? WHERE id=?",
         )
         .run(
           this.now(),
           String(failure.message).slice(0, 1000),
           Math.max(attempts, 1),
+          digest ?? null,
           id,
         )
     } finally {
+      plain?.fill(0)
       rmSync(work, { recursive: true, force: true })
-      // Runs beyond the last hundred are not kept.
+      // Runs beyond the last hundred are not kept, but for the last push,
+      // whose digest and commit the next backup compares against.
       this.db
         .prepare(
-          'DELETE FROM backup_runs WHERE id <= (SELECT MAX(id) - 100 FROM backup_runs)',
+          "DELETE FROM backup_runs WHERE id <= (SELECT MAX(id) - 100 FROM backup_runs) AND id <> COALESCE((SELECT MAX(id) FROM backup_runs WHERE status='succeeded'), 0)",
         )
         .run()
     }
     return failure
   }
 
-  /**
-   * Commits and pushes with the deploy key, falling back to the GitHub
-   * connection when GitHub refuses the key; or with the connection alone.
-   */
-  private async pushSealed(
+  /** The commit the backup branch ends at, or undefined when it does not exist. */
+  private async remoteHead(
     setting: BackupSetting,
     work: string,
-    sealed: Buffer,
+    access: { url: string; env: NodeJS.ProcessEnv },
+  ): Promise<string | undefined> {
+    const git = timed(this.options.git ?? realGit)
+    const ref = `refs/heads/${setting.branch}`
+    const listed = await git(['ls-remote', '--heads', access.url, ref], {
+      cwd: work,
+      env: access.env,
+    })
+    for (const line of listed.split('\n')) {
+      const [sha, name] = line.split('\t')
+      if (name?.trim() === ref && sha != null) return sha.trim()
+    }
+    return undefined
+  }
+
+  /**
+   * Runs `work` (a push, or the remote check of an unchanged backup) with
+   * the deploy key, falling back to the GitHub connection when GitHub
+   * refuses the key; or with the connection alone. Each credential gets the
+   * configured attempts, but a refusal, a foreign commit and a timeout are
+   * not retried.
+   */
+  private async withCredential<T>(
+    setting: BackupSetting,
+    scratch: string,
+    work: (access: { url: string; env: NodeJS.ProcessEnv }) => Promise<T>,
     attempt: () => void,
-  ): Promise<{ kind: string; commit: string; auth: 'deployKey' | 'github' }> {
+  ): Promise<{ value: T; auth: 'deployKey' | 'github' }> {
     const withAccess = async (access: {
       url: string
       env: NodeJS.ProcessEnv
-    }): Promise<{ kind: string; commit: string }> => {
+    }): Promise<T> => {
       const tries = this.options.attempts ?? 3
       for (let tried = 1; ; tried++) {
         attempt()
         try {
-          return await this.commit(setting, access.url, access.env, sealed)
+          return await work(access)
         } catch (error) {
           // A refused credential is not retried: the next one is tried at once.
           // Nor is a timeout, which held the queue for its whole limit already.
@@ -541,12 +771,12 @@ export class Backups {
     }
     if (setting.auth === 'github')
       return {
-        ...(await withAccess(await this.githubAccess(setting))),
+        value: await withAccess(await this.githubAccess(setting)),
         auth: 'github',
       }
     try {
       return {
-        ...(await withAccess(this.deployKeyAccess(setting, work))),
+        value: await withAccess(this.deployKeyAccess(setting, scratch)),
         auth: 'deployKey',
       }
     } catch (error) {
@@ -562,7 +792,7 @@ export class Backups {
         )
       try {
         return {
-          ...(await withAccess(await this.githubAccess(setting))),
+          value: await withAccess(await this.githubAccess(setting)),
           auth: 'github',
         }
       } catch (fallback) {
@@ -576,8 +806,15 @@ export class Backups {
     }
   }
 
-  /** A consistent snapshot, with `mutate` applied to the copy, sealed; the plaintext file is removed at once. */
-  private snapshot(work: string, mutate?: BackupMutation): Buffer {
+  /**
+   * A consistent snapshot, with `mutate` applied to the copy, and its
+   * content digest (none when the digest fails, which counts as changed);
+   * the plaintext file is removed at once.
+   */
+  private snapshot(
+    work: string,
+    mutate?: BackupMutation,
+  ): { plain: Buffer; digest: string | undefined } {
     const file = path.join(work, 'snapshot.sqlite')
     this.db.prepare('VACUUM INTO ?').run(file)
     try {
@@ -595,7 +832,13 @@ export class Backups {
           copy.close()
         }
       }
-      return seal(this.key(), readFileSync(file))
+      let digest: string | undefined
+      try {
+        digest = (this.options.digest ?? contentDigest)(file, this.key())
+      } catch {
+        digest = undefined
+      }
+      return { plain: readFileSync(file), digest }
     } finally {
       rmSync(file, { force: true })
     }
