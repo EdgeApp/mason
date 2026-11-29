@@ -175,6 +175,10 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 
 // A batch includes all revisions assigned before its snapshot. Only one
 // worker writes at a time. The table lock is never held during file I/O.
+// The first batch is written as soon as it is queued, so a caller waiting on
+// one change (a keyed selector's attempt) waits only for its I/O. Mutations
+// made while it is written are a burst: the next batch waits 60 ms to gather
+// the rest of it.
 type leaseBatch struct {
 	revision uint64
 	done     chan struct{}
@@ -213,8 +217,10 @@ func (s *Server) queueLeases(changed bool) *leaseBatch {
 
 func (s *Server) writeBatches() {
 	w := &s.writer
-	for {
-		time.Sleep(60 * time.Millisecond)
+	for burst := false; ; burst = true {
+		if burst {
+			time.Sleep(60 * time.Millisecond)
+		}
 		w.mu.Lock()
 		b := w.pending
 		w.pending, w.writing = nil, b
