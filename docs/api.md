@@ -1397,11 +1397,12 @@ The master pushes encrypted snapshots of its database to a git repository.
 
 `PUT` takes:
 
-| Field        | Type                                                                                             |
-| ------------ | ------------------------------------------------------------------------------------------------ |
-| `repository` | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters |
-| `branch`     | a branch name (default `master`)                                                                 |
-| `auth`       | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)   |
+| Field             | Type                                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `repository`      | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters                             |
+| `branch`          | a branch name (default `master`)                                                                                             |
+| `auth`            | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)                               |
+| `debounceSeconds` | optional, 10 to 3600 (default 120): how long after the previous backup a settings edit backs up; a `PUT` without it keeps it |
 
 The setting answers with the deploy key's public half as `deployKey`, to add
 to the repository, together with the status:
@@ -1449,6 +1450,30 @@ a push uses, that the branch still ends at that push, and is recorded as
 unchanged. A revoked key or a removed repository therefore still fails the
 backup, and a branch that was deleted or moved is pushed again. A backup that carries a project secret
 change always pushes.
+
+### When a backup runs
+
+- **A project secret** saves only once the backup carrying it is pushed; a
+  failed push refuses the change, and nothing is saved.
+- **A settings edit** (any settings area, people, groups, API keys, projects
+  with their apps and rules, storage locations, build-number seeds, Apple
+  certificates, nodes paired, assigned or removed, cloud hosts and nodes, an
+  import) backs up at once when the previous backup finished
+  `debounceSeconds` ago or more; otherwise one backup runs `debounceSeconds`
+  after the previous one, and later edits join it, so a steady stream of
+  edits backs up every two minutes by default. No edit waits on git. An edit
+  made while the master is stopped (`mason import`, the first admin) backs up
+  as the master next starts, and so does one that was due when it stopped.
+- **A failed backup** shows in the master's notices and is retried after 1,
+  2, 4, 8 and 16 minutes, then every 30 minutes, until one succeeds; `nextAt`
+  says when.
+- **Every hour** the master backs up whatever else changed (runs, builds,
+  their history).
+
+Each of these but the project secret is a plain backup, as is
+`POST /api/v2/backups` and `mason backup`: it pushes only when the digest
+changed, and otherwise checks the branch with `git ls-remote` and is recorded
+as unchanged.
 
 ## 12. Settings
 

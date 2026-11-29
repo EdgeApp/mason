@@ -124,6 +124,8 @@ export class StorageLocations {
    * Records the Space the `storage` setting names, however it was set: a
    * Space Mason made keeps its account and key; one a cloud host made keeps
    * that host and what Mason made; any other was added by an administrator.
+   * A Space saved without the `storage` setting has no audit row, so the
+   * write itself tells the master to back up.
    */
   remember(storage: StorageSetting, by?: string): void {
     if (storage.driver !== 's3' || storage.s3 == null) return
@@ -166,6 +168,7 @@ export class StorageLocations {
           host?.account ?? storage.managed?.account ?? null,
           id,
         )
+      this.master.edited()
       return
     }
     const made = storage.managed
@@ -200,6 +203,7 @@ export class StorageLocations {
           )?.updated_by ??
           'settings',
       )
+    this.master.edited()
   }
 
   /** New builds go to this location from now on; the others keep theirs. */

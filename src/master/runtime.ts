@@ -18,7 +18,12 @@ import { appleArea, AppleService } from '../apple/service.js'
 import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { backupArea, Backups, type BackupSetting } from './backup.js'
+import {
+  backupArea,
+  Backups,
+  type BackupSetting,
+  type BackupTimers,
+} from './backup.js'
 import { NodeRegistry } from './nodes.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
@@ -126,6 +131,8 @@ export interface MasterOptions {
   dir?: string
   /** Push attempts before a backup fails. */
   backupAttempts?: number
+  /** The timers scheduled backups wait on; tests capture them to drive the master's fake clock. */
+  backupTimers?: BackupTimers
   /** Where the master's own messages go; the console by default. */
   log?: (line: string) => void
   /** Where the master logs its links' closes; `log` by default. */
@@ -612,6 +619,16 @@ export class Master {
       ...(options.backupAttempts == null
         ? {}
         : { attempts: options.backupAttempts }),
+      ...(options.backupTimers == null ? {} : { timers: options.backupTimers }),
+      log: options.log ?? ((line): void => console.log(line)),
+    })
+    // Every settings edit backs up within the debounce: audited writes, and
+    // the node and cloud-host writes that call edited() themselves.
+    this.database.edits.add(() => {
+      this.backups.touch()
+    })
+    this.registry.on('edited', () => {
+      this.database.edited()
     })
     this.secrets = new Secrets(this.database, this.backups)
     this.settings.register('backup', {
@@ -910,7 +927,9 @@ export class Master {
       60 * 60 * 1000,
     )
     this.compaction.unref()
-    // Hourly backups once configured; a weekly reminder until they work.
+    // A backup a stopped master still owed, then hourly backups once
+    // configured; a weekly reminder until they work.
+    this.backups.start()
     this.backupTimer = setInterval(
       () => {
         if (!this.stopped) void this.backupTick()

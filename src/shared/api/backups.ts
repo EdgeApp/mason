@@ -53,6 +53,8 @@ export interface BackupSettingChange {
   repository: string
   branch: string
   auth?: BackupAuth
+  /** Seconds after the previous backup that a settings edit backs up (10 to 3600, default 120); left out, it stays. */
+  debounceSeconds?: number
 }
 
 /** What `POST …/confirm` answers. */
