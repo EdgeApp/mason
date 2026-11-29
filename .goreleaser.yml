@@ -1,0 +1,58 @@
+# The engine's binaries (engine/, maestro-d) for every platform. Run through
+# `make engine-snapshot`, which exports ENGINE_VERSION. Nothing is released.
+version: 2
+
+project_name: maestro-d
+dist: dist/goreleaser
+
+snapshot:
+  version_template: '{{ .Env.ENGINE_VERSION }}-SNAPSHOT-{{ .ShortCommit }}'
+
+builds:
+  - &client
+    id: maestro-d
+    dir: engine
+    main: ./cmd/maestro-d
+    binary: maestro-d
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/devicelab-dev/maestro-runner/pkg/version.Version={{ .Env.ENGINE_VERSION }} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit={{ .ShortCommit }} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate={{ .Date }}
+
+  - <<: *client
+    id: maestro-d-hub
+    main: ./cmd/maestro-d-hub
+    binary: maestro-d-hub
+
+archives:
+  - formats: [tar.gz]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    # The engine's own licence and docs, not Mason's at the root.
+    files:
+      - src: engine/LICENSE
+        strip_parent: true
+      - src: engine/README.md
+        strip_parent: true
+      - src: engine/CHANGELOG.md
+        strip_parent: true
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  disable: true
+
+release:
+  disable: true

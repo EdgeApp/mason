@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -119,5 +120,109 @@ func TestCounted(t *testing.T) {
 		if counted(path) != want {
 			t.Errorf("counted(%s) = %v", path, !want)
 		}
+	}
+}
+
+// changedRepo makes a git repository whose module sits at moduleDir under
+// its root ("." for the root itself). The second commit changes line 3 of
+// pkg/a/a.go and the root's other/x.go; line 5 is changed but not
+// committed, and pkg/b/b.go is untracked. It returns the module's directory.
+func changedRepo(t *testing.T, moduleDir string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("needs git:", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(k, "covchanged")
+	}
+	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "covchanged@example.com")
+	}
+	root := t.TempDir()
+	mod := filepath.Join(root, moduleDir)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+	a := filepath.Join(mod, "pkg", "a", "a.go")
+	outside := filepath.Join(root, "other", "x.go")
+	write(filepath.Join(mod, "go.mod"), "module example.com/m\n\ngo 1.24\n")
+	write(a, "package a\n\nfunc A() int { return 1 }\n\nfunc B() int { return 3 }\n")
+	write(outside, "package other\n\nfunc X() int { return 1 }\n")
+	git("init", "-q")
+	git("add", ".")
+	git("commit", "-q", "-m", "base")
+	write(a, "package a\n\nfunc A() int { return 2 }\n\nfunc B() int { return 3 }\n")
+	write(outside, "package other\n\nfunc X() int { return 2 }\n")
+	git("commit", "-q", "-a", "-m", "change")
+	write(a, "package a\n\nfunc A() int { return 2 }\n\nfunc B() int { return 4 }\n")
+	write(filepath.Join(mod, "pkg", "b", "b.go"), "package b\n\nfunc C() int { return 5 }\n")
+	return mod
+}
+
+// changedProfile covers A and C but not B.
+const changedProfile = `mode: set
+example.com/m/pkg/a/a.go:3.14,3.26 1 1
+example.com/m/pkg/a/a.go:5.14,5.26 1 0
+example.com/m/pkg/b/b.go:3.14,3.26 1 1
+`
+
+func TestRun_ModuleRelativePaths(t *testing.T) {
+	// At the root other/x.go is the module's own; below it, it is outside.
+	for moduleDir, wantOther := range map[string]bool{".": true, "engine": false} {
+		t.Run(moduleDir, func(t *testing.T) {
+			t.Chdir(changedRepo(t, moduleDir))
+			changed, err := changedLines("HEAD~1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := changed["pkg/a/a.go"]; len(got) != 2 || !got[3] || !got[5] {
+				t.Errorf("pkg/a/a.go lines = %v, want 3 (committed) and 5 (uncommitted)", got)
+			}
+			if got := changed["pkg/b/b.go"]; !got[3] {
+				t.Errorf("untracked pkg/b/b.go lines = %v", got)
+			}
+			if _, got := changed["other/x.go"]; got != wantOther {
+				t.Errorf("other/x.go listed = %v, want %v", got, wantOther)
+			}
+			for f := range changed {
+				if f != "pkg/a/a.go" && f != "pkg/b/b.go" && f != "other/x.go" {
+					t.Errorf("changed file %q is not module-relative", f)
+				}
+			}
+
+			profile := filepath.Join(t.TempDir(), "coverage.out")
+			if err := os.WriteFile(profile, []byte(changedProfile), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			code, err := run("HEAD~1", 60, []string{profile}, &out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"pkg/a/a.go", "1/2", "pkg/b/b.go", "1/1", "2/3", "66.7%"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("report lacks %q:\n%s", want, out.String())
+				}
+			}
+			if code != 0 {
+				t.Errorf("code %d:\n%s", code, out.String())
+			}
+		})
 	}
 }
