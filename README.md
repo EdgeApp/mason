@@ -381,3 +381,31 @@ retained IPAs).
 
 Mason is licensed under the Apache License, Version 2.0: see `LICENSE`. The
 third-party works it includes, and their licences, are listed in `NOTICE`.
+
+## The engine
+
+`engine/` holds Mason's device engine: maestro-d (maestro-runner plus its
+daemon and hub), imported with `git subtree` and its history kept. It is
+its own Go module, `github.com/devicelab-dev/maestro-runner`, which the
+root `go.work` uses, so `go` commands work from the root or from `engine/`.
+Later 3.4.x fixes come in from maestro-d with a subtree pull:
+
+```sh
+git subtree pull --prefix=engine https://github.com/EdgeApp/maestro-d.git maestro-d-v<VERSION>
+```
+
+The root `Makefile` drives the engine:
+
+| Target                  | What it does                                                                                          |
+| ----------------------- | ----------------------------------------------------------------------------------------------------- |
+| `make engine-build`     | `maestro-d` and `maestro-d-hub` in `dist/engine/bin`, the drivers in `dist/engine/drivers`            |
+| `make engine-gen-check` | checks the generated command tables are current                                                       |
+| `make engine-vet`       | `go vet`                                                                                              |
+| `make engine-lint`      | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                       |
+| `make engine-test`      | the Go suite, with the race detector                                                                  |
+| `make engine-cover`     | coverage of the lines changed since the last maestro-d import; fails below 90%                        |
+| `make engine-snapshot`  | goreleaser's snapshot build for Linux, macOS and Windows into `dist/goreleaser`; nothing is published |
+| `make engine-check`     | gen-check, vet, lint and test                                                                         |
+
+The binaries report the engine's version, `Version` in
+`engine/pkg/version`.
