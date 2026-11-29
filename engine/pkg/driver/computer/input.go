@@ -1,6 +1,7 @@
 package computer
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"strings"
@@ -162,7 +163,7 @@ func (d *Driver) drag(a, b image.Point, dur time.Duration) error {
 
 func (d *Driver) swipe(s *flow.SwipeStep) *core.CommandResult {
 	if s.Selector != nil && !s.Selector.IsEmpty() {
-		return fail(fmt.Errorf(noHierarchy))
+		return fail(errors.New(noHierarchy))
 	}
 	w, h := d.client.Size()
 	var a, b image.Point
