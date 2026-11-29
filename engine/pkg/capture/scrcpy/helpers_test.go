@@ -127,7 +127,6 @@ func (c *collector) count(k capture.Kind) int {
 // the scrcpy server: each accepted connection goes to serve, with its
 // index in that forward (0 is the video socket, 1 the audio socket).
 type fakeDevice struct {
-	t        *testing.T
 	serial   string
 	shellOut string
 	shellErr error

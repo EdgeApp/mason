@@ -1,0 +1,10 @@
+# golangci-lint v1 (Mason's Makefile pins v1.64.8): the default linters.
+issues:
+  # Report every finding, not the first 50 per linter or 3 of a kind.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  exclude-rules:
+    # A test's ignored Close or Write would fail the test anyway.
+    - path: _test\.go
+      linters:
+        - errcheck
