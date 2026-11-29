@@ -394,6 +394,12 @@ Later 3.4.x fixes come in from maestro-d with a subtree pull:
 git subtree pull --prefix=engine https://github.com/EdgeApp/maestro-d.git maestro-d-v<VERSION>
 ```
 
+The tree under `engine/` is already maestro-d 4.0, whose daemon is split
+into `pkg/hubd` and `pkg/cli/hubcmd` with two binaries, so such a pull
+merges a 3.4.x fix into the 4.0 layout: it conflicts across `pkg/daemon`
+and `pkg/cli`, and each conflict is resolved toward the 4.0 layout, with the
+fix moved to where 4.0 keeps that code.
+
 The root `Makefile` drives the engine:
 
 | Target                  | What it does                                                                                          |
