@@ -250,11 +250,11 @@ describe('leases.json with several leases per device', () => {
     assert.equal(currentLease(recs, 'd', now + 1.5 * 3600_000)?.id, 'soon')
   })
 
-  test('recordLease replaces by id and keeps the device’s other leases; the CLI’s file reads back', () => {
+  test('recordLease replaces by id and keeps the device’s other leases; the CLI’s file reads back', async () => {
     const future = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
-    recordLease('h', { id: 'a', device: 'd', expiresAt: future, ttlSec: 60 })
-    recordLease('h', { id: 'b', device: 'd', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 3600 })
-    recordLease('h', { id: 'a', device: 'd', expiresAt: future, ttlSec: 120 })
+    await recordLease('h', { id: 'a', device: 'd', expiresAt: future, ttlSec: 60 })
+    await recordLease('h', { id: 'b', device: 'd', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 3600 })
+    await recordLease('h', { id: 'a', device: 'd', expiresAt: future, ttlSec: 120 })
     const recs = loadLeases()
     assert.equal(recs.length, 2)
     assert.equal(recs.find((r) => r.id === 'a').ttlSec, 120)
@@ -268,8 +268,8 @@ describe('leases.json with several leases per device', () => {
     assert.equal(g?.id, 'go-1')
     assert.equal(g?.startsAt, '2099-03-03T00:00:00Z')
     // A started lease replaces the device's other started entries and keeps its reservations.
-    recordLease('h', { id: 'old', device: 'g', startsAt: '2020-01-01T00:00:00Z', expiresAt: '2020-01-01T01:00:00Z', ttlSec: 3600 })
-    recordLease('h', { id: 'new', device: 'g', startsAt: '2021-01-01T00:00:00Z', expiresAt: future, ttlSec: 3600 })
+    await recordLease('h', { id: 'old', device: 'g', startsAt: '2020-01-01T00:00:00Z', expiresAt: '2020-01-01T01:00:00Z', ttlSec: 3600 })
+    await recordLease('h', { id: 'new', device: 'g', startsAt: '2021-01-01T00:00:00Z', expiresAt: future, ttlSec: 3600 })
     const ids = loadLeases().filter((r) => r.device === 'g').map((r) => r.id).sort()
     assert.deepEqual(ids, ['go-1', 'new'])
   })
@@ -277,7 +277,7 @@ describe('leases.json with several leases per device', () => {
   test('two handles borrow the same shell lease and the second recovers independently', async () => {
     leaseState = 'active'
     const md = await MaestroD.connect({ hub: addr })
-    recordLease(md.leaseKey, LEASE)
+    await recordLease(md.leaseKey, LEASE)
     const first = await md.attach({ device: LEASE.device })
     const second = await md.attach({ device: LEASE.device })
     assert.equal(first.lease.id, LEASE.id)
@@ -292,8 +292,8 @@ describe('leases.json with several leases per device', () => {
 
   test('bare device ID attaches to an unshared phone with its saved qualified credential', async () => {
     const md = await MaestroD.connect({ hub: addr })
-    recordLease(md.leaseKey, { ...LEASE, device: 'phone@hub' })
-    recordLease('http://another-hub', { ...LEASE, device: 'phone@elsewhere' })
+    await recordLease(md.leaseKey, { ...LEASE, device: 'phone@hub' })
+    await recordLease('http://another-hub', { ...LEASE, device: 'phone@elsewhere' })
     const dev = await md.attach({ device: 'phone' })
     assert.equal(dev.id, 'phone@hub')
     assert.equal(dev.lease.id, LEASE.id)
@@ -305,7 +305,7 @@ describe('leases.json with several leases per device', () => {
     leaseState = 'active'
     const md = await MaestroD.connect({ hub: addr })
     const saved = { appId: 'shell.app', env: { COLOR: 'green' } }
-    recordLease(md.leaseKey, LEASE, saved)
+    await recordLease(md.leaseKey, LEASE, saved)
     attachReused = true
     await md.attach({ device: LEASE.device })
     const dev = await md.attach({ device: LEASE.device, appId: 'ignored' })
@@ -321,7 +321,7 @@ describe('leases.json with several leases per device', () => {
 
   test('static attach keeps connection options out of the driver request and the saved grant', async () => {
     const hub = `http://${addr}`
-    recordLease(hub, { ...LEASE, startsAt: '2020-01-01T00:00:00Z' })
+    await recordLease(hub, { ...LEASE, startsAt: '2020-01-01T00:00:00Z' })
     const driver = { platform: 'mock', appId: 'example.app', noAppInstall: true }
     await MaestroD.attach({ url: hub, token: 'secret', log() {}, device: 'mock-1', ...driver })
     const req = requests.find(r => r.url.endsWith('/attach'))
@@ -332,15 +332,15 @@ describe('leases.json with several leases per device', () => {
 
   test('attach() sends the started lease on file, not a reservation; LEASE_NOT_STARTED keeps the record', async () => {
     const md = await MaestroD.connect({ hub: addr, token: 't' })
-    recordLease(md.leaseKey, { id: 'now', device: 'mock-1', startsAt: '2020-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z', ttlSec: 60 })
-    recordLease(md.leaseKey, { id: 'later', device: 'mock-1', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 60 })
+    await recordLease(md.leaseKey, { id: 'now', device: 'mock-1', startsAt: '2020-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z', ttlSec: 60 })
+    await recordLease(md.leaseKey, { id: 'later', device: 'mock-1', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 60 })
     const dev = await md.attach({ device: 'mock-1' })
     assert.equal(requests.filter((x) => x.url.endsWith('/attach')).at(-1).headers['x-maestro-lease'], 'now')
     await md.close()
     // Only the reservation on file: it is sent, and LEASE_NOT_STARTED drops nothing.
     fs.rmSync(leasesPath(), { force: true })
     const md2 = await MaestroD.connect({ hub: addr, token: 't' })
-    recordLease(md2.leaseKey, { id: 'later', device: 'mock-1', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 60 })
+    await recordLease(md2.leaseKey, { id: 'later', device: 'mock-1', startsAt: '2099-01-01T00:00:00Z', expiresAt: '2099-01-01T01:00:00Z', ttlSec: 60 })
     const dev2 = await md2.attach({ device: 'mock-1' })
     await assert.rejects(
       () => dev2.tapOn('x'),
@@ -356,14 +356,14 @@ describe('leases.json with several leases per device', () => {
 test('concurrent scripts and a CLI reservation retain every grant and its attach options', async () => {
   const hub = 'http://lab'
   const workers = Array.from({ length: 8 }, (_, i) => String(i))
-  for (const id of workers) recordLease(hub, { id, device: `old-${id}` })
+  for (const id of workers) await recordLease(hub, { id, device: `old-${id}` })
   const run = promisify(execFile)
   const module = new URL('../dist/esm/leasefile.js', import.meta.url).href
   const scripts = workers.map((id) => {
     const script = `
       import { recordLease } from ${JSON.stringify(module)}
       const [hub, id] = process.argv.slice(1)
-      recordLease(hub, { id, device: 'current-' + id }, { appId: 'app-' + id }, false)
+      await recordLease(hub, { id, device: 'current-' + id }, { appId: 'app-' + id }, false)
     `
     return run(process.execPath, ['--input-type=module', '-e', script, hub, id])
   })

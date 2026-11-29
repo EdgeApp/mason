@@ -74,7 +74,7 @@ test('a held emulator follows its grant and retries at most once on the verified
   const hub = '127.0.0.1:' + server.address().port
   const md = await MaestroD.connect({ hub })
   const d = await md.lease({ select: { platform: 'android' }, attach: { appId: 'fixture.checkout' } })
-  recordLease(md.leaseKey, sibling, { appId: 'sibling.app' })
+  await recordLease(md.leaseKey, sibling, { appId: 'sibling.app' })
   const window = d.lease.expiresAt
   lease.device = ''
   await assert.rejects(d.tapOn('absent'), e => e.code === 'DEVICE_NOT_FOUND')
@@ -98,9 +98,9 @@ test('a held emulator follows its grant and retries at most once on the verified
   const other = await MaestroD.connect({ hub })
   // An older window for the same original target now sorts before the live
   // grant by current serial. Its earlier start must lose across both records.
-  recordLease(md.leaseKey, { ...lease, id: 'past@lab', device: original, startsAt: new Date(Date.now() - 60000).toISOString() })
-  recordLease(md.leaseKey, { ...lease, id: 'past@lab', device: 'emulator-5550@lab', startsAt: new Date(Date.now() - 60000).toISOString() })
-  recordLease(md.leaseKey, { ...lease, startsAt: new Date(Date.now() - 30000).toISOString() })
+  await recordLease(md.leaseKey, { ...lease, id: 'past@lab', device: original, startsAt: new Date(Date.now() - 60000).toISOString() })
+  await recordLease(md.leaseKey, { ...lease, id: 'past@lab', device: 'emulator-5550@lab', startsAt: new Date(Date.now() - 60000).toISOString() })
+  await recordLease(md.leaseKey, { ...lease, startsAt: new Date(Date.now() - 30000).toISOString() })
   const alias = await other.attach({ device: original, appId: 'fixture.checkout' })
   assert.equal(alias.id, next)
   assert.equal(access.length, 1)
@@ -129,7 +129,7 @@ test('a held emulator follows its grant and retries at most once on the verified
   const kept = loadLeases().find(r => r.id === lease.id)
   assert.deepEqual([kept.device, kept.originalDevice, kept.ttlSec, kept.expiresAt, kept.attach], [next, original, 1800, lease.expiresAt, { appId: 'fixture.checkout' }])
   // A sibling grant on the expired grant's original serial survives its expiry.
-  recordLease(md.leaseKey, { ...sibling, id: 'keeper@lab', device: original }, { appId: 'keeper.app' })
+  await recordLease(md.leaseKey, { ...sibling, id: 'keeper@lab', device: original }, { appId: 'keeper.app' })
   md.transport.leases.set(original, 'keeper@lab')
   failCommand = 1
   expireOnLookup = true

@@ -167,6 +167,8 @@ export class MaestroD {
   // A serial previously returned by this client can still be held by a caller.
   // Keep those aliases even when leases.json cannot be written.
   private readonly emulatorAliases = new Map<string, Set<string>>()
+  /** leases.json writes, one after another in the order they were made. */
+  private leaseWrites: Promise<unknown> = Promise.resolve()
   /**
    * AWS Device Farm itself, without a device: the account, the uploaded
    * apps, an upload from the daemon's machine (a local caller only) and the
@@ -207,8 +209,8 @@ export class MaestroD {
       }
     }
     // A lease the hub reports expired leaves leases.json too.
-    transport.onLeaseExpired = (_device, lease) => {
-      this.forgetLease({ id: lease })
+    transport.onLeaseExpired = async (_device, lease) => {
+      await this.forgetLease({ id: lease })
     }
   }
 
@@ -294,6 +296,7 @@ export class MaestroD {
     const held = [...this.leased.values()]
     try {
       await Promise.allSettled(held.map((dev) => dev.release()))
+      await this.leaseWrites
     } finally {
       this.transport.close()
     }
@@ -391,7 +394,7 @@ export class MaestroD {
       }
       throw err
     }
-    this.recordLease(res.lease)
+    await this.recordLease(res.lease)
     return res.lease
   }
 
@@ -434,7 +437,7 @@ export class MaestroD {
     return this.bindDevice(info, lease, opts.attach === false ? undefined : savedAttach(opts.attach ?? {}), signal, true)
   }
 
-  private bindDevice(info: DeviceInfo, lease: Lease, cfg: AttachOptions | undefined, signal: AbortSignal | undefined, owned: boolean, requestedDevice?: string): MaestroDevice {
+  private async bindDevice(info: DeviceInfo, lease: Lease, cfg: AttachOptions | undefined, signal: AbortSignal | undefined, owned: boolean, requestedDevice?: string): Promise<MaestroDevice> {
     if (isEmulatorTarget(lease.device) && info.id !== lease.device) {
       if (this.transport.leases.get(lease.device) === lease.id) this.transport.leases.delete(lease.device)
       requestedDevice ??= lease.device
@@ -444,47 +447,58 @@ export class MaestroD {
     // file references so either client can reopen it after a hub restart.
     // Older hubs omit attachReused on a redundant plain attach.
     const keepAttach = cfg !== undefined && (info.attachReused ?? Object.keys(cfg).length === 0)
-    cfg = this.recordLease(lease, cfg, owned, requestedDevice, keepAttach) ?? cfg
+    cfg = (await this.recordLease(lease, cfg, owned, requestedDevice, keepAttach)) ?? cfg
     const dev = new MaestroDevice(this.transport, this, info, signal)
     dev.holdLease(lease, {
-      onRenew: (l) => this.recordLease(l, undefined, false),
-      onRebind: (l) => this.recordLease(l, undefined, false),
+      onRenew: async (l) => {
+        await this.recordLease(l, undefined, false)
+      },
+      onRebind: async (l) => {
+        await this.recordLease(l, undefined, false)
+      },
       reattach: cfg && ((base, sig) => this.openAttach(base, cfg, sig)),
-      onRelease: (_d, l) => {
+      onRelease: async (_d, l) => {
         this.leased.delete(l.id)
-        this.forgetLease(l)
+        await this.forgetLease(l)
       },
     })
     if (owned) this.leased.set(lease.id, dev)
     return dev
   }
 
+  /**
+   * Run one leases.json write after the ones before it. A write that fails
+   * leaves the live grant usable (the hub is the authority) and is reported
+   * as a process warning, never dropped silently.
+   */
+  private writeLeaseFile<T>(what: string, write: () => Promise<T>): Promise<T | undefined> {
+    const run = this.leaseWrites.then(write).catch((err: unknown) => {
+      process.emitWarning(`maestro-d: could not ${what}: ${err instanceof Error ? err.message : String(err)}`, { code: 'MAESTRO_D_LEASE_FILE' })
+      return undefined
+    })
+    this.leaseWrites = run
+    return run
+  }
+
   /** Record a lease in leases.json (best effort: the hub is the authority). */
-  private recordLease(lease: Lease, attach?: AttachOptions, replaceStarted = true, requestedDevice?: string, keepAttach = false): AttachOptions | undefined {
+  private async recordLease(lease: Lease, attach?: AttachOptions, replaceStarted = true, requestedDevice?: string, keepAttach = false): Promise<AttachOptions | undefined> {
     if (isEmulatorTarget(lease.device)) {
       const aliases = this.emulatorAliases.get(lease.id) ?? new Set<string>()
       aliases.add(lease.device)
       if (requestedDevice) aliases.add(requestedDevice)
       this.emulatorAliases.set(lease.id, aliases)
     }
-    try {
-      return recordLease(this.leaseKey, lease, attach, replaceStarted, requestedDevice, this.bin, keepAttach)
-    } catch {
-      // The live grant remains usable when its local record cannot be saved.
-      return undefined
-    }
+    return await this.writeLeaseFile(`record lease ${lease.id}`, () =>
+      recordLease(this.leaseKey, lease, attach, replaceStarted, requestedDevice, this.bin, keepAttach),
+    )
   }
 
-  private forgetLease(lease: Pick<Lease, 'id'>): void {
+  private async forgetLease(lease: Pick<Lease, 'id'>): Promise<void> {
     this.emulatorAliases.delete(lease.id)
     for (const [device, credential] of this.transport.leases) {
       if (credential === lease.id) this.transport.leases.delete(device)
     }
-    try {
-      dropLease(this.leaseKey, lease.id, this.bin)
-    } catch {
-      // see recordLease
-    }
+    await this.writeLeaseFile(`drop lease ${lease.id}`, () => dropLease(this.leaseKey, lease.id, this.bin))
   }
 
   /**
@@ -656,7 +670,7 @@ export class MaestroD {
         `/v1/leases/${encodeURIComponent(id)}`, { signal },
       )).lease
     } catch (err) {
-      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED') this.forgetLease({ id })
+      if (err instanceof MaestroError && err.code === 'LEASE_EXPIRED') await this.forgetLease({ id })
       throw err
     }
     if (lease.id !== id) throw MaestroError.of('LEASE_EXPIRED', 'the hub returned a different grant')
@@ -702,7 +716,7 @@ export class MaestroD {
     grant ??= this.emulatorGrant(id)
     if (!grant) return { id, lease: null }
     const lease = await this.activeGrant(grant, signal)
-    this.recordLease(lease, undefined, false)
+    await this.recordLease(lease, undefined, false)
     return { id: lease.device, lease: lease.id }
   }
 

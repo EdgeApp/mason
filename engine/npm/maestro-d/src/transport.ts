@@ -173,7 +173,7 @@ export class Transport {
    */
   readonly leases = new Map<string, string>()
   /** Told when the daemon answers LEASE_EXPIRED to a request that carried a lease; the lease is forgotten first. */
-  onLeaseExpired?: (device: string, lease: string) => void
+  onLeaseExpired?: (device: string, lease: string) => void | Promise<void>
   /**
    * Names another lease this client holds on a device besides `failed`
    * (undefined for none): a request refused LEASE_NOT_STARTED or
@@ -230,13 +230,13 @@ export class Transport {
   }
 
   /** Forget a lease the daemon reported expired (409 LEASE_EXPIRED for a request that carried it). */
-  private noteLeaseExpired(path: string, lease: string | undefined, res: RawResponse): void {
+  private async noteLeaseExpired(path: string, lease: string | undefined, res: RawResponse): Promise<void> {
     const id = pathDevice(path)
     if (id === undefined || !lease || res.status !== 409) return
     // A HEAD's answer has no body: its code is in the X-Maestro-Error-Code header.
     if (MaestroError.fromResponse(res.status, res.body.toString('utf8'), undefined, codeFromHeaders(res.headers)).code !== 'LEASE_EXPIRED') return
     if (this.leases.get(id) === lease) this.leases.delete(id)
-    this.onLeaseExpired?.(id, lease)
+    await this.onLeaseExpired?.(id, lease)
   }
 
   private request(reqOpts: http.RequestOptions, cb: (res: http.IncomingMessage) => void): http.ClientRequest {
@@ -291,7 +291,7 @@ export class Transport {
         const code = MaestroError.fromResponse(res.status, res.body.toString('utf8'), undefined, codeFromHeaders(res.headers)).code
         const alt = code === 'LEASE_NOT_STARTED' || code === 'LEASE_EXPIRED' ? this.otherLease(id, lease) : undefined
         if (alt && alt !== lease) {
-          this.noteLeaseExpired(path, lease, res)
+          await this.noteLeaseExpired(path, lease, res)
           this.leases.set(id, alt)
           lease = alt
           swapped = true
@@ -299,7 +299,7 @@ export class Transport {
           continue
         }
       }
-      this.noteLeaseExpired(path, lease, res)
+      await this.noteLeaseExpired(path, lease, res)
       return res
     }
   }
@@ -526,7 +526,7 @@ export class Transport {
       const chunks: Buffer[] = []
       for await (const c of res) chunks.push(c as Buffer)
       const raw: RawResponse = { status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }
-      this.noteLeaseExpired(path, lease, raw)
+      await this.noteLeaseExpired(path, lease, raw)
       throw MaestroError.fromResponse(raw.status, raw.body.toString('utf8'), undefined, codeFromHeaders(res.headers))
     }
     const out = new Mp4Boxes()

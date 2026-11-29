@@ -12,8 +12,9 @@
 // records one there, and a script in the same home attaches with it.
 //
 // Writes use the bundled client to hold leases.json.lock from read to rename.
+// They run it asynchronously, so a write never blocks the event loop.
 
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -120,20 +121,27 @@ export function findLease(hub: string, device: string): LeaseRecord | undefined 
  * device's other started entries when the device has a stable ID. An
  * emulator serial can be reused while its previous grant is still active.
  */
-export function recordLease(hub: string, lease: Lease, attach?: AttachOptions, replaceStarted = true, requestedDevice?: string, bin?: string, keepAttach = false): AttachOptions | undefined {
-  return updateLeaseFile({ hub, lease, attach, replaceStarted, requestedDevice, keepAttach }, bin)
+export async function recordLease(hub: string, lease: Lease, attach?: AttachOptions, replaceStarted = true, requestedDevice?: string, bin?: string, keepAttach = false): Promise<AttachOptions | undefined> {
+  return await updateLeaseFile({ hub, lease, attach, replaceStarted, requestedDevice, keepAttach }, bin)
 }
 
 /** Remove the entry for lease id on one hub. */
-export function dropLease(hub: string, id: string, bin?: string): void {
-  updateLeaseFile({ hub, drop: id }, bin)
+export async function dropLease(hub: string, id: string, bin?: string): Promise<void> {
+  await updateLeaseFile({ hub, drop: id }, bin)
 }
 
-function updateLeaseFile(update: object, bin?: string): AttachOptions | undefined {
-  const saved = execFileSync(binaryPath(bin), ['lease-file-update'], {
-    input: JSON.stringify(update),
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
+async function updateLeaseFile(update: object, bin?: string): Promise<AttachOptions | undefined> {
+  const file = binaryPath(bin)
+  const saved = await new Promise<string>((resolve, reject) => {
+    const child = execFile(file, ['lease-file-update'], { encoding: 'utf8' }, (err, stdout, stderr) => {
+      if (err) {
+        const why = stderr.trim() || err.message
+        reject(new Error(`${file} lease-file-update could not update ${leasesPath()}: ${why}`))
+        return
+      }
+      resolve(stdout)
+    })
+    child.stdin?.end(JSON.stringify(update))
   })
   return (JSON.parse(saved) as AttachOptions | null) ?? undefined
 }
