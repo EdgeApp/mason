@@ -175,11 +175,13 @@ func writeLockedLeases(fn func([]leaseRecord) []leaseRecord) error {
 	if err := os.MkdirAll(daemon.Home(), 0o700); err != nil {
 		return err
 	}
-	lock, err := fsage.LockFile(leasesPath() + ".lock")
-	if err != nil {
-		return err
+	// A filesystem without file locks (NFS or SMB answering ENOLCK or
+	// ENOTSUP) must not lose the lease: the record is written unlocked.
+	if lock, err := fsage.LockFile(leasesPath() + ".lock"); err != nil {
+		common.Progress("warning: lock %s: %v (updating it unlocked)", leasesPath(), err)
+	} else {
+		defer fsage.UnlockFile(lock)
 	}
-	defer fsage.UnlockFile(lock)
 	return saveLeases(fn(loadLeases()))
 }
 
