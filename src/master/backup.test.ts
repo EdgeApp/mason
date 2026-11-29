@@ -1861,6 +1861,45 @@ describe('Backups after settings edits, and retries of failed backups', function
     )
   })
 
+  it('U13.19 an edit made during a change that records no run is scheduled when the change ends', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 300_000
+    // As a secret change for a project deleted while it waited: its work
+    // throws before it pushes.
+    await assert.rejects(
+      t.backups.change(async () => {
+        t.edit()
+        t.backups.touch()
+        assert.equal(t.live().length, 0, 'marked, not scheduled')
+        throw new Error('No project named gone')
+      }),
+      /No project named gone/,
+    )
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0, 'the last backup is old enough: at once')
+    await t.fire(t.live()[0]!)
+    assert.equal(t.runs().length, 2)
+    // As a secret change refused on the snapshot copy.
+    await assert.rejects(
+      t.backups.change(async (push) => {
+        t.edit()
+        t.backups.touch()
+        await push(() => {
+          throw new Error('refused on the copy')
+        })
+      }),
+      /refused on the copy/,
+    )
+    assert.equal(t.runs().length, 2, 'no run is kept for it')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 120_000, 'two minutes after the last backup')
+    // A change that ends with nothing pending schedules nothing.
+    await t.advance(120_000)
+    await t.backups.change(async () => undefined)
+    assert.equal(t.live().length, 0)
+  })
+
   it('U13.20 a backup that cannot start records no run but still retries, at the next wait in the sequence', async () => {
     const t = await setup()
     t.failing.push = true

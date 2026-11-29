@@ -853,7 +853,25 @@ export class Backups {
       )
     } finally {
       this.inFlight--
+      // A change refused on the copy, or whose work threw before its push,
+      // records no run: an edit made meanwhile is scheduled here instead.
+      this.schedulePending()
     }
+  }
+
+  /** Schedules an edit still pending once nothing is queued or running and nothing is scheduled. */
+  private schedulePending(): void {
+    if (
+      this.stopping ||
+      this.inFlight > 0 ||
+      !this.pending ||
+      this.scheduled != null
+    )
+      return
+    const setting = this.options.setting()
+    if (setting == null) return
+    this.pending = false
+    this.schedule(this.debouncedAt(setting), false)
   }
 
   /**
