@@ -2,6 +2,24 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Actor } from './roles.js'
 import { migrateMaster } from './schema.js'
 
+/**
+ * Audited actions that are not settings edits, so they do not back up
+ * before the hourly tick: runs, sign-ins, a discovery run, and the Apple
+ * sign-in's code steps. An entry ending in `.` names every action under it.
+ */
+export const NOT_EDITS: readonly string[] = [
+  'run.',
+  'session.',
+  'project.discover',
+  'apple.resend',
+  'apple.code',
+]
+
+const isEdit = (action: string): boolean =>
+  !NOT_EDITS.some((entry) =>
+    entry.endsWith('.') ? action.startsWith(entry) : action === entry,
+  )
+
 /** The master's database: migrations, transactions, audit and change log. */
 export class MasterDatabase {
   constructor(
@@ -28,6 +46,23 @@ export class MasterDatabase {
         'INSERT INTO audit(actor,action,target,at,via) VALUES(?,?,?,?,?)',
       )
       .run(actor.accountId ?? null, action, target, this.now(), actor.label)
+    if (isEdit(action)) this.edited()
+  }
+  /** Called after each settings edit, in the edit's turn and transaction; the master backs up from here. */
+  readonly edits = new Set<() => void>()
+  /**
+   * Tells the listeners a settings edit was written. A listener that throws
+   * is logged: an edit never fails because of its backup.
+   */
+  edited(): void {
+    for (const listener of this.edits)
+      try {
+        listener()
+      } catch (error) {
+        console.error(
+          `A settings edit could not schedule its backup: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
   }
   /** Called after each recorded change, in the master's process. */
   readonly listeners = new Set<
