@@ -176,7 +176,7 @@ const usage = `Usage:
   mason apple sign-in [--apple-id <id>] [--password-stdin] | status | sign-out
   mason setup --username <name> --password-stdin [--api-key-out <file>]
   mason setup --restore --repository <url> --key-file <file> [--branch <b>] [--date YYYY-MM-DD]
-  mason backup                             back up now (the master does it hourly once configured)
+  mason backup                             back up now (the master also backs up within two minutes of a settings edit, and hourly)
   mason people list | add --file <json> | set <id> --file <json> | remove <id>
   mason groups list | add --file <json> | set <id> --file <json> | remove <id>
   mason api <GET|POST|PUT|DELETE> <path> [--file <json>] [--key-file <file>] [--url <origin>] [--pin <pin>]
@@ -239,6 +239,7 @@ function printStatus(status: NodeStatus, io: MainIO): void {
     ['Pairing', status.pairing],
     ['Setup', status.setup],
     ['Test endpoints', status.testEndpoints ? 'enabled' : undefined],
+    ['Backup', status.backup],
   ]
   for (const [label, value] of lines)
     if (value != null) io.out(`${label}: ${value}`)

@@ -23,7 +23,7 @@ beforeEach(() => sessionStorage.clear())
 afterEach(() => cleanup())
 
 const main = (): HTMLElement =>
-  screen.getByRole('region', { name: 'Hourly backup' })
+  screen.getByRole('region', { name: 'Encrypted backup' })
 const keyCard = (): HTMLElement | null =>
   screen.queryByRole('region', { name: 'Backup key' })
 const stateLine = (): string => text(main().querySelector('.m-backups__state'))
@@ -42,8 +42,10 @@ describe('Backups', () => {
     screen.getByText(
       'Encrypted copies of this master, kept in a git repository.',
     )
-    await screen.findByRole('region', { name: 'Hourly backup' })
-    within(main()).getByText(/^Every hour the master encrypts a snapshot/)
+    await screen.findByRole('region', { name: 'Encrypted backup' })
+    within(main()).getByText(
+      'The master encrypts a snapshot of its database and pushes it to a git repository within two minutes of a settings change, and every hour when anything else changed. Add the deploy key below to that repository with write access.',
+    )
     assert.match(
       stateLine(),
       /^Last backup (Today|Yesterday) \d{4} \S+ \(3d9e1a7c\), pushed with the deploy key\.$/,
@@ -78,8 +80,44 @@ describe('Backups', () => {
     )
   })
 
-  it('says what pushed the last backup, or that it failed, or that none has run', async () => {
+  it('says what pushed the last backup, that nothing changed since, or that it failed, or that none has run', async () => {
     const lines: Array<[Parameters<typeof backupFixture>[0], RegExp]> = [
+      [
+        { lastUnchanged: { at: NOW - 60_000, commit: '3d9e1a7c5e6f' } },
+        /^Unchanged as of (Today|Yesterday) \d{4} \S+, last pushed (Today|Yesterday) \d{4} \S+ \(3d9e1a7c\), with the deploy key\.$/,
+      ],
+      [
+        {
+          auth: 'github',
+          deployKey: undefined,
+          lastSuccess: {
+            at: NOW - 30 * 60_000,
+            commit: 'abcdef1234567890',
+            kind: 'commit',
+            auth: 'github',
+          },
+          lastUnchanged: { at: NOW - 60_000, commit: 'abcdef1234567890' },
+        },
+        /^Unchanged as of .+, last pushed .+ \(abcdef12\), with the GitHub connection\.$/,
+      ],
+      [
+        {
+          lastSuccess: {
+            at: NOW - 30 * 60_000,
+            commit: 'abcdef1234567890',
+            kind: 'commit',
+          },
+          lastUnchanged: { at: NOW - 60_000, commit: 'abcdef1234567890' },
+        },
+        /^Unchanged as of .+, last pushed .+ \(abcdef12\)\.$/,
+      ],
+      [
+        {
+          lastSuccess: undefined,
+          lastUnchanged: { at: NOW - 60_000, commit: 'abcdef1234567890' },
+        },
+        /^Unchanged as of .+ \(abcdef12\)\.$/,
+      ],
       [
         {
           auth: 'github',
@@ -120,7 +158,7 @@ describe('Backups', () => {
     ]
     for (const [fields, line] of lines) {
       openAdmin('/backups', { [SETTING]: backupFixture(fields) }, 'admin')
-      await screen.findByRole('region', { name: 'Hourly backup' })
+      await screen.findByRole('region', { name: 'Encrypted backup' })
       assert.match(stateLine(), line)
       cleanup()
     }
@@ -130,7 +168,7 @@ describe('Backups', () => {
       { [SETTING]: backupFixture({ auth: 'github', deployKey: undefined }) },
       'admin',
     )
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     assert.equal(within(main()).queryByText(/Deploy key/), null)
   })
 
@@ -160,7 +198,7 @@ describe('Backups', () => {
       { [SETTING]: { configured: false, backedUp: false } },
       'admin',
     )
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     assert.equal(stateLine(), 'No backup has run yet.')
     within(main()).getByText('Not set up')
     const repository = within(main()).getByLabelText(
@@ -206,7 +244,7 @@ describe('Backups', () => {
       },
       'admin',
     )
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     const repository = within(main()).getByLabelText('Repository')
     const branch = within(main()).getByLabelText('Branch')
     fireEvent.change(branch, { target: { value: ' ' } })
@@ -305,7 +343,7 @@ describe('Backups', () => {
 
   it('gives a manager no key card, and a viewer without settings.change read-only fields', async () => {
     openAdmin('/backups', { [SETTING]: managerView }, 'manager')
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     assert.equal(keyCard(), null)
     within(main()).getByRole('button', { name: 'Save' })
     cleanup()
@@ -315,7 +353,7 @@ describe('Backups', () => {
       'manager',
       sessionWithout('manager', ['settings.change']),
     )
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     assert.equal(within(main()).queryByRole('button', { name: 'Save' }), null)
     assert.equal(
       (within(main()).getByLabelText('Repository') as HTMLInputElement)
@@ -333,7 +371,7 @@ describe('Backups', () => {
     await heading('Backups')
     screen.getByLabelText('Loading the backup setting')
     slow.release()
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
     cleanup()
     const app = openAdmin(
       '/backups',
@@ -343,7 +381,7 @@ describe('Backups', () => {
     await screen.findByText('The backup setting could not be read')
     app.node.set(SETTING, backupFixture())
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-    await screen.findByRole('region', { name: 'Hourly backup' })
+    await screen.findByRole('region', { name: 'Encrypted backup' })
   })
 })
 

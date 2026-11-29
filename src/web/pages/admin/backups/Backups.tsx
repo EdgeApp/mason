@@ -1,5 +1,5 @@
-// Backups, on the master (screen-15-backups): where the hourly encrypted
-// snapshot goes and how the last one went, the repository form and the
+// Backups, on the master (screen-15-backups): where the encrypted snapshot
+// goes and how the last one went, the repository form and the
 // deploy key to add to it. An administrator also gets the backup key once
 // backups are configured, and confirms they stored it. "Skip for now"
 // leaves for the home and keeps it from sending them back here for the
@@ -43,6 +43,17 @@ export function backupStatus(view: BackupSettingView): {
   return { status: 'no_backup' }
 }
 
+/** Which credential pushed a backup, for the state line. */
+const pushedWith = (auth: 'deployKey' | 'github'): string =>
+  auth === 'github' ? 'the GitHub connection' : 'the deploy key'
+
+/** A time in the design language's format, with its machine-readable instant. */
+function When({ at, now }: { at: number; now: number }): JSX.Element {
+  return (
+    <time dateTime={new Date(at).toISOString()}>{absoluteTime(at, now)}</time>
+  )
+}
+
 /** How the last backup went, in a sentence. */
 function StateLine({
   view,
@@ -52,17 +63,39 @@ function StateLine({
   now: number
 }): JSX.Element {
   const success = view.lastSuccess
+  const unchanged = view.lastUnchanged
+  // A quiet master: the last backup found nothing new to push.
+  if (view.backedUp && unchanged != null)
+    return (
+      <p className="m-t-callout m-backups__state">
+        Unchanged as of <When at={unchanged.at} now={now} />
+        {success == null ? (
+          <>
+            {' '}
+            (
+            <span className="m-t-mono-sm">
+              {unchanged.commit.slice(0, SHA)}
+            </span>
+            )
+          </>
+        ) : (
+          <>
+            , last pushed <When at={success.at} now={now} /> (
+            <span className="m-t-mono-sm">{success.commit.slice(0, SHA)}</span>)
+            {success.auth == null ? '' : `, with ${pushedWith(success.auth)}`}
+          </>
+        )}
+        .
+      </p>
+    )
   if (view.backedUp && success != null)
     return (
       <p className="m-t-callout m-backups__state">
-        Last backup{' '}
-        <time dateTime={new Date(success.at).toISOString()}>
-          {absoluteTime(success.at, now)}
-        </time>{' '}
-        (<span className="m-t-mono-sm">{success.commit.slice(0, SHA)}</span>)
+        Last backup <When at={success.at} now={now} /> (
+        <span className="m-t-mono-sm">{success.commit.slice(0, SHA)}</span>)
         {success.auth == null
           ? ''
-          : `, pushed with ${success.auth === 'github' ? 'the GitHub connection' : 'the deploy key'}`}
+          : `, pushed with ${pushedWith(success.auth)}`}
         .
       </p>
     )
@@ -91,7 +124,7 @@ function SkipForNow(): JSX.Element {
   )
 }
 
-/** The hourly backup: state, the repository form and the deploy key. */
+/** The backup: state, the repository form and the deploy key. */
 function BackupCard({
   view,
   change,
@@ -152,7 +185,7 @@ function BackupCard({
         <div className="m-card__title">
           <Icon name="backup" />
           <h2 className="m-t-title3" id="backup-title">
-            Hourly backup
+            Encrypted backup
           </h2>
         </div>
         <StatusPill
@@ -162,9 +195,10 @@ function BackupCard({
       </header>
       <div className="m-card__body m-stack">
         <p className="m-t-callout m-backups__intro">
-          Every hour the master encrypts a snapshot of its database and pushes
-          it to a git repository. Add the deploy key below to that repository
-          with write access.
+          The master encrypts a snapshot of its database and pushes it to a git
+          repository within two minutes of a settings change, and every hour
+          when anything else changed. Add the deploy key below to that
+          repository with write access.
         </p>
         <StateLine view={view} now={Date.now()} />
         <form

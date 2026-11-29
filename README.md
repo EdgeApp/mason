@@ -308,9 +308,11 @@ edit, replace and delete them there and see the audit, and developers see
 their names and configs. Each change is to one variant, made on the tab or
 through `/api/v2/projects/<slug>/secrets` (a file up to 5 MiB), and is pushed
 in an encrypted backup before it is saved, so changing secrets needs backups
-configured. Every view and change is audited. A host forwards an API request
-of at most 512 KB, a file of about 380 KiB once in base64, so send a larger
-file to the master directly.
+configured. Every other settings change is backed up within two minutes, and
+the master checks hourly for anything else that changed; a backup with
+nothing new pushes nothing. Every view and change is audited. A host
+forwards an API request of at most 512 KB, a file of about 380 KiB once in
+base64, so send a larger file to the master directly.
 
 ## Pipelines
 
