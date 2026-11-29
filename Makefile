@@ -11,7 +11,9 @@ export ENGINE_VERSION
 # it is built and run with this toolchain.
 LINT_VERSION := v1.64.8
 LINT_TOOLCHAIN := go1.25.6
-LINT_BIN := $(CURDIR)/dist/tools/golangci-lint
+# The pins name the directory, so changing either builds a fresh binary.
+LINT_DIR := $(CURDIR)/dist/tools/golangci-lint-$(LINT_VERSION)-$(LINT_TOOLCHAIN)
+LINT_BIN := $(LINT_DIR)/golangci-lint
 # Lint another platform's build (LINT_GOOS=linux, as CI does).
 LINT_GOOS ?=
 
@@ -29,7 +31,7 @@ engine-vet:
 	cd engine && go vet ./...
 
 $(LINT_BIN):
-	GOBIN=$(CURDIR)/dist/tools GOTOOLCHAIN=$(LINT_TOOLCHAIN) go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(LINT_VERSION)
+	GOBIN=$(LINT_DIR) GOTOOLCHAIN=$(LINT_TOOLCHAIN) go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(LINT_VERSION)
 
 engine-lint: $(LINT_BIN)
 	cd engine && GOTOOLCHAIN=$(LINT_TOOLCHAIN) $(if $(LINT_GOOS),GOOS=$(LINT_GOOS)) $(LINT_BIN) run ./...
