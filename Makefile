@@ -40,16 +40,20 @@ engine-test:
 	cd engine && go test -race -timeout 30m ./...
 
 # Coverage of the lines changed since the last maestro-d import. Fails below
-# 90%. An import (git subtree add or pull) is the latest first-parent merge
-# whose second parent is a maestro-d commit: go.mod at its root and no
-# engine/. A pull request's merge has Mason's tree as its second parent, and
-# a pull's resolved engine/ tree may differ from the tag's, so the trees are
-# not compared.
-ENGINE_IMPORT = $$(git log --first-parent --merges --format=%H | while read -r c; do \
-	if git cat-file -e $$c^2:go.mod 2>/dev/null && ! git cat-file -e $$c^2:engine 2>/dev/null; then echo $$c; break; fi; done)
+# 90%. An import (git subtree add or pull) is a merge whose first parent is a
+# Mason commit (no go.mod at its root) and whose second parent is a maestro-d
+# commit (go.mod at its root and no engine/). The walk follows every parent,
+# not only the first: once this branch lands through a pull request's merge,
+# the imports sit on that merge's second parent. maestro-d's own merges have
+# go.mod in their first parent, and Mason's pull request merges have none in
+# their second, so neither matches. --topo-order lists a later import before
+# the one it pulled on top of. A pull's resolved engine/ tree may differ from
+# the tag's, so the trees are not compared.
+ENGINE_IMPORT = $$(git rev-list --merges --topo-order HEAD | while read -r c; do \
+	if ! git cat-file -e $$c^1:go.mod 2>/dev/null && git cat-file -e $$c^2:go.mod 2>/dev/null && ! git cat-file -e $$c^2:engine 2>/dev/null; then echo $$c; break; fi; done)
 
 engine-cover:
-	@base=$(ENGINE_IMPORT); if [ -z "$$base" ]; then echo "engine-cover: no maestro-d import on the first-parent line" >&2; exit 1; fi; \
+	@base=$(ENGINE_IMPORT); if [ -z "$$base" ]; then echo "engine-cover: no maestro-d import in the history" >&2; exit 1; fi; \
 	echo "engine-cover: changes since import $$base"; \
 	$(MAKE) -C engine cover-changed COVER_BASE=$$base
 
