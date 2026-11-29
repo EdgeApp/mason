@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -217,5 +218,54 @@ func TestBarePeerAcquisitionReplaysBeforeLocalDiscovery(t *testing.T) {
 		if rec.Header().Get(daemon.HeaderReplayed) != "true" || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Lease.ID != replay.LeaseID || result.Lease.Device != "a1@hub-a" {
 			t.Fatalf("retry: %d %s", rec.Code, rec.Body)
 		}
+	}
+}
+
+// A stopping hub refuses a keyed selector's attempt before any handler runs:
+// the attempt is finished as not granted and the search goes on, so a retry
+// with the same request id is not pinned to the stopping hub.
+func TestKeyedSelectorPassesOverAStoppingHub(t *testing.T) {
+	journal := &testSelectorJournal{}
+	stopping, entry := twoHubs(t, func(c *Config, _ *daemon.Config) { c.SelectorJournal = journal })
+	ctx := context.Background()
+	for _, id := range []string{"b1@hub-b", "b2@hub-b"} {
+		if _, err := entry.client().AcquireLease(ctx, daemon.LeaseRequest{Device: id}); err != nil {
+			t.Fatalf("lease %s: %v", id, err)
+		}
+	}
+	stopping.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/leases" {
+			writeError(w, 0, daemon.Errorf(daemon.CodeDaemonUnavailable, "daemon is shutting down"))
+			return true
+		}
+		return false
+	})
+	body := `{"select":{"platform":"mock"},"ttlSec":60}`
+	code, data := entry.do(t, http.MethodPost, "/v1/leases", body, daemon.HeaderRequestID, "keyed-stopping")
+	if code == http.StatusOK || codeIn(data) != daemon.CodeDeviceInUse || journal.pending != nil {
+		t.Fatalf("selector with a stopping hub: %d %s pending %+v", code, data, journal.pending)
+	}
+	stopping.setHook(func(http.ResponseWriter, *http.Request) bool { return false })
+	code, data = entry.do(t, http.MethodPost, "/v1/leases", body, daemon.HeaderRequestID, "keyed-stopping")
+	if code != http.StatusOK || !strings.Contains(string(data), "@hub-a") || journal.replay == nil {
+		t.Fatalf("retry after the hub is back: %d %s", code, data)
+	}
+}
+
+// A fresh attempt whose owner has no link was never sent: it is finished as
+// not granted. A selector pass moves on; a pinned device answers the link error.
+func TestFreshSelectorAttemptWithoutALinkIsNotGranted(t *testing.T) {
+	for _, pass := range []string{"ready", "device"} {
+		t.Run(pass, func(t *testing.T) {
+			j := &testSelectorJournal{}
+			m := New(Config{Name: "alpha", SelectorJournal: j})
+			rt := &router{m: m}
+			attempt := daemon.SelectorAttempt{RequestID: "selector-01", Owner: "absent", Pass: pass, AttemptID: "selector-01/absent/" + pass,
+				Path: "/v1/leases", ForwardedBody: json.RawMessage(`{"select":{"platform":"mock"}}`)}
+			rec, finished := rt.dispatchSelector(selectorRequest(), attempt, true)
+			if finished != (pass == "device") || j.pending != nil || j.replay != nil || envelopeCode(rec.buf.Bytes()) != daemon.CodeDeviceNotFound {
+				t.Fatalf("finished %v pending %+v answer %s", finished, j.pending, rec.buf.Bytes())
+			}
+		})
 	}
 }

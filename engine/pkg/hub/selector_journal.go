@@ -104,12 +104,24 @@ func journalFailure(rec http.ResponseWriter, err error) {
 // Dispatch the stored bytes, even when fresh discovery would choose another
 // device. An incomplete response leaves the attempt pending for the next retry.
 // finished is false only when normal candidate selection may continue.
+//
+// An attempt the owner cannot have granted is finished as not granted, so the
+// selector moves on to the next hub: a fresh attempt whose owner has no link
+// (it was never sent), and an owner's explicit DAEMON_UNAVAILABLE (a stopping
+// hub refuses every request before its handlers run). Any other answer that is
+// not a decodable refusal stays pending.
 func (rt *router) dispatchSelector(r *http.Request, attempt daemon.SelectorAttempt, fresh bool) (*recorder, bool) {
 	journal := rt.m.cfg.SelectorJournal
 	failed := func(err error) (*recorder, bool) {
 		rec := newRecorder()
 		journalFailure(rec, err)
 		return rec, true
+	}
+	notGranted := func(rec *recorder) (*recorder, bool) {
+		if err := journal.FinishSelectorAttempt(attempt.RequestID, nil); err != nil {
+			return failed(err)
+		}
+		return rec, attempt.Pass == "device"
 	}
 	if fresh {
 		if err := journal.StoreSelectorAttempt(attempt); err != nil {
@@ -127,6 +139,10 @@ func (rt *router) dispatchSelector(r *http.Request, attempt daemon.SelectorAttem
 		rt.serveLocal(rec, tr)
 	} else {
 		link, e := rt.m.link(attempt.Owner)
+		if e != nil && fresh {
+			writeError(rec, 0, e)
+			return notGranted(rec)
+		}
 		if e != nil {
 			return failed(daemon.Errorf(daemon.CodePeerUnavailable, "hub %s is unavailable; its lease outcome is pending", attempt.Owner).WithDetails("hub", attempt.Owner))
 		}
@@ -142,7 +158,10 @@ func (rt *router) dispatchSelector(r *http.Request, attempt daemon.SelectorAttem
 		}
 		return rec, true
 	}
-	if !decoded || response.Error == nil || rec.status >= 500 || response.Error.Code == daemon.CodePeerUnavailable || response.Error.Code == daemon.CodeDaemonUnavailable {
+	if decoded && response.Error != nil && response.Error.Code == daemon.CodeDaemonUnavailable {
+		return notGranted(rec)
+	}
+	if !decoded || response.Error == nil || rec.status >= 500 || response.Error.Code == daemon.CodePeerUnavailable {
 		return failed(daemon.Errorf(daemon.CodePeerUnavailable, "lease outcome at hub %s is unknown; retry with the same request id", attempt.Owner).WithDetails("hub", attempt.Owner))
 	}
 	if err := journal.FinishSelectorAttempt(attempt.RequestID, nil); err != nil {
