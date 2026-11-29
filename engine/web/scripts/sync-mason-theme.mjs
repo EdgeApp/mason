@@ -1,4 +1,11 @@
 // Reproduce the vendored theme from the named Mason checkout.
+//
+// Inside Mason the engine sits beside the theme it copies (src/web/theme and
+// assets/fonts at the root), and the copy here is allowed to drift from it:
+// this dashboard is kept as maestro-d 4.0 built it until Mason's own hub UI
+// replaces it (phases P3-P6 of the device-hub plan), when the copy, its
+// fonts and the bundle in pkg/hubweb/dist go with it. From the root:
+// node engine/web/scripts/sync-mason-theme.mjs --from .
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
