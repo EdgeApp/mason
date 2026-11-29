@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -113,36 +114,66 @@ func writeLeases(path string, state leaseFile) error {
 	return err
 }
 
+// leaseFileCorrupt is a lease journal whose bytes were read but do not
+// parse, or that names a version this hub does not know. Only such a file
+// is moved aside; one the hub cannot read stays where it is.
+type leaseFileCorrupt struct {
+	path string
+	err  error
+}
+
+func (e *leaseFileCorrupt) Error() string {
+	return fmt.Sprintf("parse lease state %s: %v", e.path, e.err)
+}
+func (e *leaseFileCorrupt) Unwrap() error { return e.err }
+
+// readLeaseBytes reads a journal. A missing file is (nil, nil); any other
+// failure names the path.
+func readLeaseBytes(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return nil, fmt.Errorf("read lease state %s: %w", path, err)
+	}
+	return data, nil
+}
+
 // readLeases upgrades the old schedule before archiving it. A v2 file
 // always wins, including when a crash left both names in the directory.
 func readLeases(path string) (leaseFile, error) {
 	var f leaseFile
-	data, err := os.ReadFile(path)
-	if !errors.Is(err, fs.ErrNotExist) {
-		if err == nil {
-			err = json.Unmarshal(data, &f)
+	data, err := readLeaseBytes(path)
+	if err != nil {
+		return f, err
+	}
+	if data != nil {
+		if err := json.Unmarshal(data, &f); err != nil {
+			return f, &leaseFileCorrupt{path: path, err: err}
 		}
-		if err == nil && f.Version != 2 {
-			err = fmt.Errorf("unsupported leases version %d", f.Version)
-		}
-		if err != nil {
-			return f, &os.PathError{Op: "read lease state", Path: path, Err: err}
+		if f.Version != 2 {
+			return f, &leaseFileCorrupt{path: path, err: fmt.Errorf("unsupported leases version %d", f.Version)}
 		}
 		return f, nil
 	}
 	legacy := filepath.Join(filepath.Dir(path), "scheduled-leases.json")
-	data, err = os.ReadFile(legacy)
-	if errors.Is(err, fs.ErrNotExist) {
+	data, err = readLeaseBytes(legacy)
+	if err != nil {
+		return f, err
+	}
+	if data == nil {
 		return leaseFile{Version: 2}, nil
 	}
 	var old struct {
 		Reservations []leaseRecord `json:"reservations"`
 	}
-	if err == nil {
-		err = json.Unmarshal(data, &old)
-	}
-	if err != nil {
-		return f, &os.PathError{Op: "read lease state", Path: legacy, Err: err}
+	if err := json.Unmarshal(data, &old); err != nil {
+		return f, &leaseFileCorrupt{path: legacy, err: err}
 	}
 	f = leaseFile{Version: 2, Leases: old.Reservations}
 	for i := range f.Leases {
@@ -153,6 +184,26 @@ func readLeases(path string) (leaseFile, error) {
 		return f, fmt.Errorf("migrate lease state: %w", err)
 	}
 	return f, os.Rename(legacy, legacy+".migrated")
+}
+
+// quarantineLeases moves an unparseable journal to the first free name
+// among path.bad, path.bad.1, path.bad.2, …, so no earlier copy is ever
+// overwritten. The hub's singleton lock keeps other writers out.
+func quarantineLeases(path string) (string, error) {
+	for i := 0; ; i++ {
+		name := path + ".bad"
+		if i > 0 {
+			name += "." + strconv.Itoa(i)
+		}
+		_, err := os.Lstat(name)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return name, err
+		}
+		return name, os.Rename(path, name)
+	}
 }
 
 func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
@@ -261,18 +312,20 @@ func (s *Server) saveLeases() error { return s.queueLeases(true).wait() }
 func (s *Server) loadLeases() error {
 	path := LeasesPath(s.cfg.Name)
 	f, err := readLeases(path)
-	if err != nil {
-		// A failed migration write must leave the source available to retry.
-		var pe *os.PathError
-		if !errors.As(err, &pe) || pe.Op != "read lease state" {
-			return err
+	// Only content that does not parse is moved aside. A file the hub cannot
+	// read (permissions, I/O) and a failed migration write stay in place, and
+	// the error fails the hub's start.
+	var corrupt *leaseFileCorrupt
+	if errors.As(err, &corrupt) {
+		name, moveErr := quarantineLeases(corrupt.path)
+		if moveErr != nil {
+			return fmt.Errorf("move unparseable %s to %s: %w (%v)", corrupt.path, name, moveErr, err)
 		}
-		path = pe.Path
-		if renameErr := os.Rename(path, path+".bad"); renameErr != nil {
-			return fmt.Errorf("moving unreadable state: %w (read: %v)", renameErr, err)
-		}
-		logger.Warn("leases: moved unreadable %s to .bad: %v", path, err)
+		logger.Warn("leases: moved unparseable %s to %s: %v", corrupt.path, name, corrupt.err)
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	t := s.leases
 	prunedRemoved := f.Removed.prune(t.now())

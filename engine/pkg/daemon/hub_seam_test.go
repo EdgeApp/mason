@@ -2,11 +2,17 @@ package daemon
 
 import (
 	"context"
-	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
 
 // recordingHub exercises the host's side of the interface. Unexpected hooks
@@ -118,5 +124,69 @@ func TestHubSeam(t *testing.T) {
 	plain := New(Config{Name: "plain"}, Deps{})
 	if got := request(plain.Handler(), "GET /v1/leases"); !strings.Contains(got.Body.String(), "not a hub") {
 		t.Fatalf("plain leases: %s", got.Body)
+	}
+}
+
+// A hub whose Start fails on its lease journal stops Run before the
+// dashboard, the socket or the TCP listener opens.
+func TestServer_RunStopsOnHubStartError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		perm bool
+		make func(path string) error
+		want string
+	}{
+		{"mode 000", true, func(path string) error { return os.WriteFile(path, []byte(`{"version":2}`), 0) }, "permission denied"},
+		{"directory", false, func(path string) error { return os.Mkdir(path, 0o700) }, "is a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.perm && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("file modes do not stop this process")
+			}
+			t.Setenv(EnvHome, t.TempDir())
+			journal := HubLeasesPath()
+			if err := os.MkdirAll(filepath.Dir(journal), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.make(journal); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(journal, 0o700) })
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := ln.Addr().String()
+			_ = ln.Close()
+			opened := false
+			s := New(Config{Name: "hub", HubProcess: true, Hub: NewTestHub(), HTTPAddr: addr, Token: "tok", ReportsDir: t.TempDir(),
+				OpenWeb: func() (WebListener, error) { opened = true; return nil, errors.New("dashboard opened") }}, Deps{})
+			err = s.Run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), journal) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("run: %v", err)
+			}
+			if opened {
+				t.Fatal("the dashboard opened")
+			}
+			again, err := net.Listen("tcp", addr)
+			if err != nil {
+				t.Fatalf("the TCP address is still bound: %v", err)
+			}
+			_ = again.Close()
+			entries, err := os.ReadDir(HubRunDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if e.Type()&os.ModeSocket != 0 {
+					t.Fatalf("socket left in the run directory: %s", e.Name())
+				}
+			}
+			if sock, err := hubSocketPath(); err != nil {
+				t.Fatal(err)
+			} else if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+				t.Fatalf("socket %s: %v", sock, err)
+			}
+		})
 	}
 }

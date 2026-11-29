@@ -182,3 +182,85 @@ func TestE2E_HubLeaseFile(t *testing.T) {
 	}
 	t.Logf("$ cat %s.migrated\n%s", legacyFile, copied)
 }
+
+// The built hub refuses to start on a journal it cannot read and leaves the
+// file in place. Content that does not parse goes to the first free .bad
+// name, and a later copy never overwrites an earlier one.
+func TestE2E_HubLeaseJournalUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-000 file")
+	}
+	e := newE2E(t)
+	home := filepath.Join(e.cwd, "journal-hub")
+	writeSharedMocks(t, home, "mock-1")
+	env := []string{daemon.EnvHome + "=" + home, "MAESTRO_D_MOCK_DEVICES=mock-1"}
+	start := func() result {
+		t.Helper()
+		return e.runEnv(env, "maestro-d-hub", "start", "--name", "journal", "--no-mdns", "--listen", "127.0.0.1:0", "--token", "journal-token", "--peer-token", "journal-peer", "--json")
+	}
+	stop := func() {
+		t.Helper()
+		if r := e.runEnv(env, "maestro-d-hub", "stop"); r.code != 0 {
+			t.Fatalf("stop: %+v", r)
+		}
+	}
+	t.Cleanup(func() { e.runEnv(env, "maestro-d-hub", "stop") })
+	journal := filepath.Join(home, "hub", "leases.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	valid := []byte(`{"version":2,"leases":[]}` + "\n")
+	if err := os.WriteFile(journal, valid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(journal, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(journal, 0o600) })
+	r := start()
+	if r.code == 0 || !strings.Contains(r.stdout+r.stderr, journal) || !strings.Contains(r.stdout+r.stderr, "permission denied") {
+		t.Fatalf("start on an unreadable journal: %+v", r)
+	}
+	if st, err := os.Stat(journal); err != nil || st.Mode().Perm() != 0 || st.Size() != int64(len(valid)) {
+		t.Fatalf("journal after the refused start: %v %v", st, err)
+	}
+	if matches, _ := filepath.Glob(journal + ".bad*"); len(matches) != 0 {
+		t.Fatalf("quarantined: %v", matches)
+	}
+	if err := os.Chmod(journal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(journal); err != nil || string(got) != string(valid) {
+		t.Fatalf("journal bytes changed: %q %v", got, err)
+	}
+	quarantine := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(journal, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r := start(); r.code != 0 {
+			t.Fatalf("start on %q: %+v", content, r)
+		}
+		stop()
+	}
+	quarantine("{garbage")
+	if got := string(mustReadFile(t, journal+".bad")); got != "{garbage" {
+		t.Fatalf(".bad holds %q", got)
+	}
+	quarantine("{garbage2")
+	if got := string(mustReadFile(t, journal+".bad")); got != "{garbage" {
+		t.Fatalf(".bad overwritten with %q", got)
+	}
+	if got := string(mustReadFile(t, journal+".bad.1")); got != "{garbage2" {
+		t.Fatalf(".bad.1 holds %q", got)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
