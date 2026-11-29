@@ -123,11 +123,12 @@ func versionLess(a, b string) bool {
 	as, bs := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < len(as) || i < len(bs); i++ {
 		var x, y int
+		// A part that is not a number compares as 0.
 		if i < len(as) {
-			fmt.Sscanf(as[i], "%d", &x)
+			_, _ = fmt.Sscanf(as[i], "%d", &x)
 		}
 		if i < len(bs) {
-			fmt.Sscanf(bs[i], "%d", &y)
+			_, _ = fmt.Sscanf(bs[i], "%d", &y)
 		}
 		if x != y {
 			return x < y

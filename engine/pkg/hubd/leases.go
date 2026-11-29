@@ -452,14 +452,6 @@ func overlapErr(device string, c *leaseEntry) *daemon.Error {
 		WithDetails("holder", c.holder, "startsAt", starts, "expiresAt", expires)
 }
 
-// isPending reports whether id is a reservation that has not started.
-func (t *leaseTable) isPending(id string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e := t.byID[id]
-	return e != nil && e.pending()
-}
-
 // notStartedErr is LEASE_NOT_STARTED for a request under reservation e.
 func notStartedErr(e *leaseEntry) *daemon.Error {
 	starts := e.starts.UTC().Format(time.RFC3339)
@@ -1420,7 +1412,8 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		attachedInfo, ae := s.Attach(ar.Context(), entry.device, &cfg)
 		stop()
 		if ae != nil {
-			s.endLease(entry, endAttachFailed)
+			// The request answers with the attach error.
+			_ = s.endLease(entry, endAttachFailed)
 			daemon.WriteError(w, ae)
 			return
 		}
@@ -2155,7 +2148,8 @@ func (s *Server) endStoppedLease(ctx context.Context, reason string, devices ...
 		if e != nil && !ended[e] {
 			ended[e] = true
 			e.stopped.Store(true)
-			s.endLease(e, reason)
+			// A failed journal save comes back from the wait at the end.
+			_ = s.endLease(e, reason)
 		}
 	}
 	if v, ok := ctx.Value(leaseCtxKey{}).(leaseCtx); ok && v.e != nil {
@@ -2164,7 +2158,7 @@ func (s *Server) endStoppedLease(ctx context.Context, reason string, devices ...
 		if v.doneWork != nil {
 			v.doneWork()
 		}
-		s.endLease(v.e, reason)
+		_ = s.endLease(v.e, reason)
 	}
 	for _, d := range devices {
 		s.leases.mu.Lock()

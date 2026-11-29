@@ -16,9 +16,6 @@ import (
 	"time"
 
 	"errors"
-	"github.com/devicelab-dev/maestro-runner/pkg/core"
-	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
-	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
@@ -165,18 +162,6 @@ func TestServer_DeviceConfigFlag(t *testing.T) {
 	env.s.ApplyDeviceConfig(nil) // nothing to mark is not an error
 }
 
-const resetCall = "DELETE /shape/mock-1"
-
-func countCalls(ss *shaperServer, call string) int {
-	n := 0
-	for _, c := range ss.calls() {
-		if c == call {
-			n++
-		}
-	}
-	return n
-}
-
 // A reset that never answers holds the teardown for its bound only.
 func TestServer_SessionEndResetIsBounded(t *testing.T) {
 	env := newTestEnv(t, 0)
@@ -206,28 +191,6 @@ func TestServer_SessionEndResetIsBounded(t *testing.T) {
 	if atomic.LoadInt32(&env.cleanups) != 1 {
 		t.Fatalf("the driver was not closed: %d", env.cleanups)
 	}
-}
-
-// airplaneDriver records the airplane-mode values a device was set to.
-type airplaneDriver struct {
-	*mock.Driver
-	mu   sync.Mutex
-	seen []bool
-}
-
-func (d *airplaneDriver) Execute(step flow.Step) *core.CommandResult {
-	if s, ok := step.(*flow.SetAirplaneModeStep); ok {
-		d.mu.Lock()
-		d.seen = append(d.seen, s.Enabled)
-		d.mu.Unlock()
-	}
-	return d.Driver.Execute(step)
-}
-
-func (d *airplaneDriver) got() []bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]bool(nil), d.seen...)
 }
 
 // A listing logs an unusable config once per problem, not once per poll.
