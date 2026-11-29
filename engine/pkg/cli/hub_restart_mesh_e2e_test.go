@@ -124,6 +124,7 @@ func meshLeases(t *testing.T, h *restartHub) []daemon.Lease {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
 func testLostMeshGrant(t *testing.T, e *e2e, betweenHubs bool) {
 	t.Helper()
 	a := newRestartHub(t, e, "entry", "mock-a")
