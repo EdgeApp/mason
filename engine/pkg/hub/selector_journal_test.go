@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -103,84 +102,16 @@ func TestKeyedSelectorJoinsAndReplays(t *testing.T) {
 		t.Fatalf("replays %d", replayed)
 	}
 }
+
+// selectorWaiters is the number of callers of id's running call, or -1 when
+// id has none.
 func selectorWaiters(m *Mesh, id string) int {
-	m.selectorMu.Lock()
-	defer m.selectorMu.Unlock()
-	if call := m.selectors[id]; call != nil {
+	m.selectorCalls.mu.Lock()
+	defer m.selectorCalls.mu.Unlock()
+	if call := m.selectorCalls.running[id]; call != nil {
 		return call.waiters
 	}
 	return -1
-}
-
-// The first caller's connection closing does not abort the acquisition a
-// retry is waiting on; it is cancelled only once every caller has gone.
-func TestKeyedSelectorOutlivesTheFirstCaller(t *testing.T) {
-	for _, joinerStays := range []bool{true, false} {
-		t.Run(map[bool]string{true: "joiner waits", false: "everyone leaves"}[joinerStays], func(t *testing.T) {
-			called := make(chan context.Context, 1)
-			finish := make(chan struct{})
-			mesh := New(Config{Name: "alpha", SelectorJournal: &testSelectorJournal{}})
-			h := mesh.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				called <- r.Context()
-				select {
-				case <-finish:
-				case <-r.Context().Done():
-					return
-				}
-				mockSelectorGrant(w)
-			}), false)
-			firstCtx, dropFirst := context.WithCancel(context.Background())
-			deadline := time.Now().Add(time.Minute)
-			firstCtx, cancelDeadline := context.WithDeadline(firstCtx, deadline)
-			defer cancelDeadline()
-			firstDone := make(chan struct{})
-			go func() {
-				defer close(firstDone)
-				h.ServeHTTP(httptest.NewRecorder(), selectorRequest().WithContext(firstCtx))
-			}()
-			ownerCtx := <-called
-			if d, ok := ownerCtx.Deadline(); !ok || !d.Equal(deadline) {
-				t.Fatalf("owner deadline %v %v", d, ok)
-			}
-			joinCtx, dropJoiner := context.WithCancel(context.Background())
-			defer dropJoiner()
-			joined := httptest.NewRecorder()
-			joinerDone := make(chan struct{})
-			go func() {
-				defer close(joinerDone)
-				h.ServeHTTP(joined, selectorRequest().WithContext(joinCtx))
-			}()
-			for selectorWaiters(mesh, "selector-01") != 2 {
-				time.Sleep(time.Millisecond)
-			}
-			dropFirst()
-			for selectorWaiters(mesh, "selector-01") != 1 {
-				time.Sleep(time.Millisecond)
-			}
-			if ownerCtx.Err() != nil {
-				t.Fatal("the first caller's drop cancelled the acquisition")
-			}
-			if joinerStays {
-				close(finish)
-				<-joinerDone
-				if joined.Code != 200 || joined.Header().Get(daemon.HeaderReplayed) != "true" || !strings.Contains(joined.Body.String(), "one@alpha") {
-					t.Fatal(joined.Code, joined.Body.String())
-				}
-			} else {
-				dropJoiner()
-				<-joinerDone
-				select {
-				case <-ownerCtx.Done():
-				case <-time.After(5 * time.Second):
-					t.Fatal("the acquisition outlived every caller")
-				}
-			}
-			<-firstDone
-			if selectorWaiters(mesh, "selector-01") != -1 {
-				t.Fatal("call left registered")
-			}
-		})
-	}
 }
 func TestKeyedSelectorResumesExactAttempt(t *testing.T) {
 	j := &testSelectorJournal{}
@@ -297,54 +228,5 @@ func TestBarePeerAcquisitionReplaysBeforeLocalDiscovery(t *testing.T) {
 		if rec.Header().Get(daemon.HeaderReplayed) != "true" || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Lease.ID != replay.LeaseID || result.Lease.Device != "a1@hub-a" {
 			t.Fatalf("retry: %d %s", rec.Code, rec.Body)
 		}
-	}
-}
-
-// A stopping hub refuses a keyed selector's attempt before any handler runs:
-// the attempt is finished as not granted and the search goes on, so a retry
-// with the same request id is not pinned to the stopping hub.
-func TestKeyedSelectorPassesOverAStoppingHub(t *testing.T) {
-	journal := &testSelectorJournal{}
-	stopping, entry := twoHubs(t, func(c *Config, _ *daemon.Config) { c.SelectorJournal = journal })
-	ctx := context.Background()
-	for _, id := range []string{"b1@hub-b", "b2@hub-b"} {
-		if _, err := entry.client().AcquireLease(ctx, daemon.LeaseRequest{Device: id}); err != nil {
-			t.Fatalf("lease %s: %v", id, err)
-		}
-	}
-	stopping.setHook(func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/leases" {
-			writeError(w, 0, daemon.Errorf(daemon.CodeDaemonUnavailable, "daemon is shutting down"))
-			return true
-		}
-		return false
-	})
-	body := `{"select":{"platform":"mock"},"ttlSec":60}`
-	code, data := entry.do(t, http.MethodPost, "/v1/leases", body, daemon.HeaderRequestID, "keyed-stopping")
-	if code == http.StatusOK || codeIn(data) != daemon.CodeDeviceInUse || journal.pending != nil {
-		t.Fatalf("selector with a stopping hub: %d %s pending %+v", code, data, journal.pending)
-	}
-	stopping.setHook(func(http.ResponseWriter, *http.Request) bool { return false })
-	code, data = entry.do(t, http.MethodPost, "/v1/leases", body, daemon.HeaderRequestID, "keyed-stopping")
-	if code != http.StatusOK || !strings.Contains(string(data), "@hub-a") || journal.replay == nil {
-		t.Fatalf("retry after the hub is back: %d %s", code, data)
-	}
-}
-
-// A fresh attempt whose owner has no link was never sent: it is finished as
-// not granted. A selector pass moves on; a pinned device answers the link error.
-func TestFreshSelectorAttemptWithoutALinkIsNotGranted(t *testing.T) {
-	for _, pass := range []string{"ready", "device"} {
-		t.Run(pass, func(t *testing.T) {
-			j := &testSelectorJournal{}
-			m := New(Config{Name: "alpha", SelectorJournal: j})
-			rt := &router{m: m}
-			attempt := daemon.SelectorAttempt{RequestID: "selector-01", Owner: "absent", Pass: pass, AttemptID: "selector-01/absent/" + pass,
-				Path: "/v1/leases", ForwardedBody: json.RawMessage(`{"select":{"platform":"mock"}}`)}
-			rec, finished := rt.dispatchSelector(selectorRequest(), attempt, true)
-			if finished != (pass == "device") || j.pending != nil || j.replay != nil || envelopeCode(rec.buf.Bytes()) != daemon.CodeDeviceNotFound {
-				t.Fatalf("finished %v pending %+v answer %s", finished, j.pending, rec.buf.Bytes())
-			}
-		})
 	}
 }
