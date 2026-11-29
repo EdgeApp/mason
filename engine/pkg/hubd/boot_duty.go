@@ -2,6 +2,7 @@ package hubd
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,17 +16,178 @@ type bootDuty struct {
 	AVD    string `json:"avd,omitempty"`
 }
 
-// A duty that discovery cannot discharge is retried at most once per
-// bootDutyRetryEvery, and dropped once nothing it could discharge has been
-// listed for bootDutyAbsentFor.
+// A duty that discovery cannot discharge is retried bootDutyRetryFirst
+// after its first miss, at doubling delays up to bootDutyRetryCap after
+// later ones, and dropped once nothing it could discharge has been listed
+// for bootDutyAbsentFor.
 const (
-	bootDutyRetryEvery = time.Minute
+	bootDutyRetryFirst = time.Second
+	bootDutyRetryCap   = time.Minute
 	bootDutyAbsentFor  = 15 * time.Minute
+	// bootDutyMaxAttempts is where the miss count stops: retryDelay is the
+	// cap from there on, so the shift never overflows.
+	bootDutyMaxAttempts = 7
 )
 
-type dutyRetry struct {
-	next   time.Time // no retry before this
-	absent time.Time // first miss of an unbroken run with nothing listed
+// retryDelay is the wait after the nth miss in a row: 1, 2, 4, 8, 16, 32 s,
+// then one minute.
+func retryDelay(n int) time.Duration {
+	if n >= bootDutyMaxAttempts {
+		return bootDutyRetryCap
+	}
+	return bootDutyRetryFirst << max(n-1, 0)
+}
+
+// dutyState is one boot duty and the pacing of its retries. The pacing
+// lives in memory only: after a restart every duty is due at once.
+type dutyState struct {
+	duty        bootDuty
+	attempts    int       // misses in a row
+	next        time.Time // no attempt before this
+	absentSince time.Time // first miss of an unbroken run with nothing listed
+}
+
+// dutyVerdict is the outcome of one attempt at a duty.
+type dutyVerdict uint8
+
+const (
+	// dutyMissed leaves the duty for a later attempt: its device is not
+	// listed (yet), is listed but unresolved, or would not shut down.
+	dutyMissed dutyVerdict = iota
+	// dutyDischarged: the device was shut down or is confirmed down.
+	dutyDischarged
+	// dutyHandedOff: a successor lease on the device took the duty over.
+	dutyHandedOff
+	// The final outcomes, each dropped with one log line:
+	// dutyGone: nothing the duty could discharge was listed for
+	// bootDutyAbsentFor.
+	dutyGone
+	// dutyOwnedElsewhere: another daemon has the device attached, and the
+	// hub never shuts down a device another daemon holds.
+	dutyOwnedElsewhere
+	// dutyImpossible: no device can ever match (an emulator serial with no
+	// AVD name).
+	dutyImpossible
+)
+
+// dutyBook holds a hub's boot duties by key. It is guarded by the lease
+// table's lock and changed only through its methods.
+type dutyBook struct {
+	states map[string]*dutyState
+}
+
+// add records d, due at once, with no attempts and no absence. An existing
+// state for the same key keeps its pacing and takes d's device.
+func (b *dutyBook) add(d bootDuty) {
+	if st := b.states[d.key()]; st != nil {
+		st.duty = d
+		return
+	}
+	if b.states == nil {
+		b.states = map[string]*dutyState{}
+	}
+	b.states[d.key()] = &dutyState{duty: d}
+}
+
+func (b *dutyBook) drop(key string) { delete(b.states, key) }
+
+func (b *dutyBook) state(key string) (dutyState, bool) {
+	st := b.states[key]
+	if st == nil {
+		return dutyState{}, false
+	}
+	return *st, true
+}
+
+// due returns, in key order, the states whose next attempt is not after now.
+func (b *dutyBook) due(now time.Time) []dutyState {
+	var out []dutyState
+	for _, st := range b.states {
+		if !now.Before(st.next) {
+			out = append(out, *st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].duty.key() < out[j].duty.key() })
+	return out
+}
+
+// all returns every duty in key order.
+func (b *dutyBook) all() []bootDuty {
+	out := make([]bootDuty, 0, len(b.states))
+	for _, st := range b.states {
+		out = append(out, st.duty)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
+	return out
+}
+
+// record applies one attempt's verdict to the duty under key; listed says
+// whether discovery listed a device the duty could discharge. A miss
+// defers the next attempt by retryDelay; every other verdict drops the
+// duty, a final one with a log line. It reports whether the duty was
+// dropped, which the caller persists. A key no longer in the book (handed
+// off or dropped meanwhile) is left alone.
+func (b *dutyBook) record(key string, verdict dutyVerdict, listed bool, now time.Time) bool {
+	st := b.states[key]
+	if st == nil {
+		return false
+	}
+	var why string
+	switch verdict {
+	case dutyMissed:
+		st.attempts = min(st.attempts+1, bootDutyMaxAttempts)
+		st.next = now.Add(retryDelay(st.attempts))
+		if listed {
+			st.absentSince = time.Time{}
+		} else if st.absentSince.IsZero() {
+			st.absentSince = now
+		}
+		return false
+	case dutyGone:
+		why = "not listed for " + now.Sub(st.absentSince).Round(time.Second).String()
+	case dutyOwnedElsewhere:
+		why = "owned by another daemon"
+	case dutyImpossible:
+		why = "no device can ever match an emulator serial with no AVD name"
+	}
+	if why != "" {
+		logger.Warn("lease: dropped the shutdown of %s (AVD %q): %s", st.duty.Device, st.duty.AVD, why)
+	}
+	delete(b.states, key)
+	return true
+}
+
+// impossible reports that no device can ever match d: adb reuses emulator
+// serials, so a serial with no AVD name identifies nothing.
+func (d bootDuty) impossible() bool { return d.AVD == "" && daemon.IsEmulatorSerial(d.Device) }
+
+// classifyDuty decides one attempt at st's duty from a discovery list.
+// owned reports whether another daemon has a device attached; stop shuts
+// one down. A device that is resolved and free is stopped (or confirmed
+// shut down). listed reports whether discovery listed a device the duty
+// could discharge.
+func classifyDuty(st dutyState, live []daemon.DeviceInfo, owned func(id string) bool, stop func(daemon.DeviceInfo) error, now time.Time) (verdict dutyVerdict, listed bool) {
+	d := st.duty
+	if d.impossible() {
+		return dutyImpossible, false
+	}
+	listed = !d.absent(live)
+	info, found := d.resolve(live)
+	switch {
+	case found && owned(info.ID):
+		return dutyOwnedElsewhere, true
+	case !found && !listed && !st.absentSince.IsZero() && now.Sub(st.absentSince) >= bootDutyAbsentFor:
+		return dutyGone, false
+	case !found:
+		return dutyMissed, listed
+	}
+	if !strings.EqualFold(info.State, "Shutdown") && !strings.HasPrefix(info.ID, daemon.AVDPrefix) {
+		if err := stop(info); err != nil {
+			logger.Warn("lease: shut down %s: %v", info.ID, err)
+			return dutyMissed, true
+		}
+	}
+	return dutyDischarged, true
 }
 
 func (d bootDuty) key() string {
@@ -52,7 +214,7 @@ func (e *leaseEntry) tableKey() string {
 // resolve uses discovery alone: a registry record may refer to a process
 // that has since lost its emulator serial. Ambiguous live names fail closed.
 func (d bootDuty) resolve(devices []daemon.DeviceInfo) (daemon.DeviceInfo, bool) {
-	if d.AVD == "" && daemon.IsEmulatorSerial(d.Device) {
+	if d.impossible() {
 		return daemon.DeviceInfo{}, false
 	}
 	var match daemon.DeviceInfo
@@ -81,7 +243,7 @@ func (d bootDuty) resolve(devices []daemon.DeviceInfo) (daemon.DeviceInfo, bool)
 // A listed but unresolved device (an AVD that adb cannot identify, two
 // matches) is present: its duty stays.
 func (d bootDuty) absent(devices []daemon.DeviceInfo) bool {
-	if d.AVD == "" && daemon.IsEmulatorSerial(d.Device) {
+	if d.impossible() {
 		return true
 	}
 	for _, info := range devices {
@@ -152,7 +314,7 @@ func (t *leaseTable) deviceKey(info daemon.DeviceInfo) string {
 func (t *leaseTable) transferDuty(d bootDuty) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if d.AVD == "" && daemon.IsEmulatorSerial(d.Device) {
+	if d.impossible() {
 		return false
 	}
 	next := t.successorLocked(d.key())
@@ -167,44 +329,8 @@ func (t *leaseTable) transferDuty(d bootDuty) bool {
 		return false
 	}
 	next.booted = true
-	t.dropDutyLocked(d.key())
+	t.duties.record(d.key(), dutyHandedOff, true, t.now())
 	return true
-}
-
-// The caller holds t.mu.
-func (t *leaseTable) dropDutyLocked(key string) {
-	delete(t.bootDuties, key)
-	delete(t.dutyRetries, key)
-}
-
-// missedDuty defers the next retry of a duty a discharge left in place, and
-// drops it once it has been absent from discovery for bootDutyAbsentFor. It
-// reports whether it dropped the duty.
-func (t *leaseTable) missedDuty(d bootDuty, absent bool) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	key := d.key()
-	if _, ok := t.bootDuties[key]; !ok {
-		return false
-	}
-	now := t.now()
-	r := t.dutyRetries[key]
-	r.next = now.Add(bootDutyRetryEvery)
-	switch {
-	case !absent:
-		r.absent = time.Time{}
-	case r.absent.IsZero():
-		r.absent = now
-	case now.Sub(r.absent) >= bootDutyAbsentFor:
-		logger.Warn("lease: dropped the shutdown of %s (AVD %q): not listed for %s", d.Device, d.AVD, now.Sub(r.absent).Round(time.Second))
-		t.dropDutyLocked(key)
-		return true
-	}
-	if t.dutyRetries == nil {
-		t.dutyRetries = map[string]dutyRetry{}
-	}
-	t.dutyRetries[key] = r
-	return false
 }
 
 // A scheduled successor can enter the handoff window during platform discovery.
@@ -221,43 +347,59 @@ func (s *Server) handOffBootDuty(d bootDuty, reason string) bool {
 	return transferred
 }
 
+// recordDuty applies one attempt's verdict to the duty under key and
+// reports whether it dropped the duty.
+func (t *leaseTable) recordDuty(key string, verdict dutyVerdict, listed bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.duties.record(key, verdict, listed, t.now())
+}
+
 // The caller reserves this device throughout discovery and shutdown. Other
 // devices can continue to receive grants and renewals while discovery runs.
 func (s *Server) dischargeBoot(d bootDuty, reason string) {
 	if s.handOffBootDuty(d, reason) {
 		return
 	}
-	live := s.Registry().Live("")
-	info, found := d.resolve(live)
+	var live []daemon.DeviceInfo
+	if !d.impossible() {
+		live = s.Registry().Live("")
+	}
+	s.attemptDuty(d, live, reason)
+}
+
+// attemptDuty makes one attempt at d from a discovery list: the successor
+// check, which discovery may have outlasted, then the classification. A
+// drop is persisted.
+func (s *Server) attemptDuty(d bootDuty, live []daemon.DeviceInfo, reason string) {
 	if s.handOffBootDuty(d, reason) {
 		return
 	}
-	if !found || s.cfg.FindDeviceOwner(info.ID) != nil {
-		s.missedBoot(d, !found && d.absent(live))
-		return
+	t := s.leases
+	t.mu.Lock()
+	st, ok := t.duties.state(d.key())
+	now := t.now()
+	t.mu.Unlock()
+	if !ok {
+		st = dutyState{duty: d}
 	}
-	if !strings.EqualFold(info.State, "Shutdown") && !strings.HasPrefix(info.ID, daemon.AVDPrefix) {
+	owned := func(id string) bool { return s.cfg.FindDeviceOwner(id) != nil }
+	stop := func(info daemon.DeviceInfo) error {
 		if err := s.Registry().StopLeaseBoot(info); err != nil {
-			logger.Warn("lease: shut down %s: %v", info.ID, err)
-			s.missedBoot(d, false)
-			return
+			return err
 		}
 		s.Events().Publish(daemon.Event{Type: "device.stopped", Device: info.ID, Message: "lease " + reason})
+		return nil
 	}
-	s.leases.mu.Lock()
-	s.leases.dropDutyLocked(d.key())
-	s.leases.mu.Unlock()
-	s.queueLeases(true)
-}
-
-func (s *Server) missedBoot(d bootDuty, absent bool) {
-	if s.leases.missedDuty(d, absent) {
+	verdict, listed := classifyDuty(st, live, owned, stop, now)
+	if t.recordDuty(d.key(), verdict, listed) {
 		s.queueLeases(true)
 	}
 }
 
-// retryBootDuties runs on every sweep: each undischarged duty whose
-// retry is due gets one more discharge.
+// retryBootDuties runs on every sweep. It takes the duties whose next
+// attempt is due, drops the impossible ones at once, and runs discovery
+// once for the rest, each of which gets one attempt from that list.
 func (s *Server) retryBootDuties() {
 	t := s.leases
 	s.leaseMu.Lock()
@@ -267,21 +409,47 @@ func (s *Server) retryBootDuties() {
 	}
 	t.mu.Lock()
 	var duties []bootDuty
+	dropped := false
 	now := t.now()
-	for _, d := range t.bootDuties {
-		if !t.ending[d.key()] && !now.Before(t.dutyRetries[d.key()].next) {
-			t.beginEndingLocked(d.key())
-			s.teardowns.add()
-			duties = append(duties, d)
+	for _, st := range t.duties.due(now) {
+		key := st.duty.key()
+		if t.ending[key] {
+			continue
 		}
+		if st.duty.impossible() {
+			dropped = t.duties.record(key, dutyImpossible, false, now) || dropped
+			continue
+		}
+		t.beginEndingLocked(key)
+		s.teardowns.add()
+		duties = append(duties, st.duty)
 	}
 	t.mu.Unlock()
 	s.leaseMu.Unlock()
-	for _, d := range duties {
-		s.dischargeBoot(d, endExpired)
+	if dropped {
+		s.queueLeases(true)
+	}
+	// Each duty's device stays reserved until its own attempt is done.
+	release := func(d bootDuty) {
 		t.mu.Lock()
 		t.doneEndingLocked(d.key())
 		t.mu.Unlock()
 		s.teardowns.done()
+	}
+	var pending []bootDuty
+	for _, d := range duties {
+		if s.handOffBootDuty(d, endExpired) {
+			release(d)
+			continue
+		}
+		pending = append(pending, d)
+	}
+	if len(pending) == 0 {
+		return
+	}
+	live := s.Registry().Live("")
+	for _, d := range pending {
+		s.attemptDuty(d, live, endExpired)
+		release(d)
 	}
 }
