@@ -546,11 +546,11 @@ describe('Configuration-free nodes', function () {
       // Not configured: no Backup line.
       assert.deepEqual(await backupLines(), [])
       assert.equal(node.status().backup, undefined)
-      await master.settings.set(localOperator, 'backup', {
-        repository: bare,
-        branch: 'backups',
-      })
-      // The setting is an edit: it backs up at once.
+      const setting = { repository: bare, branch: 'backups' }
+      await master.settings.set(localOperator, 'backup', setting)
+      // The save that made the deploy key waits; the next edit backs up at once.
+      assert.equal(master.backups.status().nextAt, undefined)
+      await master.settings.set(localOperator, 'backup', setting)
       for (let i = 0; master.backups.status().lastSuccess == null; i++) {
         assert(i < 300, 'the edit’s backup never pushed')
         await new Promise((resolve) => setTimeout(resolve, 20))
