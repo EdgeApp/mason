@@ -853,18 +853,19 @@ func (c *fanoutCache) drop(hub string) {
 // fanout asks every linked peer for path (scope=local) in parallel, each
 // within FanoutTimeout; answers are cached for CacheFor.
 func (m *Mesh) fanout(ctx context.Context, path, query string) []fanoutResult {
-	return m.fanoutWithLease(ctx, path, query, "", "", false)
+	return m.fanoutWithLease(ctx, path, query, "", "", m.cfg.CacheFor)
 }
 
-func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, refresh bool) []fanoutResult {
+// An answer younger than maxAge is taken from the cache.
+func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
 	links := m.linked()
 	out := make([]fanoutResult, len(links))
 	var wg sync.WaitGroup
 	for i, l := range links {
 		key := l.peer + " " + path + "?" + query
 		private := lease != "" && owner == l.peer
-		if !private && !refresh {
-			if res, ok := m.cache.get(key, m.cfg.CacheFor); ok {
+		if !private && maxAge > 0 {
+			if res, ok := m.cache.get(key, maxAge); ok {
 				out[i] = res
 				continue
 			}
@@ -1035,16 +1036,19 @@ func (rt *router) listDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q.Set("scope", "local")
-	rt.m.mergePeerDevices(&out, rt.m.fanoutWithLease(r.Context(), "/v1/devices", q.Encode(), lease, owner, false))
+	rt.m.mergePeerDevices(&out, rt.m.fanoutWithLease(r.Context(), "/v1/devices", q.Encode(), lease, owner, rt.m.cfg.CacheFor))
 	daemon.SetLocations(out.Devices, daemon.CallerMachine(r, !rt.tcp, daemon.MachineName()))
 	out.Devices = dq.Filter(out.Devices)
 	writeJSON(w, http.StatusOK, out)
 }
 
-// PollPublicDevices refreshes the public peer listing, including linked peers
+// PollPublicDevices returns the public peer listing, including linked peers
 // with an empty pool. It never sends a lease credential or a caller's headers.
+// A peer's answer younger than half of CacheFor is reused, so a dashboard's
+// poll shares a request with the listings around it, and a poll every CacheFor
+// still shows a peer's change by the next one.
 func (m *Mesh) PollPublicDevices(ctx context.Context) (daemon.DevicesResult, map[string]string) {
-	results := m.fanoutWithLease(ctx, "/v1/devices", "scope=local", "", "", true)
+	results := m.fanoutWithLease(ctx, "/v1/devices", "scope=local", "", "", m.cfg.CacheFor/2)
 	var out daemon.DevicesResult
 	m.mergePeerDevices(&out, results)
 	// Remember the machine from its hello even with no shared devices

@@ -18,26 +18,42 @@ type feed struct {
 	slots       chan struct{}
 	done        chan struct{}
 	ping        time.Duration
+	// gap is the least time between the starts of two scans.
+	gap time.Duration
 }
 
 func newFeed(source source) *feed {
-	return &feed{source: source, done: make(chan struct{}), add: make(chan chan []byte), remove: make(chan chan []byte), slots: make(chan struct{}, 64), ping: 25 * time.Second}
+	return &feed{source: source, done: make(chan struct{}), add: make(chan chan []byte), remove: make(chan chan []byte), slots: make(chan struct{}, 64), ping: 25 * time.Second, gap: 2 * time.Second}
 }
 
 // One scan serves every browser. Local events reapply the sharing policy and
 // leases immediately, even when discovery or a peer request is in flight.
+// Discovery is coalesced: polls and device events start at most one scan per
+// gap, and the ones that arrive while a scan runs or within its gap are
+// answered by a single scan afterwards.
 func (f *feed) run(ctx context.Context, events <-chan daemon.Event, polls <-chan time.Time, now func() time.Time) {
 	defer close(f.done)
 	var latest *inventory
 	var digest [sha256.Size]byte
-	var scanning bool
+	var scanning, wanted bool
+	var started time.Time
+	var later <-chan time.Time
 	clients := map[chan []byte]bool{} // true once this socket has its first frame
 	results := make(chan inventory, 1)
 	scan := func() {
-		if scanning || len(clients) == 0 {
+		if len(clients) == 0 {
 			return
 		}
-		scanning = true
+		if scanning || later != nil {
+			wanted = true
+			return
+		}
+		// A first browser gets its snapshot at once.
+		if wait := f.gap - now().Sub(started); latest != nil && wait > 0 {
+			later = time.After(wait)
+			return
+		}
+		scanning, wanted, started = true, false, now()
 		go func() { results <- f.source.scan(ctx) }()
 	}
 	emit := func() {
@@ -85,11 +101,17 @@ func (f *feed) run(ctx context.Context, events <-chan daemon.Event, polls <-chan
 			}
 		case <-polls:
 			scan()
+		case <-later:
+			later = nil
+			scan()
 		case next := <-results:
 			scanning = false
 			if len(clients) > 0 {
 				latest = &next
 				emit()
+			}
+			if wanted {
+				scan()
 			}
 		case ev := <-events:
 			if strings.HasPrefix(ev.Type, "device.") || strings.HasPrefix(ev.Type, "lease.") {
