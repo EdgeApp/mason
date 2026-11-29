@@ -89,20 +89,23 @@ test-coverage-check:
 	@go tool cover -func=coverage.out | grep total | awk '{print $$3}' | sed 's/%//' | \
 		awk '{if ($$1 < 80) {print "Coverage " $$1 "% is below 80% threshold"; exit 1} else {print "Coverage " $$1 "% meets 80% threshold"}}'
 
-# maestro-d: statement coverage of the lines this branch adds or changes,
-# counting both the unit run and the binaries the e2e tests start (built
-# with -cover through MAESTRO_D_E2E_COVERDIR). Fails below 90%.
+# maestro-d: statement coverage of the lines this branch adds or changes
+# since COVER_BASE, counting both the unit run and the binaries the e2e
+# tests start (built with -cover through MAESTRO_D_E2E_COVERDIR). Fails
+# below 90%. Only the packages in COVER_PKGS are instrumented, so a changed
+# file outside them is not measured.
+COVER_BASE?=origin/master
 # The server and command tests drive one another through the package boundary.
 # Instrument this group together so those calls count in the package they exercise.
 COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/...
-COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/...
+COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/...
 cover-changed:
 	@rm -rf .cover && mkdir -p .cover/bin
 	$(GOTEST) -race -timeout 30m -coverprofile=coverage.out -covermode=atomic $(filter-out $(COVER_SHARED_PKGS),$(COVER_PKGS))
 	MAESTRO_D_E2E_COVERDIR=$(CURDIR)/.cover/bin $(GOTEST) -race -timeout 30m -count=1 -coverprofile=.cover/shared.out -covermode=atomic -coverpkg=$(shell echo $(COVER_SHARED_PKGS) | tr ' ' ',') $(COVER_SHARED_PKGS)
 	@tail -n +2 .cover/shared.out >> coverage.out
 	@if [ -n "$$(ls .cover/bin)" ]; then $(GOCMD) tool covdata textfmt -i=.cover/bin -o=e2e.out; else rm -f e2e.out; fi
-	$(GOCMD) run ./tools/covchanged coverage.out e2e.out
+	$(GOCMD) run ./tools/covchanged -base $(COVER_BASE) coverage.out e2e.out
 
 test-fuzz:
 	$(GOTEST) -v -fuzz=. -fuzztime=30s ./...

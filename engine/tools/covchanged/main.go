@@ -1,10 +1,13 @@
 // Command covchanged reports statement coverage of the lines a branch adds
 // or changes. It reads Go coverage profiles (the unit run's coverage.out
-// and the subprocess run's e2e.out) and `git diff -U0 <base>...HEAD`, plus
-// any uncommitted and untracked changes, and keeps the statement blocks
-// that overlap a changed line in non-test .go files. A block is covered
-// when any profile covered it. It prints covered/total statements per file
-// and in total, and exits 1 below the threshold.
+// and the subprocess run's e2e.out) and `git diff -U0 --relative
+// <base>...HEAD`, plus any uncommitted and untracked changes, and keeps the
+// statement blocks that overlap a changed line in non-test .go files. It
+// runs in the module's directory: --relative keys each changed file by its
+// path from there, as the profiles key their blocks, whether the module is
+// the repository's root or a subdirectory of it. A block is covered when
+// any profile covered it. It prints covered/total statements per file and
+// in total, and exits 1 below the threshold.
 //
 //	go run ./tools/covchanged [-base origin/master] [-min 90] coverage.out [e2e.out …]
 package main
@@ -124,12 +127,13 @@ func parseDiff(r io.Reader, out map[string]map[int]bool) error {
 }
 
 // changedLines merges the committed branch diff, uncommitted changes and
-// untracked files (every line of which is new).
+// untracked files (every line of which is new) under the working directory,
+// keyed by their paths relative to it.
 func changedLines(base string) (map[string]map[int]bool, error) {
 	out := map[string]map[int]bool{}
 	for _, args := range [][]string{
-		{"diff", "-U0", "--no-color", base + "...HEAD"},
-		{"diff", "-U0", "--no-color", "HEAD"},
+		{"diff", "-U0", "--no-color", "--relative", base + "...HEAD"},
+		{"diff", "-U0", "--no-color", "--relative", "HEAD"},
 	} {
 		data, err := exec.Command("git", args...).Output()
 		if err != nil {
