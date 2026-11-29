@@ -22,6 +22,7 @@ import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode, statusFromFiles, type RunningNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { deploymentFixture } from '../test/deployment.js'
+import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import { quietMac } from '../test/fakeMac.js'
@@ -2607,6 +2608,67 @@ export async function wait(ctx: Stage) {
       })
       assert.equal(removed.status, 200, removed.text)
     })
+  })
+
+  it('U13.21 an Apple certificate imported and removed, and the backup key confirmed, back up; a code resent does not', async () => {
+    const master = (): Master => c.master.master!
+    const TEAM = 'ABCDE12345'
+    const made = fakeSigningCertificate(
+      `Apple Distribution: Fake Team (${TEAM})`,
+      TEAM,
+    )
+    writeFileSync(
+      path.join(dir, 'identity.pem'),
+      made.privateKey! + made.certificate,
+    )
+    execFileSync(
+      'openssl',
+      [
+        'pkcs12',
+        '-export',
+        '-in',
+        'identity.pem',
+        '-out',
+        'identity.p12',
+        '-passout',
+        'pass:pw',
+      ],
+      { cwd: dir, stdio: 'ignore' },
+    )
+    let certificate = 0
+    await touches('an Apple certificate imported', async () => {
+      const imported = await c.api('POST', '/api/v2/apple/certificates', {
+        team: TEAM,
+        p12: readFileSync(path.join(dir, 'identity.p12')).toString('base64'),
+        password: 'pw',
+      })
+      assert.equal(imported.status, 201, imported.text)
+      certificate = imported.json.id
+    })
+    await touches('an Apple certificate removed', async () => {
+      const removed = await c.api(
+        'DELETE',
+        `/api/v2/apple/certificates/${certificate}`,
+      )
+      assert.equal(removed.status, 200, removed.text)
+    })
+    // The cluster's own key belongs to paul, so it can confirm the backup key.
+    await touches('the backup key confirmed', async () => {
+      const confirmed = await c.api(
+        'POST',
+        '/api/v2/settings/backup/confirm',
+        {},
+      )
+      assert.equal(confirmed.status, 200, confirmed.text)
+      assert.deepEqual(confirmed.json, { keyConfirmed: true })
+    })
+    await untouched('apple.resend', () =>
+      master().database.audit(
+        localOperator,
+        'apple.resend',
+        'someone@example.test',
+      ),
+    )
   })
 
   it('U13.21 an import or the first admin on a stopped master leaves backup_due_at, a refused import none, and the next start backs up at once', async () => {
