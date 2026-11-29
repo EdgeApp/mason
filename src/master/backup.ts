@@ -145,13 +145,16 @@ export const formatBackupKey = (key: Buffer): string =>
 
 /**
  * What the content digest leaves out: the backup's own bookkeeping, what a
- * restore clears, and columns that only record when something was last
- * looked at; an idle master rewrites them without changing what a restore
- * brings back.
+ * restore clears, columns that only record when something was last looked
+ * at, and what a worker reports of itself; an idle master rewrites them, and
+ * a newly paired worker's first report adds them, without changing what a
+ * restore brings back.
  */
 export const DIGEST_LEAVES_OUT: {
   tables: readonly string[]
-  rows: Readonly<Record<string, { column: string; values: readonly string[] }>>
+  rows: Readonly<
+    Record<string, { column: string; values: readonly (string | null)[] }>
+  >
   columns: Readonly<Record<string, readonly string[]>>
 } = {
   // The backup's own record, and what a restore clears: sessions and
@@ -159,6 +162,10 @@ export const DIGEST_LEAVES_OUT: {
   tables: ['backup_runs', 'master_sessions', 'sign_in_failures'],
   rows: {
     meta: { column: 'key', values: ['backup_reminded_at', 'backup_due_at'] },
+    // A worker that is not quarantined has nothing in its row but what it
+    // reports, so its first report after pairing changes nothing; a
+    // quarantine set or cleared does.
+    worker_inventory: { column: 'quarantine', values: [null] },
   },
   columns: {
     // Written on every repository poll.
@@ -227,7 +234,7 @@ export function contentDigest(file: string, key: Buffer): string {
         `SELECT ${columns.map(quoted).join(',')} FROM ${quoted(table)}` +
           (rows == null
             ? ''
-            : ` WHERE ${quoted(rows.column)} NOT IN (${rows.values.map(() => '?').join(',')})`) +
+            : ` WHERE NOT (${rows.values.map(() => `${quoted(rows.column)} IS ?`).join(' OR ')})`) +
           ` ORDER BY ${order.map(quoted).join(',')}`,
       )
       select.setReadBigInts(true)

@@ -400,6 +400,10 @@ describe('The content digest of a snapshot', function () {
       ],
       ["a node's name", "UPDATE nodes SET name='w2'"],
       ["a worker's quarantine", "UPDATE worker_inventory SET quarantine='x'"],
+      [
+        'a quarantined worker',
+        "INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp2','{}','x',2)",
+      ],
     ])
       assert.notEqual(digest(change), base, what)
     for (const [what, change] of [
@@ -424,6 +428,11 @@ describe('The content digest of a snapshot', function () {
         'worker_inventory.inventory and updated',
         `UPDATE worker_inventory SET inventory='{"freeDisk":4097}',updated=2`,
       ],
+      [
+        "a newly paired worker's first report",
+        "INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp2','{}',NULL,2)",
+      ],
+      ["a worker's report not yet made", 'DELETE FROM worker_inventory'],
       [
         'a session',
         "INSERT INTO master_sessions(hash,account_id,permission_version,csrf,address,created_at,expires_at) VALUES('h',1,0,'c','a',0,1)",

@@ -587,6 +587,23 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.notEqual(inventory(), reported)
       assert.notDeepEqual(lastChecked(), checked)
       assert.equal(digest(), before)
+      // A newly paired worker backs up before its first report: a master
+      // with no report yet from w1 digests the same as one with it.
+      const row = db
+        .prepare('SELECT * FROM worker_inventory WHERE fingerprint=?')
+        .get(c.fingerprint('w1')) as {
+        fingerprint: string
+        inventory: string
+        quarantine: string | null
+        updated: number
+      }
+      db.prepare('DELETE FROM worker_inventory WHERE fingerprint=?').run(
+        c.fingerprint('w1'),
+      )
+      assert.equal(digest(), before)
+      db.prepare(
+        'INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES(?,?,?,?)',
+      ).run(row.fingerprint, row.inventory, row.quarantine, row.updated)
       await master.backupTick()
       const last = runs().at(-1)!
       assert.equal(last.status, 'unchanged', JSON.stringify(runs()))

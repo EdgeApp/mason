@@ -1441,13 +1441,13 @@ has no account (a key with no creator). `GET /api/v2/backups` and
 
 Before a backup seals anything it takes a keyed digest of the snapshot's rows
 (HMAC-SHA-256 under a key derived from the backup key; the backup runs
-themselves and columns that only record when something was last looked at,
-such as a node's last connection, are left out). A backup whose digest
-matches the last push's pushes nothing: it checks with `git ls-remote`,
-through the same deploy key or GitHub connection a push uses, that the branch
-still ends at that push, and is recorded as unchanged. A revoked key or a
-removed repository therefore still fails the backup, and a branch that was
-deleted or moved is pushed again. A backup that carries a project secret
+themselves, columns that only record when something was last looked at,
+such as a node's last connection, and what a worker reports of itself are
+left out). A backup whose digest matches the last push's pushes nothing: it
+checks with `git ls-remote`, through the same deploy key or GitHub connection
+a push uses, that the branch still ends at that push, and is recorded as
+unchanged. A revoked key or a removed repository therefore still fails the
+backup, and a branch that was deleted or moved is pushed again. A backup that carries a project secret
 change always pushes.
 
 ## 12. Settings
