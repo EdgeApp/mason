@@ -41,10 +41,12 @@ engine-test:
 
 # Coverage of the lines changed since the last maestro-d import. Fails below
 # 90%. An import (git subtree add or pull) is the latest first-parent merge
-# whose engine/ tree is its second parent's tree; a pull request's merge is
-# not one.
+# whose second parent is a maestro-d commit: go.mod at its root and no
+# engine/. A pull request's merge has Mason's tree as its second parent, and
+# a pull's resolved engine/ tree may differ from the tag's, so the trees are
+# not compared.
 ENGINE_IMPORT = $$(git log --first-parent --merges --format=%H | while read -r c; do \
-	if [ "$$(git rev-parse -q --verify $$c:engine)" = "$$(git rev-parse $$c^2^{tree})" ]; then echo $$c; break; fi; done)
+	if git cat-file -e $$c^2:go.mod 2>/dev/null && ! git cat-file -e $$c^2:engine 2>/dev/null; then echo $$c; break; fi; done)
 
 engine-cover:
 	@base=$(ENGINE_IMPORT); if [ -z "$$base" ]; then echo "engine-cover: no maestro-d import on the first-parent line" >&2; exit 1; fi; \
