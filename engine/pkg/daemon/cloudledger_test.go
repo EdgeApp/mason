@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -262,6 +263,20 @@ func TestHubOrphanGuard(t *testing.T) {
 		if !HubOrphanGuard()(DeviceInfo{ID: "sim-ended"}) {
 			t.Fatalf("%s: an unreadable journal must protect every device", bad)
 		}
+	}
+	// A failed hub start leaves a journal it cannot read in place.
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+	if err := os.WriteFile(HubLeasesPath(), []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(HubLeasesPath(), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(HubLeasesPath(), 0o600) })
+	if !HubOrphanGuard()(DeviceInfo{ID: "sim-ended"}) {
+		t.Fatal("mode 000: an unreadable journal must protect every device")
 	}
 }
 
