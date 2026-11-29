@@ -440,6 +440,8 @@ export class Backups {
   private inFlight = 0
   /** Failed backups in a row, which set the next retry's wait. */
   private failures = 0
+  /** The public half of a deploy key a save has just made, until that save's edit. */
+  private newKey: string | undefined
   constructor(
     private readonly options: {
       master: MasterDatabase
@@ -643,6 +645,35 @@ export class Backups {
     }
   }
 
+  /**
+   * The `backup` settings area as the master registers it: a save that
+   * makes a deploy key does not back up at once, and the backup key is made
+   * when backups are first configured.
+   */
+  area(): SettingsArea {
+    return {
+      ...backupArea,
+      validate: async (input, previous, context): Promise<SettingValue> => {
+        const value = (await backupArea.validate(
+          input,
+          previous,
+          context,
+        )) as BackupSetting
+        const key = value.deployKey?.publicKey
+        if (
+          key != null &&
+          key !== (previous as BackupSetting | undefined)?.deployKey?.publicKey
+        )
+          this.newKey = key
+        return value
+      },
+      changed: (): void => {
+        this.newKey = undefined
+        this.key()
+      },
+    }
+  }
+
   /** Runs `work` once everything queued before it has finished. */
   private exclusive<T>(work: () => Promise<T>): Promise<T> {
     const result = this.queue.then(work, work)
@@ -678,6 +709,14 @@ export class Backups {
     if (this.stopping) return
     const setting = this.options.setting()
     if (setting == null) return
+    // The save that made the deploy key backs up at the hourly tick, on
+    // `POST /api/v2/backups` or with the next edit: the key cannot be on the
+    // repository yet, so a backup now would only fail.
+    const key = setting.deployKey?.publicKey
+    if (key != null && key === this.newKey) {
+      this.newKey = undefined
+      return
+    }
     if (this.inFlight > 0) {
       this.pending = true
       this.due(this.now(), false)

@@ -18,12 +18,7 @@ import { appleArea, AppleService } from '../apple/service.js'
 import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import {
-  backupArea,
-  Backups,
-  type BackupSetting,
-  type BackupTimers,
-} from './backup.js'
+import { Backups, type BackupSetting, type BackupTimers } from './backup.js'
 import { NodeRegistry } from './nodes.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
@@ -631,13 +626,7 @@ export class Master {
       this.database.edited()
     })
     this.secrets = new Secrets(this.database, this.backups)
-    this.settings.register('backup', {
-      ...backupArea,
-      changed: (): void => {
-        // The key is made when backups are first configured.
-        this.backups.key()
-      },
-    })
+    this.settings.register('backup', this.backups.area())
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),

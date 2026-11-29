@@ -1461,9 +1461,13 @@ change always pushes.
   import) backs up at once when the previous backup finished
   `debounceSeconds` ago or more; otherwise one backup runs `debounceSeconds`
   after the previous one, and later edits join it, so a steady stream of
-  edits backs up every two minutes by default. No edit waits on git. An edit
-  made while the master is stopped (`mason import`, the first admin) backs up
-  as the master next starts, and so does one that was due when it stopped.
+  edits backs up every two minutes by default. No edit waits on git. The
+  save that makes a deploy key (the first `deployKey` save, or a switch back
+  from `github`) does not back up at once, since the key cannot be on the
+  repository yet: the next edit, the hourly backup or `POST /api/v2/backups`
+  does. An edit made while the master is stopped (`mason import`, the first
+  admin) backs up as the master next starts, and so does one that was due
+  when it stopped.
 - **A failed backup** shows in the master's notices and is retried after 1,
   2, 4, 8 and 16 minutes, then every 30 minutes, until one succeeds; `nextAt`
   says when.

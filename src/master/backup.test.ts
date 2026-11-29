@@ -1389,7 +1389,12 @@ describe('Backups after settings edits, and retries of failed backups', function
     fired: boolean
   }
   const setup = async (
-    options: { configure?: boolean; debounceSeconds?: number } = {},
+    options: {
+      configure?: boolean
+      debounceSeconds?: number
+      /** Registers the area as the running master does, through `Backups.area()`. */
+      asMaster?: boolean
+    } = {},
   ): Promise<{
     dir: string
     bare: string
@@ -1464,12 +1469,17 @@ describe('Backups after settings edits, and retries of failed backups', function
         },
       })
     const backups = make()
-    settings.register('backup', {
-      ...backupArea,
-      changed: () => {
-        backups.key()
-      },
-    })
+    settings.register(
+      'backup',
+      options.asMaster === true
+        ? backups.area()
+        : {
+            ...backupArea,
+            changed: (): void => {
+              backups.key()
+            },
+          },
+    )
     // As on a running master: every audited edit touches.
     database.edits.add(() => {
       backups.touch()
@@ -1815,6 +1825,39 @@ describe('Backups after settings edits, and retries of failed backups', function
     )
     assert.equal(t.live().length, 1)
     assert(t.live()[0]!.ms > before, 'the next wait in the sequence')
+  })
+
+  it('U13.19 the save that makes a deploy key does not back up at once; the next edit does', async () => {
+    const t = await setup({ asMaster: true })
+    assert(
+      (t.settings.value('backup') as BackupSetting).deployKey != null,
+      'a deploy key was made',
+    )
+    assert.equal(t.timers.length, 0, 'no backup with a key the remote lacks')
+    assert.equal(dueAt(t.database), undefined)
+    assert.deepEqual(t.runs(), [])
+    assert.equal(t.backups.status().nextAt, undefined)
+    assert.match(t.backups.keyText(), /^mason-backup-key-v1:/)
+    // The next edit backs up as any edit does: at once, with no backup yet.
+    t.edit()
+    t.database.audit(localOperator, 'settings.set', 'x')
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0)
+    await t.fire(t.live()[0]!)
+    assert.deepEqual(
+      t.runs().map((run) => run.status),
+      ['succeeded'],
+    )
+    // A save that keeps the key is an edit like any other.
+    t.clock.now += 600_000
+    await t.settings.set(localOperator, 'backup', { branch: 'backups' })
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 0)
+    await t.fire(t.live()[0]!)
+    assert.deepEqual(
+      t.runs().map((run) => run.status),
+      ['succeeded', 'succeeded'],
+    )
   })
 
   it('U13.20 stop() clears the timers and resolves with a retry scheduled; after it nothing schedules, and nothing is an unhandled rejection', async () => {
