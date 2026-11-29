@@ -155,6 +155,8 @@ export interface NodeStatus {
   master?: string
   setup?: 'waiting' | 'configured'
   testEndpoints?: boolean
+  /** A master's backups in one line (`Backups.summary()`), once they are configured. */
+  backup?: string
   /** What needs a person, such as the Apple ID's two-factor code. */
   notices?: string[]
   /** A host's cache: whether its master's link is up, and how current it is. */
@@ -649,6 +651,7 @@ export async function startNode(
                 : { syncedAt: hostRuntime.cache.syncedAt()! }),
             },
           }),
+      ...backupLine(master),
       ...(master == null || master.notices().length === 0
         ? {}
         : { notices: master.notices() }),
@@ -747,6 +750,12 @@ export async function startNode(
     await close()
     throw error
   }
+}
+
+/** `NodeStatus.backup`, on a master whose backups are configured. */
+function backupLine(master: Master | undefined): { backup?: string } {
+  const backup = master?.backups.summary()
+  return backup == null ? {} : { backup }
 }
 
 /** Status read from a data directory without a running node. */
