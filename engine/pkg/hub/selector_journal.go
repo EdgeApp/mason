@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,15 +20,37 @@ type SelectorJournal interface {
 type selectorCall struct {
 	done   chan struct{}
 	result *recorder
+	// waiters counts the callers whose connections are still open, guarded by
+	// the mesh's selectorMu. The shared acquisition is cancelled when it
+	// reaches zero.
+	waiters int
+	cancel  context.CancelFunc
+}
+
+// leaveSelector drops a caller whose connection closed, and cancels the shared
+// acquisition once no caller is left to answer.
+func (m *Mesh) leaveSelector(call *selectorCall) {
+	m.selectorMu.Lock()
+	defer m.selectorMu.Unlock()
+	call.waiters--
+	if call.waiters == 0 {
+		call.cancel()
+	}
 }
 
 // A retry arriving over another connection joins the same decision, including
 // the first caller's choice of peer. Disk writes never hold the mesh lock.
+//
+// The acquisition runs on a context detached from the first caller's
+// connection, bound by its deadline, so a caller that drops while a retry
+// waits does not abort the owner's decision. It is cancelled only when every
+// caller has gone.
 func (rt *router) keyedAcquisition(w http.ResponseWriter, r *http.Request, body []byte) {
 	id := r.Header.Get(daemon.HeaderRequestID)
 	m := rt.m
 	m.selectorMu.Lock()
 	if call := m.selectors[id]; call != nil {
+		call.waiters++
 		m.selectorMu.Unlock()
 		select {
 		case <-call.done:
@@ -36,22 +59,34 @@ func (rt *router) keyedAcquisition(w http.ResponseWriter, r *http.Request, body 
 			}
 			call.result.copyTo(w)
 		case <-r.Context().Done():
+			m.leaveSelector(call)
 		}
 		return
 	}
 	if m.selectors == nil {
 		m.selectors = make(map[string]*selectorCall)
 	}
-	call := &selectorCall{done: make(chan struct{}), result: newRecorder()}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	if deadline, ok := r.Context().Deadline(); ok {
+		var cancelDeadline context.CancelFunc
+		ctx, cancelDeadline = context.WithDeadline(ctx, deadline)
+		cancelCtx := cancel
+		cancel = func() { cancelDeadline(); cancelCtx() }
+	}
+	call := &selectorCall{done: make(chan struct{}), result: newRecorder(), waiters: 1, cancel: cancel}
 	m.selectors[id] = call
 	m.selectorMu.Unlock()
+	stopWatch := context.AfterFunc(r.Context(), func() { m.leaveSelector(call) })
 
 	defer func() {
+		stopWatch()
 		m.selectorMu.Lock()
 		delete(m.selectors, id)
 		close(call.done)
 		m.selectorMu.Unlock()
+		cancel()
 	}()
+	r = r.WithContext(ctx)
 	rec := call.result
 	replay, pending, err := m.cfg.SelectorJournal.SelectorOutcome(id)
 	switch {
