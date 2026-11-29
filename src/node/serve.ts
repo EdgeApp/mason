@@ -104,6 +104,7 @@ export interface NodeOptions {
     | 'log'
     | 'syncPageBytes'
     | 'pageHoldMs'
+    | 'backupTimers'
   >
   pollMs?: number
   /**

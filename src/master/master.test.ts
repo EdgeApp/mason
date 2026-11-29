@@ -10,7 +10,8 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, beforeEach, describe, it } from 'mocha'
+import { execFileSync } from 'node:child_process'
+import { after, afterEach, before, beforeEach, describe, it } from 'mocha'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
 import {
   clientParameters,
@@ -19,9 +20,14 @@ import {
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode, statusFromFiles, type RunningNode } from '../node/serve.js'
+import { cluster, type Cluster } from '../test/cluster.js'
 import { deploymentFixture } from '../test/deployment.js'
+import { FakeCloud } from '../test/fakeCloud.js'
+import { FakeSpaces } from '../test/fakeSpaces.js'
+import { quietMac } from '../test/fakeMac.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { withStoppedMaster } from '../setup/cli.js'
+import { backupArea } from './backup.js'
 import { MasterDatabase } from './database.js'
 import { importDeployment, ImportRefused } from './import.js'
 import { Changes } from './changes.js'
@@ -34,7 +40,8 @@ import {
 } from './passwords.js'
 import { localOperator } from './roles.js'
 import { migrateMaster, MASTER_SCHEMA } from './schema.js'
-import { keepSecret } from './settings.js'
+import type { Master } from './runtime.js'
+import { clearSetting, keepSecret, Settings } from './settings.js'
 
 let root: string
 // API responses are read field by field in assertions.
@@ -2149,5 +2156,589 @@ describe('Master database, setup and import', function () {
       'setup-code',
     ])
     for (const name of reads) assert(allowed.has(name), name)
+  })
+})
+
+describe('U13.21 every settings write path backs up, and nothing else does', function () {
+  this.timeout(300_000)
+  /** The master's backup timers, fired by hand on the fake clock. */
+  interface Timer {
+    fn: () => void
+    ms: number
+    cleared: boolean
+    fired: boolean
+  }
+  const timers: Timer[] = []
+  let clock = Date.now()
+  const backupTimers = {
+    set: (fn: () => void, ms: number): Timer => {
+      const timer = { fn, ms, cleared: false, fired: false }
+      timers.push(timer)
+      return timer
+    },
+    clear: (handle: unknown): void => {
+      ;(handle as Timer).cleared = true
+    },
+  }
+  const live = (): Timer[] =>
+    timers.filter((timer) => !timer.cleared && !timer.fired)
+  let dir: string
+  let bare: string
+  let c: Cluster
+  let cloud: FakeCloud
+  const spaces = new FakeSpaces()
+  before(async () => {
+    process.umask(0o077)
+    dir = mkdtempSync(path.join(process.env.MASON_TEST_ROOT!, 'touch-'))
+    bare = path.join(dir, 'backup.git')
+    execFileSync('git', ['init', '-q', '--bare', bare])
+    await spaces.start()
+    cloud = new FakeCloud(dir)
+    cloud.spaces = spaces
+    c = await cluster(path.join(dir, 'cluster'), {
+      coWorker: true,
+      masterOptions: {
+        now: () => clock,
+        backupTimers,
+        cloudHosts: {
+          provider: () => cloud,
+          publicAddress: async () => '203.0.113.7',
+          tickMs: 3_600_000,
+          settleMs: 50,
+        },
+        spaces: {
+          endpoint: () => spaces.endpoint,
+          fetch: spaces.fetch as typeof fetch,
+          wait: async () => undefined,
+        },
+      },
+    })
+    const master = c.master.master!
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        {
+          id: 'do',
+          name: 'DigitalOcean',
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'd'.repeat(64),
+        },
+      ],
+    })
+    await master.settings.set(localOperator, 'backup', {
+      repository: bare,
+      branch: 'backups',
+    })
+    await settle()
+  })
+  after(async () => {
+    await c?.close()
+    await cloud?.close()
+    await spaces.close()
+  })
+
+  /** Runs every scheduled backup, then lets two quiet hours pass: the next edit backs up at once. */
+  const settle = async (): Promise<void> => {
+    for (let round = 0; round < 5 && live().length > 0; round++)
+      for (const timer of live()) {
+        timer.fired = true
+        timer.fn()
+        await c.master.master!.backups.backup()
+      }
+    clock += 2 * 3_600_000
+  }
+  /** `edit` schedules a backup, at once since the last one is old. */
+  const touches = async (
+    label: string,
+    edit: () => Promise<unknown> | unknown,
+  ): Promise<void> => {
+    await settle()
+    const before = timers.length
+    await edit()
+    assert(timers.length > before, `${label} schedules a backup`)
+    assert.equal(timers[before]!.ms, 0, `${label} backs up at once`)
+  }
+  const untouched = async (
+    label: string,
+    edit: () => Promise<unknown> | unknown,
+  ): Promise<void> => {
+    await settle()
+    const before = timers.length
+    await edit()
+    // Anything the action does after it answers has time to land.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(timers.length, before, `${label} schedules nothing`)
+  }
+  const MASONFILE = `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('wait', { on: { labels: ['nowhere'] }, run: wait })
+}
+export async function wait(ctx: Stage) {
+  return { node: ctx.node.name }
+}
+`
+
+  it('U13.21 a project saved with its apps and rules backs up; a run requested or cancelled, a discovery run, a sign-in, apple.code and a co-worker connect do not', async () => {
+    const master = (): Master => c.master.master!
+    const repo = c.repo('fixtures/touch')
+    repo.commit({ 'Masonfile.ts': MASONFILE })
+    await touches('a project saved', () =>
+      master().saveProject(localOperator, 'touch', {
+        repository: repo.url,
+        apps: [{ bundleId: 'test.touch', name: 'Touch', platforms: ['ios'] }],
+        rules: [{ pattern: '*', mode: 'request' }],
+      }),
+    )
+    let run = ''
+    await untouched('a run requested', async () => {
+      const created = await c.api('POST', '/api/v2/runs', {
+        project: 'touch',
+        branch: 'master',
+      })
+      assert.equal(created.status, 202, created.text)
+      run = String(created.json.id)
+    })
+    await untouched('a run cancelled', async () => {
+      const cancelled = await c.api('POST', `/api/v2/runs/${run}/cancel`, {})
+      assert.equal(cancelled.status, 200, cancelled.text)
+      assert.equal(cancelled.json.cancelled, true)
+    })
+    await untouched('a discovery run', async () => {
+      const discover = await c.api(
+        'POST',
+        '/api/v2/projects/touch/discover',
+        {},
+      )
+      assert.equal(discover.status, 202, JSON.stringify(discover.json))
+    })
+    const paul = master()
+      .people.list(localOperator)
+      .find((person) => person.username === 'paul')!
+    await untouched('a sign-in', () =>
+      master().auth.start(paul.id, '127.0.0.1'),
+    )
+    await untouched('apple.code', () =>
+      master().database.audit(
+        localOperator,
+        'apple.code',
+        'someone@example.test',
+      ),
+    )
+    // The co-worker attaches as the master starts: a connect, not a pairing.
+    await untouched('a co-worker connect', async () => {
+      await c.restartMaster()
+      await c.until(
+        () =>
+          master()
+            .registry.list()
+            .some((node) => node.host === 'in-process' && node.connected) ||
+          undefined,
+        20_000,
+        'the co-worker',
+      )
+    })
+  })
+
+  it('U13.21 settings areas, cloud accounts, people, groups, API keys and build-number seeds back up', async () => {
+    const master = (): Master => c.master.master!
+    await touches('settings.set', () =>
+      master().settings.set(localOperator, 'master', {
+        origin: 'https://master.touch.test',
+      }),
+    )
+    await touches('clearSetting', () =>
+      clearSetting(master().settings, localOperator, 'master'),
+    )
+    const accounts = (extra: unknown[]): unknown => ({
+      accounts: [
+        {
+          id: 'do',
+          name: 'DigitalOcean',
+          provider: 'digitalocean',
+          key: { keep: true },
+        },
+        ...extra,
+      ],
+    })
+    await touches('a cloud account added', () =>
+      master().settings.set(
+        localOperator,
+        'cloudAccounts',
+        accounts([
+          {
+            id: 'spare',
+            name: 'Spare',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'e'.repeat(64),
+          },
+        ]),
+      ),
+    )
+    await touches('its key replaced', () =>
+      master().settings.set(
+        localOperator,
+        'cloudAccounts',
+        accounts([
+          {
+            id: 'spare',
+            name: 'Spare',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'f'.repeat(64),
+          },
+        ]),
+      ),
+    )
+    await touches('a cloud account removed', () =>
+      master().settings.set(localOperator, 'cloudAccounts', accounts([])),
+    )
+    let person = 0
+    await touches('a person added', async () => {
+      person = (
+        await master().people.create(localOperator, {
+          name: 'Tara Touch',
+          emails: ['tara@example.test'],
+        })
+      ).id
+    })
+    await touches('a person updated', () =>
+      master().people.update(localOperator, person, { name: 'Tara Touched' }),
+    )
+    await touches('a person invited', () =>
+      master().people.invite(localOperator, person),
+    )
+    let group = 0
+    await touches('a group created', () => {
+      group = master().people.createGroup(localOperator, {
+        name: 'Touch group',
+      }).id
+    })
+    await touches('its membership changed', () =>
+      master().people.updateGroup(localOperator, group, { members: [person] }),
+    )
+    await touches('a person removed', () =>
+      master().people.remove(localOperator, person),
+    )
+    let key = ''
+    await touches('an API key created', () => {
+      key = master().keys.create(localOperator, {
+        role: 'developer',
+        name: 'touch',
+      }).id
+    })
+    await touches('an API key revoked', () =>
+      master().keys.revoke(localOperator, key),
+    )
+    const project = master().projects.get('touch') as { id: number }
+    master()
+      .database.db.prepare(
+        'INSERT INTO build_number_schemes(project_id,key,scheme) VALUES(?,\'ios\',\'{"format":"N"}\')',
+      )
+      .run(project.id)
+    await touches('a build-number seed', () =>
+      master().seed('touch', 'ios', { last: '7' }, localOperator),
+    )
+    // A listener that throws never fails the edit.
+    const errors: unknown[] = []
+    const consoleError = console.error
+    console.error = (...args: unknown[]): void => {
+      errors.push(args.join(' '))
+    }
+    const broken = (): void => {
+      throw new Error('broken listener')
+    }
+    master().database.edits.add(broken)
+    try {
+      await touches('an edit beside a broken listener', () =>
+        master().keys.create(localOperator, {
+          role: 'developer',
+          name: 'kept',
+        }),
+      )
+    } finally {
+      master().database.edits.delete(broken)
+      console.error = consoleError
+    }
+    assert(
+      master()
+        .keys.list()
+        .some((made) => made.name === 'kept'),
+    )
+    assert.match(String(errors[0]), /broken listener/)
+  })
+
+  it('U13.21 a node paired, assigned and removed backs up', async () => {
+    const master = (): Master => c.master.master!
+    const worker = await startNode(
+      {
+        role: 'worker',
+        data: path.join(dir, 'paired'),
+        linkPort: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+        workerOptions: { systemRun: quietMac() },
+      },
+      quiet,
+    )
+    try {
+      let fingerprint = ''
+      await touches('a node paired', async () => {
+        fingerprint = (
+          await master().registry.add(
+            `127.0.0.1:${worker.link!.port}`,
+            worker.pairing!.key()!,
+          )
+        ).fingerprint
+      })
+      await touches('a node assigned', () =>
+        master().registry.assign(fingerprint, {
+          labels: ['touched'],
+          slots: 2,
+        }),
+      )
+      await touches('a node removed', () =>
+        master().registry.remove(fingerprint),
+      )
+    } finally {
+      await worker.close()
+    }
+  })
+
+  it('U13.21 Spaces, a storage location removed, a host’s new Space, and cloud hosts and nodes made and removed back up', async () => {
+    const master = (): Master => c.master.master!
+    // A Space and a key made by hand, as a person would in DigitalOcean.
+    spaces.buckets.set('mason-touch', new Map())
+    const hand = await cloud.createSpacesKey('hand-touch', [
+      { bucket: 'mason-touch', permission: 'readwrite' },
+    ])
+    await touches('a Space added', async () => {
+      const saved = await c.api('POST', '/api/v2/storage/space', {
+        url: 'https://mason-touch.sfo3.digitaloceanspaces.com',
+        accessKeyId: hand.id,
+        secretAccessKey: hand.secret,
+      })
+      assert.equal(saved.status, 200, saved.text)
+    })
+    await touches('a Space made with use: false', async () => {
+      const made = await c.api('POST', '/api/v2/storage/space/new', {
+        account: 'do',
+        bucket: 'mason-touch-spare',
+        region: 'sfo3',
+        use: false,
+      })
+      assert.equal(made.status, 200, made.text)
+    })
+    const spare = master()
+      .storageLocations.list()
+      .find((location) => location.bucket === 'mason-touch-spare')!
+    await touches('a storage location removed', () =>
+      master().storageLocations.remove(
+        localOperator,
+        spare.id,
+        'mason-touch-spare',
+        {
+          hostKeys: async () => [],
+          hostForget: async () => undefined,
+          forgetFiles: () => undefined,
+          provider: () => cloud,
+          destroyBucket: async () => undefined,
+          masterId: master().masterId,
+        },
+      ),
+    )
+    await touches('a cloud host created', async () => {
+      const made = await c.api('POST', '/api/v2/cloud/hosts', {
+        name: 'touch',
+        account: 'do',
+        region: 'sfo3',
+        size: 's-1vcpu-1gb',
+      })
+      assert.equal(made.status, 201, made.text)
+    })
+    await c.until(
+      () => master().cloudHosts.get('touch')?.state === 'ready' || undefined,
+      60_000,
+      'the host',
+    )
+    // A manager's new Space is stored and left for the host's next check:
+    // only setSpace's own edit can have scheduled the backup.
+    const manager = master().keys.create(localOperator, {
+      role: 'manager',
+      name: 'touch manager',
+    }).token
+    await touches('a host given a new Space', async () => {
+      const stored = await c.api(
+        'POST',
+        '/api/v2/cloud/hosts/touch/space',
+        { bucket: 'later-touch', region: 'sfo3' },
+        manager,
+      )
+      assert.equal(stored.status, 200, stored.text)
+      assert.equal(master().cloudHosts.get('touch')!.space_pending, 1)
+      assert(!spaces.buckets.has('later-touch'), 'no reconcile ran')
+    })
+    await touches('a cloud node created', async () => {
+      const made = await c.api('POST', '/api/v2/cloud/nodes', {
+        name: 'touch-node',
+        account: 'do',
+        region: 'sfo3',
+        size: 's-1vcpu-1gb',
+        type: 'linux-x86',
+        labels: 'touch',
+      })
+      assert.equal(made.status, 201, made.text)
+    })
+    await c.until(
+      () =>
+        master().cloudHosts.get('touch-node', 'worker')?.state === 'ready' ||
+        undefined,
+      60_000,
+      'the node',
+    )
+    await touches('a cloud node removed', async () => {
+      const removed = await c.api('DELETE', '/api/v2/cloud/nodes/touch-node', {
+        confirm: 'touch-node',
+      })
+      assert.equal(removed.status, 200, removed.text)
+    })
+    await touches('a cloud host removed', async () => {
+      const removed = await c.api('DELETE', '/api/v2/cloud/hosts/touch', {
+        confirm: 'touch',
+      })
+      assert.equal(removed.status, 200, removed.text)
+    })
+  })
+
+  it('U13.21 an import or the first admin on a stopped master leaves backup_due_at, a refused import none, and the next start backs up at once', async () => {
+    const dueAt = (data: string): number | undefined => {
+      const db = new DatabaseSync(path.join(data, 'master.sqlite'), {
+        readOnly: true,
+      })
+      try {
+        const row = db
+          .prepare("SELECT value FROM meta WHERE key='backup_due_at'")
+          .get() as { value: string } | undefined
+        return row == null ? undefined : Number(row.value)
+      } finally {
+        db.close()
+      }
+    }
+    const fixture = deploymentFixture(dir)
+    const imported = path.join(dir, 'stopped-import')
+    const before = Date.now()
+    await withStoppedMaster(imported, (database) =>
+      importDeployment(database, fixture),
+    )
+    const due = dueAt(imported)!
+    assert(due >= before && due <= Date.now(), String(due))
+    // A second edit keeps the earlier due time.
+    await withStoppedMaster(imported, (database) =>
+      database.audit(localOperator, 'settings.set', 'x'),
+    )
+    assert.equal(dueAt(imported), due)
+    // A refused import leaves nothing.
+    const builder = path.join(dir, 'refused-builder.sqlite')
+    writeFileSync(builder, readFileSync(fixture.builder))
+    const changed = new DatabaseSync(builder)
+    changed.exec('UPDATE builder_meta SET version=2')
+    changed.close()
+    const refused = path.join(dir, 'stopped-refused')
+    await assert.rejects(
+      withStoppedMaster(refused, (database) =>
+        importDeployment(database, { ...fixture, builder }),
+      ),
+      /Unknown builder/,
+    )
+    assert.equal(dueAt(refused), undefined)
+    // The offline first admin.
+    const admin = path.join(dir, 'stopped-admin')
+    await withStoppedMaster(admin, async (database) => {
+      await createFirstAdmin(
+        database,
+        new MasterKeys(database),
+        await setupRequest('ops'),
+      )
+      // Backups configured as the settings API saves them.
+      const settings = new Settings(database)
+      settings.register('backup', backupArea)
+      await settings.set(localOperator, 'backup', {
+        repository: bare,
+        branch: 'stopped-admin',
+      })
+    })
+    assert.notEqual(dueAt(admin), undefined)
+    // The master started on it backs up at once.
+    const count = timers.length
+    const node = await startNode(
+      {
+        role: 'master',
+        data: admin,
+        port: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+        masterOptions: { backupTimers },
+      },
+      quiet,
+    )
+    try {
+      assert.equal(timers.length, count + 1)
+      assert.equal(timers[count]!.ms, 0)
+      const timer = timers[count]!
+      timer.fired = true
+      timer.fn()
+      const status = await node.master!.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      assert.equal(status.lastSuccess!.kind, 'orphan')
+      assert.equal(dueAt(admin), undefined)
+    } finally {
+      await node.close()
+    }
+  })
+
+  it('U13.21 migration 36 from a schema-35 database keeps its backup runs', () => {
+    const db = new DatabaseSync(path.join(dir, 'schema-35.sqlite'))
+    migrateMaster(db)
+    db.exec(`
+      DROP TABLE backup_runs;
+      CREATE TABLE backup_runs (
+        id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+        status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')),
+        kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+        commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1, auth TEXT
+      ) STRICT;
+      INSERT INTO backup_runs VALUES(3,1,2,'succeeded','orphan','abc',NULL,1,'github');
+      INSERT INTO backup_runs VALUES(4,5,6,'failed','commit',NULL,'gone',3,NULL);
+      UPDATE meta SET value='35' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT id,status,commit_sha,error,auth,content_digest FROM backup_runs ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        {
+          id: 3,
+          status: 'succeeded',
+          commit_sha: 'abc',
+          error: null,
+          auth: 'github',
+          content_digest: null,
+        },
+        {
+          id: 4,
+          status: 'failed',
+          commit_sha: null,
+          error: 'gone',
+          auth: null,
+          content_digest: null,
+        },
+      ],
+    )
+    db.prepare(
+      "INSERT INTO backup_runs(started_at,status) VALUES(7,'unchanged')",
+    ).run()
+    db.close()
   })
 })

@@ -36,7 +36,12 @@ export interface SetupIO {
   costs?: ClientPasswordCosts
 }
 
-/** Runs `fn` on the master's database with the data directory locked. */
+/**
+ * Runs `fn` on the master's database with the data directory locked. A
+ * settings edit there (an import, the first admin) records `backup_due_at`
+ * in the caller's transaction, so the master backs up as it next starts;
+ * an earlier due time stays.
+ */
 export async function withStoppedMaster<T>(
   data: string,
   fn: (master: MasterDatabase) => Promise<T> | T,
@@ -51,7 +56,15 @@ export async function withStoppedMaster<T>(
     })
     try {
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
-      return await fn(new MasterDatabase(db))
+      const master = new MasterDatabase(db)
+      master.edits.add(() => {
+        master.db
+          .prepare(
+            "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO NOTHING",
+          )
+          .run(String(master.now()))
+      })
+      return await fn(master)
     } finally {
       db.close()
     }
