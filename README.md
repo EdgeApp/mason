@@ -381,3 +381,48 @@ retained IPAs).
 
 Mason is licensed under the Apache License, Version 2.0: see `LICENSE`. The
 third-party works it includes, and their licences, are listed in `NOTICE`.
+
+## The engine
+
+`engine/` holds Mason's device engine: maestro-d (maestro-runner plus its
+daemon and hub), imported with `git subtree` and its history kept. It is
+its own Go module, `github.com/devicelab-dev/maestro-runner`, which the
+root `go.work` uses, so `go` commands work from the root or from `engine/`.
+Later 3.4.x fixes come in from maestro-d with a subtree pull:
+
+```sh
+git subtree pull --prefix=engine https://github.com/EdgeApp/maestro-d.git maestro-d-v<VERSION>
+git rev-parse 'HEAD^2' > engine/.maestro-d-import
+git commit -m 'Record the maestro-d import' engine/.maestro-d-import
+```
+
+After the pull, write the pulled maestro-d commit, the merge's second parent,
+to `engine/.maestro-d-import`, in the merge commit itself or in the commit
+right after it. When the pull stops on conflicts, write
+`git rev-parse MERGE_HEAD` there before committing the resolution, so the
+record lands in the merge commit. `make engine-cover` measures the lines changed since the merge
+whose second parent is the recorded commit, and fails, naming the file, when
+the file is missing or no merge matches.
+
+The tree under `engine/` is already maestro-d 4.0, whose daemon is split
+into `pkg/hubd` and `pkg/cli/hubcmd` with two binaries, so such a pull
+merges a 3.4.x fix into the 4.0 layout: it conflicts across `pkg/daemon`
+and `pkg/cli`, and each conflict is resolved toward the 4.0 layout, with the
+fix moved to where 4.0 keeps that code.
+
+The root `Makefile` drives the engine:
+
+| Target                    | What it does                                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `make engine-build`       | `maestro-d` and `maestro-d-hub` in `dist/engine/bin`, the drivers in `dist/engine/drivers`             |
+| `make engine-gen-check`   | checks the generated command tables are current                                                        |
+| `make engine-vet`         | `go vet`                                                                                               |
+| `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                        |
+| `make engine-test`        | the Go suite, with the race detector                                                                   |
+| `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90% |
+| `make engine-import-test` | tests the import lookup behind `engine-cover` on fixture histories                                     |
+| `make engine-snapshot`    | goreleaser's snapshot build for Linux, macOS and Windows into `dist/goreleaser`; nothing is published  |
+| `make engine-check`       | gen-check, vet, lint, test and import-test                                                             |
+
+The binaries report the engine's version, `Version` in
+`engine/pkg/version`.
