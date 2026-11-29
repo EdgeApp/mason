@@ -268,3 +268,23 @@ func TestReviewFinding4HR2_RetryAfterTheLastCallerLeftStartsFresh(t *testing.T) 
 		t.Fatalf("attempts stored %d, grants recorded %d, pending %+v", journal.stores.Load(), journal.replays.Load(), journal.pending)
 	}
 }
+
+// 1.harness-review.5: the dashboard's poll reuses the mesh fan-out cache,
+// so two polls inside half of CacheFor ask each peer for its devices once.
+func TestReviewFinding1HR5_PushesShareTheFanOutCache(t *testing.T) {
+	a, b := twoHubs(t, func(c *Config, _ *daemon.Config) { c.CacheFor = time.Hour })
+	before := a.count("GET /v1/devices")
+	for i := 0; i < 2; i++ {
+		devs, machines := b.mesh.PollPublicDevices(t.Context())
+		found := false
+		for _, d := range devs.Devices {
+			found = found || d.ID == "a1@hub-a"
+		}
+		if _, ok := machines["hub-a"]; !found || !ok {
+			t.Fatalf("poll %d: %+v %v", i, devs, machines)
+		}
+	}
+	if n := a.count("GET /v1/devices") - before; n != 1 {
+		t.Fatalf("two polls made %d peer requests, want 1", n)
+	}
+}

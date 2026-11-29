@@ -68,9 +68,16 @@ func certificateNames(host, advertise string, addresses []net.Addr) ([]string, [
 			dns = append(dns, strings.TrimSuffix(strings.ToLower(name), "."))
 		}
 	}
+	// Only stable interface addresses are named: IPv4, not loopback and not
+	// link-local. Link-local addresses never route, and IPv6 temporary
+	// (privacy) addresses rotate, so naming them would mint a new key on
+	// most restarts. A hub reached by an IPv6 literal names it with
+	// --advertise.
 	for _, addr := range addresses {
-		if prefix, err := netip.ParsePrefix(addr.String()); err == nil && !prefix.Addr().IsLoopback() {
-			ips = append(ips, prefix.Addr().Unmap())
+		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
+			if ip := prefix.Addr().Unmap(); ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+				ips = append(ips, ip)
+			}
 		}
 	}
 	slices.Sort(dns)
@@ -89,24 +96,44 @@ func storedCertificate(dir string, dns []string, ips []netip.Addr, now time.Time
 	defer fsage.UnlockFile(lock)
 
 	crt, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	var privateKey *ecdsa.PrivateKey
+	var notAfter time.Time
 	if pair, err := tls.LoadX509KeyPair(crt, key); err == nil {
 		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err == nil && !now.Before(leaf.NotBefore) && now.Add(30*24*time.Hour).Before(leaf.NotAfter) &&
-			slices.Equal(leaf.DNSNames, dns) && slices.EqualFunc(leaf.IPAddresses, ips, func(a net.IP, b netip.Addr) bool { return a.Equal(net.IP(b.AsSlice())) }) {
-			return pair, nil
+		if err == nil && !now.Before(leaf.NotBefore) && now.Add(30*24*time.Hour).Before(leaf.NotAfter) {
+			if covers(leaf, dns, ips) {
+				return pair, nil
+			}
+			// A new address or name re-issues the certificate with the
+			// stored key over the stored names as well, so a network the
+			// hub has used before stays covered: a laptop moving between
+			// two networks is re-issued once per network, not on every
+			// switch. The re-issue keeps the stored expiry, so the renewal
+			// still comes on the original schedule and starts over from
+			// the current names, dropping the ones the hub no longer has.
+			if stored, ok := pair.PrivateKey.(*ecdsa.PrivateKey); ok {
+				privateKey = stored
+				notAfter = leaf.NotAfter
+				dns, ips = withStoredNames(leaf, dns, ips)
+			}
 		}
 	}
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return tls.Certificate{}, err
+	if privateKey == nil {
+		var err error
+		if privateKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
+			return tls.Certificate{}, err
+		}
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return tls.Certificate{}, err
 	}
 	start := now.Add(-5 * time.Minute).UTC()
+	if notAfter.IsZero() {
+		notAfter = start.Add(825 * 24 * time.Hour)
+	}
 	leaf := &x509.Certificate{
-		SerialNumber: serial, NotBefore: start, NotAfter: start.Add(825 * 24 * time.Hour),
+		SerialNumber: serial, NotBefore: start, NotAfter: notAfter,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true, DNSNames: dns,
 	}
@@ -130,6 +157,39 @@ func storedCertificate(dir string, dns []string, ips []netip.Addr, now time.Time
 		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+// withStoredNames is the union of leaf's names and the requested ones,
+// sorted as certificateNames sorts them.
+func withStoredNames(leaf *x509.Certificate, dns []string, ips []netip.Addr) ([]string, []netip.Addr) {
+	dns = slices.Concat(dns, leaf.DNSNames)
+	ips = slices.Clone(ips)
+	for _, ip := range leaf.IPAddresses {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			ips = append(ips, addr.Unmap())
+		}
+	}
+	slices.Sort(dns)
+	slices.SortFunc(ips, netip.Addr.Compare)
+	return slices.Compact(dns), slices.Compact(ips)
+}
+
+// covers reports whether leaf names every requested DNS name and IP. It may
+// name more: an address that went away keeps the certificate, while a new
+// address or advertised name re-issues it, because the certificate must
+// name it.
+func covers(leaf *x509.Certificate, dns []string, ips []netip.Addr) bool {
+	for _, name := range dns {
+		if !slices.Contains(leaf.DNSNames, name) {
+			return false
+		}
+	}
+	for _, ip := range ips {
+		if !slices.ContainsFunc(leaf.IPAddresses, func(a net.IP) bool { return a.Equal(net.IP(ip.AsSlice())) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // A crash between renames leaves a mismatched pair, regenerated on next start.
