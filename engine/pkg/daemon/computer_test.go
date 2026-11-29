@@ -41,15 +41,6 @@ func TestShutdownDevice_ComputerIsANoOp(t *testing.T) {
 	}
 }
 
-func hasID(list []DeviceInfo, id string) bool {
-	for _, d := range list {
-		if d.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
 // A driver factory's own code survives attach: a bad computer.json is
 // USAGE, not DEVICE_ERROR.
 func TestAttach_KeepsTheFactorysCode(t *testing.T) {

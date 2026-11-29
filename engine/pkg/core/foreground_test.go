@@ -124,8 +124,10 @@ func (s *ctxShell) ShellContext(ctx context.Context, _ string) (string, error) {
 	return "ctx", nil
 }
 
+type shellWithinKey struct{}
+
 func TestShellWithin(t *testing.T) {
-	ctx := context.WithValue(context.Background(), struct{}{}, 1)
+	ctx := context.WithValue(context.Background(), shellWithinKey{}, 1)
 	if out, _ := ShellWithin(ctx, plainShell{out: "plain"}, "x"); out != "plain" {
 		t.Errorf("a plain shell: %q", out)
 	}
