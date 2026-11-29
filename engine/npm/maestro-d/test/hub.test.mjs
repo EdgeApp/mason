@@ -377,6 +377,10 @@ describe('release', () => {
     try {
       const lf = await import('../dist/esm/leasefile.js')
       await assert.rejects(() => lf.recordLease('h', { id: 'x', device: 'd' }, undefined, true, undefined, old), /lease-file-update could not update .*unknown command/)
+      // An update larger than the pipe buffer is still being written when the
+      // binary exits, so the write fails with EPIPE; that comes back through
+      // the promise, not as an uncaught exception.
+      await assert.rejects(() => lf.recordLease('h', { id: 'x', device: 'd'.repeat(1 << 20) }, undefined, true, undefined, old), /lease-file-update could not update .*unknown command/)
       const md = await MaestroD.connect({ url: `http://${addr}` })
       process.env.MAESTRO_D_BIN = old
       const dev = await md.lease({ select: { platform: 'mock' }, attach: false })

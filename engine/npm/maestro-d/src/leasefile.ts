@@ -141,6 +141,13 @@ async function updateLeaseFile(update: object, bin?: string): Promise<AttachOpti
       }
       resolve(stdout)
     })
+    // A binary that exits before reading stdin (an older one without
+    // lease-file-update) makes the write fail with EPIPE. The callback above
+    // already reports that exit, so EPIPE is left to it; any other write error
+    // rejects here, rather than surfacing as an uncaught exception.
+    child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EPIPE') reject(new Error(`${file} lease-file-update could not read the update: ${err.message}`))
+    })
     child.stdin?.end(JSON.stringify(update))
   })
   return (JSON.parse(saved) as AttachOptions | null) ?? undefined
