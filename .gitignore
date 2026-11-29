@@ -1,5 +1,6 @@
 node_modules/
-lib/
+/lib/
+/dist/
 coverage/
 masonConfig.json
 *.local.json
