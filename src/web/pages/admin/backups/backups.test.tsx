@@ -13,7 +13,7 @@ import {
   text,
 } from '../../../test/admin.js'
 import { until, where } from '../../../test/render.js'
-import { backupStatus } from './Backups.js'
+import { backupStatus, debounceText } from './Backups.js'
 import { backupsLater, BACKUPS_LATER_KEY, setBackupsLater } from './later.js'
 
 const SETTING = '/api/v2/settings/backup'
@@ -170,6 +170,23 @@ describe('Backups', () => {
     )
     await screen.findByRole('region', { name: 'Encrypted backup' })
     assert.equal(within(main()).queryByText(/Deploy key/), null)
+  })
+
+  it('says the setting’s debounceSeconds in the intro, two minutes while unset', async () => {
+    assert.equal(debounceText(), 'two minutes')
+    assert.equal(debounceText(60), 'one minute')
+    assert.equal(debounceText(540), 'nine minutes')
+    assert.equal(debounceText(600), '10 minutes')
+    assert.equal(debounceText(90), '90 seconds')
+    openAdmin(
+      '/backups',
+      { [SETTING]: backupFixture({ debounceSeconds: 300 }) },
+      'admin',
+    )
+    await screen.findByRole('region', { name: 'Encrypted backup' })
+    within(main()).getByText(
+      'The master encrypts a snapshot of its database and pushes it to a git repository within five minutes of a settings change, and every hour when anything else changed. Add the deploy key below to that repository with write access.',
+    )
   })
 
   it('names the state in its pill', () => {

@@ -176,7 +176,7 @@ const usage = `Usage:
   mason apple sign-in [--apple-id <id>] [--password-stdin] | status | sign-out
   mason setup --username <name> --password-stdin [--api-key-out <file>]
   mason setup --restore --repository <url> --key-file <file> [--branch <b>] [--date YYYY-MM-DD]
-  mason backup                             back up now (the master also backs up within two minutes of a settings edit, and hourly)
+  mason backup                             back up now (the master also backs up shortly after a settings edit, two minutes by default, and hourly)
   mason people list | add --file <json> | set <id> --file <json> | remove <id>
   mason groups list | add --file <json> | set <id> --file <json> | remove <id>
   mason api <GET|POST|PUT|DELETE> <path> [--file <json>] [--key-file <file>] [--url <origin>] [--pin <pin>]

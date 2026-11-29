@@ -46,6 +46,8 @@ export interface BackupSettingView extends BackupStatusView {
   backupKey?: string
   /** An administrator with an account: whether they confirmed they stored the key. */
   keyConfirmed?: boolean
+  /** Seconds after the previous backup that a settings edit backs up; 120 while unset. */
+  debounceSeconds?: number
 }
 
 /** The body of `PUT /api/v2/settings/backup`. */
@@ -84,6 +86,7 @@ export const asBackupSettingView = asObject<BackupSettingView>({
   deployKey: asOptional(asString),
   backupKey: asOptional(asString),
   keyConfirmed: asOptional(asBoolean),
+  debounceSeconds: asOptional(asNumber),
 })
 
 export const asBackupConfirm = asObject<BackupConfirm>({

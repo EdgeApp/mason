@@ -43,6 +43,16 @@ export function backupStatus(view: BackupSettingView): {
   return { status: 'no_backup' }
 }
 
+const COUNTS = 'one two three four five six seven eight nine'.split(' ')
+
+/** How long after a settings change the master backs up: the setting's `debounceSeconds`, two minutes while unset. */
+export function debounceText(seconds = 120): string {
+  if (seconds % 60 !== 0) return `${seconds} seconds`
+  const minutes = seconds / 60
+  const count = COUNTS[minutes - 1] ?? String(minutes)
+  return `${count} ${minutes === 1 ? 'minute' : 'minutes'}`
+}
+
 /** Which credential pushed a backup, for the state line. */
 const pushedWith = (auth: 'deployKey' | 'github'): string =>
   auth === 'github' ? 'the GitHub connection' : 'the deploy key'
@@ -196,9 +206,9 @@ function BackupCard({
       <div className="m-card__body m-stack">
         <p className="m-t-callout m-backups__intro">
           The master encrypts a snapshot of its database and pushes it to a git
-          repository within two minutes of a settings change, and every hour
-          when anything else changed. Add the deploy key below to that
-          repository with write access.
+          repository within {debounceText(view.debounceSeconds)} of a settings
+          change, and every hour when anything else changed. Add the deploy key
+          below to that repository with write access.
         </p>
         <StateLine view={view} now={Date.now()} />
         <form
