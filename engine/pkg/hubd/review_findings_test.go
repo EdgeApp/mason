@@ -1,0 +1,287 @@
+package hubd
+
+// review_findings_test.go: one test per finding of P1's code review in this
+// package, each named for its finding. The file uses only identifiers and
+// helpers that also exist before the boot-duty refactor, so it can run
+// against that code to show which findings it fixes.
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+)
+
+// findingWatchdog bounds every wait in these tests: it only turns a hang
+// into a failure, and nothing is asserted on how long a wait took.
+const findingWatchdog = 10 * time.Second
+
+// awaitDone waits for done to close, failing after the watchdog.
+func awaitDone(t *testing.T, what string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(findingWatchdog):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// dutyRetrier runs one sweep's boot-duty retry and its journal write, and
+// reports how many discoveries the sweep ran.
+func dutyRetrier(t *testing.T, env *hubEnv) func() int32 {
+	return func() int32 {
+		t.Helper()
+		before := env.lists.Load()
+		env.s.retryBootDuties()
+		if err := env.s.queueLeases(false).wait(); err != nil {
+			t.Fatal(err)
+		}
+		return env.lists.Load() - before
+	}
+}
+
+// claimByOther makes a live daemon named other hold id attached.
+func claimByOther(t *testing.T, id string) {
+	t.Helper()
+	owner := &daemon.Info{Name: "other", PID: os.Getpid(), APIVersion: daemon.APIVersion}
+	if err := daemon.WriteInfo(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteJSON(daemon.DevicesPath(owner.Name), []daemon.DeviceInfo{{ID: id, Attached: true}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A duty discovery cannot discharge is retried 1 s after its first miss,
+// then at doubling delays up to one minute; a duty that can never be
+// discharged is dropped with one log line, and every drop reaches the
+// journal. One sweep runs discovery once for all of its due duties.
+func TestReviewFinding4HR1_UndischargeableDutiesBackOffAndDrop(t *testing.T) {
+	// An installed AVD that adb cannot identify: listed, never resolved.
+	unresolved := bootDuty{Device: "emulator-5558", AVD: "android:lab"}
+	listUnresolved := func(env *hubEnv) {
+		env.phones = []daemon.DeviceInfo{{ID: "avd:Lab", Platform: "android", Kind: "emulator", Name: "Lab", State: "Unknown"}}
+	}
+	backOff := func(t *testing.T, delays []time.Duration) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		listUnresolved(env)
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{unresolved}})
+		retry := dutyRetrier(t, env)
+		if n := retry(); n != 1 {
+			t.Fatalf("first sweep ran %d discoveries", n)
+		}
+		for i, delay := range delays {
+			env.clock.advance(delay - time.Millisecond)
+			if n := retry(); n != 0 {
+				t.Fatalf("miss %d: retried %v early (%d discoveries)", i+1, time.Millisecond, n)
+			}
+			env.clock.advance(time.Millisecond)
+			if n := retry(); n != 1 {
+				t.Fatalf("miss %d: %d discoveries %v after it, want 1", i+1, n, delay)
+			}
+		}
+		if got := stateOnDisk(t, env.s.Server).BootDuties; !slices.Equal(got, []bootDuty{unresolved}) || len(env.stopped) != 0 {
+			t.Fatal(got, env.stopped)
+		}
+	}
+	t.Run("first retry after 1 s", func(t *testing.T) {
+		backOff(t, []time.Duration{time.Second})
+	})
+	t.Run("backoff doubles to 1 min", func(t *testing.T) {
+		s := time.Second
+		backOff(t, []time.Duration{s, 2 * s, 4 * s, 8 * s, 16 * s, 32 * s, time.Minute, time.Minute, time.Minute})
+	})
+	t.Run("impossible duty dropped on its first sweep with one log line", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		logged := captureLog(t)
+		unnamed := bootDuty{Device: "emulator-5556"}
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{unnamed}})
+		retry := dutyRetrier(t, env)
+		if n := retry(); n != 0 {
+			t.Fatalf("an impossible duty ran %d discoveries", n)
+		}
+		env.clock.advance(time.Hour)
+		retry()
+		if got := stateOnDisk(t, env.s.Server).BootDuties; len(got) != 0 || len(env.stopped) != 0 {
+			t.Fatal(got, env.stopped)
+		}
+		if n := strings.Count(logged(), "dropped the shutdown of emulator-5556"); n != 1 {
+			t.Fatalf("%d drop lines:\n%s", n, logged())
+		}
+	})
+	t.Run("owned by another daemon dropped", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		logged := captureLog(t)
+		claimByOther(t, "SIM-UP")
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{{Device: "SIM-UP"}}})
+		retry := dutyRetrier(t, env)
+		retry()
+		if got := stateOnDisk(t, env.s.Server).BootDuties; len(got) != 0 || len(env.stopped) != 0 {
+			t.Fatal(got, env.stopped)
+		}
+		env.clock.advance(time.Hour)
+		if n := retry(); n != 0 {
+			t.Fatalf("a dropped duty ran %d discoveries", n)
+		}
+		if n := strings.Count(logged(), "dropped the shutdown of SIM-UP"); n != 1 {
+			t.Fatalf("%d drop lines:\n%s", n, logged())
+		}
+	})
+	t.Run("gone after 15 min", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		logged := captureLog(t)
+		gone := bootDuty{Device: "emulator-5554", AVD: "android:gone"}
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{gone}})
+		retry := dutyRetrier(t, env)
+		retry()
+		for minute := 1; minute < 15; minute++ {
+			env.clock.advance(time.Minute)
+			if n := retry(); n != 1 {
+				t.Fatalf("minute %d: %d discoveries", minute, n)
+			}
+			if got := stateOnDisk(t, env.s.Server).BootDuties; !slices.Equal(got, []bootDuty{gone}) {
+				t.Fatalf("dropped after %d min: %v", minute, got)
+			}
+		}
+		env.clock.advance(time.Minute)
+		retry()
+		if got := stateOnDisk(t, env.s.Server).BootDuties; len(got) != 0 || len(env.stopped) != 0 {
+			t.Fatal(got, env.stopped)
+		}
+		if n := strings.Count(logged(), "dropped the shutdown of emulator-5554"); n != 1 {
+			t.Fatalf("%d drop lines:\n%s", n, logged())
+		}
+	})
+	t.Run("one discovery for three due duties", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		listUnresolved(env)
+		duties := []bootDuty{{Device: "SIM-GONE"}, unresolved, {Device: "emulator-5554", AVD: "android:gone"}}
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: duties})
+		if n := dutyRetrier(t, env)(); n != 1 {
+			t.Fatalf("three due duties ran %d discoveries", n)
+		}
+		if got := stateOnDisk(t, env.s.Server).BootDuties; !slices.Equal(got, duties) {
+			t.Fatal(got)
+		}
+	})
+	t.Run("each drop on disk", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+		logged := captureLog(t)
+		listUnresolved(env)
+		claimByOther(t, "SIM-UP")
+		loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{{Device: "SIM-UP"}, unresolved, {Device: "emulator-5556"}}})
+		dutyRetrier(t, env)()
+		if got := stateOnDisk(t, env.s.Server).BootDuties; !slices.Equal(got, []bootDuty{unresolved}) || len(env.stopped) != 0 {
+			t.Fatal(got, env.stopped)
+		}
+		for _, id := range []string{"SIM-UP", "emulator-5556"} {
+			if n := strings.Count(logged(), "dropped the shutdown of "+id); n != 1 {
+				t.Fatalf("%d drop lines for %s:\n%s", n, id, logged())
+			}
+		}
+	})
+}
+
+// A restart never waits on a recorded boot's teardown: loading the journal
+// keeps the duty, and the sweeper's retry discharges it once the hub serves.
+func TestReviewFinding1HR2_StartDischargesNothing(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+	const serial = "emulator-5554"
+	duty := bootDuty{Device: serial, AVD: "android:lab"}
+	env.phones = []daemon.DeviceInfo{{ID: serial, Platform: "android", Kind: "emulator", Name: "Lab", State: "device", Ready: true}}
+	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{duty}})
+	if state := stateOnDisk(t, env.s.Server); !slices.Equal(state.BootDuties, []bootDuty{duty}) || len(env.stopped) != 0 {
+		t.Fatal("startup discharged a boot duty", state, env.stopped)
+	}
+	env.s.retryBootDuties()
+	if err := env.s.queueLeases(false).wait(); err != nil {
+		t.Fatal(err)
+	}
+	if state := stateOnDisk(t, env.s.Server); len(state.BootDuties) != 0 || !slices.Equal(env.stopped, []string{serial}) {
+		t.Fatal(state, env.stopped)
+	}
+}
+
+// The journal load and the sweeper's duty retry touch the same duties under
+// one lock: run side by side under -race, neither races the other, and a
+// last sweep discharges what the loads recorded.
+func TestReviewFinding1HR8_LoadAndSweepShareOneOwner(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+	expired := leaseRecord{Lease: daemon.Lease{ID: "over", Device: "SIM-DOWN", State: daemon.LeaseActive, Booted: true, StartsAt: env.at(-2 * time.Hour), ExpiresAt: env.at(-time.Hour)}}
+	state := leaseFile{Version: 2, Leases: []leaseRecord{expired}, BootDuties: []bootDuty{{Device: "SIM-UP"}}}
+	for round := range 20 {
+		if err := writeLeases(LeasesPath(env.s.cfg.Name), state); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		loaded, swept := make(chan struct{}), make(chan struct{})
+		var loadErr error
+		go func() {
+			defer close(loaded)
+			<-start
+			loadErr = env.s.loadLeases()
+		}()
+		go func() {
+			defer close(swept)
+			<-start
+			env.s.retryBootDuties()
+		}()
+		close(start)
+		awaitDone(t, "the load", loaded)
+		awaitDone(t, "the sweep", swept)
+		if loadErr != nil {
+			t.Fatalf("round %d: %v", round, loadErr)
+		}
+		if err := env.s.queueLeases(false).wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.s.retryBootDuties()
+	if err := env.s.queueLeases(false).wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOnDisk(t, env.s.Server); len(got.BootDuties) != 0 || len(got.Leases) != 0 {
+		t.Fatal(got)
+	}
+}
+
+// A corrupt leases.json beside a legacy scheduled-leases.json (a crash
+// between the migration's write and its rename) starts empty, and the next
+// start does not migrate the stale reservation back.
+func TestReviewFinding5HR2_QuarantineKeepsStaleLegacyReservationsOut(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	path := LeasesPath(env.s.cfg.Name)
+	legacy := filepath.Join(filepath.Dir(path), "scheduled-leases.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := `{"reservations":[{"id":"stale-1","device":"mock-1","startsAt":"` + env.at(time.Hour) + `","expiresAt":"` + env.at(2*time.Hour) + `"}]}`
+	if err := os.WriteFile(legacy, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for start := 1; start <= 2; start++ {
+		if err := env.s.loadLeases(); err != nil {
+			t.Fatalf("start %d: %v", start, err)
+		}
+		ls, err := env.local.Leases(t.Context())
+		if err != nil || len(ls) != 0 {
+			t.Fatalf("start %d: leases %+v %v", start, ls, err)
+		}
+	}
+	if got := stateOnDisk(t, env.s.Server); len(got.Leases) != 0 {
+		t.Fatalf("journal %+v", got)
+	}
+	if _, err := os.Stat(path + ".bad"); err != nil {
+		t.Fatalf("not moved aside: %v", err)
+	}
+	if _, err := os.Stat(path + ".bad.1"); err == nil {
+		t.Fatal("the second start quarantined again")
+	}
+}

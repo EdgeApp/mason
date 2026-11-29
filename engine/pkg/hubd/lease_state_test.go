@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -87,8 +88,47 @@ func TestLeaseStateCoalescesConcurrentRenewals(t *testing.T) {
 	env := newHubEnv(t, daemon.Config{})
 	s := env.s.Server
 	l := env.lease(env.local, daemon.LeaseRequest{Device: "mock-1", TTLSec: 30}).Lease
-	var writes atomic.Int32
-	s.writer.write = func(path string, f leaseFile) error { writes.Add(1); return writeLeases(path, f) }
+	// The renewals must find the writer busy, or each one that finds it idle
+	// is written alone at once, as a lone change should be; how many do
+	// depends on the scheduler (-race on a loaded VM spreads them out). So
+	// the journal's own state paces the writer: the first write is held until
+	// half the renewals have queued and a batch waits behind it, and the
+	// gather until all of them have. Every renewal queued after the first
+	// batch is taken, during its write or during the gather, must be in the
+	// one batch the gather releases.
+	w := &s.writer
+	w.mu.Lock()
+	base := w.revision
+	w.mu.Unlock()
+	until := func(what string, ready func() bool) {
+		deadline := time.Now().Add(findingWatchdog)
+		for {
+			w.mu.Lock()
+			ok := ready()
+			w.mu.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("the writer waited %v for %s", findingWatchdog, what)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	var writes, gathers atomic.Int32
+	s.writer.write = func(path string, f leaseFile) error {
+		if writes.Add(1) == 1 {
+			until("half the renewals and a batch behind the first", func() bool {
+				return w.writing.revision-base == 100 || w.revision-base >= 50 && w.pending != nil
+			})
+		}
+		return writeLeases(path, f)
+	}
+	s.writer.gather = func() {
+		gathers.Add(1)
+		until("every renewal", func() bool { return w.revision-base >= 100 })
+	}
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range 100 {
@@ -107,8 +147,8 @@ func TestLeaseStateCoalescesConcurrentRenewals(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	if n := writes.Load(); n < 1 || n > 2 {
-		t.Fatalf("%d writes for 100 renewals", n)
+	if n, g := writes.Load(), gathers.Load(); n < 1 || n > 2 || g != n-1 {
+		t.Fatalf("%d writes and %d gathers for 100 renewals", n, g)
 	}
 	if stateOnDisk(t, s).Leases[0].ExpiresAt != env.at(90*time.Second) {
 		t.Fatal("renew returned before persistence")
@@ -608,10 +648,14 @@ func TestRestoreWithoutVerifiedAVDIdentity(t *testing.T) {
 	}
 }
 
-func TestBootCleanupWaitsForNamedDaemon(t *testing.T) {
+// A device another daemon holds is never shut down by the hub, and its
+// duty is a final outcome: the first sweep while the other daemon holds it
+// drops the duty, persisted, with one log line.
+func TestBootDutyOwnedByAnotherDaemonIsDropped(t *testing.T) {
 	for _, mode := range []string{"restart", "offline removal"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+			logged := captureLog(t)
 			const id = "SIM-UP"
 			owner := &daemon.Info{Name: "other", PID: os.Getpid(), APIVersion: daemon.APIVersion}
 			if err := daemon.WriteInfo(owner); err != nil {
@@ -641,19 +685,14 @@ func TestBootCleanupWaitsForNamedDaemon(t *testing.T) {
 			}
 			loadRestartState(t, env, state)
 			env.s.retryBootDuties()
-			if got := stateOnDisk(t, env.s.Server); len(got.BootDuties) != 1 || len(env.stopped) != 0 {
-				t.Fatal(got, env.stopped)
-			}
-			if err := os.Remove(daemon.DevicesPath(owner.Name)); err != nil {
-				t.Fatal(err)
-			}
-			env.clock.advance(bootDutyRetryEvery)
-			env.s.retryBootDuties()
 			if err := env.s.queueLeases(false).wait(); err != nil {
 				t.Fatal(err)
 			}
-			if got := stateOnDisk(t, env.s.Server); len(got.BootDuties) != 0 || !slices.Equal(env.stopped, []string{id}) {
+			if got := stateOnDisk(t, env.s.Server); len(got.BootDuties) != 0 || len(env.stopped) != 0 {
 				t.Fatal(got, env.stopped)
+			}
+			if n := strings.Count(logged(), "dropped the shutdown of "+id); n != 1 {
+				t.Fatalf("%d drop lines:\n%s", n, logged())
 			}
 		})
 	}
@@ -778,16 +817,16 @@ func TestIncompleteAVDDiscoveryRetainsBootDuty(t *testing.T) {
 	}
 }
 
-// A duty discovery cannot discharge is retried once a minute, not on every
-// sweep, and one with nothing listed to discharge is dropped after
-// bootDutyAbsentFor. A listed AVD that adb cannot identify keeps its duty.
+// A duty discovery cannot discharge is retried at retryDelay after each
+// miss, not on every sweep, and one with nothing listed to discharge is
+// dropped after bootDutyAbsentFor. A listed AVD that adb cannot identify
+// keeps its duty.
 func TestUndischargedBootDutiesBackOff(t *testing.T) {
 	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
 	gone := bootDuty{Device: "emulator-5554", AVD: "android:gone"}
-	unnamed := bootDuty{Device: "emulator-5556"}
 	unresolved := bootDuty{Device: "emulator-5558", AVD: "android:lab"}
 	env.phones = []daemon.DeviceInfo{{ID: "avd:Lab", Platform: "android", Kind: "emulator", Name: "Lab", State: "Unknown"}}
-	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{gone, unnamed, unresolved}})
+	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{gone, unresolved}})
 	retry := func() int32 {
 		t.Helper()
 		before := env.lists.Load()
@@ -798,24 +837,25 @@ func TestUndischargedBootDutiesBackOff(t *testing.T) {
 		return env.lists.Load() - before
 	}
 	duties := func() []bootDuty { return stateOnDisk(t, env.s.Server).BootDuties }
-	if n := retry(); n == 0 {
-		t.Fatal("first retry ran no discovery")
+	if n := retry(); n != 1 {
+		t.Fatal("first retry ran discoveries:", n)
 	}
-	env.clock.advance(bootDutyRetryEvery - time.Second)
-	if n := retry(); n != 0 {
-		t.Fatal("retried before its minute:", n)
-	}
-	env.clock.advance(time.Second)
-	for waited := bootDutyRetryEvery; waited < bootDutyAbsentFor; waited += bootDutyRetryEvery {
-		if n := retry(); n == 0 {
-			t.Fatal("due retry ran no discovery after", waited)
+	waited := time.Duration(0)
+	for attempts := 1; waited < bootDutyAbsentFor; attempts++ {
+		delay := retryDelay(attempts)
+		env.clock.advance(delay - time.Millisecond)
+		if n := retry(); n != 0 {
+			t.Fatal("retried before its delay after", waited, n)
 		}
-		if got := duties(); len(got) != 3 {
+		env.clock.advance(time.Millisecond)
+		waited += delay
+		if n := retry(); n != 1 {
+			t.Fatal("due retry ran discoveries after", waited, n)
+		}
+		if got := duties(); waited < bootDutyAbsentFor && len(got) != 2 {
 			t.Fatal("dropped early after", waited, got)
 		}
-		env.clock.advance(bootDutyRetryEvery)
 	}
-	retry()
 	if got := duties(); !slices.Equal(got, []bootDuty{unresolved}) || len(env.stopped) != 0 {
 		t.Fatal(got, env.stopped)
 	}
@@ -996,7 +1036,8 @@ func captureLog(t *testing.T) func() string {
 }
 
 // Content that does not parse, or names another version, goes to the first
-// free .bad name and the hub starts empty. No earlier copy is overwritten.
+// free .bad name, an empty v2 journal takes its place, and the hub starts
+// empty. No earlier copy is overwritten.
 func TestLeaseStateQuarantinesOnlyUnparseableContent(t *testing.T) {
 	for _, file := range []string{"leases.json", "scheduled-leases.json"} {
 		t.Run(file, func(t *testing.T) {
@@ -1010,15 +1051,29 @@ func TestLeaseStateQuarantinesOnlyUnparseableContent(t *testing.T) {
 			if file == "leases.json" {
 				contents[1] = `{"version":3,"leases":[]}`
 			}
+			journal := LeasesPath(env.s.cfg.Name)
 			for i, content := range contents {
+				if file == "scheduled-leases.json" {
+					// The last round's empty journal would win over the
+					// legacy file: remove it so this round's is read.
+					if err := os.Remove(journal); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+				}
 				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				if err := env.s.loadLeases(); err != nil {
 					t.Fatalf("%s: %v", content, err)
 				}
-				if _, err := os.Stat(path); !os.IsNotExist(err) {
-					t.Fatalf("%s left in place: %v", content, err)
+				if file == "scheduled-leases.json" {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Fatalf("%s left in place: %v", content, err)
+					}
+				}
+				var empty leaseFile
+				if err := json.Unmarshal(mustRead(t, journal), &empty); err != nil || !reflect.DeepEqual(empty, leaseFile{Version: 2, Leases: []leaseRecord{}}) {
+					t.Fatalf("after %s the journal is %+v (%v), want an empty v2 journal", content, empty, err)
 				}
 				for j, earlier := range contents[:i+1] {
 					name := path + ".bad"
@@ -1215,25 +1270,5 @@ func TestOfflineConfigRefusesBadJournal(t *testing.T) {
 				t.Fatalf("quarantined: %v", matches)
 			}
 		})
-	}
-}
-
-// A restart never waits on a recorded boot's teardown: loading the journal
-// keeps the duty, and the sweeper's retry discharges it once the hub serves.
-func TestLoadLeasesLeavesBootDutiesToTheSweeper(t *testing.T) {
-	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
-	const serial = "emulator-5554"
-	duty := bootDuty{Device: serial, AVD: "android:lab"}
-	env.phones = []daemon.DeviceInfo{{ID: serial, Platform: "android", Kind: "emulator", Name: "Lab", State: "device", Ready: true}}
-	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{duty}})
-	if state := stateOnDisk(t, env.s.Server); !slices.Equal(state.BootDuties, []bootDuty{duty}) || len(env.stopped) != 0 {
-		t.Fatal("startup discharged a boot duty", state, env.stopped)
-	}
-	env.s.retryBootDuties()
-	if err := env.s.queueLeases(false).wait(); err != nil {
-		t.Fatal(err)
-	}
-	if state := stateOnDisk(t, env.s.Server); len(state.BootDuties) != 0 || !slices.Equal(env.stopped, []string{serial}) {
-		t.Fatal(state, env.stopped)
 	}
 }

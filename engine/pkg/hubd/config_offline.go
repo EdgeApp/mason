@@ -245,7 +245,10 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 		}
 		info, found := d.resolve(f.discover(""))
 		if !found || (daemon.Config{HubProcess: true}).FindDeviceOwner(info.ID) != nil {
-			continue // The next hub retries once the device is discoverable and free.
+			// The duty stays in the journal: the next hub retries one whose
+			// device is not found, and its first sweep drops, with a log
+			// line, one whose device another daemon owns.
+			continue
 		}
 		if !strings.EqualFold(info.State, "Shutdown") && !strings.HasPrefix(info.ID, daemon.AVDPrefix) {
 			if err := f.stop(info); err != nil {

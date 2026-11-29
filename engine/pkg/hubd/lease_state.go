@@ -49,10 +49,7 @@ func (t *leaseTable) snapshot() leaseFile {
 	t.pruneJournal(time.Now())
 	t.removed.prune(t.now())
 	f := leaseFile{Version: 2, Leases: []leaseRecord{}, Removed: maps.Clone(t.removed)}
-	for _, d := range t.bootDuties {
-		f.BootDuties = append(f.BootDuties, d)
-	}
-	sort.Slice(f.BootDuties, func(i, j int) bool { return f.BootDuties[i].key() < f.BootDuties[j].key() })
+	f.BootDuties = t.duties.all()
 	for _, e := range t.byID {
 		if e.durable {
 			f.Leases = append(f.Leases, leaseRecord{Lease: e.view(), AVD: e.avd, Shared: e.sharedAtGrant.Load()})
@@ -238,7 +235,7 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 // The first batch is written as soon as it is queued, so a caller waiting on
 // one change (a keyed selector's attempt) waits only for its I/O. Mutations
 // made while it is written are a burst: the next batch waits 60 ms to gather
-// the rest of it.
+// the rest of it (leaseWriter.gather).
 type leaseBatch struct {
 	revision uint64
 	done     chan struct{}
@@ -249,7 +246,13 @@ type leaseWriter struct {
 	revision, committed uint64
 	pending, writing    *leaseBatch
 	write               func(string, leaseFile) error
+	// gather waits for the rest of a burst before its batch is written;
+	// nil waits leaseGatherFor.
+	gather func()
 }
+
+// leaseGatherFor is how long a burst's batch waits for the rest of it.
+const leaseGatherFor = 60 * time.Millisecond
 
 func (s *Server) queueLeases(changed bool) *leaseBatch {
 	w := &s.writer
@@ -279,7 +282,11 @@ func (s *Server) writeBatches() {
 	w := &s.writer
 	for burst := false; ; burst = true {
 		if burst {
-			time.Sleep(60 * time.Millisecond)
+			if w.gather != nil {
+				w.gather()
+			} else {
+				time.Sleep(leaseGatherFor)
+			}
 		}
 		w.mu.Lock()
 		b := w.pending
@@ -322,6 +329,11 @@ func (s *Server) loadLeases() error {
 			return fmt.Errorf("move unparseable %s to %s: %w (%v)", corrupt.path, name, moveErr, err)
 		}
 		logger.Warn("leases: moved unparseable %s to %s: %v", corrupt.path, name, corrupt.err)
+		// An empty v2 journal takes its place: a v2 file always wins, so a
+		// legacy scheduled-leases.json left beside it is never read again.
+		if err := s.writer.write(path, leaseFile{Version: 2, Leases: []leaseRecord{}}); err != nil {
+			return fmt.Errorf("write an empty lease journal %s after moving %s aside: %w", path, corrupt.path, err)
+		}
 		return nil
 	}
 	if err != nil {
@@ -343,7 +355,7 @@ func (s *Server) loadLeases() error {
 		t.attempts[a.RequestID] = a
 	}
 	for _, d := range f.BootDuties {
-		t.bootDuties[d.key()] = d
+		t.duties.add(d)
 	}
 	changed := t.pruneJournal(time.Now()) || prunedRemoved
 	t.mu.Unlock()
@@ -353,9 +365,8 @@ func (s *Server) loadLeases() error {
 		if !ok {
 			over++
 			if ends, err := time.Parse(time.RFC3339, r.ExpiresAt); err == nil && !t.now().Before(ends) && r.Booted && r.Device != "" {
-				d := bootDuty{Device: r.Device, AVD: r.AVD}
 				t.mu.Lock()
-				t.bootDuties[d.key()] = d
+				t.duties.add(bootDuty{Device: r.Device, AVD: r.AVD})
 				t.mu.Unlock()
 			}
 			changed = true
@@ -374,10 +385,7 @@ func (s *Server) loadLeases() error {
 	}
 	logger.Info("leases: %d active restored, %d scheduled kept, %d started, %d over", restored, kept, started, over)
 	t.mu.Lock()
-	duties := make([]bootDuty, 0, len(t.bootDuties))
-	for _, d := range t.bootDuties {
-		duties = append(duties, d)
-	}
+	duties := t.duties.all()
 	t.mu.Unlock()
 	for _, d := range duties {
 		if t.transferDuty(d) {
