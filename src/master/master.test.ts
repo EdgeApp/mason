@@ -2698,6 +2698,19 @@ export async function wait(ctx: Stage) {
       database.audit(localOperator, 'settings.set', 'x'),
     )
     assert.equal(dueAt(imported), due)
+    // A later due time stored before the stop (a retry 30 minutes out) gives
+    // way to the edit's: it backs up as the master next starts.
+    const stored = new DatabaseSync(path.join(imported, 'master.sqlite'))
+    stored
+      .prepare("UPDATE meta SET value=? WHERE key='backup_due_at'")
+      .run(String(Date.now() + 30 * 60_000))
+    stored.close()
+    const edited = Date.now()
+    await withStoppedMaster(imported, (database) =>
+      database.audit(localOperator, 'settings.set', 'x'),
+    )
+    const replaced = dueAt(imported)!
+    assert(replaced >= edited && replaced <= Date.now(), String(replaced))
     // A refused import leaves nothing.
     const builder = path.join(dir, 'refused-builder.sqlite')
     writeFileSync(builder, readFileSync(fixture.builder))

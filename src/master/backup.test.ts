@@ -1861,6 +1861,36 @@ describe('Backups after settings edits, and retries of failed backups', function
     )
   })
 
+  it('U13.19 an edit while a backup runs is due no later than now, whatever later debounce was stored', async () => {
+    const t = await setup()
+    await t.fire(t.live()[0]!)
+    t.clock.now += 30_000
+    t.edit()
+    t.backups.touch()
+    const later = t.clock.now + 90_000
+    assert.equal(dueAt(t.database), later)
+    let seen: number | undefined
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.edit()
+      t.backups.touch()
+      seen = dueAt(t.database)
+    }
+    await t.backups.backup()
+    assert.equal(seen, t.clock.now, 'the edit made during the push is due now')
+    // A later time never replaces an earlier one.
+    t.database.db
+      .prepare("UPDATE meta SET value='5' WHERE key='backup_due_at'")
+      .run()
+    t.during.push = (): void => {
+      t.during.push = undefined
+      t.backups.touch()
+      seen = dueAt(t.database)
+    }
+    await t.backups.backup()
+    assert.equal(seen, 5)
+  })
+
   it('U13.19 an edit made during a change that records no run is scheduled when the change ends', async () => {
     const t = await setup()
     await t.fire(t.live()[0]!)

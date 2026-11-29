@@ -40,6 +40,17 @@ export const DEBOUNCE_SECONDS = 120
 /** Minutes before each retry of a failed backup in a row; the last repeats. */
 export const RETRY_MINUTES: readonly number[] = [1, 2, 4, 8, 16, 30]
 
+/** Records `backup_due_at`, replacing what is stored. */
+const REPLACE_DUE =
+  "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+/**
+ * Records `backup_due_at` unless an earlier time is stored: an edit made
+ * while a backup runs, or while the master is stopped, is due no later than
+ * now, whatever debounce or retry was stored before it.
+ */
+export const EARLIER_DUE =
+  "INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(excluded.value AS INTEGER) < CAST(meta.value AS INTEGER)"
+
 /** How backups are scheduled: `setTimeout` by default; tests drive it with the master's fake clock. */
 export interface BackupTimers {
   set(fn: () => void, ms: number): unknown
@@ -759,13 +770,13 @@ export class Backups {
       : previous.finished_at + wait
   }
 
-  /** Records when the next backup is due; with `replace` false an earlier due time stays. */
+  /**
+   * Records when the next backup is due; with `replace` false the earlier of
+   * the stored time and `at` stays, so an edit is never left behind a later
+   * debounce or retry.
+   */
   private due(at: number, replace: boolean): void {
-    this.db
-      .prepare(
-        `INSERT INTO meta(key,value) VALUES('backup_due_at',?) ON CONFLICT(key) DO ${replace ? 'UPDATE SET value=excluded.value' : 'NOTHING'}`,
-      )
-      .run(String(at))
+    this.db.prepare(replace ? REPLACE_DUE : EARLIER_DUE).run(String(at))
   }
 
   /** Puts the next backup on a timer at `at`, replacing the one scheduled. */
