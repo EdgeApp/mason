@@ -62,6 +62,20 @@ func TestLeaseFile_RecordFindDropPrune(t *testing.T) {
 	}
 }
 
+// A home whose lock file cannot be locked (a filesystem without flock)
+// still records the lease, unlocked, with a warning.
+func TestLeaseFile_RecordsWhenTheLockFails(t *testing.T) {
+	t.Setenv(daemon.EnvHome, t.TempDir())
+	if err := os.MkdirAll(leasesPath()+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	recordLease("unix:hub", daemon.Lease{ID: "l1", Device: "d1", ExpiresAt: future})
+	if r := findLease("unix:hub", "d1"); r == nil || r.ID != "l1" {
+		t.Fatalf("lease not recorded without the lock: %+v", r)
+	}
+}
+
 func TestLease_Printing(t *testing.T) {
 	if untilExpiry("nope") != "?" || untilExpiry(time.Now().Add(-time.Minute).Format(time.RFC3339)) != "expired" {
 		t.Fatal("untilExpiry")
