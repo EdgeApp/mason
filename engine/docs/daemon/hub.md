@@ -115,7 +115,11 @@ The hub saves active leases and future reservations in
 `<home>/hub/leases.json` (mode 0600). It acknowledges a change after the
 new file is on disk. The first start with an old `scheduled-leases.json`
 imports its reservations and renames it to `scheduled-leases.json.migrated`.
-A file that cannot be parsed is moved to a sibling with the suffix `.bad`.
+A file that cannot be parsed, or that names an unsupported version, is moved
+to the first free name among `leases.json.bad`, `leases.json.bad.1`,
+`leases.json.bad.2`, …, so an earlier copy is never overwritten, and the hub
+starts with no leases. A file the hub cannot read (permissions, I/O) is left
+in place, and `maestro-d-hub start` fails with its path and the cause.
 
 After a crash the hub reads each window under its original lease ID. An
 expired window is dropped. A reservation that started while the hub was
