@@ -187,8 +187,8 @@ type Mesh struct {
 
 	cache fanoutCache
 
-	selectorMu sync.Mutex
-	selectors  map[string]*selectorCall
+	// selectorCalls single-flights keyed acquisitions (selector_journal.go).
+	selectorCalls selectorCalls
 
 	// peerIDs remembers, for PeerIDCacheFor, the hub an unqualified id
 	// resolved to when this hub did not list it (router.resolve).
