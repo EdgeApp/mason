@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 func stateOnDisk(t *testing.T, s *Server) leaseFile {
@@ -971,6 +973,248 @@ func TestOfflineRemovalLeavesOtherAVDBootDuty(t *testing.T) {
 	state, err := readLeases(LeasesPath("hub"))
 	if err != nil || !slices.Equal(state.BootDuties, []bootDuty{duty}) {
 		t.Fatal(state, err)
+	}
+}
+
+// skipUnlessPermissionsBite skips where a mode bit does not stop the reader:
+// Windows ignores it and root reads through it.
+func skipUnlessPermissionsBite(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file modes do not stop this process")
+	}
+}
+
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hub.log")
+	if err := logger.Init(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	return func() string { return string(mustRead(t, path)) }
+}
+
+// Content that does not parse, or names another version, goes to the first
+// free .bad name and the hub starts empty. No earlier copy is overwritten.
+func TestLeaseStateQuarantinesOnlyUnparseableContent(t *testing.T) {
+	for _, file := range []string{"leases.json", "scheduled-leases.json"} {
+		t.Run(file, func(t *testing.T) {
+			env := newHubEnv(t, daemon.Config{})
+			logged := captureLog(t)
+			path := filepath.Join(filepath.Dir(LeasesPath(env.s.cfg.Name)), file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			contents := []string{"{garbage", "{garbage2", "[3]"}
+			if file == "leases.json" {
+				contents[1] = `{"version":3,"leases":[]}`
+			}
+			for i, content := range contents {
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.s.loadLeases(); err != nil {
+					t.Fatalf("%s: %v", content, err)
+				}
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("%s left in place: %v", content, err)
+				}
+				for j, earlier := range contents[:i+1] {
+					name := path + ".bad"
+					if j > 0 {
+						name += fmt.Sprintf(".%d", j)
+					}
+					if got := string(mustRead(t, name)); got != earlier {
+						t.Fatalf("%s holds %q, want %q", name, got, earlier)
+					}
+				}
+				if ls, _ := env.local.Leases(context.Background()); len(ls) != 0 {
+					t.Fatalf("leases after %s: %+v", content, ls)
+				}
+			}
+			log := logged()
+			for _, want := range []string{"moved unparseable " + path + " to " + path + ".bad: ", "to " + path + ".bad.1: ", "to " + path + ".bad.2: "} {
+				if !strings.Contains(log, want) {
+					t.Fatalf("log lacks %q:\n%s", want, log)
+				}
+			}
+			if file == "leases.json" && !strings.Contains(log, "unsupported leases version 3") {
+				t.Fatalf("log lacks the version:\n%s", log)
+			}
+		})
+	}
+}
+
+// A journal the hub cannot read fails the load and stays where it is.
+func TestLeaseStateUnreadableJournalStaysInPlace(t *testing.T) {
+	journal := `{"version":2,"leases":[]}`
+	for _, tc := range []struct {
+		name, file string
+		perm       bool
+		make       func(t *testing.T, path string)
+		want       string
+	}{
+		{"mode 000", "leases.json", true, func(t *testing.T, path string) { writeMode(t, path, journal, 0) }, "permission denied"},
+		{"directory", "leases.json", false, func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, "is a directory"},
+		{"legacy mode 000", "scheduled-leases.json", true, func(t *testing.T, path string) { writeMode(t, path, `{"reservations":[]}`, 0) }, "permission denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.perm {
+				skipUnlessPermissionsBite(t)
+			}
+			env := newHubEnv(t, daemon.Config{})
+			dir := filepath.Dir(LeasesPath(env.s.cfg.Name))
+			path := filepath.Join(dir, tc.file)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.make(t, path)
+			before, _ := os.Lstat(path)
+			err := env.s.loadLeases()
+			if err == nil || !strings.Contains(err.Error(), "read lease state "+path+": ") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("load: %v", err)
+			}
+			var corrupt *leaseFileCorrupt
+			if errors.As(err, &corrupt) {
+				t.Fatalf("an unreadable journal counted as unparseable: %v", err)
+			}
+			after, statErr := os.Lstat(path)
+			if statErr != nil || after.Mode() != before.Mode() || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+				t.Fatalf("journal changed: %v %v %v", before, after, statErr)
+			}
+			if matches, _ := filepath.Glob(path + ".bad*"); len(matches) != 0 {
+				t.Fatalf("quarantined: %v", matches)
+			}
+			if tc.perm {
+				if err := os.Chmod(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.s.loadLeases(); err != nil {
+					t.Fatalf("readable again: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// A directory that refuses the move fails the load, naming the move and
+// the parse error, and keeps the original.
+func TestLeaseStateQuarantineRenameFails(t *testing.T) {
+	skipUnlessPermissionsBite(t)
+	env := newHubEnv(t, daemon.Config{})
+	path := LeasesPath(env.s.cfg.Name)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	err := env.s.loadLeases()
+	if err == nil || !strings.Contains(err.Error(), "move unparseable "+path+" to "+path+".bad") || !strings.Contains(err.Error(), "permission denied") || !strings.Contains(err.Error(), "parse lease state "+path) {
+		t.Fatalf("load: %v", err)
+	}
+	if got := string(mustRead(t, path)); got != "{garbage" {
+		t.Fatalf("original: %q", got)
+	}
+	// A name that cannot be looked up is not taken to be free.
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if name, err := quarantineLeases(path); err == nil || name != path+".bad" {
+		t.Fatalf("quarantine in an unsearchable directory: %s %v", name, err)
+	}
+}
+
+// Start fails on an unreadable journal before the hub runs its sweeper.
+func TestServerStartFailsOnUnreadableJournal(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	path := LeasesPath(env.s.cfg.Name)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sweepers := func() int {
+		buf := make([]byte, 1<<20)
+		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "hubd.(*Server).runLeaseSweeper")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	running := sweepers()
+	if err := env.s.Start(ctx); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("start: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := sweepers(); n != running {
+		t.Fatalf("%d sweepers after a failed start, %d before", n, running)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for sweepers() == running && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sweepers() != running+1 {
+		t.Fatal("a successful start runs the sweeper")
+	}
+}
+
+func writeMode(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+}
+
+// Offline config edits refuse a journal that does not parse or cannot be
+// read, naming it, and leave the file alone.
+func TestOfflineConfigRefusesBadJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		perm bool
+		make func(t *testing.T, path string)
+	}{
+		{"unparseable", false, func(t *testing.T, path string) { writeMode(t, path, "{garbage", 0o600) }},
+		{"unreadable", true, func(t *testing.T, path string) { writeMode(t, path, `{"version":2}`, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.perm {
+				skipUnlessPermissionsBite(t)
+			}
+			t.Setenv(daemon.EnvHome, t.TempDir())
+			config := daemontest.DeviceConfig(t, "mock-1")
+			path := LeasesPath("hub")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.make(t, path)
+			_, err := OpenOfflineConfig(config, daemon.Deps{})
+			if err == nil || codeOf(t, err) != daemon.CodeUsage || !strings.Contains(err.Error(), path) {
+				t.Fatalf("open: %v", err)
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatal(err)
+			}
+			if matches, _ := filepath.Glob(path + ".bad*"); len(matches) != 0 {
+				t.Fatalf("quarantined: %v", matches)
+			}
+		})
 	}
 }
 
