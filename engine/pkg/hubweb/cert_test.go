@@ -29,12 +29,14 @@ func TestCertificateNames(t *testing.T) {
 		addrs = append(addrs, network)
 	}
 	dns, ips := certificateNames("Bench", "Mesh.Example:7433", addrs)
-	wantIPs := []netip.Addr{netip.MustParseAddr("192.0.2.42"), netip.MustParseAddr("2001:db8::8")}
+	// The IPv6 interface address is left out; an advertised IPv6 literal
+	// is named.
+	wantIPs := []netip.Addr{netip.MustParseAddr("192.0.2.42")}
 	if !slices.Equal(dns, []string{"bench", "bench.local", "mesh.example"}) || !slices.Equal(ips, wantIPs) {
 		t.Fatal(dns, ips)
 	}
 	dns, ips = certificateNames("bench.local", "[2001:db8::8]:7433", addrs)
-	if !slices.Equal(dns, []string{"bench.local"}) || !slices.Equal(ips, wantIPs) {
+	if !slices.Equal(dns, []string{"bench.local"}) || !slices.Equal(ips, append(slices.Clone(wantIPs), netip.MustParseAddr("2001:db8::8"))) {
 		t.Fatal(dns, ips)
 	}
 	dns, ips = certificateNames("bench", "https://mesh.example:7433", addrs)

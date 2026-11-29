@@ -68,9 +68,16 @@ func certificateNames(host, advertise string, addresses []net.Addr) ([]string, [
 			dns = append(dns, strings.TrimSuffix(strings.ToLower(name), "."))
 		}
 	}
+	// Only stable interface addresses are named: IPv4, not loopback and not
+	// link-local. Link-local addresses never route, and IPv6 temporary
+	// (privacy) addresses rotate, so naming them would mint a new key on
+	// most restarts. A hub reached by an IPv6 literal names it with
+	// --advertise.
 	for _, addr := range addresses {
-		if prefix, err := netip.ParsePrefix(addr.String()); err == nil && !prefix.Addr().IsLoopback() {
-			ips = append(ips, prefix.Addr().Unmap())
+		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
+			if ip := prefix.Addr().Unmap(); ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+				ips = append(ips, ip)
+			}
 		}
 	}
 	slices.Sort(dns)
@@ -91,8 +98,7 @@ func storedCertificate(dir string, dns []string, ips []netip.Addr, now time.Time
 	crt, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 	if pair, err := tls.LoadX509KeyPair(crt, key); err == nil {
 		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err == nil && !now.Before(leaf.NotBefore) && now.Add(30*24*time.Hour).Before(leaf.NotAfter) &&
-			slices.Equal(leaf.DNSNames, dns) && slices.EqualFunc(leaf.IPAddresses, ips, func(a net.IP, b netip.Addr) bool { return a.Equal(net.IP(b.AsSlice())) }) {
+		if err == nil && !now.Before(leaf.NotBefore) && now.Add(30*24*time.Hour).Before(leaf.NotAfter) && covers(leaf, dns, ips) {
 			return pair, nil
 		}
 	}
@@ -130,6 +136,23 @@ func storedCertificate(dir string, dns []string, ips []netip.Addr, now time.Time
 		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+// covers reports whether leaf names every requested DNS name and IP. It may
+// name more: an address that went away does not mint a new key, while a new
+// address or advertised name does, because the certificate must name it.
+func covers(leaf *x509.Certificate, dns []string, ips []netip.Addr) bool {
+	for _, name := range dns {
+		if !slices.Contains(leaf.DNSNames, name) {
+			return false
+		}
+	}
+	for _, ip := range ips {
+		if !slices.ContainsFunc(leaf.IPAddresses, func(a net.IP) bool { return a.Equal(net.IP(ip.AsSlice())) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // A crash between renames leaves a mismatched pair, regenerated on next start.
