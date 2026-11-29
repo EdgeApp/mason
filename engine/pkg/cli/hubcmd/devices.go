@@ -70,17 +70,22 @@ func runHubDevices(ctx context.Context, o *daemonOpts, args []string) error {
 		return daemon.WrapErr(daemon.CodeUsage, err)
 	}
 
+	var c *daemon.Client
+	var listing *daemon.HubConfigListing
 	lock, err := fsage.TryHubLock(daemon.Home())
-	if err == nil {
+	if err != nil {
+		if !errors.Is(err, fsage.ErrLocked) {
+			return daemon.WrapErr(daemon.CodeDaemonUnavailable, err)
+		}
+		// Another command's offline edit may hold the lock briefly, so the
+		// wait takes the lock itself when it comes free with no hub socket.
+		if c, listing, lock, err = waitHubOrLock(ctx, true); err != nil {
+			return err
+		}
+	}
+	if lock != nil {
 		defer fsage.UnlockFile(lock)
 		return offlineDevices(o, op, id, path)
-	}
-	if !errors.Is(err, fsage.ErrLocked) {
-		return daemon.WrapErr(daemon.CodeDaemonUnavailable, err)
-	}
-	c, listing, err := waitConfigSocket(ctx)
-	if err != nil {
-		return err
 	}
 	expected := ""
 	if o.DeviceConfig != "" {
@@ -109,9 +114,17 @@ func runHubDevices(ctx context.Context, o *daemonOpts, args []string) error {
 }
 
 // A starting hub holds hub.lock before publishing its socket. Wait for its
-// record, including a long home's fallback address. Once a mutation is sent,
-// never retry it against a different process or fall back to an offline edit.
+// record, including a long home's fallback address.
 func waitConfigSocket(ctx context.Context) (*daemon.Client, *daemon.HubConfigListing, error) {
+	c, listing, _, err := waitHubOrLock(ctx, false)
+	return c, listing, err
+}
+
+// waitHubOrLock waits for the hub's socket. With tryLock, each poll that finds
+// no socket also tries hub.lock, and returns it held when no hub has it, for
+// an offline edit. Once a mutation is sent, never retry it against a different
+// process or fall back to an offline edit.
+func waitHubOrLock(ctx context.Context, tryLock bool) (*daemon.Client, *daemon.HubConfigListing, *os.File, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for {
@@ -120,16 +133,25 @@ func waitConfigSocket(ctx context.Context) (*daemon.Client, *daemon.HubConfigLis
 			var listing *daemon.HubConfigListing
 			listing, err = client.HubDevices(ctx)
 			if err == nil {
-				return client, listing, nil
+				return client, listing, nil, nil
 			}
 			var e *daemon.Error
 			if !errors.As(err, &e) || e.Code != daemon.CodeDaemonUnavailable {
-				return nil, nil, err
+				return nil, nil, nil, err
+			}
+		}
+		if tryLock {
+			lock, err := fsage.TryHubLock(daemon.Home())
+			if err == nil {
+				return nil, nil, lock, nil
+			}
+			if !errors.Is(err, fsage.ErrLocked) {
+				return nil, nil, nil, daemon.WrapErr(daemon.CodeDaemonUnavailable, err)
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return nil, nil, daemon.Errorf(daemon.CodeDaemonUnavailable, "hub.lock is held but the hub socket is unavailable: %v", ctx.Err())
+			return nil, nil, nil, daemon.Errorf(daemon.CodeDaemonUnavailable, "hub.lock is held but the hub socket is unavailable: %v", ctx.Err())
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
