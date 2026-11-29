@@ -18,14 +18,19 @@ export type BackupAuth = 'deployKey' | 'github'
 /** The backup status, as `GET /api/v2/backups` also answers it. */
 export interface BackupStatusView {
   configured: boolean
-  /** Whether the latest backup succeeded. */
+  /** Whether the latest backup pushed, or found nothing changed since the last push. */
   backedUp: boolean
+  /** The last push. */
   lastSuccess?: {
     at: number
     commit: string
     kind: string
     auth?: BackupAuth
   }
+  /** The newest backup that found nothing changed, and the head it saw; only when newer than `lastSuccess`. */
+  lastUnchanged?: { at: number; commit: string }
+  /** When the next scheduled backup runs, while one is scheduled. */
+  nextAt?: number
   lastFailure?: { at: number; error: string }
 }
 
@@ -68,6 +73,8 @@ export const asBackupSettingView = asObject<BackupSettingView>({
       auth: asOptional(asBackupAuth),
     }),
   ),
+  lastUnchanged: asOptional(asObject({ at: asNumber, commit: asString })),
+  nextAt: asOptional(asNumber),
   lastFailure: asOptional(asObject({ at: asNumber, error: asString })),
   repository: asOptional(asString),
   branch: asOptional(asString),

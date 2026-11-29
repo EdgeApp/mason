@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 35
+export const MASTER_SCHEMA = 36
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -815,6 +815,27 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       key TEXT PRIMARY KEY, project_id INTEGER NOT NULL, commit_sha TEXT NOT NULL,
       file TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL
     ) STRICT;`),
+  // 36: a backup whose contents match the last pushed one is recorded as
+  // unchanged, and each run keeps the keyed digest of what it backed up.
+  // SQLite cannot widen a CHECK, so the table is rebuilt with its rows and
+  // ids; they keep a null digest, so the first backup after it pushes.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(backup_runs)').all()
+    // Replaying an older schema number finds the table already rebuilt.
+    if (columns.some((column) => column.name === 'content_digest')) return
+    db.exec(`
+    CREATE TABLE backup_runs_36 (
+      id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+      status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed','unchanged')),
+      kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+      commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1,
+      auth TEXT, content_digest TEXT
+    ) STRICT;
+    INSERT INTO backup_runs_36(id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth)
+      SELECT id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth FROM backup_runs;
+    DROP TABLE backup_runs;
+    ALTER TABLE backup_runs_36 RENAME TO backup_runs;`)
+  },
 ]
 
 /** Moves `account_addresses` into `account_emails` (migration 34). */
