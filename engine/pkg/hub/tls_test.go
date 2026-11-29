@@ -109,9 +109,8 @@ func TestMesh_TLSHubNeverDialsPlain(t *testing.T) {
 		withPeers("http://"+staticRogue.addr()))
 
 	waitLinked(t, a, "hub-b")
-	if st, err := b.mesh.link("hub-a"); err != nil || st == nil {
-		t.Fatalf("hub-b not linked to hub-a: %v", err)
-	}
+	// hub-b registers the link a moment after hub-a does.
+	waitLinked(t, b, "hub-a")
 
 	// A peer's list names a plain address.
 	a.mesh.learn([]PeerRef{{Name: "rogue2", Addr: listRogue.addr()}})
