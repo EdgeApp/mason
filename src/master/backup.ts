@@ -970,11 +970,15 @@ export class Backups {
     const today = dayOf(this.now())
     writeFileSync(path.join(repo, 'latest.enc'), sealed)
     writeFileSync(path.join(daily, `${today}.enc`), sealed)
-    // Keep 30 days back from today's file, and the newest file before
-    // them: it holds the contents for the quiet days the window starts with.
+    // Keep 30 days back from today's file, and, when the window's first
+    // day has no file of its own, the newest file before them: it holds the
+    // contents for the quiet days the window starts with.
     const oldest = dayOf(this.now() - DAILY_DAYS * DAY)
-    const older = dailyFiles(daily).filter((name) => name.slice(0, 10) < oldest)
-    for (const name of older.slice(0, -1)) rmSync(path.join(daily, name))
+    const files = dailyFiles(daily)
+    const older = files.filter((name) => name.slice(0, 10) < oldest)
+    const covered = files.includes(`${oldest}.enc`)
+    for (const name of covered ? older : older.slice(0, -1))
+      rmSync(path.join(daily, name))
     await g('add', '-A', '.')
     const message = `Mason backup ${new Date(this.now()).toISOString()}`
     const tree = (await g('write-tree')).trim()

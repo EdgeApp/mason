@@ -440,6 +440,20 @@ describe('Encrypted git backups', function () {
       restoreBackup({ ...options, date: '2026-10-04' }),
       /No backup on or before 2026-10-04/,
     )
+    // A file dated the window's first day covers it: nothing older is kept.
+    const january = await backupOn(Date.UTC(2027, 0, 3, 12))
+    assert.deepEqual(readdirSync(path.join(clone(), 'daily')).sort(), [
+      '2026-12-04.enc',
+      '2027-01-03.enc',
+    ])
+    assert.deepEqual(await restore('2026-12-04'), {
+      source: 'daily/2026-12-04.enc',
+      email: later,
+    })
+    assert.deepEqual(await restore('2027-01-03'), {
+      source: 'daily/2027-01-03.enc',
+      email: january,
+    })
   })
 })
 
