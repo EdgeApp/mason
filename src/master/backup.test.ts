@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -185,14 +186,18 @@ describe('Encrypted git backups', function () {
       '2026-10-01.enc',
       '2026-10-02.enc',
     ])
-    // A month later: one orphan commit, and daily files older than 30 days go.
+    // A month later: one orphan commit; of the daily files older than 30
+    // days only the newest stays, for the quiet days the window starts with.
     clock = Date.UTC(2026, 10, 5, 12)
     edit()
     const third = await backups.backup()
     assert.equal(third.lastSuccess!.kind, 'orphan')
     repo = clone()
     assert.equal(git(repo, 'rev-list', '--count', 'HEAD').trim(), '1')
-    assert.deepEqual(readdirSync(path.join(repo, 'daily')), ['2026-11-05.enc'])
+    assert.deepEqual(readdirSync(path.join(repo, 'daily')).sort(), [
+      '2026-10-02.enc',
+      '2026-11-05.enc',
+    ])
   })
 
   it('U13.7 refuses a branch holding a commit it did not write, and retries a failed push', async () => {
@@ -269,6 +274,7 @@ describe('Encrypted git backups', function () {
       scratch: path.join(dir, 'restore-scratch'),
     })
     assert.equal(restored.tables.accounts, 1)
+    assert.equal(restored.source, 'latest.enc')
     const db = new DatabaseSync(target)
     assert.equal(
       (
@@ -285,10 +291,13 @@ describe('Encrypted git backups', function () {
       target: path.join(dir, 'other.sqlite'),
       scratch: path.join(dir, 'restore-scratch'),
     }
-    await restoreBackup({ ...options, key, date: '2026-11-06' })
+    assert.equal(
+      (await restoreBackup({ ...options, key, date: '2026-11-06' })).source,
+      'daily/2026-11-06.enc',
+    )
     await assert.rejects(
       restoreBackup({ ...options, key, date: '2026-01-01' }),
-      /No backup from 2026-01-01/,
+      /No backup on or before 2026-01-01/,
     )
     await assert.rejects(
       restoreBackup({ ...options, key, date: 'yesterday' }),
@@ -348,6 +357,89 @@ describe('Encrypted git backups', function () {
     )
     assert(!existsSync(path.join(configured, PENDING_RESTORE)))
     assert.match(lines.join('\n'), /already set up/)
+  })
+
+  it('U13.18 a dated restore opens the newest daily snapshot on or before the date; pruning keeps the one covering the window', async () => {
+    // Start the branch over: daily snapshots on 10-01 and 10-05 only.
+    git(dir, '--git-dir', bare, 'update-ref', '-d', 'refs/heads/backups')
+    const backupOn = async (time: number): Promise<string> => {
+      clock = time
+      edit()
+      assert.equal((await backups.backup()).backedUp, true)
+      return `ann${edits}@example.test`
+    }
+    const first = await backupOn(Date.UTC(2026, 9, 1, 12))
+    const fifth = await backupOn(Date.UTC(2026, 9, 5, 12))
+    const key = backups.keyText()
+    const target = path.join(dir, 'dated.sqlite')
+    const options = {
+      repository: bare,
+      branch: 'backups',
+      key,
+      target,
+      scratch: path.join(dir, 'restore-scratch'),
+    }
+    const restore = async (
+      date: string,
+    ): Promise<{ source: string; email: string }> => {
+      rmSync(target, { force: true })
+      const { source } = await restoreBackup({ ...options, date })
+      const db = new DatabaseSync(target)
+      try {
+        const { email } = db
+          .prepare("SELECT email FROM accounts WHERE username='ann'")
+          .get() as { email: string }
+        return { source, email }
+      } finally {
+        db.close()
+      }
+    }
+    assert.deepEqual(await restore('2026-10-03'), {
+      source: 'daily/2026-10-01.enc',
+      email: first,
+    })
+    assert.deepEqual(await restore('2026-10-05'), {
+      source: 'daily/2026-10-05.enc',
+      email: fifth,
+    })
+    assert.deepEqual(await restore('2026-12-31'), {
+      source: 'daily/2026-10-05.enc',
+      email: fifth,
+    })
+    rmSync(target, { force: true })
+    await assert.rejects(
+      restoreBackup({ ...options, date: '2026-09-30' }),
+      /No backup on or before 2026-09-30/,
+    )
+    assert(!existsSync(target))
+    await assert.rejects(
+      restoreBackup({ ...options, date: '2026-10-5' }),
+      /The date is YYYY-MM-DD/,
+    )
+    // 60 days after the last daily: it stays beside the new one, the older go.
+    const later = await backupOn(Date.UTC(2026, 11, 4, 12))
+    const repo = clone()
+    assert.deepEqual(readdirSync(path.join(repo, 'daily')).sort(), [
+      '2026-10-05.enc',
+      '2026-12-04.enc',
+    ])
+    // Every date in the 30-day window still restores.
+    assert.deepEqual(await restore('2026-11-04'), {
+      source: 'daily/2026-10-05.enc',
+      email: fifth,
+    })
+    assert.deepEqual(await restore('2026-11-20'), {
+      source: 'daily/2026-10-05.enc',
+      email: fifth,
+    })
+    assert.deepEqual(await restore('2026-12-04'), {
+      source: 'daily/2026-12-04.enc',
+      email: later,
+    })
+    await assert.rejects(
+      restoreBackup({ ...options, date: '2026-10-04' }),
+      /No backup on or before 2026-10-04/,
+    )
   })
 })
 
@@ -1383,7 +1475,7 @@ describe('Backups on a running master', function () {
     )
     assert.match(
       cli.lines.join('\n'),
-      /Restored the master from its latest backup: \d+ accounts/,
+      /Restored from latest\.enc: \d+ accounts/,
     )
     const db = new MasterDatabase(
       new DatabaseSync(path.join(restored, 'master.sqlite')),

@@ -134,7 +134,8 @@ export async function setupCommand(
 /**
  * `mason setup --restore --repository <url> --key-file <file> [--branch <name>]
  * [--date YYYY-MM-DD]`: rebuilds an unconfigured, stopped master from its
- * encrypted backup, under the data directory's lock.
+ * encrypted backup (with a date, the newest daily snapshot on or before it),
+ * under the data directory's lock, and names the snapshot it restored.
  */
 async function restoreCommand(
   args: ReturnType<typeof parseArgs>,
@@ -184,9 +185,7 @@ async function restoreCommand(
     })
     clearSetupCode(dir)
     io.out(
-      `Restored the master from ${date == null ? 'its latest backup' : `the backup of ${date}`}: ${Object.entries(
-        restored.tables,
-      )
+      `Restored from ${restored.source}: ${Object.entries(restored.tables)
         .map(([table, count]) => `${count} ${table}`)
         .join(', ')}.`,
     )
