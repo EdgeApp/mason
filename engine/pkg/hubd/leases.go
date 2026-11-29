@@ -223,12 +223,14 @@ func (t *leaseTable) tearingDown(id string) bool {
 type leaseTable struct {
 	removed    removedWindows
 	bootDuties map[string]bootDuty
-	replays    map[string]daemon.AcquisitionReplay
-	attempts   map[string]daemon.SelectorAttempt
-	mu         sync.Mutex
-	now        func() time.Time
-	byID       map[string]*leaseEntry
-	byDevice   map[string]*leaseEntry
+	// dutyRetries paces the boot duties a discharge left in place.
+	dutyRetries map[string]dutyRetry
+	replays     map[string]daemon.AcquisitionReplay
+	attempts    map[string]daemon.SelectorAttempt
+	mu          sync.Mutex
+	now         func() time.Time
+	byID        map[string]*leaseEntry
+	byDevice    map[string]*leaseEntry
 	// scheduled holds each device's reservations that have not started,
 	// by start. byDevice holds only started leases; byID holds both.
 	scheduled map[string][]*leaseEntry
@@ -322,7 +324,7 @@ func (t *leaseTable) markBooted(device string) bool {
 }
 
 func newLeaseTable() *leaseTable {
-	return &leaseTable{removed: make(removedWindows), bootDuties: make(map[string]bootDuty), replays: map[string]daemon.AcquisitionReplay{}, attempts: map[string]daemon.SelectorAttempt{}, now: time.Now, byID: map[string]*leaseEntry{}, byDevice: map[string]*leaseEntry{},
+	return &leaseTable{removed: make(removedWindows), bootDuties: make(map[string]bootDuty), dutyRetries: map[string]dutyRetry{}, replays: map[string]daemon.AcquisitionReplay{}, attempts: map[string]daemon.SelectorAttempt{}, now: time.Now, byID: map[string]*leaseEntry{}, byDevice: map[string]*leaseEntry{},
 		scheduled: map[string][]*leaseEntry{}, torn: map[string]chan struct{}{}, booting: map[string]bool{}, ending: map[string]bool{}, endingN: map[string]int{}}
 }
 

@@ -3,6 +3,7 @@ package hubd
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -12,6 +13,19 @@ import (
 type bootDuty struct {
 	Device string `json:"device"`
 	AVD    string `json:"avd,omitempty"`
+}
+
+// A duty that discovery cannot discharge is retried at most once per
+// bootDutyRetryEvery, and dropped once nothing it could discharge has been
+// listed for bootDutyAbsentFor.
+const (
+	bootDutyRetryEvery = time.Minute
+	bootDutyAbsentFor  = 15 * time.Minute
+)
+
+type dutyRetry struct {
+	next   time.Time // no retry before this
+	absent time.Time // first miss of an unbroken run with nothing listed
 }
 
 func (d bootDuty) key() string {
@@ -61,6 +75,21 @@ func (d bootDuty) resolve(devices []daemon.DeviceInfo) (daemon.DeviceInfo, bool)
 		return daemon.DeviceInfo{}, false
 	}
 	return match, match.ID != ""
+}
+
+// absent reports that discovery lists nothing the duty could ever discharge.
+// A listed but unresolved device (an AVD that adb cannot identify, two
+// matches) is present: its duty stays.
+func (d bootDuty) absent(devices []daemon.DeviceInfo) bool {
+	if d.AVD == "" && daemon.IsEmulatorSerial(d.Device) {
+		return true
+	}
+	for _, info := range devices {
+		if (d.AVD != "" && avdKey(info) == d.AVD) || (d.AVD == "" && info.ID == d.Device) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) resolvedDevice(e *leaseEntry) string {
@@ -138,8 +167,44 @@ func (t *leaseTable) transferDuty(d bootDuty) bool {
 		return false
 	}
 	next.booted = true
-	delete(t.bootDuties, d.key())
+	t.dropDutyLocked(d.key())
 	return true
+}
+
+// The caller holds t.mu.
+func (t *leaseTable) dropDutyLocked(key string) {
+	delete(t.bootDuties, key)
+	delete(t.dutyRetries, key)
+}
+
+// missedDuty defers the next retry of a duty a discharge left in place, and
+// drops it once it has been absent from discovery for bootDutyAbsentFor. It
+// reports whether it dropped the duty.
+func (t *leaseTable) missedDuty(d bootDuty, absent bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := d.key()
+	if _, ok := t.bootDuties[key]; !ok {
+		return false
+	}
+	now := t.now()
+	r := t.dutyRetries[key]
+	r.next = now.Add(bootDutyRetryEvery)
+	switch {
+	case !absent:
+		r.absent = time.Time{}
+	case r.absent.IsZero():
+		r.absent = now
+	case now.Sub(r.absent) >= bootDutyAbsentFor:
+		logger.Warn("lease: dropped the shutdown of %s (AVD %q): not listed for %s", d.Device, d.AVD, now.Sub(r.absent).Round(time.Second))
+		t.dropDutyLocked(key)
+		return true
+	}
+	if t.dutyRetries == nil {
+		t.dutyRetries = map[string]dutyRetry{}
+	}
+	t.dutyRetries[key] = r
+	return false
 }
 
 // A scheduled successor can enter the handoff window during platform discovery.
@@ -162,26 +227,37 @@ func (s *Server) dischargeBoot(d bootDuty, reason string) {
 	if s.handOffBootDuty(d, reason) {
 		return
 	}
-	info, found := d.resolve(s.Registry().Live(""))
+	live := s.Registry().Live("")
+	info, found := d.resolve(live)
 	if s.handOffBootDuty(d, reason) {
 		return
 	}
 	if !found || s.cfg.FindDeviceOwner(info.ID) != nil {
+		s.missedBoot(d, !found && d.absent(live))
 		return
 	}
 	if !strings.EqualFold(info.State, "Shutdown") && !strings.HasPrefix(info.ID, daemon.AVDPrefix) {
 		if err := s.Registry().StopLeaseBoot(info); err != nil {
 			logger.Warn("lease: shut down %s: %v", info.ID, err)
+			s.missedBoot(d, false)
 			return
 		}
 		s.Events().Publish(daemon.Event{Type: "device.stopped", Device: info.ID, Message: "lease " + reason})
 	}
 	s.leases.mu.Lock()
-	delete(s.leases.bootDuties, d.key())
+	s.leases.dropDutyLocked(d.key())
 	s.leases.mu.Unlock()
 	s.queueLeases(true)
 }
 
+func (s *Server) missedBoot(d bootDuty, absent bool) {
+	if s.leases.missedDuty(d, absent) {
+		s.queueLeases(true)
+	}
+}
+
+// retryBootDuties runs on every sweep: each undischarged duty whose
+// retry is due gets one more discharge.
 func (s *Server) retryBootDuties() {
 	t := s.leases
 	s.leaseMu.Lock()
@@ -191,8 +267,9 @@ func (s *Server) retryBootDuties() {
 	}
 	t.mu.Lock()
 	var duties []bootDuty
+	now := t.now()
 	for _, d := range t.bootDuties {
-		if !t.ending[d.key()] {
+		if !t.ending[d.key()] && !now.Before(t.dutyRetries[d.key()].next) {
 			t.beginEndingLocked(d.key())
 			s.teardowns.add()
 			duties = append(duties, d)

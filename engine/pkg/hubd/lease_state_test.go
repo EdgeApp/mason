@@ -645,6 +645,7 @@ func TestBootCleanupWaitsForNamedDaemon(t *testing.T) {
 			if err := os.Remove(daemon.DevicesPath(owner.Name)); err != nil {
 				t.Fatal(err)
 			}
+			env.clock.advance(bootDutyRetryEvery)
 			env.s.retryBootDuties()
 			if err := env.s.queueLeases(false).wait(); err != nil {
 				t.Fatal(err)
@@ -772,6 +773,49 @@ func TestIncompleteAVDDiscoveryRetainsBootDuty(t *testing.T) {
 	}
 	if state = stateOnDisk(t, env.s.Server); len(state.BootDuties) != 0 || !slices.Equal(env.stopped, []string{serial}) {
 		t.Fatal(state, env.stopped)
+	}
+}
+
+// A duty discovery cannot discharge is retried once a minute, not on every
+// sweep, and one with nothing listed to discharge is dropped after
+// bootDutyAbsentFor. A listed AVD that adb cannot identify keeps its duty.
+func TestUndischargedBootDutiesBackOff(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{Name: "hub", HubProcess: true})
+	gone := bootDuty{Device: "emulator-5554", AVD: "android:gone"}
+	unnamed := bootDuty{Device: "emulator-5556"}
+	unresolved := bootDuty{Device: "emulator-5558", AVD: "android:lab"}
+	env.phones = []daemon.DeviceInfo{{ID: "avd:Lab", Platform: "android", Kind: "emulator", Name: "Lab", State: "Unknown"}}
+	loadRestartState(t, env, leaseFile{Version: 2, BootDuties: []bootDuty{gone, unnamed, unresolved}})
+	retry := func() int32 {
+		t.Helper()
+		before := env.lists.Load()
+		env.s.retryBootDuties()
+		if err := env.s.queueLeases(false).wait(); err != nil {
+			t.Fatal(err)
+		}
+		return env.lists.Load() - before
+	}
+	duties := func() []bootDuty { return stateOnDisk(t, env.s.Server).BootDuties }
+	if n := retry(); n == 0 {
+		t.Fatal("first retry ran no discovery")
+	}
+	env.clock.advance(bootDutyRetryEvery - time.Second)
+	if n := retry(); n != 0 {
+		t.Fatal("retried before its minute:", n)
+	}
+	env.clock.advance(time.Second)
+	for waited := bootDutyRetryEvery; waited < bootDutyAbsentFor; waited += bootDutyRetryEvery {
+		if n := retry(); n == 0 {
+			t.Fatal("due retry ran no discovery after", waited)
+		}
+		if got := duties(); len(got) != 3 {
+			t.Fatal("dropped early after", waited, got)
+		}
+		env.clock.advance(bootDutyRetryEvery)
+	}
+	retry()
+	if got := duties(); !slices.Equal(got, []bootDuty{unresolved}) || len(env.stopped) != 0 {
+		t.Fatal(got, env.stopped)
 	}
 }
 
