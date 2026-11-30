@@ -58,6 +58,21 @@ describe('Masonfile documentation examples', function () {
     )
     assert.deepEqual(checkExamples('No code here.\n', types), [])
   })
+  it('typechecks the types under both names, @edge.app/mason-types and @mason/types', () => {
+    const renamed = setup.replace("'@mason/types'", "'@edge.app/mason-types'")
+    assert.notEqual(renamed, setup)
+    for (const source of [setup, renamed])
+      assert.deepEqual(
+        checkExamples(['```ts', source, '```'].join('\n'), types),
+        [],
+      )
+    const wrong = renamed.replace("ctx.sh('npm test')", 'ctx.sh(1)')
+    assert.equal(
+      checkExamples(['```ts', wrong, '```'].join('\n'), types).length,
+      1,
+    )
+  })
+
   it('reports a broken example at its Markdown line', () => {
     const broken = [
       'Intro', // 1

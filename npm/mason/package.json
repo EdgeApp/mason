@@ -1,0 +1,30 @@
+{
+  "name": "@edge.app/mason",
+  "version": "1.2.2",
+  "description": "Mason's service, masond: the master, host, worker and helper roles. The mason command line comes with it.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EdgeApp/mason.git",
+    "directory": "npm/mason"
+  },
+  "masonReleases": "EdgeApp/mason",
+  "type": "module",
+  "bin": {
+    "masond": "lib/cli.js",
+    "mason": "bin/mason.js"
+  },
+  "files": [
+    "lib/",
+    "assets/",
+    "src/devices/*.pem",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=24.14.0 <25"
+  },
+  "dependencies": {
+    "@edge.app/mason-cli": "file:../mason-cli"
+  }
+}

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -61,7 +64,7 @@ func TestRenderFileMarks(t *testing.T) {
 			t.Errorf("Go output lacks %q", want)
 		}
 	}
-	ts := string(renderTS(cmds))
+	ts := string(renderTS(cmds, "../types"))
 	for _, want := range []string{
 		"bareField: 'files'",
 		"files: { files: { kind: 'path' } }",
@@ -113,5 +116,62 @@ func TestGrantPermissionsOverride(t *testing.T) {
 		if !strings.Contains(c.Doc, s) {
 			t.Errorf("doc lacks %s: %q", s, c.Doc)
 		}
+	}
+}
+
+// Mason: both TypeScript tables are generated, each importing its own
+// client types, and -check fails when either is stale.
+func TestOutputsAndCheck(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "engine")
+	cmds := sampleCommands(t)
+	files := outputs(root, cmds)
+	maestroD := filepath.Join(root, "npm", "maestro-d", "src", "generated", "commands.ts")
+	mason := filepath.Join(filepath.Dir(root), "types", "mason", "testing", "commands.ts")
+	if !strings.Contains(string(files[maestroD]), "from '../types'") {
+		t.Errorf("maestro-d's table should import ../types:\n%.200s", files[maestroD])
+	}
+	if !strings.Contains(string(files[mason]), "from './types'") {
+		t.Errorf("mason-types' table should import ./types:\n%.200s", files[mason])
+	}
+	if len(files) != 4 {
+		t.Fatalf("outputs = %d files, want 4", len(files))
+	}
+
+	var out, errOut bytes.Buffer
+	if stale, err := writeOutputs(files, true, &out, &errOut); err != nil || !stale {
+		t.Fatalf("check before writing: stale=%v err=%v, want stale", stale, err)
+	}
+	if stale, err := writeOutputs(files, false, &out, &errOut); err != nil || stale {
+		t.Fatalf("write: stale=%v err=%v", stale, err)
+	}
+	if !strings.Contains(out.String(), "wrote "+mason) {
+		t.Errorf("write output lacks %s:\n%s", mason, out.String())
+	}
+	errOut.Reset()
+	if stale, err := writeOutputs(files, true, &out, &errOut); err != nil || stale {
+		t.Fatalf("check after writing: stale=%v err=%v (%s)", stale, err, errOut.String())
+	}
+	for _, path := range []string{maestroD, mason} {
+		if err := os.WriteFile(path, []byte("// edited\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		errOut.Reset()
+		stale, err := writeOutputs(files, true, &out, &errOut)
+		if err != nil || !stale || errOut.String() != "stale: "+path+"\n" {
+			t.Errorf("check with %s edited: stale=%v err=%v stderr=%q", path, stale, err, errOut.String())
+		}
+		if err := os.WriteFile(path, files[path], 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeOutputs(map[string][]byte{filepath.Join(blocked, "x", "out.ts"): nil}, false, &out, &errOut); err == nil {
+		t.Error("writing under a file should fail")
+	}
+	if _, err := writeOutputs(map[string][]byte{blocked + "/": nil}, false, &out, &errOut); err == nil {
+		t.Error("writing a directory path should fail")
 	}
 }

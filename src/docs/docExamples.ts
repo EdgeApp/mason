@@ -56,7 +56,8 @@ export function codeBlocks(markdown: string): CodeBlock[] {
 
 /**
  * Typechecks every complete `ts` block as its own module against the Mason
- * type declarations (`@mason/types`) and any further modules by name (the
+ * type declarations (`@edge.app/mason-types`, or its older name
+ * `@mason/types`) and any further modules by name (the
  * API reference imports the shared contract as `@mason/api`), mapping each
  * diagnostic back to its Markdown line. The blocks are compiled in memory;
  * nothing is written to disk.
@@ -85,6 +86,7 @@ export function checkExamples(
     types: [],
     lib: ['lib.es2023.d.ts', 'lib.dom.d.ts'],
     paths: {
+      '@edge.app/mason-types': [path.resolve(types)],
       '@mason/types': [path.resolve(types)],
       ...Object.fromEntries(
         Object.entries(modules).map(([name, file]) => [

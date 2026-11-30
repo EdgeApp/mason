@@ -12,6 +12,7 @@
 //
 //	pkg/daemon/commands_gen.go             Go: CommandSpecs
 //	npm/maestro-d/src/generated/commands.ts   TS: params types + table
+//	../types/mason/testing/commands.ts     the same, for @edge.app/mason-types
 //	docs/daemon/commands.md                Markdown reference
 package main
 
@@ -23,6 +24,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -328,29 +330,54 @@ func main() {
 	})
 	sort.Slice(cmds, func(i, j int) bool { return cmds[i].Name < cmds[j].Name })
 
-	outputs := map[string][]byte{
+	if stale, err := writeOutputs(outputs(root, cmds), *check, os.Stdout, os.Stderr); err != nil {
+		must(err)
+	} else if stale {
+		fmt.Fprintln(os.Stderr, "run `go run ./pkg/daemon/gen` to regenerate")
+		os.Exit(1)
+	}
+}
+
+// outputs maps each generated file to its contents. Mason's
+// @edge.app/mason-types (types/mason, beside the engine) carries the same
+// TypeScript table as maestro-d's npm package, beside its client types.
+func outputs(root string, cmds []Command) map[string][]byte {
+	return map[string][]byte{
 		filepath.Join(root, "pkg", "daemon", "commands_gen.go"):                    renderGo(cmds),
-		filepath.Join(root, "npm", "maestro-d", "src", "generated", "commands.ts"): renderTS(cmds),
+		filepath.Join(root, "npm", "maestro-d", "src", "generated", "commands.ts"): renderTS(cmds, "../types"),
+		filepath.Join(root, "..", "types", "mason", "testing", "commands.ts"):      renderTS(cmds, "./types"),
 		filepath.Join(root, "docs", "daemon", "commands.md"):                       renderMD(cmds),
 	}
+}
+
+// writeOutputs writes each output, or with check reports (true) any that
+// differs from the file on disk, naming each stale file on errOut.
+func writeOutputs(files map[string][]byte, check bool, out, errOut io.Writer) (bool, error) {
+	paths := make([]string, 0, len(files))
+	for path := range files {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
 	stale := false
-	for path, data := range outputs {
-		if *check {
+	for _, path := range paths {
+		data := files[path]
+		if check {
 			cur, err := os.ReadFile(path)
 			if err != nil || !bytes.Equal(cur, data) {
-				fmt.Fprintf(os.Stderr, "stale: %s\n", path)
+				fmt.Fprintf(errOut, "stale: %s\n", path)
 				stale = true
 			}
 			continue
 		}
-		must(os.MkdirAll(filepath.Dir(path), 0o755))
-		must(os.WriteFile(path, data, 0o644))
-		fmt.Println("wrote", path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return false, err
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return false, err
+		}
+		fmt.Fprintln(out, "wrote", path)
 	}
-	if stale {
-		fmt.Fprintln(os.Stderr, "run `go run ./pkg/daemon/gen` to regenerate")
-		os.Exit(1)
-	}
+	return stale, nil
 }
 
 // analyseClause finds the step struct and the scalar-shorthand assignment.
@@ -715,10 +742,12 @@ func renderGoSource(cmds []Command) []byte {
 	return b.Bytes()
 }
 
-func renderTS(cmds []Command) []byte {
+// renderTS is the TypeScript table; types names the module that holds the
+// client types it imports.
+func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	b.WriteString("import type { AIThresholds, Condition, Selector, Step } from '../types'\n\n")
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, Selector, Step } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {
