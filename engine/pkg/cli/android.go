@@ -85,18 +85,18 @@ func CreateAndroidDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	case "uiautomator2":
 		socketPath := dev.DefaultSocketPath()
 		if device.IsOwnerAlive(socketPath) {
-			return nil, nil, fmt.Errorf("device %s is already in use\n"+
+			return nil, nil, fmt.Errorf(rewriteHelp("device %s is already in use\n"+
 				"Another maestro-runner instance may be using this device.\n"+
 				"Socket: %s\n"+
-				"Hint: Wait for it to finish or use a different device", dev.Serial(), socketPath)
+				"Hint: Wait for it to finish or use a different device"), dev.Serial(), socketPath)
 		}
 	case "devicelab":
 		socketPath := dev.DeviceLabDriverSocketPath()
 		if device.IsOwnerAlive(socketPath) {
-			return nil, nil, fmt.Errorf("device %s is already in use by DeviceLab driver\n"+
+			return nil, nil, fmt.Errorf(rewriteHelp("device %s is already in use by DeviceLab driver\n"+
 				"Another maestro-runner instance may be using this device.\n"+
 				"Socket: %s\n"+
-				"Hint: Wait for it to finish or use a different device", dev.Serial(), socketPath)
+				"Hint: Wait for it to finish or use a different device"), dev.Serial(), socketPath)
 		}
 	}
 
@@ -310,6 +310,11 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 // parity, and names the case the bare message used to hide — every attached
 // device already being driven by another run.
 func noAndroidDevicesMessage(busy, notReady int) string {
+	return rewriteHelp(androidDevicesMessage(busy, notReady))
+}
+
+// androidDevicesMessage is the message in maestro-d's words.
+func androidDevicesMessage(busy, notReady int) string {
 	switch {
 	case busy > 0:
 		return fmt.Sprintf("no available Android devices: all %d attached device(s) are already in use by another maestro-runner\n"+

@@ -195,6 +195,8 @@ func servicePlist(o *daemonOpts, bin, tokenFile, peerTokenFile string) ([]byte, 
 	args = append(args, "--token-file", tokenFile, "--peer-token-file", peerTokenFile)
 	env := map[string]string{}
 	for _, k := range servicePassEnv {
+		// The home's variable is the brand's (mason-engine's MASON_DAEMON_HOME).
+		k = daemon.Env(k)
 		if v := os.Getenv(k); v != "" {
 			env[k] = v
 		}

@@ -83,8 +83,11 @@ npm/**/node_modules/
 # packages assembled by npm/build-maestro-d-npm.sh).
 /maestro-d
 /maestro-d-*
+/mason-engine
 npm/dist-maestro-d/
 
 # Python helper bytecode
 __pycache__/
 *.pyc
+# maestro-d: the --help goldens are tracked
+!/pkg/cli/testdata/
