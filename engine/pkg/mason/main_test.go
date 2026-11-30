@@ -114,7 +114,7 @@ func TestTree(t *testing.T) {
 		}
 	}
 	want := []string{"test", "devices", "device", "lease", "reserve", "claim", "renew", "release", "stream", "screenshot",
-		"install", "pack", "doctor", "lint", "daemon", "version"}
+		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "daemon", "version"}
 	if !slices.Equal(visible, want) {
 		t.Errorf("commands = %v, want %v", visible, want)
 	}
@@ -287,6 +287,8 @@ func TestDeviceCommands(t *testing.T) {
 		"mason daemon frobnicate":       `unknown command "frobnicate" for mason daemon`,
 		"mason test --no-such-flag":     "flag provided but not defined",
 		"mason --no-such-flag":          "flag provided but not defined",
+		"mason api GET":                 "Error: usage: mason api <GET|POST|PUT|DELETE> <path>",
+		"mason targets frob":            "Error: usage: mason targets list",
 	} {
 		stderr.Reset()
 		if code := run(strings.Fields(argv), nil, &stderr, newApp); code != 2 || !strings.Contains(stderr.String(), msg) || strings.Count(stderr.String(), "\n") != 1 {
@@ -305,6 +307,8 @@ func TestHelpAndVersion(t *testing.T) {
 		"mason daemon":                    "mason daemon - Start, stop",
 		"mason device UDID1 tapOn --help": "mason device <id> tapOn",
 		"mason version":                   devVersion,
+		"mason api --help":                "mason api <GET|POST|PUT|DELETE> <path>",
+		"mason login --help":              "mason login <origin> [--name <target>]",
 	} {
 		var code int
 		out := captureStdout(t, func() { code = run(strings.Fields(argv), nil, &stderr, newApp) })
