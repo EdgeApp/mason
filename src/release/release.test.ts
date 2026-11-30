@@ -49,6 +49,7 @@ import { stdinFailure, stoppableScript, stopped } from '../test/stdinError.js'
 import { releasesRepository, repository, repositoryName } from '../version.js'
 import {
   buildRelease,
+  cliArchiveName,
   releaseCreateArgs,
   releaseMain,
   releaseVersion,
@@ -121,6 +122,42 @@ async function run(
 
 const sha256 = (file: string): string =>
   createHash('sha256').update(readFileSync(file)).digest('hex')
+
+/**
+ * Go binaries as goBuild lays them out, for every platform: a fake `mason`
+ * that prints its version and hands every other command to the `masond`
+ * beside its resolved path, as the real one hands over the lifecycle, and a
+ * fake `mason-engine`; and drivers, with the `embed.go` a release leaves out.
+ */
+function fakeBinaries(dir: string, version: string): string {
+  for (const platform of [
+    'darwin-arm64',
+    'darwin-x64',
+    'linux-x64',
+    'linux-arm64',
+  ]) {
+    mkdirSync(path.join(dir, platform), { recursive: true })
+    writeFileSync(
+      path.join(dir, platform, 'mason'),
+      [
+        '#!/bin/sh',
+        `case "$1" in --version) echo "mason ${version} (fake Go binary, ${platform})"; exit 0 ;; esac`,
+        'dir=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")',
+        'exec "$dir/masond" "$@"',
+        '',
+      ].join('\n'),
+      { mode: 0o644 },
+    )
+    writeFileSync(
+      path.join(dir, platform, 'mason-engine'),
+      '#!/bin/sh\necho mason-engine\n',
+    )
+  }
+  mkdirSync(path.join(dir, 'drivers', 'ios'), { recursive: true })
+  writeFileSync(path.join(dir, 'drivers', 'ios', 'runner.txt'), 'driver\n')
+  writeFileSync(path.join(dir, 'drivers', 'embed.go'), 'package drivers\n')
+  return dir
+}
 
 /** nodejs.org/dist in miniature: runtimes whose `node` is this test's Node. */
 function nodeDist(dir: string, version: string): string {
@@ -239,19 +276,15 @@ function githubApi(
       res.writeHead(404).end()
       return true
     }
-    const names = readFileSync(
-      path.join(releases[version], 'SHA256SUMS'),
-      'utf8',
-    )
-      .trim()
-      .split('\n')
-      .map((line) => line.split(/\s+/)[1]!)
+    // Every file of the release folder, as a published release carries
+    // them: the CLI archives and SHA256SUMS.cli too.
+    const names = readdirSync(releases[version]).sort()
     res.end(
       JSON.stringify(
         {
           url: `${base}/releases/1`,
           tag_name: `v${version}`,
-          assets: [...names, 'SHA256SUMS'].map((name) => ({
+          assets: names.map((name) => ({
             url: `${base}/releases/assets/${assets.push([version, name]) - 1}`,
             id: assets.length - 1,
             node_id: 'x',
@@ -314,6 +347,7 @@ describe('Releases, install.sh and updates', function () {
     distServer?.server.close()
   })
   const releases: Record<string, string> = {}
+  let binaries: string
 
   before(async () => {
     work = root()
@@ -331,6 +365,7 @@ describe('Releases, install.sh and updates', function () {
       /^1\.([0-9]|[1-8][0-9]|9[0-8])\./.test(running),
       `Mason ${running} is not a 1.x below the 1.99.x fixture releases: renumber them`,
     )
+    binaries = fakeBinaries(path.join(work, 'go'), 'fixture')
     for (const version of ['1.99.1', '1.99.2']) {
       const out = path.join(work, 'out', version)
       await buildRelease({
@@ -341,6 +376,7 @@ describe('Releases, install.sh and updates', function () {
         nodeVersion: '24.22.0',
         nodeSource: distBase,
         modules: path.join(repo, 'node_modules'),
+        binaries: fakeBinaries(path.join(work, 'go', version), version),
         buildArgon2X64: async () => {
           const fake = path.join(work, 'argon2-x64.node')
           writeFileSync(fake, 'x64')
@@ -354,6 +390,60 @@ describe('Releases, install.sh and updates', function () {
   it('U9.1 builds self-contained tarballs, install.sh and SHA256SUMS', () => {
     const out = releases['1.99.1']!
     const sums = readFileSync(path.join(out, 'SHA256SUMS'), 'utf8')
+    // SHA256SUMS lists the service tarballs and install.sh, as a 1.x master
+    // and install.sh read it, and no CLI archive; SHA256SUMS.cli lists those.
+    assert.deepEqual(
+      sums
+        .trim()
+        .split('\n')
+        .map((line) => line.split(/\s+/)[1])
+        .sort(),
+      [
+        ...fixturePlatforms.map((p) => tarballName('1.99.1', p as never)),
+        'install.sh',
+      ].sort(),
+    )
+    const cliSums = readFileSync(path.join(out, 'SHA256SUMS.cli'), 'utf8')
+    assert.deepEqual(
+      cliSums
+        .trim()
+        .split('\n')
+        .map((line) => line.split(/\s+/)[1]),
+      fixturePlatforms.map((p) => cliArchiveName('1.99.1', p as never)),
+    )
+    for (const platform of fixturePlatforms) {
+      const name = cliArchiveName('1.99.1', platform as never)
+      assert.match(
+        cliSums,
+        new RegExp(`^${sha256(path.join(out, name))}  `, 'm'),
+      )
+      // The CLI archive holds mason, its drivers and the licence, nothing else.
+      assert.deepEqual(
+        execFileSync('tar', ['-tzf', path.join(out, name)], {
+          encoding: 'utf8',
+        })
+          .trim()
+          .split('\n')
+          .filter((entry) => !entry.endsWith('/'))
+          .sort(),
+        [
+          'mason-cli-1.99.1/LICENSE',
+          'mason-cli-1.99.1/NOTICE',
+          'mason-cli-1.99.1/bin/mason',
+          'mason-cli-1.99.1/drivers/ios/runner.txt',
+        ],
+      )
+    }
+    assert.deepEqual(
+      readdirSync(out).sort(),
+      [
+        'SHA256SUMS',
+        'SHA256SUMS.cli',
+        'install.sh',
+        ...fixturePlatforms.map((p) => cliArchiveName('1.99.1', p as never)),
+        ...fixturePlatforms.map((p) => tarballName('1.99.1', p as never)),
+      ].sort(),
+    )
     for (const name of [
       tarballName('1.99.1', here as never),
       tarballName('1.99.1', 'linux-x64'),
@@ -373,6 +463,10 @@ describe('Releases, install.sh and updates', function () {
     )
     for (const entry of [
       'mason-1.99.1/mason',
+      'mason-1.99.1/bin/masond',
+      'mason-1.99.1/bin/mason',
+      'mason-1.99.1/bin/mason-engine',
+      'mason-1.99.1/drivers/ios/runner.txt',
       'mason-1.99.1/node/bin/node',
       'mason-1.99.1/lib/cli.js',
       // The web app: its shell, theme boot script and fonts.
@@ -387,6 +481,25 @@ describe('Releases, install.sh and updates', function () {
       'mason-1.99.1/src/devices/apple-roots.pem',
     ])
       assert(list.includes(entry + '\n'), entry)
+    assert(!list.includes('drivers/embed.go'), 'no embed.go in drivers/')
+    // The root mason is a link to bin/mason, for 1.x links and services;
+    // the binaries are executable.
+    const verbose = execFileSync(
+      'tar',
+      ['-tvzf', path.join(out, tarballName('1.99.1', 'linux-x64'))],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    ).split('\n')
+    assert.match(
+      verbose.find((line) => / mason-1\.99\.1\/mason -> /.test(line)) ?? '',
+      /^l.* mason-1\.99\.1\/mason -> bin\/mason$/,
+    )
+    for (const binary of ['masond', 'mason', 'mason-engine'])
+      assert.match(
+        verbose.find((line) => line.endsWith(` mason-1.99.1/bin/${binary}`)) ??
+          '',
+        /^-rwxr-xr-x/,
+        binary,
+      )
     // Of the web app only its bundle, which is all the nodes serve; no
     // tests or their helpers anywhere in lib/.
     const shipped = list
@@ -512,6 +625,7 @@ describe('Releases, install.sh and updates', function () {
             nodeVersion: '24.22.0',
             nodeSource: counted.base,
             modules: path.join(repo, 'node_modules'),
+            binaries,
           }),
           (error: Error) => {
             assert.match(
@@ -562,6 +676,7 @@ describe('Releases, install.sh and updates', function () {
       nodeVersion: '24.22.0',
       nodeSource: distBase,
       modules,
+      binaries,
       buildArgon2X64: async () => {
         const fake = path.join(work, 'argon2-x64.node')
         writeFileSync(fake, 'x64 binary')
@@ -615,7 +730,7 @@ describe('Releases, install.sh and updates', function () {
         },
       )
 
-    it('U9.1 installs a release with a GitHub token, links mason, runs without Node or npm, and is idempotent', async () => {
+    it('U9.1 installs a release with a GitHub token, links mason and masond, runs without Node or npm, and is idempotent', async () => {
       const home = root()
       mkdirSync(path.join(home, 'tmp'))
       const first = await bash(
@@ -631,21 +746,40 @@ describe('Releases, install.sh and updates', function () {
       // ~/.mason doubles as the node's data directory: private.
       assert.equal(statSync(path.join(home, '.mason')).mode & 0o777, 0o700)
       const link = path.join(home, '.local', 'bin', 'mason')
+      const masond = path.join(home, '.local', 'bin', 'masond')
       assert.equal(
         readlinkSync(link),
-        path.join(home, '.mason', 'app', 'current', 'mason'),
+        path.join(home, '.mason', 'app', 'current', 'bin', 'mason'),
       )
+      assert.equal(
+        readlinkSync(masond),
+        path.join(home, '.mason', 'app', 'current', 'bin', 'masond'),
+      )
+      assert.match(first.out, /Linked .*\/mason\nLinked .*\/masond\n/)
       assert.equal(
         readlinkSync(path.join(home, '.mason', 'app', 'current')),
         '1.99.1',
       )
-      // The launcher runs the release's own Node; PATH has no node at all.
-      const help = await run(link, ['help'], {
+      // bin/masond runs lib/cli.js with the release's own Node; PATH has no
+      // node at all.
+      const help = await run(masond, ['help'], {
         PATH: '/usr/bin:/bin',
         HOME: home,
       })
       assert.equal(help.status, 0, help.out)
       assert.match(help.stdout, /masond worker \[options\]/)
+      const version = await run(link, ['--version'], {
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+      })
+      assert.equal(version.status, 0, version.out)
+      assert.match(version.stdout, /^mason 1\.99\.1 \(fake Go binary/)
+      // mason hands the lifecycle to the masond beside it.
+      const handed = await run(link, ['help'], {
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+      })
+      assert.equal(handed.stdout, help.stdout)
       assert.equal(
         readFileSync(
           path.join(home, '.mason', 'app', '1.99.1', 'release', 'SHA256SUMS'),
@@ -713,10 +847,14 @@ describe('Releases, install.sh and updates', function () {
       )
       assert.equal(system.status, 0, system.out)
       assert.match(system.out, /Installed Mason 1\.99\.2 in .*\/opt\/1\.99\.2/)
-      assert.match(system.out, /sudo mason worker --install/)
+      assert.match(system.out, /sudo masond worker --install/)
       assert.equal(
         readlinkSync(path.join(bin, 'mason')),
-        path.join(prefix, 'current', 'mason'),
+        path.join(prefix, 'current', 'bin', 'mason'),
+      )
+      assert.equal(
+        readlinkSync(path.join(bin, 'masond')),
+        path.join(prefix, 'current', 'bin', 'masond'),
       )
       assert.match(
         (await bash(['--bogus'], {}, home)).out,
@@ -767,13 +905,13 @@ describe('Releases, install.sh and updates', function () {
       assert.doesNotMatch(master.out, /Next:/)
       assert.equal(
         readFileSync(record, 'utf8'),
-        `${path.join(bin, 'mason')} master --install --worker --port 9500\n`,
+        `${path.join(bin, 'masond')} master --install --worker --port 9500\n`,
       )
       const worker = await bash(['--version', '1.99.1', 'worker'], env, home)
       assert.equal(worker.status, 0, worker.out)
       assert.match(
         readFileSync(record, 'utf8'),
-        new RegExp(`${path.join(bin, 'mason')} worker --install\\n$`),
+        new RegExp(`${path.join(bin, 'masond')} worker --install\\n$`),
       )
       // A service needs root; --user installs only the program.
       assert.match(
@@ -793,11 +931,46 @@ describe('Releases, install.sh and updates', function () {
       assert.equal(removed.status, 0, removed.out)
       assert.match(
         readFileSync(record, 'utf8'),
-        new RegExp(`${path.join(bin, 'mason')} worker --uninstall\\n$`),
+        new RegExp(
+          `${path.join(prefix, 'current', 'bin', 'masond')} worker --uninstall\\n$`,
+        ),
+      )
+      assert.match(
+        removed.out,
+        new RegExp(
+          `Removed Mason from ${prefix}, ${path.join(bin, 'mason')} and ${path.join(bin, 'masond')}; the worker's data directory is kept\\.`,
+        ),
       )
       assert.equal(existsSync(prefix), false)
       assert.equal(existsSync(path.join(bin, 'mason')), false)
+      assert.equal(existsSync(path.join(bin, 'masond')), false)
       assert(existsSync(path.join(home, '.mason-data')))
+      // A 1.x install has only mason, which ran the service: it uninstalls.
+      const old = path.join(home, 'old')
+      mkdirSync(path.join(old, '1.2.2'), { recursive: true })
+      writeFileSync(path.join(old, '1.2.2', 'mason'), '#!/bin/sh\n', {
+        mode: 0o755,
+      })
+      symlinkSync('1.2.2', path.join(old, 'current'))
+      mkdirSync(path.join(home, 'oldbin'))
+      symlinkSync(
+        path.join(old, 'current', 'mason'),
+        path.join(home, 'oldbin', 'mason'),
+      )
+      const oldRemoved = await bash(
+        ['uninstall', 'worker'],
+        { ...env, MASON_PREFIX: old, MASON_BIN: path.join(home, 'oldbin') },
+        home,
+      )
+      assert.equal(oldRemoved.status, 0, oldRemoved.out)
+      assert.match(
+        readFileSync(record, 'utf8'),
+        new RegExp(
+          `${path.join(old, 'current', 'mason')} worker --uninstall\\n$`,
+        ),
+      )
+      assert.deepEqual(readdirSync(path.join(home, 'oldbin')), [])
+      assert.equal(existsSync(old), false)
       // Nothing that is not a Mason install is removed.
       mkdirSync(path.join(home, 'other'))
       const refused = await bash(
@@ -808,6 +981,305 @@ describe('Releases, install.sh and updates', function () {
       assert.notEqual(refused.status, 0)
       assert.match(refused.out, /is not a Mason install/)
       assert(existsSync(path.join(home, 'other')))
+    })
+
+    it('U9.1 --cli installs only the CLI archive under its own prefix, checked against SHA256SUMS.cli, and links only mason', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const cli = await bash(
+        ['--cli', '--user', '--version', '1.99.1'],
+        { GITHUB_TOKEN: 'read-token' },
+        home,
+      )
+      assert.equal(cli.status, 0, cli.out)
+      const prefix = path.join(home, '.mason', 'cli')
+      assert.match(
+        cli.out,
+        new RegExp(
+          `Installed the Mason CLI 1\\.99\\.1 in ${prefix}/1\\.99\\.1`,
+        ),
+      )
+      assert.match(cli.out, /mason login <master URL>/)
+      assert.equal(readlinkSync(path.join(prefix, 'current')), '1.99.1')
+      const bin = path.join(home, '.local', 'bin')
+      assert.deepEqual(readdirSync(bin), ['mason'])
+      assert.equal(
+        readlinkSync(path.join(bin, 'mason')),
+        path.join(prefix, 'current', 'bin', 'mason'),
+      )
+      // The archive's files, its digest, and the copy mason update runs.
+      assert.deepEqual(readdirSync(path.join(prefix, '1.99.1')).sort(), [
+        '.sha256',
+        'LICENSE',
+        'NOTICE',
+        'bin',
+        'drivers',
+        'release',
+      ])
+      assert.deepEqual(
+        readdirSync(path.join(prefix, '1.99.1', 'release')).sort(),
+        [
+          'SHA256SUMS.cli',
+          'install.sh',
+          cliArchiveName('1.99.1', here as never),
+        ],
+      )
+      assert.equal(
+        readFileSync(path.join(prefix, '1.99.1', '.sha256'), 'utf8').trim(),
+        sha256(
+          path.join(
+            releases['1.99.1']!,
+            cliArchiveName('1.99.1', here as never),
+          ),
+        ),
+      )
+      const version = await run(path.join(bin, 'mason'), ['--version'], {
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+      })
+      assert.match(version.stdout, /^mason 1\.99\.1 \(fake Go binary/)
+      assert(
+        !existsSync(path.join(home, '.mason', 'app')),
+        'no service install',
+      )
+      const again = await bash(
+        ['--cli', '--user', '--version', '1.99.1'],
+        { GITHUB_TOKEN: 'read-token' },
+        home,
+      )
+      assert.match(again.out, /already installed/)
+      // --print-version names the release it would install, the latest or
+      // the one asked for, and installs nothing.
+      for (const [args, printed] of [
+        [[], '1.99.2'],
+        [['--version', '1.99.1'], '1.99.1'],
+      ] as const) {
+        const resolved = await bash(
+          ['--cli', '--user', '--print-version', ...args],
+          { GITHUB_TOKEN: 'read-token' },
+          home,
+        )
+        assert.equal(resolved.status, 0, resolved.out)
+        assert.equal(resolved.out, `${printed}\n`)
+      }
+      assert.equal(readlinkSync(path.join(prefix, 'current')), '1.99.1')
+      assert.deepEqual(readdirSync(prefix).sort(), ['1.99.1', 'current'])
+      const roleRefused = await bash(['--print-version', 'worker'], {}, home)
+      assert.equal(roleRefused.status, 1)
+      assert.match(
+        roleRefused.out,
+        /--print-version installs and uninstalls nothing/,
+      )
+      // A system CLI install takes its own prefix.
+      const system = await bash(
+        ['--cli'],
+        {
+          MASON_PREFIX: path.join(home, 'opt-cli'),
+          MASON_BIN: path.join(home, 'usr-bin'),
+        },
+        home,
+      )
+      assert.equal(system.status, 0, system.out)
+      assert.equal(
+        readlinkSync(path.join(home, 'opt-cli', 'current')),
+        '1.99.2',
+      )
+      assert.deepEqual(readdirSync(path.join(home, 'usr-bin')), ['mason'])
+      // Uninstalling a service beside it keeps the CLI's mason link.
+      const sudo = path.join(home, 'fake-sudo')
+      writeFileSync(sudo, '#!/bin/sh\n')
+      chmodSync(sudo, 0o755)
+      const service = {
+        MASON_PREFIX: path.join(home, 'opt-service'),
+        MASON_BIN: path.join(home, 'usr-bin'),
+        MASON_SUDO: sudo,
+      }
+      assert.equal((await bash([], service, home)).status, 0)
+      assert.equal(
+        (
+          await bash(
+            ['--cli'],
+            {
+              MASON_PREFIX: path.join(home, 'opt-cli'),
+              MASON_BIN: path.join(home, 'usr-bin'),
+            },
+            home,
+          )
+        ).status,
+        0,
+      )
+      const serviceRemoved = await bash(['uninstall', 'worker'], service, home)
+      assert.equal(serviceRemoved.status, 0, serviceRemoved.out)
+      assert.match(
+        serviceRemoved.out,
+        /Removed Mason from .*\/opt-service and .*\/usr-bin\/masond;/,
+      )
+      assert.equal(
+        readlinkSync(path.join(home, 'usr-bin', 'mason')),
+        path.join(home, 'opt-cli', 'current', 'bin', 'mason'),
+      )
+      // --cli uninstall removes the CLI install and its link.
+      const cliRemoved = await bash(
+        ['--cli', 'uninstall'],
+        {
+          MASON_PREFIX: path.join(home, 'opt-cli'),
+          MASON_BIN: path.join(home, 'usr-bin'),
+        },
+        home,
+      )
+      assert.equal(cliRemoved.status, 0, cliRemoved.out)
+      assert.match(
+        cliRemoved.out,
+        /Removed the Mason CLI from .*\/opt-cli and .*\/usr-bin\/mason\./,
+      )
+      assert.deepEqual(readdirSync(path.join(home, 'usr-bin')), [])
+      assert(!existsSync(path.join(home, 'opt-cli')))
+      // --cli runs no service.
+      for (const role of ['master', 'worker', 'host']) {
+        const refused = await bash(['--cli', role], {}, home)
+        assert.equal(refused.status, 1)
+        assert.match(
+          refused.out,
+          new RegExp(
+            `--cli installs only the command line: a ${role} service needs the full release`,
+          ),
+        )
+      }
+      // A tampered CLI archive does not match SHA256SUMS.cli.
+      tampered.add(cliArchiveName('1.99.2', here as never))
+      try {
+        const bad = await bash(['--cli', '--user'], {}, home)
+        assert.notEqual(bad.status, 0)
+        assert.match(
+          bad.out,
+          /checksum mismatch for mason-cli-1\.99\.2-.*: refusing to install it/,
+        )
+        assert(!existsSync(path.join(prefix, '1.99.2')))
+      } finally {
+        tampered.clear()
+      }
+    })
+
+    it('U9.1 a 1.x install updated to this layout keeps its service program working through the root mason link', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const bin = path.join(home, 'bin')
+      // A 1.x release: the mason launcher at its root, which units run as
+      // <prefix>/current/mason, and the one link.
+      mkdirSync(path.join(prefix, '1.2.2'), { recursive: true })
+      writeFileSync(
+        path.join(prefix, '1.2.2', 'mason'),
+        '#!/bin/sh\necho 1.x\n',
+        {
+          mode: 0o755,
+        },
+      )
+      writeFileSync(path.join(prefix, '1.2.2', '.sha256'), 'digest\n')
+      symlinkSync('1.2.2', path.join(prefix, 'current'))
+      mkdirSync(bin)
+      symlinkSync(
+        path.join(prefix, 'current', 'mason'),
+        path.join(bin, 'mason'),
+      )
+      const updated = await bash(
+        ['--version', '1.99.1'],
+        { MASON_PREFIX: prefix, MASON_BIN: bin },
+        home,
+      )
+      assert.equal(updated.status, 0, updated.out)
+      assert.equal(readlinkSync(path.join(prefix, 'current')), '1.99.1')
+      assert.equal(
+        readlinkSync(path.join(bin, 'mason')),
+        path.join(prefix, 'current', 'bin', 'mason'),
+      )
+      // What a 1.x unit runs reaches masond: help is masond's.
+      const unit = await run(path.join(prefix, 'current', 'mason'), ['help'], {
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+      })
+      assert.equal(unit.status, 0, unit.out)
+      assert.match(unit.stdout, /masond worker \[options\]/)
+      // The 1.x release is still there, and a runningInstall of either is a release.
+      assert.equal(
+        runningInstall(path.join(prefix, '1.2.2'), home).kind,
+        'user',
+      )
+      assert.deepEqual(
+        runningInstall(path.join(prefix, '1.99.1'), '/nowhere'),
+        {
+          kind: 'system',
+          appRoot: path.join(prefix, '1.99.1'),
+          prefix,
+        },
+      )
+    })
+
+    it('U9.1 installs a 1.x release, which has only the root mason, as a 1.x master asks for its own version', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      // A 1.x release: one tarball whose root mason launcher also runs the
+      // service, no bin/ and no masond.
+      const out = path.join(work, 'out', '1.2.2')
+      const top = path.join(work, 'old-layout', 'mason-1.2.2')
+      mkdirSync(top, { recursive: true })
+      writeFileSync(path.join(top, 'mason'), '#!/bin/sh\necho "1.x $*"\n', {
+        mode: 0o755,
+      })
+      mkdirSync(out, { recursive: true })
+      const tarball = tarballName('1.2.2', here as never)
+      execFileSync('tar', [
+        '-czf',
+        path.join(out, tarball),
+        '-C',
+        path.dirname(top),
+        'mason-1.2.2',
+      ])
+      cpSync(
+        path.join(releases['1.99.1']!, 'install.sh'),
+        path.join(out, 'install.sh'),
+      )
+      writeFileSync(
+        path.join(out, 'SHA256SUMS'),
+        `${sha256(path.join(out, tarball))}  ${tarball}\n`,
+      )
+      releases['1.2.2'] = out
+      try {
+        const prefix = path.join(home, 'opt')
+        const bin = path.join(home, 'bin')
+        // A newer install's masond link, which a 1.x release cannot keep.
+        mkdirSync(bin)
+        symlinkSync(
+          path.join(prefix, 'current', 'bin', 'masond'),
+          path.join(bin, 'masond'),
+        )
+        const record = path.join(home, 'sudo.log')
+        const sudo = path.join(home, 'fake-sudo')
+        writeFileSync(sudo, `#!/bin/sh\n"$@" >> '${record}'\n`)
+        chmodSync(sudo, 0o755)
+        const env = { MASON_PREFIX: prefix, MASON_BIN: bin, MASON_SUDO: sudo }
+        const installed = await bash(['--version', '1.2.2'], env, home)
+        assert.equal(installed.status, 0, installed.out)
+        assert.match(installed.out, /Installed Mason 1\.2\.2/)
+        assert.match(installed.out, /mason help/)
+        assert.deepEqual(readdirSync(bin), ['mason'])
+        assert.equal(
+          readlinkSync(path.join(bin, 'mason')),
+          path.join(prefix, 'current', 'mason'),
+        )
+        const ran = await run(path.join(bin, 'mason'), ['--version'], {
+          PATH: '/usr/bin:/bin',
+        })
+        assert.equal(ran.stdout, '1.x --version\n')
+        // Again with the role, as a 1.x master's pools run it: mason runs
+        // the service, and the already-installed release is kept.
+        const worker = await bash(['--version', '1.2.2', 'worker'], env, home)
+        assert.equal(worker.status, 0, worker.out)
+        assert.match(worker.out, /Mason 1\.2\.2 is already installed/)
+        assert.equal(readFileSync(record, 'utf8'), '1.x worker --install\n')
+      } finally {
+        delete releases['1.2.2']
+      }
     })
 
     it('U9.1 mason update installs the newer release and keeps the data directory', async () => {
@@ -1075,7 +1547,20 @@ describe('Releases, install.sh and updates', function () {
       '1.99.2',
     )
     assert.equal(store.current(), undefined)
+    // Today's Releases takes a folder of this layout: the CLI archives and
+    // SHA256SUMS.cli beside the service tarballs are not in SHA256SUMS, so
+    // it stores only what a 1.x master would.
+    const stored = (version: string): string[] =>
+      readdirSync(path.join(dir, 'releases', version)).sort()
+    const serviceFiles = (version: string): string[] =>
+      [
+        'SHA256SUMS',
+        'install.sh',
+        ...fixturePlatforms.map((p) => tarballName(version, p as never)),
+      ].sort()
+    assert(existsSync(path.join(releases['1.99.1']!, 'SHA256SUMS.cli')))
     assert.equal(await store.add(releases['1.99.1']!), '1.99.1')
+    assert.deepEqual(stored('1.99.1'), serviceFiles('1.99.1'))
     assert.equal(
       store.current(),
       undefined,
@@ -1116,10 +1601,12 @@ describe('Releases, install.sh and updates', function () {
     await assert.rejects(store.add(bad), /does not match SHA256SUMS/)
     const github = await serve(work, githubApi(releases))
     try {
+      // The fake GitHub API serves every file of the folder, CLI archives too.
       assert.equal(
         await store.fetch('v1.99.2', 'read-token', dir, github.base),
         '1.99.2',
       )
+      assert.deepEqual(stored('1.99.2'), serviceFiles('1.99.2'))
       await assert.rejects(
         store.fetch('v1.99.2', 'wrong', dir, github.base),
         /GitHub answered 401/,
@@ -1342,10 +1829,11 @@ describe('Releases, install.sh and updates', function () {
         readlinkSync(path.join(ctx.paths.prefix, 'current')),
         '1.99.2',
       )
-      assert.equal(
-        readlinkSync(path.join(ctx.paths.bindir, 'mason')),
-        path.join(ctx.paths.prefix, 'current', 'mason'),
-      )
+      for (const program of ['mason', 'masond'])
+        assert.equal(
+          readlinkSync(path.join(ctx.paths.bindir, program)),
+          path.join(ctx.paths.prefix, 'current', 'bin', program),
+        )
       // The service restarts a second after the answer, then the helper itself.
       assert.equal(ctx.restarted, 0)
       await new Promise((resolve) => setTimeout(resolve, 1200))
@@ -1713,7 +2201,7 @@ describe('Releases, install.sh and updates', function () {
           '/n',
           '/c',
         ),
-        ['/opt/mason/current/mason'],
+        ['/opt/mason/current/bin/masond'],
       )
       assert.deepEqual(
         serviceProgram({ kind: 'checkout', appRoot: repo }, '/n', '/c'),
@@ -1871,7 +2359,7 @@ describe('Releases, install.sh and updates', function () {
             ['--out', out, '--platform', here, '--publish', `v${current}`],
             repo,
             {
-              build: { nodeVersion: '24.22.0', nodeSource: distBase },
+              build: { nodeVersion: '24.22.0', nodeSource: distBase, binaries },
               gh: async (args) => {
                 published.push(args)
               },
@@ -1890,6 +2378,13 @@ describe('Releases, install.sh and updates', function () {
         'EdgeApp/mason',
       ])
       assert(published[0]!.includes(path.join(out, 'SHA256SUMS')))
+      // Both builds are in the release: the CLI archive and its sums too.
+      assert(published[0]!.includes(path.join(out, 'SHA256SUMS.cli')))
+      assert(
+        published[0]!.includes(
+          path.join(out, cliArchiveName(current, here as never)),
+        ),
+      )
       assert(!published[0]!.includes('--prerelease'), 'a release is latest')
       const list = execFileSync(
         'tar',
