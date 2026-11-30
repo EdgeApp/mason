@@ -41,6 +41,8 @@ import {
   type PageSubject,
 } from '../node/webRoutes.js'
 import { hostReader } from './reads.js'
+import { cliVersionGate } from '../shared/cliVersion.js'
+import { version } from '../version.js'
 
 /** The signed-in person's role on the host, from its cache. */
 function hostRole(host: HostRuntime, req: express.Request): Role | undefined {
@@ -349,6 +351,9 @@ export function hostApp(
   const host = context.host
   // Before every gate: the web app reads it while the host waits or is in maintenance.
   app.use(nodeInfoRoutes(() => hostNodeInfo(host, context)))
+  // A CLI this host does not accept is 426 before anything else; one it
+  // forwards meets the master's gate as well.
+  app.use(cliVersionGate('host', context.version ?? version))
   if (host == null) {
     app.use((req, res) => {
       unavailable(req, res, WAITING)

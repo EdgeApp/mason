@@ -25,6 +25,8 @@ import { readApi } from '../node/readApi.js'
 import { masterCatalogApi, masterCatalogShell } from './catalogPages.js'
 import { cookie } from '../auth/routes.js'
 import { MASTER_SESSION_COOKIE } from './auth.js'
+import { cliLoginRoutes } from './cliLogin.js'
+import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -45,9 +47,10 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
   }
   const masterOrigin = origin('master')
   const hostOrigin = origin('host')
+  const running = context.version ?? version
   return {
     role: 'master',
-    version,
+    version: running,
     ...(masterOrigin == null ? {} : { masterOrigin }),
     ...(hostOrigin == null ? {} : { hostOrigin }),
     setupNeeded: !context.configured(),
@@ -60,6 +63,7 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
     state: 'ok',
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
+    cli: { oldest: oldestCliVersion(running) },
   }
 }
 
@@ -68,6 +72,9 @@ export function masterApp(context: MasterWebContext): express.Express {
   const app = nodeWebApp(context)
   const master = context.master
   app.use(nodeInfoRoutes(() => masterNodeInfo(context)))
+  // Every other /api/ request from a CLI this master does not accept is 426,
+  // also one the host forwarded (it carries the CLI's version).
+  app.use(cliVersionGate('master', context.version ?? version))
   // The pages' reads, which the host answers the same from its cache.
   app.use(readApi(masterReader(master, context)))
   app.use(adminApi(master))
@@ -98,6 +105,8 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(runsApi(master))
   // Relayed to the host, which answers from its cache and storage.
   app.use(buildsApi(master))
+  // `mason login`: its start and poll have no caller yet.
+  app.use(cliLoginRoutes(master))
   app.use(
     masterApi({
       keys: master.keys,
