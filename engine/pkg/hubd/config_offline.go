@@ -20,6 +20,7 @@ type OfflineConfig struct {
 	discover func(string) []daemon.DeviceInfo
 	stop     func(daemon.DeviceInfo) error
 	state    leaseFile
+	legacy   string // a scheduled-leases.json state was upgraded from, until a write archives it
 	now      time.Time
 }
 
@@ -32,7 +33,9 @@ func OpenOfflineConfig(path string, deps daemon.Deps) (*OfflineConfig, error) {
 	if f.stop == nil {
 		f.stop = daemon.NewRegistry("", nil).StopLeaseBoot
 	}
-	f.state, err = readLeases(LeasesPath("hub"))
+	// A read writes nothing: a listing on a stopped hub leaves the journal,
+	// and any legacy schedule, as the hub's next start will find them.
+	f.state, f.legacy, err = parseLeases(LeasesPath("hub"))
 	if err != nil {
 		return nil, daemon.WrapErr(daemon.CodeUsage, err)
 	}
@@ -166,6 +169,20 @@ func (f *OfflineConfig) removalAliases(id string) ([]string, error) {
 	return aliases, nil
 }
 
+// save writes next as the journal. The first write also archives the
+// legacy schedule state was upgraded from, now that leases.json holds it.
+func (f *OfflineConfig) save(next leaseFile) error {
+	if err := writeLeases(LeasesPath("hub"), next); err != nil {
+		return daemon.WrapErr(daemon.CodeInternal, err)
+	}
+	f.state = next
+	if err := archiveLegacyLeases(f.legacy); err != nil {
+		return daemon.WrapErr(daemon.CodeInternal, err)
+	}
+	f.legacy = ""
+	return nil
+}
+
 func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 	if _, ok := f.config.Lookup(id); !ok {
 		return daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not in %s", id, f.path)
@@ -230,10 +247,9 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 		}
 		next := f.state
 		next.Leases, next.BootDuties, next.Removed = keep, duties, removed
-		if err := writeLeases(LeasesPath("hub"), next); err != nil {
-			return daemon.WrapErr(daemon.CodeInternal, err)
+		if err := f.save(next); err != nil {
+			return err
 		}
-		f.state = next
 	}
 	for _, d := range duties {
 		matches := matchesDevice(d.Device, d.AVD)
@@ -255,9 +271,10 @@ func (f *OfflineConfig) Remove(id string, endLeases bool) error {
 				return daemon.WrapErr(daemon.CodeDeviceError, err)
 			}
 		}
-		f.state.BootDuties = slices.DeleteFunc(slices.Clone(f.state.BootDuties), func(other bootDuty) bool { return other.key() == d.key() })
-		if err := writeLeases(LeasesPath("hub"), f.state); err != nil {
-			return daemon.WrapErr(daemon.CodeInternal, err)
+		next := f.state
+		next.BootDuties = slices.DeleteFunc(slices.Clone(f.state.BootDuties), func(other bootDuty) bool { return other.key() == d.key() })
+		if err := f.save(next); err != nil {
+			return err
 		}
 	}
 	if err := netshape.RemoveDevices(f.path, id, aliases); err != nil {
