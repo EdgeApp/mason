@@ -20,12 +20,16 @@ type Caller struct {
 	Remote bool
 	// AllowShell permits a remote caller to execute runShell on this hub.
 	AllowShell bool
-	// Addr is the TCP peer address ("" on the unix socket).
+	// Addr is the TCP peer address ("" on the unix socket, "principal
+	// <sub>" on the front socket).
 	Addr string
 	// ClientOutputs is set when the client names its own output files
 	// (HeaderClientOutputs): they are written under the session's
 	// outputs/ and listed in the result, for a local caller too.
 	ClientOutputs bool
+	// Principal is the verified caller of a front-socket request (its
+	// Addr is "principal <sub>"); nil everywhere else.
+	Principal *Principal
 }
 
 // HeaderClientOutputs is sent by a client that targets a daemon on another

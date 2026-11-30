@@ -1,5 +1,6 @@
-// Command mason-engine is the engine's hub app, as Mason ships it: the
-// maestro-d-hub commands under Mason's name.
+// Command mason-engine is Mason's engine: `serve`, the device daemon
+// masond runs on an admin socket and a front socket, and `version`. It has
+// none of maestro-d-hub's commands, no TCP listener and no page.
 package main
 
 import (
@@ -10,20 +11,20 @@ import (
 
 	client "github.com/devicelab-dev/maestro-runner/pkg/cli"
 	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
-	"github.com/devicelab-dev/maestro-runner/pkg/cli/hubcmd"
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/masonengine"
 	"github.com/devicelab-dev/maestro-runner/pkg/version"
 	"github.com/urfave/cli/v2"
 )
 
 func main() { os.Exit(run(os.Args, os.Getenv, os.UserHomeDir, os.Stderr)) }
 
-// homeBrand gives the hub mason's daemon home (MASON_DAEMON_HOME, else
-// ~/.mason/daemon), so the hub's run record, leases and lock are where
-// mason's daemon and the JavaScript client (readHubInfo) look for them, and
-// a hub and the daemon on one computer see each other's devices. Every
-// name and hint stays maestro-d's, as hubcmd expects.
+// homeBrand gives the engine mason's daemon home (MASON_DAEMON_HOME, else
+// ~/.mason/daemon; serve --home sets it), so the engine's run record,
+// leases and lock are where mason's daemon and the JavaScript client
+// (readHubInfo) look for them, and the engine and the daemon on one
+// computer see each other's devices. Every other name stays maestro-d's.
 var homeBrand = daemon.Brand{HomeEnv: "MASON_DAEMON_HOME", DefaultHome: filepath.Join(".mason", "daemon"), SocketTmp: "mason"}
 
 func run(args []string, getenv func(string) string, userHome func() (string, error), stderr io.Writer) int {
@@ -33,11 +34,13 @@ func run(args []string, getenv func(string) string, userHome func() (string, err
 	if dir := cacheDir(getenv, userHome); dir != "" {
 		config.SetCacheDir(dir)
 	}
-	app := &cli.App{Name: "mason-engine", Usage: "Share devices and manage the local hub", Version: version.Version,
-		Commands: append(hubcmd.Commands(client.HubDriverDeps), common.VersionCommand())}
+	app := &cli.App{Name: "mason-engine", Usage: "Serve this computer's devices to masond", Version: version.Version,
+		Commands:       []*cli.Command{masonengine.Command(client.HubDriverDeps, client.DaemonDeps), common.VersionCommand()},
+		ExitErrHandler: func(*cli.Context, error) {},
+	}
 	if err := app.Run(args); err != nil {
 		fmt.Fprintln(stderr, err)
-		return 2
+		return masonengine.ExitCode(err)
 	}
 	return 0
 }

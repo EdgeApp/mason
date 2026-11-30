@@ -263,6 +263,8 @@ func (s *Server) Idempotent(h http.HandlerFunc) http.HandlerFunc {
 
 func DescribeCaller(c Caller) string {
 	switch {
+	case c.Principal != nil:
+		return "principal " + c.Principal.Sub
 	case c.Addr == "":
 		return "unix socket"
 	case c.Remote:

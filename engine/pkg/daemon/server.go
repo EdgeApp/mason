@@ -89,6 +89,21 @@ type Config struct {
 	// OpenWeb binds the public dashboard under this home's singleton lock.
 	// It starts serving after the peer mesh is ready.
 	OpenWeb func() (WebListener, error)
+	// Socket, when set, is a hub's unix socket path in place of the one
+	// under its run directory. Run leaves its parent directory in place.
+	Socket string
+	// FrontSocket, when set, is a second unix socket (Mason's engine) on
+	// which every caller is remote and named by a verified
+	// X-Mason-Principal (listener.go). It needs PrincipalKey.
+	FrontSocket string
+	// PrincipalKey is the key the front socket's principals are signed
+	// with, and VerifyPrincipal checks them with it and HubName.
+	PrincipalKey    []byte
+	VerifyPrincipal PrincipalVerifier
+	// ShareLocal, on a hub, shares every device it discovers on its own
+	// computer, except the computer device, with remote callers
+	// (mason-engine serve --share-local).
+	ShareLocal bool
 }
 
 // WebListener is a bound hub dashboard, served when the mesh is ready.
@@ -188,23 +203,31 @@ func New(cfg Config, deps Deps) *Server {
 func (s *Server) Registry() *Registry { return s.registry }
 
 // Handler returns the HTTP handler (for tests and the unix socket).
-func (s *Server) Handler() http.Handler { return s.listenerHandler(false) }
+func (s *Server) Handler() http.Handler { return s.listenerHandler(listenUnix) }
 
 // TCPHandler returns the handler the TCP listener serves: bearer-token
 // checked, and with remote callers told apart from local ones.
-func (s *Server) TCPHandler() http.Handler { return s.listenerHandler(true) }
+func (s *Server) TCPHandler() http.Handler { return s.listenerHandler(listenTCP) }
 
-// listenerHandler is what a listener serves: the daemon's routes, behind
-// the mesh's router on a hub that has one.
-func (s *Server) listenerHandler(tcp bool) http.Handler {
+// listenerHandler is what a listener of kind serves: the daemon's routes,
+// behind the mesh's router on a hub that has one. The front socket checks
+// its principal before either; the others drop the header.
+func (s *Server) listenerHandler(kind listenerKind) http.Handler {
+	h := s.routes(kind)
 	if s.cfg.Mesh != nil {
-		return s.cfg.Mesh.Handler(s.routes(tcp), tcp)
+		h = s.cfg.Mesh.Handler(h, kind.tcp())
 	}
-	return s.routes(tcp)
+	if kind == listenFront {
+		return s.frontAuth(h)
+	}
+	return stripPrincipal(h)
 }
 
 // checkListen validates the client daemon and hub listener policies before binding.
 func (s *Server) checkListen() *Error {
+	if s.cfg.FrontSocket != "" && (len(s.cfg.PrincipalKey) == 0 || s.cfg.VerifyPrincipal == nil) {
+		return Errorf(CodeUsage, "a front socket needs a principal key")
+	}
 	if s.cfg.HTTPAddr == "" {
 		if s.cfg.TLSCert != "" || s.cfg.TLSKey != "" {
 			return Errorf(CodeUsage, "--tls-cert/--tls-key need a TCP listener (--http)")
@@ -301,7 +324,11 @@ func (s *Server) Run(ctx context.Context) error {
 	defer stopHousekeeping()
 	go s.housekeep(hkCtx)
 	sockPath := SocketPath(s.cfg.Name)
-	if s.cfg.HubProcess {
+	switch {
+	case s.cfg.Socket != "":
+		// The caller's path: its directory is the caller's, and stays.
+		sockPath = s.cfg.Socket
+	case s.cfg.HubProcess:
 		sockPath, err = hubSocketPath()
 		if err != nil {
 			return err
@@ -310,14 +337,21 @@ func (s *Server) Run(ctx context.Context) error {
 			defer os.Remove(dir)
 		}
 	}
-	_ = os.Remove(sockPath)
-	unixLn, err := net.Listen("unix", sockPath)
+	unixLn, err := listenUnixSocket(sockPath, s.cfg.Socket != "")
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", sockPath, err)
+		return err
 	}
-	_ = os.Chmod(sockPath, 0o600)
 	s.listeners = append(s.listeners, unixLn)
-	s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(false)})
+	s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(listenUnix)})
+	if s.cfg.FrontSocket != "" {
+		frontLn, err := listenUnixSocket(s.cfg.FrontSocket, true)
+		if err != nil {
+			_ = unixLn.Close()
+			return err
+		}
+		s.listeners = append(s.listeners, frontLn)
+		s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(listenFront)})
+	}
 
 	httpAddr := ""
 	if s.cfg.HTTPAddr != "" {
@@ -329,7 +363,9 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		tcpLn, err := net.Listen("tcp", addr)
 		if err != nil {
-			_ = unixLn.Close()
+			for _, ln := range s.listeners {
+				_ = ln.Close()
+			}
 			return fmt.Errorf("listen %s: %w", addr, err)
 		}
 		httpAddr = tcpLn.Addr().String()
@@ -337,7 +373,7 @@ func (s *Server) Run(ctx context.Context) error {
 			tcpLn = tls.NewListener(tcpLn, tlsConfig)
 		}
 		s.listeners = append(s.listeners, tcpLn)
-		s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(true)})
+		s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(listenTCP)})
 	}
 
 	s.startedAt = time.Now()
@@ -347,6 +383,7 @@ func (s *Server) Run(ctx context.Context) error {
 		APIVersion:  APIVersion,
 		Version:     s.deps.Version,
 		SocketPath:  sockPath,
+		FrontSocket: s.cfg.FrontSocket,
 		HTTPAddr:    httpAddr,
 		WebAddr:     webAddr,
 		StartedAt:   s.startedAt.Format(time.RFC3339),
@@ -418,7 +455,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}()
 	}
 	if s.cfg.Ready != nil {
-		fmt.Fprintf(s.cfg.Ready, "READY socket=%s http=%s pid=%d%s\n", sockPath, httpAddr, os.Getpid(), webNote)
+		fmt.Fprintln(s.cfg.Ready, readyLine(sockPath, httpAddr, s.cfg.FrontSocket, os.Getpid(), webNote))
 	}
 	// Cloud sessions an earlier run of this daemon left (a crash, kill -9,
 	// a launchd restart) are released once it serves, so a spawning client
@@ -502,6 +539,9 @@ func (s *Server) shutdown(reason string, mode shutdownMode) error {
 		s.releaseAllRemote("daemon-exit")
 		s.registry.ShutdownOwned()
 		_ = os.Remove(s.info.SocketPath)
+		if s.cfg.FrontSocket != "" {
+			_ = os.Remove(s.cfg.FrontSocket)
+		}
 		_ = os.Remove(filepath.Join(s.cfg.RunDir(), infoFile))
 		_ = os.Remove(filepath.Join(s.cfg.RunDir(), devicesFile))
 		// Close listeners after cleanup so a `stop` caller can still
@@ -540,7 +580,7 @@ func (s *Server) detachAll() {
 // ---------------------------------------------------------------------------
 // Routing
 
-func (s *Server) routes(tcp bool) http.Handler {
+func (s *Server) routes(kind listenerKind) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
 	mux.HandleFunc("GET /v1/events", s.handleEvents)
@@ -610,7 +650,7 @@ func (s *Server) routes(tcp bool) http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, Errorf(CodeUsage, "%s", NoRouteMessage(r.Method, r.URL.Path)))
 	})
-	return s.middleware(mux, tcp)
+	return s.middleware(mux, kind)
 }
 
 // BearerAuthorized reports whether an Authorization header is let through
@@ -623,7 +663,8 @@ func BearerAuthorized(header, token string) bool {
 	return token == "" || subtle.ConstantTimeCompare([]byte(header), []byte("Bearer "+token)) == 1
 }
 
-func (s *Server) middleware(next http.Handler, tcp bool) http.Handler {
+func (s *Server) middleware(next http.Handler, kind listenerKind) http.Handler {
+	tcp := kind.tcp()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The viewer page carries no device data; it reads its token from
 		// its URL fragment and sends it with the stream request.
@@ -643,9 +684,16 @@ func (s *Server) middleware(next http.Handler, tcp bool) http.Handler {
 		s.idle.Touch()
 		w.Header().Set("X-Maestro-Api-Version", APIVersion)
 		clientOutputs := r.Header.Get(HeaderClientOutputs) != ""
-		if tcp {
+		switch p := principalFrom(r.Context()); {
+		case tcp:
 			r = r.WithContext(withCaller(r.Context(), s.tcpCaller(r.RemoteAddr, clientOutputs)))
-		} else if clientOutputs {
+		case kind == listenFront && p != nil:
+			r = r.WithContext(withCaller(r.Context(), frontCaller(p, clientOutputs)))
+		case kind == listenFront:
+			// frontAuth runs first on the front socket; never local here.
+			writeErrorStatus(w, http.StatusUnauthorized, Errorf(CodeUsage, "missing %s", HeaderPrincipal))
+			return
+		case clientOutputs:
 			r = r.WithContext(withCaller(r.Context(), Caller{ClientOutputs: true}))
 		}
 		next.ServeHTTP(w, r)

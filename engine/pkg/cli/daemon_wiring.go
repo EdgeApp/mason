@@ -31,6 +31,10 @@ func HubDriverDeps() daemon.Deps {
 	return daemonDeps()
 }
 
+// DaemonDeps are a plain daemon's dependencies, without HubDriverDeps'
+// Apple TV discovery (mason-engine's MASON_ENGINE_DISCOVERY=mock).
+func DaemonDeps() daemon.Deps { return daemonDeps() }
+
 // daemonDeps builds the dependencies the daemon server needs from the CLI's
 // driver and device code.
 func daemonDeps() daemon.Deps {

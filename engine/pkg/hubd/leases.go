@@ -808,12 +808,15 @@ func shareMatches(entry string, d daemon.DeviceInfo) bool {
 
 // sharedInfo reports whether this hub exposes the device to remote callers.
 func (s *Server) sharedInfo(d daemon.DeviceInfo) bool {
-	return publiclyShared(s.DeviceConfig(), d)
+	return publiclyShared(s.DeviceConfig(), d, s.cfg.ShareLocal)
 }
 
 // shareList describes what a hub shares, for its log and refusals: "" when
 // it names nothing.
 func (s *Server) shareList() string {
+	if s.cfg.ShareLocal {
+		return "every local device but the computer (--share-local)"
+	}
 	ids := s.DeviceConfig().Shared
 	if len(ids) == 0 {
 		return ""
@@ -2329,6 +2332,9 @@ func (s *Server) CheckBoot(r *http.Request, req daemon.BootRequest) *daemon.Erro
 	if !daemon.CallerFrom(r.Context()).Remote {
 		return nil
 	}
+	if s.cfg.ShareLocal {
+		return s.checkShareLocalBoot(req)
+	}
 	if req.Create != nil {
 		name := req.Create.Name
 		if name == "" {
@@ -2352,6 +2358,25 @@ func (s *Server) CheckBoot(r *http.Request, req daemon.BootRequest) *daemon.Erro
 	}
 	if s.sharedInfo(daemon.DeviceInfo{ID: req.Name, Name: strings.TrimPrefix(req.Name, daemon.AVDPrefix), Platform: platform}) || s.shared(req.Name) {
 		return nil
+	}
+	return daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", req.Name)
+}
+
+// checkShareLocalBoot is CheckBoot under --share-local, which shares what
+// discovery finds and nothing else: a remote caller creates nothing, and
+// boots only a device discovery lists now (by id, or by name as
+// InferBootPlatform matches it) that is not the computer device.
+func (s *Server) checkShareLocalBoot(req daemon.BootRequest) *daemon.Error {
+	if req.Create != nil {
+		return daemon.Forbidden("this node creates no devices for a remote caller until P6 pushes its device configuration").
+			WithDetails("field", "name")
+	}
+	if req.Name != "" {
+		for _, d := range s.Registry().Live("") {
+			if (d.ID == req.Name || (d.Name != "" && strings.EqualFold(d.Name, req.Name))) && !daemon.IsComputer(d) {
+				return nil
+			}
+		}
 	}
 	return daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", req.Name)
 }

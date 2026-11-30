@@ -468,6 +468,10 @@ func (r *Registry) StopLeaseBoot(d DeviceInfo) error {
 	return r.stopDevice(d, true)
 }
 
+// StopDevice is the default Deps.ShutdownDevice: it shuts a simulator or
+// emulator down, for a Deps hook that wraps the default.
+func StopDevice(info DeviceInfo) error { return shutdownDevice(info) }
+
 // shutdownDevice shuts a simulator or emulator down regardless of who
 // booted it.
 func shutdownDevice(info DeviceInfo) error {
