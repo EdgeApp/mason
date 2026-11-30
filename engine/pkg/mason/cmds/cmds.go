@@ -140,5 +140,9 @@ func Commands(version string) []*cli.Command {
 		logoutCommand(version),
 		targetsCommand(version),
 		apiCommand(version),
+		runsCommand(version),
+		buildsCommand(version),
+		keysCommand(version),
+		projectsCommand(version),
 	}
 }

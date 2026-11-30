@@ -34,7 +34,9 @@ run by masond.
 
   mason login https://<master>:9300 --pin sha256//…   # sign in, store a target
   mason targets list
-  mason api GET /api/v2/keys --target <name>`
+  mason api GET /api/v2/keys --target <name>
+  mason runs list --target <name>                     # also builds, keys, projects
+  mason test flow.yaml --build <run id|branch> --device <udid>   # install a build first`
 
 // deviceWords are the engine commands that act on one device; mason runs
 // them as `device <id> <command>`, besides every one-shot.
@@ -111,6 +113,7 @@ func tree(base []*cli.Command) []*cli.Command {
 		daemonCmds = append(daemonCmds, byName[w])
 	}
 
+	withBuild(byName["test"])
 	devices := byName["devices"]
 	devices.Subcommands = byName["device"].Subcommands
 
@@ -183,7 +186,8 @@ func setUsageErrors(cmds []*cli.Command) {
 // newApp is mason's app, and the full flag table its argv is reordered by.
 func newApp() (*cli.App, []cli.Flag) {
 	app := engine.NewApp(Brand())
-	all := app.Flags
+	// test's --build and --target take values: the argv reorder needs to know.
+	all := append(slices.Clone(app.Flags), buildFlags...)
 	// The root takes the global flags only: test's own follow `test`.
 	var global []string
 	for _, f := range engine.GlobalFlags {

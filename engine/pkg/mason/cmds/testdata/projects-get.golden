@@ -1,0 +1,47 @@
+{
+  "id": 1,
+  "slug": "fixture",
+  "name": "Fixture",
+  "repository": "https://github.com/fixtures/fixture.git",
+  "format": "pipeline",
+  "timeoutSeconds": 14400,
+  "enabled": true,
+  "position": 0,
+  "defaultBranch": "master",
+  "script": {},
+  "repositories": [],
+  "tagPushes": false,
+  "webhookSecret": {
+    "set": false
+  },
+  "apps": [
+    {
+      "id": 1,
+      "bundleId": "com.example.alpha",
+      "name": "Alpha",
+      "platforms": [
+        "android",
+        "ios"
+      ]
+    },
+    {
+      "id": 2,
+      "bundleId": "com.example.beta-with-a-longer-id",
+      "name": "Beta",
+      "platforms": [
+        "macos"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "pattern": "master",
+      "mode": "request"
+    },
+    {
+      "pattern": "develop",
+      "mode": "request"
+    }
+  ],
+  "secrets": []
+}
