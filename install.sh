@@ -5,15 +5,25 @@
 #   curl -fsSL …/install.sh | bash -s -- master           # and start a master
 #   curl -fsSL …/install.sh | bash -s -- worker           # or a worker, or a host
 #   curl -fsSL …/install.sh | bash -s -- uninstall worker # stop it and remove Mason
+#   curl -fsSL …/install.sh | bash -s -- --cli --user     # only the mason command line
+#   curl -fsSL …/install.sh | bash -s -- --cli --user uninstall
 #
-# master, worker or host installs that role as a service after the program,
-# running as the account that ran this (with or without sudo in front); as
-# root with no other account, Linux uses a mason system user. Words after
-# the role go to `mason <role> --install` (`master --worker`, `host --port 8443`).
-# uninstall <role> removes the service and the program and keeps the data.
+# A release installs two programs: mason, the command line (Go), and masond,
+# the service (master, worker, host), linked side by side. master, worker
+# or host installs that role as a service after the programs, running as
+# the account that ran this (with or without sudo in front); as root with no
+# other account, Linux uses a mason system user. Words after the role go to
+# `masond <role> --install` (`master --worker`, `host --port 8443`).
+# uninstall <role> removes the service and the programs and keeps the data;
+# --cli uninstall removes a CLI install.
 #
 # Options: --version <x.y.z>   a release other than the latest
 #          --user              install under ~/.mason/app and ~/.local/bin, without sudo
+#          --cli               only mason, from the release's CLI archive (checked
+#                              against SHA256SUMS.cli), under /opt/mason-cli, or
+#                              ~/.mason/cli with --user; no service, so no role
+#          --print-version     print the version of the release it would install,
+#                              and install nothing (mason update asks first)
 #
 # Releases come from MASON_REPO (public: no token). A private repository
 # needs a token: GITHUB_TOKEN, or `gh auth token` when the GitHub CLI is signed in.
@@ -23,6 +33,8 @@ repo=${MASON_REPO:-EdgeApp/mason}
 api=${MASON_GITHUB_API:-https://api.github.com}
 version=''
 user=0
+cli=0
+print_version=0
 role=''
 uninstall=0
 role_args=()
@@ -30,6 +42,8 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --version) version=${2:?--version needs a version}; shift 2 ;;
     --user) user=1; shift ;;
+    --cli) cli=1; shift ;;
+    --print-version) print_version=1; shift ;;
     uninstall) [[ -z $role && $uninstall == 0 ]] || { echo "install.sh: uninstall comes before the role" >&2; exit 2; }; uninstall=1; shift ;;
     master | worker | host)
       if [[ -n $role ]]; then role_args+=("$1"); else role=$1; fi
@@ -41,8 +55,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
-[[ $uninstall == 0 || -n $role ]] || fail "uninstall needs the role: uninstall master, worker or host"
+[[ $uninstall == 0 || -n $role || $cli == 1 ]] || fail "uninstall needs the role: uninstall master, worker or host (or --cli uninstall)"
+[[ -z $role || $cli == 0 ]] || fail "--cli installs only the command line: a $role service needs the full release, so leave out --cli"
 [[ -z $role || $user == 0 ]] || fail "a $role service needs root: leave out --user"
+[[ $print_version == 0 || ( -z $role && $uninstall == 0 ) ]] || fail "--print-version installs and uninstalls nothing: leave out the role and uninstall"
 
 # The role's service is installed as root; sudo keeps who ran this in SUDO_USER.
 as_admin() {
@@ -61,8 +77,25 @@ case $(uname -m) in
 esac
 platform=$os-$arch
 
+if [[ $cli == 1 ]]; then
+  # The CLI archive: bin/mason and its drivers.
+  kind=mason-cli
+  what='CLI archive'
+  sums=SHA256SUMS.cli
+  programs=(mason)
+  user_prefix=$HOME/.mason/cli
+  system_prefix=/opt/mason-cli
+else
+  kind=mason
+  what=tarball
+  sums=SHA256SUMS
+  programs=(mason masond)
+  user_prefix=$HOME/.mason/app
+  system_prefix=/opt/mason
+fi
+
 if [[ $user == 1 ]]; then
-  prefix=${MASON_PREFIX:-$HOME/.mason/app}
+  prefix=${MASON_PREFIX:-$user_prefix}
   bindir=${MASON_BIN:-$HOME/.local/bin}
   as_root=()
   # ~/.mason is also the node's data directory, which must be private.
@@ -71,7 +104,7 @@ if [[ $user == 1 ]]; then
     chmod 700 "$HOME/.mason"
   fi
 else
-  prefix=${MASON_PREFIX:-/opt/mason}
+  prefix=${MASON_PREFIX:-$system_prefix}
   bindir=${MASON_BIN:-/usr/local/bin}
   # One sudo prompt, like Homebrew, unless already root or the prefix is writable.
   if [[ $(id -u) == 0 ]] || { mkdir -p "$prefix" 2>/dev/null && [[ -w $prefix ]]; }; then
@@ -83,10 +116,28 @@ fi
 
 if [[ $uninstall == 1 ]]; then
   [[ -L $prefix/current ]] || fail "$prefix is not a Mason install"
-  if [[ -x $bindir/mason ]]; then as_admin "$bindir/mason" "$role" --uninstall; fi
-  ${as_root[@]+"${as_root[@]}"} rm -f "$bindir/mason"
+  if [[ -n $role ]]; then
+    # masond runs the service; a 1.x install has only mason, which did.
+    if [[ -x $prefix/current/bin/masond ]]; then as_admin "$prefix/current/bin/masond" "$role" --uninstall
+    elif [[ -x $prefix/current/mason ]]; then as_admin "$prefix/current/mason" "$role" --uninstall; fi
+  fi
+  # Only the links into this install: a separate --cli install keeps its mason.
+  removed=()
+  for program in "${programs[@]}"; do
+    case $(readlink "$bindir/$program" 2>/dev/null || true) in
+      "$prefix"/*)
+        ${as_root[@]+"${as_root[@]}"} rm -f "$bindir/$program"
+        removed+=("$bindir/$program") ;;
+    esac
+  done
   ${as_root[@]+"${as_root[@]}"} rm -rf "$prefix"
-  echo "Removed Mason from $prefix and $bindir/mason; the $role's data directory is kept."
+  case ${#removed[@]} in
+    0) from=$prefix ;;
+    1) from="$prefix and ${removed[0]}" ;;
+    *) from="$prefix, ${removed[0]} and ${removed[1]}" ;;
+  esac
+  if [[ -n $role ]]; then echo "Removed Mason from $from; the $role's data directory is kept."
+  else echo "Removed the Mason CLI from $from."; fi
   exit 0
 fi
 
@@ -116,25 +167,30 @@ asset() {
   [[ -n $url ]] || fail "the release has no $1"
   echo "$url"
 }
-sums_url=$(asset SHA256SUMS)
-fetch "$sums_url" "$work/SHA256SUMS" "${auth[@]}" -H 'Accept: application/octet-stream'
-tarball=$(awk '{print $2}' "$work/SHA256SUMS" | grep -E "^mason-[0-9][^ ]*-$platform\\.tar\\.gz$" | head -1 || true)
-[[ -n $tarball ]] || fail "the release has no $platform tarball"
+sums_url=$(asset "$sums")
+fetch "$sums_url" "$work/$sums" "${auth[@]}" -H 'Accept: application/octet-stream'
+tarball=$(awk '{print $2}' "$work/$sums" | grep -E "^$kind-[0-9][^ ]*-$platform\\.tar\\.gz$" | head -1 || true)
+[[ -n $tarball ]] || fail "the release has no $platform $what"
+release=${tarball#"$kind"-}
+release=${release%-$platform.tar.gz}
+[[ -z $version || $version == "$release" ]] || fail "asked for $version but the release is $release"
+if [[ $print_version == 1 ]]; then
+  echo "$release"
+  exit 0
+fi
 fetch "$(asset "$tarball")" "$work/$tarball" "${auth[@]}" -H 'Accept: application/octet-stream'
 fetch "$(asset install.sh)" "$work/install.sh" "${auth[@]}" -H 'Accept: application/octet-stream'
 
-release=${tarball#mason-}
-release=${release%-$platform.tar.gz}
-[[ -z $version || $version == "$release" ]] || fail "asked for $version but the release is $release"
-
-# The tarball must match the release's SHA256SUMS.
-expected=$(awk -v f="$tarball" '$2 == f {print $1}' "$work/SHA256SUMS")
+# The tarball must match the release's $sums.
+expected=$(awk -v f="$tarball" '$2 == f {print $1}' "$work/$sums")
 if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$work/$tarball" | awk '{print $1}')
 else actual=$(shasum -a 256 "$work/$tarball" | awk '{print $1}'); fi
 [[ -n $expected && $expected == "$actual" ]] || fail "checksum mismatch for $tarball: refusing to install it"
 
 dest=$prefix/$release
-if [[ -x $dest/mason && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]]; then
+# A 1.x release (an older master installing its own version) has only the
+# root mason launcher, which also runs the service.
+if [[ ( -x $dest/bin/mason || -x $dest/mason ) && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]]; then
   echo "Mason $release is already installed in $dest"
 else
   ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix"
@@ -143,30 +199,53 @@ else
   ${as_root[@]+"${as_root[@]}"} tar -xzf "$work/$tarball" -C "$dest.partial" --strip-components=1
   # The release stays beside the install, so a master here can serve and push it.
   ${as_root[@]+"${as_root[@]}"} mkdir -p "$dest.partial/release"
-  ${as_root[@]+"${as_root[@]}"} cp "$work/SHA256SUMS" "$work/$tarball" "$work/install.sh" "$dest.partial/release/"
+  ${as_root[@]+"${as_root[@]}"} cp "$work/$sums" "$work/$tarball" "$work/install.sh" "$dest.partial/release/"
   echo "$actual" | ${as_root[@]+"${as_root[@]}"} tee "$dest.partial/.sha256" >/dev/null
   ${as_root[@]+"${as_root[@]}"} rm -rf "$dest"
   ${as_root[@]+"${as_root[@]}"} mv "$dest.partial" "$dest"
-  echo "Installed Mason $release in $dest"
+  if [[ $cli == 1 ]]; then echo "Installed the Mason CLI $release in $dest"
+  else echo "Installed Mason $release in $dest"; fi
 fi
-# Services run $prefix/current/mason, so an update only repoints these links.
+# Services run $prefix/current/bin/masond (1.x ones $prefix/current/mason,
+# a link to bin/mason), so an update only repoints these links.
 ${as_root[@]+"${as_root[@]}"} ln -sfn "$release" "$prefix/current"
 ${as_root[@]+"${as_root[@]}"} mkdir -p "$bindir"
-${as_root[@]+"${as_root[@]}"} ln -sfn "$prefix/current/mason" "$bindir/mason"
-echo "Linked $bindir/mason"
+for program in "${programs[@]}"; do
+  if [[ -e $dest/bin/$program ]]; then target=$prefix/current/bin/$program
+  elif [[ $program == mason && -e $dest/mason ]]; then target=$prefix/current/mason
+  else
+    # A 1.x release has no masond: drop the link a newer one left.
+    if [[ $(readlink "$bindir/$program" 2>/dev/null || true) == "$prefix/current/bin/$program" ]]; then
+      ${as_root[@]+"${as_root[@]}"} rm -f "$bindir/$program"
+    fi
+    continue
+  fi
+  ${as_root[@]+"${as_root[@]}"} ln -sfn "$target" "$bindir/$program"
+  echo "Linked $bindir/$program"
+done
+# masond runs the service; in a 1.x release, mason did.
+service=masond
+[[ -e $dest/bin/masond || $cli == 1 ]] || service=mason
 if [[ -n $role ]]; then
   echo
-  as_admin "$bindir/mason" "$role" --install ${role_args[@]+"${role_args[@]}"}
+  as_admin "$bindir/$service" "$role" --install ${role_args[@]+"${role_args[@]}"}
   exit 0
 fi
 echo
 echo "Next:"
-echo "  mason                         run a master (prints a setup code)"
-if [[ $user == 1 ]]; then
-  echo "  mason worker --install        install a worker service for this user"
+if [[ $cli == 1 ]]; then
+  echo "  mason login <master URL>      sign in to a Mason master"
+  echo "  mason test <flow.yaml>        run Maestro flows on a device here"
+  echo "  mason update                  update this install"
+elif [[ $service == mason ]]; then
+  echo "  mason help                    this 1.x release's commands, services included"
+elif [[ $user == 1 ]]; then
+  echo "  masond                        run a master (prints a setup code)"
+  echo "  masond worker --install       install a worker service for this user"
 else
-  echo "  sudo mason master --install   install the master service"
-  echo "  sudo mason worker --install   install a worker service"
-  echo "  sudo mason host --install     install the host"
+  echo "  masond                        run a master (prints a setup code)"
+  echo "  sudo masond master --install  install the master service"
+  echo "  sudo masond worker --install  install a worker service"
+  echo "  sudo masond host --install    install the host"
   echo "  or run this installer again with master, worker or host"
 fi

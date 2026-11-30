@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, it } from 'mocha'
+import {
+  copyDrivers,
+  engineVersion,
+  goBuild,
+  goTarget,
+  type ExecFile,
+} from './goBuild.js'
+
+const repo = fileURLToPath(new URL('../..', import.meta.url))
+const scratch = (): string =>
+  mkdtempSync(path.join(process.env.MASON_TEST_ROOT!, 'gobuild-'))
+
+interface Call {
+  file: string
+  args: string[]
+  cwd: string | undefined
+  env: NodeJS.ProcessEnv | undefined
+}
+
+/** A checkout with an engine version and drivers, and nothing else. */
+function checkout(version = '4.0.0'): string {
+  const dir = scratch()
+  mkdirSync(path.join(dir, 'engine', 'pkg', 'version'), { recursive: true })
+  writeFileSync(
+    path.join(dir, 'engine', 'pkg', 'version', 'version.go'),
+    `package version\n\nvar (\n\tVersion   = "${version}"\n\tCommit    = "unknown"\n)\n`,
+  )
+  mkdirSync(path.join(dir, 'engine', 'drivers', 'ios'), { recursive: true })
+  writeFileSync(path.join(dir, 'engine', 'drivers', 'embed.go'), 'package x\n')
+  writeFileSync(path.join(dir, 'engine', 'drivers', 'ios', 'a.swift'), 'a\n')
+  return dir
+}
+
+/** Records each call; `go` writes its -o file, unless `fail` names the platform. */
+function recorder(
+  calls: Call[],
+  options: { fail?: string; git?: string | Error } = {},
+): ExecFile {
+  return async (file, args, opts) => {
+    calls.push({ file, args, cwd: opts.cwd, env: opts.env })
+    if (file === 'git') {
+      if (options.git instanceof Error) throw options.git
+      return { stdout: options.git ?? 'abc1234\n', stderr: '' }
+    }
+    const platform = `${opts.env!.GOOS}-${opts.env!.GOARCH}`
+    if (options.fail === platform)
+      throw Object.assign(new Error('Command failed: go build'), {
+        stderr: 'cmd/mason: undefined: x\n',
+      })
+    writeFileSync(args[args.indexOf('-o') + 1]!, 'binary')
+    return { stdout: '', stderr: '' }
+  }
+}
+
+describe('goBuild', () => {
+  it('builds mason and mason-engine per platform with CGO off and both versions stamped, and copies the drivers without embed.go', async () => {
+    const dir = checkout()
+    const out = path.join(dir, 'out')
+    const calls: Call[] = []
+    const logged: string[] = []
+    assert.equal(
+      await goBuild({
+        repo: dir,
+        version: '2.0.0-p2.1',
+        out,
+        platforms: ['darwin-arm64', 'linux-x64'],
+        execFile: recorder(calls),
+        now: () => new Date('2026-11-30T01:02:03.456Z'),
+        log: (text) => logged.push(text),
+      }),
+      out,
+    )
+    assert.deepEqual(calls[0], {
+      file: 'git',
+      args: ['rev-parse', '--short', 'HEAD'],
+      cwd: dir,
+      env: undefined,
+    })
+    const builds = calls.slice(1)
+    assert.deepEqual(
+      builds.map((call) => [
+        call.env!.GOOS,
+        call.env!.GOARCH,
+        call.env!.CGO_ENABLED,
+        call.args.at(-1),
+        path.relative(out, call.args[call.args.indexOf('-o') + 1]!),
+      ]),
+      [
+        ['darwin', 'arm64', '0', './cmd/mason', 'darwin-arm64/mason'],
+        [
+          'darwin',
+          'arm64',
+          '0',
+          './cmd/mason-engine',
+          'darwin-arm64/mason-engine',
+        ],
+        ['linux', 'amd64', '0', './cmd/mason', 'linux-x64/mason'],
+        ['linux', 'amd64', '0', './cmd/mason-engine', 'linux-x64/mason-engine'],
+      ],
+    )
+    for (const call of builds) {
+      assert.equal(call.file, 'go')
+      assert.equal(call.cwd, path.join(dir, 'engine'))
+      assert.deepEqual(call.args.slice(0, 3), [
+        'build',
+        '-trimpath',
+        '-ldflags',
+      ])
+      assert.equal(
+        call.args[3],
+        [
+          '-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=4.0.0',
+          '-X github.com/devicelab-dev/maestro-runner/pkg/version.Commit=abc1234',
+          '-X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate=2026-11-30T01:02:03Z',
+          '-X github.com/devicelab-dev/maestro-runner/pkg/mason.Version=2.0.0-p2.1',
+        ].join(' '),
+      )
+    }
+    assert(existsSync(path.join(out, 'linux-x64', 'mason-engine')))
+    assert.equal(
+      readFileSync(path.join(out, 'drivers', 'ios', 'a.swift'), 'utf8'),
+      'a\n',
+    )
+    assert(!existsSync(path.join(out, 'drivers', 'embed.go')))
+    assert.equal(logged[0], '$ go build mason for darwin-arm64\n')
+  })
+
+  it('fails naming the platform and command when go fails, and stamps commit none without git', async () => {
+    const dir = checkout()
+    const calls: Call[] = []
+    await assert.rejects(
+      goBuild({
+        repo: dir,
+        version: '2.0.0',
+        out: path.join(dir, 'out'),
+        platforms: ['darwin-arm64', 'linux-arm64'],
+        execFile: recorder(calls, {
+          fail: 'linux-arm64',
+          git: new Error('not a git repository'),
+        }),
+      }),
+      /^Error: go build of mason for linux-arm64 failed: cmd\/mason: undefined: x$/,
+    )
+    assert.match(calls[1]!.args[3]!, /version\.Commit=none /)
+    // An error without stderr is named by its message; an empty git answer is none.
+    const bare: ExecFile = async (file) => {
+      if (file === 'git') return { stdout: '\n', stderr: '' }
+      throw new Error('spawn go ENOENT')
+    }
+    await assert.rejects(
+      goBuild({
+        repo: dir,
+        version: '2.0.0',
+        out: path.join(dir, 'out'),
+        platforms: ['darwin-x64'],
+        execFile: bare,
+      }),
+      /go build of mason for darwin-x64 failed: spawn go ENOENT/,
+    )
+  })
+
+  it('reads the engine version, maps platforms to GOOS and GOARCH, and copies the real drivers', () => {
+    assert.match(engineVersion(repo), /^\d+\.\d+\.\d+/)
+    const empty = checkout()
+    writeFileSync(
+      path.join(empty, 'engine', 'pkg', 'version', 'version.go'),
+      'package version\n',
+    )
+    assert.throws(() => engineVersion(empty), /names no Version/)
+    assert.deepEqual(goTarget('darwin-x64'), {
+      GOOS: 'darwin',
+      GOARCH: 'amd64',
+    })
+    assert.deepEqual(goTarget('linux-arm64'), {
+      GOOS: 'linux',
+      GOARCH: 'arm64',
+    })
+    const drivers = scratch()
+    copyDrivers(path.join(repo, 'engine', 'drivers'), drivers)
+    assert(existsSync(path.join(drivers, 'ios')))
+    assert(!existsSync(path.join(drivers, 'embed.go')))
+  })
+})

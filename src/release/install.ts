@@ -113,13 +113,22 @@ export interface RunningInstall {
   prefix?: string
 }
 
+/**
+ * A release directory's entry points: `bin/masond` (and the root `mason`
+ * link to `bin/mason`) from 2.x, the `mason` launcher before.
+ */
+const releaseEntries = ['mason', path.join('bin', 'masond')]
+
+/** Whether `dir` holds an installed release: an entry point and its `.sha256`. */
+const isRelease = (dir: string): boolean =>
+  releaseEntries.some((entry) => existsSync(path.join(dir, entry))) &&
+  existsSync(path.join(dir, '.sha256'))
+
 export function runningInstall(
   appRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url))),
   home = homedir(),
 ): RunningInstall {
-  const release =
-    existsSync(path.join(appRoot, 'mason')) &&
-    existsSync(path.join(appRoot, '.sha256'))
+  const release = isRelease(appRoot)
   if (!release) return { kind: 'checkout', appRoot }
   const prefix = path.dirname(appRoot)
   return {
@@ -129,7 +138,7 @@ export function runningInstall(
   }
 }
 
-/** The program a service runs: the stable `current` launcher of a release install, else Node and the CLI. */
+/** The program a service runs: the stable `current` masond of a release install, else Node and the CLI. */
 export function serviceProgram(
   install: RunningInstall,
   execPath: string,
@@ -137,7 +146,7 @@ export function serviceProgram(
 ): string[] {
   if (install.kind === 'checkout' || install.prefix == null)
     return [execPath, script]
-  return [path.join(install.prefix, 'current', 'mason')]
+  return [path.join(install.prefix, 'current', 'bin', 'masond')]
 }
 
 /** A release's directory under the install prefix, or a failed install of one. */
@@ -200,8 +209,7 @@ export function pruneReleases(
     .filter(
       (entry) =>
         !entry.name.endsWith('.partial') &&
-        existsSync(path.join(prefix, entry.name, 'mason')) &&
-        existsSync(path.join(prefix, entry.name, '.sha256')),
+        isRelease(path.join(prefix, entry.name)),
     )
     .sort((a, b) => b.at - a.at)
   const commands = 'commands' in options ? options.commands : processCommands()
@@ -245,10 +253,19 @@ export function currentRelease(prefix: string): string | undefined {
   }
 }
 
+/** What a release tarball must hold: Mason's two programs, the engine and the service's code. */
+const tarballEntries = [
+  path.join('bin', 'masond'),
+  path.join('bin', 'mason'),
+  path.join('bin', 'mason-engine'),
+  path.join('lib', 'cli.js'),
+]
+
 /**
  * Installs a verified release tarball beside the running version in
- * `<prefix>/<version>` and repoints `<prefix>/current` and the `mason`
- * link. A version already installed with the same digest is left as is.
+ * `<prefix>/<version>` and repoints `<prefix>/current` and the `mason` and
+ * `masond` links. A version already installed with the same digest is left
+ * as is.
  */
 export async function installTarball(
   tarball: string,
@@ -269,11 +286,15 @@ export async function installTarball(
     await run('tar', ['-xzf', tarball, '-C', partial, '--strip-components=1'], {
       env: baseEnvironment(),
     })
-    if (
-      !existsSync(path.join(partial, 'mason')) ||
-      !existsSync(path.join(partial, 'lib', 'cli.js'))
+    const missing = tarballEntries.filter(
+      (entry) => !existsSync(path.join(partial, entry)),
     )
-      throw new Error('The tarball is not a Mason release')
+    if (missing.length > 0) {
+      rmSync(partial, { recursive: true, force: true })
+      throw new Error(
+        `The tarball is not a Mason release: it has no ${missing.join(', ')}`,
+      )
+    }
     writeFileSync(path.join(partial, '.sha256'), digest + '\n')
     rmSync(dest, { recursive: true, force: true })
     renameSync(partial, dest)
@@ -287,10 +308,11 @@ export async function installTarball(
   const previous = currentRelease(layout.prefix)
   relink(manifest.version, path.join(layout.prefix, 'current'))
   mkdirSync(layout.bindir, { recursive: true })
-  relink(
-    path.join(layout.prefix, 'current', 'mason'),
-    path.join(layout.bindir, 'mason'),
-  )
+  for (const program of ['mason', 'masond'])
+    relink(
+      path.join(layout.prefix, 'current', 'bin', program),
+      path.join(layout.bindir, program),
+    )
   // Only the new release and the one before it stay installed; pruning
   // never fails an install that is already live.
   pruneReleases(layout.prefix, [

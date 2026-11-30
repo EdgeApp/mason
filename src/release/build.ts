@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -8,12 +9,14 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
 import { releasesRepository } from '../version.js'
+import { copyDrivers, goBuild, goCommands } from './goBuild.js'
 import {
   download,
   extract,
@@ -46,6 +49,12 @@ export interface ReleaseOptions {
   modules?: string
   /** Builds the darwin-x64 argon2 binary, which argon2's package does not ship. */
   buildArgon2X64?: (argon2Dir: string, nodeVersion: string) => Promise<string>
+  /**
+   * The Go binaries, laid out as `goBuild` writes them
+   * (`<dir>/<platform>/mason`, `<dir>/<platform>/mason-engine`,
+   * `<dir>/drivers`); built from `engine/` with `goBuild` when omitted.
+   */
+  binaries?: string
 }
 
 export const tarballName = (
@@ -53,12 +62,18 @@ export const tarballName = (
   platform: ReleasePlatform,
 ): string => `mason-${version}-${platform}.tar.gz`
 
+/** The CLI-only archive: `mason` and its drivers, no service. */
+export const cliArchiveName = (
+  version: string,
+  platform: ReleasePlatform,
+): string => `mason-cli-${version}-${platform}.tar.gz`
+
 const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
-/** The launcher every tarball carries: its own Node runs Mason's CLI. */
+/** `bin/masond`: the release's own Node runs Mason's service (lib/cli.js). */
 const launcher = `#!/bin/sh
-# Runs Mason with the Node.js runtime that ships beside it.
-dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")" && pwd)
+# Runs masond, Mason's service, with the Node.js runtime that ships in this release.
+dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")/.." && pwd)
 exec "$dir/node/bin/node" "$dir/lib/cli.js" "$@"
 `
 
@@ -115,12 +130,47 @@ export async function buildArgon2X64(
   return path.join(argon2Dir, 'build', 'Release', 'argon2.node')
 }
 
+/** Copies the Go binaries of a platform into `<root>/bin`, and the drivers beside it. */
+function placeBinaries(
+  binaries: string,
+  platform: ReleasePlatform,
+  root: string,
+  commands: readonly string[],
+): void {
+  mkdirSync(path.join(root, 'bin'), { recursive: true })
+  for (const command of commands) {
+    const from = path.join(binaries, platform, command)
+    if (!existsSync(from))
+      throw new Error(`${binaries} has no ${platform} ${command}`)
+    copyFileSync(from, path.join(root, 'bin', command))
+    chmodSync(path.join(root, 'bin', command), 0o755)
+  }
+  copyDrivers(path.join(binaries, 'drivers'), path.join(root, 'drivers'))
+}
+
+/** Packs `<parent>/<top>` into a tarball without extended attributes. */
+async function pack(
+  tarball: string,
+  parent: string,
+  top: string,
+): Promise<void> {
+  // No extended attributes, and on macOS no AppleDouble `._` files, which
+  // Linux would unpack as real files beside each one.
+  await run('tar', ['--no-xattrs', '-czf', tarball, '-C', parent, top], {
+    env: { ...baseEnvironment(), COPYFILE_DISABLE: '1' },
+  })
+}
+
 /**
  * Builds a release: one self-contained tarball per platform (the official
  * Node.js runtime verified against its SHASUMS256.txt, Mason's `lib/`,
  * production modules with that platform's argon2, Mason's LICENSE and NOTICE,
- * its dependencies' licences and the `mason` launcher), `install.sh`, and
- * `SHA256SUMS` over them all.
+ * its dependencies' licences, `bin/masond`, the Go `bin/mason` and
+ * `bin/mason-engine` with their `drivers/`, and a root `mason` link to
+ * `bin/mason` for 1.x links and services), `install.sh`, and `SHA256SUMS`
+ * over them; and one CLI archive per platform (`bin/mason`, `drivers/`,
+ * LICENSE and NOTICE) with `SHA256SUMS.cli` over those. The CLI archives
+ * stay out of `SHA256SUMS`, which is all a 1.x master or install.sh reads.
  */
 export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   if (!semver.test(options.version))
@@ -170,7 +220,18 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   // so the production modules leave them out; the bundle lists theirs.
   const notice = `${licences(modules)}\n# Bundled into the web app (lib/web/bundles)\n\n${readFileSync(bundled, 'utf8')}`
   const sums = await fetchText(`${nodeSource}/v${nodeVersion}/SHASUMS256.txt`)
+  const chosen = options.platforms ?? platforms
+  const binaries =
+    options.binaries ??
+    (await goBuild({
+      repo: options.repo,
+      version: options.version,
+      out: path.join(work, 'go'),
+      platforms: chosen,
+      log,
+    }))
   const files: string[] = []
+  const cliFiles: string[] = []
   const context: InstallContext = {
     toolsDir: work,
     sources: {
@@ -188,7 +249,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     log,
   }
 
-  for (const platform of options.platforms ?? platforms) {
+  for (const platform of chosen) {
     const top = `mason-${options.version}`
     const root = path.join(work, platform, top)
     mkdirSync(root, { recursive: true })
@@ -297,30 +358,47 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     writeFileSync(path.join(root, 'THIRD_PARTY_LICENCES.md'), notice)
     for (const name of legal)
       copyFileSync(path.join(options.repo, name), path.join(root, name))
-    writeFileSync(path.join(root, 'mason'), launcher, { mode: 0o755 })
+    placeBinaries(binaries, platform, root, goCommands)
+    writeFileSync(path.join(root, 'bin', 'masond'), launcher, { mode: 0o755 })
+    // Whatever the builder's umask, everyone may run it, as a root install needs.
+    chmodSync(path.join(root, 'bin', 'masond'), 0o755)
+    // 1.x links and service units run <release>/mason.
+    symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
     const tarball = path.join(
       options.out,
       tarballName(options.version, platform),
     )
-    // No extended attributes, and on macOS no AppleDouble `._` files, which
-    // Linux would unpack as real files beside each one.
-    await run(
-      'tar',
-      ['--no-xattrs', '-czf', tarball, '-C', path.join(work, platform), top],
-      { env: { ...baseEnvironment(), COPYFILE_DISABLE: '1' } },
-    )
+    await pack(tarball, path.join(work, platform), top)
     files.push(tarball)
     log(`Built ${path.basename(tarball)}\n`)
+
+    const cliTop = `mason-cli-${options.version}`
+    const cliRoot = path.join(work, `cli-${platform}`, cliTop)
+    placeBinaries(binaries, platform, cliRoot, ['mason'])
+    for (const name of legal)
+      copyFileSync(path.join(options.repo, name), path.join(cliRoot, name))
+    const cliArchive = path.join(
+      options.out,
+      cliArchiveName(options.version, platform),
+    )
+    await pack(cliArchive, path.dirname(cliRoot), cliTop)
+    cliFiles.push(cliArchive)
+    log(`Built ${path.basename(cliArchive)}\n`)
   }
   const installer = path.join(options.out, 'install.sh')
   copyFileSync(path.join(options.repo, 'install.sh'), installer)
   files.push(installer)
-  const lines: string[] = []
-  for (const file of files)
-    lines.push(`${await sha256(file)}  ${path.basename(file)}`)
-  writeFileSync(path.join(options.out, 'SHA256SUMS'), lines.join('\n') + '\n')
+  const sumsOf = async (list: string[], name: string): Promise<string> => {
+    const lines: string[] = []
+    for (const file of list)
+      lines.push(`${await sha256(file)}  ${path.basename(file)}`)
+    writeFileSync(path.join(options.out, name), lines.join('\n') + '\n')
+    return path.join(options.out, name)
+  }
+  const serviceSums = await sumsOf(files, 'SHA256SUMS')
+  const cliSums = await sumsOf(cliFiles, 'SHA256SUMS.cli')
   rmSync(work, { recursive: true, force: true })
-  return [...files, path.join(options.out, 'SHA256SUMS')]
+  return [...files, serviceSums, ...cliFiles, cliSums]
 }
 
 /**

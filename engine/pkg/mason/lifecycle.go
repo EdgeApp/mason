@@ -121,12 +121,17 @@ func isExecutable(p string) bool {
 }
 
 // runMasond execs masond with the unchanged arguments. It returns only on
-// failure, with the exit code.
+// failure, with the exit code. update with no masond of its own install is
+// a CLI-only install's: mason updates itself (runUpdate).
 func runMasond(argv, env []string, stderr io.Writer) int {
 	// update updates the install this binary belongs to: a masond found
 	// only on PATH is another install's.
 	update := len(argv) > 1 && argv[1] == "update"
 	bin := findMasond(env, !update)
+	if bin == "" && update {
+		// A CLI-only install updates itself.
+		return runUpdate(argv, env, os.Stdout, stderr)
+	}
 	if bin == "" {
 		fmt.Fprintf(stderr, "%s needs the Mason service (masond). Install it with install.sh, or run it where Mason is installed.\n", commandName(argv))
 		return 1
