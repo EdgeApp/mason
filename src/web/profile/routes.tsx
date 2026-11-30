@@ -37,6 +37,7 @@ import { AppsPage } from '../pages/catalog/Apps.js'
 import { BranchPage } from '../pages/catalog/Branch.js'
 import { CompletePage } from '../pages/devices/Complete.js'
 import { DevicesPage } from '../pages/devices/Devices.js'
+import { CliLoginPage } from '../pages/cli/CliLogin.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
 import { useProfile } from './NodeProfile.js'
@@ -275,6 +276,15 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
       { label: 'Devices', to: '/devices' },
       { label: 'Device registered' },
     ],
+  },
+  {
+    page: CliLoginPage,
+    path: '/cli/login',
+    title: () => 'Approve sign-in',
+    description: 'Approve or deny a mason CLI’s sign-in.',
+    icon: 'terminal',
+    masterOnly: false,
+    crumbs: () => [{ label: 'Approve sign-in' }],
   },
 ]
 

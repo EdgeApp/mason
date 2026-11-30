@@ -42,6 +42,24 @@ export function safeReturn(value: string | null | undefined): string {
   return value
 }
 
+/**
+ * Where the master's sign-in returns to: the CLI sign-in page, which a
+ * person opens from `mason login` and must come back to; anywhere else the
+ * master opens at its home, `/`. The path may carry the app's `/_web` prefix.
+ */
+export function masterReturn(value: string | null | undefined): string {
+  const target = safeReturn(value)
+  const pathname = target.split(/[?#]/)[0]!.replace(/^\/_web(?=\/)/, '')
+  return pathname === '/cli/login' ? target : '/'
+}
+
+/** Where the master sends a signed-out viewer from `from`: sign-in, coming back to the CLI sign-in page. */
+export function masterSignIn(from: string): string {
+  return masterReturn(from) === '/'
+    ? '/sign-in'
+    : `/sign-in?return=${encodeURIComponent(from)}`
+}
+
 /** A run's page. */
 export const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`
 
