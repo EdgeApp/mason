@@ -184,13 +184,14 @@ func ParseArgs[T any](args []string, flags []Flag[T], stepKeys map[string]string
 		p.Step = append(p.Step, StepFlag{Key: name, Value: value})
 	}
 
-	// Env-var fallbacks for known flags that were not given.
+	// Env-var fallbacks for known flags that were not given, under the
+	// brand's names for the daemon variables.
 	for _, f := range flags {
 		if explicit[f.Name] {
 			continue
 		}
 		for _, e := range f.Env {
-			if v := os.Getenv(e); v != "" {
+			if v := os.Getenv(daemon.Env(e)); v != "" {
 				if f.Kind == Slice {
 					continue
 				}

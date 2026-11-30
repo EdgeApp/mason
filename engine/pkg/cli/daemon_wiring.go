@@ -31,9 +31,6 @@ func HubDriverDeps() daemon.Deps {
 	return daemonDeps()
 }
 
-// UpstreamVersion is the maestro-runner release this fork is based on.
-const UpstreamVersion = "1.1.26"
-
 // daemonDeps builds the dependencies the daemon server needs from the CLI's
 // driver and device code.
 func daemonDeps() daemon.Deps {

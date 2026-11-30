@@ -26,13 +26,13 @@ func TestTargetHubTestArguments(t *testing.T) {
 		{[]string{"test", "local.yaml"}, []string{"test", "local.yaml"}},
 		{[]string{"tapOn", "test", "--target-hub"}, []string{"tapOn", "test", "--target-hub"}},
 	} {
-		got := hubTestArgs(append([]string{"client"}, tc.args...), flags)
+		got := hubTestArgs(append([]string{"client"}, tc.args...), flags, false)
 		if !reflect.DeepEqual(got[1:], tc.want) {
 			t.Errorf("%v => %v, want %v", tc.args, got[1:], tc.want)
 		}
 	}
 	t.Setenv("MAESTRO_D_HUB", "h:3")
-	args := hubTestArgs([]string{"c", "test", "--device=a", "x.yaml", "--", "--literal.yaml"}, flags)
+	args := hubTestArgs([]string{"c", "test", "--device=a", "x.yaml", "--", "--literal.yaml"}, flags, false)
 	if !reflect.DeepEqual(args, []string{"c", "--device=a", "test", "--", "x.yaml", "--literal.yaml"}) {
 		t.Fatal(args)
 	}
