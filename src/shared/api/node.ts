@@ -1,6 +1,7 @@
 import {
   asArray,
   asBoolean,
+  asNumber,
   asObject,
   asOptional,
   asString,
@@ -38,7 +39,37 @@ export interface NodeInfo {
   release?: { repository: string; version: string }
   /** The oldest `mason` CLI this node accepts (`src/shared/cliVersion.ts`); a node before P2 names none. */
   cli?: { oldest: string }
+  /** The node's device engine (`mason-engine`), when it runs one; a node before P3 names none. */
+  engine?: NodeEngineInfo
 }
+
+/** A node's device engine in `NodeInfo`. */
+export interface NodeEngineInfo {
+  state:
+    | 'starting'
+    | 'running'
+    | 'restarting'
+    | 'failed'
+    | 'missing'
+    | 'stopped'
+  /** Starts after the first, in total since masond started: never reset. */
+  restarts: number
+  /** The engine's version, once read. */
+  version?: string
+}
+
+export const asNodeEngineInfo = asObject<NodeEngineInfo>({
+  state: asValue(
+    'starting',
+    'running',
+    'restarting',
+    'failed',
+    'missing',
+    'stopped',
+  ),
+  restarts: asNumber,
+  version: asOptional(asString),
+})
 
 export const asSignInProvider = asObject<SignInProvider>({
   id: asString,
@@ -59,4 +90,5 @@ export const asNodeInfo = asObject<NodeInfo>({
   testEndpoints: asBoolean,
   release: asOptional(asObject({ repository: asString, version: asString })),
   cli: asOptional(asObject({ oldest: asString })),
+  engine: asOptional(asNodeEngineInfo),
 })

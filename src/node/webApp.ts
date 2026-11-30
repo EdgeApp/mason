@@ -2,6 +2,7 @@ import express from 'express'
 import { assetRoutes } from './assets.js'
 import { contentSecurityPolicy } from './csp.js'
 import { webAppRoutes } from './webRoutes.js'
+import type { EngineStatus } from './engine.js'
 
 export { contentSecurityPolicy, masterContentSecurityPolicy } from './csp.js'
 
@@ -10,6 +11,8 @@ export interface WebAppContext {
   testEndpoints: boolean
   /** The version the node answers in `GET /api/v2/node` and judges CLIs by; this release's unless a test names another. */
   version?: string
+  /** The node's device engine, for `GET /api/v2/node`. */
+  engine?: () => EngineStatus | undefined
 }
 
 /**
