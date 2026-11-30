@@ -1,9 +1,10 @@
 .PHONY: gen gen-check cover-changed build size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
 
 # Build variables
-# maestro-d is maestro-runner plus the daemon commands.
+# maestro-d is maestro-runner plus the daemon commands. mason-engine is the
+# hub app under Mason's name, for macOS and Linux only.
 BINARY_NAME=maestro-d
-COMMANDS=maestro-d maestro-d-hub
+COMMANDS=maestro-d maestro-d-hub mason-engine
 VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT?=$(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE?=$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -47,8 +48,9 @@ build:
 size: build
 	@ls -lh $(COMMANDS)
 
+# build-target GOOS,GOARCH[,suffix[,commands]]: commands defaults to COMMANDS.
 define build-target
-	@set -e; for cmd in $(COMMANDS); do \
+	@set -e; for cmd in $(or $(4),$(COMMANDS)); do \
 		GOOS=$(1) GOARCH=$(2) $(GOBUILD) $(LDFLAGS) -o "$$cmd-$(1)-$(2)$(3)" "./cmd/$$cmd"; \
 	done
 endef
@@ -61,7 +63,7 @@ build-darwin:
 	$(call build-target,darwin,arm64)
 
 build-windows:
-	$(call build-target,windows,amd64,.exe)
+	$(call build-target,windows,amd64,.exe,$(filter-out mason-engine,$(COMMANDS)))
 
 build-all: build-linux build-darwin build-windows
 

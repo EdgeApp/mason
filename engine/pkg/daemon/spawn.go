@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,10 +39,10 @@ type SpawnOptions struct {
 	Log func(format string, args ...any)
 }
 
-// Binary returns the executable used to spawn daemons: MAESTRO_D_BIN
-// or the current binary.
+// Binary returns the executable used to spawn daemons: MAESTRO_D_BIN (the
+// brand's name for it) or the current binary.
 func Binary() (string, error) {
-	if v := os.Getenv(EnvBin); v != "" {
+	if v := os.Getenv(Env(EnvBin)); v != "" {
 		return v, nil
 	}
 	return os.Executable()
@@ -67,8 +68,8 @@ func EnsureDaemon(ctx context.Context, name string, opts SpawnOptions) (c *Clien
 			RemoveRunFiles(name)
 		} else {
 			return nil, false, Errorf(CodeDaemonUnavailable,
-				"daemon %q (pid %d) exists but does not answer on %s; stop it with `maestro-d stop --daemon %s`",
-				name, c.Info.PID, c.Info.SocketPath, name)
+				"daemon %q (pid %d) exists but does not answer on %s; stop it with `%s --daemon %s`",
+				name, c.Info.PID, c.Info.SocketPath, Cmd("stop"), name)
 		}
 	}
 	if opts.NoSpawn {
@@ -124,7 +125,7 @@ func spawn(ctx context.Context, name string, opts SpawnOptions) (*Client, error)
 		startOffset = st.Size()
 	}
 
-	args := []string{"serve", "--daemon", name}
+	args := append(slices.Clone(currentBrand().ServeArgs), "--daemon", name)
 	switch {
 	case opts.IdleTimeout < 0:
 		args = append(args, "--idle-timeout", "0")

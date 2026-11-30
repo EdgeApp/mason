@@ -359,7 +359,7 @@ func wireLeases(c *daemon.Client, o *daemonOpts) {
 		case hint != "":
 			common.Progress("Lease %s on %s has ended, and the device is gone with it; take a new one with `%s`", lease, device, hint)
 		default:
-			common.Progress("Lease %s on %s has expired; take a new one with `maestro-d lease --device %s`", lease, device, device)
+			common.Progress("Lease %s on %s has expired; take a new one with `%s --device %s`", lease, device, daemon.Cmd("lease"), device)
 		}
 	}
 }
@@ -719,8 +719,8 @@ func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
 		}
 		rec := currentLease(matches, "", time.Now())
 		if rec == nil {
-			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on %s on file for %s; take one with `maestro-d lease --device %s`",
-				o.Device, targetLabel(o), o.Device).WithDetails("hint", "maestro-d lease --device "+o.Device)
+			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on %s on file for %s; take one with `%s --device %s`",
+				o.Device, targetLabel(o), daemon.Cmd("lease"), o.Device).WithDetails("hint", daemon.Cmd("lease")+" --device "+o.Device)
 		}
 		recs = append(recs, *rec)
 	} else {
@@ -731,7 +731,7 @@ func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
 			}
 		}
 		if len(recs) == 0 {
-			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on file for %s; take one with `maestro-d lease --device ID`", targetLabel(o))
+			return daemon.Errorf(daemon.CodeLeaseRequired, "no lease on file for %s; take one with `%s --device ID`", targetLabel(o), daemon.Cmd("lease"))
 		}
 	}
 	renewed := []daemon.Lease{}

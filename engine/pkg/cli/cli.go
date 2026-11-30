@@ -4,11 +4,8 @@ package cli
 import (
 	"fmt"
 	"os"
-	"runtime"
 
 	"github.com/urfave/cli/v2"
-
-	"github.com/devicelab-dev/maestro-runner/pkg/version"
 )
 
 // GlobalFlags are available to all commands.
@@ -122,65 +119,10 @@ var GlobalFlags = []cli.Flag{
 	},
 }
 
-// Execute runs the CLI.
+// Execute runs maestro-d.
 func Execute() {
-	// Merge global flags and test command flags for root-level execution
-	allFlags := append(GlobalFlags, testCommand.Flags...)
-
-	cli.VersionPrinter = func(c *cli.Context) {
-		fmt.Printf("maestro-d %s (maestro-runner %s)\n", c.App.Version, UpstreamVersion)
-		fmt.Printf("  Commit:  %s\n", version.Commit)
-		fmt.Printf("  Built:   %s\n", version.BuildDate)
-		fmt.Printf("  Go:      %s\n", runtime.Version())
-		fmt.Printf("  OS/Arch: %s/%s\n", runtime.GOOS, runtime.GOARCH)
-	}
-
-	app := &cli.App{
-		Name:      "maestro-d",
-		Usage:     "Maestro test runner for mobile and web apps, plus a daemon for one-shot commands",
-		Version:   version.Version,
-		ArgsUsage: "<flow-file-or-folder>...",
-		Description: `MaestroD is maestro-runner plus a persistent daemon: every YAML
-command is also a CLI command, a REST route and a JavaScript method.
-
-  maestro-d launchApp co.example.app --device FAKEPIXEL0002
-  maestro-d tapOn Login
-  maestro-d assertVisible "Welcome" --timeout 5000
-  maestro-d commands            # list every one-shot command
-  maestro-d tapOn --help        # fields of one command
-
-Everything below is unchanged from maestro-runner.
-
-Examples:
-  # Run with default UIAutomator2 driver
-  maestro-runner test flow.yaml
-  maestro-runner test flows/ -e USER=test
-
-  # Run with Appium driver
-  maestro-runner --driver appium test flow.yaml
-  maestro-runner --driver appium --caps caps.json test flow.yaml
-
-  # Run on cloud providers
-  maestro-runner --driver appium --appium-url "https://your-cloud-hub/wd/hub" --caps caps.json test flow.yaml
-
-  # Run in parallel on multiple devices
-  maestro-runner --platform android test --parallel 2 flows/`,
-		Flags:  allFlags,
-		Action: testCommand.Action,
-		// Keep test command for backward compatibility
-		Commands: []*cli.Command{
-			testCommand,
-			wdaCommand,
-			hierarchyCommand,
-			lintCommand,
-			devicesCommand,
-			doctorCommand,
-			screenshotCommand,
-		},
-	}
-	app.Commands = append(app.Commands, daemonCommands()...) // maestro-d
-
-	if err := app.Run(hubTestArgs(os.Args, allFlags)); err != nil {
+	app := NewApp(MaestroD)
+	if err := app.Run(hubTestArgs(os.Args, app.Flags, false)); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}

@@ -523,7 +523,7 @@ func localDaemonAction(flags []dflag, fn func(context.Context, *daemonOpts, []st
 			key, _, _ := strings.Cut(arg, "=")
 			switch key {
 			case "--tls-cert", "--tls-key", "--pass-env":
-				return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "%s was removed from maestro-d %s; use maestro-d-hub start", key, c.Command.Name), false)
+				return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "%s was removed from %s; use maestro-d-hub start", key, daemon.Cmd(c.Command.Name)), false)
 			}
 		}
 		return run(c)
@@ -833,7 +833,7 @@ UDID that 'device list' shows picks that device's platform.
 			SkipFlagParsing: true,
 			Action: withArgs(deviceStartFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 				if len(args) != 1 {
-					return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d device start <name-or-udid> [--platform ios|android]")
+					return daemon.Errorf(daemon.CodeUsage, "usage: %s <name-or-udid> [--platform ios|android]", daemon.Cmd("device start"))
 				}
 				client, err := connectDaemon(ctx, o, true)
 				if err != nil {
@@ -868,7 +868,7 @@ its unfinished leases and boot duties still cover.`, deviceStopFlags),
 					return runStopOrphans(ctx, o)
 				}
 				if len(args) != 1 {
-					return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d device stop <device-id> [--force] | --orphans")
+					return daemon.Errorf(daemon.CodeUsage, "usage: %s <device-id> [--force] | --orphans", daemon.Cmd("device stop"))
 				}
 				client, err := connectDaemon(ctx, o, false)
 				if err != nil {
@@ -1022,7 +1022,7 @@ writes them.
 	SkipFlagParsing: true,
 	Action: withArgs(runFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 1 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d run <file|->")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s <file|->", daemon.Cmd("run"))
 		}
 		src := args[0]
 		var data []byte
@@ -1139,7 +1139,7 @@ var daemonGetCommand = &cli.Command{
 	SkipFlagParsing: true,
 	Action: withArgs(getFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 1 || !map[string]bool{"screenshot": true, "hierarchy": true, "state": true, "info": true, "vars": true, "artifacts": true}[args[0]] {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d get screenshot|hierarchy|state|info|vars|artifacts")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s screenshot|hierarchy|state|info|vars|artifacts", daemon.Cmd("get"))
 		}
 		what := args[0]
 		client, id, err := session(ctx, o)
@@ -1245,7 +1245,7 @@ var daemonSetCommand = &cli.Command{
 	SkipFlagParsing: true,
 	Action: withArgs(setFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) == 0 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d set VAR=value …")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s VAR=value …", daemon.Cmd("set"))
 		}
 		vars := map[string]string{}
 		for _, a := range args {
@@ -1283,7 +1283,7 @@ var daemonEvalCommand = &cli.Command{
 	SkipFlagParsing: true,
 	Action: withArgs(evalFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 1 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d eval '<script>' | -")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s '<script>' | -", daemon.Cmd("eval"))
 		}
 		script := args[0]
 		if script == "-" {

@@ -241,7 +241,7 @@ func computerNewDriver(ctx context.Context, id string, cfg daemon.AttachConfig) 
 		return nil, daemon.DriverInfo{}, nil, daemon.Errorf(daemon.CodeUsage, "%v", err)
 	}
 	if !computerServiceOn() {
-		return nil, daemon.DriverInfo{}, nil, daemon.Errorf(daemon.CodeDeviceError, "%v (System Settings → General → Sharing); maestro-d sends the macOS password only to macOS's own Screen Sharing", errScreenSharingOff)
+		return nil, daemon.DriverInfo{}, nil, daemon.Errorf(daemon.CodeDeviceError, "%v (System Settings → General → Sharing); %s sends the macOS password only to macOS's own Screen Sharing", errScreenSharingOff, daemon.Name())
 	}
 	idle := computer.DefaultIdleTimeout
 	if v, ok := cfg.Extra["idleTimeoutSec"].(float64); ok {

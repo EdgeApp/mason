@@ -11,6 +11,9 @@ const envHome = "MAESTRO_RUNNER_HOME"
 var (
 	homeOnce sync.Once
 	homeDir  string
+
+	cacheMu  sync.RWMutex
+	cacheDir string
 )
 
 // GetHome returns the maestro-runner home directory.
@@ -26,9 +29,24 @@ func GetHome() string {
 	return homeDir
 }
 
-// GetCacheDir returns <home>/cache.
+// GetCacheDir returns the directory SetCacheDir set, else <home>/cache.
 func GetCacheDir() string {
+	cacheMu.RLock()
+	dir := cacheDir
+	cacheMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
 	return filepath.Join(GetHome(), "cache")
+}
+
+// SetCacheDir makes GetCacheDir return dir, for a binary whose home (a
+// release directory) is not the user's to write; "" restores <home>/cache.
+// The drivers still come from <home>/drivers.
+func SetCacheDir(dir string) {
+	cacheMu.Lock()
+	cacheDir = dir
+	cacheMu.Unlock()
 }
 
 // GetDriversDir returns <home>/drivers/<platform>.

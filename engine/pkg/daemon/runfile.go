@@ -41,12 +41,13 @@ const (
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-// ResolveName applies the `--daemon` → MAESTRO_D → "default" rule.
+// ResolveName applies the `--daemon` → MAESTRO_D → "default" rule, with
+// the brand's name for MAESTRO_D.
 func ResolveName(flag string) string {
 	if flag != "" {
 		return flag
 	}
-	if v := os.Getenv(EnvName); v != "" {
+	if v := os.Getenv(Env(EnvName)); v != "" {
 		return v
 	}
 	return DefaultName
@@ -60,16 +61,17 @@ func ValidateName(name string) error {
 	return nil
 }
 
-// Home is the maestro-d state directory.
+// Home is the daemon state directory: the brand's home variable
+// (MAESTRO_D_HOME), else its default under the user's home (~/.maestro-d).
 func Home() string {
-	if v := os.Getenv(EnvHome); v != "" {
+	if v := os.Getenv(Env(EnvHome)); v != "" {
 		return v
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return filepath.Join(os.TempDir(), "maestro-d")
+		return homeFallback()
 	}
-	return filepath.Join(home, ".maestro-d")
+	return filepath.Join(home, currentBrand().DefaultHome)
 }
 
 // RunRoot is the directory holding one run dir per daemon name.
@@ -96,7 +98,7 @@ func SocketPath(name string) string {
 	if len(p) < 100 {
 		return p
 	}
-	return filepath.Join(os.TempDir(), "maestro-d-"+name+".sock")
+	return filepath.Join(os.TempDir(), currentBrand().SocketTmp+"-"+name+".sock")
 }
 
 // InfoPath is the daemon.json path.
