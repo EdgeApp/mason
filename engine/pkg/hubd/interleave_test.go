@@ -122,14 +122,29 @@ func TestInterleaveBootDuty(t *testing.T) {
 		})
 	}
 
-	t.Run("add keeps an existing state", func(t *testing.T) {
+	t.Run("add restarts an existing state's pacing", func(t *testing.T) {
 		var b dutyBook
 		b.add(duty)
-		b.record(duty.key(), dutyMissed, false, t0)
+		// An older duty on the AVD has missed long enough to be at the cap
+		// and near its drop when a lease that booted it again ends.
+		for i := range bootDutyMaxAttempts {
+			b.record(duty.key(), dutyMissed, false, t0.Add(time.Duration(i)*time.Minute))
+		}
 		moved := bootDuty{Device: "emulator-5556", AVD: duty.AVD}
 		b.add(moved)
 		st, _ := b.state(duty.key())
-		if st.duty != moved || st.attempts != 1 || !st.absentSince.Equal(t0) {
+		if st.duty != moved || st.attempts != 0 || !st.next.IsZero() || !st.absentSince.IsZero() {
+			t.Fatalf("%+v", st)
+		}
+		if due := b.due(t0); len(due) != 1 {
+			t.Fatal("the re-added duty is not due at once:", due)
+		}
+		later := t0.Add(bootDutyAbsentFor)
+		if v, _ := classifyDuty(st, nil, func(string) bool { return false }, nil, later); v != dutyMissed {
+			t.Fatalf("the re-added duty's first miss is %v, want a miss", v)
+		}
+		b.record(duty.key(), dutyMissed, false, later)
+		if st, _ = b.state(duty.key()); st.attempts != 1 || st.next.Sub(later) != bootDutyRetryFirst || !st.absentSince.Equal(later) {
 			t.Fatalf("%+v", st)
 		}
 		b.add(bootDuty{Device: "SIM-1"})

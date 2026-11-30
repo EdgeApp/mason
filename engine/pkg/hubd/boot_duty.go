@@ -76,13 +76,12 @@ type dutyBook struct {
 	states map[string]*dutyState
 }
 
-// add records d, due at once, with no attempts and no absence. An existing
-// state for the same key keeps its pacing and takes d's device.
+// add records d, due at once, with no attempts and no absence. It replaces
+// an existing state for the same key: a duty is added when a lease that
+// booted its device ends, and that lease's device is a fresh chance, so it
+// must not inherit an older duty's misses, backoff or absence. (A restart
+// loads every duty into an empty book, so nothing is replaced there.)
 func (b *dutyBook) add(d bootDuty) {
-	if st := b.states[d.key()]; st != nil {
-		st.duty = d
-		return
-	}
 	if b.states == nil {
 		b.states = map[string]*dutyState{}
 	}
