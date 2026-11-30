@@ -84,6 +84,7 @@ npm/**/node_modules/
 /maestro-d
 /maestro-d-*
 /mason-engine
+/mason
 npm/dist-maestro-d/
 
 # Python helper bytecode

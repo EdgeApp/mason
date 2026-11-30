@@ -31,6 +31,19 @@ func TestTargetHubTestArguments(t *testing.T) {
 			t.Errorf("%v => %v, want %v", tc.args, got[1:], tc.want)
 		}
 	}
+	// Always reordered, the root's --help and --version stay before the command.
+	for _, tc := range []struct{ args, want []string }{
+		{[]string{"--help", "test"}, []string{"--help", "test", "--"}},
+		{[]string{"-h", "test"}, []string{"-h", "test", "--"}},
+		{[]string{"--version", "test"}, []string{"--version", "test", "--"}},
+		{[]string{"-v", "test", "f.yaml"}, []string{"-v", "test", "--", "f.yaml"}},
+		{[]string{"test", "--help"}, []string{"test", "--help", "--"}},
+	} {
+		got := hubTestArgs(append([]string{"client"}, tc.args...), flags, true)
+		if !reflect.DeepEqual(got[1:], tc.want) {
+			t.Errorf("always %v => %v, want %v", tc.args, got[1:], tc.want)
+		}
+	}
 	t.Setenv("MAESTRO_D_HUB", "h:3")
 	args := hubTestArgs([]string{"c", "test", "--device=a", "x.yaml", "--", "--literal.yaml"}, flags, false)
 	if !reflect.DeepEqual(args, []string{"c", "--device=a", "test", "--", "x.yaml", "--literal.yaml"}) {
