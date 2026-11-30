@@ -12,7 +12,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
-import { nodeMain, type MainIO } from '../node/main.js'
+import { controlRequest } from '../node/control.js'
 import {
   clientParameters,
   DEFAULT_PASSWORD_COSTS,
@@ -966,18 +966,12 @@ describe('Backup coverage of the 1.x master schema', function () {
       await master.backupTick()
       unchanged('hourly')
       // mason backup.
-      const lines: string[] = []
-      const io: MainIO = {
-        out: (line) => lines.push(line),
-        err: (line) => lines.push(line),
-        system: (): never => {
-          throw new Error('unused')
-        },
-        stopped: async () => undefined,
-        program: () => [],
+      const status = (await controlRequest(c.master.dir, 'backup')) as {
+        backedUp: boolean
+        lastSuccess?: { commit: string }
       }
-      assert.equal(await nodeMain(['backup', '--data', c.master.dir], io), 0)
-      assert.deepEqual(lines, [`Backed up: ${head()}`])
+      assert.equal(status.backedUp, true)
+      assert.equal(status.lastSuccess!.commit, head())
       unchanged('mason backup')
       // POST /api/v2/backups.
       const posted = await c.api('POST', '/api/v2/backups', {})

@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "releases",
+    "current",
+    "1.2.2"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "releases.current",
+      "args": {
+        "version": "1.2.2"
+      }
+    },
+    "result": {
+      "current": "1.2.2"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "releases",
+    "current"
+  ],
+  "control": {
+    "request": {
+      "command": "releases.current",
+      "args": {}
+    },
+    "result": {
+      "current": null
+    }
+  }
+}

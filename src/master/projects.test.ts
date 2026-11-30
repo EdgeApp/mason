@@ -14,6 +14,7 @@ import {
   clientParameters,
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import { startNode, type RunningNode } from '../node/serve.js'
@@ -1597,71 +1598,54 @@ describe('Projects, branch rules and build numbers', function () {
         'project.rules',
         'project.remove',
       ])
-      // The same through the command line.
-      const file = path.join(root, 'project.json')
-      writeFileSync(
-        file,
-        JSON.stringify({
-          repository: 'https://github.com/a/c',
-          format: 'script',
-          apps: [{ bundleId: 'c.d', name: 'C', platforms: ['android'] }],
-          rules: [{ pattern: 'master', mode: 'automatic' }],
-        }),
-      )
+      // The same through the control socket.
+      const value = {
+        repository: 'https://github.com/a/c',
+        format: 'script',
+        apps: [{ bundleId: 'c.d', name: 'C', platforms: ['android'] }],
+        rules: [{ pattern: 'master', mode: 'automatic' }],
+      }
       // A project document cannot carry secrets: each variant is its own backed-up change.
-      const withSecrets = path.join(root, 'secrets.json')
-      writeFileSync(
-        withSecrets,
-        JSON.stringify({ secrets: { env: [{ name: 'TOKEN', value: 'x' }] } }),
-      )
-      const refused = io()
-      assert.notEqual(
-        await nodeMain(
-          ['projects', 'set', 'cli', '--file', withSecrets, '--data', node.dir],
-          refused,
-        ),
-        0,
-      )
-      assert.match(
-        refused.errors.join('\n'),
+      await assert.rejects(
+        controlRequest(node.dir, 'projects.set', {
+          slug: 'cli',
+          value: { secrets: { env: [{ name: 'TOKEN', value: 'x' }] } },
+        }),
         /Set secrets one variant at a time/,
       )
-      const set = io()
-      assert.equal(
-        await nodeMain(
-          ['projects', 'set', 'cli', '--file', file, '--data', node.dir],
-          set,
+      const set = (await controlRequest(node.dir, 'projects.set', {
+        slug: 'cli',
+        value,
+      })) as { apps: Array<{ bundleId: string }> }
+      assert.equal(set.apps[0]!.bundleId, 'c.d')
+      const listed = (await controlRequest(
+        node.dir,
+        'projects.list',
+      )) as Array<{
+        slug: string
+        format: string
+      }>
+      assert(
+        listed.some(
+          (project) => project.slug === 'cli' && project.format === 'script',
         ),
-        0,
       )
-      assert.equal(JSON.parse(set.lines.join('\n')).apps[0].bundleId, 'c.d')
-      const listed = io()
+      const got = (await controlRequest(node.dir, 'projects.get', {
+        slug: 'cli',
+      })) as { secrets: unknown[] }
+      assert.deepEqual(got.secrets, [])
       assert.equal(
-        await nodeMain(['projects', 'list', '--data', node.dir], listed),
-        0,
+        await controlRequest(node.dir, 'projects.remove', { slug: 'cli' }),
+        null,
       )
-      assert(listed.lines.some((line) => line.startsWith('cli  script')))
+      const moved = io()
       assert.equal(
-        await nodeMain(
-          ['projects', 'list', '--json', '--data', node.dir],
-          io(),
-        ),
-        0,
-      )
-      const got = io()
-      assert.equal(
-        await nodeMain(['projects', 'get', 'cli', '--data', node.dir], got),
-        0,
-      )
-      assert.deepEqual(JSON.parse(got.lines.join('\n')).secrets, [])
-      assert.equal(
-        await nodeMain(['projects', 'remove', 'cli', '--data', node.dir], io()),
-        0,
-      )
-      assert.equal(
-        await nodeMain(['projects', 'frob', '--data', node.dir], io()),
+        await nodeMain(['projects', 'frob', '--data', node.dir], moved),
         1,
       )
+      assert.deepEqual(moved.errors, [
+        '`projects` is a mason command now: run `mason projects …`',
+      ])
     } finally {
       await node.close()
     }

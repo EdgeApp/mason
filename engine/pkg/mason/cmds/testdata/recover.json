@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "recover"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "recover",
+      "args": {}
+    },
+    "result": null
+  }
+}

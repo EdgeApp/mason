@@ -215,7 +215,12 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 		"cloud-hosts-list", "cloud-hosts-list-json", "cloud-hosts-list-made", "cloud-hosts-add", "cloud-hosts-reconcile",
 		"cloud-hosts-reconcile-error", "cloud-hosts-remove",
 		"cloud-nodes-list", "cloud-nodes-list-json", "cloud-nodes-list-made", "cloud-nodes-add", "cloud-nodes-reconcile",
-		"cloud-nodes-reconcile-error", "cloud-nodes-remove"} {
+		"cloud-nodes-reconcile-error", "cloud-nodes-remove",
+		"releases-list", "releases-list-json", "releases-list-stored", "releases-list-stored-json", "releases-add", "releases-fetch",
+		"releases-current", "releases-current-set", "apple-status", "apple-status-json", "apple-status-signed-in",
+		"apple-status-signed-in-json", "apple-sign-out", "cluster-check", "cluster-check-json", "cluster-check-updating",
+		"cluster-check-green", "cluster-check-none", "recover", "host-trust-root",
+		"backup", "backup-unchanged", "backup-failed", "backup-failed-unknown"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no recorded case %s", want)
 		}

@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "apple",
+    "status"
+  ],
+  "control": {
+    "request": {
+      "command": "apple.status",
+      "args": {}
+    },
+    "result": {
+      "state": "signedOut"
+    }
+  }
+}

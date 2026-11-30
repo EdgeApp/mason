@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
+import { controlRequest } from '../../node/control.js'
 import { nodeMain, type MainIO } from '../../node/main.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
@@ -131,13 +132,12 @@ describe('Cloud accounts', function () {
     )
     return { cookie: `${MASTER_SESSION_COOKIE}=${token}`, csrf: session.csrf }
   }
-  const io = (stdin?: string): MainIO & { lines: string[] } => {
+  const io = (): MainIO & { lines: string[] } => {
     const lines: string[] = []
     return {
       lines,
       out: (line) => lines.push(line),
       err: (line) => lines.push(line),
-      ...(stdin == null ? {} : { stdin: async () => stdin }),
       system: (): never => {
         throw new Error('unused')
       },
@@ -636,151 +636,102 @@ describe('Cloud accounts', function () {
     await c.api('DELETE', '/api/v2/cloud/accounts/session', undefined, c.admin)
   })
 
-  it('U1.6 mason cloud accounts adds, lists, checks and removes, reading the key from stdin', async () => {
+  it('U1.6 the cloud accounts commands add, list, check and remove', async () => {
     const data = c.master.dir
-    const fails = async (argv: string[], pattern: RegExp): Promise<void> => {
-      const out = io()
-      assert.equal(await nodeMain([...argv, '--data', data], out), 1)
-      assert.match(out.lines.join('\n'), pattern)
-    }
-    const add = io(`${DO_KEY}\n`)
-    assert.equal(
-      await nodeMain(
-        [
-          'cloud',
-          'accounts',
-          'add',
-          '--data',
-          data,
-          '--provider',
-          'digitalocean',
-          '--name',
-          'Ops',
-          '--key-stdin',
-        ],
-        add,
-      ),
-      0,
-    )
-    assert.deepEqual(add.lines, ['Added cloud account ops'])
-    const withId = io(MAC_KEY)
-    assert.equal(
-      await nodeMain(
-        [
-          'cloud',
-          'accounts',
-          'add',
-          '--data',
-          data,
-          '--provider',
-          'nomac',
-          '--name',
-          'Mac two',
-          '--id',
-          'mac2',
-          '--key-stdin',
-        ],
-        withId,
-      ),
-      0,
-    )
-    await fails(
-      ['cloud', 'accounts', 'add', '--provider', 'nomac', '--name', 'x'],
-      /--key-stdin/,
-    )
-    const checked = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'accounts', 'check', 'ops', '--data', data],
-        checked,
-      ),
-      0,
-    )
-    assert.deepEqual(checked.lines, [
-      'ops  digitalocean  Ops  ok: ops@example.com, 25 droplets',
-    ])
-    const macChecked = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'accounts', 'check', 'mac2', '--data', data],
-        macChecked,
-      ),
-      0,
-    )
-    assert.deepEqual(macChecked.lines, [
-      'mac2  nomac  Mac two  ok: $10.00 credit, 1 at a time',
-    ])
+    const added = (await controlRequest(data, 'cloud.accounts.add', {
+      provider: 'digitalocean',
+      name: 'Ops',
+      key: DO_KEY,
+    })) as Json
+    assert.equal(added.id, 'ops')
+    assert.equal(added.provider, 'digitalocean')
+    assert.equal(added.name, 'Ops')
+    assert.deepEqual(added.key, { set: true })
+    assert(!JSON.stringify(added).includes(DO_KEY))
+    const withId = (await controlRequest(data, 'cloud.accounts.add', {
+      provider: 'nomac',
+      name: 'Mac two',
+      key: MAC_KEY,
+      id: 'mac2',
+    })) as Json
+    assert.equal(withId.id, 'mac2')
+    const checked = (await controlRequest(data, 'cloud.accounts.check', {
+      id: 'ops',
+    })) as Json
+    assert.equal(checked.id, 'ops')
+    assert.equal(checked.provider, 'digitalocean')
+    assert.equal(checked.name, 'Ops')
+    assert.equal(checked.check.state, 'ok')
+    assert.equal(checked.check.digitalocean.email, 'ops@example.com')
+    assert.equal(checked.check.digitalocean.dropletLimit, 25)
+    const macChecked = (await controlRequest(data, 'cloud.accounts.check', {
+      id: 'mac2',
+    })) as Json
+    assert.equal(macChecked.provider, 'nomac')
+    assert.equal(macChecked.name, 'Mac two')
+    assert.equal(macChecked.check.state, 'ok')
+    assert.equal(macChecked.check.nomac.credit, 10)
+    assert.equal(macChecked.check.nomac.concurrency, 1)
     mode = 'down'
-    const failed = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'accounts', 'check', 'ops', '--data', data],
-        failed,
-      ),
-      1,
-    )
-    assert.match(
-      failed.lines[0]!,
-      /^ops  digitalocean  Ops  unavailable: DigitalOcean answered 502/,
-    )
+    const failed = (await controlRequest(data, 'cloud.accounts.check', {
+      id: 'ops',
+    })) as Json
+    assert.notEqual(failed.check.state, 'ok')
+    assert.equal(failed.check.state, 'unavailable')
+    assert.match(failed.check.message, /^DigitalOcean answered 502/)
     mode = 'ok'
-    const listed = io()
-    assert.equal(
-      await nodeMain(['cloud', 'accounts', 'list', '--data', data], listed),
-      0,
-    )
-    assert(listed.lines.some((line) => line.startsWith('mac  nomac  NoMac  ')))
+    const listed = (await controlRequest(data, 'cloud.accounts.list')) as Json[]
     assert(
-      listed.lines.some((line) =>
-        line.startsWith('ops  digitalocean  Ops  unavailable'),
+      listed.some(
+        (account) =>
+          account.id === 'mac' &&
+          account.provider === 'nomac' &&
+          account.name === 'NoMac',
       ),
     )
-    const fresh = io(MAC_KEY)
-    await nodeMain(
-      [
-        'cloud',
-        'accounts',
-        'add',
-        '--data',
-        data,
-        '--provider',
-        'nomac',
-        '--name',
-        'Fresh',
-        '--key-stdin',
-      ],
-      fresh,
-    )
-    const unchecked = io()
-    await nodeMain(['cloud', 'accounts', 'list', '--data', data], unchecked)
-    assert(unchecked.lines.includes('fresh  nomac  Fresh  not checked'))
-    const json = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'accounts', 'list', '--data', data, '--json'],
-        json,
+    assert(
+      listed.some(
+        (account) =>
+          account.id === 'ops' &&
+          account.provider === 'digitalocean' &&
+          account.name === 'Ops' &&
+          account.check?.state === 'unavailable',
       ),
-      0,
     )
-    const parsed = JSON.parse(json.lines[0]!) as Json[]
-    assert(parsed.every((entry) => entry.key.set === true))
-    assert(!json.lines[0]!.includes(DO_KEY))
-    for (const id of ['ops', 'mac2', 'fresh']) {
-      const removed = io()
+    await controlRequest(data, 'cloud.accounts.add', {
+      provider: 'nomac',
+      name: 'Fresh',
+      key: MAC_KEY,
+    })
+    const unchecked = (await controlRequest(
+      data,
+      'cloud.accounts.list',
+    )) as Json[]
+    const fresh = unchecked.find((account) => account.id === 'fresh')
+    assert.equal(fresh.provider, 'nomac')
+    assert.equal(fresh.name, 'Fresh')
+    assert.equal(fresh.check, undefined)
+    assert(unchecked.every((entry) => entry.key.set === true))
+    assert(!JSON.stringify(unchecked).includes(DO_KEY))
+    for (const id of ['ops', 'mac2', 'fresh'])
       assert.equal(
-        await nodeMain(
-          ['cloud', 'accounts', 'remove', id, '--data', data],
-          removed,
-        ),
-        0,
+        await controlRequest(data, 'cloud.accounts.remove', { id }),
+        null,
       )
-      assert.deepEqual(removed.lines, [`Removed cloud account ${id}`])
-    }
-    await fails(
-      ['cloud', 'accounts', 'remove', 'ops'],
+    const left = (await controlRequest(data, 'cloud.accounts.list')) as Json[]
+    for (const id of ['ops', 'mac2', 'fresh'])
+      assert(!left.some((account) => account.id === id))
+    await assert.rejects(
+      controlRequest(data, 'cloud.accounts.remove', { id: 'ops' }),
       /No cloud account named ops/,
     )
-    await fails(['cloud', 'pools'], /Usage/)
-    await fails(['cloud', 'accounts', 'rename'], /Usage/)
+    const moved = io()
+    assert.equal(
+      await nodeMain(['cloud', 'accounts', 'list', '--data', data], moved),
+      1,
+    )
+    assert.deepEqual(moved.lines, [
+      '`cloud` is a mason command now: run `mason cloud …`',
+    ])
   })
 })

@@ -26,14 +26,21 @@ stages publish, and forwards its pages' requests for live run updates.
 
 ## Installing
 
-A release needs no Node.js or npm. One command on each computer installs
-Mason and starts its role as a service:
+A release needs no Node.js or npm. It has two programs. `masond` is the
+service: it runs a node (`master`, `worker` or `host`), installs it as a
+service, sets it up, imports, updates and reports its state. `mason` is the
+command line: it signs in to a master or host (`mason login`), manages the
+cluster (`mason nodes`, `mason projects`, `mason runs`, `mason keys`,
+`mason cluster check`, `mason backup`, …), downloads builds, and runs
+Maestro flows on this computer's devices (`mason test`). `mason` hands the
+service's commands to `masond`, so `mason status` runs `masond status`.
+One command on each computer installs both and starts its role as a service:
 
 ```sh
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- master
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- worker
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- host
-mason status        # role, state, version, fingerprint, web address
+masond status       # role, state, version, fingerprint, web address
 ```
 
 A cluster needs a master and at least one worker; a host is needed to serve
@@ -46,14 +53,15 @@ this same release on them.
   that account's `~/.mason`. Run as root with no other account, Linux uses a
   `mason` system user instead; on macOS the service needs a logged-in account
   for Xcode and keychains.
-- Words after the role go to `mason <role> --install`: `master --worker` (the
+- Words after the role go to `masond <role> --install`: `master --worker` (the
   master also runs stages), `master --port 9400`, `host --port 8443 --link-port 9420`.
   The defaults are 9300 for the master, 9200 for the host's web and 9310 for
   links.
 - `--version <x.y.z>` installs another release; without a role it installs only
-  the program, and `sudo mason <role> --install` starts it later.
-- `… | bash -s -- uninstall worker` stops the service and removes the program
-  (`/opt/mason`, `/usr/local/bin/mason`); the data directory is kept.
+  the programs, and `sudo masond <role> --install` starts it later.
+- `… | bash -s -- uninstall worker` stops the service and removes the programs
+  (`/opt/mason`, `/usr/local/bin/mason` and `/usr/local/bin/masond`); the data
+  directory is kept.
 
 ### A worker on the master's computer
 
@@ -63,17 +71,17 @@ master's database and every secret in it. A worker that runs only trusted
 work (signing, say) on the same computer is better installed under an account
 of its own. The installer's own `--user` means "no sudo" and does not apply
 here, so this takes two steps: the one-line install of the master puts the
-`mason` program in place, then
+programs in place, then
 
 ```sh
 sudo useradd --system --create-home --home-dir /home/mason-node --shell /usr/sbin/nologin mason-node
-sudo mason worker --install --user mason-node --listen 127.0.0.1 --link-port 9310
+sudo masond worker --install --user mason-node --listen 127.0.0.1 --link-port 9310
 ```
 
 installs the worker as that account, with its data in `/home/mason-node/.mason`,
 listening on loopback so only the master on that computer reaches it. Pair it
 with the address `127.0.0.1:9310` and the pairing key the install prints (it is
-also in the worker's first log lines). Without `--user`, `sudo mason worker
+also in the worker's first log lines). Without `--user`, `sudo masond worker
 --install` installs for the account that ran `sudo`, and reuses that account's
 `~/.mason`, which on the master's computer is the master's own: the worker
 then refuses to start because the directory is in use.
@@ -84,17 +92,17 @@ its web port then serves plain HTTP on loopback, while the link stays on Mason's
 own TLS for the master to reach:
 
 ```sh
-sudo mason host --install --listen 127.0.0.1 --port 9200 --web-plain --link-listen 0.0.0.0 --link-port 9310
+sudo masond host --install --listen 127.0.0.1 --port 9200 --web-plain --link-listen 0.0.0.0 --link-port 9310
 ```
 
 On first start the master prints a six-digit setup code. Create the first
 administrator in the browser at the master's address, or from its terminal:
 
 ```sh
-mason setup --username ada --password-stdin --api-key-out ~/.mason/admin.key
+masond setup --username ada --password-stdin --api-key-out ~/.mason/admin.key
 ```
 
-`mason update` installs a newer release on a node and restarts its services,
+`masond update` installs a newer release on a node and restarts its services,
 then asks the root helper (`mason-helper`, or `app.mason.helper` on macOS) to
 restart into it once the requests it is serving are done; a helper that does
 not answer is restarted by its service manager as root, and the update says
@@ -153,12 +161,12 @@ non-zero until everything is green. A host the master made on a cloud
 provider shows as updating to the master's release while it does.
 
 A host the master made on a cloud provider follows the master's release.
-After `mason update` on the master, the master asks the host over its link to
+After `masond update` on the master, the master asks the host over its link to
 update; the host writes the request in its data directory and a root unit
 that `--install` set up (`mason-host-update.path`) installs that release and
 restarts it. No SSH is involved. The Nodes page shows the host as
 **updating** until it links again on the release, or the reason it could not.
-A host installed before this has no such unit: run `sudo mason update` on it
+A host installed before this has no such unit: run `sudo masond update` on it
 once, or recreate it.
 
 ## Signing in
@@ -337,9 +345,11 @@ own duration.
 ## Pulling builds
 
 Scripts download published builds with an API key, from the host or the
-master:
+master, with `mason` signed in to it (`mason login`) or with curl:
 
 ```sh
+mason builds list --project phones --target host
+mason builds download 41 --target host
 curl -sS -H "Authorization: Bearer $KEY" "$HOST/api/v2/builds?project=phones&latest=1"
 curl -sS -L -OJ -H "Authorization: Bearer $KEY" "$HOST/api/v2/builds/41/download"
 ```
@@ -358,15 +368,15 @@ The master imports the existing distribution and builder databases before
 its first setup and the host imports the distribution's build files:
 
 ```sh
-mason import --distribution distribution.sqlite --builder builder.sqlite
-mason host import --distribution distribution.sqlite --storage /srv/mason/storage
+masond import --distribution distribution.sqlite --builder builder.sqlite
+masond host import --distribution distribution.sqlite --storage /srv/mason/storage
 ```
 
 Where a build-number sequence should continue from numbers issued elsewhere,
 set its last number on the project's page (or `POST /api/v2/build-numbers/seed`).
 
 Existing sessions, devices, keys and builds carry over; upload keys do not,
-since the cluster has no Zealot upload API (`mason import` reports how many it
+since the cluster has no Zealot upload API (`masond import` reports how many it
 skipped). Builds are published only by pipeline stages, through `ctx.publish`.
 Script-format Masonfiles keep running but cannot publish; a project moves to
 a pipeline Masonfile when it is ready.
@@ -375,7 +385,7 @@ The standalone distribution server (`mason serve --config`), its upload
 and admin keys (`mason keys create|list|revoke --config`, `mason keys
 import`) and the standalone builder (`mason builder …`) are retired: the
 cluster replaces them. The maintenance commands that read the old
-distribution database stay: `mason migrate|prune|status|accounts --config
+distribution database stay: `masond migrate|prune|status|accounts --config
 <file>`, `admin-grant`, `admin-revoke`, `rewrite-teamstation-subjects` and
 `devices-inspect --config <file>` (which backfills device metadata from
 retained IPAs).

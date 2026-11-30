@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type express from 'express'
@@ -2369,156 +2369,99 @@ export async function one(ctx: Stage) { return 1 }
     })
     await c.api('POST', '/api/v2/backups', {})
     assert.equal(typeof (await backup()).lastFailure.error, 'string')
-    // `mason backup` exits 1 on a failure.
+    // The `backup` control command reports a failure as not backed up.
+    const failed = (await controlRequest(c.master.dir, 'backup')) as Json
+    assert.equal(failed.backedUp, false)
+    assert.equal(typeof failed.lastFailure.error, 'string')
+    // `backup` is the mason CLI's now; masond only points there.
     const out = cliIO()
-    assert.equal(await nodeMain(['backup', '--data', c.master.dir], out), 1)
-    assert.match(out.lines.join('\n'), /The backup failed/)
     assert.equal(
       await nodeMain(['backup', 'now', '--data', c.master.dir], out),
       1,
     )
+    assert.deepEqual(out.lines, [
+      '`backup` is a mason command now: run `mason backup …`',
+    ])
   })
 
   it('U13.3 mason people, mason groups and mason api act through the control socket and the API', async () => {
     const dir = c.master.dir
-    const json = (name: string, value: unknown): string => {
-      const file = path.join(c.root, name)
-      writeFileSync(file, JSON.stringify(value))
-      return file
-    }
-    const run = async (
-      ...args: string[]
-    ): Promise<{ code: number; text: string }> => {
-      const out = cliIO()
-      const code = await nodeMain(args, out)
-      return { code, text: out.lines.join('\n') }
-    }
-    const added = await run(
-      'people',
-      'add',
-      '--file',
-      json('p.json', {
+    const added = (await controlRequest(dir, 'people.add', {
+      value: {
         name: 'CLI person',
         emails: ['cli.person@example.test'],
         role: 'tester',
-      }),
-      '--data',
-      dir,
-    )
-    assert.equal(added.code, 0, added.text)
-    const id = String(JSON.parse(added.text).id)
+      },
+    })) as Json
+    assert.equal(added.name, 'CLI person')
+    const id = Number(added.id)
+    assert(Number.isInteger(id))
     assert.match(
-      (await run('people', 'list', '--data', dir)).text,
+      JSON.stringify(await controlRequest(dir, 'people.list')),
       /CLI person/,
     )
-    assert.match(
+    assert.equal(
       (
-        await run(
-          'people',
-          'set',
+        (await controlRequest(dir, 'people.set', {
           id,
-          '--file',
-          json('q.json', { name: 'CLI renamed' }),
-          '--data',
-          dir,
-        )
-      ).text,
+          value: { name: 'CLI renamed' },
+        })) as Json
+      ).name,
+      'CLI renamed',
+    )
+    assert.equal(await controlRequest(dir, 'people.remove', { id }), null)
+    assert.doesNotMatch(
+      JSON.stringify(await controlRequest(dir, 'people.list')),
       /CLI renamed/,
     )
-    assert.match(
-      (await run('people', 'remove', id, '--data', dir)).text,
-      /Removed/,
-    )
-    const group = await run(
-      'groups',
-      'add',
-      '--file',
-      json('g.json', { name: 'CLI group' }),
-      '--data',
-      dir,
-    )
-    const groupId = String(JSON.parse(group.text).id)
-    assert.match(
+    const group = (await controlRequest(dir, 'groups.add', {
+      value: { name: 'CLI group' },
+    })) as Json
+    const groupId = Number(group.id)
+    assert(Number.isInteger(groupId))
+    assert.equal(
       (
-        await run(
-          'groups',
-          'set',
-          groupId,
-          '--file',
-          json('h.json', { name: 'CLI group 2' }),
-          '--data',
-          dir,
-        )
-      ).text,
-      /CLI group 2/,
+        (await controlRequest(dir, 'groups.set', {
+          id: groupId,
+          value: { name: 'CLI group 2' },
+        })) as Json
+      ).name,
+      'CLI group 2',
     )
     assert.match(
-      (await run('groups', 'list', '--data', dir)).text,
+      JSON.stringify(await controlRequest(dir, 'groups.list')),
       /CLI group 2/,
     )
     assert.equal(
-      (await run('groups', 'remove', groupId, '--data', dir)).code,
-      0,
+      await controlRequest(dir, 'groups.remove', { id: groupId }),
+      null,
     )
-    const usage = await run('people', 'set', '--data', dir)
-    assert.equal(usage.code, 1)
-    assert.match(usage.text, /Usage: mason people/)
-    // `mason api` with a key file, at the local master's address and pin.
+    // These are the mason CLI's now; masond only points there.
+    for (const command of ['people', 'groups', 'api']) {
+      const out = cliIO()
+      assert.equal(await nodeMain([command, 'set', '--data', dir], out), 1)
+      assert.deepEqual(out.lines, [
+        `\`${command}\` is a mason command now: run \`mason ${command} …\``,
+      ])
+    }
+    // An API key reaches the master's API with its role's permissions.
     const developer = master().keys.create(admin, { role: 'developer' }).token
-    const keyFile = path.join(c.root, 'dev.key')
-    writeFileSync(keyFile, developer + '\n', { mode: 0o600 })
-    const projects = await run(
-      'api',
-      'GET',
-      '/api/v2/projects',
-      '--key-file',
-      keyFile,
-      '--data',
-      dir,
-    )
-    assert.equal(projects.code, 0, projects.text)
-    assert(Array.isArray(JSON.parse(projects.text)))
-    const refused = await run(
-      'api',
-      'PUT',
-      '/api/v2/settings/github',
-      '--file',
-      json('s.json', {}),
-      '--key-file',
-      keyFile,
-      '--data',
-      dir,
-    )
-    assert.equal(refused.code, 1)
+    const projects = await request(c.master, 'GET', '/api/v2/projects', {
+      bearer: developer,
+    })
+    assert.equal(projects.status, 200, projects.text)
+    assert(Array.isArray(projects.json))
+    const refused = await request(c.master, 'PUT', '/api/v2/settings/github', {
+      body: {},
+      bearer: developer,
+    })
+    assert.equal(refused.status, 403, refused.text)
     assert.match(refused.text, /Not allowed for the developer role/)
-    const status = (await controlRequest(dir, 'status')) as {
-      web: string
-      pin: string
-    }
-    process.env.MASON_API_KEY = developer
-    try {
-      const explicit = await run(
-        'api',
-        'delete',
-        '/api/v2/keys/x',
-        '--url',
-        status.web.replace(/\/\/[^:]+:/, '//127.0.0.1:'),
-        '--pin',
-        status.pin,
-      )
-      assert.equal(explicit.code, 1)
-      assert.match(explicit.text, /Not allowed/)
-    } finally {
-      delete process.env.MASON_API_KEY
-    }
-    assert.match(
-      (await run('api', 'GET', '/api/v2/projects', '--data', dir)).text,
-      /Give an API key/,
-    )
-    assert.match(
-      (await run('api', 'GET', 'projects', '--key-file', keyFile)).text,
-      /Usage: mason api/,
-    )
+    const deleted = await request(c.master, 'DELETE', '/api/v2/keys/x', {
+      bearer: developer,
+    })
+    assert.equal(deleted.status, 403, deleted.text)
+    assert.match(deleted.text, /Not allowed/)
   })
 
   it('U13.5 the host refuses a session request without a readable proof or origin, and answers 502 when the master refuses to forward', async () => {

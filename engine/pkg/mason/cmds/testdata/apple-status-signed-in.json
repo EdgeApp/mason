@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "apple",
+    "status"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "apple.status",
+      "args": {}
+    },
+    "result": {
+      "appleId": "golden@example.com",
+      "state": "signedIn",
+      "notice": "Apple asks for the two-factor code again on 2026-12-29"
+    }
+  }
+}
