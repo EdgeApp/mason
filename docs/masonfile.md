@@ -4,7 +4,7 @@ A project's `Masonfile.ts` tells Mason how to build it. This document is the
 reference for the Masonfile API and for the parts of Mason it relies on: nodes,
 workflows, stages, the stage context, build numbers and Apple signing. The
 TypeScript types are in [`types/mason/index.d.ts`](../types/mason/index.d.ts),
-the types-only package `@mason/types`.
+the types-only package `@edge.app/mason-types`.
 
 ## 1. Model in one page
 
@@ -57,7 +57,7 @@ A Masonfile exports:
    through the context.
 
 ```ts
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 export function setup(m: Setup) {
   m.apiVersion(1)
@@ -80,11 +80,13 @@ export async function buildMac(ctx: Stage) {
 
 `import type` is erased by Node's type stripping, so the file needs nothing at
 run time: every capability comes through `m` and `ctx`. The types are only for
-editors and type-checking: the types-only package `@mason/types` provides
-them (in the Mason repository under `types/mason/`; it is not yet published to
-npm, so a repository vendors it or maps the import with `paths`). A repository
-without it still builds; only the editor loses the types. Mason
-itself is not on npm (section 2 shows how it installs).
+editors and type-checking: the package `@edge.app/mason-types` provides them
+(in the Mason repository under `types/mason/`; it is packed as an npm package
+but not yet published, so a repository installs the packed tarball, vendors it,
+or maps the import with `paths`). The older name `@mason/types` still
+type-checks the same. A repository without it still builds; only the editor
+loses the types. Mason itself is not on npm yet (section 2 shows how it
+installs).
 
 Stage functions are referenced **by value** (`run: buildMac`); setup maps each
 reference to its export name. A function that is not exported is an error,
@@ -639,7 +641,7 @@ A failing post stage marks the run failed.
 ## 5. The stage context
 
 ```ts
-import type { Stage } from '@mason/types'
+import type { Stage } from '@edge.app/mason-types'
 
 export async function buildIos(ctx: Stage) {
   ctx.log.info(`building ${ctx.run.branch} on ${ctx.node.name}`)
@@ -711,7 +713,7 @@ the Masonfile says which directory it is written to.
   and in returned values.
 
 ```ts
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 const CONFIGS = ['develop', 'beta']
 
@@ -1090,7 +1092,7 @@ to its own build script however it likes.
 ### Declaring a scheme
 
 ```ts
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 export function setup(m: Setup) {
   m.buildNumber('com.example.app')                                   // 1, 2, 3, … for the app
@@ -1501,7 +1503,7 @@ ever holds, and only for the length of a stage.
 ### `ctx.apple`
 
 ```ts
-import type { Stage } from '@mason/types'
+import type { Stage } from '@edge.app/mason-types'
 
 export async function buildIos(ctx: Stage) {
   const build = ctx.getBuildNumber('com.example.app')
@@ -1573,7 +1575,7 @@ signing label. The build stage needs no `apple` option; the signing stage
 needs no checkout.
 
 ```ts
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 const APP = 'com.example.app'
 
@@ -1668,7 +1670,7 @@ review) is not in this version.
 ## 13. Example: a complete app
 
 ```ts
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 const APP = 'com.example.app'
 

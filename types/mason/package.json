@@ -1,16 +1,33 @@
 {
-  "name": "@mason/types",
-  "version": "1.0.0",
-  "private": true,
-  "description": "TypeScript types for Mason Masonfiles",
+  "name": "@edge.app/mason-types",
+  "version": "1.2.2",
+  "description": "TypeScript types for Mason: Masonfiles, and the testing commands and client",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EdgeApp/mason.git",
+    "directory": "types/mason"
+  },
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "types": "./index.d.ts"
-    }
+    },
+    "./testing": {
+      "types": "./dist/testing/types/index.d.ts",
+      "import": "./dist/testing/esm/index.js",
+      "require": "./dist/testing/cjs/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "index.d.ts"
-  ]
+    "index.d.ts",
+    "dist/"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && echo '{\"type\":\"module\"}' > dist/testing/esm/package.json"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
 }

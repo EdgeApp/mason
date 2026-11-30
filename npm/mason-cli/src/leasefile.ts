@@ -1,0 +1,202 @@
+// <home>/leases.json: the leases a client holds, shared by the CLI and
+// this library (mirrors pkg/cli/lease.go).
+//
+//   {"leases": [{"hub": "http://hub.lan:7433", "device": "<id>@<hub>", "id": "<lease>",
+//                "holder": "...", "startsAt": "...", "expiresAt": "...", "ttlSec": 28800}]}
+//
+// Entries are keyed by the hub's address (its base URL, or unix:<daemon>
+// for a hub reached over its unix socket) and the lease id; a device may
+// have several (a lease now and reservations later), and the one used is
+// the one that started last, else the reservation that starts first
+// (currentLease). `mason lease` or `mason reserve` in a shell
+// records one there, and a script in the same home attaches with it.
+//
+// Writes use the bundled client to hold leases.json.lock from read to rename.
+// They run it asynchronously, so a write never blocks the event loop.
+
+import { execFile } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+
+import { binaryPath } from './binary.js'
+import { home } from './runfiles.js'
+import type { AttachOptions, Lease } from '@edge.app/mason-types/testing'
+
+/** One entry of leases.json. */
+export interface LeaseRecord {
+  hub: string
+  device: string
+  id: string
+  requestedDevice?: string
+  originalDevice?: string
+  attach?: AttachOptions
+  holder?: string
+  /** The window's start: later than now for a reservation. A record without it has started. */
+  startsAt?: string
+  expiresAt?: string
+  ttlSec?: number
+}
+
+/** Entries whose recorded expiry is this far past are dropped (as the CLI does). */
+const STALE_AFTER_MS = 7 * 24 * 3600 * 1000
+
+/** Android can assign an emulator's serial to another AVD after shutdown. */
+export function isEmulatorTarget(id: string): boolean {
+  return /^(?:emulator-\d+(?:@|$)|avd:)/i.test(id)
+}
+
+export function leasesPath(): string {
+  return path.join(home(), 'leases.json')
+}
+
+/** Every entry on file; an unreadable file reads as empty. */
+export function loadLeases(): LeaseRecord[] {
+  let text: string
+  try {
+    text = fs.readFileSync(leasesPath(), 'utf8')
+  } catch {
+    return []
+  }
+  let recs: LeaseRecord[]
+  try {
+    recs = (JSON.parse(text) as { leases?: LeaseRecord[] }).leases ?? []
+  } catch {
+    return []
+  }
+  if (!Array.isArray(recs)) return []
+  const cutoff = Date.now() - STALE_AFTER_MS
+  return recs.filter((r) => {
+    if (
+      !r ||
+      typeof r.device !== 'string' ||
+      typeof r.id !== 'string' ||
+      typeof r.hub !== 'string'
+    )
+      return false
+    const t = r.expiresAt ? Date.parse(r.expiresAt) : NaN
+    return Number.isNaN(t) || t >= cutoff
+  })
+}
+
+/** Whether r's window has started by `now`, and its start (0 when none is recorded: started, and earliest). */
+function startOf(
+  r: LeaseRecord,
+  now: number,
+): { started: boolean; start: number } {
+  const t = r.startsAt ? Date.parse(r.startsAt) : NaN
+  if (Number.isNaN(t)) return { started: true, start: 0 }
+  return { started: t <= now, start: t }
+}
+
+/**
+ * The record to use for `device` among `recs` (the CLI's currentLease): of
+ * the ones that have started, the one that started last; with none
+ * started, the reservation that starts first. The recorded expiresAt is
+ * not weighed: an ended lease is still sent, the hub answers LEASE_EXPIRED
+ * and the record is dropped. Omit device for candidates already matched by alias.
+ */
+export function currentLease(
+  recs: LeaseRecord[],
+  device?: string,
+  now = Date.now(),
+): LeaseRecord | undefined {
+  let best: LeaseRecord | undefined
+  let bestStart = 0
+  let bestStarted = false
+  for (const r of recs) {
+    if (device !== undefined && r.device !== device) continue
+    const { started, start } = startOf(r, now)
+    let take: boolean
+    if (best === undefined) take = true
+    else if (started !== bestStarted) take = started
+    else if (started) take = start > bestStart
+    else take = start < bestStart
+    if (take) {
+      best = r
+      bestStart = start
+      bestStarted = started
+    }
+  }
+  return best
+}
+
+/** The entry to use for one device on one hub (currentLease). */
+export function findLease(
+  hub: string,
+  device: string,
+): LeaseRecord | undefined {
+  return currentLease(
+    loadLeases().filter((r) => r.hub === hub),
+    device,
+  )
+}
+
+/**
+ * Record a lease, replacing the entry of the same lease id on that hub; the
+ * device's reservations stay. A lease that has started also replaces the
+ * device's other started entries when the device has a stable ID. An
+ * emulator serial can be reused while its previous grant is still active.
+ */
+export async function recordLease(
+  hub: string,
+  lease: Lease,
+  attach?: AttachOptions,
+  replaceStarted = true,
+  requestedDevice?: string,
+  bin?: string,
+  keepAttach = false,
+): Promise<AttachOptions | undefined> {
+  return await updateLeaseFile(
+    { hub, lease, attach, replaceStarted, requestedDevice, keepAttach },
+    bin,
+  )
+}
+
+/** Remove the entry for lease id on one hub. */
+export async function dropLease(
+  hub: string,
+  id: string,
+  bin?: string,
+): Promise<void> {
+  await updateLeaseFile({ hub, drop: id }, bin)
+}
+
+async function updateLeaseFile(
+  update: object,
+  bin?: string,
+): Promise<AttachOptions | undefined> {
+  const file = binaryPath(bin)
+  const saved = await new Promise<string>((resolve, reject) => {
+    const child = execFile(
+      file,
+      ['lease-file-update'],
+      { encoding: 'utf8' },
+      (err, stdout, stderr) => {
+        if (err) {
+          const why = stderr.trim() || err.message
+          reject(
+            new Error(
+              `${file} lease-file-update could not update ${leasesPath()}: ${why}`,
+            ),
+          )
+          return
+        }
+        resolve(stdout)
+      },
+    )
+    // A binary that exits before reading stdin (an older one without
+    // lease-file-update) makes the write fail with EPIPE. The callback above
+    // already reports that exit, so EPIPE is left to it; any other write error
+    // rejects here, rather than surfacing as an uncaught exception.
+    child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EPIPE')
+        reject(
+          new Error(
+            `${file} lease-file-update could not read the update: ${err.message}`,
+          ),
+        )
+    })
+    child.stdin?.end(JSON.stringify(update))
+  })
+  return (JSON.parse(saved) as AttachOptions | null) ?? undefined
+}

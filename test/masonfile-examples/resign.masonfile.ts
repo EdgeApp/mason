@@ -1,4 +1,4 @@
-import type { Setup, Stage } from '@mason/types'
+import type { Setup, Stage } from '@edge.app/mason-types'
 
 const APP = 'com.example.app'
 
