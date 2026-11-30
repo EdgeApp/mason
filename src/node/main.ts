@@ -26,6 +26,7 @@ import {
   type Role,
   type RunningNode,
 } from './serve.js'
+import type { EngineStatus, EngineOptions } from './engine.js'
 import { importDeployment } from '../master/import.js'
 import { importHost } from '../host/import.js'
 import type { ClientPasswordCosts } from '../auth/passwordProtocol.js'
@@ -65,6 +66,11 @@ export interface MainIO {
   processes?: () => string[] | undefined
   /** Asks the privileged helper for an operation; over its socket by default. */
   helperRequest?: typeof helperRequest
+  /**
+   * The role commands' device engine: unset, the defaults (the binary
+   * lookup); `false`, none; otherwise these fields replace the defaults.
+   */
+  engine?: false | Partial<EngineOptions>
 }
 
 export const processIO: MainIO = {
@@ -152,6 +158,19 @@ async function waitForControl(
   }
 }
 
+/** `running (PID 4242, restarts 0, mason-engine 4.0.0)`. */
+export function engineLine(engine: EngineStatus): string {
+  const details = [
+    ...(engine.pid == null ? [] : [`PID ${engine.pid}`]),
+    `restarts ${engine.restarts}`,
+    ...(engine.lastExit == null || engine.state === 'running'
+      ? []
+      : [`last exit ${engine.lastExit}`]),
+    ...(engine.version == null ? [] : [`mason-engine ${engine.version}`]),
+  ]
+  return `${engine.state} (${details.join(', ')})`
+}
+
 function printStatus(status: NodeStatus, io: MainIO): void {
   const lines: Array<[string, string | undefined]> = [
     ['Role', status.roles.join(' + ')],
@@ -170,6 +189,7 @@ function printStatus(status: NodeStatus, io: MainIO): void {
     ['Setup', status.setup],
     ['Test endpoints', status.testEndpoints ? 'enabled' : undefined],
     ['Backup', status.backup],
+    ['Engine', status.engine == null ? undefined : engineLine(status.engine)],
   ]
   for (const [label, value] of lines)
     if (value != null) io.out(`${label}: ${value}`)
@@ -275,7 +295,13 @@ async function roleCommand(
     )
     rmSync(command.pairingFile, { force: true })
   }
-  const node = await startNode(command.options, io.out)
+  const { engine, ...options } = command.options
+  const node = await startNode(
+    io.engine === false
+      ? options
+      : { ...options, engine: { ...engine, ...io.engine } },
+    io.out,
+  )
   io.started?.(node)
   await io.stopped()
   await node.close()

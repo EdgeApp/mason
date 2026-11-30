@@ -18,6 +18,7 @@ import type { Master } from './runtime.js'
 import { nodeInfoRoutes, releaseInfo } from '../node/nodeInfo.js'
 import type { NodeInfo } from '../shared/api/index.js'
 import { version } from '../version.js'
+import { engineInfo } from '../node/engine.js'
 import { secretsApi } from './secretsApi.js'
 import { adminApi } from './adminApi.js'
 import { masterReader, nodeViews } from './reads.js'
@@ -64,6 +65,7 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
     cli: { oldest: oldestCliVersion(running) },
+    ...engineInfo(context.engine?.()),
   }
 }
 

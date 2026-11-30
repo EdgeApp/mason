@@ -75,6 +75,8 @@ function testIO(extra: Partial<MainIO> = {}): MainIO & {
     stopped: () => stopping,
     program: () => ['/usr/bin/node', '/opt/mason/lib/cli.js'],
     started,
+    // No role command here runs a device engine (engine.test.ts does).
+    engine: false,
     ...extra,
   }
 }

@@ -92,6 +92,16 @@ also in the worker's first log lines). Without `--user`, `sudo masond worker
 `~/.mason`, which on the master's computer is the master's own: the worker
 then refuses to start because the directory is in use.
 
+Every node also runs a device engine, `mason-engine`, whose home is
+`MASON_DAEMON_HOME`, else `~/.mason/daemon`, and one home holds one engine.
+Two nodes of one account on one computer (a master and a host, each with its
+own `--data`) need a `MASON_DAEMON_HOME` each in the environment they start
+with. Otherwise the second node's engine fails at every start, its test
+devices answer 503, and `masond status` shows `failed (… last exit
+code=HUB_RUNNING a hub is already running in <home>: give each masond node
+on this computer its own MASON_DAEMON_HOME …)`. Nodes under accounts of
+their own, as above, have homes of their own.
+
 A host on a public server can leave TLS to a terminator on the same machine,
 such as Caddy with `builds.example.test { reverse_proxy 127.0.0.1:9200 }`:
 its web port then serves plain HTTP on loopback, while the link stays on Mason's
