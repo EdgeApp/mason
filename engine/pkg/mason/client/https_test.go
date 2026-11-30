@@ -165,6 +165,40 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestRedirectsStayOnTheOrigin(t *testing.T) {
+	var plainAuth []string
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainAuth = append(plainAuth, r.Header.Get("Authorization"))
+	}))
+	defer plain.Close()
+	var auth string
+	s, pin, _ := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/here":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		case "/plain":
+			// The same host name over http: Go would send the key along.
+			http.Redirect(w, r, plain.URL+"/x", http.StatusFound)
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		default:
+			auth = r.Header.Get("Authorization")
+			fmt.Fprint(w, `{}`)
+		}
+	})
+	c, _ := New(s.URL, pin, "k", "1.2.2")
+	ctx := context.Background()
+	if res, err := c.Do(ctx, "GET", "/here", nil, ""); err != nil || !res.OK() || auth != "Bearer k" {
+		t.Errorf("same origin = %+v, %v, %q", res, err, auth)
+	}
+	if _, err := c.Do(ctx, "GET", "/plain", nil, ""); err == nil || !strings.Contains(err.Error(), "refusing a redirect to "+plain.URL+"/x, another origin") || len(plainAuth) != 0 {
+		t.Errorf("to http = %v, %v", err, plainAuth)
+	}
+	if _, err := c.Do(ctx, "GET", "/loop", nil, ""); err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Errorf("loop = %v", err)
+	}
+}
+
 func TestConnectionFailureNamesTheOrigin(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

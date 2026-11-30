@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "runs",
+    "cleanup"
+  ],
+  "control": {
+    "request": {
+      "command": "runs.cleanup",
+      "args": {}
+    },
+    "result": {
+      "runs": 0,
+      "stashes": 0,
+      "graphs": 0
+    }
+  }
+}

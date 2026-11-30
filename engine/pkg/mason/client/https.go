@@ -97,7 +97,21 @@ func New(origin, pin, key, version string) (*Client, error) {
 			},
 		}
 	}
-	return &Client{origin: o, key: key, version: version, http: &http.Client{Transport: transport, Timeout: 5 * time.Minute}}, nil
+	return &Client{origin: o, key: key, version: version, http: &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Minute,
+		// Go copies Authorization to a redirect on the same host name,
+		// whatever its scheme or port: the key goes only to this origin.
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return errTooManyRedirects
+			}
+			if to, err := Origin(next.URL.String()); err != nil || to != o {
+				return fmt.Errorf("refusing a redirect to %s, another origin", next.URL.Redacted())
+			}
+			return nil
+		},
+	}}, nil
 }
 
 var errPin = errors.New("the server certificate does not match the pin")
@@ -155,14 +169,7 @@ func (c *Client) Do(ctx context.Context, method, path string, body []byte, conte
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		if errors.Is(err, errPin) {
-			return nil, fmt.Errorf("%s: %w", c.origin, errPin)
-		}
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return nil, fmt.Errorf("cannot reach %s: %w", c.origin, err)
+		return nil, c.reachError(err)
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(res.Body)
@@ -242,4 +249,127 @@ func (c *Client) JSON(ctx context.Context, method, path string, in, out any) err
 		return fmt.Errorf("%s%s: the answer is not the JSON expected: %w", c.origin, path, err)
 	}
 	return nil
+}
+
+// Open sends a GET for path and returns the answer unread, for a file too
+// large to hold: the caller closes its body. Unlike Do, it has no overall
+// timeout. A redirect to this origin is followed with the same key and
+// pin; one to another origin (a build's signed storage URL) is followed
+// without the key, under system trust. A 426 is a *VersionRefused, and any
+// other status but 2xx a *StatusError.
+func (c *Client) Open(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.key != "" {
+		req.Header.Set("Authorization", "Bearer "+c.key)
+	}
+	req.Header.Set(VersionHeader, c.version)
+	req.Header.Set("User-Agent", c.UserAgent())
+	stream := &http.Client{
+		Transport: c.http.Transport,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return errTooManyRedirects
+			}
+			if o, err := Origin(next.URL.String()); err != nil || o != c.origin {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	res, err := stream.Do(req)
+	if err != nil {
+		return nil, c.reachError(err)
+	}
+	if loc := res.Header.Get("Location"); isRedirect(res.StatusCode) && loc != "" {
+		res.Body.Close()
+		target, err := res.Request.URL.Parse(loc)
+		if err != nil {
+			return nil, fmt.Errorf("%s%s: the redirect's Location is not a URL: %w", c.origin, path, err)
+		}
+		if target.Scheme != "https" {
+			return nil, fmt.Errorf("%s%s: refusing a redirect to %s, which is not https", c.origin, path, target.Redacted())
+		}
+		next, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		next.Header.Set("User-Agent", c.UserAgent())
+		storage := &http.Client{Transport: StorageTransport, CheckRedirect: httpsRedirect}
+		if res, err = storage.Do(next); err != nil {
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err
+			}
+			return nil, fmt.Errorf("cannot reach %s: %w", target.Host, err)
+		}
+	}
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		return res, nil
+	}
+	defer res.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode == http.StatusUpgradeRequired {
+		refused := &VersionRefused{}
+		if json.Unmarshal(data, refused) != nil || refused.Message == "" {
+			refused.Message = fmt.Sprintf("%s refuses this mason CLI (%s): HTTP 426. Run `mason update`.", c.origin, c.version)
+		}
+		return nil, refused
+	}
+	return nil, AsStatusError(&Response{Status: res.StatusCode, Body: data})
+}
+
+// maxRedirects is Go's own cap, which a CheckRedirect must keep itself.
+const maxRedirects = 10
+
+var errTooManyRedirects = errors.New("stopped after 10 redirects")
+
+// isRedirect is a status Go's client follows: 301, 302, 303, 307 and 308.
+func isRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// StorageTransport carries a redirect to another origin (a build's signed
+// storage URL): system trust, no key, and a storage host that sends no
+// headers for storageHeaderTimeout fails rather than hanging the download.
+// Tests swap it.
+var StorageTransport http.RoundTripper = storageTransport()
+
+const storageHeaderTimeout = time.Minute
+
+func storageTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = storageHeaderTimeout
+	return t
+}
+
+// httpsRedirect is the storage client's CheckRedirect: every further hop
+// stays https, within Go's cap of 10.
+func httpsRedirect(next *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return errTooManyRedirects
+	}
+	if next.URL.Scheme != "https" {
+		return fmt.Errorf("refusing a redirect to %s, which is not https", next.URL.Redacted())
+	}
+	return nil
+}
+
+// reachError names the origin of a failed request.
+func (c *Client) reachError(err error) error {
+	if errors.Is(err, errPin) {
+		return fmt.Errorf("%s: %w", c.origin, errPin)
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return fmt.Errorf("cannot reach %s: %w", c.origin, err)
 }

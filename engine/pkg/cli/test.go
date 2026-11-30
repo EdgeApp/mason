@@ -42,6 +42,42 @@ import (
 var activeCleanup func()
 var cleanupMu sync.Mutex
 
+// exitHooks are what an embedding app asked the signal handler to run
+// before os.Exit, such as removing a file it made for the run (mason
+// test --build's download), keyed so each can be withdrawn.
+var (
+	exitHooks    = map[int]func(){}
+	exitHookNext int
+)
+
+// OnSignalExit runs fn in the test command's SIGINT/SIGTERM handler before
+// it exits the process. The returned func withdraws it.
+func OnSignalExit(fn func()) (remove func()) {
+	cleanupMu.Lock()
+	defer cleanupMu.Unlock()
+	id := exitHookNext
+	exitHookNext++
+	exitHooks[id] = fn
+	return func() {
+		cleanupMu.Lock()
+		defer cleanupMu.Unlock()
+		delete(exitHooks, id)
+	}
+}
+
+// runExitHooks runs the hooks OnSignalExit added.
+func runExitHooks() {
+	cleanupMu.Lock()
+	hooks := make([]func(), 0, len(exitHooks))
+	for _, fn := range exitHooks {
+		hooks = append(hooks, fn)
+	}
+	cleanupMu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
 var testCommand = &cli.Command{
 	Name:      "test",
 	Usage:     "Run Maestro flows on a device",
@@ -936,6 +972,7 @@ func executeTest(cfg *RunConfig) error {
 				logger.Error("Failed to shutdown simulators on signal: %v", err)
 			}
 		}
+		runExitHooks()
 		os.Exit(1)
 	}()
 	defer signal.Stop(sigCh)

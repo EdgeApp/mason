@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "projects",
+    "remove",
+    "golden-c"
+  ],
+  "apiArgv": [
+    "projects",
+    "remove",
+    "golden-a"
+  ],
+  "control": {
+    "request": {
+      "command": "projects.remove",
+      "args": {
+        "slug": "golden-c"
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/projects/golden-a",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

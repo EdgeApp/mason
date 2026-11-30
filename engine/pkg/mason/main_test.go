@@ -114,7 +114,7 @@ func TestTree(t *testing.T) {
 		}
 	}
 	want := []string{"test", "devices", "device", "lease", "reserve", "claim", "renew", "release", "stream", "screenshot",
-		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "daemon", "version"}
+		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "daemon", "version"}
 	if !slices.Equal(visible, want) {
 		t.Errorf("commands = %v, want %v", visible, want)
 	}
@@ -282,7 +282,7 @@ func TestDeviceCommands(t *testing.T) {
 		"mason device UDID1":            "usage: mason device UDID1 <command>",
 		"mason device --device X":       "the device id comes first",
 		"mason device UDID1 frobnicate": `unknown device command "frobnicate"`,
-		"mason keys list":               `unknown command "keys"`,
+		"mason keys frob":               "Error: usage: mason keys create",
 		"mason --device X":              "no command given",
 		"mason daemon frobnicate":       `unknown command "frobnicate" for mason daemon`,
 		"mason test --no-such-flag":     "flag provided but not defined",
