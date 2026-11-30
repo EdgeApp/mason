@@ -946,14 +946,23 @@ func TestE2E_Housekeeping(t *testing.T) {
 	// A running daemon sweeps at start: old blob, dead run dir and idle
 	// report go; its own run dir, fresh blobs and drivers stay.
 	e.okEnv([]string{daemon.EnvHousekeepingInterval + "=1s"}, "tapOn", "Login", "--device", "mock-1", "--platform", "mock")
+	// The sweep removes blobs before run dirs, so wait for every swept path.
+	swept := []string{oldBlob, filepath.Join(e.home, "run", "old-daemon"), filepath.Dir(idleReport)}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(oldBlob); os.IsNotExist(err) {
+		gone := true
+		for _, p := range swept {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				gone = false
+				break
+			}
+		}
+		if gone {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	for _, p := range []string{oldBlob, filepath.Join(e.home, "run", "old-daemon"), filepath.Dir(idleReport)} {
+	for _, p := range swept {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("the daemon's sweep left %s", p)
 		}
