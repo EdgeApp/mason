@@ -22,8 +22,9 @@ import (
 
 // The test runner uses flag.FlagSet, which stops at its first positional
 // argument. A targeted test accepts the one-shot CLI's interspersed flags.
-// The root accepts both global and test flags, including --device.
-func hubTestArgs(argv []string, flags []cli.Flag) []string {
+// The root accepts both global and test flags, including --device. With
+// always, an untargeted test is reordered the same way.
+func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
 	takesValue := make(map[string]bool)
 	for _, flag := range flags {
 		f, ok := flag.(cli.DocGenerationFlag)
@@ -74,7 +75,7 @@ func hubTestArgs(argv []string, flags []cli.Flag) []string {
 			*dest = append(*dest, argv[i])
 		}
 	}
-	if !test || !targeted {
+	if !test || (!targeted && !always) {
 		return argv
 	}
 	options = append(options, "test")

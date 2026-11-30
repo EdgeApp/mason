@@ -5,7 +5,7 @@ maestro-d is a fork of
 The Go module path (`github.com/devicelab-dev/maestro-runner`) is deliberately
 unchanged so that rebasing is a plain `git rebase` with no import rewrites.
 The upstream release this tree is based on is recorded in
-`pkg/cli/daemon_wiring.go` as `UpstreamVersion` and printed by
+`pkg/version/version.go` as `UpstreamVersion` and printed by
 `maestro-d --version`.
 
 ## Branches
@@ -151,7 +151,7 @@ make gen                                # regenerate command tables if step stru
 go test ./...                           # includes the e2e test in pkg/cli
 ```
 
-Then update `UpstreamVersion` in `pkg/cli/daemon_wiring.go` and the
+Then update `UpstreamVersion` in `pkg/version/version.go` and the
 `maestro-runner` version in `npm/maestro-d/package.json`'s description.
 New step types show up in the generated files automatically; a new field on
 `RunConfig` that should be settable at attach time needs a line in

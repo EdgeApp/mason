@@ -45,7 +45,7 @@ fragment and plays. The stream's codecs, frame rate and audio go to stderr.`, st
 	SkipFlagParsing: true,
 	Action: withArgs(streamFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 0 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d stream [--device ID] [--fps N] [--audio] [--duration S] [-o FILE|-]")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s [--device ID] [--fps N] [--audio] [--duration S] [-o FILE|-]", daemon.Cmd("stream"))
 		}
 		return runStream(ctx, o)
 	}),
