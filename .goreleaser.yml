@@ -1,6 +1,7 @@
 # The engine's binaries (engine/, maestro-d) for every platform, and
-# mason-engine for macOS and Linux. Run through
-# `make engine-snapshot`, which exports ENGINE_VERSION. Nothing is released.
+# mason-engine and mason for macOS and Linux. Run through
+# `make engine-snapshot`, which exports ENGINE_VERSION and MASON_VERSION.
+# Nothing is released.
 version: 2
 
 project_name: maestro-d
@@ -43,13 +44,26 @@ builds:
       - linux
       - darwin
 
+  # Mason's command line, stamped with Mason's version. Mason ships macOS
+  # and Linux only, and the CLI reads file owners through syscall.Stat_t.
+  - <<: *client
+    id: mason
+    main: ./cmd/mason
+    binary: mason
+    goos:
+      - linux
+      - darwin
+    ldflags:
+      - -s -w -X github.com/devicelab-dev/maestro-runner/pkg/version.Version={{ .Env.ENGINE_VERSION }} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit={{ .ShortCommit }} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate={{ .Date }} -X github.com/devicelab-dev/maestro-runner/pkg/mason.Version={{ .Env.MASON_VERSION }}
+
 archives:
   - formats: [tar.gz]
     name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
     format_overrides:
       - goos: windows
         formats: [zip]
-    # Windows has no mason-engine, so its archive holds one binary fewer.
+    # Windows has no mason-engine or mason, so its archive holds two
+    # binaries fewer.
     allow_different_binary_count: true
     # The engine's own licence and docs, not Mason's at the root.
     files:
