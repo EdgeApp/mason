@@ -82,13 +82,19 @@ func httpsOnly(command string) error {
 // and so are MASON_TARGET and MASON_URL without --data: the command runs on
 // the master.
 func controlOnly(env Env, a *args, command string) (*client.Control, error) {
+	return controlOn(env, a, command, "master")
+}
+
+// controlOn is controlOnly for a command that a node of another role
+// serves on its control socket: a worker's recover, a host's trust-root.
+func controlOn(env Env, a *args, command, role string) (*client.Control, error) {
 	v, err := a.singles(remoteOptions...)
 	if err != nil {
 		return nil, err
 	}
 	// --data is rule 1: it wins over MASON_TARGET and MASON_URL.
 	if v[1] != "" || v[4] != "" || (v[0] == "" && (env.Getenv("MASON_TARGET") != "" || env.Getenv("MASON_URL") != "")) {
-		return nil, usagef("%s runs on the master, over its control socket: run it where the master runs, with --data <dir> when its data is not in ~/.mason", command)
+		return nil, usagef("%s runs on the %s, over its control socket: run it where the %s runs, with --data <dir> when its data is not in ~/.mason", command, role, role)
 	}
 	dir, err := client.DataDir(v[0], env.Home)
 	if err != nil {

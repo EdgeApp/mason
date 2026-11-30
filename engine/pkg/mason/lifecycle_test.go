@@ -1,8 +1,11 @@
 package mason
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,7 +49,7 @@ func TestLifecycleCommandsExecMasond(t *testing.T) {
 	calls := recordExec(t, filepath.Join(dir, "none", "mason"))
 	env := []string{"MASOND_BIN=" + masond}
 	for _, line := range []string{
-		"master", "worker --install", "host import f", "host --data d", "host trust-root --file f --data d", "helper",
+		"master", "worker --install", "host import f", "host --data d", "host --install", "host", "helper",
 		"update", "setup --restore b --date 2026-11-01", "import x", "status --data d", "migrate --config x",
 		"prune --config x", "accounts --config x", "admin-grant --config x", "admin-revoke --config x --account 3",
 		"rewrite-teamstation-subjects --config x", "devices-inspect --config x", "builder", "keys import x", "keys --config x",
@@ -199,5 +202,50 @@ func TestGetenv(t *testing.T) {
 	}
 	if got := getenv([]string{"C=x=y"}, "C"); got != "x=y" {
 		t.Errorf("value with =: %q", got)
+	}
+}
+
+// TestHostTrustRootStaysWithMason: host is matched by its first two words.
+// host trust-root is the Go command, over the host's control socket, and
+// execs nothing; every other host command line is masond's.
+func TestHostTrustRootStaysWithMason(t *testing.T) {
+	cleanEnv(t)
+	calls := recordExec(t, filepath.Join(t.TempDir(), "none", "mason"))
+	dir, err := os.MkdirTemp("/tmp", "mht")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir, _ = filepath.EvalSymlinks(dir)
+	l, err := net.Listen("unix", filepath.Join(dir, "control.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	got := make(chan string, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		got <- line
+		fmt.Fprint(conn, `{"ok":true,"result":null}`)
+		conn.Close()
+	}()
+	pem := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(pem, []byte("PEM"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	var code int
+	out := captureStdout(t, func() {
+		code = run([]string{"mason", "host", "trust-root", "--file", pem, "--data", dir}, []string{"MASOND_BIN=/bin/false", "HOME=" + t.TempDir()}, &stderr, newApp)
+	})
+	if code != 0 || out != "The host now also trusts that Profile Service root\n" || len(*calls) != 0 {
+		t.Fatalf("exit %d, %q, %s, exec %v", code, out, stderr.String(), *calls)
+	}
+	if line := <-got; line != `{"command":"devices.trustRoot","args":{"pem":"PEM"}}`+"\n" {
+		t.Errorf("request %q", line)
 	}
 }

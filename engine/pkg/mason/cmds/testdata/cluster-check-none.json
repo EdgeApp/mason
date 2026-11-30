@@ -1,0 +1,21 @@
+{
+  "argv": [
+    "cluster",
+    "check"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cluster.check",
+      "args": {}
+    },
+    "result": {
+      "master": {
+        "version": "1.2.2",
+        "revision": 25
+      },
+      "nodes": [],
+      "green": true
+    }
+  }
+}

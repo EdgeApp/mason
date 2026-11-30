@@ -17,6 +17,7 @@ import {
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
@@ -66,6 +67,12 @@ const io = (): MainIO & { lines: string[] } => {
     stopped: async () => undefined,
     program: () => [],
   }
+}
+/** What the `backup` control command answers. */
+interface Backup {
+  backedUp: boolean
+  lastSuccess?: { commit: string }
+  lastFailure?: { error: string }
 }
 
 describe('Encrypted git backups', function () {
@@ -2408,12 +2415,12 @@ describe('Backups on a running master', function () {
       .prepare('SELECT group_concat(value) v FROM settings')
       .get() as { v: string }
     assert(!dump.v.includes(key.split(':')[1]!))
-    // Backups run from the API and the CLI.
+    // Backups run from the API and the control socket.
     const run = await c.api('POST', '/api/v2/backups', {}, manager)
     assert.equal(run.json.backedUp, true, run.text)
-    const out = io()
-    assert.equal(await nodeMain(['backup', '--data', c.master.dir], out), 0)
-    assert.match(out.lines.join('\n'), /Backed up: [0-9a-f]{40}/)
+    const status = (await controlRequest(c.master.dir, 'backup')) as Backup
+    assert.equal(status.backedUp, true)
+    assert.match(status.lastSuccess!.commit, /^[0-9a-f]{40}$/)
     assert.equal(
       (await c.api('GET', '/api/v2/backups', undefined, manager)).json.backedUp,
       true,
@@ -2497,7 +2504,7 @@ describe('Backups on a running master', function () {
     assert.match(running.lines.join('\n'), /Stop the master/)
   })
 
-  it('U13.17 mason backup after an unchanged run prints the last push, and after a failed remote check says why', async () => {
+  it('U13.17 mason backup after an unchanged run reports the last push, and after a failed remote check says why', async () => {
     const master = c.master.master!
     const last = (): Json => ({
       ...master.database.db
@@ -2506,24 +2513,21 @@ describe('Backups on a running master', function () {
         )
         .get(),
     })
-    const out = io()
-    assert.equal(await nodeMain(['backup', '--data', c.master.dir], out), 0)
+    const out = (await controlRequest(c.master.dir, 'backup')) as Backup
+    assert.equal(out.backedUp, true)
     assert.equal(last().status, 'unchanged')
     const pushed = master.backups.status().lastSuccess!.commit
     assert.equal(last().commit_sha, pushed)
-    assert.deepEqual(out.lines, [`Backed up: ${pushed}`])
+    assert.equal(out.lastSuccess!.commit, pushed)
     // The repository is gone: the remote check fails, and says why.
     renameSync(bare, `${bare}.away`)
     try {
-      const failed = io()
-      assert.equal(
-        await nodeMain(['backup', '--data', c.master.dir], failed),
-        1,
-      )
+      const failed = (await controlRequest(c.master.dir, 'backup')) as Backup
+      assert.equal(failed.backedUp, false)
       assert.equal(last().status, 'failed')
       assert.match(
-        failed.lines.join('\n'),
-        /^The backup failed: The deploy key was refused \(.*does not appear to be a git repository/,
+        failed.lastFailure!.error,
+        /^The deploy key was refused \(.*does not appear to be a git repository/,
       )
       assert.match(
         master.notices().join('\n'),
@@ -2532,10 +2536,10 @@ describe('Backups on a running master', function () {
     } finally {
       renameSync(`${bare}.away`, bare)
     }
-    const again = io()
-    assert.equal(await nodeMain(['backup', '--data', c.master.dir], again), 0)
+    const again = (await controlRequest(c.master.dir, 'backup')) as Backup
+    assert.equal(again.backedUp, true)
     assert.equal(last().status, 'unchanged')
-    assert.deepEqual(again.lines, [`Backed up: ${pushed}`])
+    assert.equal(again.lastSuccess!.commit, pushed)
   })
 
   it('U13.15 the running master offers the GitHub fallback only once a GitHub connection is saved', async () => {

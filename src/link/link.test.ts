@@ -13,7 +13,8 @@ import {
   type Identity,
 } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
-import { IN_PROCESS } from '../master/nodes.js'
+import { IN_PROCESS, type NodeRecord } from '../master/nodes.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { version } from '../version.js'
 import {
@@ -1077,78 +1078,49 @@ describe('Master-dialed links', function () {
       program: () => [],
     }
     try {
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 0)
-      assert.equal(lines.pop(), 'No nodes are paired.')
+      assert.deepEqual(await controlRequest(m.dir, 'nodes.list'), [])
+      const paired = (await controlRequest(m.dir, 'nodes.add', {
+        address: addressOf(node),
+        key: keyOf(node),
+      })) as NodeRecord
+      assert.equal(paired.role, 'worker')
+      assert.equal(paired.fingerprint, node.identity.fingerprint)
+      assert.equal(paired.host, '127.0.0.1')
+      assert.equal(paired.port, node.link!.port)
+      const listed = (await controlRequest(m.dir, 'nodes.list')) as NodeRecord[]
+      assert.equal(listed.length, 1)
+      assert.equal(listed[0]!.fingerprint, node.identity.fingerprint)
+      assert.equal(listed[0]!.role, 'worker')
+      assert.equal(listed[0]!.connected, true)
       assert.equal(
-        await nodeMain(
-          [
-            'nodes',
-            'add',
-            '--data',
-            m.dir,
-            '--address',
-            addressOf(node),
-            '--key',
-            keyOf(node),
-          ],
-          io,
-        ),
-        0,
+        await controlRequest(m.dir, 'nodes.remove', {
+          fingerprint: node.identity.fingerprint,
+        }),
+        null,
       )
-      assert.match(
-        lines.pop()!,
-        new RegExp(
-          `^Paired worker .* \\(${node.identity.fingerprint}\\) at 127\\.0\\.0\\.1:${node.link!.port}$`,
-        ),
+      assert.deepEqual(await controlRequest(m.dir, 'nodes.list'), [])
+      await assert.rejects(
+        controlRequest(m.dir, 'nodes.remove', {
+          fingerprint: node.identity.fingerprint,
+        }),
+        /No such node/,
       )
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 0)
-      assert.match(
-        lines.pop()!,
-        new RegExp(`^${node.identity.fingerprint}  worker  .*  linked$`),
-      )
-      assert.equal(
-        await nodeMain(['nodes', 'list', '--data', m.dir, '--json'], io),
-        0,
-      )
-      assert.equal(
-        JSON.parse(lines.pop()!)[0].fingerprint,
-        node.identity.fingerprint,
-      )
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'add', '--data', m.dir, '--address', addressOf(node)],
-          io,
-        ),
-        1,
-      )
-      assert.match(errors.pop()!, /Usage: mason nodes add/)
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'remove', node.identity.fingerprint, '--data', m.dir],
-          io,
-        ),
-        0,
-      )
-      assert.equal(lines.pop(), `Removed ${node.identity.fingerprint}`)
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'remove', node.identity.fingerprint, '--data', m.dir],
-          io,
-        ),
-        1,
-      )
-      assert.match(errors.pop()!, /No such node/)
+      // `nodes` is the mason CLI's now; masond only points there.
       assert.equal(
         await nodeMain(['nodes', 'frobnicate', '--data', m.dir], io),
         1,
       )
-      assert.match(errors.pop()!, /^Usage:/)
+      assert.deepEqual(errors, [
+        '`nodes` is a mason command now: run `mason nodes …`',
+      ])
+      assert.deepEqual(lines, [])
       // A worker has no nodes; a stopped master says it is not running.
-      assert.equal(await nodeMain(['nodes', 'list', '--data', node.dir], io), 1)
-      assert.match(errors.pop()!, /Unknown control command/)
+      await assert.rejects(
+        controlRequest(node.dir, 'nodes.list'),
+        /Unknown control command/,
+      )
       await m.close()
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 1)
-      assert.match(errors.pop()!, /not running/)
+      await assert.rejects(controlRequest(m.dir, 'nodes.list'), /not running/)
     } finally {
       await m.close()
       await node.close()

@@ -150,5 +150,11 @@ func Commands(version string) []*cli.Command {
 		peopleCommand("people", version),
 		peopleCommand("groups", version),
 		settingsCommand(version),
+		releasesCommand(version),
+		appleCommand(version),
+		clusterCommand(version),
+		recoverCommand(version),
+		hostCommand(version),
+		backupCommand(version),
 	}
 }

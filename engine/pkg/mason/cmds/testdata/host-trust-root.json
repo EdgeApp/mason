@@ -1,0 +1,21 @@
+{
+  "argv": [
+    "host",
+    "trust-root",
+    "--file",
+    "root.pem"
+  ],
+  "files": {
+    "root.pem": "-----BEGIN CERTIFICATE-----\nMIIBgoldenTestProfileServiceRoot\n-----END CERTIFICATE-----\n"
+  },
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "devices.trustRoot",
+      "args": {
+        "pem": "-----BEGIN CERTIFICATE-----\nMIIBgoldenTestProfileServiceRoot\n-----END CERTIFICATE-----\n"
+      }
+    },
+    "result": null
+  }
+}

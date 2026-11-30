@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import { controlRequest } from '../../node/control.js'
 import { nodeMain, type MainIO } from '../../node/main.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
@@ -390,23 +391,27 @@ describe('Permanent cloud nodes on DigitalOcean', function () {
   })
 
   it('U3.5 remove needs the typed name, destroys the droplet and firewall and unpairs; the CLI lists, reconciles and removes nodes', async () => {
-    const list = io()
+    const list = (await controlRequest(
+      c.master.dir,
+      'cloud.nodes.list',
+    )) as Json[]
+    const linux = list.find((entry) => entry.name === 'linux-node')
+    assert.equal(linux.state, 'ready')
+    assert.equal(linux.region, 'sfo3')
+    assert.equal(linux.size, 's-1vcpu-1gb')
+    const again = (await controlRequest(c.master.dir, 'cloud.nodes.reconcile', {
+      name: 'second-node',
+    })) as Json
+    assert.equal(again.name, 'second-node')
+    assert.notEqual(again.state, 'error')
+    const moved = io()
     assert.equal(
-      await nodeMain(['cloud', 'nodes', 'list', '--data', c.master.dir], list),
-      0,
+      await nodeMain(['cloud', 'nodes', 'list', '--data', c.master.dir], moved),
+      1,
     )
-    assert.match(
-      list.lines.join('\n'),
-      /^linux-node {2}ready {2}sfo3 s-1vcpu-1gb/m,
-    )
-    const again = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'nodes', 'reconcile', 'second-node', '--data', c.master.dir],
-        again,
-      ),
-      0,
-    )
+    assert.deepEqual(moved.lines, [
+      '`cloud` is a mason command now: run `mason cloud …`',
+    ])
     const before = row()
     const tag = `mason-node-${idOf(c.master.identity.fingerprint)}-linux-node`
     assert.match(
@@ -433,15 +438,13 @@ describe('Permanent cloud nodes on DigitalOcean', function () {
     assert(cloud.deletedFirewalls.includes(tag))
     assert.equal(c.master.master!.registry.get(before.fingerprint!), undefined)
     assert.equal(row(), undefined)
-    const cli = io()
     assert.equal(
-      await nodeMain(
-        ['cloud', 'nodes', 'remove', 'second-node', '--data', c.master.dir],
-        cli,
-      ),
-      0,
+      await controlRequest(c.master.dir, 'cloud.nodes.remove', {
+        name: 'second-node',
+      }),
+      null,
     )
-    assert.deepEqual(cli.lines, ['Removed node second-node'])
+    assert.equal(c.master.master!.cloudHosts.get('second-node'), undefined)
     assert.deepEqual((await c.api('GET', '/api/v2/cloud/nodes')).json, [])
   })
 })

@@ -7,10 +7,10 @@ import {
   realpathSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import { controlRequest } from '../../node/control.js'
 import { nodeMain, type MainIO } from '../../node/main.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
@@ -388,48 +388,37 @@ describe('Mason hosts on DigitalOcean', function () {
   })
 
   it('mason cloud hosts lists and reconciles', async () => {
-    const listed = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'hosts', 'list', '--data', c.master.dir],
-        listed,
-      ),
-      0,
-    )
-    assert.match(
-      listed.lines[0]!,
-      /^e2e {2}ready {2}sfo3 s-1vcpu-1gb {2}127\.0\.0\.1$/,
-    )
-    const json = io()
-    await nodeMain(
-      ['cloud', 'hosts', 'list', '--json', '--data', c.master.dir],
-      json,
-    )
-    assert.equal((JSON.parse(json.lines[0]!) as Json[])[0].name, 'e2e')
-    const again = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'hosts', 'reconcile', 'e2e', '--data', c.master.dir],
-        again,
-      ),
-      0,
-    )
+    const listed = (await controlRequest(
+      c.master.dir,
+      'cloud.hosts.list',
+    )) as Json[]
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].name, 'e2e')
+    assert.equal(listed[0].state, 'ready')
+    assert.equal(listed[0].region, 'sfo3')
+    assert.equal(listed[0].size, 's-1vcpu-1gb')
+    assert.equal(listed[0].address, '127.0.0.1')
+    assert.equal(listed[0].error ?? null, null)
+    const again = (await controlRequest(c.master.dir, 'cloud.hosts.reconcile', {
+      name: 'e2e',
+    })) as Json
+    assert.equal(again.name, 'e2e')
+    assert.notEqual(again.state, 'error')
     const bad = io()
     assert.equal(
       await nodeMain(['cloud', 'hosts', 'frob', '--data', c.master.dir], bad),
       1,
     )
-    const add = io()
-    const file = path.join(c.root, 'host.json')
-    writeFileSync(file, JSON.stringify({ ...host, name: 'other' }))
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'hosts', 'add', '--file', file, '--data', c.master.dir],
-        add,
-      ),
-      1,
+    assert.deepEqual(bad.lines, [
+      '`cloud` is a mason command now: run `mason cloud …`',
+    ])
+    await assert.rejects(
+      controlRequest(c.master.dir, 'cloud.hosts.add', {
+        value: { ...host, name: 'other' },
+      }),
+      /already has a host: e2e/,
     )
-    assert.match(add.lines.join('\n'), /already has a host: e2e/)
+    assert.equal(c.master.master!.cloudHosts.get('other'), undefined)
   })
 
   /** The master's release and update timeout, as `mason update` would change them. */
@@ -565,14 +554,13 @@ describe('Mason hosts on DigitalOcean', function () {
     assert.equal(stuck.state, 'error')
     assert.equal(stuck.error, 'The host is not answering on its link')
     assert.equal(cloud.created.length, 3)
-    const failed = io()
-    assert.equal(
-      await nodeMain(
-        ['cloud', 'hosts', 'reconcile', 'e2e', '--data', c.master.dir],
-        failed,
-      ),
-      1,
-    )
+    const failed = (await controlRequest(
+      c.master.dir,
+      'cloud.hosts.reconcile',
+      { name: 'e2e' },
+    )) as Json
+    assert.equal(failed.state, 'error')
+    assert.equal(cloud.created.length, 3)
   })
 
   it('U3.1b with a cloud node beside it, the host is still the one host, and lists and API show only hosts', async () => {
@@ -607,10 +595,12 @@ describe('Mason hosts on DigitalOcean', function () {
       ),
       ['e2e'],
     )
-    const listed = io()
-    await nodeMain(['cloud', 'hosts', 'list', '--data', c.master.dir], listed)
+    const listed = (await controlRequest(
+      c.master.dir,
+      'cloud.hosts.list',
+    )) as Json[]
     assert.deepEqual(
-      listed.lines.map((line) => line.split(' ')[0]),
+      listed.map((entry) => entry.name),
       ['e2e'],
     )
     assert.deepEqual(c.master.master!.cloudHosts.usedBy('do'), [
@@ -670,15 +660,11 @@ describe('Mason hosts on DigitalOcean', function () {
       'the error',
     )
     cloud.failCreate = undefined
-    const cli = io()
     assert.equal(
-      await nodeMain(
-        ['cloud', 'hosts', 'remove', 'e2e', '--data', c.master.dir],
-        cli,
-      ),
-      0,
+      await controlRequest(c.master.dir, 'cloud.hosts.remove', { name: 'e2e' }),
+      null,
     )
-    assert.deepEqual(cli.lines, ['Removed host e2e'])
+    assert.equal(c.master.master!.cloudHosts.get('e2e'), undefined)
   })
 })
 

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import type { MainIO } from '../../node/main.js'
 import { nodeMain } from '../../node/main.js'
+import { controlRequest } from '../../node/control.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeApple } from '../../test/fakeApple.js'
 import {
@@ -37,14 +38,12 @@ const password = 'Apple-Password-9'
 
 function io(
   extra: Partial<MainIO> = {},
-): MainIO & { lines: string[]; errors: string[]; prompts: string[] } {
+): MainIO & { lines: string[]; errors: string[] } {
   const lines: string[] = []
   const errors: string[] = []
-  const prompts: string[] = []
   return {
     lines,
     errors,
-    prompts,
     out: (line) => lines.push(line),
     err: (line) => errors.push(line),
     system: (): never => {
@@ -323,45 +322,29 @@ describe('Apple ID downloads', () => {
       const master = c.master.master!
       await master.apple.signOut()
       apple.expire()
-      const answers = ['000000', apple.code]
-      const cli = io({
-        stdin: async () => `${password}\n`,
-        prompt: async (question) => {
-          cli.prompts.push(question)
-          return answers.shift()!
-        },
-      })
+      const data = c.master.dir
       assert.equal(
-        await nodeMain(
-          [
-            'apple',
-            'sign-in',
-            '--data',
-            c.master.dir,
-            '--apple-id',
-            appleId,
-            '--password-stdin',
-          ],
-          cli,
-        ),
-        0,
-        cli.errors.join('\n'),
+        ((await controlRequest(data, 'apple.status')) as Json).state,
+        'signedOut',
       )
-      assert.deepEqual(cli.prompts, [
-        'Two-factor code (sent to a trusted device): ',
-        'Two-factor code (sent to a trusted device): ',
-      ])
-      assert.match(cli.errors.join('\n'), /did not accept the code/)
-      assert(cli.lines.includes('State: signedIn'), cli.lines.join('\n'))
-      const shown = io()
+      const asked = (await controlRequest(data, 'apple.signIn', {
+        appleId,
+        password,
+      })) as Json
+      assert.equal(asked.state, 'needsCode')
+      assert.equal(asked.codeVia, 'a trusted device')
+      await assert.rejects(
+        controlRequest(data, 'apple.code', { code: '000000' }),
+        /did not accept the code/,
+      )
+      const signedIn = (await controlRequest(data, 'apple.code', {
+        code: apple.code,
+      })) as Json
+      assert.equal(signedIn.state, 'signedIn')
       assert.equal(
-        await nodeMain(
-          ['apple', 'status', '--data', c.master.dir, '--json'],
-          shown,
-        ),
-        0,
+        ((await controlRequest(data, 'apple.status')) as Json).state,
+        'signedIn',
       )
-      assert.equal(JSON.parse(shown.lines[0]!).state, 'signedIn')
 
       const developer = master.keys.create(
         { role: 'admin', label: 'paul' },
@@ -411,11 +394,7 @@ describe('Apple ID downloads', () => {
         'signedIn',
       )
 
-      const out = io()
-      assert.equal(
-        await nodeMain(['apple', 'sign-out', '--data', c.master.dir], out),
-        0,
-      )
+      assert.equal(await controlRequest(data, 'apple.signOut'), null)
       assert.equal(master.apple.status().state, 'signedOut')
       assert.equal(
         master.database.db
