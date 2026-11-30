@@ -16,6 +16,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
 
 // findingWatchdog bounds every wait in these tests: it only turns a hang
@@ -370,14 +371,16 @@ func TestReviewFinding5HR6_OfflineListingWritesNothing(t *testing.T) {
 
 // A removal that ended leases and then could not finish says the leases
 // ended and the device is still shared, so the caller knows to retry; the
-// retry finishes the removal.
+// retry finishes the removal. One whose device config.json lost meanwhile
+// says the leases ended and the device is not found.
 func TestReviewFinding6HR2_FailedRemovalSaysTheLeasesEnded(t *testing.T) {
-	skipUnlessPermissionsBite(t)
 	for _, tc := range []struct {
 		name    string
+		gone    bool // config.json no longer lists the device
 		breakIt func(t *testing.T, env *hubEnv) (repair func())
 	}{
-		{"config.json's directory is read-only", func(t *testing.T, env *hubEnv) func() {
+		{"config.json's directory is read-only", false, func(t *testing.T, env *hubEnv) func() {
+			skipUnlessPermissionsBite(t)
 			dir := filepath.Dir(env.s.config.path)
 			if err := os.Chmod(dir, 0o500); err != nil {
 				t.Fatal(err)
@@ -386,7 +389,8 @@ func TestReviewFinding6HR2_FailedRemovalSaysTheLeasesEnded(t *testing.T) {
 			t.Cleanup(repair)
 			return repair
 		}},
-		{"the journal cannot be saved", func(t *testing.T, env *hubEnv) func() {
+		{"the journal cannot be saved", false, func(t *testing.T, env *hubEnv) func() {
+			skipUnlessPermissionsBite(t)
 			path := LeasesPath(env.s.cfg.Name)
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
@@ -400,17 +404,52 @@ func TestReviewFinding6HR2_FailedRemovalSaysTheLeasesEnded(t *testing.T) {
 				}
 			}
 		}},
+		{"config.json lost the device", true, func(t *testing.T, env *hubEnv) func() {
+			// The hub's snapshot still lists mock-1, as it would between
+			// a hand edit and the removal's own read of the file.
+			listed, err := netshape.LoadConfig(env.s.config.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := netshape.RemoveDevice(env.s.config.path, "mock-1"); err != nil {
+				t.Fatal(err)
+			}
+			setLoad := func(load func(string) (*netshape.Config, error)) {
+				env.s.config.mu.Lock()
+				env.s.config.load = load
+				env.s.config.mu.Unlock()
+			}
+			setLoad(func(string) (*netshape.Config, error) { return listed, nil })
+			return func() { setLoad(netshape.LoadConfig) }
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newHubEnv(t, daemon.Config{DeviceConfig: daemontest.DeviceConfig(t, "mock-1", "mock-2")})
 			env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", Holder: "Ada", TTLSec: 60})
 			env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", Holder: "Grace", StartAt: env.at(2 * time.Minute), TTLSec: 60})
 			repair := tc.breakIt(t, env)
+			status := 500
+			if tc.gone {
+				status = 404
+			}
 			var res daemon.Envelope
-			if err := json.Unmarshal(configRequest(t, env.local, "DELETE", "/mock-1?endLeases=true", "", 500), &res); err != nil || res.Error == nil {
+			if err := json.Unmarshal(configRequest(t, env.local, "DELETE", "/mock-1?endLeases=true", "", status), &res); err != nil || res.Error == nil {
 				t.Fatalf("%+v %v", res, err)
 			}
 			msg := res.Error.Message
+			if tc.gone {
+				if res.Error.Code != daemon.CodeDeviceNotFound || !strings.Contains(msg, "ended 2 lease(s) on mock-1, but config.json no longer lists it: ") {
+					t.Fatalf("error %s: %q", res.Error.Code, msg)
+				}
+				if len(env.s.leases.list()) != 0 {
+					t.Fatal("the removal kept a lease")
+				}
+				repair()
+				if _, err := env.s.config.snapshot(time.Now(), true); err != nil || env.s.shared("mock-1") {
+					t.Fatalf("mock-1 is still shared once config.json is reread: %v", err)
+				}
+				return
+			}
 			if res.Error.Code != daemon.CodeInternal || !strings.Contains(msg, "ended 2 lease(s) on mock-1, but the device is still shared: ") || !strings.HasSuffix(msg, "; retry the removal") {
 				t.Fatalf("error %s: %q", res.Error.Code, msg)
 			}

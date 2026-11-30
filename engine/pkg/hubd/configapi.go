@@ -286,6 +286,11 @@ func (s *Server) deleteConfigDevice(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			// config.json lost the device since the snapshot (a hand edit):
+			// it is no longer shared, and the leases ended above stay ended.
+			if n := len(rm.teardowns); n > 0 {
+				err = fmt.Errorf("ended %d lease(s) on %s, but config.json no longer lists it: %w", n, id, err)
+			}
 			daemon.WriteError(w, daemon.WrapErr(daemon.CodeDeviceNotFound, err))
 		} else {
 			daemon.WriteError(w, internal(err))
