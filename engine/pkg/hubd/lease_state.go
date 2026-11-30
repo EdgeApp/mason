@@ -141,46 +141,66 @@ func readLeaseBytes(path string) ([]byte, error) {
 	return data, nil
 }
 
-// readLeases upgrades the old schedule before archiving it. A v2 file
-// always wins, including when a crash left both names in the directory.
-func readLeases(path string) (leaseFile, error) {
-	var f leaseFile
+// parseLeases reads a journal without writing anything. A v2 file always
+// wins, including when a crash left both names in the directory; otherwise
+// the old schedule is upgraded in memory and legacy names its file, which
+// the caller archives once the v2 file it writes is on disk.
+func parseLeases(path string) (f leaseFile, legacy string, err error) {
 	data, err := readLeaseBytes(path)
 	if err != nil {
-		return f, err
+		return f, "", err
 	}
 	if data != nil {
 		if err := json.Unmarshal(data, &f); err != nil {
-			return f, &leaseFileCorrupt{path: path, err: err}
+			return f, "", &leaseFileCorrupt{path: path, err: err}
 		}
 		if f.Version != 2 {
-			return f, &leaseFileCorrupt{path: path, err: fmt.Errorf("unsupported leases version %d", f.Version)}
+			return f, "", &leaseFileCorrupt{path: path, err: fmt.Errorf("unsupported leases version %d", f.Version)}
 		}
-		return f, nil
+		return f, "", nil
 	}
-	legacy := filepath.Join(filepath.Dir(path), "scheduled-leases.json")
+	legacy = filepath.Join(filepath.Dir(path), "scheduled-leases.json")
 	data, err = readLeaseBytes(legacy)
 	if err != nil {
-		return f, err
+		return f, "", err
 	}
 	if data == nil {
-		return leaseFile{Version: 2}, nil
+		return leaseFile{Version: 2}, "", nil
 	}
 	var old struct {
 		Reservations []leaseRecord `json:"reservations"`
 	}
 	if err := json.Unmarshal(data, &old); err != nil {
-		return f, &leaseFileCorrupt{path: legacy, err: err}
+		return f, "", &leaseFileCorrupt{path: legacy, err: err}
 	}
 	f = leaseFile{Version: 2, Leases: old.Reservations}
 	for i := range f.Leases {
 		f.Leases[i].State = daemon.LeaseScheduled
 		f.Leases[i].Booted = false
 	}
+	return f, legacy, nil
+}
+
+// archiveLegacyLeases renames a migrated scheduled-leases.json out of the
+// way. Only call it once the v2 journal holding its reservations is on disk.
+func archiveLegacyLeases(legacy string) error {
+	if legacy == "" {
+		return nil
+	}
+	return os.Rename(legacy, legacy+".migrated")
+}
+
+// readLeases is the hub's read: parseLeases, then the migration's write and
+// the legacy file's archive.
+func readLeases(path string) (leaseFile, error) {
+	f, legacy, err := parseLeases(path)
+	if err != nil || legacy == "" {
+		return f, err
+	}
 	if err = writeLeases(path, f); err != nil {
 		return f, fmt.Errorf("migrate lease state: %w", err)
 	}
-	return f, os.Rename(legacy, legacy+".migrated")
+	return f, archiveLegacyLeases(legacy)
 }
 
 // quarantineLeases moves an unparseable journal to the first free name
