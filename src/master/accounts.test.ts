@@ -1460,6 +1460,16 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/session',
       'GET /api/v2/session',
       'DELETE /api/v2/session',
+      // mason login's start and poll (M3 of P2).
+      'POST /api/v2/cli/login',
+      'POST /api/v2/cli/login/token',
+    ]
+    // A signed-in person's routes, which every key is answered 401: the
+    // CLI sign-in's read, approve and deny (cliLogin.test.ts checks roles).
+    const personal = [
+      'GET /api/v2/cli/login/:code',
+      'POST /api/v2/cli/login/:code/approve',
+      'POST /api/v2/cli/login/:code/deny',
     ]
     const table: Record<string, Action> = {
       'GET /api/v2/settings/backup': 'settings.read',
@@ -1604,7 +1614,7 @@ describe('Master sign-in, setup, people and permissions', function () {
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(
       [...new Set(registered)].sort(),
-      [...open, ...Object.keys(table)].sort(),
+      [...open, ...personal, ...Object.keys(table)].sort(),
     )
     const keys = Object.fromEntries(
       roles.map((role) => [
@@ -1633,6 +1643,19 @@ describe('Master sign-in, setup, people and permissions', function () {
         )
         const allowed = roles.indexOf(role) >= roles.indexOf(policy[action])
         if ((reply.status === 403) === allowed)
+          failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
+      }
+    }
+    for (const route of personal) {
+      const [method, pathname] = route.split(' ') as [string, string]
+      for (const role of roles) {
+        const reply = await c.api(
+          method,
+          pathname.replace(':code', 'ABCD-EFGH'),
+          method === 'GET' ? undefined : {},
+          keys[role],
+        )
+        if (reply.status !== 401)
           failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
       }
     }
@@ -2219,6 +2242,25 @@ export async function one(ctx: Stage) { return 1 }
         path: '/api/queue?x=1',
       },
     )
+    // The CLI's version, for the master's gate (M3 of P2).
+    assert.equal(
+      asForwardRequest({
+        method: 'GET',
+        path: '/api/queue',
+        cliVersion: '1'.repeat(64),
+      }).cliVersion,
+      '1'.repeat(64),
+    )
+    for (const bad of ['1'.repeat(65), '1.2.3\r\nx: y', '1.2.3\n', 7])
+      assert.throws(
+        () =>
+          asForwardRequest({
+            method: 'GET',
+            path: '/api/queue',
+            cliVersion: bad,
+          }),
+        /Invalid cliVersion/,
+      )
     assert(isRunAction('POST', '/api/v2/runs'))
     assert(isRunAction('POST', '/api/v2/runs/abc/approve?x=1'))
     assert(isRunAction('POST', '/api/jobs/abc/cancel'))

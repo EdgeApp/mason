@@ -41,8 +41,13 @@ describe('The app’s routes', () => {
         '/apps/:appId/branches/:branchKey',
         '/devices',
         '/devices/complete/:token',
+        '/cli/login',
       ],
     )
+    // Approve sign-in is on both nodes (M3 of P2).
+    const cli = PAGE_ROUTES.find((route) => route.path === '/cli/login')!
+    assert.equal(cli.masterOnly, false)
+    assert.equal(cli.permission, undefined)
   })
 
   it('opens Install apps from `/` for a tester on either node, naming the platform in the address', async () => {

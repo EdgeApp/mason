@@ -19,8 +19,7 @@ import {
 import type { MasterDatabase } from './database.js'
 import {
   isAccountChange,
-  isRunAction,
-  isRunRead,
+  isHostSessionRequest,
   type Forwarder,
 } from './forward.js'
 import {
@@ -137,7 +136,8 @@ export function hostSessionActor(
 /**
  * Bearer API keys, master sessions (with the CSRF proof on any request
  * that changes something), and, on the API socket only, a host session's
- * account for the four run actions: accepted while the account is enabled
+ * account for the run reads and actions, its own record and a `mason
+ * login` approval: accepted while the account is enabled
  * and its permission version unchanged, audited as through the host.
  */
 export function authenticate(
@@ -166,12 +166,7 @@ export function authenticate(
     const asserted = forwarder?.asserted(req)
     if (asserted != null && database != null) {
       const actor = hostSessionActor(database, asserted)
-      if (
-        actor == null ||
-        (!isRunAction(req.method, req.originalUrl) &&
-          !isRunRead(req.method, req.originalUrl) &&
-          !isAccountChange(req.method, req.originalUrl))
-      ) {
+      if (actor == null || !isHostSessionRequest(req.method, req.originalUrl)) {
         res.status(403).json({ error: 'The host session is not allowed this' })
         return
       }

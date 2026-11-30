@@ -8,6 +8,7 @@ import {
   type PageSubject,
 } from '../node/webRoutes.js'
 import type { Role } from '../shared/permissions.js'
+import { masterReturn, masterSignIn } from '../shared/routes.js'
 import { MASTER_SESSION_COOKIE, sessionActor } from './auth.js'
 import type { Master } from './runtime.js'
 import { ProjectNotFound, type Project } from './projects.js'
@@ -49,7 +50,17 @@ function masterPageNode(master: Master): PageNode {
         // per browser session); a tester's home is Install apps, from the host.
         return role === 'tester' ? check('catalog', req, role) : 200
       case 'signIn':
-        return !master.configured() || role != null ? { redirect: '/' } : 200
+        if (!master.configured()) return { redirect: '/' }
+        // Signed in already: on to where sign-in would have gone.
+        return role == null
+          ? 200
+          : {
+              redirect: masterReturn(
+                typeof req.query.return === 'string'
+                  ? req.query.return
+                  : undefined,
+              ),
+            }
       case 'invite':
         // The web app reads the token from the fragment, then drops it.
         return master.configured() ? 200 : { redirect: '/' }
@@ -86,7 +97,8 @@ function masterPageNode(master: Master): PageNode {
   return {
     node: 'master',
     role: (req) => session(req)?.role,
-    signIn: () => (master.configured() ? '/sign-in' : '/'),
+    signIn: (req) =>
+      master.configured() ? masterSignIn(req.originalUrl) : '/',
     check,
   }
 }

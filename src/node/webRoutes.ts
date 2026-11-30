@@ -226,6 +226,8 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
     subject: 'catalog',
   },
   { path: '/devices', permission: 'devices.register', subject: 'devices' },
+  // `mason login`'s approval, for every signed-in viewer on either node.
+  { path: '/cli/login' },
 ]
 
 /** What a page answers: the shell with a status, or a redirect. */

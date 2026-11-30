@@ -10,9 +10,13 @@ import type { Stream } from '../link/link.js'
 import {
   clientAddress,
   isAccountChange,
+  isCliLoginAction,
+  isCliLoginAnonymous,
+  isCliLoginRead,
   isRunAction,
   isRunRead,
 } from '../master/forward.js'
+import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 
 const same = (a: string, b: string): boolean =>
@@ -84,10 +88,12 @@ async function relay(
 /**
  * Forwards `/api/jobs`, `/api/queue` and `/api/v2/…` to the master over its
  * link (`api.forward`). An API-key request carries its bearer token and the
- * master authenticates it; a signed-in host session may only make the run
- * actions — request, cancel, restart, approve — with its CSRF proof, and the
- * master is told its account and permission version. 503 while the master
- * is unreachable.
+ * master authenticates it; a signed-in host session may only read run logs
+ * and a pending `mason login`, and make the run actions — request, cancel,
+ * restart, approve —, change its own record, or approve or deny a `mason
+ * login`, with its CSRF proof, and the master is told its account and
+ * permission version. A `mason login` start and poll go with no caller.
+ * 503 while the master is unreachable.
  */
 export function forwardRoutes(host: HostRuntime): Router {
   const router = Router()
@@ -105,24 +111,32 @@ export function forwardRoutes(host: HostRuntime): Router {
         }
         const authorization = req.get('authorization')
         let account: { id: number; permissionVersion: number } | undefined
-        if (authorization == null) {
+        // A `mason login` start and poll go with no caller: the CLI has no key yet.
+        if (
+          authorization == null &&
+          !isCliLoginAnonymous(req.method, req.originalUrl)
+        ) {
           const context = sessionContext(req, host.accounts)
           if (context == null) {
             res.status(401).json({ error: 'Sign in or use an API key' })
             return
           }
-          if (isRunRead(req.method, req.originalUrl)) {
+          if (
+            isRunRead(req.method, req.originalUrl) ||
+            isCliLoginRead(req.method, req.originalUrl)
+          ) {
             account = {
               id: context.account.id,
               permissionVersion: context.session.permission_version,
             }
           } else if (
             !isRunAction(req.method, req.originalUrl) &&
-            !isAccountChange(req.method, req.originalUrl)
+            !isAccountChange(req.method, req.originalUrl) &&
+            !isCliLoginAction(req.method, req.originalUrl)
           ) {
             res.status(403).json({
               error:
-                'A host session may only read run logs, request, cancel, restart or approve runs, or change its own account',
+                'A host session may only read run logs, request, cancel, restart or approve runs, change its own account, or approve a mason login',
             })
             return
           }
@@ -165,6 +179,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           }
         }
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+        const cliVersion = req.get(CLI_VERSION_HEADER)
         const stream = link.openStream('api.forward', {
           method: req.method,
           path: req.originalUrl,
@@ -176,6 +191,8 @@ export function forwardRoutes(host: HostRuntime): Router {
           ...(account == null ? {} : { account }),
           // Who connected, for the master's audit of secret views and changes.
           address: clientAddress(req),
+          // The master's own gate judges the CLI too.
+          ...(cliVersion == null ? {} : { cliVersion }),
         })
         try {
           // A person's own record changed: the page that reloads after it

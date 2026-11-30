@@ -63,9 +63,10 @@ The examples use `$MASON` for the master's URL (such as
 
 ## 1. Authentication
 
-Every `/api/v2/` route except the node's description (`GET /api/v2/node`)
-and sign-in (`POST /api/v2/session/parameters`, `POST /api/v2/session` and
-`GET /api/v2/session`) needs a caller. The master takes, in this order:
+Every `/api/v2/` route except the node's description (`GET /api/v2/node`),
+sign-in (`POST /api/v2/session/parameters`, `POST /api/v2/session` and
+`GET /api/v2/session`) and the start and poll of a
+[CLI sign-in](#cli-sign-in) needs a caller. The master takes, in this order:
 
 1. an `Authorization: Bearer <key>` header: an API key;
 2. a request the host forwarded for one of its signed-in people, on the
@@ -199,18 +200,113 @@ the host's cache, while the master is away.
   master accepts it only while that account is enabled and its permission
   version is unchanged. It is audited as `host:<account id>`.
 
-  | Kind                        | Requests                                                                                                                     | CSRF proof                                                                       |
-  | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-  | Run reads (`isRunRead`)     | `GET /api/v2/runs/:id/logs`                                                                                                  | none                                                                             |
-  | Run actions (`isRunAction`) | `POST /api/jobs`, `POST /api/jobs/:id/cancel`, `POST /api/v2/runs`, `POST /api/v2/runs/:id/cancel`, `…/restart`, `…/approve` | the host session's token in `X-Mason-CSRF` or `csrf`, from the host's own origin |
+  | Kind                                     | Requests                                                                                                                     | CSRF proof                                                                       |
+  | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+  | Run reads (`isRunRead`)                  | `GET /api/v2/runs/:id/logs`                                                                                                  | none                                                                             |
+  | Run actions (`isRunAction`)              | `POST /api/jobs`, `POST /api/jobs/:id/cancel`, `POST /api/v2/runs`, `POST /api/v2/runs/:id/cancel`, `…/restart`, `…/approve` | the host session's token in `X-Mason-CSRF` or `csrf`, from the host's own origin |
+  | Own record (`isAccountChange`)           | `PUT /api/v2/people/:id`, the person's own                                                                                   | as for run actions                                                               |
+  | CLI sign-in reads (`isCliLoginRead`)     | `GET /api/v2/cli/login/:userCode`                                                                                            | none                                                                             |
+  | CLI sign-in actions (`isCliLoginAction`) | `POST /api/v2/cli/login/:userCode/approve`, `…/deny`                                                                         | as for run actions                                                               |
 
   Any other request from a host session answers 403.
+
+- A forwarded request with neither a key nor a host session is refused,
+  except the two [CLI sign-in](#cli-sign-in) requests made before the CLI
+  has a key: `POST /api/v2/cli/login` and `POST /api/v2/cli/login/token`.
+- The host forwards the client's address (the master's audit and the CLI
+  sign-in's per-address limit use it, never the host's own) and the CLI's
+  `X-Mason-Cli-Version`, which the master's [gate](#cli-versions) judges
+  too.
 
 - The host's `/live` is not a forwarded request: the host relays it over its
   link (see [Live updates](#live-updates)).
 - The master's own session cookie is never accepted on a forwarded request,
   and sign-in and setup refuse forwarded requests (403 `Sign in on the
 master itself`).
+
+### CLI sign-in
+
+`mason login <origin>` signs the CLI in with a device code, against the
+master or a host, and stores the key it gets. The CLI starts the sign-in and
+polls with no caller; a person signed in on that node opens the page the CLI
+prints, `/cli/login?code=<userCode>`, compares the code and approves it.
+Approving makes a personal key: its creator is the approver, its role the
+approver's current role, with no scopes and no expiry, named
+`mason CLI: <client>`. It then acts as any key its creator made: no higher
+than the creator's role now, and nothing once they are disabled. Sign-ins
+are kept in memory for ten minutes, and one approved or denied at least 30
+seconds more, for the CLI's next poll; a master restart ends them.
+
+| Method and path                            | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Who                                   |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `POST /api/v2/cli/login`                   | Starts a sign-in: `{ client }`, the CLI's `<user>@<hostname>`, 1 to 109 characters (else 400). At most 10 a minute per client address (an IPv6 address's /64), else 429. At most 1000 sign-ins are kept: past that, a start drops the oldest denied one, else the oldest pending one; an approved one, whose key is made but not yet handed over, only when all 1000 are approved. Through a host, 409 while neither the host's nor the master's origin is set: there is no page to name. | none                                  |
+| `POST /api/v2/cli/login/token`             | Polls: `{ deviceCode }`. 200 `{ token, key: { id, name, role }, account }` once, after the approval (`account` is the approver's username, else name); else 400 with an `error` below.                                                                                                                                                                                                                                                                                                    | none                                  |
+| `GET /api/v2/cli/login/:userCode`          | `{ client, address, createdAt, expiresAt, canApprove }`. 404 once the sign-in is no longer waiting (approved, denied or expired), or for an unknown code.                                                                                                                                                                                                                                                                                                                                 | a signed-in person, not a key         |
+| `POST /api/v2/cli/login/:userCode/approve` | Makes the key: `{ approved: true, key: { id, name, role } }`. 404 for an expired or used code.                                                                                                                                                                                                                                                                                                                                                                                            | a signed-in person with `keys.create` |
+| `POST /api/v2/cli/login/:userCode/deny`    | Ends the sign-in: `{ denied: true }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                     | a signed-in person                    |
+
+The start answers:
+
+```ts
+import type { CliLoginStart } from '@mason/api'
+
+export const started: CliLoginStart = {
+  deviceCode: '3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  userCode: 'WDJB-MJHT',
+  verificationUri: 'https://builds.example.test/cli/login',
+  verificationUriComplete:
+    'https://builds.example.test/cli/login?code=WDJB-MJHT',
+  expiresIn: 600,
+  interval: 5,
+}
+```
+
+- `deviceCode` is 32 random bytes in base64url; `userCode` is `XXXX-XXXX`
+  from an alphabet with no 0, O, 1 or I.
+- `verificationUri` is `<origin>/cli/login`: for a sign-in started through
+  the host, the `host` setting's origin; otherwise, and through a host whose
+  `host` setting is unset, the `master` setting's, else the request's own.
+- The poll's `error` is `authorization_pending` before the approval,
+  `slow_down` when polled again within `interval` seconds (the CLI then adds
+  5 seconds), `access_denied` once denied, and `expired_token` past ten
+  minutes, after the token was handed over, or for an unknown code.
+- The read, approve and deny are a person's: an API key is answered 401.
+- Approve and deny pass a session's CSRF check: on the master a
+  [browser session's](#browser-sessions), on a host a
+  [host session's](#requests-through-the-host). The read needs none.
+- A role without `keys.create` (a tester) may not approve: `canApprove` is
+  `false`, and approve answers 403 `Your role (tester) cannot make API keys;
+  ask a developer or an administrator to approve this sign-in`, leaving the
+  sign-in pending for someone who may. It may still deny.
+- The approval is audited as `cli.login`, with the key's id, the client and
+  the address as JSON; making the key is also audited as `key.create`.
+
+### CLI versions
+
+The `mason` CLI sends its version as `X-Mason-Cli-Version` on every request.
+Minor versions interoperate for one release in each direction: a node of
+`<major>.<minor>.<patch>` accepts CLIs of its major from `<major>.<minor − 1>.0`
+on (`<major>.0.0` at minor 0), and names that version as `cli.oldest` in
+[`GET /api/v2/node`](#node).
+
+On the master and the host, an `/api/` request other than `GET /api/v2/node`
+with that header answers 426 when the version is not semver (or longer than
+64 characters), is of another major, or is older than the oldest, comparing
+`x.y.z` only:
+
+```json
+{
+  "error": "This mason CLI (2.0.4) is older than the oldest master 2.2.1 accepts (2.1.0). Run `mason update`.",
+  "oldest": "2.1.0",
+  "version": "2.2.1"
+}
+```
+
+For another major the error reads ``This mason CLI (1.9.0) speaks Mason 1;
+this master runs 2.2.1. Run `mason update`.`` A request without the header (a
+browser, curl, an older client) is not a CLI's, and is unchanged. The host
+forwards the header with the request, so the master's own rule also judges
+what the host passed.
 
 ### Roles and permissions
 
@@ -275,6 +371,7 @@ in:
 | `state`         | `ok`; on a host, `waitingForMaster` before its first sync, and `maintenance` once it has not reached its master for longer than its offline grace window.                                                                                                                         |
 | `testEndpoints` | Whether the node runs with `--test-endpoints`.                                                                                                                                                                                                                                    |
 | `release`       | `{ repository, version }`: the GitHub repository and version of the release the node runs, when it comes from one.                                                                                                                                                                |
+| `cli`           | `{ oldest }`: the oldest `mason` CLI the node accepts (see [CLI versions](#cli-versions)). A node before this field names none.                                                                                                                                                   |
 
 The host answers it in every state, also while it waits for its master and
 in maintenance, when its other pages answer 503.
@@ -292,6 +389,7 @@ export const host: NodeInfo = {
   state: 'ok',
   testEndpoints: false,
   release: { repository: 'EdgeApp/mason', version: '1.0.0' },
+  cli: { oldest: '1.0.0' },
 }
 ```
 

@@ -6,6 +6,7 @@ import type { Request } from 'express'
 import { privateDirectory } from '../config.js'
 import type { Stream } from '../link/link.js'
 import { controlSocketPath } from '../node/control.js'
+import { CLI_VERSION_HEADER, CLI_VERSION_MAX } from '../shared/cliVersion.js'
 
 /** Header carrying the forwarder's per-process secret on the API socket. */
 const INTERNAL = 'x-mason-internal'
@@ -42,6 +43,8 @@ export interface ForwardRequest {
   account?: { id: number; permissionVersion: number }
   /** The address the host's client connected from, for the master's audit. */
   address?: string
+  /** The `mason` CLI version the client sent, which the master's gate judges too. */
+  cliVersion?: string
 }
 
 export function asForwardRequest(value: unknown): ForwardRequest {
@@ -82,6 +85,7 @@ export function asForwardRequest(value: unknown): ForwardRequest {
   const authorization = text('authorization', 512)
   const contentType = text('contentType', 200)
   const address = text('address', 100)
+  const cliVersion = text('cliVersion', CLI_VERSION_MAX)
   return {
     method,
     path: target,
@@ -89,6 +93,7 @@ export function asForwardRequest(value: unknown): ForwardRequest {
     ...(contentType == null ? {} : { contentType }),
     ...(body == null ? {} : { body }),
     ...(address == null ? {} : { address }),
+    ...(cliVersion == null ? {} : { cliVersion }),
     ...(account == null
       ? {}
       : {
@@ -123,6 +128,53 @@ export function isAccountChange(method: string, target: string): boolean {
 export function isRunRead(method: string, target: string): boolean {
   const pathname = target.split('?')[0]!
   return method === 'GET' && RUN_READS.some((rule) => rule.test(pathname))
+}
+
+/** A pending `mason login` a host session reads, which needs no request proof. */
+const CLI_LOGIN_READS = [/^\/api\/v2\/cli\/login\/[^/]+$/]
+/** A host session approving or denying a `mason login`, with its proof. */
+const CLI_LOGIN_ACTIONS = [/^\/api\/v2\/cli\/login\/[^/]+\/(approve|deny)$/]
+/** The two `mason login` requests the host forwards with neither a key nor a session. */
+const CLI_LOGIN_ANONYMOUS = [
+  /^\/api\/v2\/cli\/login$/,
+  /^\/api\/v2\/cli\/login\/token$/,
+]
+
+/** Whether a host session may make this read of a pending `mason login`. */
+export function isCliLoginRead(method: string, target: string): boolean {
+  const pathname = target.split('?')[0]!
+  return (
+    method === 'GET' &&
+    pathname !== '/api/v2/cli/login/token' &&
+    CLI_LOGIN_READS.some((rule) => rule.test(pathname))
+  )
+}
+
+/** Whether a host session may approve or deny this `mason login`. */
+export function isCliLoginAction(method: string, target: string): boolean {
+  const pathname = target.split('?')[0]!
+  return (
+    method === 'POST' && CLI_LOGIN_ACTIONS.some((rule) => rule.test(pathname))
+  )
+}
+
+/** Whether this is a `mason login` start or poll, which the host forwards with no caller. */
+export function isCliLoginAnonymous(method: string, target: string): boolean {
+  const pathname = target.split('?')[0]!
+  return (
+    method === 'POST' && CLI_LOGIN_ANONYMOUS.some((rule) => rule.test(pathname))
+  )
+}
+
+/** Whether a host session may make this request at all. */
+export function isHostSessionRequest(method: string, target: string): boolean {
+  return (
+    isRunAction(method, target) ||
+    isRunRead(method, target) ||
+    isAccountChange(method, target) ||
+    isCliLoginRead(method, target) ||
+    isCliLoginAction(method, target)
+  )
 }
 
 /**
@@ -203,12 +255,19 @@ export class Forwarder {
       const request = asForwardRequest(value)
       if (
         request.account != null &&
-        !isRunAction(request.method, request.path) &&
-        !isRunRead(request.method, request.path) &&
-        !isAccountChange(request.method, request.path)
+        !isHostSessionRequest(request.method, request.path)
       )
         throw new Error(
-          'A host session may only request, cancel, restart or approve runs, or change its own account',
+          'A host session may only request, cancel, restart or approve runs, change its own account, or approve a mason login',
+        )
+      // Only a `mason login` start and poll come with no caller at all.
+      if (
+        request.account == null &&
+        request.authorization == null &&
+        !isCliLoginAnonymous(request.method, request.path)
+      )
+        throw new Error(
+          'A forwarded request needs an API key or a host session',
         )
       const body =
         request.body == null ? undefined : Buffer.from(request.body, 'base64')
@@ -221,6 +280,8 @@ export class Forwarder {
         headers['content-type'] = request.contentType
       if (body != null) headers['content-length'] = String(body.length)
       if (request.address != null) headers[FORWARDED_FOR] = request.address
+      if (request.cliVersion != null)
+        headers[CLI_VERSION_HEADER.toLowerCase()] = request.cliVersion
       if (request.account != null) {
         headers[INTERNAL] = this.secret
         headers[ACCOUNT] = String(request.account.id)
