@@ -205,7 +205,14 @@ func HolderName(h string) string {
 // [a-z0-9-]{1,32}.
 func DefaultHubName() string {
 	h, _ := os.Hostname()
-	h, _, _ = strings.Cut(strings.ToLower(h), ".")
+	return HubNameOf(h)
+}
+
+// HubNameOf is host's hub name: its first label, lowercased, with every
+// other character but a-z, 0-9 and - as -, trimmed of -, at most 32
+// bytes; "hub" when nothing is left.
+func HubNameOf(host string) string {
+	h, _, _ := strings.Cut(strings.ToLower(host), ".")
 	var b strings.Builder
 	for _, c := range h {
 		switch {

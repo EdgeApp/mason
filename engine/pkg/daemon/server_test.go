@@ -435,7 +435,7 @@ func TestServer_APIVersionAndToken(t *testing.T) {
 	t.Setenv(EnvHome, t.TempDir())
 	var n int32
 	s := New(Config{Name: "tok", Token: "secret", ReportsDir: t.TempDir()}, testDeps(&n, 0))
-	hs := httptest.NewServer(s.routes(true))
+	hs := httptest.NewServer(s.routes(listenTCP))
 	defer hs.Close()
 
 	if _, err := NewHTTPClient(hs.URL, "", nil).Status(context.Background()); codeOf(t, err) != CodeUsage {

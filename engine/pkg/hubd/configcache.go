@@ -193,7 +193,7 @@ func (s *Server) publishConfigChange(old, current *netshape.Config, devices []da
 }
 
 func (s *Server) publishConfigTransition(d daemon.DeviceInfo, old, current *netshape.Config) {
-	was, now := publiclyShared(old, d), publiclyShared(current, d)
+	was, now := publiclyShared(old, d, s.cfg.ShareLocal), publiclyShared(current, d, s.cfg.ShareLocal)
 	ev := daemon.Event{Device: d.ID}
 	switch {
 	case was && !now:
@@ -208,6 +208,9 @@ func (s *Server) publishConfigTransition(d daemon.DeviceInfo, old, current *nets
 	s.Events().Publish(ev)
 }
 
-func publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo) bool {
-	return !daemon.IsComputer(d) && (d.Provider != "" || slices.ContainsFunc(cfg.Shared, func(id string) bool { return daemon.ConfigNames(id, d) }))
+// publiclyShared reports whether remote callers see d: a cloud device, one
+// config.json shares, or, with shareLocal (mason-engine serve
+// --share-local), any device; never the computer device.
+func publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo, shareLocal bool) bool {
+	return !daemon.IsComputer(d) && (d.Provider != "" || shareLocal || slices.ContainsFunc(cfg.Shared, func(id string) bool { return daemon.ConfigNames(id, d) }))
 }
