@@ -266,9 +266,17 @@ func (s *Server) deleteConfigDevice(w http.ResponseWriter, r *http.Request) {
 	for _, teardown := range rm.teardowns {
 		teardown()
 	}
+	// The leases ended above stay ended. A failure from here on leaves the
+	// device shared, and the caller is told both, so a retry finishes it.
+	internal := func(err error) *daemon.Error {
+		if n := len(rm.teardowns); n > 0 {
+			err = fmt.Errorf("ended %d lease(s) on %s, but the device is still shared: %w; retry the removal", n, id, err)
+		}
+		return daemon.WrapErr(daemon.CodeInternal, err)
+	}
 	// A previously interrupted cancellation may still need its disk flush.
 	if err := s.saveLeases(); err != nil {
-		daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
+		daemon.WriteError(w, internal(err))
 		return
 	}
 	_, err = s.config.edit(func() error {
@@ -277,11 +285,11 @@ func (s *Server) deleteConfigDevice(w http.ResponseWriter, r *http.Request) {
 		s.publishConfigChange(old, current, rm.devices)
 	})
 	if err != nil {
-		code := daemon.CodeInternal
 		if errors.Is(err, os.ErrNotExist) {
-			code = daemon.CodeDeviceNotFound
+			daemon.WriteError(w, daemon.WrapErr(daemon.CodeDeviceNotFound, err))
+		} else {
+			daemon.WriteError(w, internal(err))
 		}
-		daemon.WriteError(w, daemon.WrapErr(code, err))
 		return
 	}
 	daemon.WriteJSON(w, http.StatusOK, daemon.Envelope{OK: true})

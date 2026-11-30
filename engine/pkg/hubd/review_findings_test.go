@@ -6,6 +6,7 @@ package hubd
 // against that code to show which findings it fixes.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
@@ -283,5 +285,143 @@ func TestReviewFinding5HR2_QuarantineKeepsStaleLegacyReservationsOut(t *testing.
 	}
 	if _, err := os.Stat(path + ".bad.1"); err == nil {
 		t.Fatal("the second start quarantined again")
+	}
+}
+
+// Listing devices on a stopped hub reads the journal and writes nothing:
+// neither leases.json nor the legacy schedule it would migrate changes. An
+// offline removal that does write leases.json archives the legacy file
+// after that write, never before.
+func TestReviewFinding5HR6_OfflineListingWritesNothing(t *testing.T) {
+	setup := func(t *testing.T) (config, path, legacy string, data []byte) {
+		t.Helper()
+		t.Setenv(daemon.EnvHome, t.TempDir())
+		config = daemontest.DeviceConfig(t, "mock-1", "mock-2")
+		path = LeasesPath("hub")
+		legacy = filepath.Join(filepath.Dir(path), "scheduled-leases.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+		data = []byte(`{"reservations":[{"id":"r1","device":"mock-1","holder":"Grace","startsAt":"` + at(time.Hour) + `","expiresAt":"` + at(2*time.Hour) + `"}]}`)
+		if err := os.WriteFile(legacy, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return config, path, legacy, data
+	}
+	t.Run("a listing leaves both files as they were", func(t *testing.T) {
+		config, path, legacy, data := setup(t)
+		f, err := OpenOfflineConfig(config, daemon.Deps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := f.Listing().Devices
+		if len(rows) != 2 || rows[0].ID != "mock-1" || len(rows[0].Reservations) != 1 || rows[0].Reservations[0].Holder != "Grace" {
+			t.Fatalf("listing %+v", rows)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("a listing wrote %s: %v", path, err)
+		}
+		if got, err := os.ReadFile(legacy); err != nil || string(got) != string(data) {
+			t.Fatalf("a listing moved or changed %s: %v", legacy, err)
+		}
+		if _, err := os.Lstat(legacy + ".migrated"); !os.IsNotExist(err) {
+			t.Fatalf("a listing archived the legacy file: %v", err)
+		}
+	})
+	t.Run("a removal that writes the journal archives the legacy file", func(t *testing.T) {
+		config, path, legacy, data := setup(t)
+		f, err := OpenOfflineConfig(config, daemon.Deps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove("mock-1", true); err != nil {
+			t.Fatal(err)
+		}
+		disk, err := readLeases(path)
+		if err != nil || disk.Version != 2 || len(disk.Leases) != 0 {
+			t.Fatalf("journal %+v %v", disk, err)
+		}
+		if _, err := os.Lstat(legacy); !os.IsNotExist(err) {
+			t.Fatalf("legacy file left behind: %v", err)
+		}
+		if got, err := os.ReadFile(legacy + ".migrated"); err != nil || string(got) != string(data) {
+			t.Fatalf("legacy file not archived: %v", err)
+		}
+	})
+	t.Run("a removal that writes nothing leaves the legacy file", func(t *testing.T) {
+		config, path, legacy, data := setup(t)
+		f, err := OpenOfflineConfig(config, daemon.Deps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove("mock-2", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("a removal with no lease to end wrote %s: %v", path, err)
+		}
+		if got, err := os.ReadFile(legacy); err != nil || string(got) != string(data) {
+			t.Fatalf("legacy file moved: %v", err)
+		}
+	})
+}
+
+// A removal that ended leases and then could not finish says the leases
+// ended and the device is still shared, so the caller knows to retry; the
+// retry finishes the removal.
+func TestReviewFinding6HR2_FailedRemovalSaysTheLeasesEnded(t *testing.T) {
+	skipUnlessPermissionsBite(t)
+	for _, tc := range []struct {
+		name    string
+		breakIt func(t *testing.T, env *hubEnv) (repair func())
+	}{
+		{"config.json's directory is read-only", func(t *testing.T, env *hubEnv) func() {
+			dir := filepath.Dir(env.s.config.path)
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			repair := func() { _ = os.Chmod(dir, 0o700) }
+			t.Cleanup(repair)
+			return repair
+		}},
+		{"the journal cannot be saved", func(t *testing.T, env *hubEnv) func() {
+			path := LeasesPath(env.s.cfg.Name)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHubEnv(t, daemon.Config{DeviceConfig: daemontest.DeviceConfig(t, "mock-1", "mock-2")})
+			env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", Holder: "Ada", TTLSec: 60})
+			env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", Holder: "Grace", StartAt: env.at(2 * time.Minute), TTLSec: 60})
+			repair := tc.breakIt(t, env)
+			var res daemon.Envelope
+			if err := json.Unmarshal(configRequest(t, env.local, "DELETE", "/mock-1?endLeases=true", "", 500), &res); err != nil || res.Error == nil {
+				t.Fatalf("%+v %v", res, err)
+			}
+			msg := res.Error.Message
+			if res.Error.Code != daemon.CodeInternal || !strings.Contains(msg, "ended 2 lease(s) on mock-1, but the device is still shared: ") || !strings.HasSuffix(msg, "; retry the removal") {
+				t.Fatalf("error %s: %q", res.Error.Code, msg)
+			}
+			if !env.s.shared("mock-1") || len(env.s.leases.list()) != 0 {
+				t.Fatal("the failed removal unshared the device or kept a lease")
+			}
+			repair()
+			configRequest(t, env.local, "DELETE", "/mock-1", "", 200)
+			if env.s.shared("mock-1") {
+				t.Fatal("the retry did not finish the removal")
+			}
+		})
 	}
 }

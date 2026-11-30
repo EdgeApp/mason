@@ -189,11 +189,21 @@ func sameExistingFile(a, b string) bool {
 	return err == nil && os.SameFile(left, right)
 }
 
+// LocalConfigID is the config.json id a device id names on hub. An id is
+// qualified at its last @, as the mesh splits ids, so a local id may itself
+// contain @; an @ at either end is part of the id. A qualified id must name
+// hub.
 func LocalConfigID(raw, hub string) (string, *Error) {
-	id, suffix, qualified := strings.Cut(raw, "@")
+	id, suffix, qualified := raw, "", false
+	if i := strings.LastIndexByte(raw, '@'); i > 0 && i < len(raw)-1 {
+		id, suffix, qualified = raw[:i], strings.TrimSpace(raw[i+1:]), true
+	}
 	id = strings.TrimSpace(id)
-	if id == "" || (qualified && !strings.EqualFold(suffix, hub)) {
+	if id == "" {
 		return "", Errorf(CodeUsage, "device %q must name a local device on hub %s", raw, hub)
+	}
+	if qualified && !strings.EqualFold(suffix, hub) {
+		return "", Errorf(CodeUsage, "device %q names hub %s; it must name a local device on hub %s", raw, suffix, hub)
 	}
 	return id, nil
 }
