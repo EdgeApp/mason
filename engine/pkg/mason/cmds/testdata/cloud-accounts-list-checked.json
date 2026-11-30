@@ -1,0 +1,171 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "list"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.accounts.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": "golden-new",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true
+      },
+      {
+        "id": "golden-do",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "digitalocean": {
+            "email": "ops@example.com",
+            "dropletLimit": 25,
+            "status": "active"
+          }
+        }
+      },
+      {
+        "id": "nomac-golden",
+        "name": "Golden",
+        "provider": "nomac",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "nomac": {
+            "credit": 12.345,
+            "spendableSeconds": 3600,
+            "concurrency": 2,
+            "spendingBlocked": false
+          }
+        }
+      },
+      {
+        "id": "golden-refused",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "check": {
+          "state": "refused",
+          "checkedAt": 1796000000000,
+          "message": "The provider refused the key"
+        }
+      },
+      {
+        "id": "golden-timeout",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "check": {
+          "state": "timeout",
+          "checkedAt": 1796000000000
+        }
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/cloud/accounts",
+      "status": 200,
+      "answer": [
+        {
+          "id": "golden-new",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true
+        },
+        {
+          "id": "golden-do",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "check": {
+            "state": "ok",
+            "checkedAt": 1796000000000,
+            "digitalocean": {
+              "email": "ops@example.com",
+              "dropletLimit": 25,
+              "status": "active"
+            }
+          }
+        },
+        {
+          "id": "nomac-golden",
+          "name": "Golden",
+          "provider": "nomac",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "check": {
+            "state": "ok",
+            "checkedAt": 1796000000000,
+            "nomac": {
+              "credit": 12.345,
+              "spendableSeconds": 3600,
+              "concurrency": 2,
+              "spendingBlocked": false
+            }
+          }
+        },
+        {
+          "id": "golden-refused",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "check": {
+            "state": "refused",
+            "checkedAt": 1796000000000,
+            "message": "The provider refused the key"
+          }
+        },
+        {
+          "id": "golden-timeout",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "check": {
+            "state": "timeout",
+            "checkedAt": 1796000000000
+          }
+        }
+      ]
+    }
+  ]
+}

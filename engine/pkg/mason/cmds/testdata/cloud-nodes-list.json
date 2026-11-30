@@ -1,0 +1,22 @@
+{
+  "argv": [
+    "cloud",
+    "nodes",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "cloud.nodes.list",
+      "args": {}
+    },
+    "result": []
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/cloud/nodes",
+      "status": 200,
+      "answer": []
+    }
+  ]
+}

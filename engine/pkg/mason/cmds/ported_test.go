@@ -29,6 +29,8 @@ type goldenCase struct {
 	APIArgv  []string          `json:"apiArgv"`
 	Files    map[string]string `json:"files"`
 	APIFiles map[string]string `json:"apiFiles"`
+	Stdin    string            `json:"stdin"`
+	Exit     int               `json:"exit"`
 	Control  struct {
 		Request json.RawMessage `json:"request"`
 		Result  json.RawMessage `json:"result"`
@@ -204,7 +206,16 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 	}
 	for _, want := range []string{"runs-list", "runs-list-json", "runs-list-project", "runs-list-workflow", "runs-list-branch",
 		"runs-list-status", "runs-list-all", "runs-cleanup", "keys-list", "keys-list-json", "keys-create", "keys-revoke",
-		"projects-list", "projects-list-json", "projects-get", "projects-set", "projects-remove"} {
+		"projects-list", "projects-list-json", "projects-get", "projects-set", "projects-remove",
+		"nodes-list", "nodes-list-json", "nodes-list-none", "nodes-add", "nodes-set", "nodes-set-json", "nodes-remove",
+		"settings-get", "settings-get-backup", "settings-set", "people-list", "people-add", "people-set", "people-remove",
+		"groups-list", "groups-add", "groups-set", "groups-remove",
+		"cloud-accounts-list", "cloud-accounts-list-json", "cloud-accounts-list-checked", "cloud-accounts-add", "cloud-accounts-remove",
+		"cloud-accounts-check-digitalocean", "cloud-accounts-check-nomac", "cloud-accounts-check-refused",
+		"cloud-hosts-list", "cloud-hosts-list-json", "cloud-hosts-list-made", "cloud-hosts-add", "cloud-hosts-reconcile",
+		"cloud-hosts-reconcile-error", "cloud-hosts-remove",
+		"cloud-nodes-list", "cloud-nodes-list-json", "cloud-nodes-list-made", "cloud-nodes-add", "cloud-nodes-reconcile",
+		"cloud-nodes-reconcile-error", "cloud-nodes-remove"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no recorded case %s", want)
 		}
@@ -237,9 +248,9 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 			}
 			ctl := newFakeControl(t, fmt.Sprintf(`{"ok":true,"result":%s}`, result))
 			inDir(t, c.Files, func(dir string) {
-				out, err := runCmd(env, append(slices.Clone(c.Argv), "--data", ctl.dir)...)
-				if err != nil || out != string(golden) {
-					t.Errorf("control: %q, %v\nwant %q", out, err, golden)
+				out, err := runCmdIn(env, c.Stdin, append(slices.Clone(c.Argv), "--data", ctl.dir)...)
+				if exitCode(err) != c.Exit || out != string(golden) {
+					t.Errorf("control: %q, %v\nwant %q, exit %d", out, err, golden, c.Exit)
 				}
 				reqs := ctl.requests()
 				if len(reqs) != 1 || !jsonEqual(t, []byte(reqs[0]), c.Control.Request) {
@@ -262,9 +273,9 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 			}
 			api := newFakeAPI(t, c.API)
 			inDir(t, files, func(dir string) {
-				out, err := runCmd(append(env, "MASON_API_KEY=test-key"), append(slices.Clone(argv), "--url", api.URL, "--pin", api.pin)...)
-				if err != nil || out != string(apiGolden) {
-					t.Errorf("https: %q, %v\nwant %q", out, err, apiGolden)
+				out, err := runCmdIn(append(env, "MASON_API_KEY=test-key"), c.Stdin, append(slices.Clone(argv), "--url", api.URL, "--pin", api.pin)...)
+				if exitCode(err) != c.Exit || out != string(apiGolden) {
+					t.Errorf("https: %q, %v\nwant %q, exit %d", out, err, apiGolden, c.Exit)
 				}
 				checkOut(t, dir, argv, c.API[len(c.API)-1].Answer)
 			})
@@ -547,3 +558,39 @@ func TestPrintHelpers(t *testing.T) {
 }
 
 func errorsAs(err error, target any) bool { return errors.As(err, target) }
+
+// Over HTTPS the backup area and the node list carry what the web app
+// shows; each command prints only what the control socket answers, in the
+// order the node wrote it.
+func TestHTTPSAnswersPrintTheControlShape(t *testing.T) {
+	var out bytes.Buffer
+	view := raw(`{"repository":"git@h:o/r.git","branch":"main","configured":true,"backedUp":true,` +
+		`"lastSuccess":{"at":1,"commit":"c","kind":"daily"},"nextAt":2,"lastFailure":{"at":0,"error":"x"},` +
+		`"lastUnchanged":{"at":1,"commit":"c"},"auth":"deployKey","backupKey":"k","keyConfirmed":false,"debounceSeconds":120}`)
+	if err := printSetting(Env{Stdout: &out}, "backup", view); err != nil {
+		t.Fatal(err)
+	}
+	if want := "{\n  \"repository\": \"git@h:o/r.git\",\n  \"branch\": \"main\",\n  \"auth\": \"deployKey\",\n  \"debounceSeconds\": 120\n}\n"; out.String() != want {
+		t.Errorf("backup: %q", out.String())
+	}
+	out.Reset()
+	if err := printSetting(Env{Stdout: &out}, "host", raw(`{"configured":1}`)); err != nil || out.String() != "{\n  \"configured\": 1\n}\n" {
+		t.Errorf("host: %q, %v", out.String(), err)
+	}
+	nodes := raw(`[{"id":1,"name":"a<&>é","status":"idle","checklist":[],"connected":true,"inventory":{"os":"macos"},"stage":"r s"},{"id":2}]`)
+	got, err := keepEach(nodes, func(k string) bool { return slices.Contains(nodeRecordKeys, k) })
+	if err != nil || string(got) != `[{"id":1,"name":"a<&>é","connected":true},{"id":2}]` {
+		t.Errorf("nodes: %s, %v", got, err)
+	}
+	for _, notObject := range []string{`null`, `[]`, `"x"`, `3`} {
+		if got, err := keepEach(raw(notObject), func(string) bool { return false }); err != nil || string(got) != notObject {
+			t.Errorf("keepEach(%s) = %s, %v", notObject, got, err)
+		}
+		if got, err := keepKeys(raw(notObject), func(string) bool { return false }); err != nil || string(got) != notObject {
+			t.Errorf("keepKeys(%s) = %s, %v", notObject, got, err)
+		}
+	}
+	if _, err := keepKeys(raw(`{"a":`), func(string) bool { return true }); err == nil {
+		t.Error("keepKeys took a truncated object")
+	}
+}

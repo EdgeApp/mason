@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "cloud",
+    "nodes",
+    "remove",
+    "golden"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.nodes.remove",
+      "args": {
+        "name": "golden"
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/cloud/nodes/golden",
+      "body": {
+        "confirm": "golden"
+      },
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

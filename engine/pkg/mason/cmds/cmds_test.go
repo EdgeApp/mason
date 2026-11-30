@@ -23,9 +23,12 @@ import (
 )
 
 // runCmd runs one mason command line through the remote commands, with env.
-func runCmd(env []string, argv ...string) (string, error) {
+func runCmd(env []string, argv ...string) (string, error) { return runCmdIn(env, "", argv...) }
+
+// runCmdIn is runCmd with stdin.
+func runCmdIn(env []string, stdin string, argv ...string) (string, error) {
 	var out, errOut bytes.Buffer
-	app := &cli.App{Name: "mason", Commands: Commands("1.2.2"), Writer: &out, ErrWriter: &errOut, ExitErrHandler: func(*cli.Context, error) {}}
+	app := &cli.App{Name: "mason", Commands: Commands("1.2.2"), Reader: strings.NewReader(stdin), Writer: &out, ErrWriter: &errOut, ExitErrHandler: func(*cli.Context, error) {}}
 	SetEnv(app, env)
 	err := app.Run(append([]string{"mason"}, argv...))
 	return out.String(), err

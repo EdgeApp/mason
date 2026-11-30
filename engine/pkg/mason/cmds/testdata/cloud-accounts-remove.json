@@ -1,0 +1,31 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "remove",
+    "golden-c"
+  ],
+  "apiArgv": [
+    "cloud",
+    "accounts",
+    "remove",
+    "golden-a"
+  ],
+  "control": {
+    "request": {
+      "command": "cloud.accounts.remove",
+      "args": {
+        "id": "golden-c"
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/cloud/accounts/golden-a",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

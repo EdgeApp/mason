@@ -1,0 +1,2 @@
+golden  running  sfo3 s-2vcpu-4gb  203.0.113.7
+golden-broken  error  sfo3 s-2vcpu-4gb  -  The droplet did not start
