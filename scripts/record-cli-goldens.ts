@@ -9,13 +9,17 @@
 //
 // Run it once against a scratch master with a paired host and one
 // succeeded run, after `npm run build` (it imports lib/node/pinnedFetch.js).
+// --cli names a lib/cli.js that still has the commands: masond keeps only
+// the service lifecycle, so it is a build of the branch the Go CLI was
+// ported from (paul/masonHubJ1), not this one's.
 // It changes the master: it makes and revokes keys, makes and removes two
 // projects, applies run retention, adds and removes cloud accounts, people
 // and groups, labels the master's own worker and saves the host setting as
 // it is. Tokens are replaced by a fixed fake of the same shape, and the
 // recording computer's name by "worker", before anything is written.
 // --only records just the cases whose names start with one of the groups
-// (runs, keys, projects, builds, nodes, settings, people, groups, cloud).
+// (runs, keys, projects, builds, nodes, settings, people, groups, cloud,
+// releases, apple, cluster, recover, host, backup).
 //
 // The answers no scratch master can give (a cloud provider's check, a
 // cloud host made, reconciled or destroyed, a node paired or removed) are
@@ -864,6 +868,205 @@ if (wanted('cloud')) {
       },
     })
   }
+}
+
+// The operator commands (M7) run only over a control socket: no HTTPS
+// exchanges. A scratch master has no stored release, Apple ID, quarantined
+// worker, test host or backup to answer most of them, so those are synthetic.
+if (wanted('releases')) {
+  const stored = [
+    {
+      version: '1.2.2',
+      platforms: ['darwin-arm64', 'linux-x64'],
+      current: true,
+    },
+    { version: '1.2.1', platforms: ['linux-x64'], current: false },
+  ]
+  await record({ name: 'releases-list', argv: ['releases', 'list'] })
+  await record({
+    name: 'releases-list-json',
+    argv: ['releases', 'list', '--json'],
+  })
+  await record({
+    name: 'releases-list-stored',
+    argv: ['releases', 'list'],
+    synthetic: { result: stored },
+  })
+  await record({
+    name: 'releases-list-stored-json',
+    argv: ['releases', 'list', '--json'],
+    synthetic: { result: stored },
+  })
+  await record({
+    name: 'releases-add',
+    argv: ['releases', 'add', '/tmp/golden-release'],
+    synthetic: { result: '1.2.3' },
+  })
+  await record({
+    name: 'releases-fetch',
+    argv: ['releases', 'fetch', 'v1.2.3'],
+    synthetic: { result: '1.2.3' },
+  })
+  await record({ name: 'releases-current', argv: ['releases', 'current'] })
+  await record({
+    name: 'releases-current-set',
+    argv: ['releases', 'current', '1.2.2'],
+    synthetic: { result: { current: '1.2.2' } },
+  })
+}
+if (wanted('apple')) {
+  await record({ name: 'apple-status', argv: ['apple', 'status'] })
+  await record({
+    name: 'apple-status-json',
+    argv: ['apple', 'status', '--json'],
+  })
+  const signedIn = {
+    appleId: 'golden@example.com',
+    state: 'signedIn',
+    notice: 'Apple asks for the two-factor code again on 2026-12-29',
+  }
+  await record({
+    name: 'apple-status-signed-in',
+    argv: ['apple', 'status'],
+    synthetic: { result: signedIn },
+  })
+  await record({
+    name: 'apple-status-signed-in-json',
+    argv: ['apple', 'status', '--json'],
+    synthetic: { result: signedIn },
+  })
+  await record({ name: 'apple-sign-out', argv: ['apple', 'sign-out'] })
+}
+if (wanted('cluster')) {
+  const master = { version: '1.2.2', revision: 25 }
+  const worker = {
+    name: 'worker',
+    role: 'worker',
+    fingerprint: 'mldsa65:goldenWorkerFingerprint0000000000000000000',
+    linked: true,
+    version: '1.2.2',
+    problems: [],
+  }
+  const red = {
+    master,
+    nodes: [
+      worker,
+      {
+        name: 'host',
+        role: 'host',
+        fingerprint: 'mldsa65:goldenHostFingerprint00000000000000000000',
+        linked: false,
+        version: '1.2.1',
+        cache: { revision: 20, lag: 5, outbox: 2, refused: 1 },
+        problems: ['not linked', 'runs Mason 1.2.1, the master 1.2.2'],
+      },
+    ],
+    green: false,
+  }
+  const updating = {
+    master,
+    nodes: [
+      worker,
+      {
+        name: 'cloud-host',
+        role: 'host',
+        fingerprint: 'mldsa65:goldenCloudFingerprint0000000000000000000',
+        linked: false,
+        version: '1.2.1',
+        updating: '1.2.2',
+        problems: [],
+      },
+    ],
+    green: false,
+  }
+  await record({
+    name: 'cluster-check',
+    argv: ['cluster', 'check'],
+    code: 1,
+    synthetic: { result: red },
+  })
+  await record({
+    name: 'cluster-check-json',
+    argv: ['cluster', 'check', '--json'],
+    code: 1,
+    synthetic: { result: red },
+  })
+  await record({
+    name: 'cluster-check-updating',
+    argv: ['cluster', 'check'],
+    code: 1,
+    synthetic: { result: updating },
+  })
+  await record({
+    name: 'cluster-check-green',
+    argv: ['cluster', 'check'],
+    synthetic: { result: { master, nodes: [worker], green: true } },
+  })
+  await record({
+    name: 'cluster-check-none',
+    argv: ['cluster', 'check'],
+    synthetic: { result: { master, nodes: [], green: true } },
+  })
+}
+if (wanted('recover'))
+  await record({
+    name: 'recover',
+    argv: ['recover'],
+    synthetic: { result: null },
+  })
+if (wanted('host'))
+  await record({
+    name: 'host-trust-root',
+    argv: ['host', 'trust-root', '--file', 'root.pem'],
+    files: {
+      'root.pem':
+        '-----BEGIN CERTIFICATE-----\nMIIBgoldenTestProfileServiceRoot\n-----END CERTIFICATE-----\n',
+    },
+    synthetic: { result: null },
+  })
+if (wanted('backup')) {
+  const lastSuccess = {
+    at: 1795994651331,
+    commit: '4f6c1c2b9d0a7e3f5b8c6d1e2a9f0b3c4d5e6f7a',
+    kind: 'hourly',
+    auth: 'deployKey',
+  }
+  await record({
+    name: 'backup',
+    argv: ['backup'],
+    synthetic: { result: { configured: true, backedUp: true, lastSuccess } },
+  })
+  await record({
+    name: 'backup-unchanged',
+    argv: ['backup'],
+    synthetic: {
+      result: {
+        configured: true,
+        backedUp: true,
+        lastSuccess,
+        lastUnchanged: { at: 1795994951331, commit: lastSuccess.commit },
+      },
+    },
+  })
+  await record({
+    name: 'backup-failed',
+    argv: ['backup'],
+    code: 1,
+    synthetic: {
+      result: {
+        configured: true,
+        backedUp: false,
+        lastSuccess,
+        lastFailure: { at: 1795995251331, error: 'git push was refused' },
+      },
+    },
+  })
+  await record({
+    name: 'backup-failed-unknown',
+    argv: ['backup'],
+    code: 1,
+    synthetic: { result: { configured: false, backedUp: false } },
+  })
 }
 
 // builds has no lib/cli.js command: its answers are recorded alone, as the

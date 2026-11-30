@@ -114,7 +114,7 @@ func TestTree(t *testing.T) {
 		}
 	}
 	want := []string{"test", "devices", "device", "lease", "reserve", "claim", "renew", "release", "stream", "screenshot",
-		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "nodes", "people", "groups", "settings", "daemon", "version"}
+		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "nodes", "people", "groups", "settings", "releases", "apple", "cluster", "recover", "host", "backup", "daemon", "version"}
 	if !slices.Equal(visible, want) {
 		t.Errorf("commands = %v, want %v", visible, want)
 	}

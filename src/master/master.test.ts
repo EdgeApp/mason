@@ -18,6 +18,7 @@ import {
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { startNode, statusFromFiles, type RunningNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
@@ -1625,63 +1626,39 @@ describe('Master database, setup and import', function () {
       await new Promise((resolve) => setTimeout(resolve, 80))
       assert.equal(keys.authenticate(soon.token), undefined)
       assert.equal(keys.authenticate(42), undefined)
-      // The command line makes keys through the control socket.
-      const out = path.join(root, 'cli.key')
-      const made = io()
-      assert.equal(
-        await nodeMain(
-          [
-            'keys',
-            'create',
-            '--data',
-            node.dir,
-            '--role',
-            'developer',
-            '--project',
-            'fixtures',
-            '--branch',
-            'master',
-            '--out',
-            out,
-            '--name',
-            'ci',
-          ],
-          made,
+      // The operator makes keys through the control socket.
+      const made = (await controlRequest(node.dir, 'keys.create', {
+        role: 'developer',
+        name: 'ci',
+        projects: ['fixtures'],
+        branches: ['master'],
+      })) as Json
+      assert.equal(made.role, 'developer')
+      assert.equal(made.name, 'ci')
+      assert.match(made.token, /^mason_v1_[a-f0-9]{32}\./)
+      assert.equal(keys.authenticate(made.token)!.name, 'ci')
+      assert.equal(keys.authenticate(made.token)!.id, made.id)
+      const listed = (await controlRequest(node.dir, 'keys.list')) as Json[]
+      assert(
+        listed.some(
+          (key) =>
+            key.id === made.id && key.role === 'developer' && key.name === 'ci',
         ),
-        0,
       )
-      assert.equal(statSync(out).mode & 0o777, 0o600)
+      assert(listed.some((key) => key.revoked))
       assert.equal(
-        keys.authenticate(readFileSync(out, 'utf8').trim())!.name,
-        'ci',
+        await controlRequest(node.dir, 'keys.revoke', { id: made.id }),
+        null,
       )
-      const listed = io()
+      assert.equal(keys.authenticate(made.token), undefined)
+      const moved = io()
       assert.equal(
-        await nodeMain(['keys', 'list', '--data', node.dir], listed),
-        0,
+        await nodeMain(['keys', 'frob', '--data', node.dir], moved),
+        1,
       )
-      assert(listed.lines.some((line) => line.includes('developer  ci')))
-      assert(listed.lines.some((line) => line.endsWith('revoked')))
-      const json = io()
-      assert.equal(
-        await nodeMain(['keys', 'list', '--data', node.dir, '--json'], json),
-        0,
-      )
-      const id = keys.authenticate(readFileSync(out, 'utf8').trim())!.id
-      assert.equal(
-        await nodeMain(['keys', 'revoke', id, '--data', node.dir], io()),
-        0,
-      )
-      assert.equal(
-        keys.authenticate(readFileSync(out, 'utf8').trim()),
-        undefined,
-      )
-      for (const argv of [
-        ['keys', 'create', '--role', 'developer'],
-        ['keys', 'create', '--role', 'developer', '--out', out],
-        ['keys', 'frob'],
+      assert.deepEqual(moved.errors, [
+        '`keys` is a mason command now: run `mason keys …`',
       ])
-        assert.equal(await nodeMain([...argv, '--data', node.dir], io()), 1)
       const audit = node.databases
         .get('master.sqlite')!
         .prepare(
@@ -1827,46 +1804,37 @@ describe('Master database, setup and import', function () {
         .all()
         .map((row) => row.via)
       assert.equal(audit.length, 2)
-      // The command line goes through the same validator.
-      const file = path.join(root, 'example.json')
-      writeFileSync(
-        file,
-        JSON.stringify({ url: 'https://cli.example', token: { keep: true } }),
+      // The control socket goes through the same validator.
+      const stored = (await controlRequest(node.dir, 'settings.set', {
+        area: 'example',
+        value: { url: 'https://cli.example', token: { keep: true } },
+      })) as Json
+      assert.equal(stored.url, 'https://cli.example')
+      await assert.rejects(
+        controlRequest(node.dir, 'settings.set', {
+          area: 'example',
+          value: { url: 'ftp://no' },
+        }),
+        /https/,
       )
-      const cli = io()
+      assert.deepEqual(
+        await controlRequest(node.dir, 'settings.get', { area: 'example' }),
+        {
+          url: 'https://cli.example',
+          token: { set: true },
+        },
+      )
+      const moved = io()
       assert.equal(
         await nodeMain(
-          ['settings', 'set', 'example', '--file', file, '--data', node.dir],
-          cli,
-        ),
-        0,
-      )
-      assert.equal(JSON.parse(cli.lines.join('\n')).url, 'https://cli.example')
-      writeFileSync(file, JSON.stringify({ url: 'ftp://no' }))
-      const refused = io()
-      assert.equal(
-        await nodeMain(
-          ['settings', 'set', 'example', '--file', file, '--data', node.dir],
-          refused,
+          ['settings', 'get', 'example', '--data', node.dir],
+          moved,
         ),
         1,
       )
-      assert.match(refused.errors[0]!, /https/)
-      const got = io()
-      assert.equal(
-        await nodeMain(['settings', 'get', 'example', '--data', node.dir], got),
-        0,
-      )
-      assert.deepEqual(JSON.parse(got.lines.join('\n')), {
-        url: 'https://cli.example',
-        token: { set: true },
-      })
-      for (const argv of [
-        ['settings', 'get'],
-        ['settings', 'set', 'example'],
-        ['settings', 'frob', 'example'],
+      assert.deepEqual(moved.errors, [
+        '`settings` is a mason command now: run `mason settings …`',
       ])
-        assert.equal(await nodeMain([...argv, '--data', node.dir], io()), 1)
       assert.equal(
         node.databases
           .get('master.sqlite')!

@@ -37,6 +37,7 @@ import { Releases } from '../master/releases.js'
 import { Updates } from '../master/updates.js'
 import { migrateMaster } from '../master/schema.js'
 import { loadIdentity } from '../node/identity.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import {
   installHelperService,
@@ -644,7 +645,7 @@ describe('Releases, install.sh and updates', function () {
         HOME: home,
       })
       assert.equal(help.status, 0, help.out)
-      assert.match(help.stdout, /mason worker \[options\]/)
+      assert.match(help.stdout, /masond worker \[options\]/)
       assert.equal(
         readFileSync(
           path.join(home, '.mason', 'app', '1.99.1', 'release', 'SHA256SUMS'),
@@ -2204,66 +2205,41 @@ describe('Releases, install.sh and updates', function () {
       const c = await cluster(root(), { workers: [] })
       try {
         const data = c.master.dir
+        assert.deepEqual(await controlRequest(data, 'releases.list'), [])
+        assert.equal(
+          await controlRequest(data, 'releases.add', {
+            dir: path.resolve(releases['1.99.1']!),
+          }),
+          '1.99.1',
+        )
+        assert.equal(
+          await controlRequest(data, 'releases.add', {
+            dir: path.resolve(releases['1.99.2']!),
+          }),
+          '1.99.2',
+        )
+        assert.deepEqual(
+          await controlRequest(data, 'releases.current', { version: '1.99.1' }),
+          { current: '1.99.1' },
+        )
+        assert.deepEqual(await controlRequest(data, 'releases.current', {}), {
+          current: '1.99.1',
+        })
+        assert.deepEqual(await controlRequest(data, 'releases.list'), [
+          { version: '1.99.1', platforms: fixturePlatforms, current: true },
+          { version: '1.99.2', platforms: fixturePlatforms, current: false },
+        ])
+        await assert.rejects(
+          controlRequest(data, 'releases.fetch', { tag: 'v0.0.0-none' }),
+        )
         const cli = io()
-        assert.equal(
-          await nodeMain(['releases', 'list', '--data', data], cli),
-          0,
-        )
-        assert.equal(
-          await nodeMain(
-            ['releases', 'add', releases['1.99.1']!, '--data', data],
-            cli,
-          ),
-          0,
-        )
-        assert.equal(
-          await nodeMain(
-            ['releases', 'add', releases['1.99.2']!, '--data', data],
-            cli,
-          ),
-          0,
-        )
-        assert.equal(
-          await nodeMain(
-            ['releases', 'current', '1.99.1', '--data', data],
-            cli,
-          ),
-          0,
-        )
-        assert.equal(
-          await nodeMain(['releases', 'current', '--data', data], cli),
-          0,
-        )
-        assert.equal(
-          await nodeMain(['releases', 'list', '--data', data], cli),
-          0,
-        )
-        assert.equal(
-          await nodeMain(['releases', 'list', '--data', data, '--json'], cli),
-          0,
-        )
-        assert.equal(
-          await nodeMain(
-            ['releases', 'fetch', 'v0.0.0-none', '--data', data],
-            cli,
-          ),
-          1,
-        )
         assert.equal(
           await nodeMain(['releases', 'bogus', '--data', data], cli),
           1,
         )
-        assert.deepEqual(cli.lines.slice(0, 7), [
-          'No releases are stored.',
-          'Stored release 1.99.1',
-          'Stored release 1.99.2',
-          'Current release: 1.99.1',
-          'Current release: 1.99.1',
-          `* 1.99.1  ${fixturePlatforms.join(' ')}`,
-          `  1.99.2  ${fixturePlatforms.join(' ')}`,
+        assert.deepEqual(cli.errors, [
+          '`releases` is a mason command now: run `mason releases …`',
         ])
-        assert.equal(JSON.parse(cli.lines[7]!).length, 2)
-        assert.match(cli.errors.join('\n'), /Usage:/)
       } finally {
         await c.close()
       }

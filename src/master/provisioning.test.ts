@@ -16,6 +16,7 @@ import { SESSION_COOKIE } from '../auth/routes.js'
 import { verifyCms } from '../devices/cms.js'
 import { Devices, DEVICE_COOKIE } from '../devices/store.js'
 import { HostRuntime } from '../host/runtime.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
@@ -954,37 +955,31 @@ describe('Devices across nodes', function () {
       ),
     )
     await trusting.stop()
-    // The CLI sets it on a running host started with the flag.
-    const out: string[] = []
-    const io = {
-      out: (line: string) => out.push(line),
-      err: (line: string) => out.push(line),
-      system: (): never => {
-        throw new Error('unused')
-      },
-      stopped: async () => undefined,
-      program: () => [],
-    } as unknown as MainIO
-    writeFileSync(path.join(root, 'root.pem'), pem)
+    // The control command sets it on a running host started with the flag.
     assert.equal(
-      await nodeMain(
-        [
-          'host',
-          'trust-root',
-          '--file',
-          path.join(root, 'root.pem'),
-          '--data',
-          host.dir,
-        ],
-        io,
-      ),
-      0,
+      await controlRequest(host.dir, 'devices.trustRoot', { pem }),
+      null,
     )
+    assert(
+      await verifyCms(
+        sign(answer('x'.repeat(43), udidA)),
+        host.host!.cache.store.config.devices!.trustStoreFile,
+        true,
+      ),
+    )
+    // `host trust-root` is the mason CLI's now; masond only points there.
+    const errors: string[] = []
+    const io = {
+      out: (line: string) => errors.push(line),
+      err: (line: string) => errors.push(line),
+    } as unknown as MainIO
     assert.equal(
       await nodeMain(['host', 'trust-root', '--data', host.dir], io),
       1,
     )
-    assert.match(out.join('\n'), /now also trusts|Usage: mason host trust-root/)
+    assert.deepEqual(errors, [
+      '`host trust-root` is a mason command now: run `mason host trust-root …`',
+    ])
   })
 
   it('U15.6 no code path runs Bundler, Fastlane or the profile shim; only the Ruby and CocoaPods installers run Ruby', () => {

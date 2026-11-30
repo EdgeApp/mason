@@ -21,7 +21,7 @@ import { parseArgs, parseRoleCommand, port, single } from './args.js'
 import { createCertificate, publicKeyPin } from './certificate.js'
 import { controlRequest } from './control.js'
 import { parsePairingKey } from './identity.js'
-import { localOrigin, nodeMain, processIO, type MainIO } from './main.js'
+import { nodeMain, processIO, type MainIO } from './main.js'
 import { asPin, pinnedAgent, pinnedFetch } from './pinnedFetch.js'
 import {
   databaseFiles,
@@ -636,9 +636,84 @@ describe('Configuration-free nodes', function () {
     const help = testIO()
     assert.equal(await nodeMain(['help'], help), 0)
     assert.match(help.lines[0]!, /^Usage:/)
+    for (const argv of [
+      ['--help'],
+      ['-h'],
+      ['setup', '--help'],
+      ['update', '--help'],
+      ['status', '-h'],
+      ['worker', '--data', root, '--help'],
+    ]) {
+      const asked = testIO()
+      assert.equal(await nodeMain(argv, asked), 0, argv.join(' '))
+      assert.match(asked.lines[0]!, /^Usage:/)
+      assert.deepEqual(asked.errors, [])
+    }
     const unknown = testIO()
     assert.equal(await nodeMain(['frobnicate'], unknown), 1)
     assert.match(unknown.errors[0]!, /^Usage:/)
+  })
+
+  it('lists only the lifecycle commands in its help', async () => {
+    const help = testIO()
+    assert.equal(await nodeMain(['help'], help), 0)
+    const text = help.lines.join('\n')
+    for (const command of [
+      'masond status',
+      'masond setup',
+      'masond update',
+      'masond host import',
+    ])
+      assert(text.includes(command), command)
+    for (const command of [
+      'keys create',
+      'nodes add',
+      'runs list',
+      'cluster check [',
+      'apple sign-in',
+      'releases list',
+      'backup  ',
+      'api <',
+    ])
+      assert(!text.includes(command), command)
+  })
+
+  it('names mason for every moved command and runs none of them', async () => {
+    const moved: Array<[string[], string]> = [
+      ...[
+        'keys',
+        'projects',
+        'runs',
+        'nodes',
+        'cluster',
+        'cloud',
+        'people',
+        'groups',
+        'settings',
+        'releases',
+        'apple',
+        'recover',
+        'api',
+        'backup',
+      ].map((command): [string[], string] => [[command], command]),
+      [['host', 'trust-root', '--file', 'x'], 'host trust-root'],
+    ]
+    for (const [argv, name] of moved) {
+      const io = testIO()
+      assert.equal(await nodeMain(argv, io), 1, name)
+      assert.deepEqual(io.errors, [
+        `\`${name}\` is a mason command now: run \`mason ${name} …\``,
+      ])
+      assert.deepEqual(io.lines, [])
+    }
+    // host import is still the node's own: its usage, not the moved message.
+    const hostImport = testIO()
+    assert.equal(await nodeMain(['host', 'import'], hostImport), 1)
+    assert.equal(hostImport.errors.length, 1)
+    assert(
+      hostImport.errors[0]!.startsWith('Usage: mason host import'),
+      hostImport.errors[0],
+    )
   })
 
   it('serves the web listener with --web-cert, or plain HTTP only on loopback', async () => {
@@ -768,15 +843,6 @@ describe('Configuration-free nodes', function () {
   })
 
   it('lists reachable addresses without link-local IPv6 ones', () => {
-    // A local command reaches a node listening everywhere on loopback.
-    assert.equal(
-      localOrigin('https://buildbox:9400', 'buildbox'),
-      'https://127.0.0.1:9400',
-    )
-    assert.equal(
-      localOrigin('https://10.0.0.5:9400', 'buildbox'),
-      'https://10.0.0.5:9400',
-    )
     assert.deepEqual(reachableAddresses(9311, '10.0.0.5'), ['10.0.0.5:9311'])
     assert.deepEqual(reachableAddresses(9311, '::1'), ['[::1]:9311'])
     const all = reachableAddresses(9310)
@@ -1370,7 +1436,7 @@ describe('Configuration-free nodes', function () {
     assert.equal(retiredCommand(['serve']), undefined)
     const help = await runCli(['help'])
     assert.equal(help.code, 0)
-    assert.match(help.out, /mason worker/)
+    assert.match(help.out, /masond worker/)
     const status = await runCli([
       'status',
       '--data',

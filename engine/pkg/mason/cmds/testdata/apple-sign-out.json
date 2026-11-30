@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "apple",
+    "sign-out"
+  ],
+  "control": {
+    "request": {
+      "command": "apple.signOut",
+      "args": {}
+    },
+    "result": null
+  }
+}

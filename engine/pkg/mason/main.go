@@ -36,6 +36,7 @@ run by masond.
   mason targets list
   mason api GET /api/v2/keys --target <name>
   mason runs list --target <name>                     # also builds, keys, projects
+  mason cluster check --data <dir>                    # also releases, apple, recover, backup
   mason test flow.yaml --build <run id|branch> --device <udid>   # install a build first`
 
 // deviceWords are the engine commands that act on one device; mason runs

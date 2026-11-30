@@ -38,7 +38,7 @@ var masondWords = []string{
 
 // isMasond reports whether masond runs this command line. A first word
 // that is one of mason's own flags (a global flag, --help, --version)
-// stays with mason. --config sends only keys and serve (both retired) to
+// stays with mason, and so does `host trust-root`. --config sends only keys and serve (both retired) to
 // masond: test and daemon start take a --config of their own.
 func isMasond(argv []string) bool {
 	if len(argv) < 2 {
@@ -50,6 +50,8 @@ func isMasond(argv []string) bool {
 		return strings.HasPrefix(first, "--") && slices.Contains(roleOptions, name)
 	}
 	switch {
+	case first == "host" && len(argv) > 2 && argv[2] == "trust-root":
+		return false // host is matched by its first two words: trust-root is mason's
 	case slices.Contains(masondWords, first), strings.HasPrefix(first, "devices-"):
 		return true
 	case first == "keys":

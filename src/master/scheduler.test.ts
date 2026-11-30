@@ -17,6 +17,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain } from '../node/main.js'
 import { platformOs, osVersion } from '../worker/baseInventory.js'
 import { checkoutEnvironment } from '../worker/checkout.js'
@@ -2777,122 +2778,90 @@ export async function use(ctx: Stage) {
   })
 
   it('answers the runs, nodes and recover commands', async () => {
-    const lines: string[] = []
+    interface RunRow {
+      project: string
+      workflow: string
+      number: number
+      branch: string
+      status: string
+    }
+    const failed = (await controlRequest(c.master.dir, 'runs.list', {
+      project: 'script',
+      status: 'failed',
+    })) as RunRow[]
+    assert.ok(
+      failed.some(
+        (run) =>
+          run.project === 'script' &&
+          run.workflow === 'build' &&
+          run.number === 2 &&
+          run.branch === 'feature/fail' &&
+          run.status === 'failed',
+      ),
+      JSON.stringify(failed),
+    )
+    assert.ok(failed.every((run) => run.status === 'failed'))
+    const latest = (await controlRequest(c.master.dir, 'runs.list', {
+      project: 'script',
+      limit: '1',
+    })) as RunRow[]
+    assert.equal(latest.length, 1)
+    assert.equal(latest[0]!.project, 'script')
+    const removed = (await controlRequest(c.master.dir, 'runs.cleanup')) as {
+      runs: number
+      stashes: number
+      graphs: number
+    }
+    for (const count of [removed.runs, removed.stashes, removed.graphs])
+      assert.ok(Number.isInteger(count) && count >= 0, JSON.stringify(removed))
+    interface NodeView {
+      name: string
+      type: string
+      labels: string[]
+      slots: number
+      workspaceRoots: string[]
+    }
+    const set = (await controlRequest(c.master.dir, 'nodes.set', {
+      node: 'alpha',
+      // Labels are replaced: a node that runs setup keeps that label.
+      value: { slots: 3, labels: ['fast', 'setup'], type: 'linux' },
+    })) as NodeView
+    assert.equal(set.name, 'alpha')
+    assert.equal(set.type, 'linux')
+    assert.deepEqual(set.labels, ['fast', 'setup'])
+    assert.equal(set.slots, 3)
+    const named = (await controlRequest(c.master.dir, 'nodes.set', {
+      node: 'alpha',
+      value: {
+        slots: 2,
+        labels: ['fast', 'setup'],
+        name: 'alpha',
+        workspaceRoots: ['/tmp/x'],
+      },
+    })) as NodeView
+    assert.deepEqual(named.workspaceRoots, ['/tmp/x'])
+    assert.equal(named.slots, 2)
+    await assert.rejects(
+      controlRequest(c.master.dir, 'nodes.set', { node: 'nobody', value: {} }),
+      /No such node/,
+    )
+    // `runs` is the mason CLI's now; masond only points there.
     const errors: string[] = []
     const io = {
-      out: (line: string) => lines.push(line),
+      out: () => undefined,
       err: (line: string) => errors.push(line),
     } as never
-    assert.equal(
-      await nodeMain(
-        [
-          'runs',
-          'list',
-          '--project',
-          'script',
-          '--status',
-          'failed',
-          '--data',
-          c.master.dir,
-        ],
-        io,
-      ),
-      0,
-      errors.join('\n'),
-    )
-    assert.match(lines.pop()!, /script build #2 {2}feature\/fail {2}failed/)
-    assert.equal(
-      await nodeMain(
-        [
-          'runs',
-          'list',
-          '--project',
-          'script',
-          '--json',
-          '--limit',
-          '1',
-          '--data',
-          c.master.dir,
-        ],
-        io,
-      ),
-      0,
-    )
-    assert.equal(JSON.parse(lines.pop()!)[0].project, 'script')
-    assert.equal(
-      await nodeMain(['runs', 'cleanup', '--data', c.master.dir], io),
-      0,
-    )
-    assert.match(
-      lines.pop()!,
-      /^Removed \d+ run\(s\), the stashes of \d+ run\(s\) and \d+ unused graph\(s\)\.$/,
-    )
-    assert.equal(
-      await nodeMain(
-        [
-          'nodes',
-          'set',
-          'alpha',
-          '--slots',
-          '3',
-          '--label',
-          'fast',
-          // Labels are replaced: a node that runs setup keeps that label.
-          '--label',
-          'setup',
-          '--type',
-          'linux',
-          '--data',
-          c.master.dir,
-        ],
-        io,
-      ),
-      0,
-      errors.join('\n'),
-    )
-    assert.equal(lines.pop(), 'alpha: type linux, labels fast,setup, 3 slot(s)')
-    assert.equal(
-      await nodeMain(
-        [
-          'nodes',
-          'set',
-          'alpha',
-          '--slots',
-          '2',
-          '--label',
-          'fast',
-          '--label',
-          'setup',
-          '--name',
-          'alpha',
-          '--workspace-root',
-          '/tmp/x',
-          '--json',
-          '--data',
-          c.master.dir,
-        ],
-        io,
-      ),
-      0,
-    )
-    assert.deepEqual(JSON.parse(lines.pop()!).workspaceRoots, ['/tmp/x'])
-    assert.equal(
-      await nodeMain(['nodes', 'set', 'nobody', '--data', c.master.dir], io),
-      1,
-    )
-    assert.match(errors.pop()!, /No such node/)
     assert.equal(
       await nodeMain(['runs', 'what', '--data', c.master.dir], io),
       1,
     )
+    assert.deepEqual(errors, [
+      '`runs` is a mason command now: run `mason runs …`',
+    ])
     c.workers.get('alpha')!.worker!.journal.setQuarantine('stuck')
     assert.equal(
-      await nodeMain(['recover', '--data', c.workers.get('alpha')!.dir], io),
-      0,
-    )
-    assert.equal(
-      lines.pop(),
-      'Quarantine cleared; the worker takes stages again.',
+      await controlRequest(c.workers.get('alpha')!.dir, 'recover'),
+      null,
     )
     assert.equal(
       c.workers.get('alpha')!.worker!.journal.quarantine(),
