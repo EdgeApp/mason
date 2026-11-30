@@ -51,8 +51,8 @@ func validateStepValue(name string, value any) *Error {
 		}
 		if len(unknown) > 0 {
 			sort.Strings(unknown)
-			return Errorf(CodeUsage, "%s has no field %s; it takes %s (`maestro-d commands %s` lists them all)",
-				name, quoteList(unknown), fieldList(spec), name)
+			return Errorf(CodeUsage, "%s has no field %s; it takes %s (`%s %s` lists them all)",
+				name, quoteList(unknown), fieldList(spec), Cmd("commands"), name)
 		}
 	}
 	for _, key := range nestedStepKeys {

@@ -91,10 +91,10 @@ func commandHelp(spec daemon.CommandSpec) string {
 		fmt.Fprintf(&b, "Takes no value. YAML: - %s\n", spec.Name)
 		return b.String()
 	case spec.Scalar != "":
-		fmt.Fprintf(&b, "A bare value sets %q: maestro-d %s VALUE  ≡  - %s: VALUE\n", spec.Scalar, spec.Name, spec.Name)
+		fmt.Fprintf(&b, "A bare value sets %q: %s VALUE  ≡  - %s: VALUE\n", spec.Scalar, daemon.Cmd(spec.Name), spec.Name)
 	}
 	if valueOptional[spec.Name] {
-		fmt.Fprintf(&b, "The value may be omitted: maestro-d %s  ≡  - %s\n", spec.Name, spec.Name)
+		fmt.Fprintf(&b, "The value may be omitted: %s  ≡  - %s\n", daemon.Cmd(spec.Name), spec.Name)
 	}
 	if spec.Compound {
 		fmt.Fprintf(&b, "Nested steps are passed with --yaml FILE (or - for stdin) holding the command's YAML value.\n")
@@ -127,7 +127,7 @@ func commandHelp(spec daemon.CommandSpec) string {
 func runOneShot(spec daemon.CommandSpec, args []string) error {
 	for _, a := range args {
 		if a == "-h" || a == "--help" {
-			fmt.Printf("USAGE:\n   maestro-d %s %s\n\n%s\nCommon flags:\n%s", spec.Name, oneShotArgsUsage(spec), commandHelp(spec), common.FlagUsage(oneShotFlags))
+			fmt.Printf("USAGE:\n   %s %s\n\n%s\nCommon flags:\n%s", daemon.Cmd(spec.Name), oneShotArgsUsage(spec), commandHelp(spec), oneShotFlagUsage())
 			return nil
 		}
 	}
@@ -281,7 +281,7 @@ func buildStepValue(spec daemon.CommandSpec, p *common.ParsedArgs) (any, error) 
 	}
 	for _, f := range fields {
 		if top, _, _ := strings.Cut(f.Key, "."); len(types) > 0 && types[top] == "" {
-			return nil, usage("%s has no field %q (see `maestro-d %s --help`)", spec.Name, top, spec.Name)
+			return nil, usage("%s has no field %q (see `%s --help`)", spec.Name, top, daemon.Cmd(spec.Name))
 		}
 		var v any = true
 		if !f.Bare {

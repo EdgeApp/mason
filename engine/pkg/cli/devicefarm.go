@@ -192,7 +192,7 @@ func runDevicefarmApps(ctx context.Context, c *daemon.Client, o *daemonOpts, _ [
 
 func runDevicefarmUpload(ctx context.Context, c *daemon.Client, o *daemonOpts, args []string, w io.Writer) error {
 	if len(args) != 1 {
-		return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d devicefarm upload <file.apk|file.ipa>")
+		return daemon.Errorf(daemon.CodeUsage, "usage: %s upload <file.apk|file.ipa>", daemon.Cmd("devicefarm"))
 	}
 	path, err := filepath.Abs(args[0])
 	if err != nil {

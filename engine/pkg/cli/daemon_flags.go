@@ -23,7 +23,7 @@ import (
 
 // daemonOpts is everything a daemon command reads from its flags.
 type daemonOpts struct {
-	Name   string // daemon name (--daemon → MAESTRO_D → default)
+	Name   string // daemon name (--daemon → MAESTRO_D → default; the brand's names)
 	Device string // device id (--device → MAESTRO_DEVICE → only attached)
 
 	JSON    bool
@@ -120,7 +120,7 @@ func (o *daemonOpts) markAttach(name string) { o.AttachSet = append(o.AttachSet,
 func (o *daemonOpts) finish() error {
 	o.Name = daemon.ResolveName(o.Name)
 	if o.Device == "" {
-		o.Device = os.Getenv(daemon.EnvDevice)
+		o.Device = os.Getenv(daemon.Env(daemon.EnvDevice))
 	}
 	env := map[string]string{}
 	if o.envFile != "" {

@@ -108,3 +108,24 @@ func TestResolveHome_BinaryRelative(t *testing.T) {
 		t.Errorf("GetHome() = %q, want %q", got, tmpDir)
 	}
 }
+
+func TestSetCacheDir(t *testing.T) {
+	ResetHome()
+	t.Setenv("MAESTRO_RUNNER_HOME", "/release")
+	t.Cleanup(func() { SetCacheDir(""); ResetHome() })
+
+	if got := GetCacheDir(); got != filepath.Join("/release", "cache") {
+		t.Fatalf("GetCacheDir() = %q before SetCacheDir", got)
+	}
+	SetCacheDir("/user/cache")
+	if got := GetCacheDir(); got != "/user/cache" {
+		t.Errorf("GetCacheDir() = %q, want /user/cache", got)
+	}
+	if got := GetDriversDir("ios"); got != filepath.Join("/release", "drivers", "ios") {
+		t.Errorf("GetDriversDir(ios) = %q, want the release's drivers", got)
+	}
+	SetCacheDir("")
+	if got := GetCacheDir(); got != filepath.Join("/release", "cache") {
+		t.Errorf("GetCacheDir() = %q after SetCacheDir(\"\")", got)
+	}
+}

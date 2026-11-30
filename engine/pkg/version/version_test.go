@@ -7,7 +7,7 @@ import (
 )
 
 func TestBinariesReportBuildVersion(t *testing.T) {
-	for _, name := range []string{"maestro-d", "maestro-d-hub"} {
+	for _, name := range []string{"maestro-d", "maestro-d-hub", "mason-engine"} {
 		cmd := exec.Command("go", "run", "-ldflags", "-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=4.0.0-check", "./cmd/"+name, "version")
 		cmd.Dir = "../.."
 		out, err := cmd.CombinedOutput()
