@@ -8,7 +8,9 @@ import (
 )
 
 func TestBinaryImports(t *testing.T) {
-	for _, name := range []string{"maestro-d", "maestro-d-hub"} {
+	// The hub apps may import the hub; the client binaries may not.
+	hubApps := map[string]bool{"maestro-d-hub": true, "mason-engine": true}
+	for _, name := range []string{"maestro-d", "maestro-d-hub", "mason-engine"} {
 		cmd := exec.Command("go", "list", "-deps", "./cmd/"+name)
 		cmd.Dir = "../.."
 		out, err := cmd.CombinedOutput()
@@ -17,7 +19,7 @@ func TestBinaryImports(t *testing.T) {
 		}
 		deps := strings.Fields(string(out))
 		for _, pkg := range []string{"hub", "hubd", "hubweb"} {
-			want := name == "maestro-d-hub"
+			want := hubApps[name]
 			if got := slices.Contains(deps, "github.com/devicelab-dev/maestro-runner/pkg/"+pkg); got != want {
 				t.Errorf("%s imports %s: %t, want %t", name, pkg, got, want)
 			}

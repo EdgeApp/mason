@@ -242,7 +242,7 @@ already has it) and installed on the device's machine.
 	SkipFlagParsing: true,
 	Action: withArgs(installFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 1 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d install FILE --device ID")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s FILE --device ID", daemon.Cmd("install"))
 		}
 		client, err := connectDaemon(ctx, o, true)
 		if err != nil {
@@ -330,7 +330,7 @@ installs nothing.
 	SkipFlagParsing: true,
 	Action: withArgs(installAppFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 0 || o.installURL.url == "" || o.installURL.appID == "" {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d installApp --url URL --app-id ID [--headers-file FILE] --device ID")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s --url URL --app-id ID [--headers-file FILE] --device ID", daemon.Cmd("installApp"))
 		}
 		req := daemon.InstallRequest{URL: o.installURL.url, AppID: o.installURL.appID, Reinstall: o.force, Platform: o.Attach.Platform}
 		if o.installURL.headersFile != "" {
@@ -378,7 +378,7 @@ var uninstallCommand = &cli.Command{
 	SkipFlagParsing: true,
 	Action: withArgs(uninstallFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) != 1 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d uninstall APP_ID --device ID")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s APP_ID --device ID", daemon.Cmd("uninstall"))
 		}
 		client, err := connectDaemon(ctx, o, true)
 		if err != nil {

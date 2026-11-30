@@ -7,3 +7,6 @@ var (
 	Commit    = "unknown"
 	BuildDate = "unknown"
 )
+
+// UpstreamVersion is the maestro-runner release this fork is based on.
+const UpstreamVersion = "1.1.26"

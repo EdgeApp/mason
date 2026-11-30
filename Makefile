@@ -19,7 +19,8 @@ LINT_GOOS ?=
 
 GORELEASER ?= go run github.com/goreleaser/goreleaser/v2@v2.20.3
 
-# Both binaries in dist/engine/bin and the drivers in dist/engine/drivers.
+# The binaries (maestro-d, maestro-d-hub, mason-engine) in dist/engine/bin
+# and the drivers in dist/engine/drivers.
 # Nothing is installed in ~/.maestro-d.
 engine-build:
 	$(MAKE) -C engine build INSTALL_DIR=$(CURDIR)/dist/engine VERSION=$(ENGINE_VERSION)

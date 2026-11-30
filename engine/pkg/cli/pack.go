@@ -232,7 +232,7 @@ flows this way.
 	SkipFlagParsing: true,
 	Action: withArgs(packFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		if len(args) == 0 {
-			return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d pack [--flow] PATH…")
+			return daemon.Errorf(daemon.CodeUsage, "usage: %s [--flow] PATH…", daemon.Cmd("pack"))
 		}
 		if o.pack.flow {
 			return printBundle(o, args)

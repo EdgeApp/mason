@@ -1,4 +1,5 @@
-# The engine's binaries (engine/, maestro-d) for every platform. Run through
+# The engine's binaries (engine/, maestro-d) for every platform, and
+# mason-engine for macOS and Linux. Run through
 # `make engine-snapshot`, which exports ENGINE_VERSION. Nothing is released.
 version: 2
 
@@ -33,12 +34,23 @@ builds:
     main: ./cmd/maestro-d-hub
     binary: maestro-d-hub
 
+  # Mason's hub engine, which runs only where Mason's service does.
+  - <<: *client
+    id: mason-engine
+    main: ./cmd/mason-engine
+    binary: mason-engine
+    goos:
+      - linux
+      - darwin
+
 archives:
   - formats: [tar.gz]
     name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
     format_overrides:
       - goos: windows
         formats: [zip]
+    # Windows has no mason-engine, so its archive holds one binary fewer.
+    allow_different_binary_count: true
     # The engine's own licence and docs, not Mason's at the root.
     files:
       - src: engine/LICENSE

@@ -235,7 +235,7 @@ without --force; anything else fails with DEVICE_EXTERNAL.`, deviceDeleteFlags),
 
 func runDeviceCatalog(ctx context.Context, c *daemon.Client, o *daemonOpts, args []string, w io.Writer) error {
 	if len(args) != 0 {
-		return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d device catalog [--platform ios|android] [--available] [--location cloud …]")
+		return daemon.Errorf(daemon.CodeUsage, "usage: %s [--platform ios|android] [--available] [--location cloud …]", daemon.Cmd("device catalog"))
 	}
 	q := o.manage.query
 	q.Platform, q.Available, q.Hub = o.Attach.Platform, o.manage.available, o.manage.hub
@@ -296,7 +296,7 @@ func printCatalog(w io.Writer, res *daemon.CatalogResult) {
 
 func runDeviceCreate(ctx context.Context, c *daemon.Client, o *daemonOpts, args []string, w io.Writer) error {
 	if len(args) != 0 {
-		return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d device create --platform ios|android --name NAME [flags]; unexpected %q", args[0])
+		return daemon.Errorf(daemon.CodeUsage, "usage: %s --platform ios|android --name NAME [flags]; unexpected %q", daemon.Cmd("device create"), args[0])
 	}
 	if o.manage.cloud.Provider != "" {
 		return runCloudCreate(ctx, c, o, w)
@@ -329,7 +329,7 @@ func runDeviceCreate(ctx context.Context, c *daemon.Client, o *daemonOpts, args 
 
 func runDeviceDelete(ctx context.Context, c *daemon.Client, o *daemonOpts, args []string, w io.Writer) error {
 	if len(args) != 1 {
-		return daemon.Errorf(daemon.CodeUsage, "usage: maestro-d device delete <id-or-name> [--force]")
+		return daemon.Errorf(daemon.CodeUsage, "usage: %s <id-or-name> [--force]", daemon.Cmd("device delete"))
 	}
 	id, err := resolveEmulatorTarget(ctx, c, o, args[0])
 	if err != nil {

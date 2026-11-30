@@ -263,7 +263,7 @@ func noDevicesHint(platform string) string {
 		b.WriteString("  - Or connect an iPhone, unlock it, and trust this computer\n")
 	}
 	b.WriteString("\nRun `maestro-runner doctor` to check the toolchain itself.\n")
-	return b.String()
+	return rewriteHelp(b.String())
 }
 
 // globalString reads a global flag that may have been given before the
