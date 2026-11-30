@@ -141,6 +141,40 @@ func TestConfigDeviceFieldsAndWindows(t *testing.T) {
 	}
 }
 
+// The config routes qualify an id at its last @, so an entry whose id
+// contains @ is edited and removed through its qualified id, and an id whose
+// last @ names another hub is refused naming that hub, with config.json
+// unchanged. The routes have no single-device GET; PUT and DELETE are the
+// routes that take an id.
+func TestConfigDeviceIDSplitsAtTheLastAt(t *testing.T) {
+	path := daemontest.DeviceConfig(t, "mock-1", "a@b")
+	env := newHubEnv(t, daemon.Config{DeviceConfig: path})
+	configRequest(t, env.local, "PUT", "/a@b@hubtest", `{"description":"rack A"}`, 200)
+	b := configRequest(t, env.local, "GET", "", "", 200)
+	var res daemon.HubConfigListing
+	if err := json.Unmarshal(b, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Devices) != 2 || res.Devices[1].ID != "a@b" || res.Devices[1].Description != "rack A" {
+		t.Fatalf("the qualified PUT did not edit a@b: %+v", res.Devices)
+	}
+	before := configFileBytes(t, path)
+	for _, method := range []string{"PUT", "DELETE"} {
+		var refused daemon.Envelope
+		if err := json.Unmarshal(configRequest(t, env.local, method, "/a@b", "{}", 400), &refused); err != nil || refused.Error == nil ||
+			refused.Error.Code != daemon.CodeUsage || !strings.Contains(refused.Error.Message, "names hub b") {
+			t.Fatalf("%s /a@b: %+v %v", method, refused, err)
+		}
+	}
+	if !bytes.Equal(before, configFileBytes(t, path)) {
+		t.Fatal("a refused id changed config.json")
+	}
+	configRequest(t, env.local, "DELETE", "/a@b@hubtest", "", 200)
+	if env.s.shared("a@b") || !env.s.shared("mock-1") {
+		t.Fatal("the qualified DELETE did not remove exactly a@b")
+	}
+}
+
 func TestConfigTVAndComputer(t *testing.T) {
 	env := newHubEnv(t, daemon.Config{})
 	env.mu.Lock()
