@@ -276,6 +276,10 @@ describe('The React app on a node', () => {
       (await get(onMaster, '/nodes')).location,
       '/sign-in?return=%2Fnodes',
     )
+    assert.equal(
+      (await get(onHost, '/cli/login?code=ABCD-EFGH')).location,
+      '/sign-in?return=%2Fcli%2Flogin%3Fcode%3DABCD-EFGH',
+    )
     assert.equal((await get(onMaster, '/')).location, '/sign-in')
     assert.equal((await get(onMaster, '/sign-in')).status, 200)
     assert.equal(
@@ -287,6 +291,9 @@ describe('The React app on a node', () => {
     assert.equal((await get(onMaster, '/artifacts')).status, 403)
     assert.equal((await get(onMaster, '/projects/x/runs')).status, 404)
     assert.equal((await get(onMaster, '/account')).status, 200)
+    // `mason login`'s approval opens for every signed-in role, on both nodes.
+    for (const origin of [onMaster, onHost])
+      assert.equal((await get(origin, '/cli/login?code=ABCD-EFGH')).status, 200)
     // What the page names is the node's to check, after the permission.
     role = 'developer'
     asked.length = 0

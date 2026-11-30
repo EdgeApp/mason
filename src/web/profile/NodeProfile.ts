@@ -4,6 +4,7 @@
 // API answering different shapes, fixed on the server.
 import { createContext, useContext } from 'react'
 import type { NodeInfo } from '../../shared/api/index.js'
+import { masterSignIn } from '../../shared/routes.js'
 
 export interface NodeProfile {
   role: 'master' | 'host'
@@ -29,7 +30,8 @@ export const masterProfile = (version: string): NodeProfile => ({
   name: 'Mason Master',
   short: 'Master',
   version,
-  signIn: () => '/sign-in',
+  // The CLI sign-in page comes back after sign-in; the master opens at home otherwise.
+  signIn: masterSignIn,
   signedOut: '/sign-in?signed_out=1',
   clusterChips: true,
   secrets: true,

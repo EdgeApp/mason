@@ -8,6 +8,8 @@ export { contentSecurityPolicy, masterContentSecurityPolicy } from './csp.js'
 export interface WebAppContext {
   role: 'master' | 'host'
   testEndpoints: boolean
+  /** The version the node answers in `GET /api/v2/node` and judges CLIs by; this release's unless a test names another. */
+  version?: string
 }
 
 /**

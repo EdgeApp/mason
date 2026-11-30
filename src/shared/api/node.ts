@@ -36,6 +36,8 @@ export interface NodeInfo {
   testEndpoints: boolean
   /** The GitHub repository and version of the release this node runs. */
   release?: { repository: string; version: string }
+  /** The oldest `mason` CLI this node accepts (`src/shared/cliVersion.ts`); a node before P2 names none. */
+  cli?: { oldest: string }
 }
 
 export const asSignInProvider = asObject<SignInProvider>({
@@ -56,4 +58,5 @@ export const asNodeInfo = asObject<NodeInfo>({
   state: asValue('ok', 'waitingForMaster', 'maintenance'),
   testEndpoints: asBoolean,
   release: asOptional(asObject({ repository: asString, version: asString })),
+  cli: asOptional(asObject({ oldest: asString })),
 })

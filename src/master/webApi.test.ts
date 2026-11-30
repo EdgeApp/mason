@@ -13,6 +13,7 @@ import { permissions, roles, type Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { proofLog } from '../test/proofLog.js'
 import { repository, version } from '../version.js'
+import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
 import { policy, permissionsOf } from './permissions.js'
 import { localOperator, rank } from './roles.js'
 import { masterNodeInfo } from './web.js'
@@ -88,6 +89,7 @@ describe('Master web API: node and session', function () {
       state: 'ok',
       testEndpoints: true,
       ...(repository == null ? {} : { release: { repository, version } }),
+      cli: { oldest: oldestCliVersion(version) },
     })
     assert.equal(info.masterOrigin, undefined)
     // The origins and the offered methods follow the settings.
@@ -180,5 +182,69 @@ describe('Master web API: node and session', function () {
     })
     assert.equal(reply.status, 401)
     assert.deepEqual(reply.json, { error: 'Not signed in' })
+  })
+
+  it('M3 refuses an older or other-major mason CLI with 426, and leaves every other caller and GET /api/v2/node alone', async () => {
+    const oldest = oldestCliVersion(version)
+    const [major, minor] = oldest.split('.').map(Number) as [number, number]
+    const key = master().keys.create(localOperator, {
+      role: 'developer',
+      name: 'gate probe',
+    }).token
+    const keys = (cli?: string): Promise<Reply> =>
+      request(c.master, 'GET', '/api/v2/projects', {
+        authorization: `Bearer ${key}`,
+        ...(cli == null ? {} : { [CLI_VERSION_HEADER]: cli }),
+      })
+    // No header: not a CLI's request, unchanged.
+    assert.equal((await keys()).status, 200)
+    // The oldest accepted, its prereleases, and anything newer of the major.
+    for (const cli of [oldest, `${oldest}-dev.1`, version, `${major}.99.0`])
+      assert.equal((await keys(cli)).status, 200, cli)
+    const older = minor === 0 ? undefined : `${major}.${minor - 1}.9`
+    if (older != null) {
+      const refused = await keys(older)
+      assert.equal(refused.status, 426)
+      assert.deepEqual(refused.json, {
+        error: `This mason CLI (${older}) is older than the oldest master ${version} accepts (${oldest}). Run \`mason update\`.`,
+        oldest,
+        version,
+      })
+    }
+    const other = await keys(`${major + 1}.0.0`)
+    assert.equal(other.status, 426)
+    assert.equal(
+      other.json.error,
+      `This mason CLI (${major + 1}.0.0) speaks Mason ${major + 1}; this master runs ${version}. Run \`mason update\`.`,
+    )
+    for (const bad of ['banana', '1.2', `${version}.1`, '1'.repeat(65)]) {
+      const refused = await keys(bad)
+      assert.equal(refused.status, 426, bad)
+      assert.match(refused.json.error, /not a semver version.*mason update/)
+      assert.equal(refused.json.oldest, oldest)
+    }
+    // Every /api/ route, signed in or not; never the node's own description.
+    assert.equal(
+      (
+        await request(c.master, 'GET', '/api/v2/session', {
+          [CLI_VERSION_HEADER]: '0.0.1',
+        })
+      ).status,
+      426,
+    )
+    const node = await request(c.master, 'GET', '/api/v2/node', {
+      [CLI_VERSION_HEADER]: '0.0.1',
+    })
+    assert.equal(node.status, 200)
+    assert.equal(asNodeInfo(node.json).cli?.oldest, oldest)
+    // A page is not the API.
+    assert.notEqual(
+      (
+        await request(c.master, 'GET', '/sign-in', {
+          [CLI_VERSION_HEADER]: '0.0.1',
+        })
+      ).status,
+      426,
+    )
   })
 })

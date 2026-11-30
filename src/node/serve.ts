@@ -74,6 +74,8 @@ export interface NodeOptions {
   webPlain?: boolean
   newKey?: boolean
   testEndpoints?: boolean
+  /** Tests: the version the web listener answers and judges CLIs by, in place of this release's. */
+  webVersion?: string
   /** Methods the master accepts from each peer role (later milestones add them). */
   masterMethods?: (role: 'worker' | 'host') => MethodTable
   /** Methods a worker or host accepts from its master. */
@@ -401,6 +403,9 @@ export async function startNode(
           ? masterApp({
               role: 'master',
               testEndpoints,
+              ...(options.webVersion == null
+                ? {}
+                : { version: options.webVersion }),
               configured,
               master,
               setupCode: (): string | undefined =>
@@ -430,6 +435,9 @@ export async function startNode(
           : hostApp({
               role: 'host',
               testEndpoints,
+              ...(options.webVersion == null
+                ? {}
+                : { version: options.webVersion }),
               ...(hostRuntime == null ? {} : { host: hostRuntime }),
             })
       const server = await listenWeb(app, certificate, webOptions)

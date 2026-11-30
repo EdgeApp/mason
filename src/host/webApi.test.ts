@@ -49,6 +49,7 @@ import type { RunningNode } from '../node/serve.js'
 import type { Role } from '../shared/permissions.js'
 import { WebSocket } from 'ws'
 import { version } from '../version.js'
+import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 import { hostSessionApi } from './sessionApi.js'
 import { hostApp } from './web.js'
@@ -235,6 +236,67 @@ describe('Host web API: node and session', function () {
     })
     await c.until(() => runtime().online(), 10000, 'online')
     assert.equal((await b.send('GET', '/api/v2/node')).json.state, 'ok')
+  })
+
+  it('M3 the host names the oldest mason CLI it accepts and refuses older or other-major ones with 426, before anything else', async () => {
+    const oldest = oldestCliVersion(version)
+    const [major, minor] = oldest.split('.').map(Number) as [number, number]
+    const b = browser()
+    const node = await b.send('GET', '/api/v2/node', {
+      headers: { [CLI_VERSION_HEADER]: '0.0.1' },
+    })
+    assert.equal(node.status, 200)
+    assert.deepEqual(asNodeInfo(node.json).cli, { oldest })
+    // The host's own routes and the forwarded ones alike.
+    for (const route of ['/api/v2/session', '/api/v2/projects']) {
+      assert.equal((await b.send('GET', route)).status, 401, route)
+      assert.equal(
+        (
+          await b.send('GET', route, {
+            headers: { [CLI_VERSION_HEADER]: oldest },
+          })
+        ).status,
+        401,
+        route,
+      )
+      const other = await b.send('GET', route, {
+        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+      })
+      assert.equal(other.status, 426, route)
+      assert.deepEqual(other.json, {
+        error: `This mason CLI (${major + 1}.0.0) speaks Mason ${major + 1}; this host runs ${version}. Run \`mason update\`.`,
+        oldest,
+        version,
+      })
+      if (minor > 0) {
+        const older = await b.send('GET', route, {
+          headers: { [CLI_VERSION_HEADER]: `${major}.${minor - 1}.0` },
+        })
+        assert.equal(older.status, 426, route)
+        assert.match(older.json.error, /is older than the oldest host/)
+      }
+      const bad = await b.send('GET', route, {
+        headers: { [CLI_VERSION_HEADER]: 'x' },
+      })
+      assert.equal(bad.status, 426, route)
+    }
+    // Waiting for its master, it still judges the CLI.
+    const server = hostApp({ role: 'host', testEndpoints: false }).listen(
+      0,
+      '127.0.0.1',
+    )
+    await new Promise((resolve) => server.once('listening', resolve))
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const waiting = await fetch(`${base}/api/v2/session`, {
+        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+      })
+      assert.equal(waiting.status, 426)
+      const info = asNodeInfo(await (await fetch(`${base}/api/v2/node`)).json())
+      assert.deepEqual(info.cli, { oldest })
+    } finally {
+      server.close()
+    }
   })
 
   it('GET /api/v2/node on a host still waiting for its master', async () => {
