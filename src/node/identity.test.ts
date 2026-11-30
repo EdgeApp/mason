@@ -258,7 +258,12 @@ describe('Node identity and data directory', function () {
         '--listen',
         '127.0.0.1',
       ],
-      { stdio: ['ignore', 'pipe', 'inherit'] },
+      {
+        stdio: ['ignore', 'pipe', 'inherit'],
+        // A worker runs its device engine; this one finds none, so no
+        // mason-engine a build left in the checkout ever starts here.
+        env: { ...process.env, MASON_ENGINE_BIN: path.join(dir, 'no-engine') },
+      },
     )
     let output = ''
     child.stdout.setEncoding('utf8')

@@ -55,6 +55,11 @@ import type { NodeRegistry } from '../master/nodes.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
+import {
+  EngineSupervisor,
+  type EngineOptions,
+  type EngineStatus,
+} from './engine.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = { master: 9300, host: 9200, link: 9310 }
@@ -118,6 +123,11 @@ export interface NodeOptions {
   slots?: number
   /** Host internals for tests: the clock and the OIDC transport. */
   hostOptions?: Pick<HostOptions, 'now' | 'transport' | 'storageFetch'>
+  /**
+   * Runs `mason-engine serve` beside the node (masond's role commands set
+   * it); a co-worker uses its master's. Without it no engine starts.
+   */
+  engine?: EngineOptions
   /** Worker internals for tests. */
   workerOptions?: Pick<
     WorkerOptions,
@@ -163,6 +173,8 @@ export interface NodeStatus {
   notices?: string[]
   /** A host's cache: whether its master's link is up, and how current it is. */
   sync?: { online: boolean; revision: number; syncedAt?: number }
+  /** The node's device engine, when it runs one. */
+  engine?: EngineStatus
 }
 
 export interface RunningNode {
@@ -185,6 +197,8 @@ export interface RunningNode {
   worker?: WorkerRuntime
   /** On a host: its cache and what it serves from it. */
   host?: HostRuntime
+  /** The node's `mason-engine`, when it runs one. */
+  engine?: EngineSupervisor
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -331,6 +345,16 @@ export async function startNode(
       databases.set(name, db)
       cleanup.push(() => db.close())
     }
+    // The device engine starts before the web listener and, as cleanup runs
+    // in reverse, stops after it.
+    let engine: EngineSupervisor | undefined
+    if (options.engine != null) {
+      const supervisor = new EngineSupervisor(dir, options.engine, log)
+      engine = supervisor
+      cleanup.push(async () => await supervisor.stop())
+      supervisor.start()
+    }
+    const engineStatus = (): EngineStatus | undefined => engine?.status()
     const webOptions: WebOptions = {
       port:
         options.port ??
@@ -403,6 +427,7 @@ export async function startNode(
           ? masterApp({
               role: 'master',
               testEndpoints,
+              engine: engineStatus,
               ...(options.webVersion == null
                 ? {}
                 : { version: options.webVersion }),
@@ -435,6 +460,7 @@ export async function startNode(
           : hostApp({
               role: 'host',
               testEndpoints,
+              engine: engineStatus,
               ...(options.webVersion == null
                 ? {}
                 : { version: options.webVersion }),
@@ -660,6 +686,7 @@ export async function startNode(
             },
           }),
       ...backupLine(master),
+      ...(engine == null ? {} : { engine: engine.status() }),
       ...(master == null || master.notices().length === 0
         ? {}
         : { notices: master.notices() }),
@@ -747,6 +774,7 @@ export async function startNode(
       ...(registry == null ? {} : { registry }),
       ...(master == null ? {} : { master }),
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
+      ...(engine == null ? {} : { engine }),
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),

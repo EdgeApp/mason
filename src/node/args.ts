@@ -109,6 +109,8 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
   const options: NodeOptions = {
     role,
     data: resolveDataDir(single(args, '--data')),
+    // Every role runs its device engine, with the defaults.
+    engine: {},
   }
   if (args.flags.has('--worker')) options.coWorker = true
   const portValue = port(single(args, '--port'), '--port')

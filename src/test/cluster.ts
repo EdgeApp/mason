@@ -9,6 +9,7 @@ import {
 import { baseEnvironment } from '../builder/config.js'
 import type { MasterOptions } from '../master/runtime.js'
 import { startNode, type NodeOptions, type RunningNode } from '../node/serve.js'
+import type { EngineOptions } from '../node/engine.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { listHeads } from '../master/github.js'
@@ -151,8 +152,22 @@ export async function cluster(
     coWorker?: boolean
     master?: Partial<NodeOptions>
     masterOptions?: NodeOptions['masterOptions']
+    /**
+     * Runs a device engine on the master, every worker and every host, each
+     * with its own daemon home `<root>/<name>-daemon`; off by default.
+     */
+    engine?: Omit<EngineOptions, 'home'>
   } = {},
 ): Promise<Cluster> {
+  const engineFor = (name: string): Pick<NodeOptions, 'engine'> =>
+    options.engine == null
+      ? {}
+      : {
+          engine: {
+            ...options.engine,
+            home: path.join(root, `${name}-daemon`),
+          },
+        }
   const repos = new Map<string, FakeRepo>()
   const remote: MasterOptions['remote'] = async (repository) => {
     const repo = [...repos.values()].find(
@@ -176,6 +191,7 @@ export async function cluster(
     ...(options.coWorker
       ? { coWorker: true, workerOptions: { systemRun: quietMac() } }
       : {}),
+    ...engineFor('master'),
     ...options.master,
     masterOptions: {
       remote,
@@ -229,6 +245,7 @@ export async function cluster(
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
+        ...engineFor(spec.name),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
@@ -297,6 +314,7 @@ export async function cluster(
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
+        ...engineFor(name),
         ...(hostSpec.testEndpoints ? { testEndpoints: true } : {}),
         ...(hostSpec.web == null
           ? {}
