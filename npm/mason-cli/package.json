@@ -1,0 +1,57 @@
+{
+  "name": "@edge.app/mason-cli",
+  "version": "1.2.2",
+  "description": "Mason's command line, mason, and its JavaScript client: run Maestro flows and drive devices one command at a time through a local daemon.",
+  "keywords": [
+    "mason",
+    "maestro",
+    "mobile-testing",
+    "e2e",
+    "android",
+    "ios",
+    "daemon"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EdgeApp/mason.git",
+    "directory": "npm/mason-cli"
+  },
+  "license": "Apache-2.0",
+  "author": "Edge (https://edge.app)",
+  "type": "commonjs",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "mason": "bin/mason.js"
+  },
+  "files": [
+    "bin/",
+    "dist/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "prebuild": "cd ../../types/mason && { [ -d node_modules ] || npm ci --no-audit --no-fund; } && npm run build",
+    "build": "rm -rf dist && tsc -p tsconfig.cjs.json && tsc -p tsconfig.esm.json && echo '{\"type\":\"module\"}' > dist/esm/package.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include='dist/esm/**/*.js' --test-coverage-lines=90 test/*.test.mjs"
+  },
+  "dependencies": {
+    "@edge.app/mason-types": "file:../../types/mason"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -55,6 +55,7 @@ import {
   releaseVersion,
   tarballName,
 } from './build.js'
+import type { NpmPackOptions } from './npmPack.js'
 import {
   checkOffer,
   receiveUpdate,
@@ -2351,6 +2352,7 @@ describe('Releases, install.sh and updates', function () {
         }
       ).version
       const published: string[][] = []
+      const packed: NpmPackOptions[] = []
       const write = process.stdout.write.bind(process.stdout)
       process.stdout.write = (() => true) as typeof process.stdout.write
       try {
@@ -2363,6 +2365,14 @@ describe('Releases, install.sh and updates', function () {
               gh: async (args) => {
                 published.push(args)
               },
+              pack: async (options) => {
+                packed.push(options)
+                mkdirSync(path.join(options.out, 'npm'), { recursive: true })
+                mkdirSync(path.join(options.out, 'stage'), { recursive: true })
+                const tgz = path.join(options.out, 'npm', 'pack.tgz')
+                writeFileSync(tgz, '')
+                return [tgz]
+              },
             },
           ),
           0,
@@ -2370,6 +2380,19 @@ describe('Releases, install.sh and updates', function () {
       } finally {
         process.stdout.write = write
       }
+      // The release packs the npm packages too, from the same binaries, into
+      // <out>/npm, and publishes none of them.
+      assert.equal(packed.length, 1)
+      assert.equal(packed[0]!.out, out)
+      assert.equal(packed[0]!.version, current)
+      assert.equal(packed[0]!.binaries, binaries)
+      assert.deepEqual(packed[0]!.platforms, [here])
+      assert(existsSync(path.join(out, 'npm', 'pack.tgz')))
+      assert(!existsSync(path.join(out, 'stage')), 'the stage is removed')
+      assert(
+        !published[0]!.some((file) => file.startsWith(path.join(out, 'npm'))),
+        'no npm package is published',
+      )
       assert.deepEqual(published[0]!.slice(0, 5), [
         'release',
         'create',

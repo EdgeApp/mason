@@ -24,7 +24,8 @@
     "test:lib:mocha": "mocha --require=./lib/test/fixtureRoots.test.js --timeout 10000 --ignore 'lib/web/**' 'lib/**/*.test.js' && mocha --require=./lib/test/fixtureRoots.test.js --require=./lib/web/test/setup.js --timeout 10000 'lib/web/**/*.test.js'",
     "start": "node lib/cli.js serve",
     "mason": "node lib/cli.js",
-    "tokens": "node scripts/tokens.mjs"
+    "tokens": "node scripts/tokens.mjs",
+    "pack:npm": "npm run build && node scripts/pack-npm.ts"
   },
   "dependencies": {
     "acorn": "8.19.0",

@@ -17,6 +17,7 @@ import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
 import { releasesRepository } from '../version.js'
 import { copyDrivers, goBuild, goCommands } from './goBuild.js'
+import { npmPack, type NpmPackOptions } from './npmPack.js'
 import {
   download,
   extract,
@@ -128,6 +129,22 @@ export async function buildArgon2X64(
     },
   )
   return path.join(argon2Dir, 'build', 'Release', 'argon2.node')
+}
+
+/**
+ * Which of `lib/` a release or the `@edge.app/mason` package ships: tests and
+ * their helpers stay out, and so does tsc's copy of the web app, since the
+ * nodes serve only its bundle.
+ */
+export function libFilter(lib: string): (source: string) => boolean {
+  return (source) => {
+    const parts = path.relative(lib, source).split(path.sep)
+    return (
+      !/\.test\.js(\.map)?$/.test(source) &&
+      !parts.includes('test') &&
+      (parts[0] !== 'web' || parts.length === 1 || parts[1] === 'bundles')
+    )
+  }
 }
 
 /** Copies the Go binaries of a platform into `<root>/bin`, and the drivers beside it. */
@@ -283,18 +300,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     // Mason itself, with the web app's bundle (lib/web/bundles), without its tests.
     cpSync(path.join(options.repo, 'lib'), path.join(root, 'lib'), {
       recursive: true,
-      // Tests and their helpers stay out of a release, and so does tsc's
-      // copy of the web app: the nodes serve only its bundle.
-      filter: (source) => {
-        const parts = path
-          .relative(path.join(options.repo, 'lib'), source)
-          .split(path.sep)
-        return (
-          !/\.test\.js(\.map)?$/.test(source) &&
-          !parts.includes('test') &&
-          (parts[0] !== 'web' || parts.length === 1 || parts[1] === 'bundles')
-        )
-      },
+      filter: libFilter(path.join(options.repo, 'lib')),
     })
     // The fonts, icons and logo the web app is drawn with, and their licences.
     cpSync(path.join(options.repo, 'assets'), path.join(root, 'assets'), {
@@ -459,6 +465,8 @@ export async function releaseMain(
     build?: Partial<ReleaseOptions>
     /** Runs `gh` with these arguments. */
     gh?: (args: string[]) => Promise<void>
+    /** Packs the npm packages; `npmPack` by default. */
+    pack?: (options: NpmPackOptions) => Promise<string[]>
   } = {},
 ): Promise<number> {
   const value = (flag: string): string | undefined => {
@@ -488,14 +496,47 @@ export async function releaseMain(
   for (const platform of chosen)
     if (!platforms.includes(platform))
       throw new Error(`Unknown platform ${platform}`)
+  const log = (text: string): void => {
+    process.stdout.write(text)
+  }
+  const outDir = path.resolve(out)
+  const releasePlatforms: ReleasePlatform[] =
+    chosen.length === 0 ? [...platforms] : chosen
+  // One Go build serves both the release and the npm packages.
+  const goOut = path.join(outDir, '.go')
+  const binaries =
+    overrides.build?.binaries ??
+    (await goBuild({
+      repo,
+      version,
+      out: goOut,
+      platforms: releasePlatforms,
+      log,
+    }))
   const files = await buildRelease({
     repo,
     version,
-    out: path.resolve(out),
-    ...(chosen.length === 0 ? {} : { platforms: chosen }),
-    log: (text) => process.stdout.write(text),
+    out: outDir,
+    platforms: releasePlatforms,
+    log,
     ...overrides.build,
+    binaries,
   })
+  // The npm packages go beside the release, in <out>/npm, and are never
+  // published: --publish uploads only the release's own files.
+  const tarballs = await (overrides.pack ?? npmPack)({
+    repo,
+    out: outDir,
+    version,
+    platforms: releasePlatforms,
+    binaries,
+    log,
+  })
+  rmSync(path.join(outDir, 'stage'), { recursive: true, force: true })
+  rmSync(goOut, { recursive: true, force: true })
+  log(
+    `Packed ${tarballs.length} npm packages into ${path.join(outDir, 'npm')}\n`,
+  )
   const gh =
     overrides.gh ??
     (async (args: string[]): Promise<void> => {
