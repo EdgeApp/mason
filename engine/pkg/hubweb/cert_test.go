@@ -95,6 +95,28 @@ func TestStoredCertificate(t *testing.T) {
 	if bytes.Equal(second.Certificate[0], third.Certificate[0]) {
 		t.Fatal("IP change did not regenerate certificate")
 	}
+	// The re-issue keeps the key and still names the earlier network, so
+	// moving back to it (A, then B, then A) keeps the last certificate.
+	thirdLeaf, err := x509.ParseCertificate(third.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !thirdLeaf.PublicKey.(*ecdsa.PublicKey).Equal(second.PrivateKey.(*ecdsa.PrivateKey).Public()) {
+		t.Fatal("the address change minted a new key")
+	}
+	for _, host := range []string{"hub", "hub.local", "192.0.2.4", "192.0.2.5"} {
+		if err := thirdLeaf.VerifyHostname(host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ips[0] = netip.MustParseAddr("192.0.2.4")
+	if !bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
+		t.Fatal("returning to an earlier network re-issued the certificate")
+	}
+	ips[0] = netip.MustParseAddr("192.0.2.5")
+	if !bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
+		t.Fatal("switching networks again re-issued the certificate")
+	}
 	dns[0] = "different"
 	if bytes.Equal(third.Certificate[0], read(when).Certificate[0]) {
 		t.Fatal("hostname change did not regenerate certificate")
