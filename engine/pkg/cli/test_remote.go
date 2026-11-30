@@ -25,6 +25,18 @@ import (
 // The root accepts both global and test flags, including --device. With
 // always, an untargeted test is reordered the same way.
 func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
+	return ReorderArgs(argv, flags, always, "test")
+}
+
+// rootFlags are the root's help and version flags, which are not GlobalFlags.
+var rootFlags = []string{"help", "h", "version", "v"}
+
+// ReorderArgs is hubTestArgs for any of the named commands: when the first
+// command word on the line is one of them, global flags given after it move
+// before it, and its own flags given after a path move before the paths
+// (which follow a "--"). Without always, only a --target-hub (or
+// MAESTRO_D_HUB) line is reordered. Any other line is returned unchanged.
+func ReorderArgs(argv []string, flags []cli.Flag, always bool, commands ...string) []string {
 	takesValue := make(map[string]bool)
 	for _, flag := range flags {
 		f, ok := flag.(cli.DocGenerationFlag)
@@ -41,6 +53,7 @@ func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
 	options := []string{argv[0]}
 	var testOptions []string
 	var paths []string
+	command := ""
 	test, targeted := false, os.Getenv("MAESTRO_D_HUB") != ""
 	for i := 1; i < len(argv); i++ {
 		arg := argv[i]
@@ -51,8 +64,8 @@ func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			if test {
 				paths = append(paths, arg)
-			} else if arg == "test" {
-				test = true
+			} else if slices.Contains(commands, arg) {
+				test, command = true, arg
 			} else {
 				return argv // one-shot or other command, including "hub"
 			}
@@ -66,7 +79,9 @@ func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
 			}
 		}
 		dest := &testOptions
-		if global[name] {
+		// The root's own --help and --version stay before the command:
+		// `mason --help test` is the root's help.
+		if global[name] || (!test && slices.Contains(rootFlags, name)) {
 			dest = &options
 		}
 		*dest = append(*dest, arg)
@@ -78,7 +93,7 @@ func hubTestArgs(argv []string, flags []cli.Flag, always bool) []string {
 	if !test || (!targeted && !always) {
 		return argv
 	}
-	options = append(options, "test")
+	options = append(options, command)
 	options = append(options, testOptions...)
 	return append(append(options, "--"), paths...)
 }
