@@ -763,17 +763,19 @@ type CloudStatus struct {
 
 // Info is the content of daemon.json.
 type Info struct {
-	Name       string   `json:"name"`
-	PID        int      `json:"pid"`
-	APIVersion string   `json:"apiVersion"`
-	Version    string   `json:"version"`
-	SocketPath string   `json:"socketPath"`
-	HTTPAddr   string   `json:"httpAddr,omitempty"`
-	WebAddr    string   `json:"webAddr,omitempty"`
-	StartedAt  string   `json:"startedAt"`
-	StartArgs  []string `json:"startArgs,omitempty"`
-	RunDir     string   `json:"runDir"`
-	ReportsDir string   `json:"reportsDir"`
+	Name       string `json:"name"`
+	PID        int    `json:"pid"`
+	APIVersion string `json:"apiVersion"`
+	Version    string `json:"version"`
+	SocketPath string `json:"socketPath"`
+	// FrontSocket is Mason's engine's front socket (listener.go).
+	FrontSocket string   `json:"frontSocket,omitempty"`
+	HTTPAddr    string   `json:"httpAddr,omitempty"`
+	WebAddr     string   `json:"webAddr,omitempty"`
+	StartedAt   string   `json:"startedAt"`
+	StartArgs   []string `json:"startArgs,omitempty"`
+	RunDir      string   `json:"runDir"`
+	ReportsDir  string   `json:"reportsDir"`
 	// IdleTimeout is in seconds; 0 = never.
 	IdleTimeout int `json:"idleTimeout"`
 	// TLS is true when the TCP listener serves HTTPS.

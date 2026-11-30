@@ -90,5 +90,8 @@ func deviceLocation(d DeviceInfo, caller string) string {
 
 // callerMachine is CallerMachine for a request this daemon serves directly.
 func (s *Server) callerMachine(r *http.Request) string {
-	return CallerMachine(r, CallerFrom(r.Context()).Addr == "", MachineName())
+	c := CallerFrom(r.Context())
+	// The front socket is a unix socket: a principal's request is from
+	// this machine unless it names another.
+	return CallerMachine(r, c.Addr == "" || c.Principal != nil, MachineName())
 }

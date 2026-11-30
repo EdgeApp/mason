@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
@@ -56,5 +57,25 @@ func TestRunSetsTheCacheAndRunsTheHubApp(t *testing.T) {
 	}
 	if code := run([]string{"mason-engine", "--no-such-flag"}, env, home, &stderr); code != 2 {
 		t.Errorf("bad usage: exit %d", code)
+	}
+	// serve replaces the hub commands; without its flags it is a usage
+	// error, and a key it cannot read fails with 1.
+	if code := run([]string{"mason-engine", "serve", "--help"}, env, home, &stderr); code != 0 {
+		t.Errorf("serve --help: exit %d", code)
+	}
+	if code := run([]string{"mason-engine", "start", "--foreground"}, env, home, &stderr); code != 2 {
+		t.Errorf("start: exit %d", code)
+	}
+	stderr.Reset()
+	if code := run([]string{"mason-engine", "serve", "--name", "n"}, env, home, &stderr); code != 2 || !strings.Contains(stderr.String(), "admin-socket") {
+		t.Errorf("serve without its sockets: exit %d, %s", code, stderr.String())
+	}
+	dir := t.TempDir()
+	t.Setenv("MASON_DAEMON_HOME", dir)
+	stderr.Reset()
+	code := run([]string{"mason-engine", "serve", "--home", dir, "--admin-socket", filepath.Join(dir, "a.sock"), "--front-socket", filepath.Join(dir, "f.sock"),
+		"--principal-key-file", filepath.Join(dir, "missing"), "--name", "n"}, env, home, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "--principal-key-file") {
+		t.Errorf("serve with no key: exit %d, %s", code, stderr.String())
 	}
 }

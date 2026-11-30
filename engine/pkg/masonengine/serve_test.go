@@ -1,0 +1,539 @@
+package masonengine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/config"
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/hub"
+	"github.com/urfave/cli/v2"
+)
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// shortTemp is a private directory short enough for a unix socket path.
+func shortTemp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir, _ = filepath.EvalSymlinks(dir)
+	return dir
+}
+
+// engine is one in-process `serve`.
+type engine struct {
+	t     *testing.T
+	dir   string
+	key   []byte
+	opts  Options
+	out   *syncBuf
+	done  chan error
+	stop  context.CancelFunc
+	stdin *io.PipeWriter
+	mu    sync.Mutex
+	boots []string
+}
+
+func (e *engine) booted() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.boots...)
+}
+
+// devices are what the engine's fake discovery lists: two phones, ready,
+// and the computer device.
+var testDevices = []daemon.DeviceInfo{
+	{ID: "mock-1", Name: "Pixel One", Platform: "android", Kind: "device", Ready: true, State: "device"},
+	{ID: "mock-2", Name: "Pixel Two", Platform: "android", Kind: "device", Ready: true, State: "device"},
+	{ID: daemon.ComputerID, Name: "lab", Platform: daemon.ComputerPlatform, Kind: daemon.ComputerKind, Ready: true},
+}
+
+func startEngine(t *testing.T, mutate func(*Options), mode string) *engine {
+	t.Helper()
+	dir := shortTemp(t)
+	t.Setenv(daemon.EnvHome, "")
+	t.Cleanup(func() { config.SetCacheDir("") })
+	e := &engine{t: t, dir: dir, key: bytes.Repeat([]byte{7}, KeySize), out: &syncBuf{}, done: make(chan error, 1)}
+	if err := os.WriteFile(filepath.Join(dir, "key"), e.key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opts = Options{Home: filepath.Join(dir, "home"), AdminSocket: filepath.Join(dir, "engine", "admin.sock"),
+		FrontSocket: filepath.Join(dir, "engine", "front.sock"), KeyFile: filepath.Join(dir, "key"), Name: "scratch"}
+	if mutate != nil {
+		mutate(&e.opts)
+	}
+	full := func() daemon.Deps {
+		return daemon.Deps{
+			Version: "test",
+			ListDevices: func(platform string) []daemon.DeviceInfo {
+				var out []daemon.DeviceInfo
+				for _, d := range testDevices {
+					if platform == "" || d.Platform == platform {
+						out = append(out, d)
+					}
+				}
+				return out
+			},
+			BootDevice: func(platform, name string, timeout time.Duration) (string, error) {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				e.boots = append(e.boots, name)
+				return "booted-" + name, nil
+			},
+			ShutdownDevice: func(daemon.DeviceInfo) error { return nil },
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.stop = cancel
+	stdin, w := io.Pipe()
+	e.stdin = w
+	go func() {
+		e.done <- Serve(ctx, e.opts, stdin, e.out, func() daemon.Deps { return discoveryDeps(mode, full, full) })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-e.done:
+		case <-time.After(15 * time.Second):
+			t.Error("engine did not stop")
+		}
+	})
+	return e
+}
+
+func (e *engine) ready() string {
+	e.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		out := e.out.String()
+		if strings.Contains(out, "READY") || strings.Contains(out, "FAILED") {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatalf("no startup line: %q", e.out.String())
+	return ""
+}
+
+func (e *engine) header(sub, role string) string {
+	now := time.Now().Unix()
+	return SignPrincipal(e.key, daemon.Principal{Sub: sub, Role: role, Node: e.opts.Name, IssuedAt: now, Expires: now + 60})
+}
+
+type answer struct {
+	status int
+	body   map[string]any
+	header http.Header
+}
+
+func (a answer) code() string {
+	e, _ := a.body["error"].(map[string]any)
+	c, _ := e["code"].(string)
+	return c
+}
+
+func (a answer) message() string {
+	e, _ := a.body["error"].(map[string]any)
+	m, _ := e["message"].(string)
+	return m
+}
+
+func (a answer) ids() []string {
+	devs, _ := a.body["devices"].([]any)
+	var out []string
+	for _, d := range devs {
+		out = append(out, d.(map[string]any)["id"].(string))
+	}
+	return out
+}
+
+// call sends one request over sock, with the principal header when it is
+// not "".
+func (e *engine) call(sock, method, path, principal string, body any) answer {
+	e.t.Helper()
+	return e.callWith(sock, method, path, principal, nil, body)
+}
+
+func (e *engine) callWith(sock, method, path, principal string, headers map[string]string, body ...any) answer {
+	e.t.Helper()
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	var rd io.Reader
+	if len(body) > 0 && body[0] != nil {
+		raw, _ := json.Marshal(body[0])
+		rd = bytes.NewReader(raw)
+	}
+	req, _ := http.NewRequest(method, "http://engine"+path, rd)
+	if principal != "" {
+		req.Header.Set(daemon.HeaderPrincipal, principal)
+	}
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+	a := answer{status: res.StatusCode, header: res.Header}
+	_ = json.NewDecoder(res.Body).Decode(&a.body)
+	return a
+}
+
+func (e *engine) admin(method, path string, body any) answer {
+	return e.call(e.opts.AdminSocket, method, path, "", body)
+}
+
+func (e *engine) front(method, path string, body any) answer {
+	return e.call(e.opts.FrontSocket, method, path, e.header("key:7", "developer"), body)
+}
+
+func TestServe_SocketsAndPrincipals(t *testing.T) {
+	e := startEngine(t, func(o *Options) { o.ShareLocal = true }, "")
+	line := e.ready()
+	if !strings.HasPrefix(line, "READY socket="+e.opts.AdminSocket+" front="+e.opts.FrontSocket+" pid=") {
+		t.Fatalf("READY line %q", line)
+	}
+	// The admin socket is local and full power; a principal there is
+	// ignored.
+	if a := e.call(e.opts.AdminSocket, "GET", "/v1/status", e.header("key:7", "developer"), nil); a.status != 200 {
+		t.Fatalf("admin status: %+v", a)
+	}
+	if a := e.admin("GET", "/v1/config/devices", nil); a.status != 200 {
+		t.Fatalf("admin config: %+v", a)
+	}
+	// The front socket refuses a request without a valid principal, the
+	// mesh's own /v1/hub included.
+	for _, path := range []string{"/v1/devices", "/v1/hub"} {
+		if a := e.call(e.opts.FrontSocket, "GET", path, "", nil); a.status != 401 || a.code() != "USAGE" || !strings.Contains(a.message(), "missing X-Mason-Principal") {
+			t.Fatalf("%s without a principal: %+v", path, a)
+		}
+		bad := e.header("key:7", "developer")
+		bad = bad[:len(bad)-2] + "AA"
+		if a := e.call(e.opts.FrontSocket, "GET", path, bad, nil); a.status != 401 || !strings.Contains(a.message(), "signature does not match") {
+			t.Fatalf("%s with a bad MAC: %+v", path, a)
+		}
+	}
+	other := SignPrincipal(e.key, daemon.Principal{Sub: "key:7", Role: "developer", Node: "lab", IssuedAt: time.Now().Unix(), Expires: time.Now().Unix() + 60})
+	if a := e.call(e.opts.FrontSocket, "GET", "/v1/devices", other, nil); a.status != 401 || !strings.Contains(a.message(), `not "scratch"`) {
+		t.Fatalf("another node's principal: %+v", a)
+	}
+	if a := e.front("GET", "/v1/hub", nil); a.status != 200 {
+		t.Fatalf("hub with a principal: %+v", a)
+	}
+	// --share-local: the phones, not the computer.
+	if a := e.front("GET", "/v1/devices", nil); a.status != 200 || strings.Join(a.ids(), ",") != "mock-1@scratch,mock-2@scratch" {
+		t.Fatalf("front list: %+v", a.ids())
+	}
+	if a := e.admin("GET", "/v1/devices", nil); len(a.ids()) != 3 {
+		t.Fatalf("admin list: %v", a.ids())
+	}
+	// Through the mesh's router and the daemon's own routes alike, the
+	// node's devices are local to a front caller that names no machine,
+	// and mesh to one that names another.
+	for _, path := range []string{"/v1/devices", "/v1/devices?scope=local", "/v1/devices/mock-1"} {
+		for machine, want := range map[string]string{"": daemon.LocationLocal, "elsewhere": daemon.LocationMesh} {
+			a := e.callWith(e.opts.FrontSocket, "GET", path, e.header("key:7", "developer"), map[string]string{daemon.HeaderClientMachine: machine})
+			loc := ""
+			if d, ok := a.body["device"].(map[string]any); ok {
+				loc, _ = d["location"].(string)
+			} else if devs, _ := a.body["devices"].([]any); len(devs) > 0 {
+				loc, _ = devs[0].(map[string]any)["location"].(string)
+			}
+			if a.status != 200 || loc != want {
+				t.Errorf("%s from %q: %d %q, want %q", path, machine, a.status, loc, want)
+			}
+		}
+	}
+	// Remote refusals: shutdown, config, peer links.
+	if a := e.front("POST", "/v1/shutdown", nil); a.status != 403 {
+		t.Fatalf("front shutdown: %+v", a)
+	}
+	if a := e.front("GET", "/v1/config/devices", nil); a.status != 403 {
+		t.Fatalf("front config: %+v", a)
+	}
+	if a := e.front("GET", "/v1/hub/link", nil); a.status < 400 || !strings.Contains(a.message(), "peer links") {
+		t.Fatalf("front hub link: %+v", a)
+	}
+	// A lease with no holder names the principal.
+	a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-1"})
+	lease, _ := a.body["lease"].(map[string]any)
+	if a.status != 200 || lease["holder"] != "principal key:7" {
+		t.Fatalf("front lease: %+v", a)
+	}
+	// daemon.json: both sockets, no TCP and no page.
+	raw, err := os.ReadFile(filepath.Join(e.opts.Home, "hub", "run", "daemon.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	if err := json.Unmarshal(raw, &info); err != nil || info["frontSocket"] != e.opts.FrontSocket || info["socketPath"] != e.opts.AdminSocket || info["httpAddr"] != nil || info["webAddr"] != nil {
+		t.Fatalf("daemon.json %s", raw)
+	}
+	if _, err := os.Stat(filepath.Join(e.opts.Home, "cache")); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	// The admin socket stops it.
+	if a := e.admin("POST", "/v1/shutdown", nil); a.status != 200 {
+		t.Fatalf("admin shutdown: %+v", a)
+	}
+	select {
+	case err := <-e.done:
+		e.done <- err
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown did not stop it")
+	}
+}
+
+func TestServe_WithoutShareLocalSharesNothing(t *testing.T) {
+	e := startEngine(t, nil, "")
+	e.ready()
+	if a := e.front("GET", "/v1/devices", nil); a.status != 200 || len(a.ids()) != 0 {
+		t.Fatalf("front list: %+v", a)
+	}
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "mock-2"}); a.code() != "DEVICE_NOT_FOUND" {
+		t.Fatalf("boot: %+v", a)
+	}
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "x", "platform": "android", "create": map[string]any{"name": "x"}}); a.status != 403 || !strings.Contains(a.message(), "shares only nothing") {
+		t.Fatalf("create: %+v", a)
+	}
+}
+
+func TestServe_ShareLocalBootAndCreate(t *testing.T) {
+	e := startEngine(t, func(o *Options) { o.ShareLocal = true }, "")
+	e.ready()
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "mock-2"}); a.status != 200 {
+		t.Fatalf("boot of a discovered device: %+v", a)
+	}
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "pixel two"}); a.status != 200 {
+		t.Fatalf("boot by name: %+v", a)
+	}
+	for _, name := range []string{"iPhone 15", "avd:Pixel_8", daemon.ComputerID, ""} {
+		if a := e.front("POST", "/v1/devices", map[string]any{"name": name}); a.status != 404 || a.code() != "DEVICE_NOT_FOUND" {
+			t.Fatalf("boot of %q: %+v", name, a)
+		}
+	}
+	a := e.front("POST", "/v1/devices", map[string]any{"name": "x", "platform": "android", "create": map[string]any{"name": "x", "deviceType": "pixel_8"}})
+	details, _ := a.body["error"].(map[string]any)["details"].(map[string]any)
+	if a.status != 403 || a.message() != "this node creates no devices for a remote caller until P6 pushes its device configuration" || details["field"] != "name" {
+		t.Fatalf("create: %+v", a)
+	}
+	if b := e.booted(); len(b) != 0 {
+		t.Fatalf("the booter ran for %v", b)
+	}
+	// The admin socket boots as today: an unknown simulator reaches the
+	// booter.
+	e.admin("POST", "/v1/devices", map[string]any{"name": "Pixel_9", "platform": "android"})
+	if b := e.booted(); len(b) != 1 {
+		t.Fatalf("admin boot: %v", b)
+	}
+}
+
+func TestServe_OnlyRefusesAnUnlistedBoot(t *testing.T) {
+	e := startEngine(t, func(o *Options) { o.ShareLocal = true }, "only:mock-2")
+	e.ready()
+	if a := e.front("GET", "/v1/devices", nil); strings.Join(a.ids(), ",") != "mock-2@scratch" {
+		t.Fatalf("list: %v", a.ids())
+	}
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "mock-1"}); a.code() != "DEVICE_NOT_FOUND" {
+		t.Fatalf("boot of mock-1: %+v", a)
+	}
+	if a := e.front("POST", "/v1/devices", map[string]any{"name": "mock-2"}); a.status != 200 {
+		t.Fatalf("boot of mock-2: %+v", a)
+	}
+	if a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-1"}); a.code() != "DEVICE_NOT_FOUND" {
+		t.Fatalf("lease of mock-1: %+v", a)
+	}
+	if b := e.booted(); len(b) != 0 {
+		t.Fatalf("the booter ran for %v", b)
+	}
+}
+
+func TestServe_ExitWithStdin(t *testing.T) {
+	e := startEngine(t, func(o *Options) { o.ExitWithStdin = true }, "")
+	e.ready()
+	_ = e.stdin.Close()
+	select {
+	case err := <-e.done:
+		e.done <- err
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not exit with its stdin")
+	}
+	for _, p := range []string{e.opts.AdminSocket, e.opts.FrontSocket} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s left: %v", p, err)
+		}
+	}
+	// Without the flag a closed stdin changes nothing.
+	f := startEngine(t, nil, "")
+	f.ready()
+	_ = f.stdin.Close()
+	select {
+	case <-f.done:
+		t.Fatal("exited without --exit-with-stdin")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if a := f.admin("GET", "/v1/status", nil); a.status != 200 {
+		t.Fatalf("status: %+v", a)
+	}
+}
+
+// nodeNames are the testdata/nodenames.json pairs, which masond's
+// TypeScript test checks too.
+func nodeNames(t *testing.T) []struct{ Host, Name string } {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "nodenames.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Names []struct{ Host, Name string } `json:"names"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Names) == 0 {
+		t.Fatalf("nodenames.json: %v", err)
+	}
+	return doc.Names
+}
+
+// masond derives a node's name from its host name as DefaultHubName does,
+// and serve takes only valid hub names: a mixed-case host name is refused
+// as it is, and accepted as masond derives it.
+func TestServe_NodeNames(t *testing.T) {
+	for _, pair := range nodeNames(t) {
+		if got := daemon.HubNameOf(pair.Host); got != pair.Name || !hub.ValidName(got) {
+			t.Errorf("HubNameOf(%q) = %q, want %q", pair.Host, got, pair.Name)
+		}
+		if pair.Host != pair.Name && hub.ValidName(pair.Host) {
+			t.Errorf("%q is a valid name, yet masond rewrites it", pair.Host)
+		}
+	}
+}
+
+func TestServe_Failures(t *testing.T) {
+	cases := map[string]struct {
+		key  []byte
+		path string
+		name string
+		want string
+	}{
+		"short key":   {key: []byte("short"), want: "FAILED code=USAGE --principal-key-file "},
+		"missing key": {path: "missing", want: "FAILED code=USAGE --principal-key-file: "},
+		// The router lowercases the suffixes clients send back: a name
+		// that is not a hub name would never match itself.
+		"mixed-case name": {name: "Lab-Mac", key: make([]byte, KeySize), want: `FAILED code=USAGE --name "Lab-Mac": a node name is 1-32 of a-z, 0-9 and -`},
+		"underscore name": {name: "lab_mac", key: make([]byte, KeySize), want: `FAILED code=USAGE --name "lab_mac"`},
+		"long name":       {name: strings.Repeat("a", 33), key: make([]byte, KeySize), want: "FAILED code=USAGE --name "},
+		"empty name":      {name: "", key: make([]byte, KeySize), want: `FAILED code=USAGE --name ""`},
+	}
+	for name, c := range cases {
+		dir := shortTemp(t)
+		t.Setenv(daemon.EnvHome, "")
+		keyFile := filepath.Join(dir, "key")
+		if c.path != "" {
+			keyFile = filepath.Join(dir, c.path)
+		} else if err := os.WriteFile(keyFile, c.key, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		nodeName := "n"
+		if strings.HasSuffix(name, " name") {
+			nodeName = c.name
+		}
+		var out bytes.Buffer
+		err := Serve(context.Background(), Options{Home: filepath.Join(dir, "home"), AdminSocket: filepath.Join(dir, "a.sock"),
+			FrontSocket: filepath.Join(dir, "f.sock"), KeyFile: keyFile, Name: nodeName}, strings.NewReader(""), &out, nil)
+		if ExitCode(err) != 1 || !strings.HasPrefix(out.String(), c.want) {
+			t.Errorf("%s: %v %q", name, err, out.String())
+		}
+	}
+	// A second engine on one home: FAILED code=HUB_RUNNING, once.
+	e := startEngine(t, nil, "")
+	e.ready()
+	var out bytes.Buffer
+	o := e.opts
+	o.AdminSocket, o.FrontSocket = filepath.Join(e.dir, "2", "a.sock"), filepath.Join(e.dir, "2", "f.sock")
+	err := Serve(context.Background(), o, strings.NewReader(""), &out, func() daemon.Deps { return daemon.Deps{} })
+	if ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=HUB_RUNNING ") || strings.Count(out.String(), "\n") != 1 {
+		t.Fatalf("second engine: %v %q", err, out.String())
+	}
+	// Bad lease flags are usage errors before anything binds.
+	for _, bad := range []Options{{LeaseMax: []string{"=8h"}}, {LeaseMax: []string{"soon"}}, {ReservationLead: "soon"}} {
+		bad.Home, bad.AdminSocket, bad.FrontSocket, bad.KeyFile, bad.Name = o.Home+"x", o.AdminSocket+"x", o.FrontSocket+"x", e.opts.KeyFile, "n"
+		out.Reset()
+		if err := Serve(context.Background(), bad, strings.NewReader(""), &out, func() daemon.Deps { return daemon.Deps{} }); ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=USAGE") {
+			t.Errorf("%+v: %v %q", bad, err, out.String())
+		}
+	}
+	// A socket path the system cannot bind: a plain error, reported as
+	// DAEMON_UNAVAILABLE.
+	long := o
+	long.Home = o.Home + "-long"
+	long.AdminSocket = filepath.Join(e.dir, strings.Repeat("s", 120), "a.sock")
+	out.Reset()
+	err = Serve(context.Background(), long, strings.NewReader(""), &out, func() daemon.Deps { return daemon.Deps{} })
+	if ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=DAEMON_UNAVAILABLE ") || !errors.Is(err, err.(*ExitError).Err) || err.Error() != err.(*ExitError).Err.Error() {
+		t.Fatalf("long socket path: %v %q", err, out.String())
+	}
+	if ExitCode(os.ErrNotExist) != 2 {
+		t.Fatal("ExitCode of a plain error")
+	}
+}
+
+func TestParseLeaseFlags(t *testing.T) {
+	max, devs, err := parseLeaseMax([]string{"2h", "mock-1=30m", "4h"})
+	if err != nil || max != 4*time.Hour || len(devs) != 1 || devs[0].Device != "mock-1" || devs[0].Max != 30*time.Minute {
+		t.Fatalf("lease max: %v %v %v", max, devs, err)
+	}
+	if lead, err := parseReservationLead(" "); err != nil || lead != daemon.DefaultReservationLead {
+		t.Fatalf("default lead: %v %v", lead, err)
+	}
+	if lead, err := parseReservationLead("90m"); err != nil || lead != 90*time.Minute {
+		t.Fatalf("lead: %v %v", lead, err)
+	}
+}
+
+func TestCommand_Arguments(t *testing.T) {
+	app := &cli.App{Name: "mason-engine", Commands: []*cli.Command{Command(nil, nil)}, ExitErrHandler: func(*cli.Context, error) {}}
+	err := app.Run([]string{"mason-engine", "serve", "--admin-socket", "a", "--front-socket", "f", "--principal-key-file", "k", "--name", "n", "extra"})
+	if err == nil || !strings.Contains(err.Error(), "no arguments") || ExitCode(err) != 2 {
+		t.Fatalf("extra argument: %v", err)
+	}
+}

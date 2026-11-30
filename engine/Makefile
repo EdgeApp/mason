@@ -1,9 +1,9 @@
 .PHONY: gen gen-check cover-changed build size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
 
 # Build variables
-# maestro-d is maestro-runner plus the daemon commands. mason-engine is the
-# hub app under Mason's name, and mason Mason's command line, for macOS and
-# Linux only.
+# maestro-d is maestro-runner plus the daemon commands. mason-engine is
+# Mason's engine (serve, which masond runs), and mason Mason's command line,
+# for macOS and Linux only.
 BINARY_NAME=maestro-d
 COMMANDS=maestro-d maestro-d-hub mason-engine mason
 VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -103,7 +103,7 @@ test-coverage-check:
 COVER_BASE?=origin/master
 # The server and command tests drive one another through the package boundary.
 # Instrument this group together so those calls count in the package they exercise.
-COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/...
+COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/... ./pkg/masonengine/...
 COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/...
 cover-changed:
 	@rm -rf .cover && mkdir -p .cover/bin

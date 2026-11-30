@@ -60,6 +60,8 @@ testdata/
 !/scripts/test_tvos_coverage.py
 # maestro-d: the end-to-end tests' data is tracked
 !e2e/testdata/
+# Mason's engine: the X-Mason-Principal golden is tracked
+!/pkg/masonengine/testdata/
 docs_local/
 research/
 examples/
