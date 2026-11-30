@@ -158,9 +158,11 @@ func TestUpdateNeedsItsOwnMasond(t *testing.T) {
 	env := []string{"PATH=" + filepath.Dir(onPath)}
 	noApp := func() (*cli.App, []cli.Flag) { t.Fatal("mason ran its own app"); return nil, nil }
 
+	// With masond only on PATH, update is the binary's own: this one is in
+	// no install, so it says so and never runs PATH's masond.
 	var stderr bytes.Buffer
 	if code := run([]string{"mason", "update"}, env, &stderr, noApp); code != 1 || len(*calls) != 0 ||
-		stderr.String() != "mason update needs the Mason service (masond). Install it with install.sh, or run it where Mason is installed.\n" {
+		!strings.Contains(stderr.String(), "mason update updates an install made by install.sh") {
 		t.Errorf("update with masond on PATH only: exit %d, %v, %q", code, *calls, stderr.String())
 	}
 	// Any other lifecycle command takes PATH's.

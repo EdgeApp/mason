@@ -62,6 +62,12 @@ this same release on them.
 - `… | bash -s -- uninstall worker` stops the service and removes the programs
   (`/opt/mason`, `/usr/local/bin/mason` and `/usr/local/bin/masond`); the data
   directory is kept.
+- `… | bash -s -- --cli` installs only `mason`, from the release's CLI archive
+  (checked against `SHA256SUMS.cli`), in `/opt/mason-cli`, or `~/.mason/cli`
+  and `~/.local/bin/mason` with `--user`. It takes no role, and `mason update`
+  updates it to the latest release (or `--version <x.y.z>`), never to an older
+  one, keeping the release that ran before. `… | bash -s -- --cli uninstall`
+  removes it; an uninstall removes only the links into its own install.
 
 ### A worker on the master's computer
 
