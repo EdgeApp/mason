@@ -1,0 +1,39 @@
+{
+  "generatedBy": "controlSocketPath(dir) from lib/node/control.js, run with node for data directories that do not exist, so the owner is the uid below",
+  "uid": 501,
+  "tmp": "/private/tmp",
+  "cases": [
+    {
+      "dir": "/Users/someone/.mason",
+      "path": "/Users/someone/.mason/control.sock"
+    },
+    {
+      "dir": "/var/lib/mason",
+      "path": "/var/lib/mason/control.sock"
+    },
+    {
+      "dir": "/srv/mason data/node",
+      "path": "/srv/mason data/node/control.sock"
+    },
+    {
+      "dir": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/control.sock"
+    },
+    {
+      "dir": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "/private/tmp/mason-control-501/dc1cc93ae9cfde19886edb6a.sock"
+    },
+    {
+      "dir": "/ééééééééééééééééééééééééééééééééééééééééééé",
+      "path": "/ééééééééééééééééééééééééééééééééééééééééééé/control.sock"
+    },
+    {
+      "dir": "/éééééééééééééééééééééééééééééééééééééééééééé",
+      "path": "/private/tmp/mason-control-501/1786f70cf7465216c8a390d7.sock"
+    },
+    {
+      "dir": "/srv/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/mason",
+      "path": "/private/tmp/mason-control-501/408bd12e53d72e21c9cb7fea.sock"
+    }
+  ]
+}

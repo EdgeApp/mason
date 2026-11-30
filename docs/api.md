@@ -236,13 +236,13 @@ approver's current role, with no scopes and no expiry, named
 than the creator's role now, and nothing once they are disabled. Sign-ins
 are kept in memory for ten minutes; a master restart ends them.
 
-| Method and path                            | What it does                                                                                                                                     | Who                                   |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
-| `POST /api/v2/cli/login`                   | Starts a sign-in: `{ client }`, the CLI's `<user>@<hostname>`, 1 to 109 characters (else 400). At most 10 a minute per client address, else 429. | none                                  |
-| `POST /api/v2/cli/login/token`             | Polls: `{ deviceCode }`. 200 `{ token, key: { id, name, role } }` once, after the approval; else 400 with an `error` below.                      | none                                  |
-| `GET /api/v2/cli/login/:userCode`          | `{ client, address, createdAt, expiresAt, canApprove }`. 404 once the sign-in has expired or was used, or for an unknown code.                   | a signed-in person, not a key         |
-| `POST /api/v2/cli/login/:userCode/approve` | Makes the key: `{ approved: true, key: { id, name, role } }`. 404 for an expired or used code.                                                   | a signed-in person with `keys.create` |
-| `POST /api/v2/cli/login/:userCode/deny`    | Ends the sign-in: `{ denied: true }`.                                                                                                            | a signed-in person                    |
+| Method and path                            | What it does                                                                                                                                                                           | Who                                   |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `POST /api/v2/cli/login`                   | Starts a sign-in: `{ client }`, the CLI's `<user>@<hostname>`, 1 to 109 characters (else 400). At most 10 a minute per client address, else 429.                                       | none                                  |
+| `POST /api/v2/cli/login/token`             | Polls: `{ deviceCode }`. 200 `{ token, key: { id, name, role }, account }` once, after the approval (`account` is the approver's username, else name); else 400 with an `error` below. | none                                  |
+| `GET /api/v2/cli/login/:userCode`          | `{ client, address, createdAt, expiresAt, canApprove }`. 404 once the sign-in has expired or was used, or for an unknown code.                                                         | a signed-in person, not a key         |
+| `POST /api/v2/cli/login/:userCode/approve` | Makes the key: `{ approved: true, key: { id, name, role } }`. 404 for an expired or used code.                                                                                         | a signed-in person with `keys.create` |
+| `POST /api/v2/cli/login/:userCode/deny`    | Ends the sign-in: `{ denied: true }`.                                                                                                                                                  | a signed-in person                    |
 
 The start answers:
 

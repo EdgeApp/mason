@@ -52,6 +52,8 @@ export interface CliLoginKey {
 export interface CliLoginToken {
   token: string
   key: CliLoginKey
+  /** Who approved, so whose key it is: their username, else their name. */
+  account: string
 }
 
 /** `GET /api/v2/cli/login/:userCode`: a pending sign-in, for the page. */
@@ -102,6 +104,7 @@ export const asCliLoginKey = asObject<CliLoginKey>({
 export const asCliLoginToken = asObject<CliLoginToken>({
   token: asString,
   key: asCliLoginKey,
+  account: asString,
 })
 
 export const asCliLoginInfo = asObject<CliLoginInfo>({

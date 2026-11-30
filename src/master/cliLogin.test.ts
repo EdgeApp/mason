@@ -295,6 +295,7 @@ describe('mason login: device-code sign-in', function () {
       assert.match(token.json.token, /^mason_v1_[a-f0-9]{32}\./)
       assert.deepEqual(token.json.key, approved.json.key)
       assert.equal(token.json.key.role, 'developer')
+      assert.equal(token.json.account, 'CLI developer')
       // Handed over once.
       tick(5_000)
       assert.deepEqual((await poll(started.deviceCode)).json, {
@@ -682,6 +683,8 @@ describe('mason login: device-code sign-in', function () {
     const token = await poll()
     assert.equal(token.status, 200, token.text)
     assert.equal(actsAs(token.json.token), 'developer')
+    // The key is the host session's person's.
+    assert.equal(token.json.account, 'CLI developer')
     // A tester's host session: no approval, but a deny.
     const denied = (
       await toHost('POST', '/api/v2/cli/login', {

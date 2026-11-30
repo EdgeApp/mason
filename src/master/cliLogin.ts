@@ -305,7 +305,13 @@ export function cliLoginRoutes(
         )
         return key
       })
-      logins.approved(login, { token: made.token, key: keyOf(made) })
+      // The CLI says whose key it now holds.
+      const approver = master.people.person(actor.accountId!)
+      logins.approved(login, {
+        token: made.token,
+        key: keyOf(made),
+        account: approver?.username ?? approver?.name ?? actor.label,
+      })
       return { approved: true, key: keyOf(made) }
     }),
   )

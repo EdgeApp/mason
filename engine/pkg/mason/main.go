@@ -16,6 +16,7 @@ import (
 	engine "github.com/devicelab-dev/maestro-runner/pkg/cli"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/cmds"
 )
 
 const description = `Mason's command line: run Maestro flows on this computer's devices, and
@@ -29,7 +30,11 @@ drive them one command at a time through a local daemon.
 
 A one-shot's help shows its mason device <id> <command> form. The service
 commands (master, worker, host, helper, setup, update, import, status) are
-run by masond.`
+run by masond.
+
+  mason login https://<master>:9300 --pin sha256//…   # sign in, store a target
+  mason targets list
+  mason api GET /api/v2/keys --target <name>`
 
 // deviceWords are the engine commands that act on one device; mason runs
 // them as `device <id> <command>`, besides every one-shot.
@@ -123,6 +128,7 @@ func tree(base []*cli.Command) []*cli.Command {
 	for _, w := range topWords {
 		out = append(out, byName[w])
 	}
+	out = append(out, cmds.Commands(masonVersion())...)
 	return append(out,
 		&cli.Command{
 			Name:        "daemon",
@@ -209,6 +215,7 @@ func run(argv, env []string, stderr io.Writer, mk func() (*cli.App, []cli.Flag))
 		return runMasond(argv, env, stderr)
 	}
 	app, flags := mk()
+	cmds.SetEnv(app, env)
 	args, err := deviceArgs(argv, app, flags)
 	if err == nil {
 		args = engine.ReorderArgs(args, flags, true, "test", "screenshot")
@@ -225,6 +232,11 @@ func exitCode(err error, stderr io.Writer) int {
 	var ue usageError
 	if errors.As(err, &ue) {
 		fmt.Fprintf(stderr, "Error: %s\n", ue.msg)
+		return 2
+	}
+	var ce *cmds.UsageError
+	if errors.As(err, &ce) {
+		fmt.Fprintf(stderr, "Error: %s\n", ce.Msg)
 		return 2
 	}
 	var ec cli.ExitCoder
