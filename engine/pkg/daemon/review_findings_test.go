@@ -11,7 +11,8 @@ import (
 
 // A config id is qualified at its last @, as the mesh splits ids, so a
 // local id that contains @ reaches config.json whole; an @ at either end is
-// part of the id, and a qualified id must name this hub.
+// part of the id, a blank suffix leaves it unqualified, as splitID does,
+// and a qualified id must name this hub.
 func TestReviewFinding6HR3_ConfigIDSplitsAtTheLastAt(t *testing.T) {
 	for _, tc := range []struct {
 		raw, want string
@@ -24,6 +25,8 @@ func TestReviewFinding6HR3_ConfigIDSplitsAtTheLastAt(t *testing.T) {
 		{raw: " mock-1 @lab-a", want: "mock-1"},
 		{raw: "@lab-a", want: "@lab-a"},
 		{raw: "mock-1@", want: "mock-1@"},
+		{raw: "mock-1@ ", want: "mock-1"},
+		{raw: "a@b@\t", want: "a@b"},
 		{raw: "a@b", refusal: "hub b"},
 		{raw: "a@lab-a@b", refusal: "hub b"},
 		{raw: "mock-1@other", refusal: "hub other"},
