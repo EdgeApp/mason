@@ -1,0 +1,116 @@
+package mason
+
+import (
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+
+	"github.com/urfave/cli/v2"
+
+	engine "github.com/devicelab-dev/maestro-runner/pkg/cli"
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/cmds"
+)
+
+// buildFlags are mason test's own flags: the build to test, and where it
+// comes from.
+var buildFlags = []cli.Flag{
+	&cli.StringFlag{
+		Name:  "build",
+		Usage: "Download the build of this run (its id), or of this branch's newest succeeded run, and install it before the flows, as --app-file does",
+	},
+	&cli.StringFlag{
+		Name:  "project",
+		Usage: "The project (its slug) whose run --build takes for a branch: needed when several projects have succeeded runs on it",
+	},
+	&cli.StringFlag{
+		Name:  "target",
+		Usage: "The target --build downloads from (a name from mason targets list; default MASON_TARGET, then the builds default)",
+	},
+	// Hidden: --data is how the other remote commands reach a local node,
+	// and builds are not served there, so it is refused with that reason.
+	&cli.StringFlag{Name: "data", Hidden: true},
+}
+
+// withBuild gives the engine's test command --build: before the flows run,
+// the build is downloaded into a temporary directory and handed to the
+// engine as the global --app-file, which its own driver installs; the
+// directory is removed when test returns, and on a signal: SIGINT and
+// SIGTERM, which the engine's handler ends the process on once the flows
+// run, and SIGHUP (a closed terminal). No daemon is involved.
+func withBuild(test *cli.Command) {
+	test.Flags = append(slices.Clone(test.Flags), buildFlags...)
+	var dir string
+	stop := func() {}
+	test.Before = func(c *cli.Context) error {
+		ref := c.String("build")
+		if c.String("data") != "" {
+			if ref != "" {
+				return cmds.HTTPSOnly("mason test --build")
+			}
+			return usagef("mason test takes no --data: it runs the flows on this computer's devices")
+		}
+		if ref == "" {
+			if c.String("target") != "" {
+				return usagef("--target names where --build downloads from: give --build <run id|branch> too")
+			}
+			if c.String("project") != "" {
+				return usagef("--project names the project whose build --build takes: give --build <run id|branch> too")
+			}
+			return nil
+		}
+		root := c.Lineage()[1]
+		// A set but empty MAESTRO_APP_FILE names no app: urfave counts it set.
+		if root.String("app-file") != "" {
+			return usagef("--build and --app-file (or MAESTRO_APP_FILE) both name the app to install: give one")
+		}
+		var err error
+		if dir, err = os.MkdirTemp("", "mason-build-"); err != nil {
+			return err
+		}
+		unwatch := removeOnSignal(dir)
+		// The engine's handler exits without waiting for removeOnSignal's.
+		withdraw := onSignalExit(func() { _ = os.RemoveAll(dir) })
+		stop = func() { withdraw(); unwatch() }
+		file, err := cmds.FetchBuild(c, masonVersion(), ref, c.String("project"), c.String("target"), root.String("platform"), dir)
+		if err != nil {
+			return err
+		}
+		return root.Set("app-file", file)
+	}
+	test.After = func(*cli.Context) error {
+		stop()
+		if dir != "" {
+			return os.RemoveAll(dir)
+		}
+		return nil
+	}
+}
+
+// onSignalExit is engine.OnSignalExit; tests swap it.
+var onSignalExit = engine.OnSignalExit
+
+// removeOnSignal removes dir when an interrupt, a termination or a hangup
+// comes first, then lets the signal take its course (the engine's own
+// handler, once the flows run, or the default, which ends the process).
+// The returned func stops watching.
+func removeOnSignal(dir string) func() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-ch:
+			os.RemoveAll(dir)
+			signal.Stop(ch)
+			if p, err := os.FindProcess(os.Getpid()); err == nil {
+				_ = p.Signal(sig)
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
+}

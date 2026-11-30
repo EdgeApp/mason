@@ -385,3 +385,15 @@ env:
 		check(0, "First case")
 	})
 }
+
+func TestOnSignalExit(t *testing.T) {
+	var ran []string
+	withdraw := OnSignalExit(func() { ran = append(ran, "a") })
+	OnSignalExit(func() { ran = append(ran, "b") })()
+	runExitHooks()
+	withdraw()
+	runExitHooks()
+	if !reflect.DeepEqual(ran, []string{"a"}) {
+		t.Errorf("ran %v", ran)
+	}
+}

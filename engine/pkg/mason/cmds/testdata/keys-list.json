@@ -1,0 +1,43 @@
+{
+  "argv": [
+    "keys",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "keys.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": "df76f84291dc81c979a6c2cc4ca8d243",
+        "name": "Setup key",
+        "role": "admin",
+        "projects": [],
+        "branches": [],
+        "createdAt": 1795994651332,
+        "revoked": false,
+        "format": "v1"
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/keys",
+      "status": 200,
+      "answer": [
+        {
+          "id": "df76f84291dc81c979a6c2cc4ca8d243",
+          "name": "Setup key",
+          "role": "admin",
+          "projects": [],
+          "branches": [],
+          "createdAt": 1795994651332,
+          "revoked": false,
+          "format": "v1"
+        }
+      ]
+    }
+  ]
+}

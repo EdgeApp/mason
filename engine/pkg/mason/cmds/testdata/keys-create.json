@@ -1,0 +1,78 @@
+{
+  "argv": [
+    "keys",
+    "create",
+    "--role",
+    "developer",
+    "--name",
+    "golden",
+    "--project",
+    "fixture",
+    "--branch",
+    "master",
+    "--out",
+    "g.key"
+  ],
+  "control": {
+    "request": {
+      "command": "keys.create",
+      "args": {
+        "role": "developer",
+        "name": "golden",
+        "projects": [
+          "fixture"
+        ],
+        "branches": [
+          "master"
+        ]
+      }
+    },
+    "result": {
+      "id": "5fa8556fa2762e9f37a8832628c27482",
+      "name": "golden",
+      "role": "developer",
+      "projects": [
+        "fixture"
+      ],
+      "branches": [
+        "master"
+      ],
+      "createdAt": 1796013396800,
+      "revoked": false,
+      "format": "v1",
+      "token": "mason_v1_5fa8556fa2762e9f37a8832628c27482.0000000000000000000000000000000000000000000"
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/keys",
+      "body": {
+        "role": "developer",
+        "name": "golden",
+        "projects": [
+          "fixture"
+        ],
+        "branches": [
+          "master"
+        ]
+      },
+      "status": 201,
+      "answer": {
+        "id": "1f9f4da6adb6de5cfea63e5f825c319a",
+        "name": "golden",
+        "role": "developer",
+        "projects": [
+          "fixture"
+        ],
+        "branches": [
+          "master"
+        ],
+        "createdAt": 1796013396813,
+        "revoked": false,
+        "format": "v1",
+        "token": "mason_v1_1f9f4da6adb6de5cfea63e5f825c319a.0000000000000000000000000000000000000000000"
+      }
+    }
+  ]
+}

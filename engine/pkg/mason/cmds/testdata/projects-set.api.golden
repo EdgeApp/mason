@@ -1,0 +1,34 @@
+{
+  "id": 3,
+  "slug": "golden-a",
+  "name": "Golden",
+  "repository": "https://github.com/fixtures/golden-a.git",
+  "format": "pipeline",
+  "timeoutSeconds": 14400,
+  "enabled": false,
+  "position": 0,
+  "defaultBranch": "master",
+  "script": {},
+  "repositories": [],
+  "tagPushes": false,
+  "webhookSecret": {
+    "set": false
+  },
+  "apps": [
+    {
+      "id": 4,
+      "bundleId": "app.edge.goldena",
+      "name": "Golden",
+      "platforms": [
+        "android"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "pattern": "master",
+      "mode": "request"
+    }
+  ],
+  "secrets": []
+}

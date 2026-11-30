@@ -1,0 +1,157 @@
+{
+  "argv": [
+    "runs",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "runs.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": "474a75af-ec80-4be5-9430-e6662f52a103",
+        "app": "fixture",
+        "project": "fixture",
+        "workflow": "build-alpha",
+        "number": 1,
+        "branch": "master",
+        "status": "succeeded",
+        "trigger": "request",
+        "created": 1795994651676,
+        "started": 1795994652128,
+        "finished": 1795994652677,
+        "commit_sha": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+        "requested_commit": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+        "automatic": 0,
+        "cancel": 0,
+        "quarantine": 0,
+        "params": {},
+        "actor": "key df76f8",
+        "requestedBy": "paul · key \"Setup key\" (df76f8)",
+        "stages": [
+          {
+            "name": "@setup",
+            "kind": "setup",
+            "status": "succeeded",
+            "display": "succeeded",
+            "attempt": 1,
+            "worker": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+            "workerName": "worker",
+            "started": 1795994651697,
+            "finished": 1795994652125,
+            "reused": false,
+            "steps": []
+          },
+          {
+            "name": "android",
+            "kind": "stage",
+            "status": "succeeded",
+            "display": "succeeded",
+            "attempt": 1,
+            "worker": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+            "workerName": "worker",
+            "started": 1795994652133,
+            "finished": 1795994652676,
+            "output": {
+              "buildId": 1,
+              "url": "https://127.0.0.1:61910/apps/1",
+              "installUrl": "https://127.0.0.1:61910/apps/1/branches/bWFzdGVy?platform=android",
+              "visible": true,
+              "variant": ""
+            },
+            "reused": false,
+            "steps": [
+              {
+                "id": 1,
+                "attempt": 1,
+                "kind": "publish",
+                "title": "publish com.example.alpha",
+                "status": "succeeded",
+                "ms": 106
+              }
+            ]
+          }
+        ],
+        "artifacts": [],
+        "tests": []
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/runs",
+      "status": 200,
+      "answer": [
+        {
+          "id": "474a75af-ec80-4be5-9430-e6662f52a103",
+          "app": "fixture",
+          "project": "fixture",
+          "workflow": "build-alpha",
+          "number": 1,
+          "branch": "master",
+          "status": "succeeded",
+          "trigger": "request",
+          "created": 1795994651676,
+          "started": 1795994652128,
+          "finished": 1795994652677,
+          "commit_sha": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+          "requested_commit": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+          "automatic": 0,
+          "cancel": 0,
+          "quarantine": 0,
+          "params": {},
+          "actor": "key df76f8",
+          "requestedBy": "paul · key \"Setup key\" (df76f8)",
+          "stages": [
+            {
+              "name": "@setup",
+              "kind": "setup",
+              "status": "succeeded",
+              "display": "succeeded",
+              "attempt": 1,
+              "worker": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+              "workerName": "worker",
+              "started": 1795994651697,
+              "finished": 1795994652125,
+              "reused": false,
+              "steps": []
+            },
+            {
+              "name": "android",
+              "kind": "stage",
+              "status": "succeeded",
+              "display": "succeeded",
+              "attempt": 1,
+              "worker": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+              "workerName": "worker",
+              "started": 1795994652133,
+              "finished": 1795994652676,
+              "output": {
+                "buildId": 1,
+                "url": "https://127.0.0.1:61910/apps/1",
+                "installUrl": "https://127.0.0.1:61910/apps/1/branches/bWFzdGVy?platform=android",
+                "visible": true,
+                "variant": ""
+              },
+              "reused": false,
+              "steps": [
+                {
+                  "id": 1,
+                  "attempt": 1,
+                  "kind": "publish",
+                  "title": "publish com.example.alpha",
+                  "status": "succeeded",
+                  "ms": 106
+                }
+              ]
+            }
+          ],
+          "artifacts": [],
+          "tests": []
+        }
+      ]
+    }
+  ]
+}

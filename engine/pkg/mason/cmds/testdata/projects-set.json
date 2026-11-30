@@ -1,0 +1,220 @@
+{
+  "argv": [
+    "projects",
+    "set",
+    "golden-c",
+    "--file",
+    "project.json"
+  ],
+  "apiArgv": [
+    "projects",
+    "set",
+    "golden-a",
+    "--file",
+    "project.json"
+  ],
+  "files": {
+    "project.json": "{\"name\":\"Golden\",\"repository\":\"https://github.com/fixtures/golden-c.git\",\"enabled\":false,\"rules\":[{\"pattern\":\"master\",\"mode\":\"request\"}],\"apps\":[{\"bundleId\":\"app.edge.goldenc\",\"name\":\"Golden\",\"platforms\":[\"android\"]}]}"
+  },
+  "apiFiles": {
+    "project.json": "{\"name\":\"Golden\",\"repository\":\"https://github.com/fixtures/golden-a.git\",\"enabled\":false,\"rules\":[{\"pattern\":\"master\",\"mode\":\"request\"}],\"apps\":[{\"bundleId\":\"app.edge.goldena\",\"name\":\"Golden\",\"platforms\":[\"android\"]}]}"
+  },
+  "control": {
+    "request": {
+      "command": "projects.set",
+      "args": {
+        "slug": "golden-c",
+        "value": {
+          "name": "Golden",
+          "repository": "https://github.com/fixtures/golden-c.git",
+          "enabled": false,
+          "rules": [
+            {
+              "pattern": "master",
+              "mode": "request"
+            }
+          ],
+          "apps": [
+            {
+              "bundleId": "app.edge.goldenc",
+              "name": "Golden",
+              "platforms": [
+                "android"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "result": {
+      "id": 2,
+      "slug": "golden-c",
+      "name": "Golden",
+      "repository": "https://github.com/fixtures/golden-c.git",
+      "format": "pipeline",
+      "timeoutSeconds": 14400,
+      "enabled": false,
+      "position": 0,
+      "defaultBranch": "master",
+      "script": {},
+      "repositories": [],
+      "tagPushes": false,
+      "webhookSecret": {
+        "set": false
+      },
+      "apps": [
+        {
+          "id": 3,
+          "bundleId": "app.edge.goldenc",
+          "name": "Golden",
+          "platforms": [
+            "android"
+          ]
+        }
+      ],
+      "rules": [
+        {
+          "pattern": "master",
+          "mode": "request"
+        }
+      ],
+      "secrets": []
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/projects/golden-a",
+      "body": {
+        "name": "Golden",
+        "repository": "https://github.com/fixtures/golden-a.git",
+        "enabled": false
+      },
+      "status": 201,
+      "answer": {
+        "id": 3,
+        "slug": "golden-a",
+        "name": "Golden",
+        "repository": "https://github.com/fixtures/golden-a.git",
+        "format": "pipeline",
+        "timeoutSeconds": 14400,
+        "enabled": false,
+        "position": 0,
+        "defaultBranch": "master",
+        "script": {},
+        "repositories": [],
+        "tagPushes": false,
+        "webhookSecret": {
+          "set": false
+        },
+        "apps": [],
+        "rules": [],
+        "secrets": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v2/projects/golden-a/apps",
+      "body": {
+        "bundleId": "app.edge.goldena",
+        "name": "Golden",
+        "platforms": [
+          "android"
+        ]
+      },
+      "status": 201,
+      "answer": {
+        "id": 4,
+        "bundleId": "app.edge.goldena",
+        "name": "Golden",
+        "platforms": [
+          "android"
+        ]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v2/projects/golden-a/rules",
+      "body": [
+        {
+          "pattern": "master",
+          "mode": "request"
+        }
+      ],
+      "status": 200,
+      "answer": {
+        "id": 3,
+        "slug": "golden-a",
+        "name": "Golden",
+        "repository": "https://github.com/fixtures/golden-a.git",
+        "format": "pipeline",
+        "timeoutSeconds": 14400,
+        "enabled": false,
+        "position": 0,
+        "defaultBranch": "master",
+        "script": {},
+        "repositories": [],
+        "tagPushes": false,
+        "webhookSecret": {
+          "set": false
+        },
+        "apps": [
+          {
+            "id": 4,
+            "bundleId": "app.edge.goldena",
+            "name": "Golden",
+            "platforms": [
+              "android"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "pattern": "master",
+            "mode": "request"
+          }
+        ],
+        "secrets": []
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v2/projects/golden-a",
+      "status": 200,
+      "answer": {
+        "id": 3,
+        "slug": "golden-a",
+        "name": "Golden",
+        "repository": "https://github.com/fixtures/golden-a.git",
+        "format": "pipeline",
+        "timeoutSeconds": 14400,
+        "enabled": false,
+        "position": 0,
+        "defaultBranch": "master",
+        "script": {},
+        "repositories": [],
+        "tagPushes": false,
+        "webhookSecret": {
+          "set": false
+        },
+        "apps": [
+          {
+            "id": 4,
+            "bundleId": "app.edge.goldena",
+            "name": "Golden",
+            "platforms": [
+              "android"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "pattern": "master",
+            "mode": "request"
+          }
+        ],
+        "secrets": []
+      }
+    }
+  ]
+}
