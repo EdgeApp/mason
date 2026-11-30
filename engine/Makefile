@@ -2,13 +2,17 @@
 
 # Build variables
 # maestro-d is maestro-runner plus the daemon commands. mason-engine is the
-# hub app under Mason's name, for macOS and Linux only.
+# hub app under Mason's name, and mason Mason's command line, for macOS and
+# Linux only.
 BINARY_NAME=maestro-d
-COMMANDS=maestro-d maestro-d-hub mason-engine
+COMMANDS=maestro-d maestro-d-hub mason-engine mason
 VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT?=$(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE?=$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-LDFLAGS=-ldflags "-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=${VERSION} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit=${COMMIT} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate=${BUILD_DATE}"
+# Mason's version for mason --version (the root Makefile passes package.json's);
+# empty, mason reports 0.0.0-dev.
+MASON_VERSION?=
+LDFLAGS=-ldflags "-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=${VERSION} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit=${COMMIT} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate=${BUILD_DATE} -X github.com/devicelab-dev/maestro-runner/pkg/mason.Version=${MASON_VERSION}"
 
 # Install directory. maestro-d keeps its own home rather than sharing
 # maestro-runner's, so the two can be installed side by side; the binary
@@ -63,7 +67,7 @@ build-darwin:
 	$(call build-target,darwin,arm64)
 
 build-windows:
-	$(call build-target,windows,amd64,.exe,$(filter-out mason-engine,$(COMMANDS)))
+	$(call build-target,windows,amd64,.exe,$(filter-out mason-engine mason,$(COMMANDS)))
 
 build-all: build-linux build-darwin build-windows
 
@@ -99,7 +103,7 @@ test-coverage-check:
 COVER_BASE?=origin/master
 # The server and command tests drive one another through the package boundary.
 # Instrument this group together so those calls count in the package they exercise.
-COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/...
+COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/...
 COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/...
 cover-changed:
 	@rm -rf .cover && mkdir -p .cover/bin

@@ -24,15 +24,25 @@ func Action[T any](flags []Flag[T], parse ArgParser[T], fn func(context.Context,
 			return FinishErr(err, false)
 		}
 		if len(p.Step) > 0 {
-			return FinishErr(daemon.Errorf(daemon.CodeUsage, "unknown flag --%s (see `%s %s --help`)", p.Step[0].Key, c.App.Name, c.Command.Name), false)
+			return FinishErr(daemon.Errorf(daemon.CodeUsage, "unknown flag --%s (see `%s --help`)", p.Step[0].Key, commandPath(c)), false)
 		}
 		if len(p.Base) > 0 {
 			for k := range p.Base {
-				return FinishErr(daemon.Errorf(daemon.CodeUsage, "unknown flag --%s (see `%s %s --help`)", k, c.App.Name, c.Command.Name), false)
+				return FinishErr(daemon.Errorf(daemon.CodeUsage, "unknown flag --%s (see `%s --help`)", k, commandPath(c)), false)
 			}
 		}
 		ctx, cancel := SignalContext()
 		defer cancel()
 		return FinishErr(fn(ctx, o, p.Positional), jsonOutput(o))
 	}
+}
+
+// commandPath is the command as its --help is run: the brand's spelling
+// (`mason device <id> tapOn`) in the client app, the app's name and the
+// command elsewhere (the hub apps set no brand).
+func commandPath(c *cli.Context) string {
+	if c.App.Name == daemon.Name() {
+		return daemon.Cmd(c.Command.Name)
+	}
+	return c.App.Name + " " + c.Command.Name
 }

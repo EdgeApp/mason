@@ -10,7 +10,7 @@ import (
 func TestBinaryImports(t *testing.T) {
 	// The hub apps may import the hub; the client binaries may not.
 	hubApps := map[string]bool{"maestro-d-hub": true, "mason-engine": true}
-	for _, name := range []string{"maestro-d", "maestro-d-hub", "mason-engine"} {
+	for _, name := range []string{"maestro-d", "maestro-d-hub", "mason-engine", "mason"} {
 		cmd := exec.Command("go", "list", "-deps", "./cmd/"+name)
 		cmd.Dir = "../.."
 		out, err := cmd.CombinedOutput()

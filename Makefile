@@ -6,6 +6,9 @@
 # The binaries report the engine's own version, not Mason's tags.
 ENGINE_VERSION := $(shell sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' engine/pkg/version/version.go)
 export ENGINE_VERSION
+# mason reports Mason's version, from package.json.
+MASON_VERSION := $(shell node -p "require('./package.json').version")
+export MASON_VERSION
 
 # golangci-lint v1 built with a newer Go reports false typecheck errors, so
 # it is built and run with this toolchain.
@@ -19,11 +22,11 @@ LINT_GOOS ?=
 
 GORELEASER ?= go run github.com/goreleaser/goreleaser/v2@v2.20.3
 
-# The binaries (maestro-d, maestro-d-hub, mason-engine) in dist/engine/bin
-# and the drivers in dist/engine/drivers.
+# The binaries (maestro-d, maestro-d-hub, mason-engine, mason) in
+# dist/engine/bin and the drivers in dist/engine/drivers.
 # Nothing is installed in ~/.maestro-d.
 engine-build:
-	$(MAKE) -C engine build INSTALL_DIR=$(CURDIR)/dist/engine VERSION=$(ENGINE_VERSION)
+	$(MAKE) -C engine build INSTALL_DIR=$(CURDIR)/dist/engine VERSION=$(ENGINE_VERSION) MASON_VERSION=$(MASON_VERSION)
 
 engine-gen-check:
 	$(MAKE) -C engine gen-check
