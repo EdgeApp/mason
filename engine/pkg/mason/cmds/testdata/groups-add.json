@@ -1,0 +1,48 @@
+{
+  "argv": [
+    "groups",
+    "add",
+    "--file",
+    "value.json"
+  ],
+  "files": {
+    "value.json": "{\"name\":\"golden-c\"}"
+  },
+  "apiFiles": {
+    "value.json": "{\"name\":\"golden-a\"}"
+  },
+  "control": {
+    "request": {
+      "command": "groups.add",
+      "args": {
+        "value": {
+          "name": "golden-c"
+        }
+      }
+    },
+    "result": {
+      "id": 1,
+      "name": "golden-c",
+      "apps": [],
+      "members": [],
+      "createdAt": 1796017230135
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/groups",
+      "body": {
+        "name": "golden-a"
+      },
+      "status": 201,
+      "answer": {
+        "id": 2,
+        "name": "golden-a",
+        "apps": [],
+        "members": [],
+        "createdAt": 1796017230143
+      }
+    }
+  ]
+}

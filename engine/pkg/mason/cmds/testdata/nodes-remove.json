@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "nodes",
+    "remove",
+    "mldsa65:goldenWorkerFingerprint0000000000000000000"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "nodes.remove",
+      "args": {
+        "fingerprint": "mldsa65:goldenWorkerFingerprint0000000000000000000"
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/nodes/mldsa65:goldenWorkerFingerprint0000000000000000000",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

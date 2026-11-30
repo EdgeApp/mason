@@ -1,0 +1,57 @@
+{
+  "argv": [
+    "groups",
+    "set",
+    "1",
+    "--file",
+    "value.json"
+  ],
+  "apiArgv": [
+    "groups",
+    "set",
+    "2",
+    "--file",
+    "value.json"
+  ],
+  "files": {
+    "value.json": "{\"name\":\"golden-c2\"}"
+  },
+  "apiFiles": {
+    "value.json": "{\"name\":\"golden-a2\"}"
+  },
+  "control": {
+    "request": {
+      "command": "groups.set",
+      "args": {
+        "id": 1,
+        "value": {
+          "name": "golden-c2"
+        }
+      }
+    },
+    "result": {
+      "id": 1,
+      "name": "golden-c2",
+      "apps": [],
+      "members": [],
+      "createdAt": 1796017230135
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/groups/2",
+      "body": {
+        "name": "golden-a2"
+      },
+      "status": 200,
+      "answer": {
+        "id": 2,
+        "name": "golden-a2",
+        "apps": [],
+        "members": [],
+        "createdAt": 1796017230143
+      }
+    }
+  ]
+}

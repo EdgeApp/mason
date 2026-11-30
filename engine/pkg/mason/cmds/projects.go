@@ -1,12 +1,10 @@
 package cmds
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 
 	"github.com/urfave/cli/v2"
 )
@@ -93,13 +91,9 @@ func projects(env Env, argv []string) error {
 	if action != "set" || slug == "" || file == "" {
 		return usagef("usage: %s (see `mason projects --help`)", projectsLine)
 	}
-	data, err := os.ReadFile(file)
+	value, err := readJSON(file)
 	if err != nil {
 		return err
-	}
-	value := raw(bytes.TrimSpace(data))
-	if !json.Valid(value) {
-		return fmt.Errorf("%s is not JSON", file)
 	}
 	r, err := connect(env, a)
 	if err != nil {
@@ -157,9 +151,4 @@ func saveProject(r *remote, path string, value raw) (raw, error) {
 	var answer raw
 	err := r.json("GET", path, nil, &answer)
 	return answer, err
-}
-
-func isNull(v raw) bool {
-	s := string(bytes.TrimSpace(v))
-	return s == "" || s == "null"
 }

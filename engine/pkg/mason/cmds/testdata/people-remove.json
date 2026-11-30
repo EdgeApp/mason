@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "people",
+    "remove",
+    "2"
+  ],
+  "apiArgv": [
+    "people",
+    "remove",
+    "3"
+  ],
+  "control": {
+    "request": {
+      "command": "people.remove",
+      "args": {
+        "id": 2
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/people/3",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

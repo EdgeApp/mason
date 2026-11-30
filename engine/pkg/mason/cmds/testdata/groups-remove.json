@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "groups",
+    "remove",
+    "1"
+  ],
+  "apiArgv": [
+    "groups",
+    "remove",
+    "2"
+  ],
+  "control": {
+    "request": {
+      "command": "groups.remove",
+      "args": {
+        "id": 1
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/groups/2",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

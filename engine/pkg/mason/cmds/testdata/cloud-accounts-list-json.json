@@ -1,0 +1,61 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "list",
+    "--json"
+  ],
+  "control": {
+    "request": {
+      "command": "cloud.accounts.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": "golden-c",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true
+      },
+      {
+        "id": "golden-a",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/cloud/accounts",
+      "status": 200,
+      "answer": [
+        {
+          "id": "golden-c",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true
+        },
+        {
+          "id": "golden-a",
+          "name": "Golden",
+          "provider": "digitalocean",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true
+        }
+      ]
+    }
+  ]
+}
