@@ -1,0 +1,43 @@
+{
+  "argv": [
+    "settings",
+    "set",
+    "host",
+    "--file",
+    "host.json"
+  ],
+  "files": {
+    "host.json": "{\"origin\":\"https://127.0.0.1:19202\",\"offlineGraceHours\":72}"
+  },
+  "control": {
+    "request": {
+      "command": "settings.set",
+      "args": {
+        "area": "host",
+        "value": {
+          "origin": "https://127.0.0.1:19202",
+          "offlineGraceHours": 72
+        }
+      }
+    },
+    "result": {
+      "origin": "https://127.0.0.1:19202",
+      "offlineGraceHours": 72
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/settings/host",
+      "body": {
+        "origin": "https://127.0.0.1:19202",
+        "offlineGraceHours": 72
+      },
+      "status": 200,
+      "answer": {
+        "origin": "https://127.0.0.1:19202",
+        "offlineGraceHours": 72
+      }
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "argv": [
+    "people",
+    "add",
+    "--file",
+    "value.json"
+  ],
+  "files": {
+    "value.json": "{\"username\":\"golden-c\",\"name\":\"Golden c\"}"
+  },
+  "apiFiles": {
+    "value.json": "{\"username\":\"golden-a\",\"name\":\"Golden a\"}"
+  },
+  "control": {
+    "request": {
+      "command": "people.add",
+      "args": {
+        "value": {
+          "username": "golden-c",
+          "name": "Golden c"
+        }
+      }
+    },
+    "result": {
+      "id": 2,
+      "name": "Golden c",
+      "username": "golden-c",
+      "role": "tester",
+      "disabled": false,
+      "password": false,
+      "emails": [],
+      "groups": [],
+      "permissionVersion": 0,
+      "createdAt": 1796017228131
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/people",
+      "body": {
+        "username": "golden-a",
+        "name": "Golden a"
+      },
+      "status": 201,
+      "answer": {
+        "id": 3,
+        "name": "Golden a",
+        "username": "golden-a",
+        "role": "tester",
+        "disabled": false,
+        "password": false,
+        "emails": [],
+        "groups": [],
+        "permissionVersion": 0,
+        "createdAt": 1796017228139
+      }
+    }
+  ]
+}

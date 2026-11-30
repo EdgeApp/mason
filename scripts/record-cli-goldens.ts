@@ -4,13 +4,24 @@
 // request, all taken from one running master.
 //
 //   node scripts/record-cli-goldens.ts --cli <lib/cli.js> --data <master data dir> \
-//     --url https://127.0.0.1:<port> --pin sha256//… --key-file <admin key> --out <dir>
+//     --url https://127.0.0.1:<port> --pin sha256//… --key-file <admin key> --out <dir> \
+//     [--only <group>,…]
 //
 // Run it once against a scratch master with a paired host and one
 // succeeded run, after `npm run build` (it imports lib/node/pinnedFetch.js).
 // It changes the master: it makes and revokes keys, makes and removes two
-// projects, and applies run retention. Tokens are replaced by a fixed fake
-// of the same shape before anything is written.
+// projects, applies run retention, adds and removes cloud accounts, people
+// and groups, labels the master's own worker and saves the host setting as
+// it is. Tokens are replaced by a fixed fake of the same shape, and the
+// recording computer's name by "worker", before anything is written.
+// --only records just the cases whose names start with one of the groups
+// (runs, keys, projects, builds, nodes, settings, people, groups, cloud).
+//
+// The answers no scratch master can give (a cloud provider's check, a
+// cloud host made, reconciled or destroyed, a node paired or removed) are
+// synthetic: the case holds the result and the API exchanges, and only
+// lib/cli.js's output is recorded, from a fake control socket answering
+// that result.
 //
 // Each case writes <name>.json (argv, the control request and result, the
 // HTTP exchanges) and <name>.golden (lib/cli.js's stdout over the control
@@ -41,6 +52,7 @@ const { values: options } = parseArgs({
     pin: { type: 'string' },
     'key-file': { type: 'string' },
     out: { type: 'string' },
+    only: { type: 'string' },
   },
 })
 for (const name of ['cli', 'data', 'url', 'pin', 'key-file', 'out'] as const)
@@ -52,6 +64,10 @@ const pin = options.pin!
 const key = readFileSync(options['key-file']!, 'utf8').trim()
 const out = path.resolve(options.out!)
 mkdirSync(out, { recursive: true })
+const only = options.only?.split(',')
+/** Whether a case of this name is recorded (--only). */
+const wanted = (name: string): boolean =>
+  only == null || only.some((group) => name.startsWith(group))
 
 interface Exchange {
   method: string
@@ -73,6 +89,18 @@ interface Case {
   /** Files the command reads, written into its working directory. */
   files?: Record<string, string>
   apiFiles?: Record<string, string>
+  /** What lib/cli.js reads on stdin. */
+  stdin?: string
+  /** The exit code lib/cli.js ends with: 0 unless given. */
+  code?: number
+  /** A result and exchanges to answer instead of the master's. */
+  synthetic?: { result: unknown; api?: Recorded[] }
+  /**
+   * The HTTPS answer adds members the control result lacks, and the Go
+   * command prints only the control result's: its HTTPS output is the
+   * golden too, so no <name>.api.golden is written.
+   */
+  controlShape?: boolean
 }
 
 const FAKE_SECRET = '0'.repeat(43)
@@ -83,6 +111,9 @@ const redact = (text: string): string =>
   text
     .replace(/(mason_v1_[a-f0-9]{32}\.)[A-Za-z0-9_-]{43}/g, `$1${FAKE_SECRET}`)
     .replaceAll(`"${computer}"`, '"worker"')
+/** The computer's name in lib/cli.js's text, as redact puts it in the answers. */
+const redactText = (text: string): string =>
+  text.replace(new RegExp(`(?<=^|\\s)${computer}(?=\\s|$)`, 'gm'), 'worker')
 
 /** A Unix socket in a short directory, as a data directory's control socket. */
 async function socket(
@@ -128,6 +159,7 @@ async function runCli(
   argv: string[],
   dir: string,
   files: Record<string, string> = {},
+  stdin?: string,
 ): Promise<{ stdout: string; code: number }> {
   const cwd = mkdtempSync('/tmp/mason-golden-cwd-')
   for (const [name, text] of Object.entries(files))
@@ -137,8 +169,9 @@ async function runCli(
       const child = spawn(process.execPath, [cli, ...argv, '--data', dir], {
         cwd,
         env: { ...process.env, HOME: cwd },
-        stdio: ['ignore', 'pipe', 'inherit'],
+        stdio: [stdin == null ? 'ignore' : 'pipe', 'pipe', 'inherit'],
       })
+      if (stdin != null) child.stdin!.end(stdin)
       let stdout = ''
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk: string) => (stdout += chunk))
@@ -180,34 +213,46 @@ async function request(exchange: Exchange): Promise<Recorded> {
 }
 
 async function record(c: Case): Promise<{ control: unknown; api: unknown }> {
+  if (!wanted(c.name)) return { control: undefined, api: undefined }
   let controlRequest: unknown
   let controlResult: unknown
   const proxy = await socket(async (line) => {
     controlRequest = JSON.parse(line)
-    const reply = redact(await forward(line))
+    const reply =
+      c.synthetic == null
+        ? redact(await forward(line))
+        : JSON.stringify({ ok: true, result: c.synthetic.result })
     controlResult = (JSON.parse(reply) as { result?: unknown }).result ?? null
     return reply
   })
-  const control = await runCli(c.argv, proxy.dir, c.files).finally(proxy.close)
-  if (control.code !== 0)
+  const control = await runCli(c.argv, proxy.dir, c.files, c.stdin).finally(
+    proxy.close,
+  )
+  const code = c.code ?? 0
+  if (control.code !== code)
     throw new Error(`${c.name}: lib/cli.js exited ${control.code}`)
-  const api: Recorded[] = []
-  for (const exchange of c.api ?? []) api.push(await request(exchange))
+  const api: Recorded[] = c.synthetic?.api ?? []
+  if (c.synthetic == null)
+    for (const exchange of c.api ?? []) api.push(await request(exchange))
   const doc: Record<string, unknown> = {
     argv: c.argv,
     ...(c.apiArgv == null ? {} : { apiArgv: c.apiArgv }),
     ...(c.files == null ? {} : { files: c.files }),
     ...(c.apiFiles == null ? {} : { apiFiles: c.apiFiles }),
+    ...(c.stdin == null ? {} : { stdin: c.stdin }),
+    ...(code === 0 ? {} : { exit: code }),
+    ...(c.synthetic == null ? {} : { synthetic: true }),
     control: { request: controlRequest, result: controlResult },
-    ...(c.api == null ? {} : { api }),
+    ...(api.length === 0 && c.api == null ? {} : { api }),
   }
   writeFileSync(
     path.join(out, `${c.name}.json`),
     JSON.stringify(doc, null, 2) + '\n',
   )
-  writeFileSync(path.join(out, `${c.name}.golden`), control.stdout)
+  const golden = redactText(control.stdout)
+  writeFileSync(path.join(out, `${c.name}.golden`), golden)
   const last = api[api.length - 1]
-  if (last != null) {
+  if (last != null && c.controlShape !== true) {
     // lib/cli.js's output for the HTTPS answer: the same formatter, fed it.
     const fake = await socket(async () =>
       JSON.stringify({ ok: true, result: last.answer }),
@@ -216,13 +261,17 @@ async function record(c: Case): Promise<{ control: unknown; api: unknown }> {
       c.apiArgv ?? c.argv,
       fake.dir,
       c.apiFiles ?? c.files,
+      c.stdin,
     ).finally(fake.close)
-    if (viaApi.code !== 0)
+    if (viaApi.code !== code)
       throw new Error(
         `${c.name}: lib/cli.js exited ${viaApi.code} on the API answer`,
       )
-    if (viaApi.stdout !== control.stdout)
-      writeFileSync(path.join(out, `${c.name}.api.golden`), viaApi.stdout)
+    if (redactText(viaApi.stdout) !== golden)
+      writeFileSync(
+        path.join(out, `${c.name}.api.golden`),
+        redactText(viaApi.stdout),
+      )
   }
   console.log(`recorded ${c.name}`)
   return { control: controlResult, api: last?.answer }
@@ -322,8 +371,8 @@ const created = await record({
   ],
   api: [{ method: 'POST', path: '/api/v2/keys', body: createBody }],
 })
-const controlKey = (created.control as { id: string }).id
-const apiKey = (created.api as { id: string }).id
+const controlKey = (created.control as { id: string } | undefined)?.id ?? ''
+const apiKey = (created.api as { id: string } | undefined)?.id ?? ''
 await record({
   name: 'keys-revoke',
   argv: ['keys', 'revoke', controlKey],
@@ -375,17 +424,462 @@ await record({
 })
 await record({ name: 'runs-cleanup', argv: ['runs', 'cleanup'] })
 
+// The master's own answer to one control request.
+async function control(command: string, args: unknown = {}): Promise<unknown> {
+  const reply = JSON.parse(
+    await forward(JSON.stringify({ command, args })),
+  ) as {
+    ok: boolean
+    result?: unknown
+    error?: string
+  }
+  if (!reply.ok) throw new Error(`${command}: ${reply.error}`)
+  return reply.result
+}
+const answered = (
+  method: string,
+  p: string,
+  answer: unknown,
+  body?: unknown,
+  status = 200,
+): Recorded => ({
+  method,
+  path: p,
+  ...(body === undefined ? {} : { body }),
+  status,
+  answer,
+})
+
+if (wanted('nodes')) {
+  const paired = (await control('nodes.list')) as Array<{
+    fingerprint: string
+    role: string
+  }>
+  const worker = paired.find((node) => node.role === 'worker')
+  if (worker == null) throw new Error('The master has no worker of its own')
+  await record({
+    name: 'nodes-list',
+    argv: ['nodes', 'list'],
+    api: get('/api/v2/nodes'),
+  })
+  await record({
+    name: 'nodes-list-json',
+    argv: ['nodes', 'list', '--json'],
+    api: get('/api/v2/nodes'),
+    controlShape: true,
+  })
+  await record({
+    name: 'nodes-set',
+    argv: [
+      'nodes',
+      'set',
+      worker.fingerprint,
+      '--label',
+      'golden',
+      '--label',
+      'e2e',
+      '--slots',
+      '2',
+      '--workspace-root',
+      '/tmp/golden',
+    ],
+    api: [
+      { method: 'GET', path: '/api/v2/nodes' },
+      {
+        method: 'PUT',
+        path: `/api/v2/nodes/${worker.fingerprint}`,
+        body: {
+          labels: ['golden', 'e2e'],
+          slots: 2,
+          workspaceRoots: ['/tmp/golden'],
+        },
+      },
+    ],
+  })
+  await record({
+    name: 'nodes-set-json',
+    argv: ['nodes', 'set', 'host', '--name', 'host', '--json'],
+    api: [
+      { method: 'GET', path: '/api/v2/nodes' },
+      {
+        method: 'PUT',
+        path: `/api/v2/nodes/${paired.find((node) => node.role === 'host')!.fingerprint}`,
+        body: { name: 'host' },
+      },
+    ],
+  })
+  const added = {
+    fingerprint: 'mldsa65:goldenWorkerFingerprint0000000000000000000',
+    role: 'worker',
+    name: 'golden',
+    host: '127.0.0.1',
+    port: 19215,
+    type: '',
+    labels: [],
+    slots: 1,
+    connected: false,
+  }
+  await record({
+    name: 'nodes-add',
+    argv: [
+      'nodes',
+      'add',
+      '--address',
+      '127.0.0.1:19215',
+      '--key',
+      'golden-pairing-key',
+    ],
+    synthetic: {
+      result: added,
+      api: [
+        answered(
+          'POST',
+          '/api/v2/nodes',
+          added,
+          { address: '127.0.0.1:19215', key: 'golden-pairing-key' },
+          201,
+        ),
+      ],
+    },
+  })
+  await record({
+    name: 'nodes-remove',
+    argv: ['nodes', 'remove', added.fingerprint],
+    synthetic: {
+      result: null,
+      api: [answered('DELETE', `/api/v2/nodes/${added.fingerprint}`, null)],
+    },
+  })
+  await record({
+    name: 'nodes-list-none',
+    argv: ['nodes', 'list'],
+    synthetic: { result: [], api: [answered('GET', '/api/v2/nodes', [])] },
+  })
+}
+
+if (wanted('settings')) {
+  const host = await control('settings.get', { area: 'host' })
+  await record({
+    name: 'settings-get',
+    argv: ['settings', 'get', 'host'],
+    api: get('/api/v2/settings/host'),
+  })
+  await record({
+    name: 'settings-set',
+    argv: ['settings', 'set', 'host', '--file', 'host.json'],
+    files: { 'host.json': JSON.stringify(host) },
+    api: [{ method: 'PUT', path: '/api/v2/settings/host', body: host }],
+  })
+  await record({
+    name: 'settings-get-backup',
+    argv: ['settings', 'get', 'backup'],
+    api: get('/api/v2/settings/backup'),
+    controlShape: true,
+  })
+}
+
+for (const kind of ['people', 'groups'] as const) {
+  if (!wanted(kind)) continue
+  const value = (suffix: string): string =>
+    JSON.stringify(
+      kind === 'people'
+        ? { username: `golden-${suffix}`, name: `Golden ${suffix}` }
+        : { name: `golden-${suffix}` },
+    )
+  const made = await record({
+    name: `${kind}-add`,
+    argv: [kind, 'add', '--file', 'value.json'],
+    files: { 'value.json': value('c') },
+    apiFiles: { 'value.json': value('a') },
+    api: [
+      {
+        method: 'POST',
+        path: `/api/v2/${kind}`,
+        body: JSON.parse(value('a')) as unknown,
+      },
+    ],
+  })
+  const controlId = String((made.control as { id: number }).id)
+  const apiId = String((made.api as { id: number }).id)
+  await record({
+    name: `${kind}-list`,
+    argv: [kind, 'list'],
+    api: get(`/api/v2/${kind}`),
+  })
+  await record({
+    name: `${kind}-set`,
+    argv: [kind, 'set', controlId, '--file', 'value.json'],
+    apiArgv: [kind, 'set', apiId, '--file', 'value.json'],
+    files: { 'value.json': value('c2') },
+    apiFiles: { 'value.json': value('a2') },
+    api: [
+      {
+        method: 'PUT',
+        path: `/api/v2/${kind}/${apiId}`,
+        body: JSON.parse(value('a2')) as unknown,
+      },
+    ],
+  })
+  await record({
+    name: `${kind}-remove`,
+    argv: [kind, 'remove', controlId],
+    apiArgv: [kind, 'remove', apiId],
+    api: [{ method: 'DELETE', path: `/api/v2/${kind}/${apiId}` }],
+  })
+}
+
+if (wanted('cloud')) {
+  // A fake key: the account is only stored, never checked.
+  const key = `dop_v1_${'0'.repeat(64)}`
+  const add = (id: string): string[] => [
+    'cloud',
+    'accounts',
+    'add',
+    '--provider',
+    'digitalocean',
+    '--name',
+    'Golden',
+    '--id',
+    id,
+    '--key-stdin',
+  ]
+  await record({
+    name: 'cloud-accounts-add',
+    argv: add('golden-c'),
+    apiArgv: add('golden-a'),
+    stdin: `${key}\n`,
+    api: [
+      {
+        method: 'POST',
+        path: '/api/v2/cloud/accounts',
+        body: { provider: 'digitalocean', name: 'Golden', key, id: 'golden-a' },
+      },
+    ],
+  })
+  await record({
+    name: 'cloud-accounts-list',
+    argv: ['cloud', 'accounts', 'list'],
+    api: get('/api/v2/cloud/accounts'),
+  })
+  await record({
+    name: 'cloud-accounts-list-json',
+    argv: ['cloud', 'accounts', 'list', '--json'],
+    api: get('/api/v2/cloud/accounts'),
+  })
+  await record({
+    name: 'cloud-accounts-remove',
+    argv: ['cloud', 'accounts', 'remove', 'golden-c'],
+    apiArgv: ['cloud', 'accounts', 'remove', 'golden-a'],
+    api: [{ method: 'DELETE', path: '/api/v2/cloud/accounts/golden-a' }],
+  })
+  for (const group of ['hosts', 'nodes']) {
+    await record({
+      name: `cloud-${group}-list`,
+      argv: ['cloud', group, 'list'],
+      api: get(`/api/v2/cloud/${group}`),
+    })
+    await record({
+      name: `cloud-${group}-list-json`,
+      argv: ['cloud', group, 'list', '--json'],
+      api: get(`/api/v2/cloud/${group}`),
+    })
+  }
+
+  // What a provider answers, and machines being made: synthetic.
+  const account = (id: string, check?: unknown): unknown => ({
+    id,
+    name: 'Golden',
+    provider: id.startsWith('nomac') ? 'nomac' : 'digitalocean',
+    key: { set: true },
+    adminKeyed: true,
+    ...(check == null ? {} : { check }),
+  })
+  const checkedAt = 1796000000000
+  const digitalocean = account('golden-do', {
+    state: 'ok',
+    checkedAt,
+    digitalocean: {
+      email: 'ops@example.com',
+      dropletLimit: 25,
+      status: 'active',
+    },
+  })
+  const nomac = account('nomac-golden', {
+    state: 'ok',
+    checkedAt,
+    nomac: {
+      credit: 12.345,
+      spendableSeconds: 3600,
+      concurrency: 2,
+      spendingBlocked: false,
+    },
+  })
+  const refused = account('golden-refused', {
+    state: 'refused',
+    checkedAt,
+    message: 'The provider refused the key',
+  })
+  const timedOut = account('golden-timeout', { state: 'timeout', checkedAt })
+  for (const [name, view, code] of [
+    ['digitalocean', digitalocean, 0],
+    ['nomac', nomac, 0],
+    ['refused', refused, 1],
+  ] as const) {
+    const id = (view as { id: string }).id
+    await record({
+      name: `cloud-accounts-check-${name}`,
+      argv: ['cloud', 'accounts', 'check', id],
+      code,
+      synthetic: {
+        result: view,
+        api: [answered('POST', `/api/v2/cloud/accounts/${id}/check`, view)],
+      },
+    })
+  }
+  const accounts = [
+    account('golden-new'),
+    digitalocean,
+    nomac,
+    refused,
+    timedOut,
+  ]
+  await record({
+    name: 'cloud-accounts-list-checked',
+    argv: ['cloud', 'accounts', 'list'],
+    synthetic: {
+      result: accounts,
+      api: [answered('GET', '/api/v2/cloud/accounts', accounts)],
+    },
+  })
+  const machine = (
+    name: string,
+    role: 'host' | 'worker',
+    state: string,
+    address: string | null,
+    error: string | null = null,
+  ): Record<string, unknown> => ({
+    name,
+    account: 'golden-do',
+    provider: 'digitalocean',
+    region: 'sfo3',
+    size: role === 'host' ? 's-2vcpu-4gb' : 's-4vcpu-8gb',
+    image: 'ubuntu-24-04-x64',
+    dns_domain: null,
+    dns_name: null,
+    provider_id: address == null ? null : '501234567',
+    address,
+    port: null,
+    dns_record_id: null,
+    dns_owned: 0,
+    fingerprint: null,
+    origin: null,
+    state,
+    error,
+    version: null,
+    certificate_at: null,
+    space_bucket: null,
+    space_region: null,
+    space_key_id: null,
+    space_owned: 0,
+    space_key_owned: 0,
+    space_pending: 0,
+    role,
+    node_type: role === 'worker' ? 'linux' : null,
+    labels: role === 'worker' ? ['golden'] : [],
+    created_at: checkedAt,
+    pairing: state !== 'running',
+    certificate: 'internal',
+  })
+  for (const [group, role] of [
+    ['hosts', 'host'],
+    ['nodes', 'worker'],
+  ] as const) {
+    const made = machine('golden', role, 'creating', null)
+    const running = machine('golden', role, 'running', '203.0.113.7')
+    const failed = machine(
+      'golden-broken',
+      role,
+      'error',
+      null,
+      'The droplet did not start',
+    )
+    const input = {
+      name: 'golden',
+      account: 'golden-do',
+      region: 'sfo3',
+      size: made.size,
+    }
+    await record({
+      name: `cloud-${group}-list-made`,
+      argv: ['cloud', group, 'list'],
+      synthetic: {
+        result: [running, failed],
+        api: [answered('GET', `/api/v2/cloud/${group}`, [running, failed])],
+      },
+    })
+    await record({
+      name: `cloud-${group}-add`,
+      argv: ['cloud', group, 'add', '--file', 'machine.json'],
+      files: { 'machine.json': JSON.stringify(input) },
+      synthetic: {
+        result: made,
+        api: [answered('POST', `/api/v2/cloud/${group}`, made, input, 201)],
+      },
+    })
+    await record({
+      name: `cloud-${group}-reconcile`,
+      argv: ['cloud', group, 'reconcile', 'golden'],
+      synthetic: {
+        result: running,
+        api: [
+          answered('POST', `/api/v2/cloud/${group}/golden/reconcile`, running),
+        ],
+      },
+    })
+    await record({
+      name: `cloud-${group}-reconcile-error`,
+      argv: ['cloud', group, 'reconcile', 'golden-broken'],
+      code: 1,
+      synthetic: {
+        result: failed,
+        api: [
+          answered(
+            'POST',
+            `/api/v2/cloud/${group}/golden-broken/reconcile`,
+            failed,
+          ),
+        ],
+      },
+    })
+    await record({
+      name: `cloud-${group}-remove`,
+      argv: ['cloud', group, 'remove', 'golden'],
+      synthetic: {
+        result: null,
+        api: [
+          answered('DELETE', `/api/v2/cloud/${group}/golden`, null, {
+            confirm: 'golden',
+          }),
+        ],
+      },
+    })
+  }
+}
+
 // builds has no lib/cli.js command: its answers are recorded alone, as the
 // fixtures the Go builds commands are tested against.
-const buildList = await request({ method: 'GET', path: '/api/v2/builds' })
-const first = (buildList.answer as Array<{ id: number }>)[0]
-if (first == null) throw new Error('The master has no build to record')
-const buildGet = await request({
-  method: 'GET',
-  path: `/api/v2/builds/${first.id}`,
-})
-writeFileSync(
-  path.join(out, 'builds.api.json'),
-  JSON.stringify({ list: buildList, get: buildGet }, null, 2) + '\n',
-)
-console.log('recorded builds')
+if (wanted('builds')) await recordBuilds()
+async function recordBuilds(): Promise<void> {
+  const buildList = await request({ method: 'GET', path: '/api/v2/builds' })
+  const first = (buildList.answer as Array<{ id: number }>)[0]
+  if (first == null) throw new Error('The master has no build to record')
+  const buildGet = await request({
+    method: 'GET',
+    path: `/api/v2/builds/${first.id}`,
+  })
+  writeFileSync(
+    path.join(out, 'builds.api.json'),
+    JSON.stringify({ list: buildList, get: buildGet }, null, 2) + '\n',
+  )
+  console.log('recorded builds')
+}

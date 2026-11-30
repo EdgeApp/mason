@@ -1,0 +1,5 @@
+golden-new  digitalocean  Golden  not checked
+golden-do  digitalocean  Golden  ok: ops@example.com, 25 droplets
+nomac-golden  nomac  Golden  ok: $12.35 credit, 2 at a time
+golden-refused  digitalocean  Golden  refused: The provider refused the key
+golden-timeout  digitalocean  Golden  timeout: 

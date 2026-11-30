@@ -1,0 +1,51 @@
+{
+  "argv": [
+    "groups",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "groups.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": 2,
+        "name": "golden-a",
+        "apps": [],
+        "members": [],
+        "createdAt": 1796017230143
+      },
+      {
+        "id": 1,
+        "name": "golden-c",
+        "apps": [],
+        "members": [],
+        "createdAt": 1796017230135
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/groups",
+      "status": 200,
+      "answer": [
+        {
+          "id": 2,
+          "name": "golden-a",
+          "apps": [],
+          "members": [],
+          "createdAt": 1796017230143
+        },
+        {
+          "id": 1,
+          "name": "golden-c",
+          "apps": [],
+          "members": [],
+          "createdAt": 1796017230135
+        }
+      ]
+    }
+  ]
+}

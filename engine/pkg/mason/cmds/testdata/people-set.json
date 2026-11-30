@@ -1,0 +1,69 @@
+{
+  "argv": [
+    "people",
+    "set",
+    "2",
+    "--file",
+    "value.json"
+  ],
+  "apiArgv": [
+    "people",
+    "set",
+    "3",
+    "--file",
+    "value.json"
+  ],
+  "files": {
+    "value.json": "{\"username\":\"golden-c2\",\"name\":\"Golden c2\"}"
+  },
+  "apiFiles": {
+    "value.json": "{\"username\":\"golden-a2\",\"name\":\"Golden a2\"}"
+  },
+  "control": {
+    "request": {
+      "command": "people.set",
+      "args": {
+        "id": 2,
+        "value": {
+          "username": "golden-c2",
+          "name": "Golden c2"
+        }
+      }
+    },
+    "result": {
+      "id": 2,
+      "name": "Golden c2",
+      "username": "golden-c2",
+      "role": "tester",
+      "disabled": false,
+      "password": false,
+      "emails": [],
+      "groups": [],
+      "permissionVersion": 0,
+      "createdAt": 1796017228131
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/people/3",
+      "body": {
+        "username": "golden-a2",
+        "name": "Golden a2"
+      },
+      "status": 200,
+      "answer": {
+        "id": 3,
+        "name": "Golden a2",
+        "username": "golden-a2",
+        "role": "tester",
+        "disabled": false,
+        "password": false,
+        "emails": [],
+        "groups": [],
+        "permissionVersion": 0,
+        "createdAt": 1796017228139
+      }
+    }
+  ]
+}

@@ -37,6 +37,7 @@ type Env struct {
 	// Home is $HOME, else the OS's idea of it.
 	Home    string
 	Version string
+	Stdin   io.Reader
 	Stdout  io.Writer
 	Stderr  io.Writer
 }
@@ -56,7 +57,7 @@ func envOf(c *cli.Context, version string) Env {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	return Env{Getenv: getenv, Home: home, Version: version, Stdout: c.App.Writer, Stderr: c.App.ErrWriter}
+	return Env{Getenv: getenv, Home: home, Version: version, Stdin: c.App.Reader, Stdout: c.App.Writer, Stderr: c.App.ErrWriter}
 }
 
 // args is lib/cli.js's parseArgs (src/node/args.ts): positional words,
@@ -144,5 +145,10 @@ func Commands(version string) []*cli.Command {
 		buildsCommand(version),
 		keysCommand(version),
 		projectsCommand(version),
+		cloudCommand(version),
+		nodesCommand(version),
+		peopleCommand("people", version),
+		peopleCommand("groups", version),
+		settingsCommand(version),
 	}
 }

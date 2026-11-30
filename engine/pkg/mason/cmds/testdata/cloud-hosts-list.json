@@ -1,0 +1,22 @@
+{
+  "argv": [
+    "cloud",
+    "hosts",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "cloud.hosts.list",
+      "args": {}
+    },
+    "result": []
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/cloud/hosts",
+      "status": 200,
+      "answer": []
+    }
+  ]
+}

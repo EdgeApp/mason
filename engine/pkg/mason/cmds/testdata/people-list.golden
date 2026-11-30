@@ -1,0 +1,38 @@
+[
+  {
+    "id": 1,
+    "name": "paul",
+    "username": "paul",
+    "role": "admin",
+    "disabled": false,
+    "password": true,
+    "emails": [],
+    "groups": [],
+    "permissionVersion": 0,
+    "createdAt": 1795994651331
+  },
+  {
+    "id": 2,
+    "name": "Golden c",
+    "username": "golden-c",
+    "role": "tester",
+    "disabled": false,
+    "password": false,
+    "emails": [],
+    "groups": [],
+    "permissionVersion": 0,
+    "createdAt": 1796017228131
+  },
+  {
+    "id": 3,
+    "name": "Golden a",
+    "username": "golden-a",
+    "role": "tester",
+    "disabled": false,
+    "password": false,
+    "emails": [],
+    "groups": [],
+    "permissionVersion": 0,
+    "createdAt": 1796017228139
+  }
+]
