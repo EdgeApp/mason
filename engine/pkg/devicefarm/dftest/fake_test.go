@@ -2,8 +2,10 @@ package dftest
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -338,6 +340,120 @@ func TestHoldsAndPinnedStates(t *testing.T) {
 	_, out := call(t, f, "GetRemoteAccessSession", map[string]any{"arn": a})
 	if out["remoteAccessSession"].(map[string]any)["message"] == nil {
 		t.Fatal("expired session has no message")
+	}
+}
+
+func TestHoldCreateReply(t *testing.T) {
+	f := New(t)
+	project := f.EnsureProject("p")
+	type reply struct {
+		status int
+		arn    string
+		err    error
+	}
+	// create sends a CreateRemoteAccessSession on ctx; its reply arrives on
+	// the channel.
+	create := func(ctx context.Context) <-chan reply {
+		ch := make(chan reply, 1)
+		go func() {
+			b, _ := json.Marshal(map[string]any{"projectArn": project, "deviceArn": ARNPixel8})
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, f.URL()+"/", bytes.NewReader(b))
+			req.Header.Set("X-Amz-Target", Target+"CreateRemoteAccessSession")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				ch <- reply{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			var out struct {
+				Session struct {
+					Arn string `json:"arn"`
+				} `json:"remoteAccessSession"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&out)
+			ch <- reply{status: resp.StatusCode, arn: out.Session.Arn, err: err}
+		}()
+		return ch
+	}
+	// recorded waits until the fake has created n sessions.
+	recorded := func(n int) []string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if got := f.CreatedSessions(); len(got) == n {
+				return got
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("created %v, want %d sessions", f.CreatedSessions(), n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	noReply := func(ch <-chan reply) {
+		t.Helper()
+		select {
+		case r := <-ch:
+			t.Fatalf("held reply sent: %+v", r)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// Released: the session is recorded at once, the reply only on release,
+	// and the fake answers other calls meanwhile.
+	release := f.HoldCreateReply()
+	ch := create(context.Background())
+	arn := recorded(1)[0]
+	noReply(ch)
+	if s, ok := f.Session(arn); !ok || s.Status != "PENDING" {
+		t.Fatalf("held session %+v %v", s, ok)
+	}
+	release()
+	release()
+	if r := <-ch; r.err != nil || r.status != http.StatusOK || r.arn != arn {
+		t.Fatalf("released reply %+v, want %s", r, arn)
+	}
+
+	// The hold covers one call: the next is answered at once.
+	if r := <-create(context.Background()); r.err != nil || r.status != http.StatusOK || r.arn == "" {
+		t.Fatalf("unheld reply %+v", r)
+	}
+
+	// A held request cancelled by its client ends without a reply, and the
+	// session it created stays.
+	f.HoldCreateReply()
+	ctx, cancel := context.WithCancel(context.Background())
+	ch = create(ctx)
+	recorded(3)
+	cancel()
+	if r := <-ch; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("cancelled reply %+v", r)
+	}
+	if r := <-create(context.Background()); r.err != nil || r.status != http.StatusOK {
+		t.Fatalf("reply after a cancelled hold %+v", r)
+	}
+
+	// Close releases a reply still held.
+	g := NewServer()
+	g.HoldCreateReply()
+	gp := g.EnsureProject("p")
+	b, _ := json.Marshal(map[string]any{"projectArn": gp, "deviceArn": ARNPixel8})
+	req, _ := http.NewRequest(http.MethodPost, g.URL()+"/", bytes.NewReader(b))
+	req.Header.Set("X-Amz-Target", Target+"CreateRemoteAccessSession")
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(g.CreatedSessions()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	g.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("reply after Close: %v", err)
 	}
 }
 
