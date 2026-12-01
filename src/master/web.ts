@@ -1,7 +1,7 @@
 import type express from 'express'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
 import { accountsApi } from './accountsApi.js'
-import { masterApi } from './api.js'
+import { authenticate, masterApi } from './api.js'
 import { backupApi } from './backupApi.js'
 import { buildsApi } from './buildsApi.js'
 import { cloudApi } from './cloudApi.js'
@@ -28,6 +28,7 @@ import { cookie } from '../auth/routes.js'
 import { MASTER_SESSION_COOKIE } from './auth.js'
 import { cliLoginRoutes } from './cliLogin.js'
 import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
+import { testDevicesRoutes } from '../node/testDevices.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -77,6 +78,13 @@ export function masterApp(context: MasterWebContext): express.Express {
   // Every other /api/ request from a CLI this master does not accept is 426,
   // also one the host forwarded (it carries the CLI's version).
   app.use(cliVersionGate('master', context.version ?? version))
+  // The device engine's API, before any body parser: bodies stream through.
+  app.use(
+    testDevicesRoutes({
+      engine: () => context.testDevices?.(),
+      authenticate: authenticate(master),
+    }),
+  )
   // The pages' reads, which the host answers the same from its cache.
   app.use(readApi(masterReader(master, context)))
   app.use(adminApi(master))

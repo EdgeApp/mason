@@ -3,6 +3,7 @@ import { assetRoutes } from './assets.js'
 import { contentSecurityPolicy } from './csp.js'
 import { webAppRoutes } from './webRoutes.js'
 import type { EngineStatus } from './engine.js'
+import type { TestDevicesEngine } from './testDevices.js'
 
 export { contentSecurityPolicy, masterContentSecurityPolicy } from './csp.js'
 
@@ -13,6 +14,8 @@ export interface WebAppContext {
   version?: string
   /** The node's device engine, for `GET /api/v2/node`. */
   engine?: () => EngineStatus | undefined
+  /** The node's device engine, for `/api/v2/test-devices`. */
+  testDevices?: () => TestDevicesEngine | undefined
 }
 
 /**
