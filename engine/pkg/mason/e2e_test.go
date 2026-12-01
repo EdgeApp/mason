@@ -6,16 +6,31 @@ package mason
 // hands a lifecycle command to masond through a real exec.
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/masonengine"
 )
 
 type binE2E struct {
@@ -221,5 +236,160 @@ func TestE2E_LifecycleHandoff(t *testing.T) {
 	r = e.runBin(filepath.Join(solo, "mason"), []string{"PATH=/usr/bin:/bin"}, "")
 	if r.code != 0 || !strings.Contains(r.stdout, "USAGE:") || r.stderr != "" {
 		t.Errorf("bare mason, no masond: exit %d %q %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+// signingProxy is masond's front door in miniature: HTTPS, the API key
+// checked, /api/v2/test-devices/... sent to the engine's front socket as
+// /v1/... with a principal signed by key for node, and the stream passed
+// through.
+func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey string) (url, pin string) {
+	t.Helper()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", frontSocket)
+	}}
+	proxy := &httputil.ReverseProxy{
+		Transport:     transport,
+		FlushInterval: -1,
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme, r.Out.URL.Host = "http", "engine"
+			r.Out.URL.Path = "/v1" + strings.TrimPrefix(r.In.URL.Path, masonPrefix)
+			r.Out.URL.RawPath = ""
+			r.Out.Header.Del("Authorization")
+			now := time.Now()
+			r.Out.Header.Set("X-Mason-Principal", masonengine.SignPrincipal(key, daemon.Principal{
+				Sub: "key:7", Role: "developer", Node: node, IssuedAt: now.Unix(), Expires: now.Add(time.Minute).Unix()}))
+		},
+	}
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"An API key is required"}`)
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, masonPrefix+"/") {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":"Not found"}`)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hs.Close)
+	sum := sha256.Sum256(hs.Certificate().RawSubjectPublicKeyInfo)
+	return hs.URL, "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+const masonPrefix = "/api/v2/test-devices"
+
+// The built mason, with --target from config.json, against the built
+// mason-engine serve behind a signing TLS proxy: list, lease, a one-shot,
+// a flow and the release.
+func TestE2E_MasonTarget(t *testing.T) {
+	e := newBinE2E(t)
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineBin := filepath.Join(e.dir, "bin", "mason-engine")
+	args := []string{"build", "-o", engineBin, "./cmd/mason-engine"}
+	if e.coverDir != "" {
+		args = append([]string{"build", "-cover"}, args[1:]...)
+	}
+	build := exec.Command("go", args...)
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build mason-engine: %v\n%s", err, out)
+	}
+	// Socket paths stay short: macOS caps them at 104 bytes.
+	sockets, err := os.MkdirTemp("/tmp", "mt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockets) })
+	key := bytes.Repeat([]byte{5}, 32)
+	keyFile := filepath.Join(e.dir, "principal.key")
+	if err := os.WriteFile(keyFile, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	front := filepath.Join(sockets, "engine", "front.sock")
+	// The name masond gives a node on a mixed-case host: the engine
+	// qualifies its ids with it, and the router reads every suffix sent
+	// back lowercase.
+	node := daemon.HubNameOf("Lab-MacBook-Pro.local")
+	if node != "lab-macbook-pro" {
+		t.Fatalf("node name %q", node)
+	}
+	serve := exec.Command(engineBin, "serve", "--home", filepath.Join(e.dir, "engine-home"), "--admin-socket", filepath.Join(sockets, "engine", "admin.sock"),
+		"--front-socket", front, "--principal-key-file", keyFile, "--name", node, "--share-local")
+	serve.Env = append(slices.Clone(e.env), "MASON_ENGINE_DISCOVERY=mock", "MAESTRO_D_MOCK_DEVICES=mock-1,mock-2")
+	stdout, err := serve.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve.Stderr = os.Stderr
+	if err := serve.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = serve.Process.Signal(syscall.SIGTERM); _ = serve.Wait() })
+	ready := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		if sc.Scan() {
+			ready <- sc.Text()
+		}
+		_, _ = io.Copy(io.Discard, stdout)
+	}()
+	select {
+	case line := <-ready:
+		if !strings.HasPrefix(line, "READY ") {
+			t.Fatalf("engine: %q", line)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the engine never said READY")
+	}
+	url, pin := signingProxy(t, front, key, node, "e2e-key")
+	home := filepath.Join(e.dir, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".mason"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf(`{"version":1,"defaults":{},"targets":{"t":{"url":%q,"pin":%q,"key":"e2e-key","node":"master"}}}`, url, pin)
+	if err := os.WriteFile(filepath.Join(home, ".mason", "config.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := e.ok("devices", "--target", "t"); !strings.Contains(r.stdout, "mock-1") || !strings.Contains(r.stdout, "mock-2") {
+		t.Errorf("devices: %s", r.stdout)
+	}
+	// Leased and driven by the qualified id the engine lists, and by the
+	// bare one: the lease id comes back qualified too.
+	qualified := "mock-1@" + node
+	if r := e.ok("devices", "--target", "t"); !strings.Contains(r.stdout, qualified) {
+		t.Errorf("devices: no %s in %s", qualified, r.stdout)
+	}
+	if r := e.ok("lease", "--target", "t", "--device", qualified); !strings.Contains(r.stdout+r.stderr, "@"+node) {
+		t.Errorf("lease: %s%s", r.stdout, r.stderr)
+	}
+	for _, id := range []string{qualified, "mock-1"} {
+		if r := e.ok("device", id, "tapOn", "Login", "--target", "t"); !strings.Contains(r.stdout, "✓ tapOn") {
+			t.Errorf("one-shot on %s: %s%s", id, r.stdout, r.stderr)
+		}
+	}
+	// The hub suite's flow, copied: its screenshot is fetched back beside it.
+	flows := filepath.Join(e.dir, "hub")
+	if err := os.CopyFS(flows, os.DirFS(filepath.Join(root, "e2e", "testdata", "hub"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(flows, "done.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.ok("test", "--target", "t", filepath.Join(flows, "main.yaml"), "--device", "mock-1", "--output", filepath.Join(e.dir, "reports"))
+	if _, err := os.Stat(filepath.Join(flows, "done.png")); err != nil {
+		t.Errorf("the flow's screenshot was not fetched back: %v", err)
+	}
+	e.ok("release", "--target", "t", "--device", "mock-1")
+	// The local daemon was never started.
+	if r := e.run(nil, "", "daemon", "status"); r.code != 3 {
+		t.Errorf("a local daemon runs: exit %d", r.code)
 	}
 }

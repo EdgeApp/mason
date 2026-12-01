@@ -69,3 +69,35 @@ func ConnectTarget(target, caFile, token string, verbose bool) (*daemon.Client, 
 	}
 	return c, nil
 }
+
+// Target is a node a brand's --target names: its origin, the path its
+// engine is served under, and how to authenticate and trust it.
+type Target struct {
+	// Name is the target's name, for messages.
+	Name string
+	// URL is the node's origin (https://host:port).
+	URL string
+	// Prefix replaces /v1 on the wire ("/api/v2/test-devices").
+	Prefix string
+	// Token is sent as a Bearer token.
+	Token string
+	// Pin is the leaf certificate's public key (sha256//…); "" for system
+	// trust.
+	Pin string
+	// Headers are set on every request.
+	Headers map[string]string
+}
+
+// ConnectTo returns a client for t, as ConnectTarget does for a
+// --target-hub. It does not contact the node. A pin on an origin that is
+// not https is USAGE.
+func ConnectTo(t Target) (*daemon.Client, error) {
+	c, err := daemon.NewHTTPClientWith(t.URL, daemon.HTTPOptions{Token: t.Token, Prefix: t.Prefix, Pin: t.Pin, Headers: t.Headers})
+	if err != nil {
+		return nil, err
+	}
+	// The node is another machine: this client names its output files
+	// itself and fetches them back (remote_files.go).
+	c.ClientOutputs = true
+	return c, nil
+}

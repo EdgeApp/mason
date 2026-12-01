@@ -714,18 +714,23 @@ func runTest(c *cli.Context) error {
 	}
 
 	videoMode := resolveVideoMode(getString("video"), getBool("record"))
-	if getString("target-hub") != "" {
+	remote, err := remoteTest(c, getString)
+	if err != nil {
+		return common.FinishErr(err, false)
+	}
+	if remote != nil {
+		target := remote.targetFlag()
 		if videoMode != videoNever {
-			return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "screen recording (--record or --video) is unavailable with test --target-hub"), false)
+			return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "screen recording (--record or --video) is unavailable with test %s", target), false)
 		}
 		if getBool("update-screenshots") {
-			return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--update-screenshots is unavailable with test --target-hub"), false)
+			return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--update-screenshots is unavailable with test %s", target), false)
 		}
 		// A remote test uses the device's lease and the driver on its hub.
 		// Reject local driver, browser and boot controls before opening any files.
 		for _, flag := range []string{"appium-url", "appium-session-file", "caps", "new-command-timeout", "headed", "browser", "user-data-dir", "window-size", "start-emulator", "start-simulator", "auto-start-emulator", "shutdown-after", "boot-timeout"} {
 			if c.IsSet(flag) {
-				return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--%s is unavailable with test --target-hub", flag), false)
+				return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--%s is unavailable with test %s", flag, target), false)
 			}
 		}
 	}
@@ -872,10 +877,11 @@ func runTest(c *cli.Context) error {
 		}
 	}
 
-	if target := getString("target-hub"); target != "" {
+	if remote != nil {
 		ctx, cancel := common.SignalContext()
 		defer cancel()
-		opts := daemonOpts{Target: target, Token: getString("token"), CAFile: getString("ca"), Verbose: cfg.Verbose}
+		opts := *remote
+		opts.Verbose = cfg.Verbose
 		opts.Attach = hubTestAttachConfig(cfg, getString("artifacts"))
 		if c.IsSet("driver") {
 			opts.Attach.Driver = cfg.Driver
@@ -888,6 +894,23 @@ func runTest(c *cli.Context) error {
 		return err
 	}
 	return executeTest(cfg)
+}
+
+// remoteTest is test's remote run: with the brand's --target hook, the
+// node --target names (resolved, with --key-file and --pin); without one,
+// the --target-hub with its --token and --ca. nil runs the flows locally.
+func remoteTest(c *cli.Context, getString func(string) string) (*daemonOpts, error) {
+	if hook := remoteOf(c); hook != nil {
+		o := &daemonOpts{remoteName: getString("target"), remoteKeyFile: getString("key-file"), remotePin: getString("pin")}
+		if err := resolveRemote(hook, o); err != nil || o.Remote == nil {
+			return nil, err
+		}
+		return o, nil
+	}
+	if target := getString("target-hub"); target != "" {
+		return &daemonOpts{Target: target, Token: getString("token"), CAFile: getString("ca")}, nil
+	}
+	return nil, nil
 }
 
 // resolveOutputDir determines the output directory based on flags.

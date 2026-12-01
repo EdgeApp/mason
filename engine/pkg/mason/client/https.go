@@ -6,61 +6,33 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
+	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
 
 // VersionHeader carries the CLI's version on every request; a master or
 // host refuses a CLI it does not accept with 426 (src/shared/cliVersion.ts).
 const VersionHeader = "X-Mason-Cli-Version"
 
-var pinPattern = regexp.MustCompile(`^sha256//[A-Za-z0-9+/]{43}=$`)
-
 // CheckPin validates a curl-style pin, sha256//<base64 SHA-256 of the SPKI>.
-func CheckPin(pin string) error {
-	if !pinPattern.MatchString(pin) {
-		return errors.New("expected a pin like sha256//<base64 SHA-256>")
-	}
-	return nil
-}
+func CheckPin(pin string) error { return tlspin.Check(pin) }
 
 // PinOf is the pin of a certificate's public key.
-func PinOf(rawSubjectPublicKeyInfo []byte) string {
-	sum := sha256.Sum256(rawSubjectPublicKeyInfo)
-	return "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
-}
+func PinOf(rawSubjectPublicKeyInfo []byte) string { return tlspin.Of(rawSubjectPublicKeyInfo) }
 
 // Origin is u's scheme://host[:port], as a URL's origin: the host lower
 // case and a default port dropped. Only http and https are origins.
-func Origin(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return "", fmt.Errorf("%s is not an http or https origin", raw)
-	}
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
-		port = ""
-	}
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	if port != "" {
-		host += ":" + port
-	}
-	return u.Scheme + "://" + host, nil
-}
+func Origin(raw string) (string, error) { return httporigin.Of(raw) }
 
 // Client sends requests to one origin.
 type Client struct {
@@ -80,21 +52,8 @@ func New(origin, pin, key, version string) (*Client, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if pin != "" {
-		if err := CheckPin(pin); err != nil {
+		if transport.TLSClientConfig, err = tlspin.Config(o, pin); err != nil {
 			return nil, err
-		}
-		if strings.HasPrefix(o, "http://") {
-			return nil, fmt.Errorf("a pin needs an https origin, not %s", o)
-		}
-		transport.TLSClientConfig = &tls.Config{
-			// The pin replaces the chain: VerifyConnection checks the key.
-			InsecureSkipVerify: true, //nolint:gosec
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) == 0 || PinOf(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
-					return errPin
-				}
-				return nil
-			},
 		}
 	}
 	return &Client{origin: o, key: key, version: version, http: &http.Client{
@@ -102,19 +61,11 @@ func New(origin, pin, key, version string) (*Client, error) {
 		Timeout:   5 * time.Minute,
 		// Go copies Authorization to a redirect on the same host name,
 		// whatever its scheme or port: the key goes only to this origin.
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirects {
-				return errTooManyRedirects
-			}
-			if to, err := Origin(next.URL.String()); err != nil || to != o {
-				return fmt.Errorf("refusing a redirect to %s, another origin", next.URL.Redacted())
-			}
-			return nil
-		},
+		CheckRedirect: httporigin.SameOnly(o),
 	}}, nil
 }
 
-var errPin = errors.New("the server certificate does not match the pin")
+var errPin = tlspin.ErrMismatch
 
 // Origin is the origin the client sends to.
 func (c *Client) Origin() string { return c.origin }
@@ -322,9 +273,9 @@ func (c *Client) Open(ctx context.Context, path string) (*http.Response, error) 
 }
 
 // maxRedirects is Go's own cap, which a CheckRedirect must keep itself.
-const maxRedirects = 10
+const maxRedirects = httporigin.MaxRedirects
 
-var errTooManyRedirects = errors.New("stopped after 10 redirects")
+var errTooManyRedirects = httporigin.ErrTooManyRedirects
 
 // isRedirect is a status Go's client follows: 301, 302, 303, 307 and 308.
 func isRedirect(status int) bool {

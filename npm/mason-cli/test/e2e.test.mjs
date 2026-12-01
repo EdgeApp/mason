@@ -888,6 +888,21 @@ describe('leases', () => {
   })
 
   const connectHub = () => Mason.connect({ hub: addr, token })
+  // A lease taken in the shell, in the same home: another client takes it
+  // without attaching, and the CLI records it in leases.json under md's hub
+  // (mason's testing commands reach a Mason node with --target, not a hub).
+  const shellLease = async (md, device) => {
+    const other = await connectHub()
+    const { lease } = await other.transport.json('/v1/leases', {
+      method: 'POST',
+      body: { device },
+    })
+    await other.close()
+    execFileSync(bin, ['lease-file-update'], {
+      input: JSON.stringify({ hub: md.leaseKey, lease, replaceStarted: true }),
+    })
+    return lease
+  }
 
   test('lease() attaches by default; a second client gets DEVICE_IN_USE; close() releases', async () => {
     const a = await connectHub()
@@ -1087,17 +1102,7 @@ describe('leases', () => {
     )
     assert.equal(free.lease, undefined, 'no lease was taken')
     // A lease taken in the shell, in the same home, is found and used.
-    const out = execFileSync(bin, [
-      'lease',
-      '--device',
-      'mock-h1',
-      '--no-attach',
-      '--target-hub=' + addr,
-      '--token',
-      token,
-      '--json',
-    ])
-    const shell = JSON.parse(out.toString()).lease
+    const shell = await shellLease(md, 'mock-h1')
     const d = await md.attach({ device: 'mock-h1', platform: 'mock' })
     assert.equal(d.lease.id, shell.id)
     assert.equal(d.info.attached, true)
@@ -1137,17 +1142,7 @@ describe('leases', () => {
       () => uploadPath(md.transport, '/v1/devices/mock-h1', file),
       (err) => assert.ok(isMasonError(err, 'LEASE_REQUIRED'), String(err)),
     )
-    const out = execFileSync(bin, [
-      'lease',
-      '--device',
-      'mock-h1',
-      '--no-attach',
-      '--target-hub=' + addr,
-      '--token',
-      token,
-      '--json',
-    ])
-    const shell = JSON.parse(out.toString()).lease
+    const shell = await shellLease(md, 'mock-h1')
     const d = await md.attach({ device: 'mock-h1', platform: 'mock' })
     assert.equal(d.lease.id, shell.id)
     const base = `/v1/devices/${encodeURIComponent(d.id)}`

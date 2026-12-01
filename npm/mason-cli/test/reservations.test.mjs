@@ -620,7 +620,7 @@ describe('leases.json with several leases per device', () => {
   })
 })
 
-test('concurrent scripts and a CLI reservation retain every grant and its attach options', async () => {
+test('concurrent scripts and a CLI reservation record retain every grant and its attach options', async () => {
   const hub = 'http://lab'
   const workers = Array.from({ length: 8 }, (_, i) => String(i))
   for (const id of workers) await recordLease(hub, { id, device: `old-${id}` })
@@ -636,17 +636,21 @@ test('concurrent scripts and a CLI reservation retain every grant and its attach
   })
   await Promise.all([
     ...scripts,
-    run(process.env.MASON_CLI_BIN, [
-      'reserve',
-      '--device',
-      'mock-1',
-      '--start-at',
-      '2h',
-      '--ttl',
-      '1h',
-      '--target-hub=' + addr,
-      '--json',
-    ]),
+    // The CLI records a reservation itself, beside the scripts.
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        process.env.MASON_CLI_BIN,
+        ['lease-file-update'],
+        (err) => (err ? reject(err) : resolve()),
+      )
+      child.stdin.end(
+        JSON.stringify({
+          hub: 'http://' + addr,
+          lease: LEASE,
+          replaceStarted: true,
+        }),
+      )
+    }),
   ])
   assert.equal(findLease('http://' + addr, 'mock-1')?.id, LEASE.id)
   const records = loadLeases().filter((r) => r.hub === hub)

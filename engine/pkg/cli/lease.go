@@ -318,7 +318,7 @@ func dropLease(hub, id string) {
 
 // leaseKey is the hub's address in leases.json.
 func leaseKey(c *daemon.Client, o *daemonOpts) string {
-	if o.Target != "" {
+	if o.remote() {
 		return c.BaseURL()
 	}
 	return "unix:" + o.Name
@@ -438,7 +438,7 @@ func lookupDevice(ctx context.Context, c *daemon.Client, id string) (string, *da
 // resolveEmulatorTarget uses the grant taken for an explicit target even if
 // its old serial now belongs to a different AVD.
 func resolveEmulatorTarget(ctx context.Context, c *daemon.Client, o *daemonOpts, target string) (string, error) {
-	if o.Target == "" || !emulatorTarget(target) {
+	if !o.remote() || !emulatorTarget(target) {
 		return target, nil
 	}
 	rec, err := targetLeaseRecord(leaseKey(c, o), target)
@@ -702,7 +702,7 @@ this client holds on the hub.
 func runRenew(ctx context.Context, o *daemonOpts, args []string) error {
 	var c *daemon.Client
 	var err error
-	if o.Target != "" {
+	if o.remote() {
 		c, err = connectTarget(o)
 	} else if c, err = daemon.Dial(o.Name); err == nil && c == nil {
 		return daemon.Errorf(daemon.CodeDaemonUnavailable, "daemon %q is not running; it has no leases", o.Name)
@@ -831,7 +831,7 @@ func runRelease(ctx context.Context, o *daemonOpts, args []string) error {
 	}
 	var c *daemon.Client
 	var err error
-	if o.Target != "" {
+	if o.remote() {
 		c, err = connectTarget(o)
 	} else if c, err = daemon.Dial(o.Name); err == nil && c == nil {
 		return done(fmt.Sprintf("daemon %q is not running; nothing to release", o.Name))
