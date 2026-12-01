@@ -13,12 +13,14 @@ describe('signPrincipal', () => {
       golden.header,
     )
     // The field order is the verifier's, whatever order the caller gives.
-    const { exp, iat, node, role, sub } = golden.payload
+    const { exp, iat, node, perms, role, sub } = golden.payload
+    assert.deepEqual(perms, ['testDevices.read', 'testDevices.lease'])
     assert.equal(
       signPrincipal(Buffer.from(golden.key, 'hex'), {
         exp,
         iat,
         node,
+        perms,
         role,
         sub,
       }),

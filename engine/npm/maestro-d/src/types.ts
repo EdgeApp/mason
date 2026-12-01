@@ -511,6 +511,8 @@ export interface HubPeer {
 /** The lease state a hub's device listings carry. */
 export interface DeviceLease {
   holder?: string
+  /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
+  label?: string
   description?: string
   /** RFC 3339 start of the grant or reservation. Older hubs omit the active start. */
   startsAt?: string
@@ -526,6 +528,8 @@ export interface Lease {
   id: string
   device: string
   holder?: string
+  /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
+  label?: string
   description?: string
   /** RFC 3339: the start of the window (the grant, for a lease taken now). A renew leaves it. */
   startsAt?: string

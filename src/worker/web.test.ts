@@ -327,7 +327,7 @@ describe('a worker’s own listener', function () {
     )
     assert.equal(lease.status, 403)
     assert.deepEqual(await lease.json(), {
-      error: 'Your role (tester) can only list test devices and leases',
+      error: 'This needs the testDevices.lease permission',
     })
   })
 

@@ -248,17 +248,17 @@ seconds more, for the CLI's next poll; a master restart ends them.
 The start answers:
 
 ```ts
-import type { CliLoginStart } from '@mason/api'
+import type { CliLoginStart } from "@mason/api";
 
 export const started: CliLoginStart = {
-  deviceCode: '3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-  userCode: 'WDJB-MJHT',
-  verificationUri: 'https://builds.example.test/cli/login',
+  deviceCode: "3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  userCode: "WDJB-MJHT",
+  verificationUri: "https://builds.example.test/cli/login",
   verificationUriComplete:
-    'https://builds.example.test/cli/login?code=WDJB-MJHT',
+    "https://builds.example.test/cli/login?code=WDJB-MJHT",
   expiresIn: 600,
   interval: 5,
-}
+};
 ```
 
 - `deviceCode` is 32 random bytes in base64url; `userCode` is `XXXX-XXXX`
@@ -276,7 +276,7 @@ export const started: CliLoginStart = {
   [host session's](#requests-through-the-host). The read needs none.
 - A role without `keys.create` (a tester) may not approve: `canApprove` is
   `false`, and approve answers 403 `Your role (tester) cannot make API keys;
-  ask a developer or an administrator to approve this sign-in`, leaving the
+ask a developer or an administrator to approve this sign-in`, leaving the
   sign-in pending for someone who may. It may still deny.
 - The approval is audited as `cli.login`, with the key's id, the client and
   the address as JSON; making the key is also audited as `key.create`.
@@ -313,12 +313,12 @@ what the host passed.
 Every account and key has one of four roles. Each role includes the ones
 below it:
 
-| Role        | In short                                                                                                                                                                                                    |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `admin`     | Everything, including people, sign-in methods and the backup key.                                                                                                                                           |
-| `manager`   | Configures Mason: projects, secrets, settings, nodes, keys, Apple, backups, groups.                                                                                                                         |
-| `developer` | Reads projects and runs, requests, cancels, restarts and approves runs, makes keys up to its own role.                                                                                                      |
-| `tester`    | Sees its groups' published builds on the host, and reads them through the builds routes (section 14). Through the rest of this API it can read its own person record, change its own password and sign out. |
+| Role        | In short                                                                                                                                                                                                                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `admin`     | Everything, including people, sign-in methods and the backup key.                                                                                                                                                                                                            |
+| `manager`   | Configures Mason: projects, secrets, settings, nodes, keys, Apple, backups, groups.                                                                                                                                                                                          |
+| `developer` | Reads projects and runs, requests, cancels, restarts and approves runs, makes keys up to its own role, and leases and drives the mesh's test devices (section 18).                                                                                                           |
+| `tester`    | Sees its groups' published builds on the host, and reads them through the builds routes (section 14), and lists the mesh's test devices and their leases (section 18). Through the rest of this API it can read its own person record, change its own password and sign out. |
 
 Routes check a permission with `allow(actor, '<permission>')`, which also
 applies a key's scopes, or `allowRole`, which does not. The lowest role
@@ -390,20 +390,20 @@ The host answers it in every state, also while it waits for its master and
 in maintenance, when its other pages answer 503.
 
 ```ts
-import type { NodeInfo } from '@mason/api'
+import type { NodeInfo } from "@mason/api";
 
 export const host: NodeInfo = {
-  role: 'host',
-  version: '1.0.0',
-  masterOrigin: 'https://mason.example.test',
-  hostOrigin: 'https://builds.example.test',
+  role: "host",
+  version: "1.0.0",
+  masterOrigin: "https://mason.example.test",
+  hostOrigin: "https://builds.example.test",
   setupNeeded: false,
-  signIn: { password: true, providers: [{ id: 'google', name: 'Google' }] },
-  state: 'ok',
+  signIn: { password: true, providers: [{ id: "google", name: "Google" }] },
+  state: "ok",
   testEndpoints: false,
-  release: { repository: 'EdgeApp/mason', version: '1.0.0' },
-  cli: { oldest: '1.0.0' },
-}
+  release: { repository: "EdgeApp/mason", version: "1.0.0" },
+  cli: { oldest: "1.0.0" },
+};
 ```
 
 ### Session
@@ -454,16 +454,16 @@ and gets 401 too.
 | `emails`                    | The person's email addresses in order, each `{ email, confirmed }`.                                                                  |
 
 ```ts
-import type { SessionInfo } from '@mason/api'
+import type { SessionInfo } from "@mason/api";
 
 export const tester: SessionInfo = {
   accountId: 12,
-  name: 'Tess Tester',
-  role: 'tester',
-  csrf: 'Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ',
-  permissions: ['builds.read', 'devices.register'],
-  emails: [{ email: 'tess@example.com', confirmed: true }],
-}
+  name: "Tess Tester",
+  role: "tester",
+  csrf: "Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ",
+  permissions: ["builds.read", "devices.register"],
+  emails: [{ email: "tess@example.com", confirmed: true }],
+};
 ```
 
 **`DELETE /api/v2/session`** ends the session and answers `null`.
@@ -2000,18 +2000,18 @@ host's `offline` banner while its master is unreachable. The `/live`
 `status` subscription sends the same object when it changes.
 
 ```ts
-import type { StatusInfo } from '@mason/api'
+import type { StatusInfo } from "@mason/api";
 
 export const host: StatusInfo = {
-  node: 'host',
+  node: "host",
   link: { online: false, lastContact: 1793450000000, maintenance: false },
   banners: [
     {
-      kind: 'offline',
-      text: 'The Mason master is unreachable. You are seeing the last synced builds.',
+      kind: "offline",
+      text: "The Mason master is unreachable. You are seeing the last synced builds.",
     },
   ],
-}
+};
 ```
 
 **`GET /api/v2/notifications`** lists the approvals waiting for the caller
@@ -2021,16 +2021,16 @@ administrators, its notices (the Apple two-factor code, the cloud budget,
 node checklists, Apple setup, the backup reminder):
 
 ```ts
-import type { NotificationItem } from '@mason/api'
+import type { NotificationItem } from "@mason/api";
 
 export const notifications: NotificationItem[] = [
   {
-    kind: 'approval',
-    text: 'phones Release 4 (master) waits for your approval at ship',
-    href: '/runs/1d0c6e2a',
+    kind: "approval",
+    text: "phones Release 4 (master) waits for your approval at ship",
+    href: "/runs/1d0c6e2a",
   },
-  { kind: 'notice', text: 'This master is not backed up' },
-]
+  { kind: "notice", text: "This master is not backed up" },
+];
 ```
 
 **`GET /api/v2/search?q=`** answers up to 20 results, each
@@ -2066,17 +2066,17 @@ report's `viewUrl`) under `artifactOrigin`: the host's origin on the master,
 `''` on the host.
 
 ```ts
-import type { ArtifactRunDetail } from '@mason/api'
+import type { ArtifactRunDetail } from "@mason/api";
 
 export const detail: ArtifactRunDetail = {
   run: {
-    id: '1d0c6e2a',
+    id: "1d0c6e2a",
     number: 12,
-    workflow: 'build',
-    branch: 'master',
-    status: 'succeeded',
-    project: { slug: 'phones', name: 'Phones' },
-    commit: 'c3a1f00dc3a1f00dc3a1f00dc3a1f00dc3a1f00d',
+    workflow: "build",
+    branch: "master",
+    status: "succeeded",
+    project: { slug: "phones", name: "Phones" },
+    commit: "c3a1f00dc3a1f00dc3a1f00dc3a1f00dc3a1f00d",
     description: null,
     created: 1793450000000,
     started: 1793450001000,
@@ -2084,41 +2084,41 @@ export const detail: ArtifactRunDetail = {
   },
   stages: [
     {
-      name: 'android',
-      status: 'succeeded',
-      kind: 'stage',
+      name: "android",
+      status: "succeeded",
+      kind: "stage",
       started: 1793450001000,
       finished: 1793450301000,
     },
   ],
-  tests: [{ stage: 'android', passed: 41, failed: 0, skipped: 2 }],
+  tests: [{ stage: "android", passed: 41, failed: 0, skipped: 2 }],
   builds: [
     {
       id: 88,
       appId: 3,
-      app: 'Phones',
-      platform: 'android',
-      version: '2.4.0',
-      buildNumber: '2611120',
+      app: "Phones",
+      platform: "android",
+      version: "2.4.0",
+      buildNumber: "2611120",
       size: 48211973,
-      variant: '',
-      format: 'apk',
+      variant: "",
+      format: "apk",
     },
   ],
   artifacts: [
     {
-      name: 'report.html',
-      stage: 'android',
-      kind: 'report',
+      name: "report.html",
+      stage: "android",
+      kind: "report",
       size: 18233,
       created: 1793450300000,
-      url: 'https://builds.example.test/runs/1d0c6e2a/artifacts/report.html',
+      url: "https://builds.example.test/runs/1d0c6e2a/artifacts/report.html",
       viewUrl:
-        'https://builds.example.test/runs/1d0c6e2a/artifacts/report.html/view',
+        "https://builds.example.test/runs/1d0c6e2a/artifacts/report.html/view",
     },
   ],
-  artifactOrigin: 'https://builds.example.test',
-}
+  artifactOrigin: "https://builds.example.test",
+};
 ```
 
 ### A run page
@@ -2143,8 +2143,8 @@ Another part is 400. The first page of the log comes from the windowed
 
 ```ts fragment
 const page: RunPage = await get(
-  runPath(id, ['graph', 'steps', 'history', 'details']),
-)
+  runPath(id, ["graph", "steps", "history", "details"]),
+);
 ```
 
 ### Project pages
@@ -2176,28 +2176,28 @@ its own key; none for the default scheme), the other app IDs that sequence
 numbers, the default scheme and `canSeed`:
 
 ```ts
-import type { ProjectApp } from '@mason/api'
+import type { ProjectApp } from "@mason/api";
 
 export const beta: ProjectApp = {
-  slug: 'phones',
-  name: 'Phones',
+  slug: "phones",
+  name: "Phones",
   app: {
     id: 4,
-    bundleId: 'app.example.beta',
-    name: 'Beta',
-    platforms: ['android'],
+    bundleId: "app.example.beta",
+    name: "Beta",
+    platforms: ["android"],
   },
   sequence: {
-    key: 'app.example.alpha',
-    format: 'N',
-    scope: 'app',
-    apps: ['app.example.beta'],
-    last: [{ branch: '', value: '41' }],
+    key: "app.example.alpha",
+    format: "N",
+    scope: "app",
+    apps: ["app.example.beta"],
+    last: [{ branch: "", value: "41" }],
   },
-  shared: ['app.example.alpha'],
-  defaultScheme: { format: 'N', scope: 'app' },
+  shared: ["app.example.alpha"],
+  defaultScheme: { format: "N", scope: "app" },
   canSeed: false,
-}
+};
 ```
 
 **`GET /api/v2/projects/:slug/masonfile/commits`** answers the commits
@@ -2224,17 +2224,17 @@ host, whether its master is reachable to take a change) and `passwordHere`
 and gets 401. Changes go to `PUT /api/v2/people/:id` as before.
 
 ```ts
-import type { AccountInfo } from '@mason/api'
+import type { AccountInfo } from "@mason/api";
 
 export const account: AccountInfo = {
   id: 12,
-  name: 'Tess Tester',
-  role: 'tester',
+  name: "Tess Tester",
+  role: "tester",
   password: true,
-  emails: [{ email: 'tess@example.com', confirmed: true }],
+  emails: [{ email: "tess@example.com", confirmed: true }],
   editable: false,
   passwordHere: true,
-}
+};
 ```
 
 ### Install apps and Devices
@@ -2264,23 +2264,23 @@ An app or build the person may not see is 404; Install apps for someone
 without tester access is 403. **Install** answers what the button does:
 
 ```ts
-import type { InstallAnswer } from '@mason/api'
+import type { InstallAnswer } from "@mason/api";
 
 // An iOS app: the installer's link, at the node's public origin.
 export const ios: InstallAnswer = {
-  kind: 'itms',
-  url: 'itms-services://?action=download-manifest&url=https%3A%2F%2Fmason.example.test%2Finstall%2FQ2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ%2Fmanifest.plist',
+  kind: "itms",
+  url: "itms-services://?action=download-manifest&url=https%3A%2F%2Fmason.example.test%2Finstall%2FQ2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ%2Fmanifest.plist",
   expiresAt: 1793453600000,
-}
+};
 // Anything else downloads from this node.
 export const download: InstallAnswer = {
-  kind: 'download',
-  url: '/install/Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ/artifact',
+  kind: "download",
+  url: "/install/Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ/artifact",
   expiresAt: 1793453600000,
-}
+};
 // The device must be registered, or the build prepared for it, first.
-export const register: InstallAnswer = { kind: 'register' }
-export const prepare: InstallAnswer = { kind: 'prepare', buildId: 88 }
+export const register: InstallAnswer = { kind: "register" };
+export const prepare: InstallAnswer = { kind: "prepare", buildId: 88 };
 ```
 
 On the master `itms` has no `url` until the master or the host has a
@@ -2600,9 +2600,10 @@ envelope. Bodies stream both ways with no limit of the node's own, so
 reach the client as the engine writes them, and a client that disconnects
 ends the engine's request. The caller's `Authorization`, cookies and
 Mason's own headers stop at the node; the engine is told who the caller is
-(`account:<id>` or `key:<id>`, and the role) in a header the node signs,
-and treats every caller as remote: it runs no shell step, reads no path on
-the node's computer and never stops.
+(`account:<id>` or `key:<id>`, its role and its `testDevices.*`
+permissions) in a header the node signs, and treats every caller as
+remote: it reads no path on the node's computer, never stops, and runs a
+shell step only for a caller with `testDevices.shell`.
 
 ```sh
 curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-devices/devices"
@@ -2618,8 +2619,8 @@ curl -sS -X DELETE -H "Authorization: Bearer $KEY" \
 ```
 
 Device and lease ids carry the node's name (`mock-1@lab`); a bare
-device id names the node's own. The lease's holder, when the request names
-none, is the caller:
+device id names the node's own. The lease's holder is the caller, and the
+request's own `holder` text is its `label` (Lease holders, below):
 
 ```json
 {
@@ -2628,7 +2629,8 @@ none, is the caller:
   "lease": {
     "id": "00000000-0000-4000-8000-000000000001@lab",
     "device": "mock-1@lab",
-    "holder": "principal key:0123456789abcdef0123456789abcdef",
+    "holder": "key:0123456789abcdef0123456789abcdef",
+    "label": "ci run 42",
     "state": "active",
     "startsAt": "2026-12-01T00:14:18Z",
     "expiresAt": "2026-12-01T08:14:18Z",
@@ -2653,12 +2655,27 @@ No credential is 401 `Sign in or use an API key`. Only a person's session
 or an API key may use test devices; any other caller is 403 `This caller
 cannot use test devices`.
 
-**Who may do what.** A `tester` may `GET` (or `HEAD`) `devices`, `leases`,
-`leases/<id>`, `events`, `status` and `hub`, to list devices and leases;
-anything else is 403 `Your role (tester) can only list test devices and
-leases`. A `developer`, `manager` or `admin` may use devices: lease them,
-run flows and one-shot commands, install apps, take screenshots and stream.
-A key's project and branch scopes do not restrict test devices.
+**Permissions.** Each request needs one of the `testDevices.*`
+permissions (section 1), which the caller's role, its key's permission
+list and its key's creator's current role must all allow:
+
+| Request                                                                                                                                           | Needs                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `GET` or `HEAD` of `devices`, `devices/<id>`, `devices/<id>/info`, `leases`, `leases/<id>`, `events`, `status` and `hub`                          | `testDevices.read`                          |
+| `DELETE leases/<id>`: release a lease or cancel a reservation                                                                                     | `testDevices.lease` or `testDevices.manage` |
+| Anything else: lease, reserve and renew, attach, run flows and one-shot commands, install apps, take screenshots, stream, stop or delete a device | `testDevices.lease`                         |
+
+A refusal is 403 `This needs the testDevices.<x> permission`, or `This
+key's permission list does not include testDevices.<x>` for a key whose
+list lacks it (for `DELETE leases/<id>`, `<x>` is `lease`). By default a
+`tester` lists, a `developer` leases and drives devices, a `manager` also
+ends other people's leases, and an `admin` also runs shell steps. A key's
+project and branch scopes do not restrict test devices.
+
+A `runShell` step runs on the node's computer, as the user masond runs
+as, only for a caller with `testDevices.shell`; for any other it fails as
+`FORBIDDEN`. `testDevices.cloud` has no check yet: cloud devices are not
+served.
 
 **Not served.** `shutdown`, `config` and everything under it, `hub/link`
 and `viewer` answer 404 `Not found` without reaching the engine, as does a
@@ -2684,6 +2701,33 @@ An engine that stays `failed` with `HUB_RUNNING` in `masond status` shares
 its home with another node's engine: give each node on that computer its
 own `MASON_DAEMON_HOME` (the README's "A worker on the master's computer").
 
+### Lease holders
+
+A lease or reservation taken through `/api/v2/test-devices` is held by
+the caller, `account:<id>` for a person's session and `key:<id>` for an
+API key, whatever the request's `holder` says. That text becomes the
+lease's `label`: control characters removed, trimmed, at most 64
+characters, and absent when the request gave none. The `mason` CLI sends
+`user@host` unless `--holder` names something else. Listings
+(`GET leases`, and each device's `lease` and `reservations` in `GET
+devices`) show both, and the label survives a restart of the engine.
+
+Only the holder uses its lease: a request that sends another principal's
+lease in `X-Maestro-Lease` (a command, a flow, a screenshot, a stream, an
+install, attaching, or claiming a reservation once it starts), or renews
+or releases it, is 403 `FORBIDDEN` `lease <id> is held by <holder>`.
+Anyone with `testDevices.read` may still see it in `GET leases/<id>` and
+the listings. The one exception is `DELETE leases/<id>` from a caller with
+`testDevices.manage`, which ends another principal's lease, or cancels its
+reservation, and nothing more: it cannot renew it or use the device under
+it. The engine's log names both (`lease <id>: released by key:8
+(testDevices.manage) for key:7`).
+
+`X-Maestro-Request-Id` is each principal's own: a retry with the same id
+from the same caller replays its first answer, and the same id from
+another caller is a new request, never a replay of a lease it does not
+hold.
+
 ### The worker's listener
 
 A worker serves HTTPS on its own port, `masond worker --port` (9320 by
@@ -2703,15 +2747,15 @@ While the worker cannot reach its master, a key it has no answer for is
 503 `This worker cannot check keys while its master is unreachable`.
 
 ```ts
-import type { WorkerNodeInfo } from '@mason/api'
+import type { WorkerNodeInfo } from "@mason/api";
 
 export const worker: WorkerNodeInfo = {
-  role: 'worker',
-  version: '1.3.0',
-  state: 'ok',
-  cli: { oldest: '1.2.0' },
-  engine: { state: 'running', restarts: 0, version: '1.3.0' },
-}
+  role: "worker",
+  version: "1.3.0",
+  state: "ok",
+  cli: { oldest: "1.2.0" },
+  engine: { state: "running", restarts: 0, version: "1.3.0" },
+};
 ```
 
 `state` is `waitingForMaster` while the worker's link to its master is

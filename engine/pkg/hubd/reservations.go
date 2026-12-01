@@ -141,10 +141,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	holder := strings.TrimSpace(req.Holder)
-	if holder == "" {
-		holder = daemon.DescribeCaller(daemon.CallerFrom(r.Context()))
-	}
+	holder, label := leaseHolder(daemon.CallerFrom(r.Context()), req.Holder)
 	var entry *leaseEntry
 	if req.Device != "" {
 		d, de := s.reservable(r, req.Device)
@@ -167,6 +164,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.leases.mu.Lock()
+	entry.label = label
 	entry.description = daemon.LeaseDescription(req.Description)
 	l := entry.view()
 	s.leases.mu.Unlock()

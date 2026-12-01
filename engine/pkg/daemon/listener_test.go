@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,17 +17,21 @@ import (
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
 )
 
-// fakeVerify accepts "good:<sub>:<role>" signed for node, and refuses
-// anything else with the reason a real verifier would give.
+// fakeVerify accepts "good:<sub>:<role>[:<perm>,<perm>…]" signed for node,
+// and refuses anything else with the reason a real verifier would give.
 func fakeVerify(key []byte, node, header string, now time.Time) (*Principal, error) {
 	parts := strings.Split(header, ":")
-	if len(parts) != 4 || parts[0] != "good" {
+	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "good" {
 		return nil, errors.New("the signature does not match")
 	}
 	if string(key) != "k" {
 		return nil, errors.New("wrong key")
 	}
-	return &Principal{Sub: parts[1] + ":" + parts[2], Role: parts[3], Node: node, IssuedAt: now.Unix(), Expires: now.Unix() + 60}, nil
+	perms := []string{}
+	if len(parts) == 5 {
+		perms = strings.Split(parts[4], ",")
+	}
+	return &Principal{Sub: parts[1] + ":" + parts[2], Role: parts[3], Perms: perms, Node: node, IssuedAt: now.Unix(), Expires: now.Unix() + 60}, nil
 }
 
 const goodPrincipal = "good:key:7:developer"
@@ -121,7 +126,11 @@ func TestListener_CallerPerKind(t *testing.T) {
 		code, _, _ := get(t, hs.URL+"/v1/status", header, nil)
 		return code
 	}
-	// front: a valid principal makes a remote caller with no shell.
+	// front: a valid principal makes a remote caller with no shell
+	// unless it holds testDevices.shell.
+	if code := call(s.frontAuth(s.middleware(recordCaller(&c), listenFront)), goodPrincipal+":"+PermTestDevicesShell); code != 200 || !c.AllowShell {
+		t.Fatalf("front with testDevices.shell: %d %+v", code, c)
+	}
 	if code := call(s.frontAuth(s.middleware(recordCaller(&c), listenFront)), goodPrincipal); code != 200 {
 		t.Fatalf("front: %d", code)
 	}
@@ -255,12 +264,12 @@ func TestListener_FrontLocations(t *testing.T) {
 func TestListener_LeaseHolderNamesThePrincipal(t *testing.T) {
 	e := newFrontEnv(t, Config{HubName: "scratch", DeviceConfig: daemontest.DeviceConfig(t, "mock-1")})
 	ctx := context.Background()
-	res, err := e.front.AcquireLease(ctx, LeaseRequest{Device: "mock-1"})
+	res, err := e.front.AcquireLease(ctx, LeaseRequest{Device: "mock-1", Holder: "ci run 42"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Lease.Holder != "principal key:7" {
-		t.Fatalf("lease holder %q", res.Lease.Holder)
+	if res.Lease.Holder != "key:7" || res.Lease.Label != "ci run 42" {
+		t.Fatalf("lease holder %q label %q", res.Lease.Holder, res.Lease.Label)
 	}
 	if _, err := e.front.ReleaseLease(ctx, res.Lease.ID); err != nil {
 		t.Fatal(err)
@@ -270,9 +279,69 @@ func TestListener_LeaseHolderNamesThePrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Lease.Holder != "principal key:7" {
-		t.Fatalf("reservation holder %q", r.Lease.Holder)
+	if r.Lease.Holder != "key:7" || r.Lease.Label != "" {
+		t.Fatalf("reservation holder %q label %q", r.Lease.Holder, r.Lease.Label)
 	}
+}
+
+func TestListener_FrontRequestIDsArePerPrincipal(t *testing.T) {
+	var n int32
+	s := New(Config{Name: "ids", Hub: NewTestHub(), HubName: "scratch", PrincipalKey: []byte("k"), VerifyPrincipal: fakeVerify}, testDeps(&n, 0))
+	var seen string
+	record := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Get(HeaderRequestID)
+		WriteJSON(w, http.StatusOK, Envelope{OK: true})
+	})
+	for _, c := range []struct {
+		h                http.Handler
+		header, id, want string
+	}{
+		{s.frontAuth(record), goodPrincipal, "r1", "key:7/r1"},
+		{s.frontAuth(record), "good:account:12:tester", "r1", "account:12/r1"},
+		{s.frontAuth(record), goodPrincipal, "", ""},
+		{stripPrincipal(record), goodPrincipal, "r1", "r1"},
+	} {
+		hs := httptest.NewServer(c.h)
+		seen = "unset"
+		extra := map[string]string{}
+		if c.id != "" {
+			extra[HeaderRequestID] = c.id
+		}
+		code, _, _ := get(t, hs.URL+"/v1/status", c.header, extra)
+		hs.Close()
+		if code != 200 || seen != c.want {
+			t.Errorf("%s %q: %d %q, want %q", c.header, c.id, code, seen, c.want)
+		}
+	}
+}
+
+func TestListener_FrontShellNeedsTheShellPermission(t *testing.T) {
+	e := newFrontEnv(t, Config{HubName: "scratch", DeviceConfig: daemontest.DeviceConfig(t, "mock-1")})
+	ctx := context.Background()
+	shell := httptest.NewServer(withHeader(goodPrincipal+":"+PermTestDevicesRead+","+PermTestDevicesShell, e.s.FrontHandler()))
+	t.Cleanup(shell.Close)
+	sc := NewHTTPClient(shell.URL, "", nil)
+	res, err := sc.AcquireLease(ctx, LeaseRequest{Device: "mock-1", Attach: &AttachConfig{Platform: "mock"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.SetLease("mock-1", res.Lease.ID)
+	e.front.SetLease("mock-1", res.Lease.ID)
+	// The same key:7 without testDevices.shell is refused its shell.
+	_, err = e.front.Command(ctx, "mock-1", "runShell", "echo p4", true)
+	if de := wantErrCode(t, err, CodeForbidden); !strings.Contains(de.Message, "runShell needs the testDevices.shell permission") {
+		t.Fatalf("refusal %q", de.Message)
+	}
+	out, err := sc.Command(ctx, "mock-1", "runShell", map[string]any{"command": "echo p4", "output": "x"}, true)
+	if err != nil {
+		t.Fatalf("runShell with testDevices.shell: %v", err)
+	}
+	if !strings.Contains(fmt.Sprint(out), "p4") {
+		t.Fatalf("runShell result %+v", out)
+	}
+	// It is still remote: no host paths.
+	_, err = sc.CommandCwd(ctx, "mock-1", "tapOn", "X", "/home/someone", true)
+	wantErrCode(t, err, CodeForbidden)
 }
 
 func TestListener_RunNeedsAKeyForTheFrontSocket(t *testing.T) {
