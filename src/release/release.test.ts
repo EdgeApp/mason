@@ -1581,11 +1581,9 @@ describe('Releases, install.sh and updates', function () {
         /<string>\/opt\/mason\/current\/mason<\/string>\s*<string>helper<\/string>\s*<string>--user<\/string>\s*<string>builder<\/string>/,
       )
       assert.match(plist, /<key>UserName<\/key><string>root<\/string>/)
-      assert.deepEqual(ran.at(-1), [
-        'launchctl',
-        'bootstrap',
-        'system',
-        mac.file,
+      assert.deepEqual(ran.slice(-2), [
+        ['launchctl', 'enable', 'system/app.mason.helper'],
+        ['launchctl', 'bootstrap', 'system', mac.file],
       ])
       const linux = installHelperService(
         { program: ['/opt/mason/current/mason'] },
