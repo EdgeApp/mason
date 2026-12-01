@@ -9,13 +9,20 @@ import type {
   ClusterSetting,
   GithubSetting,
   HostSetting,
+  KeyPermissions,
   NodeType,
   SignInMethod,
   StorageLocation,
 } from '../../shared/api/settings.js'
-import type { Permission, Role } from '../../shared/permissions.js'
+import {
+  permissionAreas,
+  roles,
+  type Permission,
+  type Role,
+} from '../../shared/permissions.js'
 import {
   nodeInfo,
+  permissionsOf,
   renderApp,
   sessionFor,
   shellReplies,
@@ -28,6 +35,7 @@ const DAY = 86_400_000
 
 export const SIGNING = '/api/v2/apple/signing'
 export const KEYS = '/api/v2/keys'
+export const KEY_PERMISSIONS = '/api/v2/keys/permissions'
 export const GITHUB = '/api/v2/settings/github'
 export const HOST = '/api/v2/settings/host'
 export const CLUSTER = '/api/v2/settings/cluster'
@@ -112,6 +120,20 @@ export const keysFixture = (): ApiKey[] => [
     format: 'builder',
   }),
 ]
+
+/** What GET /api/v2/keys/permissions answers a viewer: each role's permissions cut to the viewer's own. */
+export const keyPermissionsFor = (viewer: Role): KeyPermissions => {
+  const own = permissionsOf(viewer)
+  return {
+    roles: Object.fromEntries(
+      roles.map((role) => [
+        role,
+        permissionsOf(role).filter((name) => own.includes(name)),
+      ]),
+    ) as Record<Role, Permission[]>,
+    areas: permissionAreas,
+  }
+}
 
 export const githubApp: GithubSetting = {
   kind: 'app',
@@ -311,7 +333,11 @@ export const openSettings = (
   renderApp({
     node: nodeInfo('master'),
     path,
-    replies: shellReplies(role, 'master', { ...settingsReplies(), ...extra }),
+    replies: shellReplies(role, 'master', {
+      ...settingsReplies(),
+      [KEY_PERMISSIONS]: keyPermissionsFor(role),
+      ...extra,
+    }),
   })
 
 /** A card by its title, once it is drawn. */

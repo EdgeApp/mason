@@ -1,8 +1,9 @@
 // Settings → Host and Cloud budget (screen-10b-settings-more,
 // screen-10-settings): inline forms in their cards. The host's address
 // decides where invitation links open, so only an administrator changes it
-// (signIn.change); managers read it as a sentence. The budget caps what
-// cloud pools spend in a month.
+// (signIn.change); managers read it as a sentence. How long it serves
+// without the master is the Cluster card's. The budget caps what cloud
+// pools spend in a month.
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
@@ -20,19 +21,16 @@ import { TextInput } from '../../../ui/Field.js'
 import { useToast } from '../../../ui/Toast.js'
 import { Failure, isHttps, Read, SettingsCard, useActions } from './parts.js'
 
-/** The offline grace window's default, in hours. */
-export const GRACE_HOURS = 72
-
 /** What a manager reads of the host. */
 export function hostSentence(host: HostSetting): string {
   return `Host address: ${host.origin ?? 'not set'}${
     host.workerOrigin == null
       ? ''
       : `; workers reach it at ${host.workerOrigin}`
-  }; it serves from its cache for ${host.offlineGraceHours ?? GRACE_HOURS} hours without the master. Invitation links open there, so only an administrator changes it.`
+  }. Invitation links open there, so only an administrator changes it.`
 }
 
-/** An administrator's form: the addresses and the grace window. */
+/** An administrator's form: the addresses. */
 function HostForm({
   host,
   done,
@@ -45,25 +43,17 @@ function HostForm({
   const actions = useActions()
   const [origin, setOrigin] = useState(host.origin ?? '')
   const [workerOrigin, setWorkerOrigin] = useState(host.workerOrigin ?? '')
-  const [grace, setGrace] = useState(
-    String(host.offlineGraceHours ?? GRACE_HOURS),
-  )
   const [errors, setErrors] = useState<{
     origin?: string
     workerOrigin?: string
-    grace?: string
   }>({})
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
-    const hours = Number(grace)
     const wrong = {
       ...(isHttps(origin) ? {} : { origin: 'Enter an https address.' }),
       ...(workerOrigin.trim() === '' || isHttps(workerOrigin)
         ? {}
         : { workerOrigin: 'Enter an https address, or leave it empty.' }),
-      ...(/^[0-9]+$/.test(grace.trim()) && hours >= 1 && hours <= 720
-        ? {}
-        : { grace: 'Enter whole hours from 1 to 720.' }),
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
@@ -74,7 +64,6 @@ function HostForm({
           ...(workerOrigin.trim() === ''
             ? {}
             : { workerOrigin: workerOrigin.trim() }),
-          offlineGraceHours: hours,
         },
       })
     })
@@ -115,17 +104,6 @@ function HostForm({
           autoComplete="off"
           mono
           verbatim
-        />
-        <TextInput
-          label="Offline grace hours"
-          value={grace}
-          onChange={setGrace}
-          error={errors.grace}
-          help="How long the host keeps serving installs while it cannot reach the master. 1–720."
-          inputMode="numeric"
-          autoComplete="off"
-          mono
-          required
         />
       </div>
       <Failure actions={actions} name="host" />
