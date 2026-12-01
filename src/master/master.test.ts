@@ -1855,6 +1855,7 @@ describe('Master database, setup and import', function () {
       {
         role: 'worker',
         data: path.join(root, 'w'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
@@ -1904,6 +1905,7 @@ describe('Master database, setup and import', function () {
         {
           role: 'worker',
           data: path.join(root, 'w2'),
+          port: 0,
           linkPort: 0,
           listen: '127.0.0.1',
           heartbeatMs: 0,
@@ -2444,6 +2446,7 @@ export async function wait(ctx: Stage) {
       {
         role: 'worker',
         data: path.join(dir, 'paired'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,

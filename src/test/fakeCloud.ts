@@ -112,6 +112,7 @@ export class FakeCloud implements CloudProvider {
         : {
             role: 'worker',
             data,
+            port: 0,
             linkPort: 0,
             listen: '127.0.0.1',
             heartbeatMs: 0,

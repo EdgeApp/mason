@@ -2516,9 +2516,9 @@ curl -sS -X POST "$MASON/api/v2/cloud/nodes" \
 `/api/v2/test-devices/<path>` is the node's device engine: `mason-engine`,
 which masond runs beside every master, worker and host and which lists and
 serves the phones, simulators and emulators attached to that node's own
-computer. The master (9300) and the host (9200) each serve their own
-engine's devices; the host answers these routes itself and never forwards
-them to the master.
+computer. The master (9300), the host (9200) and a worker (9320, below)
+each serve their own engine's devices; the host answers these routes
+itself and never forwards them to the master.
 
 **The mapping.** A request for `/api/v2/test-devices/<path>` is the
 engine's `/v1/<path>`, with the method, query string, body and the
@@ -2615,3 +2615,36 @@ path with an empty, `.` or `..` segment or an encoded `/`.
 An engine that stays `failed` with `HUB_RUNNING` in `masond status` shares
 its home with another node's engine: give each node on that computer its
 own `MASON_DAEMON_HOME` (the README's "A worker on the master's computer").
+
+### The worker's listener
+
+A worker serves HTTPS on its own port, `masond worker --port` (9320 by
+default), with `--listen`, `--web-cert`/`--web-key` and `--web-plain` as on
+the master and the host; without `--web-cert` it serves its own
+certificate, whose pin `masond status` prints. A worker in the master's
+process (`masond master --worker`) has no listener of its own: the
+master's 9300 serves its engine.
+
+The listener serves `GET /api/v2/node`, which needs no credential, and
+`/api/v2/test-devices`; every other path is 404 `Not found`. There is no
+web page and no sign-in: only an API key (`Authorization: Bearer`) may use
+test devices, with the roles above. The worker checks each key with its
+master and trusts the answer for 60 seconds. No credential, or a key the
+master does not know (or has revoked), is 401 `An API key is required`.
+While the worker cannot reach its master, a key it has no answer for is
+503 `This worker cannot check keys while its master is unreachable`.
+
+```ts
+import type { WorkerNodeInfo } from '@mason/api'
+
+export const worker: WorkerNodeInfo = {
+  role: 'worker',
+  version: '1.3.0',
+  state: 'ok',
+  cli: { oldest: '1.2.0' },
+  engine: { state: 'running', restarts: 0, version: '1.3.0' },
+}
+```
+
+`state` is `waitingForMaster` while the worker's link to its master is
+down.

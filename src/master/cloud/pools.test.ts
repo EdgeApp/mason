@@ -350,6 +350,7 @@ export async function work(ctx: Stage) {
       {
         role: 'worker',
         data: path.join(dir, 'other'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
