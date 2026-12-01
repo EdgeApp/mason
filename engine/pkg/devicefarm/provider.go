@@ -2,6 +2,7 @@ package devicefarm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/aws/smithy-go"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 )
@@ -23,6 +26,9 @@ var (
 	bootTimeoutUnit = time.Second
 	// stopTimeout bounds each StopRemoteAccessSession Allocate makes.
 	stopTimeout = 60 * time.Second
+	// createTimeout bounds each CreateRemoteAccessSession Allocate makes,
+	// which the caller cannot cancel (see create).
+	createTimeout = 2 * time.Minute
 	// finalMinutesWait and finalMinutesPoll bound the wait for a stopped
 	// session's device minutes.
 	finalMinutesWait = 10 * time.Second
@@ -102,7 +108,9 @@ func (p *Provider) Catalog(ctx context.Context, platform string) ([]cloudprov.Cl
 // Allocate resolves the apps, picks up to three candidate models and starts
 // a session on the first that runs. Every session it creates is reported to
 // h.Created before its first poll; every session it gives up is stopped,
-// even when ctx is cancelled, and then reported to h.Abandoned.
+// even when ctx is cancelled, and then reported to h.Abandoned. A ctx
+// cancelled while Device Farm creates a session lets the call finish, so
+// that session too is reported, stopped and reported abandoned.
 func (p *Provider) Allocate(ctx context.Context, spec cloudprov.CloudSpec, h cloudprov.AllocateHooks) (*cloudprov.Allocation, error) {
 	a, err := p.allocate(ctx, spec, h)
 	if err != nil {
@@ -153,7 +161,10 @@ func (p *Provider) allocate(ctx context.Context, spec cloudprov.CloudSpec, h clo
 	}
 	var busy []string
 	for _, m := range cands {
-		arn, err := p.c.Create(ctx, SessionSpec{
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		arn, unsure, err := p.create(ctx, SessionSpec{
 			DeviceARN:     m.ARN,
 			Platform:      platform,
 			OSVersion:     m.OSVersion,
@@ -161,6 +172,9 @@ func (p *Provider) allocate(ctx context.Context, spec cloudprov.CloudSpec, h clo
 			AuxiliaryApps: aux,
 			AppiumVersion: spec.AppiumVersion,
 		}, h.DeviceID)
+		if unsure {
+			return nil, p.reclaim(ctx, h, err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -193,6 +207,107 @@ func (p *Provider) allocate(ctx context.Context, spec cloudprov.CloudSpec, h clo
 	return nil, cloudprov.Errorf(cloudprov.DeviceBusy,
 		"every matching Device Farm device stayed busy (PENDING_DEVICE for %s each): %s; "+
 			"try again later or pick another model", pendingDeviceTimeout, strings.Join(busy, ", "))
+}
+
+// create starts a session on a context of its own, bounded by
+// createTimeout, so a caller that leaves while Device Farm creates the
+// session does not abort the request after AWS has made the metered
+// session, which would then run, unrecorded, to Device Farm's limit.
+// Allocate then records the session and, when ctx was cancelled meanwhile,
+// stops it. A reply that does not come within createTimeout is an error naming
+// the timeout. unsure is set with an error after which AWS may have made the
+// session all the same: that timeout, or a CreateRemoteAccessSession that
+// failed other than by an API rejection (see rejected).
+func (p *Provider) create(ctx context.Context, spec SessionSpec, name string) (arn string, unsure bool, err error) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createTimeout)
+	defer cancel()
+	arn, err = p.c.Create(cctx, spec, name)
+	if err == nil {
+		return arn, false, nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) && cctx.Err() != nil {
+		return "", true, &cloudprov.Error{
+			Kind: cloudprov.Other,
+			Msg:  fmt.Sprintf("Device Farm did not answer CreateRemoteAccessSession within %s", createTimeout),
+			Err:  err,
+		}
+	}
+	var oe *smithy.OperationError
+	if errors.As(err, &oe) && oe.Operation() == "CreateRemoteAccessSession" && !rejected(err) {
+		return "", true, Classify(err)
+	}
+	return "", false, err
+}
+
+// rejected reports whether err carries a 4xx reply: AWS refused the request,
+// so it made nothing. A 5xx reply or a failure with no reply (a reset
+// connection) leaves that open.
+func rejected(err error) bool {
+	var re interface{ HTTPStatusCode() int }
+	if !errors.As(err, &re) {
+		return false
+	}
+	code := re.HTTPStatusCode()
+	return code >= 400 && code < 500
+}
+
+// reclaim handles a Create that may have made the metered session though it
+// failed (create's unsure). It finds the project's live sessions named
+// h.DeviceID, the name Allocate gave the session, then records and stops
+// each, so none runs unrecorded to Device Farm's limit. It returns cerr
+// with what it found added. A session the listing does not show yet is
+// not found; a launch without a name cannot be looked up.
+func (p *Provider) reclaim(ctx context.Context, h cloudprov.AllocateHooks, cerr error) error {
+	if h.DeviceID == "" {
+		return cerr
+	}
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	list, err := p.c.List(lctx)
+	cancel()
+	if err != nil {
+		return withNote(cerr, "listing the sessions to find one it made failed: "+Classify(err).Msg)
+	}
+	var notes []string
+	for _, s := range list {
+		if s.Name != h.DeviceID || s.Status == StateStopping || s.Status == StateCompleted {
+			continue
+		}
+		var unrecorded string
+		if h.Created != nil {
+			if herr := h.Created(s.ARN); herr != nil {
+				unrecorded = "could not be recorded (" + Redact(herr.Error()) + ")"
+			}
+		}
+		serr := p.abandon(ctx, s.ARN, h)
+		switch {
+		case serr != nil && unrecorded != "":
+			// Neither in the cloud ledger nor stopped: the orphan pass
+			// cannot find it, so it must be stopped by hand.
+			notes = append(notes, "it made the session after all, which "+unrecorded+", and stopping it failed: "+
+				Classify(serr).Msg+"; stop "+s.ARN+" by hand")
+		case serr != nil:
+			notes = append(notes, "it made the session after all, and stopping it failed: "+Classify(serr).Msg)
+		case unrecorded != "":
+			notes = append(notes, "it made the session after all, which "+unrecorded+" and was stopped")
+		default:
+			notes = append(notes, "it made the session after all, which was stopped")
+		}
+	}
+	if len(notes) == 0 {
+		return cerr
+	}
+	return withNote(cerr, strings.Join(notes, "; "))
+}
+
+// withNote is err, a *cloudprov.Error, with note added to its message.
+func withNote(err error, note string) error {
+	ce, ok := err.(*cloudprov.Error)
+	if !ok {
+		return err
+	}
+	out := *ce
+	out.Msg += "; " + note
+	return &out
 }
 
 // abandon stops a session Allocate gives up, on a context of its own so a

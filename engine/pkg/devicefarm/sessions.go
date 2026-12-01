@@ -2,10 +2,14 @@ package devicefarm
 
 import (
 	"context"
+	"errors"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/devicefarm"
 	"github.com/aws/aws-sdk-go-v2/service/devicefarm/types"
 
@@ -64,7 +68,10 @@ func AppiumVersion(platform, osVersion string) string {
 	return "2"
 }
 
-// Create starts a metered remote access session named name.
+// Create starts a metered remote access session named name. The call is
+// not idempotent: a retry after AWS took the request could make a second
+// metered session, and only the last would be returned. So it is retried
+// only when AWS made nothing (createRetryer).
 func (c *Client) Create(ctx context.Context, spec SessionSpec, name string) (string, error) {
 	project, err := c.Project(ctx)
 	if err != nil {
@@ -89,7 +96,7 @@ func (c *Client) Create(ctx context.Context, spec SessionSpec, name string) (str
 	if spec.AppARN != "" {
 		in.AppArn = aws.String(spec.AppARN)
 	}
-	out, err := c.api.CreateRemoteAccessSession(ctx, in)
+	out, err := c.api.CreateRemoteAccessSession(ctx, in, func(o *devicefarm.Options) { o.Retryer = createRetryer{o.Retryer} })
 	if err != nil {
 		return "", err
 	}
@@ -97,6 +104,45 @@ func (c *Client) Create(ctx context.Context, spec SessionSpec, name string) (str
 		return "", cloudprov.Errorf(cloudprov.Other, "Device Farm CreateRemoteAccessSession returned no session")
 	}
 	return str(out.RemoteAccessSession.Arn), nil
+}
+
+// createRetryer is the client's retryer, keeping its attempts, backoff and
+// retry quota, narrowed to the errors after which AWS made nothing: a
+// throttle reply, and a connection that failed before the request was sent.
+// A 5xx, or a connection lost after the request went out, is not retried,
+// since AWS may have made the session.
+type createRetryer struct{ aws.Retryer }
+
+func (r createRetryer) IsErrorRetryable(err error) bool {
+	return createSafeToRetry(err) && r.Retryer.IsErrorRetryable(err)
+}
+
+// GetAttemptToken keeps the client retryer's attempt token (its client-side
+// rate limit), as the SDK's own retryer wrappers do.
+func (r createRetryer) GetAttemptToken(ctx context.Context) (func(error) error, error) {
+	if v2, ok := r.Retryer.(aws.RetryerV2); ok {
+		return v2.GetAttemptToken(ctx)
+	}
+	return r.GetInitialToken(), nil
+}
+
+// throttleCodes are the AWS error codes the SDK treats as throttling.
+var throttleCodes = retry.ThrottleErrorCode{Codes: retry.DefaultThrottleErrorCodes}
+
+// createSafeToRetry reports whether err shows the request made nothing:
+// AWS answered with a throttle code or a 429, or the connection failed
+// while dialling (DNS, refused, unreachable) or at the proxy, before
+// anything was sent.
+func createSafeToRetry(err error) bool {
+	if throttleCodes.IsErrorThrottle(err) == aws.TrueTernary {
+		return true
+	}
+	var status interface{ HTTPStatusCode() int }
+	if errors.As(err, &status) && status.HTTPStatusCode() == http.StatusTooManyRequests {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && (op.Op == "dial" || op.Op == "proxyconnect")
 }
 
 // Get reads a session.

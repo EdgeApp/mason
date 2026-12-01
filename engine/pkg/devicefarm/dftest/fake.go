@@ -5,9 +5,10 @@
 //
 // Point a client at it with devicefarm.Options.Endpoint or the
 // MAESTRO_D_DEVICEFARM_ENDPOINT environment variable. It records every
-// request in order and can be scripted to hold sessions pending, fail
-// operations, expire sessions, fail or delay uploads and refuse WebDriver
-// sessions.
+// request in order and can be scripted to hold sessions pending, hold a
+// CreateRemoteAccessSession reply, fail operations (CreateRemoteAccessSession
+// also after it made its session), expire sessions, fail or
+// delay uploads and refuse WebDriver sessions.
 package dftest
 
 import (
@@ -137,7 +138,12 @@ type project struct {
 	created   time.Time
 }
 
-type apiErr struct{ code, msg string }
+// apiErr is an injected error reply; left, when above zero, is how many
+// more calls get it.
+type apiErr struct {
+	code, msg string
+	left      int
+}
 
 // TB is the part of testing.TB that New needs.
 type TB interface {
@@ -169,6 +175,20 @@ type Fake struct {
 	failUpload     *apiErr
 	failWD         bool
 	noStopMins     bool
+	// holdCreate, when set, is the release channel of the next
+	// CreateRemoteAccessSession's reply (HoldCreateReply); releases holds
+	// every release function handed out, for Close.
+	holdCreate chan struct{}
+	releases   []func()
+	// failMade, when set, is the error the next CreateRemoteAccessSession
+	// answers after it has made its session (FailCreateAfterMaking).
+	failMade *madeErr
+}
+
+// madeErr is an error reply with its HTTP status.
+type madeErr struct {
+	code, msg string
+	status    int
 }
 
 // New starts a fake and closes it when the test ends.
@@ -197,8 +217,17 @@ func NewServer() *Fake {
 	return f
 }
 
-// Close stops the server.
-func (f *Fake) Close() { f.srv.Close() }
+// Close releases any held reply and stops the server.
+func (f *Fake) Close() {
+	f.mu.Lock()
+	releases := f.releases
+	f.releases = nil
+	f.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+	f.srv.Close()
+}
 
 // URL is the API endpoint to configure clients with.
 func (f *Fake) URL() string { return f.srv.URL }
@@ -245,11 +274,27 @@ func (f *Fake) FailOp(op, code, msg string) {
 		delete(f.fail, op)
 		return
 	}
-	f.fail[op] = apiErr{code, msg}
+	f.fail[op] = apiErr{code: code, msg: msg}
+}
+
+// FailOpTimes is FailOp for the next n calls of op only.
+func (f *Fake) FailOpTimes(op, code, msg string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail[op] = apiErr{code: code, msg: msg, left: n}
 }
 
 // FailCreate is FailOp for CreateRemoteAccessSession.
 func (f *Fake) FailCreate(code, msg string) { f.FailOp("CreateRemoteAccessSession", code, msg) }
+
+// FailCreateAfterMaking makes the next CreateRemoteAccessSession create and
+// record its session as usual, then answer the AWS error code with msg and
+// the HTTP status (a 5xx after AWS made the session).
+func (f *Fake) FailCreateAfterMaking(code, msg string, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failMade = &madeErr{code, msg, status}
+}
 
 // Hold keeps every session that is not yet running in state (for example
 // PENDING_DEVICE or PENDING_CONCURRENCY); "" lets them run.
@@ -257,6 +302,21 @@ func (f *Fake) Hold(state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hold = state
+}
+
+// HoldCreateReply makes the next CreateRemoteAccessSession create and record
+// its session as usual, then hold the HTTP reply until release runs or the
+// request is cancelled (a cancelled request gets no reply). release may run
+// more than once, and before that call arrives.
+func (f *Fake) HoldCreateReply() (release func()) {
+	ch := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(ch) }) }
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.holdCreate = ch
+	f.releases = append(f.releases, release)
+	return release
 }
 
 // HoldDevice is Hold for the sessions on one device.
@@ -306,7 +366,7 @@ func (f *Fake) FailUploads(msg, metadata string) {
 		f.failUpload = nil
 		return
 	}
-	f.failUpload = &apiErr{msg, metadata}
+	f.failUpload = &apiErr{code: msg, msg: metadata}
 }
 
 // SetUploadDelay keeps uploads PROCESSING for d after their PUT.
@@ -490,6 +550,14 @@ func copySession(s *Session) Session {
 func (f *Fake) serveAWS(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), Target)
+	// A held reply is sent after the lock is released (deferred calls run
+	// last in, first out), so the fake keeps answering while it waits.
+	var held *heldReply
+	defer func() {
+		if held != nil {
+			held.send(w, r)
+		}
+	}()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, Request{Op: op, Method: r.Method, Path: r.URL.Path, Body: body, At: time.Now()})
@@ -498,6 +566,12 @@ func (f *Fake) serveAWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e, ok := f.fail[op]; ok {
+		if e.left == 1 {
+			delete(f.fail, op)
+		} else if e.left > 1 {
+			e.left--
+			f.fail[op] = e
+		}
 		if op == "StopRemoteAccessSession" {
 			f.stops = append(f.stops, arnOf(body))
 		}
@@ -611,7 +685,19 @@ func (f *Fake) serveAWS(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, "NotFoundException", "no upload "+in.Arn)
 	case "CreateRemoteAccessSession":
-		f.createSession(w, in.ProjectArn, in.DeviceArn, in.AppArn, in.Name, in.Configuration)
+		if e := f.failMade; e != nil {
+			f.failMade = nil
+			f.createSession(httptest.NewRecorder(), in.ProjectArn, in.DeviceArn, in.AppArn, in.Name, in.Configuration)
+			writeErrStatus(w, e.status, e.code, e.msg)
+			return
+		}
+		if f.holdCreate == nil {
+			f.createSession(w, in.ProjectArn, in.DeviceArn, in.AppArn, in.Name, in.Configuration)
+			return
+		}
+		held = &heldReply{rec: httptest.NewRecorder(), release: f.holdCreate}
+		f.holdCreate = nil
+		f.createSession(held.rec, in.ProjectArn, in.DeviceArn, in.AppArn, in.Name, in.Configuration)
 	case "GetRemoteAccessSession":
 		s := f.session(in.Arn)
 		if s == nil {
@@ -1129,15 +1215,40 @@ var screenshot = func() string {
 
 // --- helpers ---
 
+// heldReply is a reply written to rec and sent once release is closed.
+type heldReply struct {
+	rec     *httptest.ResponseRecorder
+	release <-chan struct{}
+}
+
+// send waits for the release and writes the reply; a request cancelled
+// first gets none.
+func (h *heldReply) send(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-h.release:
+	case <-r.Context().Done():
+		return
+	}
+	for k, v := range h.rec.Header() {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(h.rec.Code)
+	_, _ = w.Write(h.rec.Body.Bytes())
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	_ = json.NewEncoder(w).Encode(v)
 }
 
 func writeErr(w http.ResponseWriter, code, msg string) {
+	writeErrStatus(w, http.StatusBadRequest, code, msg)
+}
+
+func writeErrStatus(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.Header().Set("X-Amzn-ErrorType", code)
-	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"__type": code, "message": msg})
 }
 
