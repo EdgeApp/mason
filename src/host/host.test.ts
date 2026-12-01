@@ -344,7 +344,7 @@ describe('Host cache schema', () => {
             .prepare("SELECT value FROM host_meta WHERE key='host_schema'")
             .get() as { value: string }
         ).value,
-        '11',
+        '12',
       )
       // Schema 9: the key verifiers, kept on a replay, and a revision of 0,
       // so the next sync is a snapshot that brings every key.
@@ -1579,17 +1579,17 @@ describe('Host cache, sign-in and offline serving', function () {
     await master.releases.add(release('0.2.0'))
     master.releases.setCurrent('0.2.0')
     // The host still syncs (a later change arrives) but serves no install files.
-    const before = master.settings.value('host') as Record<string, unknown>
-    await master.settings.set(admin, 'host', {
+    const before = master.settings.value('cluster') as Record<string, unknown>
+    await master.settings.set(admin, 'cluster', {
       ...before,
       offlineGraceHours: 71,
     })
     await c.until(
-      () => runtime().cache.host()?.offlineGraceHours === 71,
+      () => runtime().cache.offlineGraceHours() === 71,
       5000,
       'the host synced',
     )
-    await master.settings.set(admin, 'host', before)
+    await master.settings.set(admin, 'cluster', before)
     // Their addresses are no files: signed out, they send to sign in.
     for (const route of [
       '/install.sh',
@@ -1824,7 +1824,7 @@ describe('Host cache, sign-in and offline serving', function () {
       /HTTPS/,
     )
     await assert.rejects(
-      settings.set(admin, 'host', { origin: ORIGIN, offlineGraceHours: 0 }),
+      settings.set(admin, 'cluster', { offlineGraceHours: 0 }),
     )
     const shown = settings.get(admin, 'signIn') as Json
     assert(
@@ -1866,12 +1866,12 @@ describe('Host cache, sign-in and offline serving', function () {
     await settings.set(admin, 'host', {
       origin: ORIGIN,
       workerOrigin: 'https://workers.example.test',
-      offlineGraceHours: 24,
     })
+    await settings.set(admin, 'cluster', { offlineGraceHours: 24 })
     await c.until(
-      () => runtime().cache.host()?.offlineGraceHours === 24,
+      () => runtime().cache.offlineGraceHours() === 24,
       2000,
-      'the host setting on the host',
+      'the cluster setting on the host',
     )
     assert.equal(
       runtime().cache.host()!.workerOrigin,

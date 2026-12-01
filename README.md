@@ -371,7 +371,7 @@ curl -sS -L -OJ -H "Authorization: Bearer $KEY" "$HOST/api/v2/builds/41/download
 ```
 
 The host answers from its own copy of the builds and its storage, so it
-keeps serving while the master is offline, up to the host's offline grace
+keeps serving while the master is offline, up to the cluster's offline grace
 window; the master relays the same requests to the host. A download is the
 file with its SHA-256 in `ETag` and `Repr-Digest`, or a five-minute signed
 link when the build is stored in a Space. Developers and up see every app's

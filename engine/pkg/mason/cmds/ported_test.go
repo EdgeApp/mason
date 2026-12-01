@@ -206,6 +206,7 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 	}
 	for _, want := range []string{"runs-list", "runs-list-json", "runs-list-project", "runs-list-workflow", "runs-list-branch",
 		"runs-list-status", "runs-list-all", "runs-cleanup", "keys-list", "keys-list-json", "keys-create", "keys-revoke",
+		"keys-create-permissions", "keys-list-permissions", "keys-list-permissions-json",
 		"projects-list", "projects-list-json", "projects-get", "projects-set", "projects-remove",
 		"nodes-list", "nodes-list-json", "nodes-list-none", "nodes-add", "nodes-set", "nodes-set-json", "nodes-remove",
 		"settings-get", "settings-get-backup", "settings-set", "people-list", "people-add", "people-set", "people-remove",
@@ -354,6 +355,9 @@ func TestPortedUsage(t *testing.T) {
 		{"runs"}, {"runs", "frob"}, {"runs", "list", "extra"}, {"runs", "list", "--bogus"}, {"runs", "list", "--status", "a", "--status", "b"},
 		{"keys"}, {"keys", "create", "--role", "developer"}, {"keys", "create", "--out", "x"}, {"keys", "revoke"}, {"keys", "list", "x"},
 		{"keys", "create", "--role", "a", "--out", "x", "--out", "y"},
+		{"keys", "create", "--role", "developer", "--permissions", "", "--out", "x"},
+		{"keys", "create", "--role", "developer", "--permissions", "testDevices.read,", "--out", "x"},
+		{"keys", "create", "--role", "developer", "--permissions", "--out", "x"},
 		{"projects"}, {"projects", "get"}, {"projects", "set", "s"}, {"projects", "remove"}, {"projects", "frob", "s"}, {"projects", "set", "s", "--file", "a", "--file", "b"},
 		{"builds"}, {"builds", "get"}, {"builds", "download"}, {"builds", "frob"}, {"builds", "list", "--run", "a", "--run", "b"},
 		{"builds", "download", "1", "--out", "a", "--out", "b"},
@@ -369,6 +373,24 @@ func TestPortedUsage(t *testing.T) {
 	// --help shows the command's help.
 	if out, err := runCmd(env, "keys", "--help"); err != nil || !strings.Contains(out, "mason keys create --role") {
 		t.Errorf("keys --help = %q, %v", out, err)
+	}
+}
+
+// TestKeysCreatePermissionsRepeat merges repeated --permissions flags into
+// one list, in the order given.
+func TestKeysCreatePermissionsRepeat(t *testing.T) {
+	ctl := newFakeControl(t, `{"ok":true,"result":{"id":"k","role":"developer","name":"n","token":"mason_v1_k.t"}}`)
+	env := []string{"HOME=" + t.TempDir()}
+	inDir(t, nil, func(dir string) {
+		if _, err := runCmd(env, "keys", "create", "--role", "developer", "--permissions", "testDevices.read",
+			"--permissions", "testDevices.lease, keys.create", "--out", "k.key", "--data", ctl.dir); err != nil {
+			t.Fatal(err)
+		}
+	})
+	reqs := ctl.requests()
+	want := `{"command":"keys.create","args":{"role":"developer","projects":[],"branches":[],"permissions":["testDevices.read","testDevices.lease","keys.create"]}}`
+	if len(reqs) != 1 || !jsonEqual(t, []byte(reqs[0]), []byte(want)) {
+		t.Errorf("requests %q, want %s", reqs, want)
 	}
 }
 

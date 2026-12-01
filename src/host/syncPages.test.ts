@@ -7,7 +7,8 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { clusterCheck } from '../master/clusterCheck.js'
 import { localOperator } from '../master/roles.js'
 import { Link, LinkError } from '../link/link.js'
-import type { Sync } from '../master/changes.js'
+import { mergePages, type Sync } from '../master/changes.js'
+import { withoutListedKeys } from '../master/hosts.js'
 
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'pages-'))
@@ -574,6 +575,143 @@ describe('Host syncs larger than one link message', function () {
         ).name,
         'Proof renamed',
       )
+    })
+
+    it('sends keys with a permission list only to a host that keeps lists, in every page, change and push', async () => {
+      const master = c.master.master!
+      const link = host.host!.options.link()!
+      // Every page of a paged sync, merged.
+      const fetchAll = async (
+        params: Record<string, unknown>,
+      ): Promise<Sync> => {
+        const first = (await link.request('host.sync', {
+          ...params,
+          pages: true,
+        })) as Sync
+        const pages = [first]
+        for (let index = 1; index < (first.page?.count ?? 1); index++)
+          pages.push(
+            (await link.request('host.syncPage', {
+              token: first.page!.token,
+              index,
+            })) as Sync,
+          )
+        for (const page of pages)
+          if (page.kind === 'snapshot')
+            for (const key of page.entities.key ?? [])
+              assert.equal(
+                key.row.permissions != null && params.lists !== true,
+                false,
+                'a listed key in a page',
+              )
+        return mergePages(pages.map(({ page: _page, ...rest }) => rest))
+      }
+      const keyIds = (sync: Sync): string[] =>
+        sync.kind === 'snapshot'
+          ? (sync.entities.key ?? []).map((key) => String(key.row.id))
+          : []
+      const listed = master.keys.create(localOperator, {
+        role: 'developer',
+        permissions: ['testDevices.read'],
+      })
+      const plain = master.keys.create(localOperator, { role: 'developer' })
+      // A host one release behind: no lists, so no listed key.
+      const old = await fetchAll({ revision: 0 })
+      assert(old.kind === 'snapshot')
+      assert(keyIds(old).includes(plain.id))
+      assert(!keyIds(old).includes(listed.id))
+      const revision = master.changes.revision()
+      const later = master.keys.create(localOperator, {
+        role: 'tester',
+        permissions: ['builds.read'],
+      })
+      // Pushed to it as a delete: the host never stores it.
+      await c.until(
+        () =>
+          host.host!.cache.revision() === master.changes.revision() ||
+          undefined,
+        10_000,
+        'the push',
+      )
+      assert.equal(
+        host
+          .host!.cache.db.prepare('SELECT 1 FROM host_keys WHERE id=?')
+          .get(later.id),
+        undefined,
+      )
+      const changes = (await link.request('host.sync', {
+        revision,
+      })) as Sync
+      assert(changes.kind === 'changes')
+      assert.deepEqual(
+        changes.changes
+          .filter((change) => change.key === later.id)
+          .map((change) => [change.operation, change.value]),
+        [['delete', undefined]],
+      )
+      // A host at this release: every key, with its list.
+      const now = await fetchAll({ revision: 0, lists: true })
+      assert(now.kind === 'snapshot')
+      const row = (now.entities.key ?? []).find(
+        (key) => key.row.id === listed.id,
+      )!
+      assert.equal(row.row.permissions, '["testDevices.read"]')
+      assert(keyIds(now).includes(later.id))
+      const listedChanges = (await link.request('host.sync', {
+        revision,
+        lists: true,
+      })) as Sync
+      assert(listedChanges.kind === 'changes')
+      assert.deepEqual(
+        listedChanges.changes
+          .filter((change) => change.key === later.id)
+          .map((change) => [change.operation, change.value?.row.permissions]),
+        [['put', '["builds.read"]']],
+      )
+      // The host itself asks with lists: after a fresh sync it holds every key's list.
+      resetAsSchema11(host)
+      await c.drop('host', 300)
+      await c.until(
+        () =>
+          (host.host!.online() &&
+            host
+              .host!.cache.db.prepare(
+                'SELECT permissions FROM host_keys WHERE id=?',
+              )
+              .get(later.id)) ||
+          undefined,
+        20_000,
+        'the listed key on the host',
+      )
+      assert.equal(
+        (
+          host
+            .host!.cache.db.prepare(
+              'SELECT permissions FROM host_keys WHERE id=?',
+            )
+            .get(listed.id) as { permissions: string }
+        ).permissions,
+        '["testDevices.read"]',
+      )
+    })
+
+    it('leaves a sync without listed keys as it is', () => {
+      const snapshot: Sync = {
+        kind: 'snapshot',
+        revision: 3,
+        entities: { key: [{ row: { id: 'a', permissions: null } }] },
+      }
+      assert.equal(withoutListedKeys(snapshot), snapshot)
+      const none: Sync = { kind: 'snapshot', revision: 3, entities: {} }
+      assert.equal(withoutListedKeys(none), none)
+      const changes: Sync = {
+        kind: 'changes',
+        revision: 4,
+        changes: [
+          { revision: 4, entity: 'key', key: 'b', operation: 'delete' },
+        ],
+      }
+      assert.equal(withoutListedKeys(changes), changes)
     })
 
     it('gives a host that asks for no pages the whole sync, holding nothing', async () => {

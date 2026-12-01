@@ -3,6 +3,7 @@ import { MAX_MESSAGE } from '../link/link.js'
 import type { ProjectDetails } from './projectDetails.js'
 import type { DatabaseSync } from 'node:sqlite'
 import { reservedBuildNumber } from './buildNumbers.js'
+import { clusterDefaults } from './hostSettings.js'
 import type { MasterDatabase } from './database.js'
 import { requesterName, shownLabel } from './requesters.js'
 
@@ -152,12 +153,29 @@ const one = (
 
 /** Settings areas the host needs; anything else stays on the master. */
 // `master` is its public origin, which the host's GET /api/v2/node names.
+// `cluster` is the offline grace the host and workers act on.
 export const publishedSettings = [
   'host',
   'master',
   'signIn',
   'storage',
+  'cluster',
 ] as const
+
+/** The `cluster` setting as stored, else its defaults. */
+function clusterValue(db: DatabaseSync): { offlineGraceHours: number } {
+  const row = one(db, "SELECT value FROM settings WHERE area='cluster'")
+  const stored =
+    row == null
+      ? undefined
+      : (JSON.parse(String(row.value)) as { offlineGraceHours?: unknown })
+  return {
+    offlineGraceHours:
+      typeof stored?.offlineGraceHours === 'number'
+        ? stored.offlineGraceHours
+        : clusterDefaults.offlineGraceHours,
+  }
+}
 
 interface Entity {
   /** Every key, for a snapshot. */
@@ -393,11 +411,12 @@ export function entities(
           String(row.id),
         ),
       // What the host needs to verify a key for the builds API: its digest
-      // (never the token, and not its name), role, scopes, creator and expiry.
+      // (never the token, and not its name), role, scopes, creator, expiry
+      // and permission list.
       project: (db, id): Projected | undefined => {
         const row = one(
           db,
-          'SELECT id,hash,role,projects,branches,format,creator,expires_at FROM api_keys WHERE id=? AND revoked=0',
+          'SELECT id,hash,role,projects,branches,format,creator,expires_at,permissions FROM api_keys WHERE id=? AND revoked=0',
           id,
         )
         return row == null ? undefined : { row }
@@ -410,12 +429,13 @@ export function entities(
           return undefined
         const row = one(db, 'SELECT value FROM settings WHERE area=?', area)
         if (row == null) return undefined
+        let value = JSON.parse(String(row.value)) as Row
+        // A host one release behind reads the grace from `host`.
+        if (area === 'host') value = { ...value, ...clusterValue(db) }
         return {
           row: {
             area,
-            value: JSON.stringify(
-              setting(area, JSON.parse(String(row.value)) as Row),
-            ),
+            value: JSON.stringify(setting(area, value)),
           },
         }
       },

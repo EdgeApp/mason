@@ -28,6 +28,7 @@ import {
   restoreBackup,
 } from './backup.js'
 import { MasterDatabase } from './database.js'
+import { MasterKeys } from './keys.js'
 import { localOperator } from './roles.js'
 
 /**
@@ -122,6 +123,7 @@ const SETTINGS_AREAS = [
   'buildNumbers',
   'cloud',
   'cloudAccounts',
+  'cluster',
   'github',
   'host',
   'master',
@@ -406,6 +408,11 @@ describe('Backup coverage of the 1.x master schema', function () {
         members: [tess.id],
       })
       master.keys.create(localOperator, { role: 'developer', name: 'ci' })
+      const listed = master.keys.create(localOperator, {
+        role: 'developer',
+        name: 'devices',
+        permissions: ['testDevices.read', 'testDevices.lease'],
+      })
       // An Apple certificate, imported as a .p12.
       const made = fakeSigningCertificate(
         `Apple Distribution: Fake Team (${TEAM})`,
@@ -458,6 +465,9 @@ describe('Backup coverage of the 1.x master schema', function () {
       })
       await master.settings.set(localOperator, 'signIn', { methods: [] })
       await master.settings.set(localOperator, 'apple', { teams: {} })
+      await master.settings.set(localOperator, 'cluster', {
+        offlineGraceHours: 24,
+      })
       // Stored as the settings API stores a checked connection and a checked Space.
       const storage = {
         driver: 's3',
@@ -547,6 +557,11 @@ describe('Backup coverage of the 1.x master schema', function () {
         const values = settings(restored.db)
         for (const area of SETTINGS_AREAS)
           assert.deepEqual(values[area], master.settings.value(area), area)
+        assert.deepEqual(values.cluster, { offlineGraceHours: 24 })
+        assert.deepEqual(new MasterKeys(restored).get(listed.id)!.permissions, [
+          'testDevices.read',
+          'testDevices.lease',
+        ])
         for (const table of CLEARED_ON_RESTORE)
           assert.deepEqual(rowsOf(restored.db, table), [], table)
         // The 1.x stand-in for §11's node_devices check.
@@ -979,6 +994,66 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(posted.json.lastUnchanged.commit, head())
       unchanged('POST /api/v2/backups')
       assert.equal(live().length, 0)
+    })
+
+    it('U13.22l a cluster setting change backs up at once when the previous backup is two minutes old or more', async () => {
+      await quiet()
+      const master = c.master.master!
+      const pushes = commits()
+      clock += 120_000
+      await master.settings.set(localOperator, 'cluster', {
+        offlineGraceHours: 36,
+      })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.deepEqual(
+          JSON.parse(
+            (
+              snapshot
+                .prepare("SELECT value FROM settings WHERE area='cluster'")
+                .get() as { value: string }
+            ).value,
+          ),
+          { offlineGraceHours: 36 },
+        )
+      } finally {
+        snapshot.close()
+      }
+    })
+
+    it('U13.22m a key made with a permission list backs up within the debounce, with its list', async () => {
+      await quiet()
+      const master = c.master.master!
+      const pushes = commits()
+      clock += 120_000
+      const made = master.keys.create(localOperator, {
+        role: 'tester',
+        name: 'listed backup',
+        permissions: ['testDevices.read'],
+      })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.equal(
+          (
+            snapshot
+              .prepare('SELECT permissions FROM api_keys WHERE id=?')
+              .get(made.id) as { permissions: string }
+          ).permissions,
+          '["testDevices.read"]',
+        )
+      } finally {
+        snapshot.close()
+      }
     })
   })
 })
