@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -68,8 +69,46 @@ func newE2E(t *testing.T) *e2e {
 	e := &e2e{t: t, bin: bin, home: filepath.Join(dir, "home"), cwd: dir, coverDir: coverDir}
 	t.Cleanup(func() {
 		e.run("stop", "--all")
+		e.killLeftDaemons()
 	})
 	return e
+}
+
+// killLeftDaemons kills every daemon of this test's home that is still
+// alive after `stop --all`. stop reaches a daemon through the socket path in
+// its daemon.json; should another daemon have taken that path, the stop
+// reaches that one instead and this test's daemon would outlive the test.
+// A pid is killed only while its command is one of this test's binaries:
+// a daemon that died without removing its daemon.json leaves a pid the OS
+// may have given an unrelated process.
+func (e *e2e) killLeftDaemons() {
+	e.t.Helper()
+	infos, _ := filepath.Glob(filepath.Join(e.home, "run", "*", "daemon.json"))
+	infos = append(infos, filepath.Join(e.home, "hub", "run", "daemon.json"))
+	for _, path := range infos {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var info daemon.Info
+		if json.Unmarshal(data, &info) != nil || !daemon.PIDAlive(info.PID) || !e.runsOurBinary(info.PID) {
+			continue
+		}
+		e.t.Logf("daemon %q (pid %d) outlived stop --all; killing it", info.Name, info.PID)
+		if p, err := os.FindProcess(info.PID); err == nil {
+			_ = p.Kill()
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for daemon.PIDAlive(info.PID) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+// runsOurBinary reports whether pid's command is a binary newE2E built.
+func (e *e2e) runsOurBinary(pid int) bool {
+	out, err := exec.Command("ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), filepath.Dir(e.bin)+string(os.PathSeparator))
 }
 
 type result struct {
@@ -185,6 +224,45 @@ func envelopeCode(t *testing.T, stderr string) daemon.Code {
 		t.Fatalf("envelope has no error:\n%s", stderr)
 	}
 	return env.Error.Code
+}
+
+// killLeftDaemons kills this test's daemon, and spares a live process a
+// stale daemon.json names.
+func TestE2E_KillLeftDaemonsSparesOtherProcesses(t *testing.T) {
+	e := newE2E(t)
+	e.fails(2, "tapOn", "Login") // spawns the daemon
+	infos, _ := filepath.Glob(filepath.Join(e.home, "run", "*", "daemon.json"))
+	if len(infos) != 1 {
+		t.Fatalf("daemon.json files %v", infos)
+	}
+	data, err := os.ReadFile(infos[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ours daemon.Info
+	if err := json.Unmarshal(data, &ours); err != nil || !daemon.PIDAlive(ours.PID) || !e.runsOurBinary(ours.PID) {
+		t.Fatalf("daemon %+v: %v, alive %v", ours, err, daemon.PIDAlive(ours.PID))
+	}
+	other := exec.Command("sleep", "30")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	stale := filepath.Join(e.home, "run", "stale")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = json.Marshal(daemon.Info{Name: "stale", PID: other.Process.Pid})
+	if err := os.WriteFile(filepath.Join(stale, "daemon.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.killLeftDaemons()
+	if daemon.PIDAlive(ours.PID) {
+		t.Errorf("the test's daemon (pid %d) survived", ours.PID)
+	}
+	if !daemon.PIDAlive(other.Process.Pid) {
+		t.Errorf("the unrelated process (pid %d) was killed", other.Process.Pid)
+	}
 }
 
 func TestE2E_OneShotLifecycle(t *testing.T) {
