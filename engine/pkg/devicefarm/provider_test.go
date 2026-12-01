@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/service/devicefarm"
+
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm/dftest"
 )
@@ -315,6 +318,212 @@ func TestProviderAllocateCancelledStopsSession(t *testing.T) {
 	}
 }
 
+// waitCreated waits until the fake has created n sessions.
+func waitCreated(t *testing.T, f *dftest.Fake, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if len(f.CreatedSessions()) >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("created %v, want %d sessions", f.CreatedSessions(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A client that leaves while CreateRemoteAccessSession is in flight must not
+// leak the metered session AWS creates: Allocate records it, stops it and
+// reports it abandoned.
+func TestProviderAllocateCancelledDuringCreate(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	release := f.HoldCreateReply()
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Allocate(ctx, cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+		done <- err
+	}()
+	waitCreated(t, f, 1)
+	cancel()
+	release()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Allocate did not return")
+	}
+	wantError(t, err, cloudprov.Other, f)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	created := f.CreatedSessions()
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if len(created) != 1 || !reflect.DeepEqual(f.StoppedSessions(), created) ||
+		!reflect.DeepEqual(log.created, created) || !reflect.DeepEqual(log.abandoned, created) {
+		t.Fatalf("the session was not stopped: created %v stopped %v hook created %v abandoned %v",
+			created, f.StoppedSessions(), log.created, log.abandoned)
+	}
+}
+
+// A launch cancelled before Create sends none.
+func TestProviderAllocateCancelledBeforeCreate(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	if _, err := p.Catalog(context.Background(), "android"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.c.Project(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := p.Allocate(ctx, cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+	wantError(t, err, cloudprov.Other, f)
+	if !errors.Is(err, context.Canceled) || f.CountOp("CreateRemoteAccessSession") != 0 || len(log.created) != 0 {
+		t.Fatalf("err %v creates %d created %v", err, f.CountOp("CreateRemoteAccessSession"), log.created)
+	}
+}
+
+// createTimeout bounds a Create whose reply never comes, and the session
+// AWS made all the same is found by its name, recorded and stopped.
+func TestProviderAllocateCreateTimeout(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	saved := createTimeout
+	createTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { createTimeout = saved })
+	release := f.HoldCreateReply()
+	defer release()
+	_, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+	ce := wantError(t, err, cloudprov.Other, f)
+	if !strings.Contains(ce.Msg, "did not answer CreateRemoteAccessSession within 200ms; it made the session after all, which was stopped") ||
+		!errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	made := f.CreatedSessions()
+	if len(made) != 1 {
+		t.Fatalf("created %v", made)
+	}
+	if stopped := f.StoppedSessions(); len(log.created) != 1 || log.created[0] != made[0] ||
+		len(stopped) != 1 || stopped[0] != made[0] || len(log.abandoned) != 1 || log.abandoned[0] != made[0] {
+		t.Fatalf("created hook %v abandoned %v stopped %v, want %s", log.created, log.abandoned, stopped, made[0])
+	}
+	ops := f.Ops()
+	if indexOf(ops, "mark:created", 0) > indexOf(ops, "StopRemoteAccessSession", 0) {
+		t.Fatalf("stopped before recorded: %v", ops)
+	}
+}
+
+// A Create that timed out with no session under its name stops nothing,
+// and a failed listing is named in the error.
+func TestProviderAllocateCreateTimeoutFindsNone(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	saved := createTimeout
+	createTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { createTimeout = saved })
+	release := f.HoldCreateReply()
+	defer release()
+	// The fake records the session under its name; a launch without one
+	// cannot be looked up.
+	_, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks(""))
+	ce := wantError(t, err, cloudprov.Other, f)
+	if strings.Contains(ce.Msg, "after all") || f.CountOp("ListRemoteAccessSessions") != 0 || len(f.StoppedSessions()) != 0 {
+		t.Fatalf("err %v lists %d stopped %v", err, f.CountOp("ListRemoteAccessSessions"), f.StoppedSessions())
+	}
+	release2 := f.HoldCreateReply()
+	defer release2()
+	f.FailOp("ListRemoteAccessSessions", "ServiceAccountException", "listing refused")
+	_, err = p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-2"))
+	ce = wantError(t, err, cloudprov.Other, f)
+	if !strings.Contains(ce.Msg, "listing the sessions to find one it made failed") || len(log.created) != 0 {
+		t.Fatalf("err %v created %v", err, log.created)
+	}
+}
+
+// A Create that fails with a 5xx after AWS made the session is sent once,
+// even by a client that retries, and the session it made is found by its
+// name, recorded and stopped.
+func TestProviderAllocateCreateFailsAfterMaking(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	// The production client's retries; Create does not retry a 5xx.
+	retrying(p)
+	f.FailCreateAfterMaking("InternalServiceException", "something broke", 500)
+	_, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+	ce := wantError(t, err, cloudprov.Other, f)
+	if !strings.Contains(ce.Msg, "something broke") || !strings.Contains(ce.Msg, "it made the session after all, which was stopped") {
+		t.Fatalf("msg = %q", ce.Msg)
+	}
+	made := f.CreatedSessions()
+	if n := f.CountOp("CreateRemoteAccessSession"); n != 1 || len(made) != 1 {
+		t.Fatalf("creates %d, sessions %v", n, made)
+	}
+	if !reflect.DeepEqual(log.created, made) || !reflect.DeepEqual(f.StoppedSessions(), made) || !reflect.DeepEqual(log.abandoned, made) {
+		t.Fatalf("created hook %v stopped %v abandoned %v, want %v", log.created, f.StoppedSessions(), log.abandoned, made)
+	}
+}
+
+// When the session a failed Create made can be neither recorded nor
+// stopped, the error says both, so the operator stops it by hand.
+func TestProviderAllocateReclaimRecordAndStopFail(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	log.createErr = errors.New("ledger locked")
+	f.FailCreateAfterMaking("InternalServiceException", "something broke", 500)
+	f.FailOp("StopRemoteAccessSession", "InternalServiceException", "try later")
+	_, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+	ce := wantError(t, err, cloudprov.Other, f)
+	made := f.CreatedSessions()
+	if len(made) != 1 {
+		t.Fatalf("sessions %v", made)
+	}
+	want := "it made the session after all, which could not be recorded (ledger locked), and stopping it failed: "
+	if !strings.Contains(ce.Msg, want) || !strings.Contains(ce.Msg, "try later") || !strings.Contains(ce.Msg, "stop "+made[0]+" by hand") {
+		t.Fatalf("msg = %q", ce.Msg)
+	}
+	if len(log.abandoned) != 0 {
+		t.Fatalf("abandoned %v", log.abandoned)
+	}
+}
+
+// retrying gives p's client the production retries (three attempts of
+// the SDK's standard retryer), without the backoff waits.
+func retrying(p *Provider) {
+	p.c.api = devicefarm.New(p.c.api.Options(), func(o *devicefarm.Options) {
+		o.RetryMaxAttempts = retry.DefaultMaxAttempts
+		o.Retryer = retry.NewStandard(func(so *retry.StandardOptions) {
+			so.Backoff = retry.BackoffDelayerFunc(func(int, error) (time.Duration, error) { return 0, nil })
+		})
+	})
+}
+
+// A throttled Create made nothing, so it is retried, and the launch goes
+// through with one session and no reclaim listing.
+func TestProviderAllocateCreateThrottled(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	retrying(p)
+	f.FailOpTimes("CreateRemoteAccessSession", "ThrottlingException", "rate exceeded", 1)
+	a, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	made := f.CreatedSessions()
+	if n := f.CountOp("CreateRemoteAccessSession"); n != 2 || len(made) != 1 || a.Ref != made[0] {
+		t.Fatalf("creates %d, sessions %v, ref %q", n, made, a.Ref)
+	}
+	if !reflect.DeepEqual(log.created, made) || f.CountOp("ListRemoteAccessSessions") != 0 {
+		t.Fatalf("created hook %v; lists %d", log.created, f.CountOp("ListRemoteAccessSessions"))
+	}
+	// A throttle that outlasts the attempts is still a NoCapacity error.
+	f.FailCreate("LimitExceededException", "remote access sessions at the limit")
+	_, err = p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-2"))
+	wantError(t, err, cloudprov.NoCapacity, f)
+	if n := f.CountOp("CreateRemoteAccessSession"); n != 2+retry.DefaultMaxAttempts || len(f.CreatedSessions()) != 1 {
+		t.Fatalf("creates %d, sessions %v", n, f.CreatedSessions())
+	}
+}
+
 func TestProviderAllocateCreateFails(t *testing.T) {
 	p, f, log := newTestProvider(t)
 	f.FailCreate("LimitExceededException", "remote access sessions at the limit")
@@ -325,8 +534,9 @@ func TestProviderAllocateCreateFails(t *testing.T) {
 	if ce := wantError(t, err, cloudprov.Auth, f); ce.Action != "devicefarm:CreateRemoteAccessSession" {
 		t.Fatalf("action = %q", ce.Action)
 	}
-	if len(log.created) != 0 {
-		t.Fatalf("created hook ran: %v", log.created)
+	// A 4xx is a rejection: nothing was made, so nothing is looked up.
+	if len(log.created) != 0 || f.CountOp("ListRemoteAccessSessions") != 0 {
+		t.Fatalf("created hook ran: %v; lists %d", log.created, f.CountOp("ListRemoteAccessSessions"))
 	}
 	f.FailCreate("", "")
 	f.FailOp("ListDevices", "UnrecognizedClientException", "bad token")
