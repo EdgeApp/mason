@@ -78,6 +78,9 @@ type remoteDevice struct {
 	appID    string
 	idle     time.Duration
 	timing   cloudTiming
+	// launched is the listing entry the launch recorded, set before the
+	// device is shared: the create answer, which a release cannot empty.
+	launched DeviceInfo
 
 	// mu guards the clock: requests in flight, the last activity, the
 	// last ping and the end state. Idle release checks and marks under it,
@@ -354,6 +357,7 @@ func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, rese
 		return fail(Errorf(CodeInterrupted, "launch %s cancelled", id))
 	}
 	info := s.cloudInfo(rd, spec)
+	rd.launched = info
 	for _, f := range reserve {
 		f(id)
 	}
@@ -794,13 +798,15 @@ func (s *Server) handleCreateCloud(w http.ResponseWriter, r *http.Request, req B
 		WriteError(w, e)
 		return
 	}
-	info, _ := s.registry.Lookup(rd.id)
-	info.Machine = MachineName()
-	devs := []DeviceInfo{info}
+	// The answer is the device as launched, not a registry lookup: the
+	// lookup scans adb, simctl and devicectl, and a device whose idle
+	// release ran out during the scan had no record left, so the answer
+	// came back ok with an empty device.
+	devs := []DeviceInfo{rd.launched}
 	SetLocations(devs, s.callerMachine(r))
 	s.decorateCloud(devs)
-	s.events.Publish(Event{Type: "device.created", Device: rd.id, Message: info.Name})
-	s.events.Publish(Event{Type: "device.booted", Device: rd.id, Message: info.Name})
+	s.events.Publish(Event{Type: "device.created", Device: rd.id, Message: rd.launched.Name})
+	s.events.Publish(Event{Type: "device.booted", Device: rd.id, Message: rd.launched.Name})
 	WriteJSON(w, http.StatusOK, DeviceResult{Envelope: Envelope{OK: true}, Device: devs[0]})
 }
 
@@ -838,7 +844,12 @@ func (s *Server) materializeCloudApps(spec *cloudprov.CloudSpec) (string, *Error
 // /v1/devices/{id}, with or without ?delete=true: both end its session.
 // The answer is the device, with the minutes the session used.
 func (s *Server) handleStopCloud(w http.ResponseWriter, r *http.Request, rd *remoteDevice, del bool) {
-	info, _ := s.registry.Lookup(rd.id)
+	// Its record, read without a device scan, else the device as launched:
+	// an idle release that runs out first drops the record.
+	info, ok := s.registry.Record(rd.id)
+	if !ok {
+		info = rd.launched
+	}
 	reason := "stopped"
 	if del {
 		reason = "deleted"
