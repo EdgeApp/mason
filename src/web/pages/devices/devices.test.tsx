@@ -167,6 +167,10 @@ describe('Devices', () => {
             device(1, 'registered'),
             device(2, 'processing'),
             device(3, 'error', { message: 'Apple refused the device.' }),
+            device(4, 'registered', {
+              message:
+                'Not registered with CHB Holdings LLC (7D84KDP9RF), so its apps cannot install on this device: A required agreement is missing or has expired.',
+            }),
           ],
           selected: 1,
           all: [
@@ -194,6 +198,10 @@ describe('Devices', () => {
       within(first).queryByRole('button', { name: 'Use this device' }),
       null,
     )
+    assert.equal(
+      within(first).queryByRole('button', { name: 'Retry preparation' }),
+      null,
+    )
     const second = screen.getByRole('article', { name: 'iPhone 2 of Tess' })
     within(second).getByText('Apple registration is processing')
     within(second).getByRole('button', { name: 'Use this device' })
@@ -205,6 +213,11 @@ describe('Devices', () => {
     within(third).getByText('Preparation needs attention')
     within(third).getByText('Apple refused the device.')
     within(third).getByRole('button', { name: 'Retry preparation' })
+    // Registered with some teams: the note names the one that refused it, and it can be prepared again.
+    const fourth = screen.getByRole('article', { name: 'iPhone 4 of Tess' })
+    within(fourth).getByText('Registered with Apple')
+    within(fourth).getByText(/^Not registered with CHB Holdings LLC/)
+    within(fourth).getByRole('button', { name: 'Retry preparation' })
     // While one is with Apple, the page says it checks again.
     screen.getByText(/this page checks again every 15 seconds/)
     const all = screen.getByRole('region', { name: /All registered devices/ })

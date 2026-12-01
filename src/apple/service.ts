@@ -211,6 +211,16 @@ export class AppleService {
     return Object.keys((this.options.setting()?.teams ?? {}) as object).sort()
   }
 
+  /** A team as people know it: its name and ID, or the ID alone. */
+  teamLabel(team: string): string {
+    const name = (
+      this.options.setting()?.teams as
+        | Record<string, { name?: string }>
+        | undefined
+    )?.[team]?.name
+    return name == null ? team : `${name} (${team})`
+  }
+
   connect(team: string): AppStoreConnect | undefined {
     const key = (
       this.options.setting()?.teams as Record<string, ConnectKey> | undefined

@@ -16,6 +16,10 @@ import {
 } from '../validation.js'
 import { randomUUID } from 'node:crypto'
 import { models } from './models.js'
+import {
+  DEVICE_RETRYABLE_PARAMS,
+  DEVICE_RETRYABLE_SQL,
+} from '../shared/catalog.js'
 import { escape } from '../shared/format.js'
 
 const states = ['pending', 'processing', 'registered', 'error'] as const
@@ -308,9 +312,9 @@ export class Devices {
     else if (action === 'retry')
       this.store.db
         .prepare(
-          "UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND status='error'",
+          `UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND ${DEVICE_RETRYABLE_SQL}`,
         )
-        .run(this.store.now(), device.id)
+        .run(this.store.now(), device.id, ...DEVICE_RETRYABLE_PARAMS)
     else
       this.store.db
         .prepare(

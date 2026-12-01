@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import { branchKey as serverBranchKey, platform } from '../catalog/platform.js'
 import {
   branchKey,
   choosePlatform,
+  DEVICE_RETRYABLE_PARAMS,
+  DEVICE_RETRYABLE_SQL,
+  deviceRetryable,
   deviceStateLabel,
   devicesPending,
   groupBuilds,
@@ -73,5 +77,50 @@ describe('The catalog rules the server and the web app share', () => {
     assert.equal(devicesPending([{ status: 'registered', message: '' }]), true)
     assert.equal(devicesPending([{ status: 'processing', message: 'x' }]), true)
     assert.equal(devicesPending([{ status: 'error', message: '' }]), false)
+    // Preparing again helps a device every team refused, or one a team's note names.
+    assert(deviceRetryable({ status: 'error', message: '' }))
+    assert(
+      deviceRetryable({
+        status: 'registered',
+        message: 'Not registered with Team (ABCDE12345), so…',
+      }),
+    )
+    assert(!deviceRetryable({ status: 'registered', message: 'ok' }))
+    assert(!deviceRetryable({ status: 'registered', message: '' }))
+    assert(!deviceRetryable({ status: 'processing', message: '' }))
+    // The stores' SQL picks exactly the devices the page offers Retry for.
+    const db = new DatabaseSync(':memory:')
+    db.exec(
+      'CREATE TABLE devices (id INTEGER PRIMARY KEY, status TEXT, message TEXT)',
+    )
+    const devices: Array<Parameters<typeof deviceRetryable>[0]> = [
+      { status: 'error', message: '' },
+      { status: 'error', message: 'Apple refused the device' },
+      {
+        status: 'registered',
+        message: 'Not registered with Team (ABCDE12345), so…',
+      },
+      { status: 'registered', message: 'Elsewhere: Not registered with Team' },
+      { status: 'registered', message: 'ok' },
+      { status: 'registered', message: '' },
+      { status: 'pending', message: 'Not registered with Team' },
+      { status: 'processing', message: '' },
+    ]
+    for (const device of devices)
+      db.prepare('INSERT INTO devices(status,message) VALUES(?,?)').run(
+        device.status,
+        device.message,
+      )
+    assert.deepEqual(
+      db
+        .prepare(
+          `SELECT id FROM devices WHERE ${DEVICE_RETRYABLE_SQL} ORDER BY id`,
+        )
+        .all(...DEVICE_RETRYABLE_PARAMS)
+        .map((row) => Number(row.id)),
+      devices.flatMap((device, index) =>
+        deviceRetryable(device) ? [index + 1] : [],
+      ),
+    )
   })
 })

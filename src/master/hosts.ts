@@ -13,6 +13,10 @@ import {
   type Stream,
 } from '../link/link.js'
 import {
+  DEVICE_RETRYABLE_PARAMS,
+  DEVICE_RETRYABLE_SQL,
+} from '../shared/catalog.js'
+import {
   SYNC_PAGE_BYTES,
   syncPages,
   type Changes,
@@ -410,8 +414,8 @@ export class HostLinks {
         ).run(text('name', 120), account, row.id)
       else if (action === 'retry')
         db.prepare(
-          "UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND status='error'",
-        ).run(now, row.id)
+          `UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND ${DEVICE_RETRYABLE_SQL}`,
+        ).run(now, row.id, ...DEVICE_RETRYABLE_PARAMS)
       else if (action === 'remove')
         db.prepare(
           'DELETE FROM account_devices WHERE account_id=? AND device_id=?',

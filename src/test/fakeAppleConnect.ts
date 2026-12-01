@@ -152,6 +152,8 @@ export class FakeAppleConnect {
   throttle = 0
   /** Answers device registrations with 500 this many times. */
   failDevices = 0
+  /** Teams whose every API request answers 403, as when an agreement is missing or has expired. */
+  readonly unsignedAgreements = new Set<string>()
   /** Status reads (a build, a notary submission) that answer 503 first, as during an Apple outage. */
   failStatus = 0
   /** Apple's reason for rejecting the next upload, as when the app has no icon. */
@@ -407,6 +409,21 @@ export class FakeAppleConnect {
               status: '401',
               code: 'NOT_AUTHORIZED',
               title: 'Authentication credentials are missing or invalid.',
+            },
+          ],
+        },
+      }
+    if (this.unsignedAgreements.has(team))
+      return {
+        status: 403,
+        json: {
+          errors: [
+            {
+              status: '403',
+              code: 'FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED',
+              title: 'A required agreement is missing or has expired.',
+              detail:
+                'This request requires an in-effect agreement that has not been signed or has expired.',
             },
           ],
         },
