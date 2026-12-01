@@ -105,6 +105,7 @@ export function masterApp(context: MasterWebContext): express.Express {
       settings: master.settings,
       registry: master.registry,
       nodeDetails: (fingerprint) => master.nodeDetails(fingerprint),
+      nodeManager: (fingerprint) => master.nodeManager(fingerprint),
       nodes: () => nodeViews(master),
       apple: {
         status: () => master.apple.status(),

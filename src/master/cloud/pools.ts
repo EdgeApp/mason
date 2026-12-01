@@ -939,7 +939,12 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     this.pending.delete(row.id)
     if (row.provider_id != null)
       await provider.destroy(row.provider_id).catch(() => undefined)
-    if (row.fingerprint != null) this.options.registry.remove(row.fingerprint)
+    // A node a person already removed stays removed.
+    if (
+      row.fingerprint != null &&
+      this.options.registry.get(row.fingerprint) != null
+    )
+      this.options.registry.remove(row.fingerprint)
     this.db
       .prepare(
         "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
@@ -989,7 +994,12 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
             `Machine ${row.id} did not scrub: ${(error as Error).message}`,
           )
         }
-      if (row.fingerprint != null) this.options.registry.remove(row.fingerprint)
+      // A node a person already removed stays removed.
+      if (
+        row.fingerprint != null &&
+        this.options.registry.get(row.fingerprint) != null
+      )
+        this.options.registry.remove(row.fingerprint)
       await provider.powerOff(row.provider_id).catch(() => undefined)
       // A provider without snapshots (NoMac) just stops the machine.
       if (clean && provider.supportsSnapshots !== false) {

@@ -51,7 +51,16 @@ export interface NodeView {
   checklist: unknown[]
   /** What it reported of itself. */
   inventory?: unknown
+  /**
+   * Who removes it, when not a person: the master's own worker (`master`),
+   * a cloud pool that retires its machine (`pool`), or Cloud, which made it
+   * (`cloud`).
+   */
+  managedBy?: NodeManager
 }
+
+/** Who removes a node a person may not remove from the Nodes page. */
+export type NodeManager = 'master' | 'pool' | 'cloud'
 
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
@@ -135,6 +144,7 @@ export const asNodeView = asObject<NodeView>({
   stage: asOptional(asString),
   checklist: asArray(asUnknown),
   inventory: asUnknown,
+  managedBy: asOptional(asValue('master', 'pool', 'cloud')),
 })
 export const asNodeViews = asArray(asNodeView)
 

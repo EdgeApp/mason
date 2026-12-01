@@ -19,7 +19,8 @@ import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { backupArea, Backups, type BackupSetting } from './backup.js'
-import { NodeRegistry } from './nodes.js'
+import { IN_PROCESS, NodeRegistry } from './nodes.js'
+import type { NodeManager } from '../shared/api/admin.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
 import { clearSetting, Settings, type SettingValue } from './settings.js'
@@ -1380,6 +1381,16 @@ export class Master {
     return providerLabel(node.name, provider)
   }
 
+  /** Who removes a node, when not a person: see `NodeView.managedBy`. */
+  nodeManager(fingerprint: string): NodeManager | undefined {
+    const node = this.registry.get(fingerprint)
+    if (node == null) return undefined
+    if (node.host === IN_PROCESS) return 'master'
+    if (this.pools.owns(fingerprint)) return 'pool'
+    if (this.cloudHosts.providerOf(fingerprint) != null) return 'cloud'
+    return undefined
+  }
+
   /** A node's last inventory summary and update state, for the nodes API. */
   nodeDetails(fingerprint: string): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
@@ -1391,8 +1402,10 @@ export class Master {
       ),
       ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
     ]
+    const managedBy = this.nodeManager(fingerprint)
     return {
       checklist,
+      ...(managedBy == null ? {} : { managedBy }),
       ...this.nodeStates.details(fingerprint),
       ...(inventory == null
         ? {}

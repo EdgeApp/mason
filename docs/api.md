@@ -1101,12 +1101,12 @@ for a key with no scheme, a missing branch, or a `last` in another format.
 
 Workers and the host paired with the master.
 
-| Method and path                     | What it does                                                                                                                                                                                    | Permission                                 |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                               |
-| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change` |
-| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                             |
-| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change` |
+| Method and path                     | What it does                                                                                                                                                                                                                                                                     | Permission                                 |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`), and `managedBy` for a node something else removes (`master`, `pool` or `cloud`). | `nodes.read`                               |
+| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                                                                                                                | `nodes.change`; a host also `hosts.change` |
+| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                                                                                                      | `nodes.change`                             |
+| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                                                                                                  | `nodes.change`; a host also `hosts.change` |
 
 A node:
 
@@ -1172,7 +1172,9 @@ new type and labels. 404 for an unknown node. The Nodes page edits the same
 fields, and `mason nodes set` on the master's computer does too.
 
 **`DELETE /api/v2/nodes/:fingerprint`** answers `null`; 404 for an unknown
-node.
+node; 409 for one with `managedBy`: the master's own worker, a cloud pool's
+machine (its pool removes it when it retires it) or a cloud node (removed
+under Cloud).
 
 ## 9. Cloud accounts, pools, hosts and nodes
 

@@ -535,6 +535,50 @@ export async function work(ctx: Stage) {
     await wait(() => machines().length === 0, 15_000, 'retired')
   })
 
+  it('U11.4 a pool machine is not removed from the Nodes page, and one whose node was removed anyway is still destroyed when retired', async () => {
+    const id = await run()
+    await wait(() => machines()[0]?.state === 'ready', 30_000, 'a machine')
+    assert.equal((await finish(id)).status, 'succeeded')
+    const machine = machines()[0]
+    const listed = (await c.api('GET', '/api/v2/nodes')).json.find(
+      (node: Json) => node.fingerprint === machine.fingerprint,
+    )
+    assert.equal(listed.managedBy, 'pool')
+    const refused = await c.api(
+      'DELETE',
+      `/api/v2/nodes/${encodeURIComponent(machine.fingerprint)}`,
+    )
+    assert.equal(refused.status, 409, refused.text)
+    assert.match(refused.json.error, /removed by its pool when it retires it/)
+    assert.notEqual(
+      c.master.master!.registry.get(machine.fingerprint),
+      undefined,
+    )
+    // Nor is the master's own worker.
+    const own = c.master
+      .master!.registry.list()
+      .find((node) => node.host === IN_PROCESS)!
+    assert.equal(
+      (await c.api('GET', '/api/v2/nodes')).json.find(
+        (node: Json) => node.fingerprint === own.fingerprint,
+      ).managedBy,
+      'master',
+    )
+    const kept = await c.api(
+      'DELETE',
+      `/api/v2/nodes/${encodeURIComponent(own.fingerprint)}`,
+    )
+    assert.equal(kept.status, 409, kept.text)
+    assert.match(kept.json.error, /master’s own worker/)
+    // Removed by the control socket (mason nodes remove), the pool still retires it.
+    c.master.master!.registry.remove(machine.fingerprint)
+    const deleted = cloud.deleted.length
+    offset += 6 * MINUTE
+    await wait(() => machines().length === 0, 15_000, 'the retirement')
+    assert.equal(cloud.deleted.length, deleted + 1)
+    assert.equal(cloud.deleted.at(-1), machine.provider_id)
+  })
+
   it('U11.5 deletes its own tagged machines and snapshots it has no record of, keeping its own and other masters’', async () => {
     const id = idOf(c.master.identity.fingerprint)
     const stray = await cloud
