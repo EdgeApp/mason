@@ -1,24 +1,30 @@
 // Settings → API keys (screen-10-settings, screen-10b-settings-more): the
-// keys with their role, creation day, state and the start of their token;
-// Create key (a form sheet: name, and a role up to the viewer's own) shows
-// the new token once, in a success banner with a copy field and Done —
-// never a toast; Revoke confirms naming the key (tier 2).
+// keys with their role, permissions, creation day, state and the start of
+// their token; Create key (a form sheet: name, a role up to the viewer's
+// own, and Limit permissions, which narrows the key to the checked ones of
+// that role's, grouped by area) shows the new token once, in a success
+// banner with a copy field and Done — never a toast; Revoke confirms naming
+// the key (tier 2).
 import { useId, useState, type FormEvent, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import {
   asApiKey,
   asApiKeys,
+  asKeyPermissions,
+  KEY_PERMISSIONS_PATH,
   keyPath,
   KEYS_PATH,
   type ApiKey,
+  type KeyPermissions,
 } from '../../../../shared/api/settings.js'
 import {
   roles,
   type Permission,
+  type PermissionArea,
   type Role,
 } from '../../../../shared/permissions.js'
 import { useApi } from '../../../api/context.js'
-import { useResource } from '../../../hooks/useResource.js'
+import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { useShell } from '../../../layout/ShellContext.js'
 import { Alert } from '../../../ui/Alert.js'
 import { Count } from '../../../ui/Badge.js'
@@ -26,8 +32,14 @@ import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import { CopyField } from '../../../ui/CopyField.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
-import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
+import {
+  CheckboxInput,
+  FormError,
+  SelectInput,
+  TextInput,
+} from '../../../ui/Field.js'
 import { Sheet } from '../../../ui/Sheet.js'
+import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
 import { day, Failure, Read, SettingsCard, useActions } from './parts.js'
@@ -51,7 +63,78 @@ export function keyRoles(viewer: Role): Role[] {
 export const keyPrefix = (key: ApiKey): string | undefined =>
   key.format === 'builder' ? undefined : `mason_v1_${key.id.slice(0, 5)}…`
 
-/** Create an API key: its name and role. */
+/** What the keys list says of a key's permissions. */
+export function permissionsWord(key: ApiKey): string {
+  if (key.permissions == null) return `All of ${key.role}`
+  const count = key.permissions.length
+  return count === 1 ? '1 permission' : `${count} permissions`
+}
+
+/** The form's areas cut to a role's offered permissions; an area with none is left out. */
+export function roleAreas(offer: KeyPermissions, role: Role): PermissionArea[] {
+  const offered: string[] = offer.roles[role]
+  return offer.areas
+    .map((area) => ({
+      ...area,
+      names: area.names.filter((name) => offered.includes(name)),
+    }))
+    .filter((area) => area.names.length !== 0)
+}
+
+/** Limit permissions: a checkbox per offered permission, grouped by area. */
+function PermissionPicker({
+  read,
+  role,
+  checked,
+  onChange,
+  error,
+}: {
+  read: Resource<KeyPermissions>
+  role: Role
+  checked: readonly string[]
+  onChange: (name: string, on: boolean) => void
+  error: string | undefined
+}): JSX.Element {
+  if (read.data == null)
+    return read.error != null ? (
+      <div className="m-stack">
+        <FormError>
+          The permissions could not be read: {read.error.message}
+        </FormError>
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="refresh"
+          onClick={read.reload}
+        >
+          Retry
+        </Button>
+      </div>
+    ) : (
+      <SkeletonText lines={3} label="Loading the permissions" />
+    )
+  return (
+    <div className="m-stack m-settings__perms">
+      {roleAreas(read.data, role).map((area) => (
+        <fieldset key={area.area} className="m-fieldset">
+          <legend className="m-field__label">{area.label}</legend>
+          {area.names.map((name) => (
+            <CheckboxInput
+              key={name}
+              name={name}
+              label={<span className="m-t-mono-sm">{name}</span>}
+              checked={checked.includes(name)}
+              onChange={(on) => onChange(name, on)}
+            />
+          ))}
+        </fieldset>
+      ))}
+      {error != null && <FormError>{error}</FormError>}
+    </div>
+  )
+}
+
+/** Create an API key: its name, role, and optionally a narrower permission list. */
 function CreateKeySheet({
   open,
   onClose,
@@ -67,12 +150,25 @@ function CreateKeySheet({
   const actions = useActions()
   const choices = keyRoles(session.role)
   const [name, setName] = useState('')
-  const [role, setRole] = useState<string>(choices[0] ?? 'tester')
+  const [role, setRole] = useState<Role>(choices[0] ?? 'tester')
   const [error, setError] = useState<string | undefined>()
+  const offer = useResource(
+    open ? KEY_PERMISSIONS_PATH : null,
+    asKeyPermissions,
+  )
+  const [limit, setLimit] = useState(false)
+  // The checked permissions; none chosen yet is all of the role's.
+  const [picked, setPicked] = useState<string[] | undefined>()
+  const [pickError, setPickError] = useState<string | undefined>()
+  const offered: string[] = offer.data?.roles[role] ?? []
+  const checked = picked ?? offered
   const close = (): void => {
     setName('')
     setRole(choices[0] ?? 'tester')
     setError(undefined)
+    setLimit(false)
+    setPicked(undefined)
+    setPickError(undefined)
     actions.clear()
     onClose()
   }
@@ -83,10 +179,23 @@ function CreateKeySheet({
       return
     }
     setError(undefined)
+    if (limit) {
+      // The picker shows the permissions loading, or why they could not be.
+      if (offer.data == null) return
+      if (checked.length === 0) {
+        setPickError('Pick at least one permission')
+        return
+      }
+    }
+    setPickError(undefined)
     let created: ApiKey | undefined
     const ok = await actions.run('create', async () => {
       created = await client.post(KEYS_PATH, asApiKey, {
-        body: { name: name.trim(), role },
+        body: {
+          name: name.trim(),
+          role,
+          ...(limit ? { permissions: checked } : {}),
+        },
       })
     })
     if (!ok || created == null) return
@@ -98,7 +207,7 @@ function CreateKeySheet({
     <Sheet
       open={open}
       onClose={close}
-      dirty={name !== ''}
+      dirty={name !== '' || limit}
       title="Create an API key"
       footer={(requestClose) => (
         <>
@@ -139,13 +248,53 @@ function CreateKeySheet({
         <SelectInput
           label="Role"
           value={role}
-          onChange={setRole}
+          onChange={(value) => {
+            setRole(value as Role)
+            setPicked(undefined)
+            setPickError(undefined)
+          }}
           help="What it may do: the same as a person with that role."
           options={choices.map((entry) => ({
             value: entry,
             label: roleWord(entry),
           }))}
         />
+        <div className="m-field">
+          <label className="m-toggle">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={limit}
+              onChange={(event) => {
+                setLimit(event.currentTarget.checked)
+                setPicked(undefined)
+                setPickError(undefined)
+              }}
+              aria-describedby={`${id}-limit-help`}
+            />
+            <span>Limit permissions</span>
+          </label>
+          <p className="m-field__help" id={`${id}-limit-help`}>
+            Give the key only some of the role’s permissions. Off, it may do
+            everything the role may.
+          </p>
+        </div>
+        {limit && (
+          <PermissionPicker
+            read={offer}
+            role={role}
+            checked={checked}
+            error={pickError}
+            onChange={(permission, on) => {
+              setPickError(undefined)
+              setPicked(
+                offered.filter((entry) =>
+                  entry === permission ? on : checked.includes(entry),
+                ),
+              )
+            }}
+          />
+        )}
         <Failure actions={actions} name="create" />
       </form>
     </Sheet>
@@ -185,6 +334,7 @@ function KeysTable({
             <tr>
               <th scope="col">Name</th>
               <th scope="col">Role</th>
+              <th scope="col">Permissions</th>
               <th scope="col">Created</th>
               <th scope="col">State</th>
               <th scope="col">Key</th>
@@ -204,6 +354,11 @@ function KeysTable({
                     {key.name}
                   </td>
                   <td data-label="Role">{roleWord(key.role)}</td>
+                  <td data-label="Permissions">
+                    <span title={key.permissions?.join(', ')}>
+                      {permissionsWord(key)}
+                    </span>
+                  </td>
                   <td data-label="Created" className="m-num">
                     <time dateTime={new Date(key.createdAt).toISOString()}>
                       {day(key.createdAt, now)}

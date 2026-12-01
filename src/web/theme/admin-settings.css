@@ -120,3 +120,8 @@
   align-items: center;
   gap: var(--m-space-2);
 }
+
+/* API keys: Limit permissions' areas, each a short column of checkboxes. */
+.m-settings__perms .m-fieldset {
+  gap: var(--m-space-3);
+}
