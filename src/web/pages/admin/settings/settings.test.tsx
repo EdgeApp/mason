@@ -466,6 +466,102 @@ describe('Settings → Apple ID', () => {
     await until(() => reads() > before, 'the read after the failed check')
   })
 
+  it('disconnects a team this master uses and connects a disconnected one again', async () => {
+    const connection = recorder((body) => ({
+      status: 200,
+      body: { team: 'V4AK4X7A2V', ...(body as object) },
+    }))
+    const app = openSettings({
+      [SIGNING]: signingFixture({ disconnected: ['V4AK4X7A2V'] }),
+      'POST /api/v2/apple/teams/V4AK4X7A2V/connection': connection.reply,
+      'POST /api/v2/apple/teams/OLDTEAM000/connection': connection.reply,
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    await within(apple).findByText('builds@teamstation.app')
+    const rows = within(apple).getAllByRole('listitem')
+    assert.match(
+      text(rows[0]!),
+      /Disconnected.*Mason does not use TeamStation Inc \(V4AK4X7A2V\): no device is registered with it/,
+    )
+    // A team not set up and not disconnected has nothing to disconnect.
+    assert.equal(
+      within(rows[3]!).queryByRole('button', { name: /Disconnect/ }),
+      null,
+    )
+    fireEvent.click(
+      within(rows[0]!).getByRole('button', { name: 'Connect TeamStation Inc' }),
+    )
+    await toasted('TeamStation Inc connected')
+    fireEvent.click(
+      within(apple).getByRole('button', { name: 'Disconnect Old Team' }),
+    )
+    await toasted('Old Team disconnected')
+    assert.deepEqual(connection.bodies, [
+      { connected: true },
+      { connected: false },
+    ])
+    assert.ok(
+      app.node.requests.includes(
+        'POST /api/v2/apple/teams/V4AK4X7A2V/connection',
+      ),
+    )
+  })
+
+  it('connects a disconnected team with the Apple ID signed out, and one the Apple ID no longer lists while signed in', async () => {
+    const connection = recorder((body) => ({
+      status: 200,
+      body: { team: 'GONE000001', ...(body as object) },
+    }))
+    const app = openSettings({
+      [SIGNING]: signedOut({
+        disconnected: ['GONE000001'],
+        disconnectedLabels: { GONE000001: 'Gone Team (GONE000001)' },
+      }),
+      'POST /api/v2/apple/teams/GONE000001/connection': connection.reply,
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    const list = await within(apple).findByRole('list', {
+      name: 'Teams disconnected from this master',
+    })
+    assert.match(
+      text(list),
+      /Disconnected.*Mason does not use Gone Team \(GONE000001\): no device is registered with it/,
+    )
+    fireEvent.click(
+      within(list).getByRole('button', {
+        name: 'Connect Gone Team (GONE000001)',
+      }),
+    )
+    await toasted('Gone Team (GONE000001) connected')
+    assert.deepEqual(connection.bodies, [{ connected: true }])
+    assert.ok(
+      app.node.requests.includes(
+        'POST /api/v2/apple/teams/GONE000001/connection',
+      ),
+    )
+    cleanup()
+    // Signed in: a team the lists above show is not shown twice.
+    openSettings({
+      [SIGNING]: signingFixture({
+        disconnected: ['V4AK4X7A2V', 'GONE000001'],
+        disconnectedLabels: {
+          V4AK4X7A2V: 'TeamStation Inc (V4AK4X7A2V)',
+          GONE000001: 'Gone Team (GONE000001)',
+        },
+      }),
+    })
+    const signedIn = await card('Apple ID for Xcode downloads')
+    const others = await within(signedIn).findByRole('list', {
+      name: 'Teams disconnected from this master',
+    })
+    assert.deepEqual(
+      within(others)
+        .getAllByRole('listitem')
+        .map((row) => row.getAttribute('data-team')),
+      ['GONE000001'],
+    )
+  })
+
   it('a team App Store Connect does not list says so, with no Set up button, and the check defaults to a listed one', async () => {
     openSettings({
       [SIGNING]: signingFixture({

@@ -16,6 +16,31 @@ import { isGlob, ruleFor } from './rules.js'
 const ATTEMPTS = 3
 /** At most this many branches of a project are built for a new device. */
 export const MAX_DEVICE_BRANCHES = 20
+/** A device's error when no connected team signs an app for it. */
+const NO_TEAM_NOTE = 'No Apple team with an App Store Connect key signs an app'
+
+/** Why Apple did not take a device, as its note says. */
+const refusal = (error: unknown): string =>
+  error instanceof AppleApiError && error.status === 409
+    ? `Apple refused the device: ${error.message}`
+    : (error as Error).message
+
+/** A refusal is final; anything else (a 429, a 5xx, the network) is tried again. */
+const isFinal = (error: unknown): boolean =>
+  error instanceof AppleApiError && error.status < 500 && error.status !== 429
+
+/** A device's note without the sentence naming one team as refusing it. */
+export function withoutRefusal(message: string, label: string): string {
+  const [before = '', ...notes] = message.split(TEAM_REFUSED_NOTE)
+  return [
+    before.trim(),
+    ...notes
+      .filter((note) => !note.startsWith(`${label},`))
+      .map((note) => `${TEAM_REFUSED_NOTE}${note.trim()}`),
+  ]
+    .filter((part) => part !== '')
+    .join(' ')
+}
 
 /**
  * Devices and "Prepare for this device" requests the host sent through its
@@ -34,6 +59,10 @@ export const MAX_DEVICE_BRANCHES = 20
 export class Provisioning {
   private running: Promise<void> | undefined
   private again = false
+  /** Teams just connected or set up, whose registered devices go to them next pass. */
+  private readonly joining = new Set<string>()
+  /** Passes a team's joining has failed at Apple for a reason worth trying again. */
+  private readonly joinAttempts = new Map<string, number>()
   private timer: NodeJS.Timeout | undefined
 
   constructor(
@@ -71,18 +100,21 @@ export class Provisioning {
     this.running = (async (): Promise<void> => {
       do {
         this.again = false
-        await this.devices()
-        this.prepares()
+        // One step failing leaves the others to run.
+        for (const step of [
+          async (): Promise<void> => await this.devices(),
+          async (): Promise<void> => await this.joins(),
+          async (): Promise<void> => this.prepares(),
+        ])
+          await step().catch((error: unknown) => {
+            this.options.log?.(
+              `Device provisioning failed: ${(error as Error).message}`,
+            )
+          })
       } while (this.again)
-    })()
-      .catch((error: unknown) => {
-        this.options.log?.(
-          `Device provisioning failed: ${(error as Error).message}`,
-        )
-      })
-      .finally(() => {
-        this.running = undefined
-      })
+    })().finally(() => {
+      this.running = undefined
+    })
     return this.running
   }
 
@@ -132,19 +164,13 @@ export class Provisioning {
       )
     const registered: Array<{
       id: number
+      teams: string[]
+      /** Some team took it for the first time. */
+      fresh: boolean
       projects: Project[]
       message: string
     }> = []
-    const reason = (error: unknown): string =>
-      error instanceof AppleApiError && error.status === 409
-        ? `Apple refused the device: ${error.message}`
-        : (error as Error).message
     const label = (team: string): string => this.options.apple.teamLabel(team)
-    // A refusal is final; anything else is tried again, at most three times.
-    const final = ({ error }: { error: unknown }): boolean =>
-      error instanceof AppleApiError &&
-      error.status < 500 &&
-      error.status !== 429
     // Each team a device went to, with the platforms whose profiles carry it.
     const changed = new Map<string, Set<ApplePlatform>>()
     for (const device of pending) {
@@ -155,7 +181,7 @@ export class Provisioning {
         this.setStatus(
           device.id,
           'error',
-          `No Apple team with an App Store Connect key signs an app for this device (${device.product}) on this master`,
+          `${NO_TEAM_NOTE} for this device (${device.product}) on this master`,
         )
         continue
       }
@@ -172,11 +198,14 @@ export class Provisioning {
           failed.push({ team, error })
         }
       const describe = ({ team, error }: (typeof failed)[number]): string =>
-        teams.length > 1 ? `${label(team)}: ${reason(error)}` : reason(error)
+        teams.length > 1 ? `${label(team)}: ${refusal(error)}` : refusal(error)
       if (failed.length > 0) {
         const attempts = this.attempt(device.id)
         const message = failed.map(describe).join(' ').slice(0, 500)
-        if (!failed.every(final) && attempts < ATTEMPTS) {
+        if (
+          !failed.every(({ error }) => isFinal(error)) &&
+          attempts < ATTEMPTS
+        ) {
           this.setStatus(device.id, 'pending', message)
           continue
         }
@@ -185,13 +214,21 @@ export class Provisioning {
           continue
         }
       }
+      // Only the teams whose builds were never queued for it: a Retry that a
+      // team still refuses builds nothing again for the teams that took it.
+      const built = this.built(device.id)
+      const fresh = joined.filter((team) => !built.includes(team))
       registered.push({
         id: device.id,
-        projects: projects.map((entry) => entry.project),
+        teams: joined,
+        fresh: fresh.length > 0,
+        projects: projects
+          .filter((entry) => entry.teams.some((team) => fresh.includes(team)))
+          .map((entry) => entry.project),
         message: failed
           .map(
             ({ team, error }) =>
-              `${TEAM_REFUSED_NOTE}${label(team)}, so its apps cannot install on this device: ${reason(error)}`,
+              `${TEAM_REFUSED_NOTE}${label(team)}, so its apps cannot install on this device: ${refusal(error)}`,
           )
           .join(' ')
           .slice(0, 500),
@@ -208,7 +245,39 @@ export class Provisioning {
         .run(`attempts:${device.id}`)
     }
     if (registered.length === 0) return
-    // The profiles that list devices are made again, each with every enabled device.
+    await this.remake(changed)
+    for (const { id, message } of registered)
+      this.setStatus(id, 'registered', message)
+    // Builds, and the workflows that run when a device is registered, only
+    // for a device some team took for the first time.
+    if (registered.some((entry) => entry.fresh))
+      this.queueBuilds([
+        ...new Set(registered.flatMap((entry) => entry.projects)),
+      ])
+    for (const { id, teams } of registered) this.markBuilt(id, teams)
+  }
+
+  /** The teams whose apps' builds were queued for a device once it reached them. */
+  private built(device: number): string[] {
+    const row = this.db
+      .prepare('SELECT value FROM apple_cache WHERE key=?')
+      .get(`built:${device}`) as { value: string } | undefined
+    return row == null ? [] : (JSON.parse(row.value) as string[])
+  }
+
+  private markBuilt(device: number, teams: string[]): void {
+    const all = [...new Set([...this.built(device), ...teams])].sort()
+    this.db
+      .prepare(
+        'INSERT INTO apple_cache(key,value,fetched_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,fetched_at=excluded.fetched_at',
+      )
+      .run(`built:${device}`, JSON.stringify(all), this.options.master.now())
+  }
+
+  /** Makes the profiles that list devices again, each with every enabled device. */
+  private async remake(
+    changed: Map<string, Set<ApplePlatform>>,
+  ): Promise<void> {
     for (const [team, platforms] of [...changed].sort(([a], [b]) =>
       a.localeCompare(b),
     ))
@@ -236,11 +305,115 @@ export class Provisioning {
               )
             })
       }
-    for (const { id, message } of registered)
-      this.setStatus(id, 'registered', message)
-    this.queueBuilds([
-      ...new Set(registered.flatMap((entry) => entry.projects)),
-    ])
+  }
+
+  /**
+   * Registers with a team just connected to this master, or just set up,
+   * every registered device whose class one of its apps fits, then makes
+   * the team's profiles again. A device whose note named only this team
+   * loses the note once the team takes it.
+   */
+  join(team: string): Promise<void> {
+    this.joining.add(team)
+    return this.poke()
+  }
+
+  private async joins(): Promise<void> {
+    for (const team of [...this.joining].sort()) {
+      this.joining.delete(team)
+      if (this.options.apple.connect(team) == null) continue
+      const label = this.options.apple.teamLabel(team)
+      const taking = (product: string): Project[] =>
+        this.projectsFor(deviceClassOf(product))
+          .filter((entry) => entry.teams.includes(team))
+          .map((entry) => entry.project)
+      // A device that failed only because no connected team signed for it
+      // goes through registration again, now that this one does.
+      const stranded = this.db
+        .prepare(
+          "SELECT id,product FROM devices WHERE status='error' AND substr(message,1,?)=? ORDER BY id",
+        )
+        .all(NO_TEAM_NOTE.length, NO_TEAM_NOTE) as Array<{
+        id: number
+        product: string
+      }>
+      for (const device of stranded)
+        if (taking(device.product).length > 0) {
+          this.setStatus(device.id, 'pending')
+          this.again = true
+        }
+      const devices = this.db
+        .prepare(
+          "SELECT d.id,d.udid,d.product,d.message,(SELECT name FROM account_devices WHERE device_id=d.id ORDER BY created_at LIMIT 1) name FROM devices d WHERE d.status='registered' ORDER BY d.id",
+        )
+        .all() as Array<{
+        id: number
+        udid: string
+        product: string
+        message: string
+        name: string | null
+      }>
+      const platforms = new Set<ApplePlatform>()
+      const projects = new Set<Project>()
+      // Devices whose builds this team's apps never had.
+      const took: number[] = []
+      let retry = false
+      for (const device of devices) {
+        const deviceClass = deviceClassOf(device.product)
+        const apps = taking(device.product)
+        if (apps.length === 0) continue
+        const rest = withoutRefusal(device.message, label)
+        try {
+          await this.register(team, device)
+        } catch (error) {
+          const attempts = (this.joinAttempts.get(team) ?? 0) + 1
+          if (!isFinal(error) && attempts < ATTEMPTS) {
+            retry = true
+            continue
+          }
+          // Refused for good: the device's note names the team, and Retry applies.
+          this.setStatus(
+            device.id,
+            'registered',
+            [
+              rest,
+              `${TEAM_REFUSED_NOTE}${label}, so its apps cannot install on this device: ${refusal(error)}`,
+            ]
+              .filter((part) => part !== '')
+              .join(' ')
+              .slice(0, 500),
+          )
+          continue
+        }
+        for (const platform of applePlatforms)
+          if (deviceClasses[platform].includes(deviceClass ?? ''))
+            platforms.add(platform)
+        if (!this.built(device.id).includes(team)) {
+          for (const project of apps) projects.add(project)
+          took.push(device.id)
+        }
+        // The team took it: its sentence, if any, leaves the note.
+        if (rest !== device.message)
+          this.setStatus(device.id, 'registered', rest)
+      }
+      if (retry) {
+        // Apple was busy or unreachable: the next pass tries the team again.
+        this.joinAttempts.set(team, (this.joinAttempts.get(team) ?? 0) + 1)
+        this.joining.add(team)
+      } else this.joinAttempts.delete(team)
+      if (platforms.size > 0)
+        try {
+          await this.remake(new Map([[team, platforms]]))
+        } catch (error) {
+          // The next pass makes them again; a queued build makes its own anyway.
+          this.options.log?.(
+            `Could not make ${label}'s profiles again: ${(error as Error).message}`,
+          )
+          this.joining.add(team)
+        }
+      if (projects.size > 0) this.queueBuilds([...projects])
+      for (const id of took) this.markBuilt(id, [team])
+    }
   }
 
   private attempt(device: number): number {

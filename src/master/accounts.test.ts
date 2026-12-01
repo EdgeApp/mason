@@ -1599,6 +1599,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/apple/session/resend': 'apple.change',
       'GET /api/v2/apple/setup': 'apple.change',
       'POST /api/v2/apple/setup': 'apple.change',
+      'POST /api/v2/apple/teams/:team/connection': 'apple.change',
     }
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(
@@ -1619,6 +1620,7 @@ describe('Master sign-in, setup, people and permissions', function () {
         .replace(':fingerprint', 'no-such-node')
         .replace(':id', '424242')
         .replace(':name', 'no-such-pool')
+        .replace(':team', 'ZZZZZ99999')
     const failures: string[] = []
     for (const [route, action] of Object.entries(table)) {
       const [method, pathname] = route.split(' ') as [string, string]

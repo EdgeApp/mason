@@ -86,6 +86,10 @@ export interface AppleSigning {
   failures: Record<string, string>
   /** Teams being set up now. */
   settingUp: string[]
+  /** Teams disconnected from this master: no device is registered with them, and nothing is made at Apple. */
+  disconnected: string[]
+  /** How people know each disconnected team, signed in or not: its name and ID, or the ID alone. */
+  disconnectedLabels?: Record<string, string>
 }
 
 /** What `GET /api/v2/groups/:id` answers. */
@@ -171,6 +175,8 @@ export const asAppleSigning = asObject<AppleSigning>({
   ),
   failures: asRecord(asString),
   settingUp: asArray(asString),
+  disconnected: asArray(asString),
+  disconnectedLabels: asOptional(asObject(asString)),
 })
 
 export const asGroupDetail = asObject<GroupDetail>({

@@ -731,6 +731,268 @@ describe('Devices across nodes', function () {
     })
   })
 
+  it('U15.11 a disconnected team gets no device; connected again, the registered devices of its apps go to it', async () => {
+    const master = c.master.master!
+    const OTHER = 'KLMNO12345'
+    const otherKey = fakeConnectKey()
+    apple.teamKeys.push({ team: OTHER, key: otherKey })
+    const key = (master.settings.value('apple') as Json).teams[TEAM]
+    await master.settings.set(admin, 'apple', {
+      teams: { [TEAM]: key, [OTHER]: { ...otherKey, name: 'Other Team' } },
+    })
+    master.saveProject(admin, 'others', {
+      repository: c.repo('fixtures/others-2').url,
+      rules: [{ pattern: 'main', mode: 'automatic' }],
+      apps: [
+        {
+          bundleId: 'app.example.other2',
+          name: 'Other',
+          platforms: ['ios'],
+          apple: { team: OTHER },
+        },
+      ],
+    })
+    const asked = (udid: string): string[] =>
+      apple.calls
+        .filter(
+          (call) =>
+            call.path.startsWith('/v1/devices') &&
+            (call.path.includes(encodeURIComponent(udid)) ||
+              call.path.includes(udid) ||
+              call.body?.data?.attributes?.udid === udid),
+        )
+        .map((call) => call.team!)
+    assert.deepEqual(await master.setAppleTeamConnected(admin, OTHER, false), {
+      team: OTHER,
+      connected: false,
+    })
+    assert.deepEqual(master.appleSigning.disconnected(), [OTHER])
+    assert.equal(master.appleSigning.connect(OTHER), undefined)
+    // Settings shows it by name, signed in or not.
+    const signing = await c.api('GET', '/api/v2/apple/signing')
+    assert.deepEqual(signing.json.disconnected, [OTHER])
+    assert.deepEqual(signing.json.disconnectedLabels, {
+      [OTHER]: 'Other Team (KLMNO12345)',
+    })
+    const udidF = 'A'.repeat(39) + '6'
+    master.hosts.deliver(
+      {
+        id: 'device-disconnected-1',
+        kind: 'device',
+        payload: {
+          udid: udidF,
+          product: 'iPhone14,5',
+          model: 'iPhone 13',
+          osVersion: '26.0',
+          accountId: tester.id,
+          name: 'One team',
+        },
+      },
+      c.fingerprint('host'),
+    )
+    await master.provisioning.poke()
+    assert.deepEqual(
+      {
+        ...(db()
+          .prepare('SELECT status,message FROM devices WHERE udid=?')
+          .get(udidF) as Json),
+      },
+      { status: 'registered', message: '' },
+    )
+    assert(!asked(udidF).includes(OTHER))
+    assert(asked(udidF).includes(TEAM))
+    // A disconnected team's app ID does not sign.
+    await assert.rejects(
+      master.appleSigning.signing(master.projects.get('others'), {
+        name: 'build/ios/sign',
+        apple: { app: 'app.example.other2', distribution: 'adHoc' },
+      } as never),
+      /Other Team \(KLMNO12345\) is disconnected from this master/,
+    )
+    // Connected again, the registered device goes to the team.
+    await master.setAppleTeamConnected(admin, OTHER, true)
+    assert.deepEqual(master.appleSigning.disconnected(), [])
+    await master.provisioning.poke()
+    assert(asked(udidF).includes(OTHER))
+    assert.equal(
+      (
+        db()
+          .prepare('SELECT status FROM devices WHERE udid=?')
+          .get(udidF) as Json
+      ).status,
+      'registered',
+    )
+    assert.deepEqual(
+      db()
+        .prepare(
+          "SELECT action,target FROM audit WHERE action IN ('apple.connect','apple.disconnect') ORDER BY id",
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        { action: 'apple.disconnect', target: OTHER },
+        { action: 'apple.connect', target: OTHER },
+      ],
+    )
+    master.projects.remove(admin, 'others')
+    await master.settings.set(admin, 'apple', { teams: { [TEAM]: key } })
+  })
+
+  it('U15.12 a team that joins later: a refusal joins the note, Apple being busy is tried again, only its own sentence leaves the note, only devices it newly took queue builds, and a device no team could take is registered', async () => {
+    const master = c.master.master!
+    const LATE = 'PQRST67890'
+    const lateKey = fakeConnectKey()
+    apple.teamKeys.push({ team: LATE, key: lateKey })
+    const key = (master.settings.value('apple') as Json).teams[TEAM]
+    await master.settings.set(admin, 'apple', {
+      teams: { [TEAM]: key, [LATE]: { ...lateKey, name: 'Late Team' } },
+    })
+    const app = (platform: string): Json => ({
+      bundleId: `app.example.late.${platform}`,
+      name: 'Late',
+      platforms: [platform],
+      apple: { team: LATE },
+    })
+    master.saveProject(admin, 'late', {
+      repository: c.repo('fixtures/late').url,
+      rules: [{ pattern: 'main', mode: 'automatic' }],
+      apps: [app('ios')],
+    })
+    const queued: string[] = []
+    // Each call also runs the workflows that run when a device is registered.
+    let queueCalls = 0
+    const provisioning = master.provisioning as Json
+    const queueBuilds = provisioning.queueBuilds.bind(provisioning)
+    provisioning.queueBuilds = (projects: Array<{ slug: string }>): void => {
+      queueCalls++
+      queued.push(...projects.map((project) => project.slug))
+      queueBuilds(projects)
+    }
+    const deliver = (id: string, udid: string, product: string): unknown =>
+      master.hosts.deliver(
+        {
+          id,
+          kind: 'device',
+          payload: {
+            udid,
+            product,
+            model: 'Device',
+            osVersion: '26.0',
+            accountId: tester.id,
+            name: id,
+          },
+        },
+        c.fingerprint('host'),
+      )
+    const device = (udid: string): Json => ({
+      ...(db()
+        .prepare('SELECT status,message FROM devices WHERE udid=?')
+        .get(udid) as Json),
+    })
+    const posts = (udid: string): number =>
+      apple.calls.filter(
+        (call) =>
+          call.team === LATE &&
+          call.path === '/v1/devices' &&
+          call.method === 'POST' &&
+          call.body!.data.attributes.udid === udid,
+      ).length
+    try {
+      // A phone registered before the team joined, already refused by another.
+      const udidG = 'A'.repeat(39) + '7'
+      deliver('device-late-1', udidG, 'iPhone14,5')
+      await master.setAppleTeamConnected(admin, LATE, false)
+      await master.provisioning.poke()
+      assert.equal(device(udidG).status, 'registered')
+      // Its own registration queued the builds of the teams that took it.
+      queued.length = 0
+      const elsewhere =
+        'Not registered with Elsewhere (ZZZZZ99999), so its apps cannot install on this device: HTTP 403'
+      db()
+        .prepare('UPDATE devices SET message=? WHERE udid=?')
+        .run(elsewhere, udidG)
+      // Joining while the team refuses: the device stays registered, both teams named.
+      apple.unsignedAgreements.add(LATE)
+      await master.setAppleTeamConnected(admin, LATE, true)
+      await master.provisioning.poke()
+      assert.equal(device(udidG).status, 'registered')
+      assert.match(
+        device(udidG).message,
+        /^Not registered with Elsewhere \(ZZZZZ99999\), so its apps cannot install on this device: HTTP 403 Not registered with Late Team \(PQRST67890\), so its apps cannot install on this device: .*HTTP 403/,
+      )
+      assert.deepEqual(queued, [])
+      // Joining again once it would take it, with Apple busy at first: it is
+      // tried again, takes the phone, its sentence alone leaves the note, and
+      // its app is built for the phone.
+      apple.unsignedAgreements.delete(LATE)
+      apple.failDevices = 1
+      master.provisioning.join(LATE)
+      await master.provisioning.poke()
+      assert.equal(apple.failDevices, 0)
+      assert.equal(posts(udidG), 1)
+      assert.deepEqual(device(udidG), {
+        status: 'registered',
+        message: elsewhere,
+      })
+      assert(queued.length > 0)
+      assert(queued.every((slug) => slug === 'late'))
+      // Joining once more: every device is already the team's, so nothing is built.
+      queued.length = 0
+      await master.provisioning.join(LATE)
+      assert.deepEqual(queued, [])
+      // A new phone that one team takes while Apple is busy for the other:
+      // once both have it, both teams' apps are built for it, though the
+      // first team took it a pass earlier.
+      const udidH = 'A'.repeat(39) + '8'
+      apple.failDevices = 1
+      deliver('device-late-2', udidH, 'iPhone14,5')
+      await master.provisioning.poke()
+      await master.provisioning.poke()
+      assert.equal(apple.failDevices, 0, 'one registration failed first')
+      assert.deepEqual(device(udidH), { status: 'registered', message: '' })
+      assert.deepEqual([...new Set(queued)].sort(), ['late', 'phones'])
+      // Prepared again, it builds nothing more and runs no device workflow:
+      // both teams' builds were queued.
+      queued.length = 0
+      const calls = queueCalls
+      master.hosts.deliver(
+        {
+          id: 'device-late-3',
+          kind: 'device',
+          payload: { action: 'retry', udid: udidG, accountId: tester.id },
+        },
+        c.fingerprint('host'),
+      )
+      await master.provisioning.poke()
+      assert.equal(device(udidG).status, 'registered')
+      assert.deepEqual(queued, [])
+      assert.equal(queueCalls, calls)
+      // An Apple TV no connected team could take shows the error, and is
+      // registered once the team that signs its app is connected again.
+      master.saveProject(admin, 'late', {
+        repository: c.repo('fixtures/late').url,
+        rules: [{ pattern: 'main', mode: 'automatic' }],
+        apps: [app('ios'), app('tvos')],
+      })
+      await master.setAppleTeamConnected(admin, LATE, false)
+      const udidTv = 'B'.repeat(39) + '1'
+      deliver('device-late-tv', udidTv, 'AppleTV11,1')
+      await master.provisioning.poke()
+      assert.equal(device(udidTv).status, 'error')
+      assert.match(device(udidTv).message, /^No Apple team with an App Store/)
+      await master.setAppleTeamConnected(admin, LATE, true)
+      await master.provisioning.poke()
+      assert.deepEqual(device(udidTv), { status: 'registered', message: '' })
+      assert.equal(posts(udidTv), 1)
+    } finally {
+      provisioning.queueBuilds = queueBuilds
+      apple.unsignedAgreements.clear()
+      apple.failDevices = 0
+      master.projects.remove(admin, 'late')
+      await master.settings.set(admin, 'apple', { teams: { [TEAM]: key } })
+    }
+  })
+
   it('U15.4/U15.1 prepare-for-device on the host makes a job pinned to the build’s branch and commit; renames and removals go to the master', async () => {
     const master = c.master.master!
     const appId = Number(

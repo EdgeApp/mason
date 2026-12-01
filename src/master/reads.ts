@@ -231,6 +231,7 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
             error: (error as Error).message,
           }),
         )
+  const disconnected = master.appleSigning.disconnected()
   return {
     signedIn: apple.state === 'signedIn',
     needsCode: apple.state === 'needsCode',
@@ -239,6 +240,17 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
     ...(setup == null ? {} : { setup }),
     failures: master.appleSigning.setupFailures(),
     settingUp: master.appleTeamsInSetup(),
+    disconnected,
+    ...(disconnected.length === 0
+      ? {}
+      : {
+          disconnectedLabels: Object.fromEntries(
+            disconnected.map((team) => [
+              team,
+              master.appleSigning.teamLabel(team),
+            ]),
+          ),
+        }),
   }
 }
 
