@@ -8,7 +8,7 @@ import type { MethodTable, Stream } from '../link/link.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
-import { testDevicesAuthMethods } from './testDevicesAuth.js'
+import { WorkerAuth } from './workerAuth.js'
 import { MasterAuth } from './auth.js'
 import { Forwarder } from './forward.js'
 import { People } from './people.js'
@@ -272,6 +272,8 @@ export class Master {
   readonly nodeStates: NodeStates
   readonly changes: Changes
   readonly hosts: HostLinks
+  /** The workers' key replicas: `worker.sync`, and pushes on change. */
+  readonly workerAuth: WorkerAuth
   readonly pools: Pools
   readonly cloudAccounts: CloudAccounts
   readonly cloudHosts: CloudHosts
@@ -332,7 +334,7 @@ export class Master {
                   this.scheduler.methods(),
                   this.nodeStates.methods(),
                 ),
-                testDevicesAuthMethods(this.keys),
+                this.workerAuth.methods(),
               )
             : this.hosts.methods(),
           options.methods?.(role) ?? {},
@@ -653,6 +655,18 @@ export class Master {
         return undefined
       }
     })
+    this.workerAuth = new WorkerAuth({
+      master: this.database,
+      registry: this.registry,
+      changes: this.changes,
+      log: (line): void => (this.options.log ?? console.log)(line),
+      ...(this.options.syncPageBytes == null
+        ? {}
+        : { syncPageBytes: this.options.syncPageBytes }),
+      ...(this.options.pageHoldMs == null
+        ? {}
+        : { pageHoldMs: this.options.pageHoldMs }),
+    })
     this.hosts = new HostLinks({
       master: this.database,
       log: (line): void => (this.options.log ?? console.log)(line),
@@ -907,6 +921,7 @@ export class Master {
     this.retention.start()
     this.updates.start()
     this.hosts.start()
+    this.workerAuth.start()
     this.pools.start()
     this.cloudHosts.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.
@@ -1177,6 +1192,7 @@ export class Master {
     this.retention.stop()
     this.updates.stop()
     this.hosts.stop()
+    this.workerAuth.stop()
     clearInterval(this.expiry)
     await this.pools.stop()
     await this.cloudHosts.stop()

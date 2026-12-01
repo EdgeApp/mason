@@ -137,7 +137,8 @@ const usage = `Usage:
   masond host import --distribution <db> [--storage <dir>] [--data <dir>]
   masond helper --user <name>             the privileged helper, run as root by its service
 Options: --data <dir> --port <n> --link-port <n> --listen <address> --link-listen <address>
-  --web-cert <file> --web-key <file> --web-plain --new-key --test-endpoints --slots <n>
+  --web-cert <file> --web-key <file> --web-plain --web-origin <https origin> (a worker)
+  --new-key --test-endpoints --slots <n>
   --install [--user <name>] --uninstall
 Every other command (keys, projects, runs, nodes, cluster check, backup, …) is run by mason.`
 
