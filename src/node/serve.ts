@@ -428,6 +428,7 @@ export async function startNode(
               role: 'master',
               testEndpoints,
               engine: engineStatus,
+              testDevices: (): EngineSupervisor | undefined => engine,
               ...(options.webVersion == null
                 ? {}
                 : { version: options.webVersion }),
@@ -461,6 +462,7 @@ export async function startNode(
               role: 'host',
               testEndpoints,
               engine: engineStatus,
+              testDevices: (): EngineSupervisor | undefined => engine,
               ...(options.webVersion == null
                 ? {}
                 : { version: options.webVersion }),

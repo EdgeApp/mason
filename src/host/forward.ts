@@ -1,10 +1,10 @@
-import { timingSafeEqual } from 'node:crypto'
 import express, {
   type ErrorRequestHandler,
   Router,
   type Request,
   type Response,
 } from 'express'
+import { sameSecret } from '../auth/accounts.js'
 import { sessionContext } from '../auth/routes.js'
 import type { Stream } from '../link/link.js'
 import {
@@ -19,8 +19,26 @@ import {
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 
-const same = (a: string, b: string): boolean =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+/**
+ * A host session's proof for a request that changes something: an `Origin`
+ * on the host's own `Host`, and `proof` equal to the session's CSRF token.
+ * `sameSecret` compares digests, so a proof of any length or encoding is
+ * simply wrong, never an error.
+ */
+export function sessionRequestProven(
+  req: Request,
+  csrf: string,
+  proof: unknown,
+): boolean {
+  const origin = req.get('origin')
+  let sameOrigin = false
+  try {
+    sameOrigin = origin != null && new URL(origin).host === req.get('host')
+  } catch {
+    sameOrigin = false
+  }
+  return sameOrigin && typeof proof === 'string' && sameSecret(proof, csrf)
+}
 
 /**
  * Reads the forwarded response: a JSON header line, then the body. With
@@ -143,7 +161,6 @@ export function forwardRoutes(host: HostRuntime): Router {
           if (account != null) {
             // A read needs no request proof.
           } else {
-            const origin = req.get('origin')
             const proof =
               req.get('x-mason-csrf') ??
               ((): unknown => {
@@ -157,18 +174,7 @@ export function forwardRoutes(host: HostRuntime): Router {
                   return undefined
                 }
               })()
-            let sameOrigin = false
-            try {
-              sameOrigin =
-                origin != null && new URL(origin).host === req.get('host')
-            } catch {
-              sameOrigin = false
-            }
-            if (
-              !sameOrigin ||
-              typeof proof !== 'string' ||
-              !same(proof, context.session.csrf)
-            ) {
+            if (!sessionRequestProven(req, context.session.csrf, proof)) {
               res.status(403).json({ error: 'Invalid request proof' })
               return
             }
