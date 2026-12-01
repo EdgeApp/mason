@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -175,6 +176,12 @@ func (s *served) waitExit(t *testing.T, within time.Duration) int {
 
 func (e *serveE2E) call(sock, method, path, principal string, body any) (int, map[string]any) {
 	e.t.Helper()
+	return e.callLease(sock, method, path, principal, "", body)
+}
+
+// callLease is call with the lease header, when lease is not "".
+func (e *serveE2E) callLease(sock, method, path, principal, lease string, body any) (int, map[string]any) {
+	e.t.Helper()
 	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 	}}}
@@ -186,6 +193,9 @@ func (e *serveE2E) call(sock, method, path, principal string, body any) (int, ma
 	req, _ := http.NewRequest(method, "http://engine"+path, rd)
 	if principal != "" {
 		req.Header.Set(daemon.HeaderPrincipal, principal)
+	}
+	if lease != "" {
+		req.Header.Set(daemon.HeaderLease, lease)
 	}
 	res, err := c.Do(req)
 	if err != nil {
@@ -292,6 +302,7 @@ func TestE2E_MasonEngineServe(t *testing.T) {
 	if code, _ := e.call(e.frontSocket(), "GET", "/v1/devices", "", nil); code != 401 {
 		t.Fatalf("front without a principal: %d", code)
 	}
+	e.principals(now)
 
 	// --home holds the journal, the run record and the cache.
 	if code, body := e.call(e.adminSocket(), "POST", "/v1/leases", "", map[string]any{"device": "mock-1", "holder": "e2e"}); code != 200 {
@@ -338,5 +349,56 @@ func TestE2E_MasonEngineServe(t *testing.T) {
 	_ = s.cmd.Process.Signal(syscall.SIGTERM)
 	if code := s.waitExit(t, 15*time.Second); code != 0 {
 		t.Fatalf("SIGTERM: exit %d", code)
+	}
+}
+
+// principals checks the built engine's front socket with signed callers:
+// a header without perms is refused, the principal holds its lease with
+// its holder text as the label, another principal cannot use it, and
+// runShell needs testDevices.shell.
+func (e *serveE2E) principals(now int64) {
+	t := e.t
+	t.Helper()
+	sign := func(sub string, perms ...string) string {
+		return SignPrincipal(e.key, daemon.Principal{Sub: sub, Role: "admin", Perms: perms, Node: "scratch", IssuedAt: now, Expires: now + 60})
+	}
+	bare := signPayload(e.key, []byte(fmt.Sprintf(`{"sub":"key:1","role":"developer","node":"scratch","iat":%d,"exp":%d}`, now, now+60)))
+	if code, body := e.call(e.frontSocket(), "GET", "/v1/devices", bare, nil); code != 401 || !strings.Contains(fmt.Sprint(body), "invalid X-Mason-Principal: principal has no perms") {
+		t.Fatalf("front without perms: %d %v", code, body)
+	}
+	use, shell := sign("key:1", "testDevices.read", "testDevices.lease"), sign("key:1", "testDevices.read", "testDevices.lease", "testDevices.shell")
+	other, manager := sign("key:2", "testDevices.read", "testDevices.lease"), sign("key:3", "testDevices.read", "testDevices.manage")
+	code, body := e.call(e.frontSocket(), "POST", "/v1/leases", use, map[string]any{"device": "mock-2", "holder": "e2e front", "attach": map[string]any{"platform": "mock"}})
+	lease, _ := body["lease"].(map[string]any)
+	if code != 200 || lease["holder"] != "key:1" || lease["label"] != "e2e front" {
+		t.Fatalf("front lease: %d %v", code, body)
+	}
+	id, _ := lease["id"].(string)
+	run := func(principal string) (int, map[string]any) {
+		return e.callLease(e.frontSocket(), "POST", "/v1/devices/mock-2/commands/runShell", principal, id, map[string]any{"command": "echo p4", "output": "x"})
+	}
+	if code, body := run(use); code != 403 {
+		t.Fatalf("runShell without testDevices.shell: %d %v", code, body)
+	}
+	if code, body := run(shell); code != 200 || !strings.Contains(fmt.Sprint(body), "p4") {
+		t.Fatalf("runShell with testDevices.shell: %d %v", code, body)
+	}
+	// The message names the hub's own id; its details the id the client holds.
+	local, _, _ := strings.Cut(id, "@")
+	held := "lease " + local + " is held by key:1"
+	for _, c := range []struct{ method, path, principal string }{
+		{"GET", "/v1/devices/mock-2/screenshot", other},
+		{"POST", "/v1/leases/" + id + "/renew", other},
+		{"DELETE", "/v1/leases/" + id, other},
+		{"POST", "/v1/leases/" + id + "/renew", manager},
+	} {
+		code, body := e.callLease(e.frontSocket(), c.method, c.path, c.principal, id, map[string]any{})
+		details, _ := body["error"].(map[string]any)["details"].(map[string]any)
+		if code != 403 || !strings.Contains(fmt.Sprint(body), held) || details["lease"] != id || details["holder"] != "key:1" {
+			t.Fatalf("%s %s: %d %v", c.method, c.path, code, body)
+		}
+	}
+	if code, body := e.call(e.frontSocket(), "DELETE", "/v1/leases/"+id, manager, nil); code != 200 {
+		t.Fatalf("manager release: %d %v", code, body)
 	}
 }

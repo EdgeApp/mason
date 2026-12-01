@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -40,11 +42,38 @@ type Principal struct {
 	Sub string `json:"sub"`
 	// Role is tester, developer, manager or admin.
 	Role string `json:"role"`
+	// Perms are the caller's test-device permissions (PermTestDevices*),
+	// in Mason's order: what its role, its key's permission list and its
+	// creator's role all allow. Never nil once verified.
+	Perms []string `json:"perms"`
 	// Node is the node the principal was signed for.
 	Node string `json:"node"`
 	// IssuedAt and Expires are Unix seconds.
 	IssuedAt int64 `json:"iat"`
 	Expires  int64 `json:"exp"`
+}
+
+// The test-device permissions a principal may carry. Only shell and
+// manage change what the engine does: read and lease are masond's gate.
+const (
+	PermTestDevicesRead   = "testDevices.read"
+	PermTestDevicesLease  = "testDevices.lease"
+	PermTestDevicesManage = "testDevices.manage"
+	PermTestDevicesCloud  = "testDevices.cloud"
+	PermTestDevicesShell  = "testDevices.shell"
+)
+
+// TestDevicePerms are the names a principal's perms may hold, in Mason's
+// order.
+var TestDevicePerms = []string{PermTestDevicesRead, PermTestDevicesLease, PermTestDevicesManage, PermTestDevicesCloud, PermTestDevicesShell}
+
+// Has reports whether the principal holds the permission name.
+func (p *Principal) Has(name string) bool { return p != nil && slices.Contains(p.Perms, name) }
+
+// PrincipalHolder reports whether a lease's holder names a principal
+// (account:<id> or key:<id>), as a front-socket caller's leases do.
+func PrincipalHolder(holder string) bool {
+	return strings.HasPrefix(holder, "account:") || strings.HasPrefix(holder, "key:")
 }
 
 // PrincipalVerifier checks a front-socket request's X-Mason-Principal
@@ -64,7 +93,11 @@ func (s *Server) FrontHandler() http.Handler { return s.listenerHandler(listenFr
 
 // frontAuth verifies every request on the front socket before anything
 // else answers it, the mesh's router included: a request without a valid
-// principal gets 401 and goes no further.
+// principal gets 401 and goes no further. A verified request's
+// X-Maestro-Request-Id becomes <sub>/<id>, so the outcome cache, the
+// durable acquisition replays and selector attempts are each principal's
+// own: another principal's id is a new request, never a replay of a lease
+// it does not hold.
 func (s *Server) frontAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get(HeaderPrincipal)
@@ -86,6 +119,9 @@ func (s *Server) frontAuth(next http.Handler) http.Handler {
 			writeErrorStatus(w, http.StatusUnauthorized, Errorf(CodeUsage, "%s", reason))
 			return
 		}
+		if id := r.Header.Get(HeaderRequestID); id != "" {
+			r.Header.Set(HeaderRequestID, p.Sub+"/"+id)
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	})
 }
@@ -106,10 +142,11 @@ func stripPrincipal(next http.Handler) http.Handler {
 	})
 }
 
-// frontCaller is the caller a verified principal makes: remote, with no
-// shell, named by its subject.
+// frontCaller is the caller a verified principal makes: remote, named by
+// its subject, with a shell only when it holds testDevices.shell (Mason's
+// engine has no --allow-remote-shell).
 func frontCaller(p *Principal, clientOutputs bool) Caller {
-	return Caller{Remote: true, Addr: "principal " + p.Sub, Principal: p, ClientOutputs: clientOutputs}
+	return Caller{Remote: true, AllowShell: p.Has(PermTestDevicesShell), Addr: "principal " + p.Sub, Principal: p, ClientOutputs: clientOutputs}
 }
 
 // listenUnixSocket listens on path with mode 0600, after removing a stale

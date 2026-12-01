@@ -71,7 +71,7 @@ func (f *OfflineConfig) row(id string, entry netshape.Device) daemon.HubConfigDe
 	for _, r := range f.state.Leases {
 		matches, _ := f.matchesGrant(r, id, d, r.Device == id || r.Device == d.ID)
 		if f.unfinished(r) && matches {
-			window := daemon.DeviceLease{Holder: r.Holder, Description: r.Description, StartsAt: r.StartsAt, ExpiresAt: r.ExpiresAt}
+			window := daemon.DeviceLease{Holder: r.Holder, Label: r.Label, Description: r.Description, StartsAt: r.StartsAt, ExpiresAt: r.ExpiresAt}
 			if r.State == daemon.LeaseActive {
 				row.Lease = &window
 			} else {
