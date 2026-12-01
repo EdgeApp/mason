@@ -674,18 +674,25 @@ func TestRemote_FailedReleaseIsRetried(t *testing.T) {
 	if entries, _ := ReadLedger(); len(entries) != 1 {
 		t.Fatalf("the ledger dropped a session still running: %+v", entries)
 	}
-	waitUntil(t, 5*time.Second, "the retried release", func() bool {
-		entries, _ := ReadLedger()
-		return len(entries) == 0 && len(e.f.ReleasedRefs()) == 1
-	})
-	var retried bool
-	for len(events) > 0 {
-		if ev := <-events; ev.Type == "device.released" && ev.Message == "retried" && ev.DeviceMinutes != nil {
-			retried = true
+	// The retry removes the ledger entry, then publishes the event: wait for
+	// the event, then the ledger is already empty.
+	waitUntil(t, 5*time.Second, "the device.released event for the retry", func() bool {
+		for {
+			select {
+			case ev := <-events:
+				if ev.Type == "device.released" && ev.Message == "retried" && ev.DeviceMinutes != nil {
+					return true
+				}
+			default:
+				return false
+			}
 		}
+	})
+	if entries, _ := ReadLedger(); len(entries) != 0 {
+		t.Fatalf("the ledger kept a released session: %+v", entries)
 	}
-	if !retried {
-		t.Fatal("no device.released for the retry")
+	if refs := e.f.ReleasedRefs(); len(refs) != 1 {
+		t.Fatalf("released refs: %v", refs)
 	}
 }
 
