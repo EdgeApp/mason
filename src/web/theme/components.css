@@ -495,6 +495,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-formsheet__head h2 { flex: 1; }
 .m-formsheet__body { padding: var(--m-space-6); overflow-y: auto; display: flex; flex-direction: column; gap: var(--m-space-5); }
 .m-formsheet__foot { display: flex; justify-content: flex-end; gap: var(--m-space-3); padding: var(--m-space-4) var(--m-space-6); border-top: 1px solid var(--m-border-subtle); }
+/* A footer's lead action (a red Remove) sits apart on the left; Cancel and Save stay on the right. */
+.m-formsheet__lead { margin-inline-end: auto; }
 @media (max-width: 46.49em) {
   .m-scrim { place-items: end stretch; padding: 0; }
   .m-formsheet { width: 100%; max-height: 92dvh; border-radius: var(--m-radius-sheet) var(--m-radius-sheet) 0 0; border-bottom: 0; }
