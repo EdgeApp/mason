@@ -4,6 +4,7 @@ import { branchKey as serverBranchKey, platform } from '../catalog/platform.js'
 import {
   branchKey,
   choosePlatform,
+  deviceRetryable,
   deviceStateLabel,
   devicesPending,
   groupBuilds,
@@ -73,5 +74,16 @@ describe('The catalog rules the server and the web app share', () => {
     assert.equal(devicesPending([{ status: 'registered', message: '' }]), true)
     assert.equal(devicesPending([{ status: 'processing', message: 'x' }]), true)
     assert.equal(devicesPending([{ status: 'error', message: '' }]), false)
+    // Preparing again helps a device every team refused, or one a team's note names.
+    assert(deviceRetryable({ status: 'error', message: '' }))
+    assert(
+      deviceRetryable({
+        status: 'registered',
+        message: 'Not registered with Team (ABCDE12345), so…',
+      }),
+    )
+    assert(!deviceRetryable({ status: 'registered', message: 'ok' }))
+    assert(!deviceRetryable({ status: 'registered', message: '' }))
+    assert(!deviceRetryable({ status: 'processing', message: '' }))
   })
 })

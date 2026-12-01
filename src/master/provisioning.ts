@@ -6,6 +6,7 @@ import {
   type ApplePlatform,
 } from '../apple/profiles.js'
 import type { AppleService } from '../apple/service.js'
+import { TEAM_REFUSED_NOTE } from '../shared/catalog.js'
 import type { MasterDatabase } from './database.js'
 import type { Jobs, JobView } from './jobs.js'
 import type { Project, Projects } from './projects.js'
@@ -19,15 +20,16 @@ export const MAX_DEVICE_BRANCHES = 20
 /**
  * Devices and "Prepare for this device" requests the host sent through its
  * outbox, handled on the master with its App Store Connect client: each new
- * device is registered with Apple in every team that signs an app for its
- * device class (an iPhone: an iOS app), the development and ad hoc profiles
- * Mason holds for those teams are made again with the full list of enabled
- * devices (the replacement before the old profile is deleted), and builds
- * of the automatic branches of each project with an app for the device's
- * class, whose build runs when a device is registered, are queued so they
- * can install on it. A prepare request becomes
- * a job pinned to the build's branch and commit. No Apple credential leaves
- * the master.
+ * device is registered with Apple in every connected team that signs an app
+ * for its device class (an iPhone: an iOS app), each team on its own, so a
+ * team that refuses it is named in the device's note and the others keep
+ * it; the development and ad hoc profiles Mason holds for the teams that
+ * took it are made again with the full list of enabled devices (the
+ * replacement before the old profile is deleted), and builds of the
+ * automatic branches of each project with an app for the device's class,
+ * whose build runs when a device is registered, are queued so they can
+ * install on it. A prepare request becomes a job pinned to the build's
+ * branch and commit. No Apple credential leaves the master.
  */
 export class Provisioning {
   private running: Promise<void> | undefined
@@ -128,7 +130,21 @@ export class Provisioning {
       [...new Set(entries.flatMap((entry) => entry.teams))].filter(
         (team) => this.options.apple.connect(team) != null,
       )
-    const registered: Array<{ id: number; projects: Project[] }> = []
+    const registered: Array<{
+      id: number
+      projects: Project[]
+      message: string
+    }> = []
+    const reason = (error: unknown): string =>
+      error instanceof AppleApiError && error.status === 409
+        ? `Apple refused the device: ${error.message}`
+        : (error as Error).message
+    const label = (team: string): string => this.options.apple.teamLabel(team)
+    // A refusal is final; anything else is tried again, at most three times.
+    const final = ({ error }: { error: unknown }): boolean =>
+      error instanceof AppleApiError &&
+      error.status < 500 &&
+      error.status !== 429
     // Each team a device went to, with the platforms whose profiles carry it.
     const changed = new Map<string, Set<ApplePlatform>>()
     for (const device of pending) {
@@ -144,38 +160,52 @@ export class Provisioning {
         continue
       }
       this.setStatus(device.id, 'processing')
-      try {
-        for (const team of teams) await this.register(team, device)
-        registered.push({
-          id: device.id,
-          projects: projects.map((entry) => entry.project),
-        })
-        for (const team of teams) {
-          const platforms = changed.get(team) ?? new Set<ApplePlatform>()
-          for (const platform of applePlatforms)
-            if (deviceClasses[platform].includes(deviceClass ?? ''))
-              platforms.add(platform)
-          changed.set(team, platforms)
+      // Each team on its own: one that refuses the device leaves the others
+      // registered, and the device's note names it.
+      const joined: string[] = []
+      const failed: Array<{ team: string; error: unknown }> = []
+      for (const team of teams)
+        try {
+          await this.register(team, device)
+          joined.push(team)
+        } catch (error) {
+          failed.push({ team, error })
         }
-        this.db
-          .prepare('DELETE FROM apple_cache WHERE key=?')
-          .run(`attempts:${device.id}`)
-      } catch (error) {
+      const describe = ({ team, error }: (typeof failed)[number]): string =>
+        teams.length > 1 ? `${label(team)}: ${reason(error)}` : reason(error)
+      if (failed.length > 0) {
         const attempts = this.attempt(device.id)
-        const message =
-          error instanceof AppleApiError && error.status === 409
-            ? `Apple refused the device: ${error.message}`
-            : (error as Error).message
-        // A refusal is final; anything else is tried again, at most three times.
-        if (
-          (error instanceof AppleApiError &&
-            error.status < 500 &&
-            error.status !== 429) ||
-          attempts >= ATTEMPTS
-        )
-          this.setStatus(device.id, 'error', message.slice(0, 500))
-        else this.setStatus(device.id, 'pending', message.slice(0, 500))
+        const message = failed.map(describe).join(' ').slice(0, 500)
+        if (!failed.every(final) && attempts < ATTEMPTS) {
+          this.setStatus(device.id, 'pending', message)
+          continue
+        }
+        if (joined.length === 0) {
+          this.setStatus(device.id, 'error', message)
+          continue
+        }
       }
+      registered.push({
+        id: device.id,
+        projects: projects.map((entry) => entry.project),
+        message: failed
+          .map(
+            ({ team, error }) =>
+              `${TEAM_REFUSED_NOTE}${label(team)}, so its apps cannot install on this device: ${reason(error)}`,
+          )
+          .join(' ')
+          .slice(0, 500),
+      })
+      for (const team of joined) {
+        const platforms = changed.get(team) ?? new Set<ApplePlatform>()
+        for (const platform of applePlatforms)
+          if (deviceClasses[platform].includes(deviceClass ?? ''))
+            platforms.add(platform)
+        changed.set(team, platforms)
+      }
+      this.db
+        .prepare('DELETE FROM apple_cache WHERE key=?')
+        .run(`attempts:${device.id}`)
     }
     if (registered.length === 0) return
     // The profiles that list devices are made again, each with every enabled device.
@@ -206,7 +236,8 @@ export class Provisioning {
               )
             })
       }
-    for (const { id } of registered) this.setStatus(id, 'registered')
+    for (const { id, message } of registered)
+      this.setStatus(id, 'registered', message)
     this.queueBuilds([
       ...new Set(registered.flatMap((entry) => entry.projects)),
     ])

@@ -628,6 +628,109 @@ describe('Devices across nodes', function () {
     master.projects.remove(admin, 'tvs')
   })
 
+  it('U15.10 a team that refuses a device leaves it registered with the others, named in its note, and preparing it again reaches that team once it takes it', async () => {
+    const master = c.master.master!
+    const OTHER = 'FGHIJ67890'
+    const otherKey = fakeConnectKey()
+    apple.teamKeys.push({ team: OTHER, key: otherKey })
+    apple.unsignedAgreements.add(OTHER)
+    const key = (master.settings.value('apple') as Json).teams[TEAM]
+    await master.settings.set(admin, 'apple', {
+      teams: {
+        [TEAM]: key,
+        [OTHER]: { ...otherKey, name: 'Other Team' },
+      },
+    })
+    master.saveProject(admin, 'others', {
+      repository: c.repo('fixtures/others').url,
+      rules: [{ pattern: 'main', mode: 'automatic' }],
+      apps: [
+        {
+          bundleId: 'app.example.other',
+          name: 'Other',
+          platforms: ['ios'],
+          apple: { team: OTHER },
+        },
+      ],
+    })
+    const udidD = 'A'.repeat(39) + '4'
+    const device = (): Json =>
+      db().prepare('SELECT status,message FROM devices WHERE udid=?').get(udidD)
+    const posted = (): number =>
+      apple.calls.filter(
+        (call) =>
+          call.path === '/v1/devices' &&
+          call.method === 'POST' &&
+          call.body!.data.attributes.udid === udidD,
+      ).length
+    master.hosts.deliver(
+      {
+        id: 'device-teams-1',
+        kind: 'device',
+        payload: {
+          udid: udidD,
+          product: 'iPhone14,5',
+          model: 'iPhone 13',
+          osVersion: '26.0',
+          accountId: tester.id,
+          name: 'Two teams',
+        },
+      },
+      c.fingerprint('host'),
+    )
+    await master.provisioning.poke()
+    // A refusal is final: one pass registers it with the team that took it.
+    assert.equal(device().status, 'registered')
+    assert.match(
+      device().message,
+      /^Not registered with Other Team \(FGHIJ67890\), so its apps cannot install on this device: .*HTTP 403: A required agreement is missing or has expired/,
+    )
+    assert.equal(posted(), 1)
+    // Once the team's agreement is signed, preparing the device again registers it there too.
+    apple.unsignedAgreements.delete(OTHER)
+    master.hosts.deliver(
+      {
+        id: 'device-teams-2',
+        kind: 'device',
+        payload: { action: 'retry', udid: udidD, accountId: tester.id },
+      },
+      c.fingerprint('host'),
+    )
+    await master.provisioning.poke()
+    assert.deepEqual({ ...device() }, { status: 'registered', message: '' })
+    // With every team refusing it, the device shows the error, each team named.
+    const udidE = 'A'.repeat(39) + '5'
+    apple.unsignedAgreements.add(TEAM)
+    apple.unsignedAgreements.add(OTHER)
+    master.hosts.deliver(
+      {
+        id: 'device-teams-3',
+        kind: 'device',
+        payload: {
+          udid: udidE,
+          product: 'iPhone14,5',
+          model: 'iPhone 13',
+          osVersion: '26.0',
+          accountId: tester.id,
+          name: 'No team',
+        },
+      },
+      c.fingerprint('host'),
+    )
+    await master.provisioning.poke()
+    const refused = db()
+      .prepare('SELECT status,message FROM devices WHERE udid=?')
+      .get(udidE) as Json
+    assert.equal(refused.status, 'error')
+    assert.match(refused.message, new RegExp(`^${TEAM}: .*HTTP 403`))
+    assert.match(refused.message, /Other Team \(FGHIJ67890\): .*HTTP 403/)
+    apple.unsignedAgreements.clear()
+    master.projects.remove(admin, 'others')
+    await master.settings.set(admin, 'apple', {
+      teams: { [TEAM]: key },
+    })
+  })
+
   it('U15.4/U15.1 prepare-for-device on the host makes a job pinned to the build’s branch and commit; renames and removals go to the master', async () => {
     const master = c.master.master!
     const appId = Number(

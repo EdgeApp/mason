@@ -12,6 +12,7 @@ import {
   type MethodTable,
   type Stream,
 } from '../link/link.js'
+import { TEAM_REFUSED_NOTE } from '../shared/catalog.js'
 import {
   SYNC_PAGE_BYTES,
   syncPages,
@@ -410,8 +411,8 @@ export class HostLinks {
         ).run(text('name', 120), account, row.id)
       else if (action === 'retry')
         db.prepare(
-          "UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND status='error'",
-        ).run(now, row.id)
+          "UPDATE devices SET status='pending',message='',updated_at=? WHERE id=? AND (status='error' OR (status='registered' AND substr(message,1,?)=?))",
+        ).run(now, row.id, TEAM_REFUSED_NOTE.length, TEAM_REFUSED_NOTE)
       else if (action === 'remove')
         db.prepare(
           'DELETE FROM account_devices WHERE account_id=? AND device_id=?',
