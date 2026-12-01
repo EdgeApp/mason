@@ -12,12 +12,14 @@ import {
   asValue,
   type Cleaner,
 } from 'cleaners'
-import { asRoleName } from './session.js'
-import type { Role } from '../permissions.js'
+import { asPermissionName, asRoleName } from './session.js'
+import type { Permission, PermissionArea, Role } from '../permissions.js'
 import { asRecord } from './runs.js'
 
 /** `GET|POST /api/v2/keys`: the keys, and a new one. */
 export const KEYS_PATH = '/api/v2/keys'
+/** `GET /api/v2/keys/permissions`: what each role's key may be given, and the form's areas. */
+export const KEY_PERMISSIONS_PATH = '/api/v2/keys/permissions'
 /** `DELETE /api/v2/keys/:id`: revokes a key. */
 export const keyPath = (id: string): string =>
   `${KEYS_PATH}/${encodeURIComponent(id)}`
@@ -39,6 +41,7 @@ export type SettingsArea =
   | 'signIn'
   | 'nodeTypes'
   | 'cloud'
+  | 'cluster'
 /** `GET|PUT /api/v2/settings/:area`. */
 export const settingsPath = (area: SettingsArea): string =>
   `/api/v2/settings/${area}`
@@ -100,7 +103,18 @@ export interface ApiKey {
   revoked: boolean
   /** `builder` for an imported builder key, whose token has no id in it. */
   format: 'v1' | 'builder'
+  /** The key's permission list, when it has one: it narrows the role. */
+  permissions?: Permission[]
   token?: string
+}
+
+/**
+ * What `GET /api/v2/keys/permissions` answers: each role's permissions, cut
+ * to the caller's own, and the key form's groups of them.
+ */
+export interface KeyPermissions {
+  roles: Record<Role, Permission[]>
+  areas: PermissionArea[]
 }
 
 /** The Apple ID session, as the session routes answer it. */
@@ -132,6 +146,11 @@ export interface HostSetting {
   origin?: string
   workerOrigin?: string
   offlineGraceHours?: number
+}
+
+/** The `cluster` area: how long nodes act on their copies without the master. */
+export interface ClusterSetting {
+  offlineGraceHours: number
 }
 
 /** The `master` area: the master's own public origin. */
@@ -236,6 +255,7 @@ export interface StorageRemoved {
 }
 
 const asStrings = asArray(asString)
+const asPermissions = asArray(asPermissionName)
 
 export const asApiKey = asObject<ApiKey>({
   id: asString,
@@ -247,9 +267,26 @@ export const asApiKey = asObject<ApiKey>({
   expiresAt: asOptional(asNumber),
   revoked: asBoolean,
   format: asOptional(asValue('v1', 'builder'), 'v1'),
+  permissions: asOptional(asPermissions),
   token: asOptional(asString),
 })
 export const asApiKeys = asArray(asApiKey)
+
+export const asKeyPermissions = asObject<KeyPermissions>({
+  roles: asObject({
+    tester: asPermissions,
+    developer: asPermissions,
+    manager: asPermissions,
+    admin: asPermissions,
+  }),
+  areas: asArray(
+    asObject({ area: asString, label: asString, names: asStrings }),
+  ),
+})
+
+export const asClusterSetting = asObject<ClusterSetting>({
+  offlineGraceHours: asOptional(asNumber, 72),
+})
 
 export const asAppleSession = asObject<AppleSession>({
   appleId: asOptional(asString),

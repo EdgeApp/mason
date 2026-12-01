@@ -25,6 +25,13 @@ export interface SettingsArea {
   redact?(value: SettingValue): SettingValue
   /** A permission changing it needs besides `settings.change`. */
   permission?: Action
+  /** What the area reads as before anything is stored. */
+  defaults?: SettingValue
+  /**
+   * Other published areas whose projection to the host reads this one: a
+   * write records a change for each of them too.
+   */
+  publishes?: string[]
   /**
    * Checked again in the write's transaction, against the value stored
    * then: what `validate` checked may have changed while it was awaited.
@@ -60,12 +67,17 @@ export class Settings {
     return area
   }
 
-  /** The stored value, for code on the master that uses it. */
+  /**
+   * The stored value, for code on the master that uses it; with none
+   * stored, the area's defaults.
+   */
   value(name: string): SettingValue | undefined {
     const row = this.master.db
       .prepare('SELECT value FROM settings WHERE area=?')
       .get(name) as { value: string } | undefined
-    return row == null ? undefined : (JSON.parse(row.value) as SettingValue)
+    if (row != null) return JSON.parse(row.value) as SettingValue
+    const defaults = this.areas.get(name)?.defaults
+    return defaults == null ? undefined : { ...defaults }
   }
 
   /** What an administrator sees: secret fields as `{ set: true }`. */
@@ -99,9 +111,11 @@ export class Settings {
         )
         .run(name, JSON.stringify(value), this.master.now(), actor.label)
       this.master.audit(actor, 'settings.set', name)
-      // Areas the host holds reach it through the change log.
-      if ((publishedSettings as readonly string[]).includes(name))
-        this.master.change('setting', name)
+      // Areas the host holds reach it through the change log, and so do
+      // the published areas whose projection reads this one.
+      for (const published of [name, ...(area.publishes ?? [])])
+        if ((publishedSettings as readonly string[]).includes(published))
+          this.master.change('setting', published)
     })
     area.changed?.(value)
     return this.get(actor, name)

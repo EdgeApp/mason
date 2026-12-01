@@ -7,7 +7,7 @@
     "host.json"
   ],
   "files": {
-    "host.json": "{\"origin\":\"https://127.0.0.1:19202\",\"offlineGraceHours\":72}"
+    "host.json": "{\"origin\":\"https://127.0.0.1:19202\"}"
   },
   "control": {
     "request": {
@@ -15,14 +15,12 @@
       "args": {
         "area": "host",
         "value": {
-          "origin": "https://127.0.0.1:19202",
-          "offlineGraceHours": 72
+          "origin": "https://127.0.0.1:19202"
         }
       }
     },
     "result": {
-      "origin": "https://127.0.0.1:19202",
-      "offlineGraceHours": 72
+      "origin": "https://127.0.0.1:19202"
     }
   },
   "api": [
@@ -30,13 +28,11 @@
       "method": "PUT",
       "path": "/api/v2/settings/host",
       "body": {
-        "origin": "https://127.0.0.1:19202",
-        "offlineGraceHours": 72
+        "origin": "https://127.0.0.1:19202"
       },
       "status": 200,
       "answer": {
-        "origin": "https://127.0.0.1:19202",
-        "offlineGraceHours": 72
+        "origin": "https://127.0.0.1:19202"
       }
     }
   ]

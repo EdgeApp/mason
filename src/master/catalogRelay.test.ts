@@ -1213,7 +1213,7 @@ describe('Install apps and Devices on the master, through the host', function ()
             .prepare("SELECT value FROM host_meta WHERE key='host_schema'")
             .get() as Json
         ).value,
-        '11',
+        '12',
       )
       for (const [table, column] of [
         ['sessions', 'relayed'],

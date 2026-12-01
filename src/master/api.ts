@@ -27,7 +27,20 @@ import {
   type NodeAssignment,
   type NodeRegistry,
 } from './nodes.js'
-import { allow, can } from './permissions.js'
+import {
+  actorPermissions,
+  allow,
+  allowRole,
+  can,
+  permissionsOf,
+} from './permissions.js'
+import {
+  permissionAreas,
+  roles,
+  type Permission,
+  type Role,
+} from '../shared/permissions.js'
+import type { KeyPermissions } from '../shared/api/settings.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { Settings, UnknownArea } from './settings.js'
@@ -362,6 +375,24 @@ export function masterApi(context: ApiContext): Router {
     json((_req, res) => {
       allow(actorOf(res), 'keys.read')
       return context.keys.list()
+    }),
+  )
+  router.get(
+    '/api/v2/keys/permissions',
+    json((_req, res): KeyPermissions => {
+      const actor = actorOf(res)
+      allowRole(actor, 'keys.create')
+      // The form offers only what the caller could grant.
+      const own = actorPermissions(actor)
+      return {
+        roles: Object.fromEntries(
+          roles.map((role) => [
+            role,
+            permissionsOf(role).filter((name) => own.includes(name)),
+          ]),
+        ) as Record<Role, Permission[]>,
+        areas: permissionAreas,
+      }
     }),
   )
   router.post(

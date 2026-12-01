@@ -249,12 +249,20 @@ describe('The builds API through the host and the master', function () {
       role: 'developer',
       projects: ['other'],
     }).token
+    keys.devices = master.keys.create(admin, {
+      role: 'developer',
+      permissions: ['testDevices.read'],
+    }).token
+    keys.reader = master.keys.create(as('dana'), {
+      role: 'tester',
+      permissions: ['builds.read'],
+    }).token
     builds.apk = await run('ship', 'apk')
     builds.other = await run('other', 'dmg')
     await c.until(
       () =>
         host.host!.cache.db.prepare('SELECT COUNT(*) n FROM host_keys').get()!
-          .n === 4 &&
+          .n === 6 &&
         host
           .host!.cache.db.prepare(
             'SELECT 1 FROM group_members WHERE account_id=?',
@@ -418,6 +426,26 @@ describe('The builds API through the host and the master', function () {
         name,
       )
       assert.equal((await call(node, '/api/v2/builds')).status, 401, name)
+    }
+  })
+
+  it('decides a listed key by its list on the host and the master, the master’s relay included', async () => {
+    for (const [name, node] of both()) {
+      for (const route of [
+        '/api/v2/builds',
+        `/api/v2/builds/${builds.apk}`,
+        `/api/v2/builds/${builds.apk}/download`,
+      ]) {
+        const reply = await call(node, route, { key: keys.devices })
+        assert.equal(reply.status, 403, `${name} ${route}`)
+        assert.deepEqual(reply.json, {
+          error: "This key's permission list does not include builds.read",
+        })
+      }
+      // A tester key whose list has builds.read reads its creator's groups' builds.
+      const reads = await call(node, '/api/v2/builds', { key: keys.reader })
+      assert.equal(reads.status, 200, name)
+      assert(ids(reads.json).includes(builds.apk!), name)
     }
   })
 

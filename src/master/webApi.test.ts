@@ -14,6 +14,8 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { proofLog } from '../test/proofLog.js'
 import { repository, version } from '../version.js'
 import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
+import { controlRequest } from '../node/control.js'
+import { asKeyPermissions, asApiKey } from '../shared/api/settings.js'
 import { policy, permissionsOf } from './permissions.js'
 import { localOperator, rank } from './roles.js'
 import { masterNodeInfo } from './web.js'
@@ -73,8 +75,99 @@ describe('Master web API: node and session', function () {
     assert.deepEqual(permissionsOf('tester'), [
       'builds.read',
       'devices.register',
+      'testDevices.read',
     ])
     assert.deepEqual(permissionsOf('admin'), [...permissions])
+  })
+
+  it('GET /api/v2/keys/permissions offers each role’s permissions cut to the caller’s own; a tester may not ask', async () => {
+    const token = (role: Role): string =>
+      master().keys.create(localOperator, { role, name: `offer ${role}` }).token
+    const manager = await request(c.master, 'GET', '/api/v2/keys/permissions', {
+      authorization: `Bearer ${token('manager')}`,
+    })
+    assert.equal(manager.status, 200, manager.text)
+    const offer = asKeyPermissions(manager.json)
+    assert.deepEqual(offer.roles.manager, permissionsOf('manager'))
+    assert.deepEqual(offer.roles.admin, permissionsOf('manager'))
+    assert.deepEqual(offer.roles.tester, permissionsOf('tester'))
+    assert(!offer.roles.admin.includes('testDevices.shell'))
+    assert.equal(
+      offer.areas.find((area) => area.area === 'testDevices')?.label,
+      'Test devices',
+    )
+    // A listed key is offered only its list.
+    const listed = master().keys.create(localOperator, {
+      role: 'developer',
+      permissions: ['keys.create', 'testDevices.read'],
+    }).token
+    const narrow = await request(c.master, 'GET', '/api/v2/keys/permissions', {
+      authorization: `Bearer ${listed}`,
+    })
+    assert.deepEqual(asKeyPermissions(narrow.json).roles.developer, [
+      'keys.create',
+      'testDevices.read',
+    ])
+    assert.deepEqual(asKeyPermissions(narrow.json).roles.tester, [
+      'testDevices.read',
+    ])
+    const tester = await request(c.master, 'GET', '/api/v2/keys/permissions', {
+      authorization: `Bearer ${token('tester')}`,
+    })
+    assert.equal(tester.status, 403, tester.text)
+  })
+
+  it('creates a key with a permission list over HTTPS and the control socket, and lists it', async () => {
+    const admin = master().keys.create(localOperator, { role: 'admin' }).token
+    const created = await pinnedFetch(
+      c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:') + '/api/v2/keys',
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${admin}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'developer',
+          name: 'listed over https',
+          permissions: ['testDevices.lease', 'testDevices.read'],
+        }),
+      },
+      c.master.web!.certificate?.pin,
+    )
+    assert.equal(created.status, 201)
+    const key = asApiKey(await created.json())
+    assert.deepEqual(key.permissions, ['testDevices.read', 'testDevices.lease'])
+    const made = asApiKey(
+      await controlRequest(c.master.dir, 'keys.create', {
+        role: 'tester',
+        name: 'listed over the socket',
+        permissions: ['testDevices.read'],
+      }),
+    )
+    assert.deepEqual(made.permissions, ['testDevices.read'])
+    const listed = await request(c.master, 'GET', '/api/v2/keys', {
+      authorization: `Bearer ${admin}`,
+    })
+    const byId = new Map(
+      (listed.json as unknown[]).map((entry) => {
+        const each = asApiKey(entry)
+        return [each.id, each]
+      }),
+    )
+    assert.deepEqual(byId.get(key.id)!.permissions, [
+      'testDevices.read',
+      'testDevices.lease',
+    ])
+    assert.deepEqual(byId.get(made.id)!.permissions, ['testDevices.read'])
+    const refused = await controlRequest(c.master.dir, 'keys.create', {
+      role: 'tester',
+      permissions: ['testDevices.lease'],
+    }).then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+    assert.match(refused!, /The tester role cannot use testDevices\.lease/)
   })
 
   it('GET /api/v2/node answers without a session: role, version, sign-in, state and test endpoints', async () => {

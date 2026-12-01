@@ -2,31 +2,60 @@ import { asProvider, type ProviderConfig } from '../auth/providerConfig.js'
 import { asOrigin, integer } from '../validation.js'
 import type { SettingsArea, SettingValue } from './settings.js'
 
-/** Where the host is served, and how long it serves from its cache without the master. */
+/** Where the host is served. */
 export interface HostSetting {
   /** The public `https` origin people and webhooks use. */
   origin: string
   /** An origin cloud machines reach the host at, when it differs. */
   workerOrigin?: string
-  offlineGraceHours: number
 }
 
+/**
+ * The host's addresses. An `offlineGraceHours` from an older client is
+ * ignored and not stored: the grace is the `cluster` setting's.
+ */
 export const hostArea: SettingsArea = {
   // Invitation links open at its origin, so a manager may not move it.
   permission: 'signIn.change',
   validate: (input): SettingValue => {
     const value = (input ?? {}) as Record<string, unknown>
     const origin = asOrigin(value.origin)
-    const grace =
-      value.offlineGraceHours == null
-        ? 72
-        : integer(1, 24 * 30)(value.offlineGraceHours)
     return {
       origin,
       ...(value.workerOrigin == null
         ? {}
         : { workerOrigin: asOrigin(value.workerOrigin) }),
-      offlineGraceHours: grace,
+    }
+  },
+}
+
+/** How long the host and the workers act on their copies without the master. */
+export interface ClusterSetting {
+  /** Hours, 1–720. */
+  offlineGraceHours: number
+}
+
+/** The `cluster` area's value before one is saved. */
+export const clusterDefaults: ClusterSetting = { offlineGraceHours: 72 }
+
+/**
+ * The offline grace a node acts on without its master. Only an
+ * administrator changes it: it decides how long a revoked key keeps
+ * working on a node that cannot reach the master. A host one release
+ * behind reads it from its `host` projection, so a change is recorded for
+ * `host` too.
+ */
+export const clusterArea: SettingsArea = {
+  permission: 'signIn.change',
+  defaults: { ...clusterDefaults },
+  publishes: ['host'],
+  validate: (input): SettingValue => {
+    const value = (input ?? {}) as Record<string, unknown>
+    return {
+      offlineGraceHours:
+        value.offlineGraceHours == null
+          ? clusterDefaults.offlineGraceHours
+          : integer(1, 24 * 30)(value.offlineGraceHours),
     }
   },
 }
