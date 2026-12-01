@@ -24,8 +24,8 @@ const RELAYED = [
 const MAX_HEADER = 16 * 1024
 
 /**
- * The viewer the host decides for: the actor's role and a key's scopes,
- * and the account whose groups a tester sees, a session's own or a key's
+ * The viewer the host decides for: the actor's role, a key's scopes and
+ * permission list, and the account whose groups a tester sees, a session's own or a key's
  * creator.
  */
 export function viewerOf(actor: Actor): BuildsViewer {
@@ -35,6 +35,7 @@ export function viewerOf(actor: Actor): BuildsViewer {
     label: actor.label,
     ...(account == null ? {} : { account }),
     ...(actor.scopes == null ? {} : { scopes: actor.scopes }),
+    ...(actor.permissions == null ? {} : { permissions: actor.permissions }),
   }
 }
 

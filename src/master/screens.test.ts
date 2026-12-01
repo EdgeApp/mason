@@ -1948,8 +1948,7 @@ describe('Every Mason screen at three widths', function () {
           await each(offline)
           // Past the grace window the host stops serving.
           host.host!.advanceClock(
-            ((host.host!.cache.host()?.offlineGraceHours ?? 72) + 1) *
-              3_600_000,
+            (host.host!.cache.offlineGraceHours() + 1) * 3_600_000,
           )
           try {
             await each(maintenance)

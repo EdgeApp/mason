@@ -6,6 +6,7 @@ import type { AppleSigning } from '../../shared/api/admin.js'
 import type { CloudAccountView } from '../../shared/api/cloud.js'
 import type {
   ApiKey,
+  ClusterSetting,
   GithubSetting,
   HostSetting,
   NodeType,
@@ -29,6 +30,7 @@ export const SIGNING = '/api/v2/apple/signing'
 export const KEYS = '/api/v2/keys'
 export const GITHUB = '/api/v2/settings/github'
 export const HOST = '/api/v2/settings/host'
+export const CLUSTER = '/api/v2/settings/cluster'
 export const MASTER = '/api/v2/settings/master'
 export const SIGN_IN = '/api/v2/settings/signIn'
 export const NODE_TYPES = '/api/v2/settings/nodeTypes'
@@ -121,8 +123,9 @@ export const githubApp: GithubSetting = {
 
 export const hostFixture: HostSetting = {
   origin: 'https://builds.example.com',
-  offlineGraceHours: 72,
 }
+
+export const clusterFixture: ClusterSetting = { offlineGraceHours: 72 }
 
 export const methodFixture = (
   fields: Partial<SignInMethod> = {},
@@ -278,6 +281,7 @@ export const settingsReplies = (): Record<string, Reply> => ({
   [KEYS]: keysFixture(),
   [GITHUB]: githubApp,
   [HOST]: hostFixture,
+  [CLUSTER]: clusterFixture,
   [MASTER]: { origin: 'https://mason-admin.example.com:9300' },
   [SIGN_IN]: { methods: [methodFixture(), githubMethod()] },
   [NODE_TYPES]: { 'macos-arm64': nodeType(), 'linux-x64': linuxType() },

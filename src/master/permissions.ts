@@ -1,4 +1,5 @@
 import {
+  isClusterPermission,
   permissions,
   type Permission,
   type Role,
@@ -57,6 +58,20 @@ export const policy = {
   'hosts.change': 'admin',
   /** The backup key is shown to administrators only. */
   'backups.key': 'admin',
+  /** List the mesh's test devices, their leases and events. */
+  'testDevices.read': 'tester',
+  /** Lease, reserve and drive test devices. */
+  'testDevices.lease': 'developer',
+  /** End another principal's lease or reservation. */
+  'testDevices.manage': 'manager',
+  /** Lease devices from cloud providers. */
+  'testDevices.cloud': 'manager',
+  /** Run shell commands on a test device. */
+  'testDevices.shell': 'admin',
+  /** Lease test machines. */
+  'testMachines.lease': 'manager',
+  /** Configure test machines. */
+  'testMachines.manage': 'admin',
 } as const satisfies Record<Permission, Role>
 
 export type Action = Permission
@@ -71,18 +86,34 @@ export function roleCan(role: Role, action: Action): boolean {
   return atLeast(role, policy[action])
 }
 
-/** Whether an actor's role allows an action. */
+/**
+ * Whether an actor may take an action: its role (for a key, already no
+ * higher than its creator's current role) allows it, and a key's
+ * permission list, when it has one, names it.
+ */
 export function can(actor: Actor, action: Action): boolean {
-  return roleCan(actor.role, action)
+  return (
+    roleCan(actor.role, action) &&
+    (actor.permissions == null || actor.permissions.includes(action))
+  )
+}
+
+/** The permissions an actor holds: its role's, cut to a key's list. */
+export function actorPermissions(actor: Actor): Permission[] {
+  return permissionsOf(actor.role).filter(
+    (name) => actor.permissions == null || actor.permissions.includes(name),
+  )
 }
 
 /**
- * Refuses an action the actor's role does not allow, before the request
- * names its project: a list then shows only what a key's scopes cover.
+ * Refuses an action the actor may not take, before the request names its
+ * project: a list then shows only what a key's scopes cover.
  */
 export function allowRole(actor: Actor, action: Action): void {
-  if (!can(actor, action))
-    throw new Forbidden(`Not allowed for the ${actor.role} role`)
+  if (can(actor, action)) return
+  if (actor.permissions != null && !actor.permissions.includes(action))
+    throw new Forbidden(`This key's permission list does not include ${action}`)
+  throw new Forbidden(`Not allowed for the ${actor.role} role`)
 }
 
 /** What a request acts on, for a key's project and branch scopes. */
@@ -117,12 +148,14 @@ export function covers(actor: Actor, target: Target): boolean {
 }
 
 /**
- * Refuses an action the actor's role does not allow, and one outside a
- * scoped key's projects and branches; a scoped key cannot act on anything
- * that is not about a project.
+ * Refuses an action the actor may not take, and one outside a scoped key's
+ * projects and branches; a scoped key cannot act on anything that is not
+ * about a project. Cluster permissions (test devices and machines) are not
+ * about a project, so scopes do not restrict them.
  */
 export function allow(actor: Actor, action: Action, target?: Target): void {
   allowRole(actor, action)
+  if (isClusterPermission(action)) return
   if (!covers(actor, target ?? {}))
     throw new Forbidden(
       target?.project == null

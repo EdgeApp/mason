@@ -1,4 +1,9 @@
-import { isRole, roles, type Role } from '../shared/permissions.js'
+import {
+  isRole,
+  roles,
+  type Permission,
+  type Role,
+} from '../shared/permissions.js'
 
 export { roles, type Role }
 
@@ -23,6 +28,11 @@ export interface Actor {
   scopes?: { projects: string[]; branches: string[] }
   /** The account that made a key, when it has one: whose groups a tester-role key sees. */
   creator?: number
+  /**
+   * A key's permission list, when it has one: it acts only on permissions
+   * its role, this list and its creator's current role all allow.
+   */
+  permissions?: Permission[]
 }
 
 /** The owner of the data directory, through the control socket. */

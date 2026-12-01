@@ -40,6 +40,7 @@ import {
   passwordMatches,
   readPasswordRecord,
 } from './passwords.js'
+import { clusterArea, hostArea } from './hostSettings.js'
 import { localOperator } from './roles.js'
 import { migrateMaster, MASTER_SCHEMA } from './schema.js'
 import type { Master } from './runtime.js'
@@ -747,9 +748,11 @@ describe('Master database, setup and import', function () {
       'format',
       'hash',
       'id',
+      'permissions',
       'projects',
       'role',
     ])
+    assert.equal(projected.row.permissions, null)
     assert.equal(projected.row.hash, keyDigest(made.token))
     assert.equal(projected.row.creator, 7)
     assert.equal(projected.row.role, 'tester')
@@ -800,6 +803,96 @@ describe('Master database, setup and import', function () {
     )
     assert.deepEqual(changes.entities.key!.keys(db), [])
     db.close()
+  })
+
+  it('migration 37 moves the host grace to the cluster setting and adds keys’ permission lists', () => {
+    const file = path.join(root, 'migration-37.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    const keys = new MasterKeys(made)
+    const old = keys.create(localOperator, { role: 'developer', name: 'old' })
+    // Back to schema 36: no permissions column, no cluster row, the grace in host.
+    made.db.exec(`
+      ALTER TABLE api_keys DROP COLUMN permissions;
+      INSERT INTO settings(area,value,updated_at,updated_by) VALUES('host','{"origin":"https://h.example.test","offlineGraceHours":24}',5,'account:1');
+      UPDATE meta SET value='36' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    const database = new MasterDatabase(db)
+    const settings = new Settings(database)
+    settings.register('host', hostArea)
+    settings.register('cluster', clusterArea)
+    assert.deepEqual(settings.value('cluster'), { offlineGraceHours: 24 })
+    assert.deepEqual(settings.value('host'), {
+      origin: 'https://h.example.test',
+    })
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.equal(MASTER_SCHEMA, 37)
+    assert.equal(
+      (
+        db
+          .prepare('SELECT permissions FROM api_keys WHERE id=?')
+          .get(old.id) as Json
+      ).permissions,
+      null,
+    )
+    assert.equal(new MasterKeys(database).get(old.id)!.permissions, undefined)
+    assert.deepEqual(
+      (
+        db
+          .prepare(
+            "SELECT key FROM change_log WHERE entity='setting' ORDER BY revision",
+          )
+          .all() as Json[]
+      ).map((row) => row.key),
+      ['cluster', 'host'],
+    )
+    // With no host row, no cluster row is written: the area's default answers.
+    const bare = path.join(root, 'migration-37-bare.sqlite')
+    const first = new MasterDatabase(new DatabaseSync(bare))
+    first.db.exec(`
+      ALTER TABLE api_keys DROP COLUMN permissions;
+      UPDATE meta SET value='36' WHERE key='master_schema';`)
+    first.db.close()
+    const again = new MasterDatabase(new DatabaseSync(bare))
+    assert.equal(
+      again.db.prepare("SELECT 1 FROM settings WHERE area='cluster'").get(),
+      undefined,
+    )
+    const defaults = new Settings(again)
+    defaults.register('host', hostArea)
+    defaults.register('cluster', clusterArea)
+    assert.deepEqual(defaults.value('cluster'), { offlineGraceHours: 72 })
+    assert.deepEqual(defaults.get(localOperator, 'cluster'), {
+      offlineGraceHours: 72,
+    })
+    // A host row without the grace is left as it is.
+    again.db.exec(`
+      INSERT INTO settings(area,value,updated_at,updated_by) VALUES('host','{"origin":"https://h.example.test"}',5,'x');
+      UPDATE meta SET value='36' WHERE key='master_schema';`)
+    again.db.close()
+    const third = new MasterDatabase(new DatabaseSync(bare))
+    assert.equal(
+      third.db.prepare("SELECT 1 FROM settings WHERE area='cluster'").get(),
+      undefined,
+    )
+    // The host projection's grace for an older host: the cluster default.
+    const projected = new Changes(third, (_area, value) => value).projection(
+      'setting',
+      'host',
+    )!
+    assert.deepEqual(JSON.parse(String(projected.row.value)), {
+      origin: 'https://h.example.test',
+      offlineGraceHours: 72,
+    })
+    third.db.close()
+    database.db.close()
   })
 
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {

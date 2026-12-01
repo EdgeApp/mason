@@ -20,6 +20,7 @@ import {
   SYNC_PAGE_BYTES,
   syncPages,
   type Changes,
+  type Projected,
   type Sync,
 } from './changes.js'
 import type { MasterDatabase } from './database.js'
@@ -63,6 +64,47 @@ const refused = (http: 401 | 404 | 422, reason: string): WebhookResult => ({
 })
 
 /**
+ * A sync for a host on an earlier release, which would store a key's
+ * permission list nowhere and let the key act with its whole role: a
+ * snapshot leaves out every key with a list, and a change that puts one
+ * becomes its delete. So that host does not know listed keys at all.
+ */
+export function withoutListedKeys(sync: Sync): Sync {
+  const listed = (value: Projected | undefined): boolean =>
+    value?.row.permissions != null
+  if (sync.kind === 'snapshot') {
+    const keys = sync.entities.key
+    if (keys == null || !keys.some(listed)) return sync
+    return {
+      ...sync,
+      entities: {
+        ...sync.entities,
+        key: keys.filter((value) => !listed(value)),
+      },
+    }
+  }
+  if (
+    !sync.changes.some(
+      (change) => change.entity === 'key' && listed(change.value),
+    )
+  )
+    return sync
+  return {
+    ...sync,
+    changes: sync.changes.map((change) =>
+      change.entity === 'key' && listed(change.value)
+        ? {
+            revision: change.revision,
+            entity: change.entity,
+            key: change.key,
+            operation: 'delete',
+          }
+        : change,
+    ),
+  }
+}
+
+/**
  * The master's side of its host links: it answers a host's sync with the
  * changes since its revision (or a snapshot), pushes new changes as they
  * commit, verifies the GitHub deliveries the host relays, records the host's
@@ -87,6 +129,11 @@ export class HostLinks {
       timer?: NodeJS.Timeout
     }
   >()
+  /**
+   * Hosts that said at their last `host.sync` they keep keys' permission
+   * lists (`lists: true`); any other gets no listed key.
+   */
+  private readonly lists = new Set<string>()
   /** Each host's own web listener, as it reported it: where nodes fetch a mirrored Xcode. */
   private readonly webs = new Map<string, { url: string; pin?: string }>()
   private pending: NodeJS.Timeout | undefined
@@ -172,7 +219,10 @@ export class HostLinks {
       if (link == null || link.closed || revision == null) continue
       if (this.fetchingPages(node.fingerprint)) continue
       try {
-        const sync = this.options.changes.since(revision)
+        const sync = this.forHost(
+          node.fingerprint,
+          this.options.changes.since(revision),
+        )
         if (sync.revision === revision) continue
         const pages = syncPages(sync, this.pageBytes)
         // A host applies a pushed snapshot as the whole cache: one that
@@ -232,6 +282,11 @@ export class HostLinks {
       if (!held.link.closed) this.schedule()
     }, hold)
     held.timer.unref()
+  }
+
+  /** A sync as a host may have it: without listed keys, unless it keeps lists. */
+  private forHost(fingerprint: string, sync: Sync): Sync {
+    return this.lists.has(fingerprint) ? sync : withoutListedKeys(sync)
   }
 
   /** Whether a host is fetching a sync's pages. */
@@ -700,6 +755,9 @@ export class HostLinks {
               url: web.url.replace(/\/$/, ''),
               ...(typeof web.pin === 'string' ? { pin: web.pin } : {}),
             })
+          if ((params as { lists?: unknown })?.lists === true)
+            this.lists.add(fingerprint)
+          else this.lists.delete(fingerprint)
           const revision = Number(
             (params as { revision?: unknown })?.revision ?? 0,
           )
@@ -708,8 +766,11 @@ export class HostLinks {
           this.sweepPages()
           for (const [token, held] of this.paged)
             if (held.fingerprint === fingerprint) this.dropPages(token)
-          const sync = this.options.changes.since(
-            Number.isSafeInteger(revision) ? revision : 0,
+          const sync = this.forHost(
+            fingerprint,
+            this.options.changes.since(
+              Number.isSafeInteger(revision) ? revision : 0,
+            ),
           )
           // Recorded at once, paged or not: the host counts as connected
           // while it fetches, and its pushes wait for the last page.

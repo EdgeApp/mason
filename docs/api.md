@@ -321,26 +321,39 @@ below it:
 | `tester`    | Sees its groups' published builds on the host, and reads them through the builds routes (section 14). Through the rest of this API it can read its own person record, change its own password and sign out. |
 
 Routes check a permission with `allow(actor, '<permission>')`, which also
-applies a key's scopes, or `allowRole`, which checks only the role. The
-lowest role each permission needs (`src/master/permissions.ts`):
+applies a key's scopes, or `allowRole`, which does not. The lowest role
+each permission needs (`src/master/permissions.ts`):
 
-| Permission          | Role      |     | Permission        | Role    |
-| ------------------- | --------- | --- | ----------------- | ------- |
-| `builds.read`       | tester    |     | `settings.read`   | manager |
-| `devices.register`  | tester    |     | `settings.change` | manager |
-| `apps.read`         | developer |     | `nodes.read`      | manager |
-| `projects.read`     | developer |     | `nodes.change`    | manager |
-| `runs.read`         | developer |     | `keys.read`       | manager |
-| `runs.request`      | developer |     | `keys.revoke`     | manager |
-| `runs.approve`      | developer |     | `apple.change`    | manager |
-| `keys.create`       | developer |     | `backups.run`     | manager |
-| `projects.change`   | manager   |     | `groups.read`     | manager |
-| `secrets.read`      | manager   |     | `groups.change`   | manager |
-| `secrets.change`    | manager   |     | `people.read`     | manager |
-| `buildNumbers.seed` | manager   |     | `people.change`   | admin   |
-|                     |           |     | `signIn.change`   | admin   |
-|                     |           |     | `hosts.change`    | admin   |
-|                     |           |     | `backups.key`     | admin   |
+| Permission          | Role      |     | Permission            | Role      |
+| ------------------- | --------- | --- | --------------------- | --------- |
+| `builds.read`       | tester    |     | `nodes.read`          | manager   |
+| `devices.register`  | tester    |     | `nodes.change`        | manager   |
+| `apps.read`         | developer |     | `keys.read`           | manager   |
+| `projects.read`     | developer |     | `keys.revoke`         | manager   |
+| `runs.read`         | developer |     | `apple.change`        | manager   |
+| `runs.request`      | developer |     | `backups.run`         | manager   |
+| `runs.approve`      | developer |     | `groups.read`         | manager   |
+| `keys.create`       | developer |     | `groups.change`       | manager   |
+| `projects.change`   | manager   |     | `people.read`         | manager   |
+| `secrets.read`      | manager   |     | `people.change`       | admin     |
+| `secrets.change`    | manager   |     | `signIn.change`       | admin     |
+| `buildNumbers.seed` | manager   |     | `hosts.change`        | admin     |
+| `settings.read`     | manager   |     | `backups.key`         | admin     |
+| `settings.change`   | manager   |     | `testDevices.read`    | tester    |
+|                     |           |     | `testDevices.lease`   | developer |
+|                     |           |     | `testDevices.manage`  | manager   |
+|                     |           |     | `testDevices.cloud`   | manager   |
+|                     |           |     | `testDevices.shell`   | admin     |
+|                     |           |     | `testMachines.lease`  | manager   |
+|                     |           |     | `testMachines.manage` | admin     |
+
+A key with a permission list (section 3) may use a permission only when
+its role, its list and its creator's current role all allow it: the list
+narrows the role and never widens it. A key with no list has its role's
+permissions. The `testDevices.*` and `testMachines.*` permissions are about
+the cluster's devices and machines, not a project, so a key's project and
+branch scopes do not restrict them. A refusal because of the list says
+`This key's permission list does not include <permission>`.
 
 `builds.read` is checked by the builds routes (section 14), on the master
 and on the host, and by the catalog; `devices.register` is checked by the
@@ -639,21 +652,23 @@ an unknown group; 409 for a name in use; 400 for an unknown app or person.
 
 ## 3. API keys
 
-| Method and path           | What it does                                   | Permission    |
-| ------------------------- | ---------------------------------------------- | ------------- |
-| `GET /api/v2/keys`        | The newest 1000 keys, without tokens.          | `keys.read`   |
-| `POST /api/v2/keys`       | Creates a key and answers its token once. 201. | `keys.create` |
-| `DELETE /api/v2/keys/:id` | Revokes a key.                                 | `keys.revoke` |
+| Method and path                | What it does                                             | Permission    |
+| ------------------------------ | -------------------------------------------------------- | ------------- |
+| `GET /api/v2/keys`             | The newest 1000 keys, without tokens.                    | `keys.read`   |
+| `POST /api/v2/keys`            | Creates a key and answers its token once. 201.           | `keys.create` |
+| `GET /api/v2/keys/permissions` | What each role's key may be given by the caller (below). | `keys.create` |
+| `DELETE /api/v2/keys/:id`      | Revokes a key.                                           | `keys.revoke` |
 
 `POST /api/v2/keys` takes:
 
-| Field       | Type                                                                               |
-| ----------- | ---------------------------------------------------------------------------------- |
-| `role`      | required: `admin`, `manager`, `developer` or `tester`, no higher than the caller's |
-| `name`      | text, up to 120 characters (default `<role> key <id prefix>`)                      |
-| `projects`  | project slugs, each up to 160 characters                                           |
-| `branches`  | branch patterns, each up to 200 characters                                         |
-| `expiresAt` | a time in the future                                                               |
+| Field         | Type                                                                                        |
+| ------------- | ------------------------------------------------------------------------------------------- |
+| `role`        | required: `admin`, `manager`, `developer` or `tester`, no higher than the caller's          |
+| `name`        | text, up to 120 characters (default `<role> key <id prefix>`)                               |
+| `projects`    | project slugs, each up to 160 characters                                                    |
+| `branches`    | branch patterns, each up to 200 characters                                                  |
+| `expiresAt`   | a time in the future                                                                        |
+| `permissions` | a permission list: permission names, at least one (leave it out for the role's permissions) |
 
 ```json
 {
@@ -670,8 +685,54 @@ an unknown group; 409 for a name in use; 400 for an unknown app or person.
 ```
 
 `GET` answers the same objects without `token`, with `expiresAt` when one is
-set. `format` is `builder` for imported builder keys. 403 when the role or
-scopes would be wider than the caller's; 400 for an expiry in the past.
+set and `permissions` when the key has a list. `format` is `builder` for
+imported builder keys. 403 when the role or scopes would be wider than the
+caller's; 400 for an expiry in the past.
+
+**Permission lists.** A key made with `permissions` may use only the
+permissions its role, the list and its creator's current role all allow
+(section 1). The list is stored without duplicates, in the order of the
+permission table. It narrows and never widens:
+
+- 400 `Unknown permission <name>` for a name Mason does not know.
+- 400 for an empty list:
+  `A permission list needs at least one permission; leave it out for the role's permissions`.
+- 403 `The <role> role cannot use <name>` for a permission the key's role
+  does not hold.
+- 403 `A key cannot have permissions its creator does not have` for one the
+  caller does not hold (its own list counts, when it is a key with one).
+- 403 `A key with a permission list can only make keys with a list`: a key
+  with a list that makes a key must give it a list too.
+
+`GET /api/v2/keys/permissions` answers what the caller may give a new key:
+each role's permissions, cut to the caller's own, and the groups the key
+form shows them in:
+
+```json
+{
+  "roles": {
+    "tester": ["builds.read", "devices.register", "testDevices.read"],
+    "developer": ["builds.read", "…", "testDevices.lease"],
+    "manager": ["…"],
+    "admin": ["…"]
+  },
+  "areas": [
+    {
+      "area": "builds",
+      "label": "Builds and apps",
+      "names": ["builds.read", "devices.register", "apps.read"]
+    },
+    {
+      "area": "testDevices",
+      "label": "Test devices",
+      "names": ["testDevices.read", "…"]
+    }
+  ]
+}
+```
+
+A host on an earlier release does not know keys with a permission list; use
+them against the master or an upgraded host.
 
 `DELETE` answers `null`, 404 for an unknown key, and 403 for a key whose
 role is higher than the caller's.
@@ -1597,9 +1658,9 @@ send `{ "keep": true }` to keep the stored value.
 | `DELETE /api/v2/settings/nodeTypes/:type`    | Removes one node type.                              | `settings.change` |
 | `PUT /api/v2/settings/cloud/budget`          | Sets the cloud pools' monthly budget.               | `settings.change` |
 
-An unknown area is 404. Changing `signIn`, `master` or `host` (all of
-it: `origin`, `workerOrigin` and `offlineGraceHours`) also needs
-`signIn.change` (administrators): a sign-in method decides who signs in
+An unknown area is 404. Changing `signIn`, `master`, `host` (all of it:
+`origin` and `workerOrigin`) or `cluster` also needs `signIn.change`
+(administrators): a sign-in method decides who signs in
 as whom, and invitation links open at the host's or master's origin, so a
 manager may not change them; the Settings page shows managers their
 values without editors. A cloud host the master makes still sets `host`
@@ -1608,7 +1669,8 @@ a cloud host was made in needs `hosts.change`. The areas:
 
 | Area            | Value                                                                                                                                                                                                                                                                                                           |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `host`          | `{ "origin": "https://builds.example.test", "workerOrigin"?, "offlineGraceHours": 72 }`: the host's public HTTPS origin, an origin cloud machines reach it at, and hours (1–720) it serves without the master.                                                                                                  |
+| `host`          | `{ "origin": "https://builds.example.test", "workerOrigin"? }`: the host's public HTTPS origin, and an origin cloud machines reach it at. An `offlineGraceHours` sent here by an older client is ignored and not stored.                                                                                        |
+| `cluster`       | `{ "offlineGraceHours": 72 }`: hours (1–720, default 72) the host serves from its cache, and a worker honours its copy of the keys, without reaching the master. It reads as the default until saved. A host one release behind reads it from `host`, where the master adds it.                                 |
 | `master`        | `{ "origin": "https://mason-admin.example.test:9300" }`: the master's own public HTTPS origin, where sign-in providers return the browser to the master's pages. `{}` (or an empty `origin`) offers only username and password on the master. It stays on the master.                                           |
 | `github`        | `{ "kind": "token", "token" }`, `{ "kind": "app", "appId", "installationId", "privateKey" }`, or `{ "kind": "ssh" }` (the master makes a key; send `"privateKey": { "keep": true }` to keep it). A token or App is checked with GitHub on save.                                                                 |
 | `signIn`        | `{ "methods": [ … ] }`: OIDC or OAuth 2 providers the host offers, and the master too once `master` is set (below).                                                                                                                                                                                             |
@@ -1799,7 +1861,7 @@ The published builds a caller may see, and their files. Every route needs
 cache of the master's builds and from its storage, for API keys and for
 people signed in on the host; it does not forward them. It keeps answering
 while the master is unreachable, until the master has been away longer
-than the host's `offlineGraceHours` (default 72), when it answers 503
+than the `cluster` setting's `offlineGraceHours` (default 72), when it answers 503
 `This Mason host has not reached its master for too long to serve builds`;
 before its first sync it answers 503 `This Mason host is waiting for its
 master`, as it does a key it does not hold when it was upgraded and its master has

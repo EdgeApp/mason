@@ -168,10 +168,7 @@ export class HostRuntime {
     if (this.online()) return false
     const synced = this.cache.syncedAt()
     if (synced == null) return false
-    return (
-      this.now() - synced >
-      (this.cache.host()?.offlineGraceHours ?? 72) * 3_600_000
-    )
+    return this.now() - synced > this.cache.offlineGraceHours() * 3_600_000
   }
 
   /** The sign-in methods the master enabled, with the host's origin. */
@@ -374,7 +371,7 @@ export class HostRuntime {
       // Read once the wait is over: the fetch before may have moved the cache.
       const first = (await link.request(
         'host.sync',
-        { ...params(), pages: true },
+        { ...params(), pages: true, lists: true },
         timeoutMs,
       )) as Sync
       return await wholeSync(link, first, timeoutMs)

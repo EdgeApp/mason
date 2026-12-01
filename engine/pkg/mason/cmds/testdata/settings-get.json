@@ -12,8 +12,7 @@
       }
     },
     "result": {
-      "origin": "https://127.0.0.1:19202",
-      "offlineGraceHours": 72
+      "origin": "https://127.0.0.1:19202"
     }
   },
   "api": [
@@ -22,8 +21,7 @@
       "path": "/api/v2/settings/host",
       "status": 200,
       "answer": {
-        "origin": "https://127.0.0.1:19202",
-        "offlineGraceHours": 72
+        "origin": "https://127.0.0.1:19202"
       }
     }
   ]
