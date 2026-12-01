@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -41,8 +42,49 @@ func TestPrincipal_Golden(t *testing.T) {
 		t.Fatalf("SignPrincipal = %q; golden %q", h, g.Header)
 	}
 	p, err := VerifyPrincipal(key, g.Payload.Node, g.Header, time.Unix(g.Now, 0))
-	if err != nil || *p != g.Payload {
+	if err != nil || !reflect.DeepEqual(*p, g.Payload) {
 		t.Fatalf("VerifyPrincipal = %+v, %v", p, err)
+	}
+	// The payload's fields are in the signer's order.
+	payload, _ := b64.DecodeString(strings.Split(g.Header, ".")[1])
+	if !strings.HasPrefix(string(payload), `{"sub":"key:7","role":"developer","perms":["testDevices.read","testDevices.lease"],"node":"scratch","iat":`) {
+		t.Fatalf("payload %s", payload)
+	}
+}
+
+func TestPrincipal_Perms(t *testing.T) {
+	g, key := readGolden(t)
+	now := time.Unix(g.Now, 0)
+	raw := func(perms string) string {
+		return signPayload(key, []byte(`{"sub":"key:7","role":"developer"`+perms+`,"node":"scratch","iat":1764540000,"exp":1764540060}`))
+	}
+	for name, c := range map[string]struct{ perms, reason string }{
+		"missing":     {"", "principal has no perms"},
+		"null":        {`,"perms":null`, "principal has no perms"},
+		"a string":    {`,"perms":"testDevices.shell"`, "principal has no perms"},
+		"an object":   {`,"perms":{"testDevices.shell":true}`, "principal has no perms"},
+		"not strings": {`,"perms":[1,2]`, "perms is not a list of names"},
+	} {
+		if p, err := VerifyPrincipal(key, "scratch", raw(c.perms), now); err == nil || p != nil || err.Error() != c.reason {
+			t.Errorf("%s: %+v %v, want %q", name, p, err, c.reason)
+		}
+	}
+	// An empty list is no permission; an unknown name and a repeat are dropped.
+	p, err := VerifyPrincipal(key, "scratch", raw(`,"perms":[]`), now)
+	if err != nil || p.Perms == nil || len(p.Perms) != 0 || p.Has(daemon.PermTestDevicesRead) {
+		t.Fatalf("empty: %+v %v", p, err)
+	}
+	p, err = VerifyPrincipal(key, "scratch", raw(`,"perms":["testDevices.shell","testDevices.future","builds.read","testDevices.shell","testDevices.manage"]`), now)
+	if err != nil || !reflect.DeepEqual(p.Perms, []string{"testDevices.shell", "testDevices.manage"}) || !p.Has("testDevices.shell") || p.Has("testDevices.future") {
+		t.Fatalf("filtered: %+v %v", p, err)
+	}
+	// SignPrincipal sends no perms as [], which verifies.
+	h := SignPrincipal(key, daemon.Principal{Sub: "key:7", Role: "developer", Node: "scratch", IssuedAt: 1764540000, Expires: 1764540060})
+	if p, err := VerifyPrincipal(key, "scratch", h, now); err != nil || len(p.Perms) != 0 || p.Perms == nil {
+		t.Fatalf("nil perms: %+v %v", p, err)
+	}
+	if (*daemon.Principal)(nil).Has(daemon.PermTestDevicesRead) {
+		t.Fatal("a nil principal has a permission")
 	}
 }
 

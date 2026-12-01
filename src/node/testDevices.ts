@@ -4,7 +4,9 @@ import {
   type IncomingHttpHeaders,
   type OutgoingHttpHeaders,
 } from 'node:http'
-import { atLeast, type Actor } from '../master/roles.js'
+import { actorPermissions, can } from '../master/permissions.js'
+import type { Actor } from '../master/roles.js'
+import type { Permission } from '../shared/permissions.js'
 import type { EngineStatus } from './engine.js'
 import {
   PRINCIPAL_HEADER,
@@ -57,15 +59,57 @@ const STRIPPED = new Set([
   'x-mason-csrf',
 ])
 
-/** What a tester may do: list devices and leases, and watch events. */
-const TESTER_READS = [
+/** What `testDevices.read` allows with `GET` and `HEAD`: listing devices and leases, one of each, and events. */
+const READS = [
   /^devices$/,
+  /^devices\/[^/]+$/,
+  /^devices\/[^/]+\/info$/,
   /^leases$/,
   /^leases\/[^/]+$/,
   /^events$/,
   /^status$/,
   /^hub$/,
 ]
+
+/** Ending a lease or a reservation: `testDevices.lease`, or `testDevices.manage` for another principal's. */
+const END_LEASE = /^leases\/[^/]+$/
+
+/**
+ * Why the actor may not make this request, or none when it may:
+ * `testDevices.read` for a read, `testDevices.lease` (or
+ * `testDevices.manage`, whose holder rule the engine applies) to end a
+ * lease, and `testDevices.lease` for everything else. A key's project and
+ * branch scopes play no part.
+ */
+function refusal(
+  actor: Actor,
+  method: string,
+  target: string,
+): string | undefined {
+  let needed: Permission
+  if (
+    (method === 'GET' || method === 'HEAD') &&
+    READS.some((path) => path.test(target))
+  )
+    needed = 'testDevices.read'
+  else {
+    needed = 'testDevices.lease'
+    if (
+      method === 'DELETE' &&
+      END_LEASE.test(target) &&
+      can(actor, 'testDevices.manage')
+    )
+      return undefined
+  }
+  if (can(actor, needed)) return undefined
+  return actor.permissions != null && !actor.permissions.includes(needed)
+    ? `This key's permission list does not include ${needed}`
+    : `This needs the ${needed} permission`
+}
+
+/** The actor's `testDevices.*` permissions, in the shared list's order, for the engine. */
+const testDevicePerms = (actor: Actor): Permission[] =>
+  actorPermissions(actor).filter((name) => name.startsWith('testDevices.'))
 
 /** Kept off the public surface: the engine refuses most of them to a remote caller too. */
 const REFUSED = [/^shutdown$/, /^config(\/|$)/, /^hub\/link$/, /^viewer(\/|$)/]
@@ -134,10 +178,10 @@ const subject = (actor: Actor | undefined): string | undefined =>
 /**
  * `/api/v2/test-devices/<path>`: the node's engine's `/v1/<path>` on its
  * front socket, the query string unchanged, after the role's own
- * authentication. Until P4's permissions a tester may only list devices and
- * leases (and read events, status and the hub); everything else needs a
- * developer or above. The caller goes to the engine as a signed
- * `X-Mason-Principal`; its credentials and Mason's own headers do not.
+ * authentication and the `testDevices.*` gate (`refusal`). The caller goes
+ * to the engine as a signed `X-Mason-Principal` carrying its
+ * `testDevices.*` permissions; its credentials and Mason's own headers do
+ * not.
  * Bodies stream both ways unbuffered, so events and the screen stream
  * reach the client as the engine writes them, and a client that leaves
  * ends the engine's request.
@@ -157,14 +201,9 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       notFound(res)
       return
     }
-    const read = req.method === 'GET' || req.method === 'HEAD'
-    if (
-      !atLeast(actor.role, 'developer') &&
-      !(read && TESTER_READS.some((path) => path.test(target)))
-    ) {
-      res.status(403).json({
-        error: `Your role (${actor.role}) can only list test devices and leases`,
-      })
+    const refused = refusal(actor, req.method, target)
+    if (refused != null) {
+      res.status(403).json({ error: refused })
       return
     }
     const engine = options.engine()
@@ -193,6 +232,7 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
     headers[PRINCIPAL_HEADER] = signPrincipal(key, {
       sub,
       role: actor.role,
+      perms: testDevicePerms(actor),
       node: engine.name,
       iat,
       exp: iat + PRINCIPAL_LIFETIME_S,

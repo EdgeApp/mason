@@ -14,7 +14,7 @@ import { after, before, describe, it } from 'mocha'
 import { Agent, fetch, type Response } from 'undici'
 import { localOperator, type Actor } from '../master/roles.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
-import type { Role } from '../shared/permissions.js'
+import type { Permission, Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import {
   fakeEngineBinary,
@@ -34,8 +34,9 @@ const root = (): string =>
   )
 const insecure = new Agent({ connect: { rejectUnauthorized: false } })
 const PREFIX = '/api/v2/test-devices'
-const DEVELOPER_SENTENCE =
-  'Your role (tester) can only list test devices and leases'
+const NEEDS_LEASE = 'This needs the testDevices.lease permission'
+const LIST_LACKS_LEASE =
+  "This key's permission list does not include testDevices.lease"
 
 const until = async <T>(
   check: () => T | undefined | false,
@@ -52,16 +53,21 @@ const until = async <T>(
 }
 
 /** A recording server on a unix socket, standing in for the engine's front socket. */
-async function frontSocket(
-  dir: string,
-): Promise<{ socket: string; seen: string[]; server: Server }> {
+async function frontSocket(dir: string): Promise<{
+  socket: string
+  seen: string[]
+  principals: string[]
+  server: Server
+}> {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   // A long fixture root (macOS's temporary directory) moves it under /tmp, as for the engine.
   const socket = controlSocketPath(dir, 'front')
   mkdirSync(path.dirname(socket), { recursive: true, mode: 0o700 })
   const seen: string[] = []
+  const principals: string[] = []
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
+    principals.push(String(req.headers['x-mason-principal']))
     req.resume()
     req.on('end', () =>
       res
@@ -75,7 +81,7 @@ async function frontSocket(
     )
   })
   await new Promise<void>((resolve) => server.listen(socket, resolve))
-  return { socket, seen, server }
+  return { socket, seen, principals, server }
 }
 
 describe('/api/v2/test-devices: the proxy on its own', function () {
@@ -210,6 +216,164 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
     assert.equal((await fetch(`${base}${PREFIX}x/devices`)).status, 418)
   })
 
+  it('gates each request on testDevices.*: read to list, lease to use, lease or manage to end', async () => {
+    engine = running()
+    /** The answers to a request, and the `perms` the engine was sent. */
+    const ask = async (
+      who: Actor,
+      method: string,
+      route: string,
+    ): Promise<{ status: number; body: unknown; perms?: string[] }> => {
+      actor = who
+      const before = front.seen.length
+      const reply = await fetch(`${base}${PREFIX}${route}`, { method })
+      const body: unknown =
+        method === 'HEAD' ? await reply.text() : await reply.json()
+      if (front.seen.length === before) return { status: reply.status, body }
+      const payload = JSON.parse(
+        Buffer.from(
+          front.principals.at(-1)!.split('.')[1]!,
+          'base64url',
+        ).toString(),
+      ) as Principal
+      assert.deepEqual(Object.keys(payload), [
+        'sub',
+        'role',
+        'perms',
+        'node',
+        'iat',
+        'exp',
+      ])
+      return { status: reply.status, body, perms: payload.perms }
+    }
+    const tester: Actor = { role: 'tester', label: 'key:t' }
+    const readOnly: Actor = {
+      role: 'developer',
+      label: 'key:r',
+      permissions: ['testDevices.read'],
+    }
+    // A tester lists, and reads one device or lease, but uses nothing.
+    for (const route of [
+      '/devices',
+      '/devices/mock-1',
+      '/devices/mock-1/info',
+      '/leases',
+      '/leases/l1',
+      '/events',
+      '/status',
+      '/hub',
+    ]) {
+      const answer = await ask(tester, 'GET', route)
+      assert.equal(answer.status, 200, route)
+      assert.deepEqual(answer.perms, ['testDevices.read'], route)
+      assert.equal((await ask(tester, 'HEAD', route)).status, 200, route)
+    }
+    for (const [method, route] of [
+      ['POST', '/leases'],
+      ['POST', '/leases/l1/renew'],
+      ['DELETE', '/leases/l1'],
+      ['GET', '/devices/mock-1/screenshot'],
+      ['POST', '/devices/mock-1/commands/tapOn'],
+      ['POST', '/reservations'],
+    ] as const) {
+      assert.deepEqual(await ask(tester, method, route), {
+        status: 403,
+        body: { error: NEEDS_LEASE },
+      })
+      // A key whose list lacks it is told so.
+      assert.deepEqual(await ask(readOnly, method, route), {
+        status: 403,
+        body: { error: LIST_LACKS_LEASE },
+      })
+    }
+    assert.deepEqual((await ask(readOnly, 'GET', '/devices/mock-1')).perms, [
+      'testDevices.read',
+    ])
+    // A developer with no list leases, and the engine hears its role's permissions.
+    assert.deepEqual(
+      await ask({ role: 'developer', label: 'key:d' }, 'POST', '/leases'),
+      {
+        status: 200,
+        body: { ok: true },
+        perms: ['testDevices.read', 'testDevices.lease'],
+      },
+    )
+    // So does a developer key scoped to a project: scopes play no part.
+    assert.equal(
+      (
+        await ask(
+          {
+            role: 'developer',
+            label: 'key:s',
+            scopes: { projects: ['fixture'], branches: ['main'] },
+          },
+          'POST',
+          '/leases',
+        )
+      ).status,
+      200,
+    )
+    // An admin key listed for builds only lists no devices.
+    assert.deepEqual(
+      await ask(
+        { role: 'admin', label: 'key:b', permissions: ['builds.read'] },
+        'GET',
+        '/devices',
+      ),
+      {
+        status: 403,
+        body: {
+          error: "This key's permission list does not include testDevices.read",
+        },
+      },
+    )
+    // Read and manage: ends a lease (the engine decides whose), takes none.
+    const ender: Actor = {
+      role: 'manager',
+      label: 'key:m',
+      permissions: ['testDevices.read', 'testDevices.manage'],
+    }
+    assert.deepEqual(await ask(ender, 'DELETE', '/leases/l1'), {
+      status: 200,
+      body: { ok: true },
+      perms: ['testDevices.read', 'testDevices.manage'],
+    })
+    for (const [method, route] of [
+      ['POST', '/leases'],
+      ['POST', '/leases/l1/renew'],
+      ['DELETE', '/devices/mock-1'],
+    ] as const)
+      assert.deepEqual(await ask(ender, method, route), {
+        status: 403,
+        body: { error: LIST_LACKS_LEASE },
+      })
+    // An admin with no list carries every test-device permission.
+    assert.deepEqual(
+      (await ask({ role: 'admin', label: 'account:1' }, 'GET', '/devices'))
+        .perms,
+      [
+        'testDevices.read',
+        'testDevices.lease',
+        'testDevices.manage',
+        'testDevices.cloud',
+        'testDevices.shell',
+      ],
+    )
+    // A list naming a permission its role (now) lacks: the role's sentence.
+    assert.deepEqual(
+      await ask(
+        {
+          role: 'tester',
+          label: 'key:x',
+          permissions: ['testDevices.read', 'testDevices.lease'],
+        },
+        'POST',
+        '/leases',
+      ),
+      { status: 403, body: { error: NEEDS_LEASE } },
+    )
+  })
+
   it('a client that leaves before the engine answers ends the engine request', async () => {
     actor = { role: 'developer', label: 'key:abc' }
     const socket = controlSocketPath(path.join(dir, 'engine'), 'slow')
@@ -328,12 +492,18 @@ describe('/api/v2/test-devices on master and host', function () {
       origin: 'https://builds.example.test',
     })
     host = await c.startHost('h1')
-    for (const [name, role, projects] of [
+    for (const [name, role, projects, permissions] of [
       ['tester', 'tester', []],
       ['developer', 'developer', []],
       ['scoped', 'developer', ['fixture']],
-    ] as Array<[string, Role, string[]]>) {
-      const made = master.keys.create(localOperator, { name, role, projects })
+      ['readonly', 'developer', [], ['testDevices.read']],
+    ] as Array<[string, Role, string[], Permission[]?]>) {
+      const made = master.keys.create(localOperator, {
+        name,
+        role,
+        projects,
+        ...(permissions == null ? {} : { permissions }),
+      })
       keys.set(name, { token: made.token, id: made.id })
     }
     developerAccount = (
@@ -531,11 +701,11 @@ describe('/api/v2/test-devices on master and host', function () {
       assert.equal(proven.status, 200)
       assert.deepEqual(await proven.json(), {
         id: 'lease-1',
-        holder: `principal ${who.sub}`,
+        holder: who.sub,
       })
     })
 
-    it(`${role}: the interim gate lets a tester list, and a developer (scoped or not) use devices`, async () => {
+    it(`${role}: the testDevices.* gate lets a tester list, and a developer (scoped or not) use devices`, async () => {
       const tester = bearer('tester')
       for (const route of [
         '/devices',
@@ -557,9 +727,28 @@ describe('/api/v2/test-devices on master and host', function () {
       ] as const) {
         const reply = await send(node(), method, route, tester.headers)
         assert.equal(reply.status, 403, `${method} ${route}`)
-        assert.deepEqual(await reply.json(), { error: DEVELOPER_SENTENCE })
+        assert.deepEqual(await reply.json(), { error: NEEDS_LEASE })
+        const listed = await send(
+          node(),
+          method,
+          route,
+          bearer('readonly').headers,
+        )
+        assert.equal(listed.status, 403, `readonly ${method} ${route}`)
+        assert.deepEqual(await listed.json(), { error: LIST_LACKS_LEASE })
       }
       assert.equal(fakeEngineRequests(home()).length, before)
+      // The listed key's reads carry its list's permissions only.
+      const listed = await send(
+        node(),
+        'GET',
+        '/devices',
+        bearer('readonly').headers,
+      )
+      assert.equal(listed.status, 200)
+      assert.deepEqual(principalOf(node(), last(home())).perms, [
+        'testDevices.read',
+      ])
       for (const name of ['developer', 'scoped']) {
         const reply = await send(
           node(),
@@ -569,13 +758,24 @@ describe('/api/v2/test-devices on master and host', function () {
             ...bearer(name).headers,
             'content-type': 'application/json',
           },
-          '{"device":"mock-1","attach":{"platform":"mock"}}',
+          '{"device":"mock-1","holder":"ci run 42","attach":{"platform":"mock"}}',
         )
         assert.equal(reply.status, 200, name)
+        // The principal holds it; the client's holder text is its label.
+        assert.deepEqual(await reply.json(), {
+          id: 'lease-1',
+          holder: bearer(name).sub,
+          label: 'ci run 42',
+        })
         const seen = last(home())
         assert.equal(seen.method, 'POST')
         assert.equal(seen.url, '/v1/leases')
-        assert.equal(principalOf(node(), seen).sub, bearer(name).sub)
+        const principal = principalOf(node(), seen)
+        assert.equal(principal.sub, bearer(name).sub)
+        assert.deepEqual(principal.perms, [
+          'testDevices.read',
+          'testDevices.lease',
+        ])
       }
     })
 
@@ -716,6 +916,7 @@ describe('/api/v2/test-devices on master and host', function () {
     const good: Principal = {
       sub: 'key:1',
       role: 'developer',
+      perms: [],
       node: c.master.engine!.name,
       iat: now,
       exp: now + 60,
@@ -726,16 +927,22 @@ describe('/api/v2/test-devices on master and host', function () {
       signPrincipal(randomBytes(32), good),
       signPrincipal(key, { ...good, iat: now - 120, exp: now - 60 }),
       signPrincipal(key, { ...good, node: 'other' }),
+      // A payload with no perms: masond always sends them.
+      signPrincipal(key, {
+        ...good,
+        perms: undefined as unknown as Principal['perms'],
+      }),
     ])
       assert.equal((await ask(header)).statusCode, 401)
     const refused = fakeEngineRequests(masterHome())
-      .slice(-4)
+      .slice(-5)
       .map((seen) => seen.refused)
     assert.deepEqual(refused, [
       'want v1.<payload>.<mac>',
       'the signature does not match',
       'expired',
       'another node',
+      'principal has no perms',
     ])
   })
 })

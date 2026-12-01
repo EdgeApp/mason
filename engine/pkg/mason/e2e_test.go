@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -259,7 +260,8 @@ func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey str
 			r.Out.Header.Del("Authorization")
 			now := time.Now()
 			r.Out.Header.Set("X-Mason-Principal", masonengine.SignPrincipal(key, daemon.Principal{
-				Sub: "key:7", Role: "developer", Node: node, IssuedAt: now.Unix(), Expires: now.Add(time.Minute).Unix()}))
+				Sub: "key:7", Role: "developer", Perms: []string{daemon.PermTestDevicesRead, daemon.PermTestDevicesLease},
+				Node: node, IssuedAt: now.Unix(), Expires: now.Add(time.Minute).Unix()}))
 		},
 	}
 	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -281,6 +283,24 @@ func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey str
 }
 
 const masonPrefix = "/api/v2/test-devices"
+
+// proxyLeases lists the engine's leases through the signing proxy at url.
+func proxyLeases(t *testing.T, url, apiKey string) []daemon.Lease {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, url+masonPrefix+"/leases", nil)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}}}
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var out daemon.LeasesResult
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("leases: %d %v", res.StatusCode, err)
+	}
+	return out.Leases
+}
 
 // The built mason, with --target from config.json, against the built
 // mason-engine serve behind a signing TLS proxy: list, lease, a one-shot,
@@ -367,8 +387,12 @@ func TestE2E_MasonTarget(t *testing.T) {
 	if r := e.ok("devices", "--target", "t"); !strings.Contains(r.stdout, qualified) {
 		t.Errorf("devices: no %s in %s", qualified, r.stdout)
 	}
-	if r := e.ok("lease", "--target", "t", "--device", qualified); !strings.Contains(r.stdout+r.stderr, "@"+node) {
+	if r := e.ok("lease", "--target", "t", "--device", qualified, "--holder", "e2e run"); !strings.Contains(r.stdout+r.stderr, "@"+node) {
 		t.Errorf("lease: %s%s", r.stdout, r.stderr)
+	}
+	// The principal holds it; the CLI's holder text is its label.
+	if leases := proxyLeases(t, url, "e2e-key"); len(leases) != 1 || leases[0].Holder != "key:7" || leases[0].Label != "e2e run" {
+		t.Errorf("leases: %+v", leases)
 	}
 	for _, id := range []string{qualified, "mock-1"} {
 		if r := e.ok("device", id, "tapOn", "Login", "--target", "t"); !strings.Contains(r.stdout, "✓ tapOn") {

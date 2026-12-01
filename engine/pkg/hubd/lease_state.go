@@ -232,7 +232,7 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	e := &leaseEntry{id: r.ID, device: r.Device, avd: r.AVD, holder: r.Holder, description: daemon.LeaseDescription(r.Description), durable: true, booted: r.Booted, ttl: time.Duration(r.TTLSec) * time.Second,
+	e := &leaseEntry{id: r.ID, device: r.Device, avd: r.AVD, holder: r.Holder, label: daemon.LeaseLabel(r.Label), description: daemon.LeaseDescription(r.Description), durable: true, booted: r.Booted, ttl: time.Duration(r.TTLSec) * time.Second,
 		max: time.Duration(r.MaxSec) * time.Second, starts: starts, expires: expires, ended: make(chan struct{})}
 	e.restored = r.State == daemon.LeaseActive && !starts.After(now)
 	if !now.Before(expires) || t.byID[r.ID] != nil || t.overlapLocked(e.tableKey(), starts, expires, nil) != nil {
@@ -392,7 +392,7 @@ func (s *Server) loadLeases() error {
 			changed = true
 			continue
 		}
-		changed = changed || r.Description != e.description
+		changed = changed || r.Description != e.description || r.Label != e.label
 		if e.pending() {
 			kept++
 		} else if e.restored {
