@@ -303,9 +303,21 @@ func (s *Session) Driver() core.Driver { return s.fr.driver }
 func (s *Session) Execute(ctx context.Context, step flow.Step) *StepOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.settleReport()
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
 	return s.applyDenial(s.withOutputs(s.executeLocked(ctx, step), call), call)
+}
+
+// settleReport writes the report index's pending progress before a call
+// answers, so its report.json is current when the caller sees the outcome
+// and no debounced write lands in the report directory afterwards (a
+// detach that discards the directory, or a test's TempDir cleanup, would
+// otherwise race it). Caller holds s.mu.
+func (s *Session) settleReport() {
+	if !s.closed {
+		s.fr.indexWriter.Flush()
+	}
 }
 
 // withOutputs records on out the files the call's policy wrote since the
@@ -369,6 +381,7 @@ func (s *Session) applyDenial(out *StepOutcome, call *CallerPolicy) *StepOutcome
 func (s *Session) ExecuteAll(ctx context.Context, steps []flow.Step, continueOnError bool) []*StepOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.settleReport()
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
 	outs := make([]*StepOutcome, 0, len(steps))
@@ -427,6 +440,7 @@ func (s *Session) RunTestFlow(ctx context.Context, f flow.Flow, opts TestFlowOpt
 func (s *Session) runFlow(ctx context.Context, f flow.Flow, opts *TestFlowOptions) *StepOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.settleReport()
 	if s.ended() {
 		return s.closedOutcome(flow.StepRunFlow, "runFlow")
 	}

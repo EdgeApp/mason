@@ -328,3 +328,36 @@ func TestComputeSummary(t *testing.T) {
 		t.Errorf("Pending = %d, want 1", summary.Pending)
 	}
 }
+
+// Flush writes a debounced progress update at once and leaves no timer to
+// write it again; after Close it writes nothing, so a directory removed
+// after Close stays removed.
+func TestIndexWriter_FlushNowAndNothingAfterClose(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "report.json")
+	w := NewIndexWriterFormats(tmpDir, &Index{Version: Version, Status: StatusRunning,
+		Flows: []FlowEntry{{ID: "flow-000", Status: StatusPending}}}, FormatJSON)
+
+	w.UpdateFlow("flow-000", &FlowUpdate{Status: StatusRunning, Commands: CommandSummary{Total: 1, Passed: 1}})
+	w.Flush()
+	if w.timer != nil {
+		t.Fatal("Flush left the debounce timer running")
+	}
+	idx, err := ReadIndex(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Flows[0].Commands.Passed; got != 1 {
+		t.Fatalf("report.json after Flush: passed = %d, want 1", got)
+	}
+
+	w.Close()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	w.UpdateFlow("flow-000", &FlowUpdate{Status: StatusRunning, Commands: CommandSummary{Total: 1, Passed: 1}})
+	w.Flush()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("Flush after Close wrote report.json (%v)", err)
+	}
+}
