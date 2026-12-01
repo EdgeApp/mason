@@ -179,6 +179,8 @@ ${command.map((word) => `    <string>${xml(word)}</string>`).join('\n')}
     system.writeFile(file, plist, owner, 0o644)
     const domain = `gui/${user.uid}`
     system.run('launchctl', ['bootout', `${domain}/${label}`], true)
+    // A label left disabled (launchctl disable, or unload -w) refuses bootstrap.
+    system.run('launchctl', ['enable', `${domain}/${label}`])
     system.run('launchctl', ['bootstrap', domain, file])
     return { label, file, user: user.name, uid: user.uid, data }
   }
@@ -355,9 +357,19 @@ export function hostSystem(
     },
     run(command, args, allowFailure = false): void {
       try {
-        exec(command, args, { stdio: 'ignore' })
+        exec(command, args, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'ignore', 'pipe'],
+        })
       } catch (error) {
-        if (!allowFailure) throw error
+        if (allowFailure) return
+        // The command's own words say why (launchctl's "Bootstrap failed: 5").
+        const stderr = String(
+          (error as { stderr?: unknown }).stderr ?? '',
+        ).trim()
+        throw new Error(
+          `${[command, ...args].join(' ')} failed: ${stderr === '' ? (error as Error).message : stderr}`,
+        )
       }
     },
   }
@@ -405,6 +417,7 @@ ${command.map((word) => `    <string>${xml(word)}</string>`).join('\n')}
 `
     system.writeFile(file, plist, root, 0o644)
     system.run('launchctl', ['bootout', `system/${HELPER_LABEL}`], true)
+    system.run('launchctl', ['enable', `system/${HELPER_LABEL}`])
     system.run('launchctl', ['bootstrap', 'system', file])
     return { label: HELPER_LABEL, file }
   }
