@@ -98,6 +98,8 @@ export interface WorkerSpec {
   setup?: boolean
   slots?: number
   workspaceRoots?: string[]
+  /** The public origin it reports for device tickets (`--web-origin`). */
+  webOrigin?: string
 }
 
 export interface Cluster {
@@ -248,6 +250,7 @@ export async function cluster(
         heartbeatMs: 0,
         ...engineFor(spec.name),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
+        ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
           flushMs: 50,

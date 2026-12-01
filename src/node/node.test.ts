@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { createServer as createHttpsServer } from 'node:https'
 import { createServer as createNetServer, type AddressInfo } from 'node:net'
+import { hostname } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
@@ -29,6 +30,7 @@ import {
   masterConfigured,
   nodeStatus,
   reachableAddresses,
+  webAddress,
   startNode,
   statusFromFiles,
   webPortFor,
@@ -947,6 +949,66 @@ describe('Configuration-free nodes', function () {
     assert.match(v6Node.web!.url, /^https:\/\/\[::1\]:/)
     v6.stop()
     await v6Done
+  })
+
+  it('names a web listener by its address, or by the host name for a wildcard bind', () => {
+    assert.equal(webAddress('https', '10.0.0.5', 9320), 'https://10.0.0.5:9320')
+    assert.equal(webAddress('http', '::1', 9320), 'http://[::1]:9320')
+    for (const listen of [undefined, '0.0.0.0', '::'])
+      assert.equal(
+        webAddress('https', listen, 9320),
+        `https://${hostname()}:9320`,
+      )
+  })
+
+  it('takes a worker’s --web-origin as an https origin and passes it on to its service', () => {
+    const parsed = parseRoleCommand('worker', [
+      '--listen',
+      '127.0.0.1',
+      '--web-plain',
+      '--web-origin',
+      'https://worker.example.test/',
+    ])
+    assert.equal(parsed.options.webOrigin, 'https://worker.example.test')
+    assert.deepEqual(parsed.serviceArgs, [
+      '--listen',
+      '127.0.0.1',
+      '--web-origin',
+      'https://worker.example.test/',
+      '--web-plain',
+    ])
+    assert.equal(
+      parseRoleCommand('worker', [
+        '--web-origin',
+        'https://w.example.test:8443',
+      ]).options.webOrigin,
+      'https://w.example.test:8443',
+    )
+    // Without an https origin a plain worker would send browsers to http,
+    // where its Secure session cookie is dropped.
+    assert.throws(
+      () =>
+        parseRoleCommand('worker', ['--listen', '127.0.0.1', '--web-plain']),
+      /--web-plain on a worker needs --web-origin/,
+    )
+    for (const value of [
+      'http://w.example.test',
+      'https://w.example.test/path',
+      'https://w.example.test/?q',
+      'https://user@w.example.test',
+      'w.example.test',
+    ])
+      assert.throws(
+        () => parseRoleCommand('worker', ['--web-origin', value]),
+        /--web-origin must be an https origin/,
+        value,
+      )
+    for (const role of ['master', 'host'] as const)
+      assert.throws(
+        () =>
+          parseRoleCommand(role, ['--web-origin', 'https://w.example.test']),
+        /--web-origin is for a worker/,
+      )
   })
 
   it('lists reachable addresses without link-local IPv6 ones', () => {

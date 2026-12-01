@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { asArray, asObject, asOptional, asString } from 'cleaners'
 import {
   isPermission,
@@ -126,6 +127,87 @@ export function storedPermissions(value: unknown): Permission[] | undefined {
 /** The names in a replicated or relayed list that this release knows; the rest only narrow it. */
 export const knownPermissions = (names: readonly string[]): Permission[] =>
   names.filter(isPermission)
+
+/** A key as a copy of the master's keys holds it: the host's `host_keys`, a worker's `auth_keys`. */
+export interface CopiedKeyRow {
+  id: string
+  hash: string
+  role: string
+  projects: string
+  branches: string
+  creator: number | null
+  expires_at: number | null
+  permissions: string | null
+}
+
+/** A key that a copy of the master's keys accepts. */
+export interface CopiedKey {
+  id: string
+  /** Its role, no higher than its creator's current role. */
+  role: Role
+  creator?: number
+  scopes: { projects: string[]; branches: string[] }
+  permissions?: Permission[]
+}
+
+/**
+ * A bearer token against a copy of the master's keys, by the one rule the
+ * host and every worker decide keys with: found by its id (or a builder
+ * token's digest) in `tables.keys`, compared in fixed time, not expired,
+ * and no higher than its creator's current role in `tables.accounts`.
+ * `malformed` is a token of neither form, `unknown` no such key (revoked
+ * keys are absent) or the wrong secret, and `expired` one past its time.
+ * Throws `Forbidden` when its creator is disabled, removed or unknown.
+ */
+export function copiedKey(
+  db: DatabaseSync,
+  tables:
+    | { keys: 'host_keys'; accounts: 'accounts' }
+    | { keys: 'auth_keys'; accounts: 'auth_accounts' },
+  token: unknown,
+  now: number,
+): CopiedKey | 'malformed' | 'unknown' | 'expired' {
+  const lookup = tokenLookup(token)
+  if (lookup == null) return 'malformed'
+  const row = (
+    lookup.by === 'id'
+      ? db
+          .prepare(`SELECT * FROM ${tables.keys} WHERE id=? AND format='v1'`)
+          .get(lookup.id)
+      : db
+          .prepare(
+            `SELECT * FROM ${tables.keys} WHERE hash=? AND format='builder'`,
+          )
+          .get(lookup.digest)
+  ) as CopiedKeyRow | undefined
+  // The comparison runs before the missing row is noticed: known and
+  // unknown keys take the same time.
+  const matches = digestMatches(lookup.digest, row?.hash)
+  if (row == null || !matches) return 'unknown'
+  if (row.expires_at != null && row.expires_at <= now) return 'expired'
+  const role = creatorLimitedRole(
+    asRole(row.role),
+    row.creator,
+    row.creator == null
+      ? undefined
+      : (db
+          .prepare(`SELECT * FROM ${tables.accounts} WHERE id=?`)
+          .get(row.creator) as
+          | { role: string; disabled: unknown; removed_at?: unknown }
+          | undefined),
+  )
+  const permissions = storedPermissions(row.permissions)
+  return {
+    id: row.id,
+    role,
+    ...(row.creator == null ? {} : { creator: Number(row.creator) }),
+    scopes: {
+      projects: JSON.parse(row.projects) as string[],
+      branches: JSON.parse(row.branches) as string[],
+    },
+    ...(permissions == null ? {} : { permissions }),
+  }
+}
 
 const asRow = asObject({
   id: asString,

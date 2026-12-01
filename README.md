@@ -7,7 +7,10 @@ each the same `mason` program:
   runs, build numbers and the Apple and GitHub credentials. It dials every
   other node over an authenticated WebSocket link and decides what runs where.
 - **workers** run Masonfile stages. They keep no configuration of their own;
-  the master tells each one which tools its node type needs.
+  the master tells each one which tools its node type needs. Each keeps a
+  copy of the master's API keys (digests only) for its test-device
+  listener, which it honours for the cluster's offline grace (72 hours by
+  default) while the master is away.
 - the **host** serves the catalog, installs, device registration and sign-in
   from a replicated cache, and keeps serving builds while the master is away.
   It holds no secrets. The master serves the same Install apps and Devices
@@ -110,6 +113,10 @@ own TLS for the master to reach:
 ```sh
 sudo masond host --install --listen 127.0.0.1 --port 9200 --web-plain --link-listen 0.0.0.0 --link-port 9310
 ```
+
+A worker behind a terminator also names the origin browsers reach it at, which
+its master puts in device tickets: `--web-origin https://worker.example.test`.
+A worker refuses `--web-plain` without it, since its session cookie needs HTTPS.
 
 On first start the master prints a six-digit setup code. Create the first
 administrator in the browser at the master's address, or from its terminal:
