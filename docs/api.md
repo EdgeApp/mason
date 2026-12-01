@@ -2516,3 +2516,108 @@ curl -sS -X POST "$MASON/api/v2/cloud/nodes" \
   -H 'Content-Type: application/json' \
   -d '{"name": "linux-1", "account": "do-main", "region": "sfo3", "size": "s-4vcpu-8gb", "type": "linux", "labels": ["setup", "android-signing"]}'
 ```
+
+## 18. Test devices
+
+`/api/v2/test-devices/<path>` is the node's device engine: `mason-engine`,
+which masond runs beside every master, worker and host and which lists and
+serves the phones, simulators and emulators attached to that node's own
+computer. The master (9300) and the host (9200) each serve their own
+engine's devices; the host answers these routes itself and never forwards
+them to the master.
+
+**The mapping.** A request for `/api/v2/test-devices/<path>` is the
+engine's `/v1/<path>`, with the method, query string, body and the
+device headers (`X-Maestro-Lease`, `X-Maestro-Api-Version`,
+`X-Maestro-Client-Machine`, `X-Maestro-Client-Outputs`,
+`X-Maestro-Request-Id`, `Content-Type`, `Accept`, `Range`) unchanged. The
+answer is the engine's: its status, headers and body, and its own error
+envelope. Bodies stream both ways with no limit of the node's own, so
+`GET /api/v2/test-devices/events` (server-sent events) and
+`GET /api/v2/test-devices/devices/<id>/stream` (a `video/mp4` stream)
+reach the client as the engine writes them, and a client that disconnects
+ends the engine's request. The caller's `Authorization`, cookies and
+Mason's own headers stop at the node; the engine is told who the caller is
+(`account:<id>` or `key:<id>`, and the role) in a header the node signs,
+and treats every caller as remote: it runs no shell step, reads no path on
+the node's computer and never stops.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-devices/devices"
+LEASE=$(curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"device": "mock-1", "attach": {"platform": "mock"}}' | jq -r .lease.id)
+curl -sS --max-time 4 -o screen.mp4 -H "Authorization: Bearer $KEY" \
+  -H "X-Maestro-Lease: $LEASE" \
+  "$MASON/api/v2/test-devices/devices/mock-1/stream"
+curl -sS -X DELETE -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-devices/leases/$LEASE"
+```
+
+Device and lease ids carry the node's name (`mock-1@lab`); a bare
+device id names the node's own. The lease's holder, when the request names
+none, is the caller:
+
+```json
+{
+  "ok": true,
+  "exitCode": 0,
+  "lease": {
+    "id": "00000000-0000-4000-8000-000000000001@lab",
+    "device": "mock-1@lab",
+    "holder": "principal key:0123456789abcdef0123456789abcdef",
+    "state": "active",
+    "startsAt": "2026-12-01T00:14:18Z",
+    "expiresAt": "2026-12-01T08:14:18Z",
+    "ttlSec": 28800,
+    "maxSec": 28800
+  },
+  "device": { "id": "mock-1@lab", "attached": true, "…": "…" }
+}
+```
+
+**Authentication.** The node's own:
+
+- On the master, an API key (`Authorization: Bearer`) or a master session,
+  with `x-mason-csrf` and a same-origin `Origin` on any request but `GET`,
+  `HEAD` and `OPTIONS`.
+- On the host, a key the host holds (its copy of the master's keys) or a
+  host session, with `x-mason-csrf` and a same-origin `Origin` on any
+  request but `GET` and `HEAD`. Before its first sync, and past its offline
+  grace window, the host answers 503 as for its builds (section 14).
+
+No credential is 401 `Sign in or use an API key`. Only a person's session
+or an API key may use test devices; any other caller is 403 `This caller
+cannot use test devices`.
+
+**Who may do what.** A `tester` may `GET` (or `HEAD`) `devices`, `leases`,
+`leases/<id>`, `events`, `status` and `hub`, to list devices and leases;
+anything else is 403 `Your role (tester) can only list test devices and
+leases`. A `developer`, `manager` or `admin` may use devices: lease them,
+run flows and one-shot commands, install apps, take screenshots and stream.
+A key's project and branch scopes do not restrict test devices.
+
+**Not served.** `shutdown`, `config` and everything under it, `hub/link`
+and `viewer` answer 404 `Not found` without reaching the engine, as does a
+path with an empty, `.` or `..` segment or an encoded `/`.
+
+**When the engine is not there.**
+
+| Status | Answer                                                                                                                              |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 503    | `This node has no device engine: mason-engine was not found`, with `engine: {state: "missing"}`: the node runs without one.         |
+| 503    | `The device engine is <state>`, with `engine: {state}`: it is starting, restarting after an exit, or failed and waiting to restart. |
+| 502    | `The device engine did not answer`: the engine closed or refused the connection before it answered.                                 |
+
+```json
+{
+  "error": "The device engine is restarting",
+  "engine": { "state": "restarting" }
+}
+```
+
+`GET /api/v2/node` gives the engine's `state`, `restarts` and `version`.
+An engine that stays `failed` with `HUB_RUNNING` in `masond status` shares
+its home with another node's engine: give each node on that computer its
+own `MASON_DAEMON_HOME` (the README's "A worker on the master's computer").

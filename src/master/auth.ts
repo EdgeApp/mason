@@ -1,6 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { asObject } from 'cleaners'
 import type { Request } from 'express'
+import { sameSecret } from '../auth/accounts.js'
 import {
   asClientHash,
   identifierOf,
@@ -31,8 +32,6 @@ export const LOCKOUT = {
 const digest = (token: string): string =>
   createHash('sha256').update(token).digest('hex')
 const token = (): string => randomBytes(32).toString('base64url')
-const same = (a: string, b: string): boolean =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
 /** A refused sign-in: wrong credentials, or locked until a time. */
 export class SignInRefused extends Error {
@@ -339,7 +338,7 @@ export function checkCsrf(req: Request, session: MasterSession): void {
   const proof =
     req.get('x-mason-csrf') ??
     (req.body as { csrf?: unknown } | undefined)?.csrf
-  if (typeof proof !== 'string' || !same(proof, session.csrf))
+  if (typeof proof !== 'string' || !sameSecret(proof, session.csrf))
     throw new SignInRefused('Invalid request proof')
 }
 
@@ -371,7 +370,7 @@ export class SetupGate {
       code == null ||
       typeof guess !== 'string' ||
       !/^[0-9]{6}$/.test(guess) ||
-      !same(guess, code)
+      !sameSecret(guess, code)
     ) {
       this.failures++
       this.nextAt = this.now() + 5000 * 2 ** (this.failures - 1)

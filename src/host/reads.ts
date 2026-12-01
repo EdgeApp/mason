@@ -123,7 +123,7 @@ export function hostMasonfileCommits(
  * signed-in host session; 503 while the host waits for its master or is in
  * maintenance.
  */
-function hostAuthenticate(host: HostRuntime): RequestHandler {
+export function hostAuthenticate(host: HostRuntime): RequestHandler {
   return (req, res, next) => {
     try {
       host.builds.ready()

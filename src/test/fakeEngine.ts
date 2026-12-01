@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
@@ -10,7 +10,12 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -25,6 +30,15 @@ import { fileURLToPath } from 'node:url'
  * exits 1; `exit:<n>` exits n without a word; `silent` never says READY;
  * `mute` says READY and answers every status with 503; `slow:<ms>` answers
  * status after ms.
+ *
+ * The front socket checks `X-Mason-Principal` against the key it read, as
+ * the real engine does, and records every request it gets in
+ * `<home>/fake-engine-requests.jsonl`. It answers `GET /v1/devices` with
+ * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
+ * principal, `GET /v1/events` with one event and then holds it open, and
+ * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
+ * holds it open (a request that closes early is recorded). Any other
+ * request is answered with the size and SHA-256 of the body it sent.
  */
 export interface FakeEngineSpec {
   mode?: string
@@ -81,6 +95,132 @@ export function fakeEngineBinary(
   return file
 }
 
+/** One request on the fake engine's front socket. */
+export interface FakeEngineRequest {
+  method: string
+  url: string
+  headers: Record<string, string | string[] | undefined>
+  /** The verified principal's payload; none when the header did not verify. */
+  principal?: Record<string, unknown>
+  /** Why the header did not verify. */
+  refused?: string
+  bytes: number
+  sha256: string
+  /** Set when the client left before the answer ended. */
+  closedEarly?: boolean
+}
+
+/** The requests a fake engine's front socket got, in a home. */
+export function fakeEngineRequests(home: string): FakeEngineRequest[] {
+  const file = path.join(home, 'fake-engine-requests.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as FakeEngineRequest)
+}
+
+/** The header's payload when it verifies with `key` for `node`, else why not. */
+function verify(
+  key: Buffer | undefined,
+  node: string | undefined,
+  header: string | undefined,
+): { principal: Record<string, unknown> } | { refused: string } {
+  if (key == null) return { refused: 'no key' }
+  const [version, payload, mac] = (header ?? '').split('.')
+  if (version !== 'v1' || payload == null || mac == null)
+    return { refused: 'want v1.<payload>.<mac>' }
+  const want = createHmac('sha256', key)
+    .update('mason-principal-v1\n')
+    .update(payload)
+    .digest()
+  const given = Buffer.from(mac, 'base64url')
+  if (given.length !== want.length || !timingSafeEqual(given, want))
+    return { refused: 'the signature does not match' }
+  const principal = JSON.parse(
+    Buffer.from(payload, 'base64url').toString(),
+  ) as Record<string, unknown>
+  const now = Math.floor(Date.now() / 1000)
+  if (Number(principal.exp) <= now) return { refused: 'expired' }
+  if (principal.node !== node) return { refused: 'another node' }
+  return { principal }
+}
+
+/** The fake engine's front socket. */
+function frontHandler(
+  home: string,
+  key: Buffer | undefined,
+  node: string | undefined,
+): (req: IncomingMessage, res: ServerResponse) => void {
+  const log = (entry: FakeEngineRequest): void => {
+    appendFileSync(
+      path.join(home, 'fake-engine-requests.jsonl'),
+      JSON.stringify(entry) + '\n',
+    )
+  }
+  return (req, res) => {
+    const hash = createHash('sha256')
+    let bytes = 0
+    req.on('data', (chunk: Buffer) => {
+      bytes += chunk.length
+      hash.update(chunk)
+    })
+    req.on('end', () => {
+      const checked = verify(
+        key,
+        node,
+        req.headers['x-mason-principal'] as string | undefined,
+      )
+      const entry: FakeEngineRequest = {
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        ...checked,
+        bytes,
+        sha256: hash.digest('hex'),
+      }
+      log(entry)
+      const json = (status: number, body: unknown): void => {
+        res
+          .writeHead(status, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify(body))
+      }
+      if ('refused' in checked) {
+        json(401, { error: { code: 'USAGE', message: checked.refused } })
+        return
+      }
+      const route = (req.url ?? '').split('?')[0]
+      const holdOpen = (type: string, first: string | Buffer): void => {
+        res.writeHead(200, { 'Content-Type': type })
+        res.write(first)
+        res.on('close', () => {
+          if (!res.writableFinished) log({ ...entry, closedEarly: true })
+        })
+      }
+      if (req.method === 'GET' && route === '/v1/devices')
+        json(200, {
+          devices: [
+            { id: 'mock-1', platform: 'mock' },
+            { id: 'mock-2', platform: 'mock' },
+          ],
+        })
+      else if (req.method === 'POST' && route === '/v1/leases')
+        json(200, {
+          id: 'lease-1',
+          holder: `principal ${String(checked.principal.sub)}`,
+        })
+      else if (req.method === 'GET' && route === '/v1/events')
+        holdOpen('text/event-stream', 'event: hello\ndata: {}\n\n')
+      else if (
+        req.method === 'GET' &&
+        /^\/v1\/devices\/[^/]+\/stream$/.test(route!)
+      )
+        holdOpen('video/mp4', Buffer.from('fake-mp4-chunk'))
+      else json(200, { bytes, sha256: entry.sha256 })
+    })
+  }
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')
@@ -128,8 +268,10 @@ async function serve(argv: string[]): Promise<void> {
     argv,
     stdin: argv.includes('--exit-with-stdin'),
   }
+  let principalKey: Buffer | undefined
   if (existsSync(keyFile)) {
     const key = readFileSync(keyFile)
+    principalKey = key
     record.key = {
       sha256: createHash('sha256').update(key).digest('hex'),
       bytes: key.length,
@@ -189,13 +331,7 @@ async function serve(argv: string[]): Promise<void> {
     }),
   )
   servers.push(
-    await listen(front, (_req, res) => {
-      res.writeHead(401, { 'Content-Type': 'application/json' }).end(
-        JSON.stringify({
-          error: { code: 'USAGE', message: 'missing X-Mason-Principal' },
-        }),
-      )
-    }),
+    await listen(front, frontHandler(home, principalKey, flag(argv, '--name'))),
   )
   if (mode === 'silent') return
   process.stdout.write(

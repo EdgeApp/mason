@@ -12,7 +12,7 @@ import {
 } from '../auth/routes.js'
 import { LinkError, type Link } from '../link/link.js'
 import type { Session } from '../auth/accounts.js'
-import { forwardRoutes } from './forward.js'
+import { forwardRoutes, sessionRequestProven } from './forward.js'
 import { deviceCallbackRoutes } from '../devices/routes.js'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
 import { storedDetails } from '../master/projectDetails.js'
@@ -40,7 +40,9 @@ import {
   type PageNode,
   type PageSubject,
 } from '../node/webRoutes.js'
-import { hostReader } from './reads.js'
+import { hostAuthenticate, hostReader } from './reads.js'
+import type { Actor } from '../master/roles.js'
+import { testDevicesRoutes } from '../node/testDevices.js'
 import { cliVersionGate } from '../shared/cliVersion.js'
 import { version } from '../version.js'
 
@@ -343,6 +345,42 @@ function unavailable(
 
 const WAITING = 'This Mason host is waiting for its master.'
 
+/**
+ * The caller of the host's test devices: a key from the host's replica or a
+ * host session, as for its reads; a session's request that changes
+ * something also needs a same-origin `Origin` and its `x-mason-csrf` proof,
+ * as the forwarder asks.
+ */
+function hostTestDevicesAuth(host: HostRuntime): express.RequestHandler {
+  const authenticate = hostAuthenticate(host)
+  return (req, res, next) => {
+    authenticate(req, res, () => {
+      const actor = res.locals.actor as Actor
+      if (
+        !actor.label.startsWith('account:') ||
+        req.method === 'GET' ||
+        req.method === 'HEAD'
+      ) {
+        next()
+        return
+      }
+      const context = sessionContext(req, host.accounts)
+      if (
+        context == null ||
+        !sessionRequestProven(
+          req,
+          context.session.csrf,
+          req.get('x-mason-csrf'),
+        )
+      ) {
+        res.status(403).json({ error: 'Invalid request proof' })
+        return
+      }
+      next()
+    })
+  }
+}
+
 /** The host's public web listener: catalog, installs and sign-in from its cache. */
 export function hostApp(
   context: WebAppContext & { host?: HostRuntime },
@@ -360,6 +398,14 @@ export function hostApp(
     })
     return app
   }
+  // The device engine's API is this host's own, never forwarded to the
+  // master, and comes before any body parser: bodies stream through.
+  app.use(
+    testDevicesRoutes({
+      engine: () => context.testDevices?.(),
+      authenticate: hostTestDevicesAuth(host),
+    }),
+  )
   // Webhooks are relayed or kept for the master even past the grace window, and
   // stages upload and fetch artifacts by their tokens and grants.
   app.use(host.webhooks.routes())
