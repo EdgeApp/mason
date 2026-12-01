@@ -91,6 +91,7 @@ func Brand() engine.Brand {
 		Description: description,
 		Path:        path,
 		Commands:    tree,
+		Remote:      remoteTarget(),
 	}
 }
 
@@ -227,6 +228,7 @@ func run(argv, env []string, stderr io.Writer, mk func() (*cli.App, []cli.Flag))
 		// run: it shows its commands instead.
 		argv = []string{"mason", "--help"}
 	}
+	runEnv.Store(&env)
 	app, flags := mk()
 	cmds.SetEnv(app, env)
 	args, err := deviceArgs(argv, app, flags)

@@ -50,6 +50,12 @@ type daemonOpts struct {
 	Target string
 	// CAFile adds a trust root for a self-signed hub (--ca / MAESTRO_D_CA).
 	CAFile string
+	// Remote is the node the brand's --target resolved to (nil: none). It
+	// is set after the parse, from remoteName, remoteKeyFile and remotePin.
+	Remote        *common.Target
+	remoteName    string
+	remoteKeyFile string
+	remotePin     string
 
 	// DeviceConfig is the path passed to serve --config.
 	DeviceConfig string
@@ -344,12 +350,13 @@ func parseDaemonArgs(args []string, flags []dflag, stepKeys map[string]string) (
 // up for local runs) is dropped with a notice. Appium capabilities are
 // refused from either source: a hub attaches no Appium for a remote caller.
 func (o *daemonOpts) checkTargeted() error {
-	if o.Target == "" {
+	if !o.remote() {
 		return nil
 	}
+	target := o.targetFlag()
 	for _, name := range []string{"output-dir", "user-data-dir"} {
 		if o.explicit[name] {
-			return daemon.Errorf(daemon.CodeUsage, "--%s names a directory on the daemon's host; it cannot be used with --target-hub", name)
+			return daemon.Errorf(daemon.CodeUsage, "--%s names a directory on the daemon's host; it cannot be used with %s", name, target)
 		}
 	}
 	if v, _ := o.Attach.Extra["capsFile"].(string); v != "" {
@@ -357,10 +364,10 @@ func (o *daemonOpts) checkTargeted() error {
 		if o.explicit["caps"] {
 			flag = "--caps"
 		}
-		return daemon.Errorf(daemon.CodeUsage, "%s cannot be used with --target-hub: a hub attaches no Appium driver for a remote caller", flag)
+		return daemon.Errorf(daemon.CodeUsage, "%s cannot be used with %s: a hub attaches no Appium driver for a remote caller", flag, target)
 	}
 	if o.Attach.OutputDir != "" {
-		fmt.Fprintf(os.Stderr, "note: ignoring MAESTRO_OUTPUT=%s with --target-hub (it names a directory on the daemon's host)\n", o.Attach.OutputDir)
+		fmt.Fprintf(os.Stderr, "note: ignoring MAESTRO_OUTPUT=%s with %s (it names a directory on the daemon's host)\n", o.Attach.OutputDir, target)
 		o.Attach.OutputDir = ""
 		kept := o.AttachSet[:0]
 		for _, n := range o.AttachSet {

@@ -31,7 +31,9 @@ type Target struct {
 
 // Defaults names the target each use reads when none is given.
 type Defaults struct {
-	// Test is the testing commands' target (read from P3 on).
+	// Test is stored and not read: the testing commands run on this
+	// computer without --target (MASON_TARGET included), and on the node
+	// --target names with it.
 	Test string `json:"test,omitempty"`
 	// Builds is the remote groups' target, builds and test --build included.
 	Builds string `json:"builds,omitempty"`

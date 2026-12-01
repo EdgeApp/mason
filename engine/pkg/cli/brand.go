@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"flag"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -35,6 +36,170 @@ type Brand struct {
 	Path func(path string) string
 	// Commands replaces the engine's top-level tree with the binary's own (nil: kept).
 	Commands func(base []*cli.Command) []*cli.Command
+	// Remote, when set, gives the testing commands --target, --key-file and
+	// --pin in place of --target-hub, --ca and the client --token (nil:
+	// maestro-d's flags).
+	Remote *RemoteTarget
+}
+
+// RemoteTarget is a brand's --target: a name the brand resolves to a node,
+// whose engine its client reaches over HTTPS.
+type RemoteTarget struct {
+	// Resolve is the node --target names, with --key-file's key and --pin's
+	// pin in place of its own when given. Its error is reported as it is
+	// coded (a *daemon.Error's code; any other error exits 1).
+	Resolve func(name, keyFile, pin string) (*common.Target, error)
+}
+
+const (
+	remoteTargetUsage  = "Run on the node of this target (a name from the client's targets) instead of the local daemon"
+	remoteKeyFileUsage = "With --target: send the API key in this file instead of the target's"
+	remotePinUsage     = "With --target: trust this pin (sha256//…) instead of the target's"
+)
+
+// dflags are the hook's flags in a dflag table.
+func (r *RemoteTarget) dflags() []dflag {
+	return []dflag{
+		common.StringFlag("target", remoteTargetUsage, nil, func(o *daemonOpts, v string) { o.remoteName = v }),
+		common.StringFlag("key-file", remoteKeyFileUsage, nil, func(o *daemonOpts, v string) { o.remoteKeyFile = v }),
+		common.StringFlag("pin", remotePinUsage, nil, func(o *daemonOpts, v string) { o.remotePin = v }),
+	}
+}
+
+// CLIFlags are the hook's flags as urfave flags, a new slice on every call.
+func (r *RemoteTarget) CLIFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{Name: "target", Usage: remoteTargetUsage},
+		&cli.StringFlag{Name: "key-file", Usage: remoteKeyFileUsage},
+		&cli.StringFlag{Name: "pin", Usage: remotePinUsage},
+	}
+}
+
+// remoteKey holds the brand's *RemoteTarget in the app's Metadata.
+const remoteKey = "remoteTarget"
+
+// remoteOf is the hook of the app c runs in (nil for maestro-d).
+func remoteOf(c *cli.Context) *RemoteTarget {
+	if c == nil || c.App == nil {
+		return nil
+	}
+	hook, _ := c.App.Metadata[remoteKey].(*RemoteTarget)
+	return hook
+}
+
+// deviceListCommand is `device list`, which `devices --target` runs.
+func deviceListCommand() *cli.Command {
+	for _, c := range daemonDeviceCommand.Subcommands {
+		if c.Name == "list" {
+			return c
+		}
+	}
+	panic("device list is missing")
+}
+
+// devicesRemoteArgs is `devices --target`'s argv for `device list`.
+func devicesRemoteArgs(c *cli.Context) ([]string, error) {
+	if c.Bool("all") {
+		return nil, daemon.Errorf(daemon.CodeUsage, "--all lists this computer's shut-down simulators; it cannot be used with --target")
+	}
+	if c.Bool("json") {
+		return []string{"--json"}, nil
+	}
+	return nil, nil
+}
+
+// screenshotRemoteArgs is `screenshot --target`'s argv for `get`.
+func screenshotRemoteArgs(c *cli.Context) ([]string, error) {
+	out := c.Args().First()
+	if out == "" {
+		out = "screenshot.png"
+	}
+	return []string{"screenshot", "--out", out}, nil
+}
+
+// listenerTokenUsage is --token's usage where it is only the listener's.
+const listenerTokenUsage = "Bearer token required on the --http listener of a daemon this command starts"
+
+// swapTarget is set with the hook's flags where --target-hub stood, and
+// without --target-hub and --ca; --token goes too unless the set has
+// --http, where it stays as the spawned daemon's listener token. set
+// itself when hook is nil or set has no --target-hub. set is never written.
+func swapTarget(set []dflag, hook *RemoteTarget) []dflag {
+	if hook == nil || !slices.ContainsFunc(set, func(f dflag) bool { return f.Name == "target-hub" }) {
+		return set
+	}
+	http := slices.ContainsFunc(set, func(f dflag) bool { return f.Name == "http" })
+	out := make([]dflag, 0, len(set)+1)
+	for _, f := range set {
+		switch f.Name {
+		case "target-hub":
+			out = append(out, hook.dflags()...)
+		case "ca":
+		case "token":
+			if http {
+				f.Usage = listenerTokenUsage
+				out = append(out, f)
+			}
+		default:
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// swapTargetHelp is a description built from a set that held targetFlags,
+// with its flag lines swapped as swapTarget swaps the set. A description
+// with no --target-hub line is returned unchanged.
+func swapTargetHelp(desc string, hook *RemoteTarget) string {
+	hubLine := common.FlagUsage(targetFlags[:1])
+	if hook == nil || !strings.Contains(desc, hubLine) {
+		return desc
+	}
+	caLine := common.FlagUsage(targetFlags[1:2])
+	tokenLine := common.FlagUsage(common.One(tokenFlag))
+	httpLine := common.FlagUsage(daemonSpawnFlags[2:3])
+	if strings.Contains(desc, httpLine) {
+		listener := tokenFlag
+		listener.Usage = listenerTokenUsage
+		desc = strings.Replace(desc, tokenLine, common.FlagUsage(common.One(listener)), 1)
+	} else {
+		desc = strings.Replace(desc, tokenLine, "", 1)
+	}
+	desc = strings.Replace(desc, caLine, "", 1)
+	return strings.Replace(desc, hubLine, common.FlagUsage(hook.dflags()), 1)
+}
+
+// remoteOr is the action of a urfave testing command (devices,
+// screenshot) under a hook: local unless --target, --key-file or --pin
+// is given; with --target, delegate runs with the argv argv builds.
+func remoteOr(local cli.ActionFunc, delegate func() *cli.Command, argv func(c *cli.Context) ([]string, error)) cli.ActionFunc {
+	return func(c *cli.Context) error {
+		if c.String("target") == "" {
+			for _, f := range []string{"key-file", "pin"} {
+				if c.IsSet(f) {
+					return common.FinishErr(daemon.Errorf(daemon.CodeUsage, "--%s needs --target", f), false)
+				}
+			}
+			return local(c)
+		}
+		args, err := argv(c)
+		if err != nil {
+			return common.FinishErr(err, false)
+		}
+		for _, f := range []string{"target", "key-file", "pin"} {
+			if v := c.String(f); v != "" {
+				args = append(args, "--"+f, v)
+			}
+		}
+		cmd := delegate()
+		set := flag.NewFlagSet(cmd.Name, flag.ContinueOnError)
+		if err := set.Parse(append([]string{"--"}, args...)); err != nil {
+			return common.FinishErr(daemon.WrapErr(daemon.CodeUsage, err), false)
+		}
+		child := cli.NewContext(c.App, set, c)
+		child.Command = cmd
+		return cmd.Action(child)
+	}
 }
 
 // MaestroD is maestro-d's brand: today's names, help and environment.
@@ -117,8 +282,9 @@ func rewriteHelp(s string) string {
 	return s
 }
 
-// oneShotFlagUsage is the common flag table a one-shot's --help prints.
-func oneShotFlagUsage() string { return rewriteHelp(common.FlagUsage(oneShotFlags)) }
+// oneShotFlagUsage is the common flag table a one-shot's --help prints:
+// table, the one the running app parses with.
+func oneShotFlagUsage(table []dflag) string { return rewriteHelp(common.FlagUsage(table)) }
 
 // NewApp builds the client app for brand b without running it. It sets the
 // process's daemon brand and engine cache directory. For maestro-d the app
@@ -174,7 +340,7 @@ func NewApp(b Brand) *cli.App {
 		Flags:       flags,
 		Action:      testCommand.Action,
 		Commands:    commands,
-		Metadata:    map[string]any{versionLineKey: b.versionLine()},
+		Metadata:    map[string]any{versionLineKey: b.versionLine(), remoteKey: b.Remote},
 	}
 }
 
@@ -212,6 +378,10 @@ var (
 	runnerDevRe = regexp.MustCompile(`^ --device (\S+)$`)
 	runnerFlag  = regexp.MustCompile(`^(.*?) --device (\S+)(.*)$`)
 	runnerBare  = regexp.MustCompile(`maestro-runner([^-A-Za-z]|$)`)
+	// targetHubValueRe and targetHubRe are --target-hub with and without a
+	// value, which a brand with a --target hook spells --target.
+	targetHubValueRe = regexp.MustCompile(`--target-hub=\S+`)
+	targetHubRe      = regexp.MustCompile(`--target-hub\b`)
 )
 
 func newRewriter(b Brand, base []*cli.Command) *rewriter {
@@ -232,6 +402,16 @@ func newRewriter(b Brand, base []*cli.Command) *rewriter {
 			re   *regexp.Regexp
 			with string
 		}{regexp.MustCompile(`\b` + from + `\b`), to})
+	}
+	if b.Remote != nil {
+		// The brand's --target replaces --target-hub, in the examples too.
+		rw.repl = append(rw.repl, struct {
+			re   *regexp.Regexp
+			with string
+		}{targetHubValueRe, "--target lab"}, struct {
+			re   *regexp.Regexp
+			with string
+		}{targetHubRe, "--target"})
 	}
 	env(daemon.EnvHome, b.HomeEnv)
 	env(daemon.EnvBin, b.BinEnv)
@@ -326,9 +506,21 @@ func (rw *rewriter) commands(cmds []*cli.Command) []*cli.Command {
 		cp.Usage = rw.text(c.Usage)
 		cp.UsageText = rw.text(c.UsageText)
 		cp.ArgsUsage = rw.text(c.ArgsUsage)
-		cp.Description = rw.text(c.Description)
+		cp.Description = rw.text(swapTargetHelp(c.Description, rw.brand.Remote))
 		cp.Flags = rw.flags(c.Flags)
 		cp.Subcommands = rw.commands(c.Subcommands)
+		if hook := rw.brand.Remote; hook != nil {
+			switch c {
+			case devicesCommand:
+				cp.Flags = append(cp.Flags, hook.CLIFlags()...)
+				cp.Action = remoteOr(c.Action, deviceListCommand, devicesRemoteArgs)
+				cp.Description += "\n\n" + "With --target <name>, lists the target node's devices, as `" + rw.brand.Name + " devices list --target <name>`."
+			case screenshotCommand:
+				cp.Flags = append(cp.Flags, hook.CLIFlags()...)
+				cp.Action = remoteOr(c.Action, func() *cli.Command { return daemonGetCommand }, screenshotRemoteArgs)
+				cp.Description += "\n\n" + "With --target <name>, captures the device on the target node, as `" + rw.brand.Name + " device <id> get screenshot --target <name>`."
+			}
+		}
 		out = append(out, &cp)
 	}
 	return out
@@ -339,7 +531,18 @@ func (rw *rewriter) commands(cmds []*cli.Command) []*cli.Command {
 // it adds them by identity.
 func (rw *rewriter) flags(flags []cli.Flag) []cli.Flag {
 	out := make([]cli.Flag, 0, len(flags))
+	hubFlags := rw.brand.Remote != nil && slices.ContainsFunc(flags, func(f cli.Flag) bool { return f.Names()[0] == "target-hub" })
 	for _, f := range flags {
+		if hubFlags {
+			// test's --target-hub, --token and --ca: the hook's three.
+			switch f.Names()[0] {
+			case "target-hub":
+				out = append(out, rw.brand.Remote.CLIFlags()...)
+				continue
+			case "token", "ca":
+				continue
+			}
+		}
 		v := reflect.ValueOf(f)
 		if f == cli.HelpFlag || f == cli.VersionFlag || v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 			out = append(out, f)

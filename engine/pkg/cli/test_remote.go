@@ -124,7 +124,7 @@ type hubFlowResult struct {
 func runHubTest(ctx context.Context, cfg *RunConfig, opts daemonOpts) error {
 	workers := max(cfg.Parallel, 1)
 	if len(cfg.Devices) != workers {
-		return daemon.Errorf(daemon.CodeUsage, "test --target-hub requires one leased --device per worker (got %d for %d)", len(cfg.Devices), workers)
+		return daemon.Errorf(daemon.CodeUsage, "test %s requires one leased --device per worker (got %d for %d)", opts.targetFlag(), len(cfg.Devices), workers)
 	}
 	flows, err := validateAndParseFlows(cfg)
 	if err != nil {

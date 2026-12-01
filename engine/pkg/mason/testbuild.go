@@ -1,6 +1,9 @@
 package mason
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"slices"
@@ -9,11 +12,14 @@ import (
 	"github.com/urfave/cli/v2"
 
 	engine "github.com/devicelab-dev/maestro-runner/pkg/cli"
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/cmds"
 )
 
-// buildFlags are mason test's own flags: the build to test, and where it
-// comes from.
+// buildFlags are mason test's own flags: the build to test, and its
+// project. Where it comes from is --target, the testing commands' flag:
+// the node the flows run on, which serves the build too (default
+// MASON_TARGET, then the builds default, with the flows run here).
 var buildFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:  "build",
@@ -22,10 +28,6 @@ var buildFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:  "project",
 		Usage: "The project (its slug) whose run --build takes for a branch: needed when several projects have succeeded runs on it",
-	},
-	&cli.StringFlag{
-		Name:  "target",
-		Usage: "The target --build downloads from (a name from mason targets list; default MASON_TARGET, then the builds default)",
 	},
 	// Hidden: --data is how the other remote commands reach a local node,
 	// and builds are not served there, so it is refused with that reason.
@@ -51,13 +53,21 @@ func withBuild(test *cli.Command) {
 			return usagef("mason test takes no --data: it runs the flows on this computer's devices")
 		}
 		if ref == "" {
-			if c.String("target") != "" {
-				return usagef("--target names where --build downloads from: give --build <run id|branch> too")
-			}
+			// --target alone runs the flows on the target's node.
 			if c.String("project") != "" {
 				return usagef("--project names the project whose build --build takes: give --build <run id|branch> too")
 			}
 			return nil
+		}
+		// As the flows refuse them, but before the download sends the key
+		// to a builds target the user did not name.
+		if c.String("target") == "" {
+			switch {
+			case c.String("key-file") != "":
+				return usagef("--key-file needs --target")
+			case c.String("pin") != "":
+				return usagef("--pin needs --target")
+			}
 		}
 		root := c.Lineage()[1]
 		// A set but empty MAESTRO_APP_FILE names no app: urfave counts it set.
@@ -72,7 +82,15 @@ func withBuild(test *cli.Command) {
 		// The engine's handler exits without waiting for removeOnSignal's.
 		withdraw := onSignalExit(func() { _ = os.RemoveAll(dir) })
 		stop = func() { withdraw(); unwatch() }
-		file, err := cmds.FetchBuild(c, masonVersion(), ref, c.String("project"), c.String("target"), root.String("platform"), dir)
+		target := c.String("target")
+		// The download takes the flows' --key-file and --pin too.
+		where := client.Options{Target: target, KeyFile: c.String("key-file"), Pin: c.String("pin")}
+		file, err := cmds.FetchBuild(c, masonVersion(), ref, c.String("project"), where, root.String("platform"), dir)
+		var status *client.StatusError
+		if target != "" && errors.As(err, &status) && status.Status == http.StatusNotFound && status.Message == "Not found" {
+			// A worker serves no runs or builds: every path but its own is 404.
+			return fmt.Errorf("target %q serves no builds (HTTP 404): builds come from a master or host target", target)
+		}
 		if err != nil {
 			return err
 		}

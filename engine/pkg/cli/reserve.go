@@ -129,7 +129,7 @@ func runReserve(ctx context.Context, o *daemonOpts, args []string) error {
 	if err != nil {
 		// The hub asked answered "no route" itself: name it as the user
 		// wrote it. A peer's refusal, which the mesh names, passes as is.
-		if de, ok := err.(*daemon.Error); ok && de.Details["reason"] == "reservations-unsupported" && o.Target != "" &&
+		if de, ok := err.(*daemon.Error); ok && de.Details["reason"] == "reservations-unsupported" && o.remote() &&
 			de.Details["hub"] == c.BaseURL() {
 			return daemon.ReservationsUnsupported(targetLabel(o))
 		}

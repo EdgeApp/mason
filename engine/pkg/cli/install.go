@@ -252,7 +252,11 @@ already has it) and installed on the device's machine.
 		if err != nil {
 			return err
 		}
-		if id, _, err = heldLease(ctx, client, o, id); err != nil {
+		var info *daemon.DeviceInfo
+		if id, info, err = heldLease(ctx, client, o, id); err != nil {
+			return err
+		}
+		if err := leasedElsewhere(client, o, id, info); err != nil {
 			return err
 		}
 		app, err := filepath.Abs(args[0])
@@ -262,16 +266,16 @@ already has it) and installed on the device's machine.
 		if _, err := os.Stat(app); err != nil {
 			return daemon.Errorf(daemon.CodeUsage, "install: %v", err)
 		}
-		if o.Target != "" {
+		if o.remote() {
 			u, err := uploadPath(ctx, client, id, app, o.JSON)
 			if err != nil {
-				return err
+				return leaseHint(client, o, id, err)
 			}
 			app = u.Ref
 		}
 		res, err := client.InstallApp(ctx, id, daemon.InstallRequest{App: app, Reinstall: o.force, Platform: o.Attach.Platform})
 		if err != nil {
-			return err
+			return leaseHint(client, o, id, err)
 		}
 		if o.JSON {
 			common.PrintJSON(os.Stdout, res)
