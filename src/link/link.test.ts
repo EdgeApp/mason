@@ -53,6 +53,7 @@ async function worker(
     {
       role: 'worker',
       data: path.join(root, name),
+      port: 0,
       linkPort: 0,
       listen: '127.0.0.1',
       heartbeatMs: 0,
@@ -924,6 +925,7 @@ describe('Master-dialed links', function () {
       {
         role: 'worker',
         data: path.join(root, 'w'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,

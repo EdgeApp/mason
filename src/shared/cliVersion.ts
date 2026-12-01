@@ -46,7 +46,7 @@ export interface CliVersionRefusal {
  */
 export function cliVersionRefusal(
   cli: string,
-  role: 'master' | 'host',
+  role: 'master' | 'host' | 'worker',
   version: string,
 ): CliVersionRefusal | undefined {
   const oldest = oldestCliVersion(version)
@@ -83,7 +83,7 @@ export function cliVersionRefusal(
  * a CLI can always read which versions the node accepts.
  */
 export function cliVersionGate(
-  role: 'master' | 'host',
+  role: 'master' | 'host' | 'worker',
   version: string,
 ): RequestHandler {
   // A version the rule cannot read fails here, at startup.

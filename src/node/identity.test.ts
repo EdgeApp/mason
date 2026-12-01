@@ -253,6 +253,8 @@ describe('Node identity and data directory', function () {
         'worker',
         '--data',
         dir,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',

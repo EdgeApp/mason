@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
-import type { Server } from 'node:http'
+import type { RequestListener, Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { hostname, networkInterfaces } from 'node:os'
 import path from 'node:path'
@@ -55,6 +55,7 @@ import type { NodeRegistry } from '../master/nodes.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
+import { workerApp } from '../worker/web.js'
 import {
   EngineSupervisor,
   type EngineOptions,
@@ -62,7 +63,20 @@ import {
 } from './engine.js'
 
 export type Role = 'master' | 'worker' | 'host'
-export const defaultPorts = { master: 9300, host: 9200, link: 9310 }
+export const defaultPorts = {
+  master: 9300,
+  host: 9200,
+  link: 9310,
+  worker: 9320,
+}
+
+/**
+ * The port a node's web listener takes: `--port` when given, otherwise its
+ * role's default (a master with a co-worker is a master).
+ */
+export function webPortFor(role: Role, port?: number): number {
+  return port ?? defaultPorts[role]
+}
 
 export interface NodeOptions {
   role: Role
@@ -356,9 +370,7 @@ export async function startNode(
     }
     const engineStatus = (): EngineStatus | undefined => engine?.status()
     const webOptions: WebOptions = {
-      port:
-        options.port ??
-        (options.role === 'host' ? defaultPorts.host : defaultPorts.master),
+      port: webPortFor(options.role, options.port),
       ...(options.listen == null ? {} : { listen: options.listen }),
       ...(options.webCert == null ? {} : { webCert: options.webCert }),
       ...(options.webKey == null ? {} : { webKey: options.webKey }),
@@ -367,6 +379,28 @@ export async function startNode(
     const testEndpoints = options.testEndpoints === true
     let web: RunningNode['web']
     let link: RunningNode['link']
+    /** Serves `app` on the web listener, closed with the node. */
+    const serveWeb = async (
+      app: RequestListener,
+      certificate: WebCertificate | undefined,
+    ): Promise<Server> => {
+      const server = await listenWeb(app, certificate, webOptions)
+      cleanup.push(
+        () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections()
+            server.close(() => resolve())
+          }),
+      )
+      const scheme = certificate == null ? 'http' : 'https'
+      const host = options.listen ?? hostname()
+      web = {
+        server,
+        url: `${scheme}://${host.includes(':') ? `[${host}]` : host}:${boundPort(server)}`,
+        ...(certificate == null ? {} : { certificate }),
+      }
+      return server
+    }
     let setupCode: string | undefined
     const masterDb = databases.get('master.sqlite')
     const master =
@@ -468,16 +502,9 @@ export async function startNode(
                 : { version: options.webVersion }),
               ...(hostRuntime == null ? {} : { host: hostRuntime }),
             })
-      const server = await listenWeb(app, certificate, webOptions)
+      const server = await serveWeb(app, certificate)
       // Requests the host forwards reach the same app on an owner-only socket.
       if (master != null) await master.forwarder.listen(app, dir)
-      cleanup.push(
-        () =>
-          new Promise<void>((resolve) => {
-            server.closeAllConnections()
-            server.close(() => resolve())
-          }),
-      )
       // The live pages' socket, closed before the listener so pages reconnect.
       const accept =
         master != null
@@ -489,14 +516,7 @@ export async function startNode(
         const live = serveLive(server, accept)
         cleanup.push(() => live.close())
       }
-      const scheme = certificate == null ? 'http' : 'https'
-      const host = options.listen ?? hostname()
-      web = {
-        server,
-        url: `${scheme}://${host.includes(':') ? `[${host}]` : host}:${boundPort(server)}`,
-        ...(certificate == null ? {} : { certificate }),
-      }
-      if (hostRuntime != null)
+      if (hostRuntime != null && web != null)
         hostRuntime.web = {
           url: web.url,
           ...(certificate == null ? {} : { pin: certificate.pin }),
@@ -623,6 +643,31 @@ export async function startNode(
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
     }
+    // A worker's own listener, for its engine's API; a co-worker's engine is
+    // served by its master's. Builds never need it: when its port cannot be
+    // bound (another process holds it), the worker still links and builds,
+    // and says so in its log and its status. A bad --web-cert still stops
+    // the start, as it does on every role.
+    let webNotice: string | undefined
+    if (options.role === 'worker') {
+      const certificate = webCertificate(identity, webOptions)
+      try {
+        await serveWeb(
+          workerApp({
+            link: (): Link | undefined => workerLink(),
+            engine: engineStatus,
+            testDevices: (): EngineSupervisor | undefined => engine,
+            ...(options.webVersion == null
+              ? {}
+              : { version: options.webVersion }),
+          }),
+          certificate,
+        )
+      } catch (error) {
+        webNotice = workerWebNotice(webOptions.port, error)
+        log(webNotice)
+      }
+    }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
     if (master != null) {
@@ -689,9 +734,10 @@ export async function startNode(
           }),
       ...backupLine(master),
       ...(engine == null ? {} : { engine: engine.status() }),
-      ...(master == null || master.notices().length === 0
-        ? {}
-        : { notices: master.notices() }),
+      ...noticesOf([
+        ...(webNotice == null ? [] : [webNotice]),
+        ...(master?.notices() ?? []),
+      ]),
     })
     const nodeHandlers: Record<string, ControlHandler> = {
       ...(master == null
@@ -788,6 +834,23 @@ export async function startNode(
     await close()
     throw error
   }
+}
+
+/** `NodeStatus.notices`, when there are any. */
+function noticesOf(notices: string[]): { notices?: string[] } {
+  return notices.length === 0 ? {} : { notices }
+}
+
+/**
+ * A worker whose web listener did not start: it links and builds, but
+ * serves no `/api/v2/test-devices` until it is restarted with a free port.
+ */
+export function workerWebNotice(port: number, error: unknown): string {
+  const reason =
+    (error as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE'
+      ? `port ${port} is in use`
+      : ((error as Error | undefined)?.message ?? String(error))
+  return `The worker’s web listener did not start (${reason}): /api/v2/test-devices is unavailable, and builds still run. Restart the worker with --port to use another port.`
 }
 
 /** `NodeStatus.backup`, on a master whose backups are configured. */

@@ -92,3 +92,31 @@ export const asNodeInfo = asObject<NodeInfo>({
   cli: asOptional(asObject({ oldest: asString })),
   engine: asOptional(asNodeEngineInfo),
 })
+
+/**
+ * A worker's `GET /api/v2/node` on its own listener (`masond worker
+ * --port`, 9320 by default), which serves only this and
+ * `/api/v2/test-devices`. A worker never serves the web app.
+ */
+export interface WorkerNodeInfo {
+  role: 'worker'
+  /** The Mason version the worker runs. */
+  version: string
+  /** Whether its link to the master is up: it checks every API key with the master. */
+  state: 'ok' | 'waitingForMaster'
+  /** The GitHub repository and version of the release this worker runs. */
+  release?: { repository: string; version: string }
+  /** The oldest `mason` CLI this worker accepts. */
+  cli: { oldest: string }
+  /** The worker's device engine, when it runs one. */
+  engine?: NodeEngineInfo
+}
+
+export const asWorkerNodeInfo = asObject<WorkerNodeInfo>({
+  role: asValue('worker'),
+  version: asString,
+  state: asValue('ok', 'waitingForMaster'),
+  release: asOptional(asObject({ repository: asString, version: asString })),
+  cli: asObject({ oldest: asString }),
+  engine: asOptional(asNodeEngineInfo),
+})

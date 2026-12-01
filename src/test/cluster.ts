@@ -242,6 +242,7 @@ export async function cluster(
       {
         role: 'worker',
         data: path.join(root, spec.name),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,

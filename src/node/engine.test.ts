@@ -1087,7 +1087,15 @@ const wait = setInterval(() => {
     const roleArgs = {
       master: ['master', '--port', '0', '--listen', '127.0.0.1'],
       coWorker: ['master', '--worker', '--port', '0', '--listen', '127.0.0.1'],
-      worker: ['worker', '--link-port', '0', '--listen', '127.0.0.1'],
+      worker: [
+        'worker',
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       host: [
         'host',
         '--port',

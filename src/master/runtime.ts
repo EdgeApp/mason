@@ -8,6 +8,7 @@ import type { MethodTable, Stream } from '../link/link.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
+import { testDevicesAuthMethods } from './testDevicesAuth.js'
 import { MasterAuth } from './auth.js'
 import { Forwarder } from './forward.js'
 import { People } from './people.js'
@@ -327,7 +328,13 @@ export class Master {
       methods: (role): MethodTable =>
         mergeMethods(
           role === 'worker'
-            ? mergeMethods(this.scheduler.methods(), this.nodeStates.methods())
+            ? mergeMethods(
+                mergeMethods(
+                  this.scheduler.methods(),
+                  this.nodeStates.methods(),
+                ),
+                testDevicesAuthMethods(this.keys),
+              )
             : this.hosts.methods(),
           options.methods?.(role) ?? {},
         ),
