@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -317,20 +318,33 @@ func TestE2E_DeviceFarmPending(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// Kill the client once the daemon has recorded the new session, so the
+	// kill lands while the provider waits on it, not inside its Create.
+	recorded := func() bool {
+		sessions := fake.CreatedSessions()
+		return len(sessions) > created && slices.Contains(ledgerRefs(t, e), sessions[created])
+	}
 	deadline := time.Now().Add(10 * time.Second)
-	for len(fake.CreatedSessions()) == created && time.Now().Before(deadline) {
+	for !recorded() {
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("(d): no recorded session after 10 s: created %v, ledger=%v", tails(fake.CreatedSessions()), ledgerRefs(t, e))
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	time.Sleep(time.Second)
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	// The provider acknowledges Stop before it settles final device minutes
-	// and removes the launch from the daemon's ledger.
+	// and removes the launch from the daemon's ledger. Ask the fake first:
+	// a recorded Stop means the ledger entry was written before it, so a
+	// missing ledger afterwards means the entry was removed.
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		_, err := os.Stat(filepath.Join(e.home, "run", "cloud.json"))
-		if allStopped(fake) && os.IsNotExist(err) {
-			break
+		if allStopped(fake) {
+			if _, err := os.Stat(filepath.Join(e.home, "run", "cloud.json")); os.IsNotExist(err) {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("(d): cleanup after 5 s: all stopped=%t, ledger=%v", allStopped(fake), ledgerRefs(t, e))
