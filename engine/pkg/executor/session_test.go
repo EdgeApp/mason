@@ -109,6 +109,24 @@ func TestSession_ExecuteRecordsSteps(t *testing.T) {
 	}
 }
 
+// Each call's report.json is current when the call answers, with no
+// debounced write left to land in the report directory afterwards.
+func TestSession_ReportIsCurrentWhenAStepAnswers(t *testing.T) {
+	s, dir := newTestSession(t, SessionConfig{Name: "sess"}, mock.Config{})
+	if out := s.Execute(context.Background(), mustStep(t, `tapOn: Login`)); !out.Success {
+		t.Fatalf("tapOn failed: %+v", out)
+	}
+	idx, _ := readReport(t, dir)
+	if c := idx.Flows[0].Commands; c.Passed != 1 || c.Running != 0 {
+		t.Fatalf("report.json after Execute: %+v", c)
+	}
+	s.ExecuteAll(context.Background(), []flow.Step{mustStep(t, `tapOn: Next`), mustStep(t, `tapOn: Done`)}, false)
+	idx, _ = readReport(t, dir)
+	if c := idx.Flows[0].Commands; c.Passed != 3 || c.Running != 0 {
+		t.Fatalf("report.json after ExecuteAll: %+v", c)
+	}
+}
+
 func TestSession_FailureAndOptional(t *testing.T) {
 	s, dir := newTestSession(t, SessionConfig{}, mock.Config{})
 

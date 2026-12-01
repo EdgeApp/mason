@@ -22,6 +22,7 @@ type IndexWriter struct {
 	timer     *time.Timer
 	immediate chan struct{}
 	done      chan struct{}
+	closed    bool // Close has run: nothing more is written
 }
 
 // NewIndexWriter creates a new IndexWriter that keeps every report format
@@ -75,12 +76,32 @@ func (w *IndexWriter) UpdateFlow(flowID string, update *FlowUpdate) {
 		return
 	}
 
-	// Debounced flush for progress updates (100ms)
+	// Debounced flush for progress updates (100ms). A timer that fires
+	// after a flush has already written its update (Flush, a terminal
+	// update, Close) writes nothing: the flush stopped it too late.
 	if w.timer == nil {
-		w.timer = time.AfterFunc(100*time.Millisecond, func() {
-			w.flush()
+		var t *time.Timer
+		t = time.AfterFunc(100*time.Millisecond, func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.timer != t || w.closed {
+				return
+			}
+			w.flushLocked()
 		})
+		w.timer = t
 	}
+}
+
+// Flush writes the pending progress updates now, without waiting for the
+// debounce, and writes nothing when none is pending or after Close.
+func (w *IndexWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || len(w.pending) == 0 {
+		return
+	}
+	w.flushLocked()
 }
 
 // End marks the run as complete.
@@ -97,10 +118,14 @@ func (w *IndexWriter) End() {
 	w.flushLocked()
 }
 
-// Close shuts down the IndexWriter and flushes any pending updates.
+// Close shuts down the IndexWriter and flushes any pending updates. Nothing
+// is written after it returns.
 func (w *IndexWriter) Close() {
 	close(w.done)
-	w.flush()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushLocked()
+	w.closed = true
 }
 
 // GetIndex returns the current index (for reading).
