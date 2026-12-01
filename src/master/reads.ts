@@ -239,6 +239,7 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
     ...(setup == null ? {} : { setup }),
     failures: master.appleSigning.setupFailures(),
     settingUp: master.appleTeamsInSetup(),
+    disconnected: master.appleSigning.disconnected(),
   }
 }
 

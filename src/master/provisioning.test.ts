@@ -731,6 +731,107 @@ describe('Devices across nodes', function () {
     })
   })
 
+  it('U15.11 a disconnected team gets no device; connected again, the registered devices of its apps go to it', async () => {
+    const master = c.master.master!
+    const OTHER = 'KLMNO12345'
+    const otherKey = fakeConnectKey()
+    apple.teamKeys.push({ team: OTHER, key: otherKey })
+    const key = (master.settings.value('apple') as Json).teams[TEAM]
+    await master.settings.set(admin, 'apple', {
+      teams: { [TEAM]: key, [OTHER]: { ...otherKey, name: 'Other Team' } },
+    })
+    master.saveProject(admin, 'others', {
+      repository: c.repo('fixtures/others-2').url,
+      rules: [{ pattern: 'main', mode: 'automatic' }],
+      apps: [
+        {
+          bundleId: 'app.example.other2',
+          name: 'Other',
+          platforms: ['ios'],
+          apple: { team: OTHER },
+        },
+      ],
+    })
+    const asked = (udid: string): string[] =>
+      apple.calls
+        .filter(
+          (call) =>
+            call.path.startsWith('/v1/devices') &&
+            (call.path.includes(encodeURIComponent(udid)) ||
+              call.path.includes(udid) ||
+              call.body?.data?.attributes?.udid === udid),
+        )
+        .map((call) => call.team!)
+    assert.deepEqual(await master.setAppleTeamConnected(admin, OTHER, false), {
+      team: OTHER,
+      connected: false,
+    })
+    assert.deepEqual(master.appleSigning.disconnected(), [OTHER])
+    assert.equal(master.appleSigning.connect(OTHER), undefined)
+    const udidF = 'A'.repeat(39) + '6'
+    master.hosts.deliver(
+      {
+        id: 'device-disconnected-1',
+        kind: 'device',
+        payload: {
+          udid: udidF,
+          product: 'iPhone14,5',
+          model: 'iPhone 13',
+          osVersion: '26.0',
+          accountId: tester.id,
+          name: 'One team',
+        },
+      },
+      c.fingerprint('host'),
+    )
+    await master.provisioning.poke()
+    assert.deepEqual(
+      {
+        ...(db()
+          .prepare('SELECT status,message FROM devices WHERE udid=?')
+          .get(udidF) as Json),
+      },
+      { status: 'registered', message: '' },
+    )
+    assert(!asked(udidF).includes(OTHER))
+    assert(asked(udidF).includes(TEAM))
+    // A disconnected team's app ID does not sign.
+    await assert.rejects(
+      master.appleSigning.signing(master.projects.get('others'), {
+        name: 'build/ios/sign',
+        apple: { app: 'app.example.other2', distribution: 'adHoc' },
+      } as never),
+      /Other Team \(KLMNO12345\) is disconnected from this master/,
+    )
+    // Connected again, the registered device goes to the team.
+    await master.setAppleTeamConnected(admin, OTHER, true)
+    assert.deepEqual(master.appleSigning.disconnected(), [])
+    await master.provisioning.poke()
+    assert(asked(udidF).includes(OTHER))
+    assert.equal(
+      (
+        db()
+          .prepare('SELECT status FROM devices WHERE udid=?')
+          .get(udidF) as Json
+      ).status,
+      'registered',
+    )
+    assert.deepEqual(
+      db()
+        .prepare(
+          "SELECT action,target FROM audit WHERE action IN ('apple.connect','apple.disconnect') ORDER BY id",
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        { action: 'apple.disconnect', target: OTHER },
+        { action: 'apple.connect', target: OTHER },
+      ],
+    )
+    master.projects.remove(admin, 'others')
+    await master.settings.set(admin, 'apple', { teams: { [TEAM]: key } })
+  })
+
   it('U15.4/U15.1 prepare-for-device on the host makes a job pinned to the build’s branch and commit; renames and removals go to the master', async () => {
     const master = c.master.master!
     const appId = Number(

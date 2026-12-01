@@ -80,6 +80,7 @@ export const STATUS = {
   needs_code: t('warning', 'lock', 'Needs a code'),
   setting_up: t('running', 'sync', 'Setting up'),
   not_set_up: t('neutral', 'circle', 'Not set up'),
+  disconnected: t('neutral', 'block', 'Disconnected'),
   invited: t('info', 'link', 'Invited'),
   expired: t('danger', 'error', 'Expired'),
   backed_up: t('success', 'check_circle', 'Backed up'),

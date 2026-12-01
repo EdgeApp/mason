@@ -468,6 +468,7 @@ export class Master {
       if (
         team != null &&
         this.storedAppleTeams()[team] == null &&
+        !this.appleSigning.disconnected().includes(team) &&
         (this.appleListedTeams == null || listed?.connect === true) &&
         this.appleSigning.setupFailures()[team] == null &&
         !this.appleTeamsSettingUp.has(team) &&
@@ -930,10 +931,16 @@ export class Master {
   /** Runs the Apple setup of the matching app IDs in the background; stop() waits for it. */
   setupApple(which: (app: ProjectApp) => boolean): void {
     if (this.stopped) return
+    const disconnected = this.appleSigning.disconnected()
     for (const app of this.projects
       .list()
       .flatMap((project) => project.apps)
-      .filter((entry) => entry.apple != null && which(entry))) {
+      .filter(
+        (entry) =>
+          entry.apple != null &&
+          !disconnected.includes(entry.apple.team) &&
+          which(entry),
+      )) {
       // One setup per app ID at a time: a second waits, then finds what the
       // first made, so Apple never gets the same profile twice.
       const previous = this.appleQueue.get(app.bundleId) ?? Promise.resolve()
@@ -977,10 +984,14 @@ export class Master {
       else this.appleTeamsSettingUp.delete(team)
     }
     count(1)
+    const stored = this.storedAppleTeams()
     try {
       const result = await run
       this.database.audit(actor, 'apple.setup', result.team.id)
       this.appleSigning.setupSucceeded(result.team.id)
+      // A team set up for the first time gets the devices registered before it.
+      if (stored[result.team.id] == null)
+        void this.provisioning.join(result.team.id)
       return result
     } catch (error) {
       // A session that ended says so itself: sign in again.
@@ -995,6 +1006,45 @@ export class Master {
   /** The teams being set up now. */
   appleTeamsInSetup(): string[] {
     return [...this.appleTeamsSettingUp.keys()]
+  }
+
+  /**
+   * Connects an Apple team to this master or disconnects it
+   * (`POST /api/v2/apple/teams/:team/connection`). A disconnected team's
+   * key, if stored, is kept but not used: no device is registered with it,
+   * nothing is made at Apple for it, and its app IDs do not sign. Connected
+   * again, it is set up as a team this master uses, and the registered
+   * devices of its apps' classes are registered with it.
+   */
+  async setAppleTeamConnected(
+    actor: Actor,
+    team: string,
+    connected: boolean,
+  ): Promise<{ team: string; connected: boolean }> {
+    allow(actor, 'apple.change')
+    const others = this.appleSigning
+      .disconnected()
+      .filter((entry) => entry !== team)
+    await this.settings.set(actor, 'apple', {
+      disconnected: connected ? others : [...others, team],
+    })
+    this.database.audit(
+      actor,
+      connected ? 'apple.connect' : 'apple.disconnect',
+      team,
+    )
+    this.noteMissingAppleTeams()
+    if (connected && this.apple.ready()) {
+      if (this.storedAppleTeams()[team] == null) this.setupNewAppleTeam(team)
+      else
+        this.setupApple(
+          (app) =>
+            app.apple?.team === team && this.appleSigning.incomplete(app),
+        )
+    }
+    if (connected && this.storedAppleTeams()[team] != null)
+      void this.provisioning.join(team)
+    return { team, connected }
   }
 
   /**
@@ -1026,11 +1076,13 @@ export class Master {
       const assigned = new Set(this.appleTeamApps().keys())
       // The only team paired with its App Store Connect provider, and those this master uses.
       const listed = teams.filter((team) => team.paired)
+      const disconnected = this.appleSigning.disconnected()
       const chosen = teams.filter(
         (team) =>
-          (listed.length === 1 && listed[0]!.id === team.id) ||
-          stored[team.id] != null ||
-          assigned.has(team.id),
+          !disconnected.includes(team.id) &&
+          ((listed.length === 1 && listed[0]!.id === team.id) ||
+            stored[team.id] != null ||
+            assigned.has(team.id)),
       )
       const failed = this.appleSigning.setupFailures()
       for (const team of chosen) {
@@ -1137,8 +1189,9 @@ export class Master {
     const before = this.appleSigning.missingTeams()
     let appleId: string | undefined | null = null
     const missing: Record<string, { name: string; error: string }> = {}
+    const disconnected = this.appleSigning.disconnected()
     for (const [team, apps] of this.appleTeamApps()) {
-      if (stored[team] != null) continue
+      if (stored[team] != null || disconnected.includes(team)) continue
       if (listed == null ? !before.includes(team) : listed.includes(team))
         continue
       // The session is read only when a team is missing.

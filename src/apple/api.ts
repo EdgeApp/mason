@@ -28,6 +28,7 @@ export function appleApi(master: Master): Router {
       '/api/v2/apple/certificates',
       '/api/v2/apple/profiles',
       '/api/v2/apple/setup',
+      '/api/v2/apple/teams',
     ],
     express.json({ limit: '2mb' }),
     authenticate(master),
@@ -59,6 +60,22 @@ export function appleApi(master: Master): Router {
         (app) => app.apple?.team === result.team.id && service.incomplete(app),
       )
       return result
+    }),
+  )
+  // A team connected to this master, or disconnected from it.
+  router.post(
+    '/api/v2/apple/teams/:team/connection',
+    json(async (req, res) => {
+      allow(actorOf(res), 'apple.change')
+      const connected = (req.body as { connected?: unknown } | undefined)
+        ?.connected
+      if (typeof connected !== 'boolean')
+        throw new Error('connected is true or false')
+      return await master.setAppleTeamConnected(
+        actorOf(res),
+        asTeam(req.params.team),
+        connected,
+      )
     }),
   )
   router.get(
@@ -148,6 +165,7 @@ export function appleApi(master: Master): Router {
       '/api/v2/apple/certificates',
       '/api/v2/apple/profiles',
       '/api/v2/apple/setup',
+      '/api/v2/apple/teams',
     ],
     apiErrors,
   )

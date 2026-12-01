@@ -125,7 +125,13 @@ async function body(req: IncomingMessage): Promise<Buffer> {
 export class FakeAppleConnect {
   server!: Server
   origin = ''
-  readonly calls: Array<{ method: string; path: string; body?: Doc }> = []
+  /** Each request, with the team whose key signed it once that is known. */
+  readonly calls: Array<{
+    method: string
+    path: string
+    body?: Doc
+    team?: string
+  }> = []
   readonly certificates = new Map<string, Doc>()
   readonly bundleIds = new Map<string, Doc>()
   readonly capabilities = new Map<string, string[]>()
@@ -391,15 +397,17 @@ export class FakeAppleConnect {
     }
     const json =
       raw.length === 0 ? undefined : (JSON.parse(raw.toString()) as Doc)
-    this.calls.push({
+    const call: (typeof this.calls)[number] = {
       method,
       path: p + url.search,
       ...(json == null ? {} : { body: json }),
-    })
+    }
+    this.calls.push(call)
     // The developer site's own API, with the Apple ID session's cookie.
     const portalBundle = /^\/services-account\/v1\/bundleIds\/([^/]+)$/.exec(p)
     if (portalBundle != null) return this.portal(req, portalBundle[1]!, json)
     const team = this.authorized(req)
+    if (team != null) call.team = team
     if (team == null)
       return {
         status: 401,

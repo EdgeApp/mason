@@ -715,6 +715,31 @@ describe('Apple setup on a master', function () {
         (await c.api(method, '/api/v2/apple/setup', body, developer)).status,
         403,
       )
+    // A team is disconnected from this master and connected again by a manager or administrator.
+    const connection = '/api/v2/apple/teams/ABCDE12345/connection'
+    assert.equal(
+      (await c.api('POST', connection, { connected: false }, developer)).status,
+      403,
+    )
+    assert.equal(
+      (
+        await c.api('POST', '/api/v2/apple/teams/bad/connection', {
+          connected: false,
+        })
+      ).status,
+      400,
+    )
+    assert.equal((await c.api('POST', connection, {})).status, 400)
+    assert.deepEqual(
+      (await c.api('POST', connection, { connected: false })).json,
+      { team: 'ABCDE12345', connected: false },
+    )
+    assert.deepEqual((await settingsPage()).disconnected, ['ABCDE12345'])
+    assert.deepEqual(
+      (await c.api('POST', connection, { connected: true })).json,
+      { team: 'ABCDE12345', connected: true },
+    )
+    assert.deepEqual((await settingsPage()).disconnected, [])
 
     // The Settings page says what is set up, and offers checking again.
     const signing = await settingsPage()

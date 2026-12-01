@@ -30,6 +30,9 @@ export const APPLE_SESSION_CODE_PATH = '/api/v2/apple/session/code'
 export const APPLE_SESSION_RESEND_PATH = '/api/v2/apple/session/resend'
 /** `POST /api/v2/apple/setup`: checks a team's signing again. */
 export const APPLE_SETUP_PATH = '/api/v2/apple/setup'
+/** `POST /api/v2/apple/teams/:team/connection`: connects a team to the master, or disconnects it. */
+export const appleTeamConnectionPath = (team: string): string =>
+  `/api/v2/apple/teams/${encodeURIComponent(team)}/connection`
 
 /** The settings areas the page reads. */
 export type SettingsArea =
@@ -262,6 +265,17 @@ export const asAppleSetupResult = asObject<AppleSetupResult>({
   team: asObject({ id: asString, name: asString }),
   key: asString,
   certificate: asString,
+})
+
+/** What `POST /api/v2/apple/teams/:team/connection` answers. */
+export interface AppleTeamConnection {
+  team: string
+  connected: boolean
+}
+
+export const asAppleTeamConnection = asObject<AppleTeamConnection>({
+  team: asString,
+  connected: asBoolean,
 })
 
 export const asGithubSetting = asObject<GithubSetting>({

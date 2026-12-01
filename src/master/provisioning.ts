@@ -34,6 +34,8 @@ export const MAX_DEVICE_BRANCHES = 20
 export class Provisioning {
   private running: Promise<void> | undefined
   private again = false
+  /** Teams just connected or set up, whose registered devices go to them next pass. */
+  private readonly joining = new Set<string>()
   private timer: NodeJS.Timeout | undefined
 
   constructor(
@@ -72,6 +74,7 @@ export class Provisioning {
       do {
         this.again = false
         await this.devices()
+        await this.joins()
         this.prepares()
       } while (this.again)
     })()
@@ -208,7 +211,18 @@ export class Provisioning {
         .run(`attempts:${device.id}`)
     }
     if (registered.length === 0) return
-    // The profiles that list devices are made again, each with every enabled device.
+    await this.remake(changed)
+    for (const { id, message } of registered)
+      this.setStatus(id, 'registered', message)
+    this.queueBuilds([
+      ...new Set(registered.flatMap((entry) => entry.projects)),
+    ])
+  }
+
+  /** Makes the profiles that list devices again, each with every enabled device. */
+  private async remake(
+    changed: Map<string, Set<ApplePlatform>>,
+  ): Promise<void> {
     for (const [team, platforms] of [...changed].sort(([a], [b]) =>
       a.localeCompare(b),
     ))
@@ -236,11 +250,64 @@ export class Provisioning {
               )
             })
       }
-    for (const { id, message } of registered)
-      this.setStatus(id, 'registered', message)
-    this.queueBuilds([
-      ...new Set(registered.flatMap((entry) => entry.projects)),
-    ])
+  }
+
+  /**
+   * Registers with a team just connected to this master, or just set up,
+   * every registered device whose class one of its apps fits, then makes
+   * the team's profiles again. A device whose note named only this team
+   * loses the note once the team takes it.
+   */
+  join(team: string): Promise<void> {
+    this.joining.add(team)
+    return this.poke()
+  }
+
+  private async joins(): Promise<void> {
+    for (const team of [...this.joining].sort()) {
+      this.joining.delete(team)
+      if (this.options.apple.connect(team) == null) continue
+      const devices = this.db
+        .prepare(
+          "SELECT d.id,d.udid,d.product,d.message,(SELECT name FROM account_devices WHERE device_id=d.id ORDER BY created_at LIMIT 1) name FROM devices d WHERE d.status='registered' ORDER BY d.id",
+        )
+        .all() as Array<{
+        id: number
+        udid: string
+        product: string
+        message: string
+        name: string | null
+      }>
+      const platforms = new Set<ApplePlatform>()
+      const label = this.options.apple.teamLabel(team)
+      for (const device of devices) {
+        const deviceClass = deviceClassOf(device.product)
+        if (
+          !this.projectsFor(deviceClass).some((entry) =>
+            entry.teams.includes(team),
+          )
+        )
+          continue
+        try {
+          await this.register(team, device)
+        } catch (error) {
+          this.options.log?.(
+            `Could not register a device with ${label}: ${(error as Error).message}`,
+          )
+          continue
+        }
+        for (const platform of applePlatforms)
+          if (deviceClasses[platform].includes(deviceClass ?? ''))
+            platforms.add(platform)
+        const note = `${TEAM_REFUSED_NOTE}${label},`
+        if (
+          device.message.startsWith(note) &&
+          !device.message.includes(TEAM_REFUSED_NOTE, note.length)
+        )
+          this.setStatus(device.id, 'registered')
+      }
+      if (platforms.size > 0) await this.remake(new Map([[team, platforms]]))
+    }
   }
 
   private attempt(device: number): number {
