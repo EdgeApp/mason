@@ -55,8 +55,8 @@ this same release on them.
   for Xcode and keychains.
 - Words after the role go to `masond <role> --install`: `master --worker` (the
   master also runs stages), `master --port 9400`, `host --port 8443 --link-port 9420`.
-  The defaults are 9300 for the master, 9200 for the host's web and 9310 for
-  links.
+  The defaults are 9300 for the master, 9200 for the host's web, 9320 for a
+  worker's web (`masond worker --port`) and 9310 for links.
 - `--version <x.y.z>` installs another release; without a role it installs only
   the programs, and `sudo masond <role> --install` starts it later.
 - `… | bash -s -- uninstall worker` stops the service and removes the programs

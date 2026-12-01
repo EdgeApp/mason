@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer as createHttpsServer } from 'node:https'
-import type { AddressInfo } from 'node:net'
+import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
@@ -31,6 +31,8 @@ import {
   reachableAddresses,
   startNode,
   statusFromFiles,
+  webPortFor,
+  workerWebNotice,
   type RunningNode,
 } from './serve.js'
 import {
@@ -313,7 +315,17 @@ describe('Configuration-free nodes', function () {
     for (let i = 0; i < 2; i++) {
       const io = testIO()
       const done = nodeMain(
-        ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+        [
+          'worker',
+          '--data',
+          data,
+          '--port',
+          '0',
+          '--link-port',
+          '0',
+          '--listen',
+          '127.0.0.1',
+        ],
         io,
       )
       const node = await io.node
@@ -328,7 +340,10 @@ describe('Configuration-free nodes', function () {
       )
       assert.equal(await controlRequest(node.dir, 'pairing'), key)
       assert(io.lines.includes(`Link: 127.0.0.1:${node.link!.port}`))
-      assert.equal(node.web, undefined)
+      // A worker serves its own web listener, on the ephemeral --port 0.
+      assert.match(node.web!.url, /^https:\/\/127\.0\.0\.1:\d+$/)
+      assert.notEqual(new URL(node.web!.url).port, String(node.link!.port))
+      assert(io.lines.includes(`Web: ${node.web!.url}`))
       // The link listener speaks TLS 1.3 with the hybrid group only.
       const response = await fetch(`https://127.0.0.1:${node.link!.port}/`, {
         dispatcher: insecure,
@@ -350,6 +365,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         data,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',
@@ -409,6 +426,57 @@ describe('Configuration-free nodes', function () {
     assert.equal(await hostDone, 0)
   })
 
+  it('keeps a worker and its link running when its web port is taken, and says so in its status', async () => {
+    const holder = createNetServer()
+    await new Promise<void>((resolve) =>
+      holder.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const taken = (holder.address() as AddressInfo).port
+    try {
+      const data = path.join(root, 'busy')
+      const io = testIO()
+      const done = nodeMain(
+        [
+          'worker',
+          '--data',
+          data,
+          '--port',
+          String(taken),
+          '--link-port',
+          '0',
+          '--listen',
+          '127.0.0.1',
+        ],
+        io,
+      )
+      const node = await io.node
+      const notice = workerWebNotice(taken, { code: 'EADDRINUSE' })
+      assert.match(notice, new RegExp(`port ${taken} is in use`))
+      assert.match(notice, /Restart the worker with --port/)
+      assert(io.lines.includes(notice))
+      assert.equal(node.web, undefined)
+      assert(!io.lines.some((line) => line.startsWith('Web: ')))
+      // The link still answers, and the worker still prints its pairing key.
+      assert(io.lines.some((line) => line.startsWith('Pairing key: ')))
+      const response = await fetch(`https://127.0.0.1:${node.link!.port}/`, {
+        dispatcher: insecure,
+      })
+      assert.equal(response.status, 426)
+      const status = testIO()
+      assert.equal(await nodeMain(['status', '--data', data], status), 0)
+      assert(status.lines.includes(`Notice: ${notice}`))
+      assert(!status.lines.some((line) => line.startsWith('Web: ')))
+      io.stop()
+      assert.equal(await done, 0)
+    } finally {
+      holder.close()
+    }
+    assert.match(
+      workerWebNotice(9320, new Error('listen EACCES')),
+      /did not start \(listen EACCES\)/,
+    )
+  })
+
   it('runs a master with a worker in one process and keeps a data directory to one role', async () => {
     assert.deepEqual(databaseFiles('master', true), [
       'master.sqlite',
@@ -445,7 +513,10 @@ describe('Configuration-free nodes', function () {
     await done
     const wrong = testIO()
     assert.equal(
-      await nodeMain(['worker', '--data', data, '--link-port', '0'], wrong),
+      await nodeMain(
+        ['worker', '--data', data, '--port', '0', '--link-port', '0'],
+        wrong,
+      ),
       1,
     )
     assert.match(
@@ -462,7 +533,17 @@ describe('Configuration-free nodes', function () {
     const io = testIO()
     const data = path.join(root, 'busy')
     const done = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       io,
     )
     const node = await io.node
@@ -482,6 +563,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         path.join(root, 'other'),
+        '--port',
+        '0',
         '--link-port',
         String(port),
         '--listen',
@@ -497,6 +580,8 @@ describe('Configuration-free nodes', function () {
           'worker',
           '--data',
           data,
+          '--port',
+          '0',
           '--link-port',
           String(port),
           '--listen',
@@ -511,7 +596,17 @@ describe('Configuration-free nodes', function () {
     await blocked
     const after = testIO()
     const ok = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       after,
     )
     await after.node
@@ -586,7 +681,17 @@ describe('Configuration-free nodes', function () {
     const data = path.join(root, 'w')
     const io = testIO()
     const done = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       io,
     )
     const node = await io.node
@@ -852,7 +957,26 @@ describe('Configuration-free nodes', function () {
     assert(
       all.every((entry) => entry.endsWith(':9310') && !/^\[fe80:/i.test(entry)),
     )
-    assert.deepEqual(defaultPorts, { master: 9300, host: 9200, link: 9310 })
+    assert.deepEqual(defaultPorts, {
+      master: 9300,
+      host: 9200,
+      link: 9310,
+      worker: 9320,
+    })
+  })
+
+  it('chooses each role’s web port without binding it', () => {
+    assert.equal(webPortFor('worker'), 9320)
+    assert.equal(webPortFor('worker', 0), 0)
+    assert.equal(webPortFor('worker', 19233), 19233)
+    assert.equal(webPortFor('host'), 9200)
+    assert.equal(webPortFor('master'), 9300)
+    // A master with a co-worker is a master.
+    assert.equal(
+      parseRoleCommand('master', ['--worker']).options.role,
+      'master',
+    )
+    assert.equal(webPortFor('master', undefined), 9300)
   })
 
   it('installs a per-user LaunchAgent on macOS for the sudo user', () => {
@@ -1152,7 +1276,17 @@ describe('Configuration-free nodes', function () {
     // The fake service is started by hand so the command finds its socket.
     const service = testIO()
     const running = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       service,
     )
     await service.node
@@ -1251,6 +1385,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         data,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',
