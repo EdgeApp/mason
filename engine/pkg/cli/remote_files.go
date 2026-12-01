@@ -303,7 +303,7 @@ func fetchArtifact(ctx context.Context, c *daemon.Client, device, entry, target 
 // uploadAttachFiles replaces a targeted attach's local appFile with a blob
 // ref, uploading it first (checkTargeted refuses --caps there).
 func uploadAttachFiles(ctx context.Context, c *daemon.Client, o *daemonOpts, device string, cfg *daemon.AttachConfig) error {
-	if o.Target == "" {
+	if !o.remote() {
 		return nil
 	}
 	if cfg.AppFile != "" && !isBlobRef(cfg.AppFile) {

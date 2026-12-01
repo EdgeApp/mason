@@ -338,7 +338,7 @@ func TestRewriteRules(t *testing.T) {
 			t.Errorf("text(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := oneShotFlagUsage(); !strings.Contains(got, "$MASON_DEVICE") || strings.Contains(got, "~/.maestro-d") {
+	if got := oneShotFlagUsage(oneShotFlags); !strings.Contains(got, "$MASON_DEVICE") || strings.Contains(got, "~/.maestro-d") {
 		t.Errorf("one-shot flag usage: %s", got)
 	}
 }

@@ -49,7 +49,9 @@ func oneShotCommands() []*cli.Command {
 			SkipFlagParsing: true,
 			HideHelpCommand: true,
 			Action: func(c *cli.Context) error {
-				return runOneShot(spec, append(common.InheritedArgs(c, oneShotFlags), c.Args().Slice()...))
+				hook := remoteOf(c)
+				table := swapTarget(oneShotFlags, hook)
+				return runOneShot(spec, table, hook, append(common.InheritedArgs(c, table), c.Args().Slice()...))
 			},
 		})
 	}
@@ -123,11 +125,12 @@ func commandHelp(spec daemon.CommandSpec) string {
 	return b.String()
 }
 
-// runOneShot is the action for every YAML command.
-func runOneShot(spec daemon.CommandSpec, args []string) error {
+// runOneShot is the action for every YAML command. table is the running
+// app's flag table (oneShotFlags, swapped for a brand's --target hook).
+func runOneShot(spec daemon.CommandSpec, table []dflag, hook *RemoteTarget, args []string) error {
 	for _, a := range args {
 		if a == "-h" || a == "--help" {
-			fmt.Printf("USAGE:\n   %s %s\n\n%s\nCommon flags:\n%s", daemon.Cmd(spec.Name), oneShotArgsUsage(spec), commandHelp(spec), oneShotFlagUsage())
+			fmt.Printf("USAGE:\n   %s %s\n\n%s\nCommon flags:\n%s", daemon.Cmd(spec.Name), oneShotArgsUsage(spec), commandHelp(spec), oneShotFlagUsage(table))
 			return nil
 		}
 	}
@@ -135,9 +138,14 @@ func runOneShot(spec daemon.CommandSpec, args []string) error {
 	for _, f := range spec.Fields {
 		stepKeys[f.Key] = f.Type
 	}
-	o, p, err := parseDaemonArgs(args, oneShotFlags, stepKeys)
+	o, p, err := parseDaemonArgs(args, table, stepKeys)
 	if err != nil {
 		return common.FinishErr(err, false)
+	}
+	if hook != nil {
+		if err := resolveRemote(hook, o); err != nil {
+			return common.FinishErr(err, false)
+		}
 	}
 	ctx, cancel := common.SignalContext()
 	defer cancel()
@@ -153,7 +161,7 @@ func execOneShot(ctx context.Context, spec daemon.CommandSpec, o *daemonOpts, p 
 	// machine. A targeted daemon is another machine, and a remote caller
 	// may not name a directory there, so no cwd is sent.
 	cwd := ""
-	if o.Target == "" {
+	if !o.remote() {
 		cwd, _ = os.Getwd()
 	}
 	client, id, err := session(ctx, o)
@@ -161,7 +169,7 @@ func execOneShot(ctx context.Context, spec daemon.CommandSpec, o *daemonOpts, p 
 		return err
 	}
 	var files *hubFiles
-	if o.Target != "" {
+	if o.remote() {
 		// The daemon is another machine: upload the input files and name
 		// the outputs ourselves, then fetch those back.
 		files = newHubFiles(ctx, client, id, o.Attach.Env, o.JSON)

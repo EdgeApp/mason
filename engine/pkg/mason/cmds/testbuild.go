@@ -22,12 +22,14 @@ const branchRuns = 20
 // returns its path. ref is a run's id, or a branch, whose newest succeeded
 // run is used: in project when it is given, else the branch must name one
 // project's runs only, as several projects can share a branch name. The
-// build comes from target, else MASON_TARGET, MASON_URL or the builds
-// default, over HTTPS only. A run that published several builds is
-// narrowed by platform (the engine's --platform) when it is given.
-func FetchBuild(c *cli.Context, version, ref, project, target, platform, dir string) (string, error) {
+// build comes from where's Target, else MASON_TARGET, MASON_URL or the
+// builds default, over HTTPS only, with where's KeyFile and Pin (mason
+// test's --key-file and --pin) in place of the key and pin found there,
+// as the flows get them. A run that published several builds is narrowed
+// by platform (the engine's --platform) when it is given.
+func FetchBuild(c *cli.Context, version, ref, project string, where client.Options, platform, dir string) (string, error) {
 	env := envOf(c, version)
-	ep, err := client.Resolve(client.Options{Target: target, Getenv: env.Getenv, Home: env.Home})
+	ep, err := client.Resolve(client.Options{Target: where.Target, KeyFile: where.KeyFile, Pin: where.Pin, Getenv: env.Getenv, Home: env.Home})
 	if err != nil {
 		return "", err
 	}

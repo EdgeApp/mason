@@ -24,6 +24,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/httporigin"
+	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
 
 // Client talks the daemon protocol over the unix socket or TCP. Every
@@ -62,6 +64,10 @@ type Client struct {
 	Name string
 	// Info is daemon.json when the client was created from it.
 	Info *Info
+	// prefix replaces the leading /v1 of every path on the wire (a node's
+	// /api/v2/test-devices); headers go on every request.
+	prefix  string
+	headers http.Header
 }
 
 // NewUnixClient connects over a unix socket.
@@ -94,6 +100,83 @@ func NewHTTPClient(baseURL, token string, tlsConfig *tls.Config) *Client {
 		tr.TLSClientConfig = tlsConfig
 	}
 	return &Client{http: &http.Client{Transport: tr}, base: baseURL, token: token, retry: true, sleep: sleepCtx}
+}
+
+// HTTPOptions configure NewHTTPClientWith.
+type HTTPOptions struct {
+	// Token is sent as a Bearer token.
+	Token string
+	// TLS replaces the system roots' check (nil: system trust). Pin, when
+	// set, replaces both.
+	TLS *tls.Config
+	// Prefix replaces the leading /v1 of every request path
+	// ("/api/v2/test-devices"); the client's own paths stay /v1.
+	Prefix string
+	// Pin is the leaf certificate's public key, sha256//<base64 SHA-256 of
+	// its SPKI>: the TLS handshake checks it and nothing else.
+	Pin string
+	// Headers are set on every request.
+	Headers map[string]string
+}
+
+// NewHTTPClientWith is NewHTTPClient with a path prefix, a pin and extra
+// headers: a client for a Mason node's engine behind its HTTPS front door.
+// A pin needs an https:// base URL (USAGE otherwise): over http:// no
+// handshake would check it, and the token would go out in the clear. It
+// follows a redirect only to the base URL's own origin, as the mason CLI's
+// client does: Go would copy the token to the same host name over http://.
+func NewHTTPClientWith(baseURL string, o HTTPOptions) (*Client, error) {
+	tlsConfig := o.TLS
+	if o.Pin != "" {
+		var err error
+		if tlsConfig, err = tlspin.Config(baseURL, o.Pin); err != nil {
+			return nil, Errorf(CodeUsage, "%v", err)
+		}
+	}
+	c := NewHTTPClient(baseURL, o.Token, tlsConfig)
+	origin, err := httporigin.Of(c.base)
+	if err != nil {
+		return nil, Errorf(CodeUsage, "%v", err)
+	}
+	c.http.CheckRedirect = httporigin.SameOnly(origin)
+	c.prefix = strings.TrimRight(o.Prefix, "/")
+	if len(o.Headers) > 0 {
+		c.headers = http.Header{}
+		for k, v := range o.Headers {
+			c.headers.Set(k, v)
+		}
+	}
+	return c, nil
+}
+
+// wire is a logical /v1 path as it is sent: under the prefix, when the
+// client has one.
+func (c *Client) wire(path string) string {
+	if c.prefix == "" {
+		return path
+	}
+	if rest, ok := strings.CutPrefix(path, "/v1"); ok && (rest == "" || rest[0] == '/' || rest[0] == '?') {
+		return c.prefix + rest
+	}
+	return path
+}
+
+// logical is a sent request's URL path as the client's own /v1 path.
+func (c *Client) logical(urlPath string) string {
+	if c.prefix == "" {
+		return urlPath
+	}
+	if rest, ok := strings.CutPrefix(urlPath, c.prefix); ok && (rest == "" || rest[0] == '/') {
+		return "/v1" + rest
+	}
+	return urlPath
+}
+
+// setHeaders adds the client's extra headers to req.
+func (c *Client) setHeaders(req *http.Request) {
+	for k, v := range c.headers {
+		req.Header[k] = v
+	}
 }
 
 // BaseURL is the daemon's address for a TCP client ("http://maestro-d" for
@@ -207,7 +290,7 @@ func (c *Client) otherLease(req *http.Request, resp *http.Response) string {
 	if code := errorFromResponse(resp.StatusCode, resp.Header, data).Code; code != CodeLeaseNotStarted && code != CodeLeaseExpired {
 		return ""
 	}
-	if alt := c.OtherLease(pathDevice(req.URL.Path), lease); alt != lease {
+	if alt := c.OtherLease(pathDevice(c.logical(req.URL.Path)), lease); alt != lease {
 		return alt
 	}
 	return ""
@@ -230,7 +313,7 @@ func (c *Client) noteLeaseExpired(req *http.Request, resp *http.Response) {
 	if e.Code != CodeLeaseExpired {
 		return
 	}
-	device := pathDevice(req.URL.Path)
+	device := pathDevice(c.logical(req.URL.Path))
 	if c.LeaseOf(device) == lease {
 		c.ClearLease(device)
 	}
@@ -322,10 +405,11 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 		}
 		rd = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+c.wire(path), rd)
 	if err != nil {
 		return nil, WrapErr(CodeUsage, err)
 	}
+	c.setHeaders(req)
 	req.Header.Set("X-Maestro-Api-Version", APIVersion)
 	req.Header.Set(HeaderClientMachine, MachineName())
 	req.Header.Set("Accept", "application/json")
@@ -376,7 +460,7 @@ func (c *Client) send(req *http.Request, allowRetries bool) (*http.Response, *Er
 			if req.Header.Get(HeaderLease) != "" && resp.Header.Get(HeaderErrorCode) == string(CodeDeviceNotAttached) && (req.Body == nil || req.GetBody != nil) {
 				if recover := c.takeReattach(); recover != nil {
 					resp.Body.Close()
-					id, err := recover(req.Context(), pathDevice(req.URL.EscapedPath()), req.Header.Get(HeaderLease))
+					id, err := recover(req.Context(), pathDevice(c.logical(req.URL.EscapedPath())), req.Header.Get(HeaderLease))
 					if err != nil {
 						var de *Error
 						if errors.As(err, &de) {
@@ -385,9 +469,9 @@ func (c *Client) send(req *http.Request, allowRetries bool) (*http.Response, *Er
 						return nil, WrapErr(CodeInternal, err)
 					}
 					next := req.Clone(req.Context())
-					parts := strings.SplitN(strings.TrimPrefix(req.URL.EscapedPath(), "/v1/devices/"), "/", 2)
+					parts := strings.SplitN(strings.TrimPrefix(c.logical(req.URL.EscapedPath()), "/v1/devices/"), "/", 2)
 					parts[0] = url.PathEscape(id)
-					next.URL.RawPath = "/v1/devices/" + strings.Join(parts, "/")
+					next.URL.RawPath = c.wire("/v1/devices/" + strings.Join(parts, "/"))
 					next.URL.Path, _ = url.PathUnescape(next.URL.RawPath)
 					if req.GetBody != nil {
 						next.Body, err = req.GetBody()
@@ -423,7 +507,7 @@ func (c *Client) send(req *http.Request, allowRetries bool) (*http.Response, *Er
 					}
 					next.Body = body
 				}
-				c.SetLease(pathDevice(req.URL.Path), alt)
+				c.SetLease(pathDevice(c.logical(req.URL.Path)), alt)
 				next.Header.Set(HeaderLease, alt)
 				if next.Header.Get(HeaderRequestID) != "" {
 					next.Header.Set(HeaderRequestID, uuid.New().String())
@@ -517,11 +601,18 @@ func (c *Client) callWithLease(ctx context.Context, method, path string, body, o
 	return nil
 }
 
-// errorFromResponse decodes a failure envelope, falling back to the status.
+// errorFromResponse decodes a failure envelope, falling back to a Mason
+// node's own refusal ({error: "<sentence>"}) and then to the status.
 func errorFromResponse(status int, h http.Header, data []byte) *Error {
 	var env Envelope
 	if err := json.Unmarshal(data, &env); err == nil && env.Error != nil && env.Error.Code != "" {
 		return &Error{ErrorBody: *env.Error}
+	}
+	var refusal struct {
+		Error *string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &refusal); err == nil && refusal.Error != nil && *refusal.Error != "" {
+		return &Error{ErrorBody: ErrorBody{Code: refusalCode(status, h), Message: *refusal.Error}}
 	}
 	msg := strings.TrimSpace(string(data))
 	if msg == "" {
@@ -535,6 +626,22 @@ func errorFromResponse(status int, h http.Header, data []byte) *Error {
 		code = CodeFromHTTPStatus(status)
 	}
 	return Errorf(code, "HTTP %d: %s", status, msg)
+}
+
+// refusalCode is the code of a Mason node's {error} answer: a 426 (the
+// node refuses this CLI) is COMMAND_FAILED, and a 502 or 503 (its engine is
+// away) DAEMON_UNAVAILABLE; the rest as CodeFromHTTPStatus.
+func refusalCode(status int, h http.Header) Code {
+	switch status {
+	case http.StatusUpgradeRequired:
+		return CodeCommandFailed
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		return CodeDaemonUnavailable
+	}
+	if code := CodeFromHeader(h); code != "" {
+		return code
+	}
+	return CodeFromHTTPStatus(status)
 }
 
 func devPath(device, suffix string) string {
@@ -1122,10 +1229,11 @@ func (c *Client) putBlob(ctx context.Context, device, hex, path string, off, siz
 		return WrapErr(CodeUsage, err)
 	}
 	defer f.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+devPath(device, "/blobs/"+hex), io.NewSectionReader(f, off, size-off))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+c.wire(devPath(device, "/blobs/"+hex)), io.NewSectionReader(f, off, size-off))
 	if err != nil {
 		return WrapErr(CodeUsage, err)
 	}
+	c.setHeaders(req)
 	req.ContentLength = size - off
 	req.Header.Set("X-Maestro-Api-Version", APIVersion)
 	req.Header.Set(HeaderClientMachine, MachineName())

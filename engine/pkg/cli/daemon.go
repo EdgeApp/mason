@@ -8,6 +8,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,7 +45,7 @@ func connectDaemon(ctx context.Context, o *daemonOpts, spawn bool) (*daemon.Clie
 }
 
 func dialDaemon(ctx context.Context, o *daemonOpts, spawn bool) (*daemon.Client, error) {
-	if o.Target != "" {
+	if o.remote() {
 		return connectTarget(o)
 	}
 	if err := daemon.CheckLocalListen(o.HTTPAddr); err != nil {
@@ -158,7 +159,7 @@ func attachIfNeeded(ctx context.Context, c *daemon.Client, o *daemonOpts, id str
 	// the settings on file, which describe that driver, not the ignored options.
 	if info.AttachReused != nil && *info.AttachReused {
 		noteIgnoredAttach(o, id, info)
-	} else if lease := c.LeaseOf(id); o.Target != "" && lease != "" {
+	} else if lease := c.LeaseOf(id); o.remote() && lease != "" {
 		rememberAttach(leaseKey(c, o), lease, o.Attach)
 	}
 	if !o.JSON {
@@ -197,7 +198,7 @@ func session(ctx context.Context, o *daemonOpts) (*daemon.Client, string, error)
 // one (see lease.go; it never takes one: on a hub, without a lease the
 // attach fails LEASE_REQUIRED), then attaches the device if needed.
 func leaseAndAttach(ctx context.Context, c *daemon.Client, o *daemonOpts, id string, explicitAttach bool) (string, *daemon.DeviceInfo, error) {
-	if o.Target != "" {
+	if o.remote() {
 		rec, err := targetLeaseRecord(leaseKey(c, o), id)
 		if err != nil {
 			return id, nil, err
@@ -246,8 +247,11 @@ func leaseAndAttach(ctx context.Context, c *daemon.Client, o *daemonOpts, id str
 	if err != nil {
 		return id, nil, err
 	}
+	if err := leasedElsewhere(c, o, lid, info); err != nil {
+		return lid, nil, err
+	}
 	info, err = attachIfNeeded(ctx, c, o, lid, info)
-	return lid, info, err
+	return lid, info, leaseHint(c, o, lid, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -511,8 +515,52 @@ func daemonCommands() []*cli.Command {
 // on the line), run, and map errors to exit codes. All daemon commands use
 // SkipFlagParsing so `get screenshot -o x.png` and `-o x.png get screenshot`
 // both work; the flags are documented in each command's Description.
-func withArgs(flags []dflag, fn func(context.Context, *daemonOpts, []string) error) cli.ActionFunc {
-	return common.Action(flags, parseDaemonArgs, fn, func(o *daemonOpts) bool { return o.JSON })
+//
+// The table is the running app's: with the brand's --target hook, set's
+// --target-hub, --ca and client --token are swapped for the hook's flags
+// (swapTarget), and --target is resolved before fn runs.
+func withArgs(set []dflag, fn func(context.Context, *daemonOpts, []string) error) cli.ActionFunc {
+	return func(c *cli.Context) error {
+		hook := remoteOf(c)
+		return common.Action(swapTarget(set, hook), parseDaemonArgs, resolved(hook, fn), func(o *daemonOpts) bool { return o.JSON })(c)
+	}
+}
+
+// resolved runs fn after resolving the hook's --target into o.Remote.
+// --key-file or --pin without --target is a usage error.
+func resolved(hook *RemoteTarget, fn func(context.Context, *daemonOpts, []string) error) func(context.Context, *daemonOpts, []string) error {
+	if hook == nil {
+		return fn
+	}
+	return func(ctx context.Context, o *daemonOpts, args []string) error {
+		if err := resolveRemote(hook, o); err != nil {
+			return err
+		}
+		return fn(ctx, o, args)
+	}
+}
+
+// resolveRemote sets o.Remote from the hook's flags.
+func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
+	if o.remoteName == "" {
+		switch {
+		case o.remoteKeyFile != "":
+			return daemon.Errorf(daemon.CodeUsage, "--key-file needs --target")
+		case o.remotePin != "":
+			return daemon.Errorf(daemon.CodeUsage, "--pin needs --target")
+		}
+		return nil
+	}
+	t, err := hook.Resolve(o.remoteName, o.remoteKeyFile, o.remotePin)
+	if err != nil {
+		var de *daemon.Error
+		if errors.As(err, &de) {
+			return de
+		}
+		return daemon.WrapErr(daemon.CodeCommandFailed, err)
+	}
+	o.Remote = t
+	return nil
 }
 
 // localDaemonAction gives the migration hint for flags removed from start and serve.
@@ -672,7 +720,7 @@ var daemonStatusCommand = &cli.Command{
 	Action: withArgs(statusFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
 		var client *daemon.Client
 		var err error
-		if o.Target != "" {
+		if o.remote() {
 			client, err = connectTarget(o)
 		} else {
 			client, err = daemon.Dial(o.Name)
@@ -1040,7 +1088,7 @@ writes them.
 		if err != nil {
 			return err
 		}
-		if o.Target != "" {
+		if o.remote() {
 			return runBundle(ctx, o, client, id, src, data, cwd)
 		}
 		if isStepList(data) {

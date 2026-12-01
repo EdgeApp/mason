@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -336,7 +337,7 @@ func fetchProjectApp(t *testing.T, env []string, ref, project, target, platform 
 	var file string
 	var ferr error
 	app := &cli.App{Name: "mason", Action: func(c *cli.Context) error {
-		file, ferr = FetchBuild(c, "1.2.2", ref, project, target, platform, dir)
+		file, ferr = FetchBuild(c, "1.2.2", ref, project, client.Options{Target: target}, platform, dir)
 		return nil
 	}}
 	SetEnv(app, env)
@@ -432,5 +433,43 @@ func TestFetchBuild(t *testing.T) {
 	}
 	if _, err := fetchApp(t, []string{"HOME=" + t.TempDir(), "MASON_URL=" + b.URL}, "master", "", ""); err == nil {
 		t.Error("MASON_URL without a key")
+	}
+	// --key-file and --pin replace the target's key and pin, as for the
+	// flows: a target with a stale key and another server's pin downloads
+	// with them, and is refused without them.
+	stale := t.TempDir()
+	other := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
+	writeTarget(t, stale, "stale", b.URL, client.PinOf(other.Certificate().RawSubjectPublicKeyInfo), "stale-key")
+	keyFile := filepath.Join(stale, "key")
+	if err := os.WriteFile(keyFile, []byte("test-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetchWith := func(where client.Options) (string, error) {
+		var file string
+		var ferr error
+		app := &cli.App{Name: "mason", Action: func(c *cli.Context) error {
+			file, ferr = FetchBuild(c, "1.2.2", "master", "", where, "", t.TempDir())
+			return nil
+		}}
+		SetEnv(app, []string{"HOME=" + stale})
+		if err := app.Run([]string{"mason"}); err != nil {
+			t.Fatal(err)
+		}
+		return file, ferr
+	}
+	if _, err := fetchWith(client.Options{Target: "stale"}); err == nil {
+		t.Error("the stale target's own pin was trusted")
+	}
+	if _, err := fetchWith(client.Options{Target: "stale", Pin: b.pin}); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("the stale key: %v", err)
+	}
+	before := len(b.seen())
+	file, err := fetchWith(client.Options{Target: "stale", KeyFile: keyFile, Pin: b.pin})
+	if got, _ := os.ReadFile(file); err != nil || string(got) != string(data) {
+		t.Errorf("--key-file and --pin: %s %v", file, err)
+	}
+	if after := b.seen()[before:]; !slices.Contains(after, "GET /api/v2/builds/1/download") {
+		t.Errorf("no download with the given key: %v", after)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -181,6 +182,33 @@ func TestTestBuild(t *testing.T) {
 			t.Errorf("%s still there: %v", filepath.Dir(appFile), err)
 		}
 	})
+	t.Run("--key-file and --pin reach the download, as they reach the flows", func(t *testing.T) {
+		// maple's own key is stale and its pin another server's.
+		other := httptest.NewTLSServer(http.NotFoundHandler())
+		t.Cleanup(other.Close)
+		env, _, _ := buildEnv(t, url, client.PinOf(other.Certificate().RawSubjectPublicKeyInfo))
+		home := strings.TrimPrefix(env[0], "HOME=")
+		config := filepath.Join(home, ".mason", "config.json")
+		doc, _ := os.ReadFile(config)
+		if err := os.WriteFile(config, bytes.Replace(doc, []byte(`"key":"test-key"`), []byte(`"key":"stale-key"`), 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keyFile := filepath.Join(home, "key")
+		if err := os.WriteFile(keyFile, []byte("test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var appFile string
+		var seen []byte
+		var flows []string
+		var stderr bytes.Buffer
+		if code := run([]string{"mason", "test", "flow.yaml", "--build", "master", "--target", "maple"}, env, &stderr, appFileRecorder(t, &appFile, &seen, &flows)); code == 0 {
+			t.Errorf("maple's own pin and key: code 0, %q", seen)
+		}
+		stderr.Reset()
+		if code := run([]string{"mason", "test", "flow.yaml", "--build", "master", "--target", "maple", "--key-file", keyFile, "--pin", pin}, env, &stderr, appFileRecorder(t, &appFile, &seen, &flows)); code != 0 || !bytes.Equal(seen, file) {
+			t.Errorf("code %d, %q, %s", code, seen, stderr.String())
+		}
+	})
 	t.Run("without --build nothing changes", func(t *testing.T) {
 		env, _, _ := buildEnv(t, url, pin)
 		var appFile string
@@ -217,7 +245,6 @@ func TestTestBuildUsage(t *testing.T) {
 		{"--app-file", []string{"mason", "test", "--app-file", "a.apk", "flow.yaml", "--build", "master"}, "", "--build and --app-file"},
 		{"--app-file after", []string{"mason", "test", "flow.yaml", "--build", "master", "--app-file", "a.apk"}, "", "--build and --app-file"},
 		{"MAESTRO_APP_FILE", []string{"mason", "test", "flow.yaml", "--build", "master"}, "a.apk", "--build and --app-file"},
-		{"--target alone", []string{"mason", "test", "flow.yaml", "--target", "maple"}, "", "give --build"},
 		{"--project alone", []string{"mason", "test", "flow.yaml", "--project", "alpha"}, "", "give --build"},
 		{"--data", []string{"mason", "test", "flow.yaml", "--build", "master", "--data", "d"}, "", "Error: mason test --build needs an HTTPS target: builds are served by the host."},
 		{"--data alone", []string{"mason", "test", "--data", "d", "flow.yaml"}, "", "mason test takes no --data"},
@@ -274,6 +301,51 @@ func TestTestBuildUsage(t *testing.T) {
 	}
 }
 
+// --key-file and --pin without --target are refused before the download:
+// the builds target (MASON_TARGET or the builds default) never sees the key.
+func TestTestBuildKeyNeedsTarget(t *testing.T) {
+	var asked atomic.Int32
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(500)
+	}))
+	t.Cleanup(s.Close)
+	pin := client.PinOf(s.Certificate().RawSubjectPublicKeyInfo)
+	keyFile := filepath.Join(t.TempDir(), "other.key")
+	if err := os.WriteFile(keyFile, []byte("other-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		argv []string
+		env  []string
+		want string
+	}{
+		{"--key-file", []string{"mason", "test", "flow.yaml", "--build", "master", "--key-file", keyFile}, nil, "Error: --key-file needs --target\n"},
+		{"--pin", []string{"mason", "test", "flow.yaml", "--build", "master", "--pin", pin}, nil, "Error: --pin needs --target\n"},
+		{"--key-file with MASON_TARGET", []string{"mason", "test", "flow.yaml", "--build", testRun, "--key-file", keyFile}, []string{"MASON_TARGET=maple"}, "Error: --key-file needs --target\n"},
+		{"--pin with MASON_TARGET", []string{"mason", "test", "flow.yaml", "--build", testRun, "--pin", pin}, []string{"MASON_TARGET=maple"}, "Error: --pin needs --target\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, tmp, _ := buildEnv(t, s.URL, pin)
+			var appFile string
+			var seen []byte
+			var flows []string
+			var stderr bytes.Buffer
+			code := run(tc.argv, append(env, tc.env...), &stderr, appFileRecorder(t, &appFile, &seen, &flows))
+			if code != 2 || stderr.String() != tc.want || flows != nil {
+				t.Errorf("code %d, %q", code, stderr.String())
+			}
+			if n := asked.Load(); n != 0 {
+				t.Errorf("the builds server was asked %d times", n)
+			}
+			if left, _ := os.ReadDir(tmp); len(left) != 0 {
+				t.Errorf("left in TMPDIR: %v", left)
+			}
+		})
+	}
+}
+
 func TestTestHelpNamesBuild(t *testing.T) {
 	cleanEnv(t)
 	app, _ := newApp()
@@ -282,7 +354,11 @@ func TestTestHelpNamesBuild(t *testing.T) {
 	for _, f := range test.Flags {
 		names = append(names, f.Names()...)
 	}
-	if !slices.Contains(names, "build") || !slices.Contains(names, "target") || !slices.Contains(names, "project") || !slices.Contains(names, "target-hub") {
+	count := func(n string) int {
+		return len(slices.DeleteFunc(slices.Clone(names), func(s string) bool { return s != n }))
+	}
+	if count("build") != 1 || count("target") != 1 || count("project") != 1 || count("key-file") != 1 || count("pin") != 1 ||
+		slices.Contains(names, "target-hub") || slices.Contains(names, "token") || slices.Contains(names, "ca") {
 		t.Errorf("test flags %v", names)
 	}
 }
