@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { stripTypeScriptTypes } from 'node:module'
+import type { Worker } from 'node:worker_threads'
 import { after, describe, it } from 'mocha'
 import { SourceReader } from './sourceReader.js'
 
@@ -30,8 +31,21 @@ describe('Source reader', () => {
   })
 
   it('M1 replaces a worker that takes too long, and reads queued behind it with the next one, each timed from its start', async () => {
+    // The first worker never gets its read, so only the timeout can answer
+    // it: a real read, however long, can finish first on a starved host.
+    const start = reader['start'].bind(reader)
+    let held = false
+    reader['start'] = (): Worker => {
+      const worker = start()
+      if (!held) {
+        held = true
+        worker.postMessage = (): void => {}
+      }
+      return worker
+    }
     reader.timeoutMs = 1
-    const slow = reader.read(`// ${'x'.repeat(200_000)}\n${good}`)
+    const slow = reader.read(good)
+    reader['start'] = start
     reader.timeoutMs = 10_000
     const queued = [reader.read(good), reader.read(good), reader.read(good)]
     assert.deepEqual(await slow, {})
@@ -40,10 +54,12 @@ describe('Source reader', () => {
   })
 
   it('M1 reads a long file of many names in time linear in its length', async () => {
-    const started = Date.now()
+    // The process's CPU time (the worker's included), not the wall clock.
+    const started = process.cpuUsage()
     assert.deepEqual(await reader.read('a;'.repeat(125_000)), {
       specifiers: [],
     })
-    assert(Date.now() - started < 2000)
+    const { user, system } = process.cpuUsage(started)
+    assert((user + system) / 1000 < 2000)
   })
 })
