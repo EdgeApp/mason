@@ -2644,6 +2644,9 @@ request's own `holder` text is its `label` (Lease holders, below):
   host session, with `x-mason-csrf` and a same-origin `Origin` on any
   request but `GET` and `HEAD`. Before its first sync, and past its offline
   grace window, the host answers 503 as for its builds (section 14).
+- On a worker, a key in the worker's copy of the master's keys (Worker
+  authentication, below), with the same 503 answers before its first sync
+  and past the offline grace.
 
 No credential is 401 `Sign in or use an API key`. Only a person's session
 or an API key may use test devices; any other caller is 403 `This caller
@@ -2734,11 +2737,11 @@ master's 9300 serves its engine.
 The listener serves `GET /api/v2/node`, which needs no credential, and
 `/api/v2/test-devices`; every other path is 404 `Not found`. There is no
 web page and no sign-in: only an API key (`Authorization: Bearer`) may use
-test devices, with the roles above. The worker checks each key with its
-master and trusts the answer for 60 seconds. No credential, or a key the
-master does not know (or has revoked), is 401 `An API key is required`.
-While the worker cannot reach its master, a key it has no answer for is
-503 `This worker cannot check keys while its master is unreachable`.
+test devices, with the permissions above. The worker decides each key from
+its own copy of the master's keys (Worker authentication, below), so it
+keeps serving while its master is away, for the cluster's offline grace.
+No credential, or a key its copy does not hold (unknown, revoked, expired
+or with the wrong secret), is 401 `An API key is required`.
 
 ```ts
 import type { WorkerNodeInfo } from "@mason/api";
@@ -2753,4 +2756,38 @@ export const worker: WorkerNodeInfo = {
 ```
 
 `state` is `waitingForMaster` while the worker's link to its master is
-down.
+down, and `offlineGraceOver` once the worker has been away from its
+master for longer than the offline grace.
+
+### Worker authentication
+
+A worker keeps a copy of what it needs to decide a key in its
+`worker.sqlite`: each live key's SHA-256 digest, role, scopes, creator,
+expiry and permission list; each account's role and whether it is
+disabled or removed; and the `cluster`, `master` and `host` settings. It
+holds no token, no key name, no password hash and no other setting (the
+sign-in methods' and storage's secrets stay on the master and the host).
+A worker inside the master's process (`masond master --worker`) keeps
+none: the master's own listener serves its engine.
+
+- **Sync.** Each time its link to the master comes up, the worker asks
+  for the whole set (`worker.sync`, in pages when it is large) and
+  reports its own listener's address and pin. The master then pushes the
+  whole set again within a moment of every change to a key, an account,
+  or one of those three settings, so a revoked key or a disabled creator
+  is refused on the worker within a second or two.
+- **A key** is decided as the host decides it: found by its id, compared
+  in fixed time, refused once expired, and no higher than its creator's
+  current role. A key whose creator is disabled or removed is 403
+  `The key’s owner is disabled`.
+- **Offline grace.** While the link is down the worker honours its copy
+  for the `cluster` setting's `offlineGraceHours` (1–720, default 72)
+  after it last reached its master, and logs
+  `Honouring cached keys until <time>` when the link closes. After that
+  every credential is 503
+  `This worker has not reached its master for <n> hours`, and
+  `GET /api/v2/node` says `offlineGraceOver`. Before its first sync, every
+  credential is 503 `This worker is waiting for its master`.
+- **Revocation while away.** A key revoked, or a creator disabled, while
+  a worker cannot reach its master keeps working on that worker until its
+  link is back or the grace runs out.

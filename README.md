@@ -7,7 +7,10 @@ each the same `mason` program:
   runs, build numbers and the Apple and GitHub credentials. It dials every
   other node over an authenticated WebSocket link and decides what runs where.
 - **workers** run Masonfile stages. They keep no configuration of their own;
-  the master tells each one which tools its node type needs.
+  the master tells each one which tools its node type needs. Each keeps a
+  copy of the master's API keys (digests only) for its test-device
+  listener, which it honours for the cluster's offline grace (72 hours by
+  default) while the master is away.
 - the **host** serves the catalog, installs, device registration and sign-in
   from a replicated cache, and keeps serving builds while the master is away.
   It holds no secrets. The master serves the same Install apps and Devices
