@@ -35,7 +35,7 @@ import { fileURLToPath } from 'node:url'
  * the real engine does, and records every request it gets in
  * `<home>/fake-engine-requests.jsonl`. It answers `GET /v1/devices` with
  * `mock-1` and `mock-2`, `POST /v1/leases` with a lease held by the
- * principal, `GET /v1/events` with one event and then holds it open, and
+ * principal and labelled with the body's `holder`, `GET /v1/events` with one event and then holds it open, and
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). Any other
  * request is answered with the size and SHA-256 of the body it sent.
@@ -143,6 +143,8 @@ function verify(
   const now = Math.floor(Date.now() / 1000)
   if (Number(principal.exp) <= now) return { refused: 'expired' }
   if (principal.node !== node) return { refused: 'another node' }
+  if (!Array.isArray(principal.perms))
+    return { refused: 'principal has no perms' }
   return { principal }
 }
 
@@ -161,9 +163,12 @@ function frontHandler(
   return (req, res) => {
     const hash = createHash('sha256')
     let bytes = 0
+    // A lease request's body is kept, for its holder text.
+    const leaseBody: Buffer[] = []
     req.on('data', (chunk: Buffer) => {
       bytes += chunk.length
       hash.update(chunk)
+      if (req.url === '/v1/leases') leaseBody.push(chunk)
     })
     req.on('end', () => {
       const checked = verify(
@@ -204,12 +209,23 @@ function frontHandler(
             { id: 'mock-2', platform: 'mock' },
           ],
         })
-      else if (req.method === 'POST' && route === '/v1/leases')
+      else if (req.method === 'POST' && route === '/v1/leases') {
+        let label: unknown
+        try {
+          label = (
+            JSON.parse(Buffer.concat(leaseBody).toString()) as {
+              holder?: unknown
+            }
+          ).holder
+        } catch {
+          label = undefined
+        }
         json(200, {
           id: 'lease-1',
-          holder: `principal ${String(checked.principal.sub)}`,
+          holder: String(checked.principal.sub),
+          ...(typeof label === 'string' && label !== '' ? { label } : {}),
         })
-      else if (req.method === 'GET' && route === '/v1/events')
+      } else if (req.method === 'GET' && route === '/v1/events')
         holdOpen('text/event-stream', 'event: hello\ndata: {}\n\n')
       else if (
         req.method === 'GET' &&

@@ -26,9 +26,15 @@ const (
 // Lease is one lease, as the lease routes return it.
 type Lease struct {
 	// ID is what X-Maestro-Lease sends.
-	ID          string `json:"id"`
-	Device      string `json:"device"`
-	Holder      string `json:"holder,omitempty"`
+	ID     string `json:"id"`
+	Device string `json:"device"`
+	// Holder is who holds the lease: on Mason's front socket the
+	// principal (account:<id> or key:<id>), elsewhere the request's holder
+	// text or its caller.
+	Holder string `json:"holder,omitempty"`
+	// Label is a front-socket caller's own holder text (LeaseLabel); empty
+	// for every other caller.
+	Label       string `json:"label,omitempty"`
 	Description string `json:"description,omitempty"`
 	// StartsAt is RFC 3339: the start of the window (the grant, for a
 	// lease taken at once). A renew leaves it as it is.
@@ -57,6 +63,7 @@ const (
 // active lease, and each reservation, which carries StartsAt.
 type DeviceLease struct {
 	Holder      string `json:"holder,omitempty"`
+	Label       string `json:"label,omitempty"`
 	Description string `json:"description,omitempty"`
 	StartsAt    string `json:"startsAt,omitempty"`
 	ExpiresAt   string `json:"expiresAt"`
@@ -174,7 +181,13 @@ func (sel LeaseSelector) String() string {
 
 // LeaseDescription removes control characters and surrounding space and limits
 // the public description to 200 Unicode characters.
-func LeaseDescription(value string) string {
+func LeaseDescription(value string) string { return cleanText(value, 200) }
+
+// LeaseLabel is LeaseDescription's rule cut to 64 Unicode characters: the
+// label a front-socket caller's holder text becomes.
+func LeaseLabel(value string) string { return cleanText(value, 64) }
+
+func cleanText(value string, limit int) string {
 	value = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
@@ -184,7 +197,7 @@ func LeaseDescription(value string) string {
 	value = strings.TrimSpace(value)
 	n := 0
 	for i := range value {
-		if n == 200 {
+		if n == limit {
 			return value[:i]
 		}
 		n++

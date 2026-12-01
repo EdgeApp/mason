@@ -8,17 +8,20 @@ package masonengine
 //	X-Mason-Principal: v1.<payload>.<mac>
 //
 // Both parts are base64url without padding. payload is JSON
-// {"sub","role","node","iat","exp"}; mac is HMAC-SHA256, keyed by the
-// 32-byte principal key, over "mason-principal-v1\n" followed by the
-// payload's base64url text.
+// {"sub","role","perms","node","iat","exp"}; mac is HMAC-SHA256, keyed by
+// the 32-byte principal key, over "mason-principal-v1\n" followed by the
+// payload's base64url text. perms is the caller's testDevices.*
+// permissions, a JSON array (possibly empty).
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,9 +51,12 @@ func principalMAC(key []byte, payload string) []byte {
 }
 
 // SignPrincipal makes the header for p with key (what masond does; the Go
-// tests use it as a signing proxy would).
+// tests use it as a signing proxy would). No Perms is sent as [].
 func SignPrincipal(key []byte, p daemon.Principal) string {
-	raw, _ := json.Marshal(p) // a struct of strings and ints always encodes
+	if p.Perms == nil {
+		p.Perms = []string{}
+	}
+	raw, _ := json.Marshal(p) // a struct of strings, a []string and ints always encodes
 	return signPayload(key, raw)
 }
 
@@ -81,9 +87,29 @@ func VerifyPrincipal(key []byte, node, header string, now time.Time) (*daemon.Pr
 	if !hmac.Equal(mac, principalMAC(key, parts[1])) {
 		return nil, errors.New("the signature does not match")
 	}
-	var p daemon.Principal
-	if err := json.Unmarshal(raw, &p); err != nil {
+	var payload struct {
+		daemon.Principal
+		// Perms is read apart, so a payload without it is refused.
+		Perms json.RawMessage `json:"perms"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, errors.New("the payload is not JSON")
+	}
+	p := payload.Principal
+	if perms := bytes.TrimSpace(payload.Perms); len(perms) == 0 || perms[0] != '[' {
+		return nil, errors.New("principal has no perms")
+	}
+	var names []string
+	if err := json.Unmarshal(payload.Perms, &names); err != nil {
+		return nil, errors.New("perms is not a list of names")
+	}
+	// A name this engine does not know is dropped, not refused: a newer
+	// signer may add one.
+	p.Perms = []string{}
+	for _, name := range names {
+		if slices.Contains(daemon.TestDevicePerms, name) && !slices.Contains(p.Perms, name) {
+			p.Perms = append(p.Perms, name)
+		}
 	}
 	if !strings.HasPrefix(p.Sub, "account:") && !strings.HasPrefix(p.Sub, "key:") {
 		if p.Sub == "" {

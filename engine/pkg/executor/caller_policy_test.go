@@ -111,6 +111,26 @@ func TestPolicy_AllowShellRunsIt(t *testing.T) {
 	}
 }
 
+// A hub's remote caller is still told about --allow-remote-shell; a policy
+// with its own ShellRefusal (Mason's engine) gives that reason instead, and
+// the per-call copy keeps it.
+func TestPolicy_ShellRefusalReason(t *testing.T) {
+	s, _ := newTestSession(t, SessionConfig{}, mock.Config{})
+	for _, tc := range []struct {
+		policy CallerPolicy
+		want   string
+	}{
+		{CallerPolicy{Remote: true}, "runShell is not allowed for remote callers (start the hub with --allow-remote-shell)"},
+		{CallerPolicy{Remote: true, ShellRefusal: "runShell needs the testDevices.shell permission"}, "runShell needs the testDevices.shell permission"},
+	} {
+		out := s.Execute(remoteCtx(tc.policy), mustStep(t, `{"runShell": "echo hi"}`))
+		wantForbidden(t, out, "")
+		if out.Forbidden.Reason != tc.want {
+			t.Fatalf("reason = %q, want %q", out.Forbidden.Reason, tc.want)
+		}
+	}
+}
+
 func TestPolicy_LocalCallerUnchanged(t *testing.T) {
 	s, _ := newTestSession(t, SessionConfig{}, mock.Config{})
 	local := WithCallerPolicy(context.Background(), &CallerPolicy{})

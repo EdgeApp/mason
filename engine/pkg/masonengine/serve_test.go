@@ -145,9 +145,9 @@ func (e *engine) ready() string {
 	return ""
 }
 
-func (e *engine) header(sub, role string) string {
+func (e *engine) header(sub, role string, perms ...string) string {
 	now := time.Now().Unix()
-	return SignPrincipal(e.key, daemon.Principal{Sub: sub, Role: role, Node: e.opts.Name, IssuedAt: now, Expires: now + 60})
+	return SignPrincipal(e.key, daemon.Principal{Sub: sub, Role: role, Perms: perms, Node: e.opts.Name, IssuedAt: now, Expires: now + 60})
 }
 
 type answer struct {
@@ -288,11 +288,43 @@ func TestServe_SocketsAndPrincipals(t *testing.T) {
 	if a := e.front("GET", "/v1/hub/link", nil); a.status < 400 || !strings.Contains(a.message(), "peer links") {
 		t.Fatalf("front hub link: %+v", a)
 	}
-	// A lease with no holder names the principal.
-	a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-1"})
+	// The principal holds a front caller's lease; its holder text is the label.
+	a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-1", "holder": "ci run 42"})
 	lease, _ := a.body["lease"].(map[string]any)
-	if a.status != 200 || lease["holder"] != "principal key:7" {
+	if a.status != 200 || lease["holder"] != "key:7" || lease["label"] != "ci run 42" {
 		t.Fatalf("front lease: %+v", a)
+	}
+	// Through the mesh's router too, only the holder renews or releases it,
+	// and testDevices.manage only releases it.
+	id, _ := lease["id"].(string)
+	stranger := e.header("key:8", "developer", daemon.PermTestDevicesRead, daemon.PermTestDevicesLease)
+	manager := e.header("key:9", "manager", daemon.PermTestDevicesRead, daemon.PermTestDevicesManage)
+	for _, c := range []struct{ method, path, principal string }{
+		{"POST", "/v1/leases/" + id + "/renew", stranger},
+		{"DELETE", "/v1/leases/" + id, stranger},
+		{"POST", "/v1/leases/" + id + "/renew", manager},
+	} {
+		if a := e.call(e.opts.FrontSocket, c.method, c.path, c.principal, map[string]any{}); a.status != 403 || a.code() != "FORBIDDEN" || !strings.HasSuffix(a.message(), " is held by key:7") {
+			t.Fatalf("%s %s: %+v", c.method, c.path, a)
+		}
+	}
+	if a := e.call(e.opts.FrontSocket, "DELETE", "/v1/leases/"+id, manager, nil); a.status != 200 {
+		t.Fatalf("manager release: %+v", a)
+	}
+	// A selector lease goes through the router's own acquisition: the
+	// principal holds it there too.
+	a = e.callWith(e.opts.FrontSocket, "POST", "/v1/leases", e.header("key:7", "developer"), map[string]string{daemon.HeaderRequestID: "sel-1"},
+		map[string]any{"select": map[string]any{"name": "mock-2"}, "holder": "by selector"})
+	lease, _ = a.body["lease"].(map[string]any)
+	if a.status != 200 || lease["holder"] != "key:7" || lease["label"] != "by selector" {
+		t.Fatalf("selector lease: %+v", a)
+	}
+	if a := e.callWith(e.opts.FrontSocket, "POST", "/v1/leases", stranger, map[string]string{daemon.HeaderRequestID: "sel-1"},
+		map[string]any{"select": map[string]any{"name": "mock-2"}}); a.status == 200 || a.header.Get(daemon.HeaderReplayed) != "" {
+		t.Fatalf("another principal's selector retry: %+v", a)
+	}
+	if a := e.front("DELETE", "/v1/leases/"+lease["id"].(string), nil); a.status != 200 {
+		t.Fatalf("selector release: %+v", a)
 	}
 	// daemon.json: both sockets, no TCP and no page.
 	raw, err := os.ReadFile(filepath.Join(e.opts.Home, "hub", "run", "daemon.json"))

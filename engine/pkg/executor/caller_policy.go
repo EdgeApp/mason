@@ -51,6 +51,9 @@ type CallerPolicy struct {
 	Remote bool
 	// AllowShell lets a remote caller run runShell (--allow-remote-shell).
 	AllowShell bool
+	// ShellRefusal, when set, is the reason a remote caller's runShell is
+	// refused (default: it names --allow-remote-shell).
+	ShellRefusal string
 	// BundleDir is the materialized flow bundle the call runs from, if any.
 	BundleDir string
 	// FlowDir, when set, is the script engine's flow directory for this
@@ -166,6 +169,7 @@ func (p *CallerPolicy) beginCall(sessionDir string, cancel context.CancelFunc) *
 	c := &CallerPolicy{
 		Remote:        p.Remote,
 		AllowShell:    p.AllowShell,
+		ShellRefusal:  p.ShellRefusal,
 		BundleDir:     p.BundleDir,
 		FlowDir:       p.FlowDir,
 		OutputsDir:    p.OutputsDir,
@@ -757,8 +761,11 @@ func (p *CallerPolicy) shellDenied(step flow.Step) bool {
 	if !p.Remote || p.AllowShell {
 		return false
 	}
-	p.deny(PolicyDenial{Step: step.Describe(), Command: string(flow.StepRunShell),
-		Reason: "runShell is not allowed for remote callers (start the hub with --allow-remote-shell)"})
+	reason := p.ShellRefusal
+	if reason == "" {
+		reason = "runShell is not allowed for remote callers (start the hub with --allow-remote-shell)"
+	}
+	p.deny(PolicyDenial{Step: step.Describe(), Command: string(flow.StepRunShell), Reason: reason})
 	return true
 }
 

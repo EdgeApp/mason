@@ -88,6 +88,10 @@ func (s *Server) callerPolicy(ctx context.Context, a *attached) *executor.Caller
 	if c.Remote {
 		p.AllowShell = c.AllowShell
 	}
+	if c.Principal != nil {
+		// Mason's engine has no --allow-remote-shell: the permission is the switch.
+		p.ShellRefusal = "runShell needs the " + PermTestDevicesShell + " permission"
+	}
 	if c.Remote || c.ClientOutputs {
 		p.OutputsDir = filepath.Join(a.reportDir, "outputs")
 	}

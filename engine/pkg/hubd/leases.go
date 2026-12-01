@@ -52,10 +52,12 @@ import (
 const leaseSweepEvery = time.Second
 
 type leaseEntry struct {
-	id, device, holder, description string
-	durable                         bool // true once the successful grant and optional replay can be snapshotted
-	ttl, max                        time.Duration
-	cloud                           bool // cloud sessions cannot outlive their provider allocation
+	// label is a front-socket caller's own holder text; holder is then
+	// its principal (leaseHolder).
+	id, device, holder, label, description string
+	durable                                bool // true once the successful grant and optional replay can be snapshotted
+	ttl, max                               time.Duration
+	cloud                                  bool // cloud sessions cannot outlive their provider allocation
 	// starts is the window's start; started is set once it has begun
 	// (at once for a lease taken now, by the sweeper for a reservation).
 	starts, expires time.Time
@@ -339,7 +341,7 @@ func (e *leaseEntry) view() daemon.Lease {
 	if e.pending() {
 		state = daemon.LeaseScheduled
 	}
-	return daemon.Lease{ID: e.id, Device: e.device, Holder: e.holder, Description: e.description, StartsAt: e.starts.UTC().Format(time.RFC3339),
+	return daemon.Lease{ID: e.id, Device: e.device, Holder: e.holder, Label: e.label, Description: e.description, StartsAt: e.starts.UTC().Format(time.RFC3339),
 		ExpiresAt: e.expires.UTC().Format(time.RFC3339), State: state,
 		TTLSec: int(e.ttl / time.Second), MaxSec: int(e.max / time.Second), Booted: e.booted}
 }
@@ -465,7 +467,7 @@ func (t *leaseTable) reservations(device string) []daemon.DeviceLease {
 	defer t.mu.Unlock()
 	var out []daemon.DeviceLease
 	for _, e := range t.scheduled[device] {
-		out = append(out, daemon.DeviceLease{Holder: e.holder, Description: e.description, StartsAt: e.starts.UTC().Format(time.RFC3339),
+		out = append(out, daemon.DeviceLease{Holder: e.holder, Label: e.label, Description: e.description, StartsAt: e.starts.UTC().Format(time.RFC3339),
 			ExpiresAt: e.expires.UTC().Format(time.RFC3339)})
 	}
 	return out
@@ -1005,7 +1007,7 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 		}
 		d.Lease = nil
 		if l, ok := s.leases.liveFor(s.leases.deviceKey(*d)); ok {
-			d.Lease = &daemon.DeviceLease{Holder: l.Holder, Description: l.Description, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}
+			d.Lease = &daemon.DeviceLease{Holder: l.Holder, Label: l.Label, Description: l.Description, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}
 		}
 		d.Reservations = s.leases.reservations(d.ID)
 		d.MaxSec = int(s.leaseMaxInfo(*d) / time.Second)
@@ -1092,6 +1094,11 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 		}
 		if e == nil {
 			h(w, r)
+			return
+		}
+		if fe := foreignLease(r, e, e.id); fe != nil {
+			s.LogForbidden(r, fe)
+			daemon.WriteError(w, fe)
 			return
 		}
 		if mode == daemon.LeaseIfHeld {
@@ -1359,10 +1366,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	holder := strings.TrimSpace(req.Holder)
-	if holder == "" {
-		holder = daemon.DescribeCaller(caller)
-	}
+	holder, label := leaseHolder(caller, req.Holder)
 	var entry *leaseEntry
 	var e *daemon.Error
 	if req.Device != "" {
@@ -1399,6 +1403,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.leases.mu.Lock()
+	entry.label = label
 	entry.description = daemon.LeaseDescription(req.Description)
 	s.leases.mu.Unlock()
 	logger.Info("lease %s: %s leased by %s for %v", entry.id, entry.device, holder, entry.ttl)
@@ -1869,6 +1874,34 @@ func (s *Server) handleListLeases(w http.ResponseWriter, r *http.Request) {
 	daemon.WriteJSON(w, http.StatusOK, daemon.LeasesResult{Envelope: daemon.Envelope{OK: true}, Leases: leases})
 }
 
+// leaseHolder is the holder and label of a lease or reservation a request
+// takes. A front-socket caller's is held by its principal (account:<id>,
+// key:<id>), whatever the request says, and labelled with the request's
+// holder text. Any other caller's is held by that text, else by the caller
+// (DescribeCaller), with no label.
+func leaseHolder(c daemon.Caller, text string) (holder, label string) {
+	if c.Principal != nil {
+		return c.Principal.Sub, daemon.LeaseLabel(text)
+	}
+	if holder = strings.TrimSpace(text); holder == "" {
+		holder = daemon.DescribeCaller(c)
+	}
+	return holder, ""
+}
+
+// foreignLease refuses a front-socket caller a lease that another
+// principal holds: only the holder uses, renews, claims or releases a
+// principal's lease (testDevices.manage may release it:
+// handleReleaseLease). A lease whose holder is no principal (a unix or TCP
+// caller's) keeps the rule that its id is the capability.
+func foreignLease(r *http.Request, e *leaseEntry, id string) *daemon.Error {
+	p := daemon.CallerFrom(r.Context()).Principal
+	if p == nil || !daemon.PrincipalHolder(e.holder) || e.holder == p.Sub {
+		return nil
+	}
+	return daemon.Forbidden("lease %s is held by %s", id, e.holder).WithDetails("lease", id, "holder", e.holder)
+}
+
 // visibleLease returns lease id's entry when the caller may see its
 // device: a remote caller sees only the shared pool's leases, and any
 // other is to it as a lease that does not exist.
@@ -1931,6 +1964,11 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 		s.leaseGone(w, id)
 		return
 	}
+	if fe := foreignLease(r, le, id); fe != nil {
+		s.LogForbidden(r, fe)
+		daemon.WriteError(w, fe)
+		return
+	}
 	// A renewal is activity on the lease's cloud device.
 	if done, ce := s.CloudBusy(le.device); ce == nil {
 		defer done()
@@ -1961,6 +1999,17 @@ func (s *Server) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 	if e == nil {
 		s.leaseGone(w, id)
 		return
+	}
+	if fe := foreignLease(r, e, id); fe != nil {
+		// testDevices.manage ends another principal's lease or
+		// reservation, and does nothing else with it.
+		p := daemon.CallerFrom(r.Context()).Principal
+		if !p.Has(daemon.PermTestDevicesManage) {
+			s.LogForbidden(r, fe)
+			daemon.WriteError(w, fe)
+			return
+		}
+		logger.Info("lease %s: released by %s (%s) for %s", e.id, p.Sub, daemon.PermTestDevicesManage, e.holder)
 	}
 	s.leases.mu.Lock()
 	l := e.view()

@@ -116,7 +116,10 @@ export interface LeaseOptions {
    * `device.renew()`. Over the device's maximum (`maxSec`) is USAGE.
    */
   ttlSec?: number
-  /** Who holds the lease, as listings show it (default user@host). */
+  /**
+   * Who holds the lease, as listings show it (default user@host). On
+   * Mason's engine the principal holds it, and this is its `label`.
+   */
   holder?: string
   /** What the window is for, up to 200 characters in listings. */
   description?: string
@@ -141,7 +144,10 @@ export interface ReserveOptions {
   startAt: Date | string
   /** The window's length in seconds, as for `lease()`. */
   ttlSec?: number
-  /** Who holds it, as listings show it (default user@host). */
+  /**
+   * Who holds it, as listings show it (default user@host). On Mason's
+   * engine the principal holds it, and this is its `label`.
+   */
   holder?: string
   /** What the window is for, up to 200 characters in listings. */
   description?: string
