@@ -165,6 +165,12 @@ export async function work(ctx: Stage) {
   const stage = (value: Json): Json =>
     value.stages.find((entry: Json) => entry.name === 'linux')
   const machines = (): Json[] => c.master.master!.pools.machines()
+  /** The snapshot an earlier test's retirement left, for the tests that start from it. */
+  const poolSnapshot = (): Json => {
+    const snapshots = c.master.master!.pools.view().snapshots as Json[]
+    assert(snapshots.length > 0, 'the previous test left no pool snapshot')
+    return snapshots[0]
+  }
   /** Waits, and on a timeout shows the machines and runs. */
   const wait = async <T>(
     check: () => T | undefined | false,
@@ -490,16 +496,25 @@ export async function work(ctx: Stage) {
       c.master.master!.pools.machines()[0]!.fingerprint,
       kept.fingerprint,
     )
+    // Retiring scrubs over the machine's link, and only a scrubbed machine is
+    // snapshotted; the next tests start from that snapshot.
+    await wait(
+      () => c.master.master!.registry.link(kept.fingerprint) != null,
+      15_000,
+      "the machine's link after the restart",
+    )
     offset += 6 * MINUTE
     await wait(
-      () => c.master.master!.pools.machines().length === 0,
+      () =>
+        c.master.master!.pools.machines().length === 0 &&
+        (c.master.master!.pools.view().snapshots as Json[]).length === 1,
       15_000,
-      'retired after restart',
+      'retired and snapshotted after restart',
     )
   })
 
   it('U11.8 drops a snapshot that never pairs and builds from the base image', async () => {
-    const snapshot = (c.master.master!.pools.view().snapshots as Json[])[0]
+    const snapshot = poolSnapshot()
     cloud.broken.add(snapshot.provider_id)
     const id = await run()
     await wait(
@@ -581,7 +596,7 @@ export async function work(ctx: Stage) {
         createdAt: 0,
         from: 'x',
       })
-    const own = (c.master.master!.pools.view().snapshots as Json[])[0]
+    const own = poolSnapshot()
     const result = await c.master.master!.pools.reconcile()
     assert.deepEqual(result, { machines: 1, snapshots: 1 })
     assert(!cloud.snapshotList.has('snap-stray'))
