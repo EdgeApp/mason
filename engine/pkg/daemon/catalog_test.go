@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/internal/testhome"
 	"github.com/devicelab-dev/maestro-runner/pkg/emulator"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 )
@@ -169,7 +170,9 @@ type mgmtEnv struct {
 // emulator-5554 named after it.
 func newMgmtEnv(t *testing.T, host *fakeHost) *mgmtEnv {
 	t.Helper()
-	if os.Getenv(EnvHome) == "" || !strings.HasPrefix(os.Getenv(EnvHome), os.TempDir()) {
+	// A home the test set itself is kept, so a test's later env shares its
+	// created.json; the package's home (internal/testhome) is not.
+	if h := os.Getenv(EnvHome); h == "" || h == filepath.Join(os.Getenv(testhome.EnvRoot), ".maestro-d") || !strings.HasPrefix(h, os.TempDir()) {
 		t.Setenv(EnvHome, t.TempDir())
 	}
 	prevArch, prevShut := hostArch, shutdownForDelete
