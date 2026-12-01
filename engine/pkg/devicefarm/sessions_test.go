@@ -2,10 +2,18 @@ package devicefarm
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm/dftest"
@@ -216,5 +224,52 @@ func TestStopInstallListAndErrors(t *testing.T) {
 func TestCompareOS(t *testing.T) {
 	if compareOS("17.4", "17.4.0") != 0 || compareOS("18", "17.4") != 1 || compareOS("", "15") != -1 {
 		t.Fatal("compareOS")
+	}
+}
+
+// Create retries only what made nothing: a throttle reply, or a connection
+// that failed before the request was sent. The standard retryer alone
+// would also retry a 5xx and a connection reset after sending.
+func TestCreateRetryer(t *testing.T) {
+	sent := func(err error) error {
+		return &smithyhttp.RequestSendError{Err: &url.Error{Op: "Post", URL: "https://devicefarm", Err: err}}
+	}
+	reply := func(status int, code string) error {
+		resp := &smithyhttp.Response{Response: &http.Response{StatusCode: status}}
+		return &smithyhttp.ResponseError{Response: resp, Err: &smithy.GenericAPIError{Code: code, Message: "m"}}
+	}
+	std := retry.NewStandard()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"throttling", reply(400, "ThrottlingException"), true},
+		{"limit exceeded", reply(400, "LimitExceededException"), true},
+		{"unmodeled 429", reply(429, "Unknown"), true},
+		{"dial refused", sent(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
+		{"dial dns", sent(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "timeout", IsTimeout: true, IsTemporary: true}}), true},
+		{"proxy connect", sent(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
+		{"500", reply(500, "InternalServiceException"), false},
+		{"503", reply(503, "ServiceUnavailableException"), false},
+		{"reset after send", sent(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}), false},
+		{"dial nxdomain", sent(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", IsNotFound: true}}), false},
+		{"access denied", reply(400, "AccessDeniedException"), false},
+		{"cancelled", sent(context.Canceled), false},
+	} {
+		if got := (createRetryer{std}).IsErrorRetryable(tc.err); got != tc.want {
+			t.Errorf("%s: retryable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	for _, err := range []error{reply(500, "InternalServiceException"), sent(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET})} {
+		if !std.IsErrorRetryable(err) {
+			t.Errorf("standard retryer no longer retries %v; the narrowing above proves nothing", err)
+		}
+	}
+	if (createRetryer{std}).MaxAttempts() != std.MaxAttempts() {
+		t.Error("createRetryer changed the attempts")
+	}
+	if _, err := (createRetryer{std}).GetAttemptToken(context.Background()); err != nil {
+		t.Error(err)
 	}
 }
