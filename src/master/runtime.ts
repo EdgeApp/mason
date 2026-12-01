@@ -91,6 +91,7 @@ import type { CertificateView } from '../apple/certificates.js'
 import { Changes } from './changes.js'
 import { HostLinks } from './hosts.js'
 import {
+  clusterArea,
   hostArea,
   hostProjection,
   masterArea,
@@ -571,6 +572,7 @@ export class Master {
       },
     })
     this.settings.register('host', hostArea)
+    this.settings.register('cluster', clusterArea)
     this.cloudAccounts = new CloudAccounts({
       settings: this.settings,
       now: this.database.now,

@@ -133,6 +133,9 @@ export function hostAuthenticate(host: HostRuntime): RequestHandler {
         role: viewer.role,
         label: viewer.label,
         ...(viewer.scopes == null ? {} : { scopes: viewer.scopes }),
+        ...(viewer.permissions == null
+          ? {}
+          : { permissions: viewer.permissions }),
         ...(viewer.account == null
           ? {}
           : session

@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 36
+export const MASTER_SCHEMA = 37
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -836,7 +836,45 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     DROP TABLE backup_runs;
     ALTER TABLE backup_runs_36 RENAME TO backup_runs;`)
   },
+  // 37: a key may carry a permission list, and the offline grace moves
+  // from the host setting to the cluster's.
+  (db): void => migrateClusterSetting(db),
 ]
+
+/**
+ * Migration 37: `api_keys.permissions` (NULL: no list), and the `host`
+ * setting's `offlineGraceHours` moved to a `cluster` row, the rest of
+ * `host` kept. With no host row, no cluster row is written: the area's
+ * default answers. The host hears of both rows through the change log.
+ */
+function migrateClusterSetting(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(api_keys)').all()
+  // Replaying an older schema number keeps the column in place.
+  if (!columns.some((column) => column.name === 'permissions'))
+    db.exec('ALTER TABLE api_keys ADD COLUMN permissions TEXT')
+  const row = db
+    .prepare(
+      "SELECT value,updated_at,updated_by FROM settings WHERE area='host'",
+    )
+    .get() as
+    | { value: string; updated_at: number; updated_by: string }
+    | undefined
+  if (row == null) return
+  const host = JSON.parse(row.value) as Record<string, unknown>
+  if (!('offlineGraceHours' in host)) return
+  const { offlineGraceHours, ...rest } = host
+  db.prepare(
+    "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('cluster',?,?,?) ON CONFLICT(area) DO NOTHING",
+  ).run(JSON.stringify({ offlineGraceHours }), row.updated_at, row.updated_by)
+  db.prepare("UPDATE settings SET value=? WHERE area='host'").run(
+    JSON.stringify(rest),
+  )
+  const change = db.prepare(
+    "INSERT INTO change_log(entity,key,operation,at) VALUES('setting',?,'put',?)",
+  )
+  change.run('cluster', Date.now())
+  change.run('host', Date.now())
+}
 
 /** Moves `account_addresses` into `account_emails` (migration 34). */
 function migrateEmails(db: DatabaseSync): void {

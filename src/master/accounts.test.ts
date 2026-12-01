@@ -1209,16 +1209,18 @@ describe('Master sign-in, setup, people and permissions', function () {
     // Host: an empty worker address is left out by the form, and accepted.
     const host = await c.api('PUT', '/api/v2/settings/host', {
       origin: 'https://builds.example.test',
-      offlineGraceHours: 48,
     })
     assert.equal(host.status, 200, host.text)
     assert.equal(host.json.workerOrigin, undefined)
-    assert.equal(host.json.offlineGraceHours, 48)
+    const cluster = await c.api('PUT', '/api/v2/settings/cluster', {
+      offlineGraceHours: 48,
+    })
+    assert.equal(cluster.status, 200, cluster.text)
+    assert.equal(cluster.json.offlineGraceHours, 48)
     assert.match(
       (
         await c.api('PUT', '/api/v2/settings/host', {
           origin: 'http://insecure.example.test',
-          offlineGraceHours: 48,
         })
       ).json.error,
       /https/i,
@@ -1593,6 +1595,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/settings/:area': 'settings.read',
       'PUT /api/v2/settings/:area': 'settings.change',
       'GET /api/v2/keys': 'keys.read',
+      'GET /api/v2/keys/permissions': 'keys.create',
       'POST /api/v2/keys': 'keys.create',
       'DELETE /api/v2/keys/:id': 'keys.revoke',
       'GET /api/v2/nodes': 'nodes.read',

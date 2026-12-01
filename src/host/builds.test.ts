@@ -139,8 +139,13 @@ describe('The host’s builds API', function () {
             area: 'host',
             value: JSON.stringify({
               origin: 'https://builds.example.test',
-              offlineGraceHours: 72,
             }),
+          },
+        },
+        {
+          row: {
+            area: 'cluster',
+            value: JSON.stringify({ offlineGraceHours: 72 }),
           },
         },
         ...(storage == null
@@ -245,6 +250,12 @@ describe('The host’s builds API', function () {
         hostKey(v1Id(9), v1(9), 'developer', { creator: 99 }),
         hostKey(v1Id(10), v1(10), 'admin', { creator: 10 }),
         hostKey('builder1', BUILDER, 'developer', { format: 'builder' }),
+        hostKey(v1Id(11), v1(11), 'developer', {
+          permissions: '["testDevices.read"]',
+        }),
+        hostKey(v1Id(12), v1(12), 'tester', {
+          permissions: '["builds.read"]',
+        }),
       ],
     },
   })
@@ -476,6 +487,18 @@ describe('The host’s builds API', function () {
     assert.deepEqual(none.json, { error: 'Sign in or use an API key' })
   })
 
+  it('honours a key’s permission list: a list without builds.read is refused, one with it reads', async () => {
+    const refused = await get('/api/v2/builds', v1(11))
+    assert.equal(refused.status, 403)
+    assert.deepEqual(refused.json, {
+      error: "This key's permission list does not include builds.read",
+    })
+    assert.equal((await get('/api/v2/builds/103', v1(11))).status, 403)
+    const reads = await get('/api/v2/builds', v1(12))
+    assert.equal(reads.status, 200)
+    assert.deepEqual(reads.json, [])
+  })
+
   it('shows a tester only its groups’ apps, by session and by a key its creator made', async () => {
     const tester = session(10)
     assert.deepEqual(
@@ -639,6 +662,8 @@ describe('The host’s builds API', function () {
       { role: 'tester', label: '' },
       { role: 'tester', label: 'x', account: 1.5 },
       { role: 'tester', label: 'x', scopes: { projects: 'all', branches: [] } },
+      { role: 'tester', label: 'x', permissions: ['nope.read'] },
+      { role: 'tester', label: 'x', permissions: 'builds.read' },
     ])
       assert.equal(
         host.builds.request({ viewer: bad, op: 'list' }).status,
@@ -657,6 +682,44 @@ describe('The host’s builds API', function () {
         label: 'key:1',
         account: 3,
         scopes: { projects: ['p'], branches: [] },
+      },
+    )
+    assert.deepEqual(
+      asViewer({
+        role: 'tester',
+        label: 'key:12',
+        permissions: ['builds.read'],
+      }),
+      { role: 'tester', label: 'key:12', permissions: ['builds.read'] },
+    )
+    assert.deepEqual(
+      refusal(
+        ((): unknown => {
+          try {
+            asViewer({ role: 'tester', label: 'x', permissions: ['nope'] })
+          } catch (error) {
+            return error
+          }
+          return undefined
+        })(),
+      ),
+      { status: 400, error: 'Invalid viewer permissions' },
+    )
+    // A relayed viewer's list decides, as the master's own check does.
+    assert.deepEqual(
+      host.builds.request({
+        viewer: {
+          role: 'admin',
+          label: 'key:listed',
+          permissions: ['testDevices.read'],
+        },
+        op: 'list',
+      }),
+      {
+        status: 403,
+        body: {
+          error: "This key's permission list does not include builds.read",
+        },
       },
     )
     assert.deepEqual(asBuildsQuery(undefined), { latest: false, limit: 50 })
@@ -778,6 +841,41 @@ describe('The host’s builds API', function () {
     } finally {
       host.resetClock()
     }
+    // The grace is the cluster setting's: 1 hour, and 61 minutes away is too long.
+    const setGrace = (area: string, value: unknown): void => {
+      host.cache.db
+        .prepare(
+          'INSERT INTO host_settings(area,value) VALUES(?,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value',
+        )
+        .run(area, JSON.stringify(value))
+    }
+    setGrace('cluster', { offlineGraceHours: 1 })
+    assert.equal(host.cache.offlineGraceHours(), 1)
+    host.advanceClock(61 * 60_000)
+    try {
+      assert.equal(host.maintenance(), true)
+      assert.equal((await get('/api/v2/builds', v1(1))).status, 503)
+    } finally {
+      host.resetClock()
+    }
+    // A master one release behind sends the grace in host only.
+    host.cache.db
+      .prepare("DELETE FROM host_settings WHERE area='cluster'")
+      .run()
+    setGrace('host', {
+      origin: 'https://builds.example.test',
+      offlineGraceHours: 2,
+    })
+    assert.equal(host.cache.offlineGraceHours(), 2)
+    host.advanceClock(61 * 60_000)
+    try {
+      assert.equal(host.maintenance(), false)
+    } finally {
+      host.resetClock()
+    }
+    setGrace('host', { origin: 'https://builds.example.test' })
+    assert.equal(host.cache.offlineGraceHours(), 72)
+    setGrace('cluster', { offlineGraceHours: 72 })
     const fresh = new HostRuntime({
       dir: mkdtempSync(
         path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'builds-new-'),

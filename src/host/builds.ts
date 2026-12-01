@@ -13,9 +13,11 @@ import type { Stream } from '../link/link.js'
 import {
   creatorLimitedRole,
   digestMatches,
+  storedPermissions,
   tokenLookup,
 } from '../master/keys.js'
 import { allowRole, covers, scoped } from '../master/permissions.js'
+import { isPermission, type Permission } from '../shared/permissions.js'
 import { shownLabel } from '../master/requesters.js'
 import { asRole, Forbidden, type Role } from '../master/roles.js'
 import {
@@ -47,6 +49,8 @@ export interface BuildsViewer {
   scopes?: { projects: string[]; branches: string[] }
   /** For the download log: `account:<id>` or `key:<id>`. */
   label: string
+  /** A key's permission list, when it has one: it narrows the role. */
+  permissions?: Permission[]
 }
 
 /** A refusal with its HTTP status; its message is the answer's `error`. */
@@ -104,10 +108,20 @@ export function asViewer(value: unknown): BuildsViewer {
   const scopes = input.scopes as
     | { projects?: unknown; branches?: unknown }
     | undefined
+  const permissions = input.permissions
+  if (
+    permissions != null &&
+    (!Array.isArray(permissions) ||
+      permissions.some((name) => !isPermission(name)))
+  )
+    throw new Refused(400, 'Invalid viewer permissions')
   return {
     role,
     label,
     ...(account == null ? {} : { account: Number(account) }),
+    ...(permissions == null
+      ? {}
+      : { permissions: permissions as Permission[] }),
     ...(scopes == null
       ? {}
       : {
@@ -309,6 +323,7 @@ export class HostBuilds {
           branches: string
           creator: number | null
           expires_at: number | null
+          permissions: string | null
         }
       | undefined
     const matches = digestMatches(lookup.digest, row?.hash)
@@ -332,10 +347,12 @@ export class HostBuilds {
             | { role: string; disabled: number }
             | undefined),
     )
+    const permissions = storedPermissions(row.permissions)
     return {
       role,
       label: `key:${row.id}`,
       ...(row.creator == null ? {} : { account: Number(row.creator) }),
+      ...(permissions == null ? {} : { permissions }),
       scopes: {
         projects: JSON.parse(row.projects) as string[],
         branches: JSON.parse(row.branches) as string[],
