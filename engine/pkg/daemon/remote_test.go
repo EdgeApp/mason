@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,9 @@ type remoteEnv struct {
 	mu      sync.Mutex
 	// stepDelay slows every step of a launched device.
 	stepDelay time.Duration
+	// scanDelay slows every device scan (adb, simctl and devicectl on a
+	// real machine).
+	scanDelay atomic.Int64
 }
 
 func newRemoteEnv(t *testing.T, cfg func(*Config)) *remoteEnv {
@@ -37,6 +41,11 @@ func newRemoteEnv(t *testing.T, cfg func(*Config)) *remoteEnv {
 	deps := testDeps(&e.cleanups, 0)
 	deps.Providers = map[string]func() (cloudprov.RemoteProvider, error){
 		"devicefarm": func() (cloudprov.RemoteProvider, error) { return e.f, nil },
+	}
+	list := deps.ListDevices
+	deps.ListDevices = func(platform string) []DeviceInfo {
+		time.Sleep(time.Duration(e.scanDelay.Load()))
+		return list(platform)
 	}
 	deps.NewRemoteDriver = func(ctx context.Context, endpoint string, caps map[string]any) (RemoteDriver, DriverInfo, error) {
 		if strings.Contains(endpoint, "SECRETTOKEN") {
@@ -811,4 +820,42 @@ func TestRemote_InfoDoesNotHoldTheIdleClock(t *testing.T) {
 		}
 	}()
 	waitUntil(t, 5*time.Second, "the idle release while info is polled", func() bool { return e.s.remote(dev.ID) == nil })
+}
+
+// The create answer is the launched device even when a device scan takes
+// longer than its idle release: the release drops the record, and an
+// answer looked up through a scan came back ok with an empty device.
+func TestRemote_CreateAnswerOutlivesASlowScan(t *testing.T) {
+	e := newRemoteEnv(t, nil)
+	e.scanDelay.Store(int64(2 * time.Second))
+	dev := e.launch(cloudprov.CloudSpec{IdleReleaseSec: 1})
+	if !strings.HasPrefix(dev.ID, "df-") || dev.Platform != "android" || dev.ProviderRef == "" || dev.State != "allocated" || dev.Machine == "" {
+		t.Fatalf("create answered %+v", dev)
+	}
+	waitUntil(t, 5*time.Second, "the idle release", func() bool { return e.s.remote(dev.ID) == nil })
+
+	// So is the stop answer when the idle release runs out during it: the
+	// stop has found the device, then the release drops its record before
+	// the stop reads it.
+	e.scanDelay.Store(0)
+	dev = e.launch(cloudprov.CloudSpec{})
+	rd := e.s.remote(dev.ID)
+	if rd == nil {
+		t.Fatalf("%s is not registered", dev.ID)
+	}
+	if _, rerr := e.s.releaseRemote(rd, "idle"); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if _, ok := e.s.registry.Record(dev.ID); ok {
+		t.Fatalf("the idle release kept the record of %s", dev.ID)
+	}
+	w := httptest.NewRecorder()
+	e.s.handleStopCloud(w, httptest.NewRequest("DELETE", "/v1/devices/"+dev.ID, nil), rd, false)
+	var res DeviceResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("stop answered %d %s", w.Code, w.Body)
+	}
+	if res.Device.ID != dev.ID || res.Device.ProviderRef != dev.ProviderRef || res.Device.Platform != "android" || res.Device.State != "released" {
+		t.Fatalf("stop answered %+v", res.Device)
+	}
 }
