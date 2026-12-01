@@ -1672,6 +1672,50 @@ describe('Releases, install.sh and updates', function () {
     assert.equal(updates.state('fp')?.reason, undefined)
   })
 
+  it('U9.13 pushes a newer prerelease of the same version, and nothing to a worker on that prerelease or a later one', async () => {
+    const dir = root()
+    const file = path.join(dir, 'mason-1.99.1-dev.5-linux-x64.tar.gz')
+    writeFileSync(file, 'tarball')
+    let version = '1.99.1-dev.3'
+    const node = { fingerprint: 'fp', role: 'worker', name: 'mac-1' }
+    const offered: string[] = []
+    const link = {
+      openStream: (_method: string, params: Json): EventEmitter => {
+        offered.push(params.manifest.version)
+        const stream = Object.assign(new EventEmitter(), {
+          write: async (): Promise<void> => undefined,
+          end: (): void => {
+            setImmediate(() => stream.emit('abort', 'Link closed'))
+          },
+        })
+        return stream
+      },
+    }
+    const updates = new Updates(
+      { list: () => [node], link: () => link } as never,
+      {
+        current: () => '1.99.1-dev.5',
+        signed: async () => ({
+          version: '1.99.1-dev.5',
+          platform: 'linux-x64',
+          sha256: 'x',
+          signature: 's',
+          file,
+        }),
+      } as never,
+      () => ({ version, os: 'linux', arch: 'x64' }) as never,
+      () => false,
+    )
+    await updates.tick()
+    assert.deepEqual(offered, ['1.99.1-dev.5'])
+    version = '1.99.1-dev.5'
+    await updates.tick()
+    assert.equal(updates.state('fp')?.status, 'installed')
+    version = '1.99.1-dev.6'
+    await updates.tick()
+    assert.deepEqual(offered, ['1.99.1-dev.5'])
+  })
+
   it('U9.13 pushes the current release to idle workers, signed, and they install and restart into it', async () => {
     const dir = root()
     const restarts: string[] = []
@@ -2195,6 +2239,8 @@ describe('Releases, install.sh and updates', function () {
       )
       assert.match(refused({ version: '2.0.0' }), /another major version/)
       assert.match(refused({ version: '1.99.2' }), /not newer/)
+      // A release is newer than its own prereleases.
+      assert.equal(refused({ version: '1.99.2-dev.3' }), 'accepted')
       const foreign = {
         ...manifest,
         platform: here === 'linux-x64' ? 'darwin-arm64' : 'linux-x64',

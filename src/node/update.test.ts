@@ -8,9 +8,9 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'mocha'
+import { compareSemver } from '../release/install.js'
 import {
   asReleaseVersion,
-  compareRelease,
   hasUpdater,
   requestUpdate,
   takeUpdateRequest,
@@ -40,12 +40,12 @@ describe('Updates over the link', function () {
     for (let i = 0; i < sorted.length; i++)
       for (let j = 0; j < sorted.length; j++)
         assert.equal(
-          Math.sign(compareRelease(sorted[i]!, sorted[j]!)),
+          Math.sign(compareSemver(sorted[i]!, sorted[j]!)),
           Math.sign(i - j),
           `${sorted[i]} vs ${sorted[j]}`,
         )
-    assert(compareRelease('1.0.0-alpha', '1.0.0-1') > 0)
-    assert(compareRelease('1.0.0-1', '1.0.0-alpha') < 0)
+    assert(compareSemver('1.0.0-alpha', '1.0.0-1') > 0)
+    assert(compareSemver('1.0.0-1', '1.0.0-alpha') < 0)
   })
 
   it('U1.2c takes a request once: newer is installed, the same is nothing, older or malformed is refused', () => {

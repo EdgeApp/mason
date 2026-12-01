@@ -62,10 +62,28 @@ export function verifyRelease(
 const parse = (version: string): number[] =>
   version.split(/[.-]/).slice(0, 3).map(Number)
 
-/** Compares x.y.z versions; prerelease suffixes are ignored. */
+/**
+ * Orders two release versions as semver does: by x.y.z, then a prerelease
+ * before its release, then prerelease identifiers (numeric ones by value).
+ */
 export function compareSemver(a: string, b: string): number {
   const [x, y] = [parse(a), parse(b)]
   for (let i = 0; i < 3; i++) if (x[i]! !== y[i]!) return x[i]! - y[i]!
+  const [p, q] = [a, b].map((value) => value.split('-').slice(1).join('-'))
+  if (p === q) return 0
+  if (p === '') return 1
+  if (q === '') return -1
+  const [ps, qs] = [p!.split('.'), q!.split('.')]
+  for (let i = 0; i < Math.max(ps.length, qs.length); i++) {
+    const [m, n] = [ps[i], qs[i]]
+    if (m == null) return -1
+    if (n == null) return 1
+    if (m === n) continue
+    const [mNumeric, nNumeric] = [/^\d+$/.test(m), /^\d+$/.test(n)]
+    if (mNumeric && nNumeric) return Number(m) - Number(n)
+    if (mNumeric !== nNumeric) return mNumeric ? -1 : 1
+    return m < n ? -1 : 1
+  }
   return 0
 }
 
