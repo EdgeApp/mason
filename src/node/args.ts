@@ -61,6 +61,32 @@ export function port(
   return out
 }
 
+/**
+ * A worker's `--web-origin`: an `https` origin, no path, query or
+ * credentials, as browsers will be sent to it.
+ */
+export function webOrigin(value: string): string {
+  let url: URL | undefined
+  try {
+    url = new URL(value)
+  } catch {
+    url = undefined
+  }
+  if (
+    url == null ||
+    url.protocol !== 'https:' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== ''
+  )
+    throw new Error(
+      '--web-origin must be an https origin, such as https://worker.example.com',
+    )
+  return url.origin
+}
+
 const roleValued = [
   '--data',
   '--port',
@@ -69,6 +95,7 @@ const roleValued = [
   '--link-listen',
   '--web-cert',
   '--web-key',
+  '--web-origin',
   '--user',
   '--slots',
   '--pairing-file',
@@ -133,6 +160,18 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     options.slots = Number(slots)
   }
   if (args.flags.has('--web-plain')) options.webPlain = true
+  const origin = single(args, '--web-origin')
+  if (origin != null) {
+    if (role !== 'worker') throw new Error('--web-origin is for a worker')
+    options.webOrigin = webOrigin(origin)
+  }
+  // A worker's session cookie is Secure, so a browser sent to a plain
+  // http address never keeps it: a plain listener sits behind a terminator,
+  // whose https origin the worker reports instead.
+  if (role === 'worker' && options.webPlain && options.webOrigin == null)
+    throw new Error(
+      '--web-plain on a worker needs --web-origin, the https origin its TLS terminator serves',
+    )
   if (args.flags.has('--new-key')) options.newKey = true
   if (args.flags.has('--test-endpoints')) options.testEndpoints = true
   const serviceArgs: string[] = []
@@ -143,6 +182,7 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     '--link-listen',
     '--web-cert',
     '--web-key',
+    '--web-origin',
     '--slots',
   ])
     for (const value of args.values.get(name) ?? [])

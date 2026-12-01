@@ -16,7 +16,7 @@ export interface JournalRun {
   result?: unknown
 }
 
-const SCHEMA = 1
+const SCHEMA = 2
 
 /**
  * The worker's crash-recovery state in `worker.sqlite`: what it runs, the
@@ -48,6 +48,23 @@ export class Journal {
         ) STRICT;
         CREATE TABLE state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         PRAGMA user_version = 1;
+      `)
+    // The worker's copy of the keys its listener accepts (AuthReplica):
+    // digests, roles and lists, never a token or a name.
+    if (version < 2)
+      db.exec(`
+        CREATE TABLE auth_keys (
+          id TEXT PRIMARY KEY, hash TEXT NOT NULL, role TEXT NOT NULL, permissions TEXT,
+          projects TEXT NOT NULL, branches TEXT NOT NULL, format TEXT NOT NULL,
+          creator INTEGER, expires_at INTEGER
+        ) STRICT;
+        CREATE TABLE auth_accounts (
+          id INTEGER PRIMARY KEY, role TEXT NOT NULL, disabled INTEGER NOT NULL,
+          removed_at INTEGER
+        ) STRICT;
+        CREATE TABLE auth_settings (area TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        PRAGMA user_version = 2;
       `)
   }
 

@@ -56,6 +56,7 @@ import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
 import { workerApp } from '../worker/web.js'
+import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
 import {
   EngineSupervisor,
   type EngineOptions,
@@ -91,6 +92,12 @@ export interface NodeOptions {
   webCert?: string
   webKey?: string
   webPlain?: boolean
+  /**
+   * A worker's public origin, `https://<name>[:<port>]`, which it reports to
+   * its master for device tickets in place of its listener's own address:
+   * for a worker behind a TLS terminator, or reached at another name.
+   */
+  webOrigin?: string
   newKey?: boolean
   testEndpoints?: boolean
   /** Tests: the version the web listener answers and judges CLIs by, in place of this release's. */
@@ -272,6 +279,22 @@ export function masterConfigured(db: DatabaseSync): boolean {
 }
 
 /**
+ * A web listener's own address: `listen`, else (and for a wildcard bind,
+ * which no browser can open) the computer's host name.
+ */
+export function webAddress(
+  scheme: 'http' | 'https',
+  listen: string | undefined,
+  port: number,
+): string {
+  const host =
+    listen == null || listen === '0.0.0.0' || listen === '::'
+      ? hostname()
+      : listen
+  return `${scheme}://${host.includes(':') ? `[${host}]` : host}:${port}`
+}
+
+/**
  * Addresses a listener can be reached at, for the operator to copy: the host
  * name and every non-internal address, leaving out link-local IPv6 ones.
  */
@@ -392,11 +415,13 @@ export async function startNode(
             server.close(() => resolve())
           }),
       )
-      const scheme = certificate == null ? 'http' : 'https'
-      const host = options.listen ?? hostname()
       web = {
         server,
-        url: `${scheme}://${host.includes(':') ? `[${host}]` : host}:${boundPort(server)}`,
+        url: webAddress(
+          certificate == null ? 'http' : 'https',
+          options.listen,
+          boundPort(server),
+        ),
         ...(certificate == null ? {} : { certificate }),
       }
       return server
@@ -571,6 +596,52 @@ export async function startNode(
       const running = worker
       cleanup.push(async () => await running.stop())
     }
+    // A worker keeps a copy of its master's keys for its own listener; a
+    // co-worker has no listener, so it keeps none.
+    let replicaLink: ReplicaLink | undefined
+    let workerWeb: { url: string; pin?: string } | undefined
+    if (workerDb != null && options.role === 'worker') {
+      const running = new ReplicaLink(new AuthReplica(workerDb), {
+        link: (): Link | undefined => workerLink(),
+        web: (): typeof workerWeb => workerWeb,
+        log,
+      })
+      replicaLink = running
+      cleanup.push(() => running.stop())
+    }
+    // A worker's own listener, for its engine's API; a co-worker's engine is
+    // served by its master's. Builds never need it: when its port cannot be
+    // bound (another process holds it), the worker still links and builds,
+    // and says so in its log and its status. A bad --web-cert still stops
+    // the start, as it does on every role.
+    let webNotice: string | undefined
+    if (options.role === 'worker') {
+      const certificate = webCertificate(identity, webOptions)
+      try {
+        await serveWeb(
+          workerApp({
+            link: (): Link | undefined => workerLink(),
+            ...(replicaLink == null ? {} : { replica: replicaLink.replica }),
+            engine: engineStatus,
+            testDevices: (): EngineSupervisor | undefined => engine,
+            ...(options.webVersion == null
+              ? {}
+              : { version: options.webVersion }),
+          }),
+          certificate,
+        )
+        // Device tickets send browsers to this address: the worker's
+        // public origin when it names one.
+        if (web != null)
+          workerWeb = {
+            url: options.webOrigin ?? web.url,
+            ...(certificate == null ? {} : { pin: certificate.pin }),
+          }
+      } catch (error) {
+        webNotice = workerWebNotice(webOptions.port, error)
+        log(webNotice)
+      }
+    }
     let localAssignment:
       | { name: string; type: string; labels: string[] }
       | undefined
@@ -579,7 +650,10 @@ export async function startNode(
         ...worker?.methods().requests,
         ...options.nodeMethods?.requests,
       },
-      events: { ...options.nodeMethods?.events },
+      events: {
+        ...replicaLink?.methods().events,
+        ...options.nodeMethods?.events,
+      },
       streams: {
         ...worker?.methods().streams,
         ...options.nodeMethods?.streams,
@@ -608,8 +682,9 @@ export async function startNode(
                   ...options.nodeMethods?.streams,
                 },
               },
-        onLink: () => {
+        onLink: (opened) => {
           worker?.flushSoon()
+          replicaLink?.connected(opened)
           void hostRuntime
             ?.connected()
             .catch((error: unknown) =>
@@ -642,31 +717,6 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
-    }
-    // A worker's own listener, for its engine's API; a co-worker's engine is
-    // served by its master's. Builds never need it: when its port cannot be
-    // bound (another process holds it), the worker still links and builds,
-    // and says so in its log and its status. A bad --web-cert still stops
-    // the start, as it does on every role.
-    let webNotice: string | undefined
-    if (options.role === 'worker') {
-      const certificate = webCertificate(identity, webOptions)
-      try {
-        await serveWeb(
-          workerApp({
-            link: (): Link | undefined => workerLink(),
-            engine: engineStatus,
-            testDevices: (): EngineSupervisor | undefined => engine,
-            ...(options.webVersion == null
-              ? {}
-              : { version: options.webVersion }),
-          }),
-          certificate,
-        )
-      } catch (error) {
-        webNotice = workerWebNotice(webOptions.port, error)
-        log(webNotice)
-      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined

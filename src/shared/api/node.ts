@@ -102,8 +102,15 @@ export interface WorkerNodeInfo {
   role: 'worker'
   /** The Mason version the worker runs. */
   version: string
-  /** Whether its link to the master is up: it checks every API key with the master. */
-  state: 'ok' | 'waitingForMaster'
+  /**
+   * `ok` while its link to the master is up and its copy of the master's
+   * keys has been synced on it; `waitingForMaster` before that (before its
+   * first sync, every credential is 503) and while the link is down, when
+   * the worker still honours its copy for the cluster's offline grace;
+   * `offlineGraceOver` once that has passed, when it answers 503 to every
+   * credential.
+   */
+  state: 'ok' | 'waitingForMaster' | 'offlineGraceOver'
   /** The GitHub repository and version of the release this worker runs. */
   release?: { repository: string; version: string }
   /** The oldest `mason` CLI this worker accepts. */
@@ -115,7 +122,7 @@ export interface WorkerNodeInfo {
 export const asWorkerNodeInfo = asObject<WorkerNodeInfo>({
   role: asValue('worker'),
   version: asString,
-  state: asValue('ok', 'waitingForMaster'),
+  state: asValue('ok', 'waitingForMaster', 'offlineGraceOver'),
   release: asOptional(asObject({ repository: asString, version: asString })),
   cli: asObject({ oldest: asString }),
   engine: asOptional(asNodeEngineInfo),
