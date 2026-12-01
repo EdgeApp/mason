@@ -145,7 +145,6 @@ export interface GithubSetting {
 export interface HostSetting {
   origin?: string
   workerOrigin?: string
-  offlineGraceHours?: number
 }
 
 /** The `cluster` area: how long nodes act on their copies without the master. */
@@ -311,7 +310,6 @@ export const asGithubSetting = asObject<GithubSetting>({
 export const asHostSetting = asObject<HostSetting>({
   origin: asOptional(asString),
   workerOrigin: asOptional(asString),
-  offlineGraceHours: asOptional(asNumber),
 })
 
 export const asMasterSetting = asObject<MasterSetting>({

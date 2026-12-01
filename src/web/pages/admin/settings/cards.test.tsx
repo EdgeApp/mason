@@ -5,6 +5,7 @@ import { until } from '../../../test/render.js'
 import {
   card,
   CLOUD,
+  CLUSTER,
   GITHUB,
   held,
   HOST,
@@ -14,6 +15,7 @@ import {
   text,
   toasted,
 } from '../../../test/settings.js'
+import { graceHours, graceSentence } from './cluster.js'
 import { nowText } from './github.js'
 import { hostSentence } from './host.js'
 
@@ -195,7 +197,7 @@ describe('Settings → GitHub', () => {
 })
 
 describe('Settings → Host', () => {
-  it('an administrator saves the addresses and grace hours, each checked first', async () => {
+  it('an administrator saves the addresses, each checked first, with no grace field', async () => {
     const save = recorder((_body, n) =>
       n === 1
         ? { status: 400, body: { error: 'The host address is not https' } }
@@ -208,35 +210,25 @@ describe('Settings → Host', () => {
       (origin as HTMLInputElement).value,
       'https://builds.example.com',
     )
-    assert.equal(
-      (within(host).getByLabelText(/Offline grace hours/) as HTMLInputElement)
-        .value,
-      '72',
-    )
-    within(host).getByText(
-      'How long the host keeps serving installs while it cannot reach the master. 1–720.',
-    )
+    assert.equal(within(host).queryByLabelText(/Offline grace/), null)
+    assert.doesNotMatch(text(host), /grace|hours/i)
     type(host, 'Host address', 'http://nope')
     type(host, /Worker address/, 'ftp://x')
-    type(host, /Offline grace hours/, '900')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     within(host).getByText('Enter an https address.')
     within(host).getByText('Enter an https address, or leave it empty.')
-    within(host).getByText('Enter whole hours from 1 to 720.')
     type(host, 'Host address', 'https://b.example.com')
     type(host, /Worker address/, '')
-    type(host, /Offline grace hours/, '24')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     await within(host).findByText('The host address is not https')
     type(host, /Worker address/, 'https://10.0.0.5:9310')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     await toasted('Host saved')
     assert.deepEqual(save.bodies, [
-      { origin: 'https://b.example.com', offlineGraceHours: 24 },
+      { origin: 'https://b.example.com' },
       {
         origin: 'https://b.example.com',
         workerOrigin: 'https://10.0.0.5:9310',
-        offlineGraceHours: 24,
       },
     ])
   })
@@ -253,13 +245,13 @@ describe('Settings → Host', () => {
     )
     const host = await card('Host')
     await within(host).findByText(
-      'Host address: https://b.example.com; workers reach it at https://w.example.com; it serves from its cache for 72 hours without the master. Invitation links open there, so only an administrator changes it.',
+      'Host address: https://b.example.com; workers reach it at https://w.example.com. Invitation links open there, so only an administrator changes it.',
     )
     within(host).getByText('Administrators change this')
     assert.equal(within(host).queryByRole('button', { name: 'Save' }), null)
     assert.equal(
       hostSentence({}),
-      'Host address: not set; it serves from its cache for 72 hours without the master. Invitation links open there, so only an administrator changes it.',
+      'Host address: not set. Invitation links open there, so only an administrator changes it.',
     )
   })
 
@@ -273,6 +265,100 @@ describe('Settings → Host', () => {
     fireEvent.click(within(host).getByRole('button', { name: 'Retry' }))
     const origin = await within(host).findByLabelText('Host address')
     assert.equal((origin as HTMLInputElement).value, '')
+  })
+})
+
+describe('Settings → Cluster', () => {
+  it('reads the offline grace, and an administrator edits it in whole hours from 1 to 720', async () => {
+    const save = held(200, { offlineGraceHours: 24 })
+    const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('Offline grace: 72 hours')
+    assert.equal(
+      within(cluster).queryByText('Administrators change this'),
+      null,
+    )
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    const field = within(cluster).getByLabelText(/Offline grace hours/)
+    assert.equal((field as HTMLInputElement).value, '72')
+    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(within(cluster).queryByText('Offline grace: 72 hours'), null)
+    for (const wrong of ['0', '721', '1.5', '', 'x']) {
+      type(cluster, /Offline grace hours/, wrong)
+      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      within(cluster).getByText('Enter whole hours from 1 to 720.')
+    }
+    assert.equal(save.bodies.length, 0)
+    assert.ok(!app.node.requests.includes(`PUT ${CLUSTER}`))
+    // Cancel backs out and keeps the stored grace.
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Cancel' }))
+    within(cluster).getByText('Offline grace: 72 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    type(cluster, /Offline grace hours/, '24')
+    const button = within(cluster).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await requested(app, `PUT ${CLUSTER}`)
+    assert.equal(button.getAttribute('aria-busy'), 'true')
+    app.node.set(CLUSTER, { offlineGraceHours: 24 })
+    await act(async () => save.release())
+    await toasted('Cluster saved')
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 24 }])
+    await within(cluster).findByText('Offline grace: 24 hours')
+    within(cluster).getByRole('button', { name: 'Edit' })
+  })
+
+  it('keeps a refusal in the form, and shows Retry after a failed read', async () => {
+    openSettings({
+      [`PUT ${CLUSTER}`]: {
+        status: 403,
+        body: { error: 'Only an administrator changes the cluster' },
+      },
+    })
+    const cluster = await card('Cluster')
+    fireEvent.click(
+      await within(cluster).findByRole('button', { name: 'Edit' }),
+    )
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await within(cluster).findByText(
+      'Only an administrator changes the cluster',
+    )
+    within(cluster).getByLabelText(/Offline grace hours/)
+    cleanup()
+    const app = openSettings({
+      [CLUSTER]: { status: 500, body: { error: 'Down' } },
+    })
+    const failed = await card('Cluster')
+    await within(failed).findByText(/The cluster could not be read: Down/)
+    assert.equal(within(failed).queryByRole('button', { name: 'Edit' }), null)
+    app.node.set(CLUSTER, { offlineGraceHours: 1 })
+    fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
+    await within(failed).findByText('Offline grace: 1 hour')
+  })
+
+  it('a manager reads the grace, with no Edit button', async () => {
+    openSettings({ [CLUSTER]: { offlineGraceHours: 48 } }, 'manager')
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('Offline grace: 48 hours')
+    within(cluster).getByText('Administrators change this')
+    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(within(cluster).queryByRole('form'), null)
+  })
+
+  it('says the grace and checks typed hours', () => {
+    assert.equal(
+      graceSentence({ offlineGraceHours: 72 }),
+      'Offline grace: 72 hours',
+    )
+    assert.equal(
+      graceSentence({ offlineGraceHours: 1 }),
+      'Offline grace: 1 hour',
+    )
+    assert.equal(graceHours(' 720 '), 720)
+    assert.equal(graceHours('1'), 1)
+    assert.equal(graceHours('0'), undefined)
+    assert.equal(graceHours('721'), undefined)
+    assert.equal(graceHours('1.5'), undefined)
+    assert.equal(graceHours('-3'), undefined)
   })
 })
 

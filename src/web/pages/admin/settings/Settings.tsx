@@ -1,12 +1,14 @@
 // Settings, on the master for managers and administrators
 // (screen-10-settings, screen-10b-settings-more): a section index beside
-// the cards — Apple ID and signing, API keys, GitHub, Host, Storage,
-// Sign-in, Cloud budget, Node types — and links to the other administration
-// pages. Each card reads its own area and shows its own loading, empty and
-// error states. Everyone here reads; settings.change edits GitHub, storage,
-// the budget and node types; administrators (signIn.change) also change the
-// host, the master address and the sign-in methods; apple.change signs the
-// Apple ID in and sets signing up; keys.* create and revoke API keys.
+// the cards — Apple ID and signing, API keys, GitHub, Host, Cluster,
+// Storage, Sign-in, Cloud budget, Node types — and links to the other
+// administration pages. Each card reads its own area and shows its own
+// loading, empty and error states. Everyone here reads; settings.change
+// edits GitHub, storage, the budget and node types, and reads the host and
+// the cluster's offline grace; administrators (signIn.change) also change
+// the host, the offline grace, the master address and the sign-in methods;
+// apple.change signs the Apple ID in and sets signing up; keys.* create and
+// revoke API keys, a key's permissions narrowed to fewer than its role's.
 import { useState, type JSX } from 'react'
 import { asHostSetting, settingsPath } from '../../../../shared/api/settings.js'
 import type { Permission } from '../../../../shared/permissions.js'
@@ -17,6 +19,7 @@ import { ButtonLink } from '../../../ui/Button.js'
 import type { IconName } from '../../../ui/icons.js'
 import { StorageCard } from '../storage.js'
 import { AppleCard } from './apple.js'
+import { ClusterCard } from './cluster.js'
 import { GithubCard } from './github.js'
 import { BudgetCard, HostCard } from './host.js'
 import { KeysCard } from './keys.js'
@@ -34,6 +37,7 @@ const SECTIONS: ReadonlyArray<{
   { id: 'keys', label: 'API keys', needs: 'keys.read' },
   { id: 'github', label: 'GitHub', needs: 'settings.change' },
   { id: 'host', label: 'Host', needs: 'settings.change' },
+  { id: 'cluster', label: 'Cluster', needs: 'settings.change' },
   { id: 'storage', label: 'Storage', needs: 'settings.change' },
   { id: 'signIn', label: 'Sign-in', needs: 'settings.change' },
   { id: 'cloud', label: 'Cloud budget', needs: 'settings.change' },
@@ -117,6 +121,7 @@ export function SettingsPage(): JSX.Element {
             <>
               <GithubCard />
               <HostCard read={host} admin={admin} />
+              <ClusterCard admin={admin} />
               <StorageCard />
               <SignInCard host={host} admin={admin} />
               <BudgetCard />
