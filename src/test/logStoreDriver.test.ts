@@ -536,4 +536,217 @@ describe('logStoreDriver', () => {
       [`w1:engine:g-daemon.log:0`, 'w2:masond:g:1'],
     )
   })
+
+  it('LSD10 seed-local spreads records and sessions over the days in a fake local store', async () => {
+    const db = path.join(dir, 'seed.sqlite')
+    const seeded = await run(
+      'seed-local',
+      '--db',
+      db,
+      '--records',
+      '320',
+      '--sessions',
+      '32',
+      '--days',
+      '32',
+      '--run',
+      's',
+    )
+    assert.equal(seeded.code, 0, seeded.err.join('\n'))
+    assert.match(
+      seeded.out[0]!,
+      /^seeded 320 device commands and 32 ssh sessions over 32 days into /,
+    )
+    // Two of the 32 days are past the 30.
+    assert.match(
+      seeded.out[1]!,
+      /^local store: device commands 320, ssh sessions 32, oldest \S+; within the last 30 days: 330$/,
+    )
+  })
+
+  it('LSD11 switch --to opensearch prints the phases and copied/total, resumes from the saved cursor, and --to local puts the local store and the link source back', async () => {
+    const db = path.join(dir, 'switch.sqlite')
+    await run(
+      'seed-local',
+      '--db',
+      db,
+      '--records',
+      '500',
+      '--sessions',
+      '20',
+      '--days',
+      '32',
+      '--run',
+      'w',
+    )
+    const prefix = ['--prefix', 'e2-test', '--page-size', '100']
+    // A first run stopped after its first pages: the saved cursor.
+    const { DatabaseSync } = await import('node:sqlite')
+    const first = await run(
+      'switch',
+      '--db',
+      db,
+      '--to',
+      'opensearch',
+      ...connection,
+      ...prefix,
+    )
+    assert.equal(first.code, 0, first.err.join('\n'))
+    assert.equal(first.out[0], 'saved switch: none')
+    const phases = first.out.filter((l) => l.startsWith('phase '))
+    assert.match(
+      phases[0]!,
+      /^phase copy copied 0\/520 store local systemSource link drain held$/,
+    )
+    assert.match(
+      phases.at(-1)!,
+      /^phase done copied 490\/490 store opensearch systemSource opensearch drain running$/,
+    )
+    assert(first.out.includes('host configureNodes {"system":true,"tailMb":4}'))
+    assert(first.out.includes('host useSystemSource opensearch'))
+    assert(first.out.includes('host clearLocal'))
+    assert(first.out.includes('audit logs.store opensearch'))
+    assert(first.out.includes('local store: device commands 0, ssh sessions 0'))
+    assert(
+      first.out.includes(
+        'opensearch e2-test: device commands 470, ssh sessions 20',
+      ),
+    )
+    assert.equal(first.out.at(-1), 'switch: phase done copied 490/490')
+    // Resume: a saved copy record carries on from its cursor.
+    const handle = new DatabaseSync(db)
+    const record = JSON.parse(
+      (
+        handle
+          .prepare("SELECT value FROM log_meta WHERE key='switch'")
+          .get() as { value: string }
+      ).value,
+    )
+    handle.prepare("UPDATE log_meta SET value=? WHERE key='switch'").run(
+      JSON.stringify({
+        ...record,
+        phase: 'copy',
+        copied: 300,
+        total: 520,
+        cursor: {
+          stream: 'device_command',
+          before: Buffer.from(`${Date.now()}:zzz`).toString('base64url'),
+        },
+      }),
+    )
+    handle.close()
+    // New records since: the resumed copy reads them from the cursor on.
+    await run(
+      'seed-local',
+      '--db',
+      db,
+      '--records',
+      '500',
+      '--sessions',
+      '20',
+      '--days',
+      '32',
+      '--run',
+      'v',
+    )
+    const resumed = await run(
+      'switch',
+      '--db',
+      db,
+      '--to',
+      'opensearch',
+      ...connection,
+      ...prefix,
+    )
+    assert.equal(resumed.code, 0, resumed.err.join('\n'))
+    assert.equal(
+      resumed.out[0],
+      'saved switch: phase copy, copied 300/520, cursor in device_command',
+    )
+    assert.match(
+      resumed.out.find((l) => l.startsWith('phase '))!,
+      // Its first page added to the saved 300.
+      /^phase copy copied 400\/520 store local systemSource link drain held$/,
+    )
+    assert.equal(resumed.out.at(-1), 'switch: phase done copied 790/790')
+    assert(
+      resumed.out.includes(
+        'opensearch e2-test: device commands 940, ssh sessions 40',
+      ),
+    )
+    // Back to local.
+    const back = await run(
+      'switch',
+      '--db',
+      db,
+      '--to',
+      'local',
+      ...connection,
+      ...prefix,
+    )
+    assert.equal(back.code, 0, back.err.join('\n'))
+    assert(back.out.includes('host configureNodes {"system":false,"tailMb":4}'))
+    assert(back.out.includes('host useStore local'))
+    assert(back.out.includes('host useSystemSource link'))
+    assert(back.out.includes('audit logs.store local'))
+    assert(
+      back.out.includes(
+        'in use: store local, systemSource link, flags {"system":false,"tailMb":4}',
+      ),
+    )
+    assert(
+      back.out.includes(
+        'opensearch e2-test: device commands 940, ssh sessions 40',
+      ),
+    )
+    assert.equal(back.out.at(-1), 'switch: none')
+    const wrong = await run(
+      'switch',
+      '--db',
+      db,
+      '--to',
+      'elsewhere',
+      ...connection,
+      ...prefix,
+    )
+    assert.equal(wrong.code, 2)
+  })
+
+  it('LSD12 bound --queue-mb 1 drops system lines, refuses a node record, holds the master’s, and accepts all again after a drain', async () => {
+    const bounded = await run(
+      'bound',
+      '--queue-mb',
+      '1',
+      '--db',
+      path.join(dir, 'bound.sqlite'),
+    )
+    assert.equal(bounded.code, 0, bounded.err.join('\n'))
+    const out = bounded.out
+    assert.match(
+      out[0]!,
+      /^queue at its bound: \d+ node records accepted, \d+ rows, \d+ bytes of 1048576 \(1 MB\)$/,
+    )
+    assert.equal(
+      out[1],
+      'system lines dropped: 50 of 50 (from nodes and the master), droppedSystem 50',
+    )
+    assert.equal(out[2], "a node's record: refuse")
+    assert.equal(out[3], "the master's own record: hold")
+    assert.equal(
+      out[4],
+      'notice: Log send queue at its bound (1 MB): system lines are being dropped, nodes are holding records',
+    )
+    assert.equal(out[5], 'queue unchanged: true')
+    assert.match(
+      out[6]!,
+      /^after a drain: 0 rows, 0 bytes; local store \d+ device commands$/,
+    )
+    assert.equal(
+      out[7],
+      'accepted again: system accept, node record accept, master record accept',
+    )
+    assert.equal(out[8], 'notice: none')
+    const temp = await run('bound')
+    assert.equal(temp.code, 0, temp.err.join('\n'))
+  })
 })
