@@ -77,6 +77,7 @@ import {
   type FixtureProvider,
 } from './machines/fixtureProvider.js'
 import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
+import { TestSnapshots } from './machines/snapshots.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { addressPairsArea } from './addresses/settings.js'
@@ -331,6 +332,8 @@ export class Master {
   /** Every source of cloud spend, under one monthly budget. */
   readonly cloudSpend: CloudSpend
   readonly testMachines: TestMachines
+  /** Snapshots of test machines: the Mason instance's, shared by every lease caller. */
+  readonly testSnapshots: TestSnapshots
   /** Ends machines past their TTL, stuck ones and orphans. */
   readonly reaper: Reaper
   /** The master's onward SSH connections to test machines. */
@@ -994,6 +997,20 @@ export class Master {
     })
     this.addressPairs.listen(this.testMachines)
     this.cloudSpend.register(this.testMachines.spendSource())
+    this.testSnapshots = new TestSnapshots({
+      database: this.database,
+      machines: this.testMachines,
+      cloudOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      budget: (): number =>
+        (this.settings.value('cloud') as CloudSetting | undefined)
+          ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,
+      spend: this.cloudSpend,
+      masterId,
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.relay = new SshRelay({
       database: this.database,
       keys: this.keys,
@@ -1202,6 +1219,8 @@ export class Master {
     this.testMachines.start()
     // The start pass reconciles the pool before the reaper's first tick.
     this.addressPairs.start()
+    // In the background: an action may run for up to an hour.
+    void this.testSnapshots.recover()
     this.reaper.start()
     this.cloudHosts.start()
     this.testStorage.start()
@@ -1481,6 +1500,9 @@ export class Master {
     this.workerAuth.stop()
     clearInterval(this.expiry)
     await this.reaper.stop()
+    // Before the relay and the machines end the onward connections, and
+    // before the database closes: no snapshot task writes after it.
+    await this.testSnapshots.stop()
     this.relay.stop()
     await this.testMachines.stop()
     // The last teardowns' pair releases are written before the backup.

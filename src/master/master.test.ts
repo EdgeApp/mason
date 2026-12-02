@@ -25,6 +25,7 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { deploymentFixture } from '../test/deployment.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
+import { FakeMachines } from '../test/relayRig.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import { quietMac } from '../test/fakeMac.js'
 import { createFirstAdmin } from '../setup/setup.js'
@@ -1072,7 +1073,7 @@ describe('Master database, setup and import', function () {
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert.equal(MASTER_SCHEMA, 41)
+    assert(MASTER_SCHEMA >= 41)
     assert.deepEqual(
       {
         ...(db.prepare('SELECT mesh_name,mesh_port FROM nodes').get() as Json),
@@ -1102,6 +1103,155 @@ describe('Master database, setup and import', function () {
       (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
         .n,
       1,
+    )
+    db.close()
+  })
+
+  it('migration 42 rebuilds the test machines with their rows, ids and output, and adds snapshots and restores', () => {
+    const file = path.join(root, 'migration-42.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // A schema-41 database: the old test_machines, with machines and output.
+    made.db.exec(`
+      DROP TABLE test_machine_output;
+      DROP TABLE test_machines;
+      DROP TABLE test_snapshots;
+      DROP TABLE test_restores;`)
+    made.db.close()
+    assert.equal(MASTER_SCHEMA, 42)
+    // The tables as migration 39 made them.
+    const at40 = new DatabaseSync(file)
+    at40.exec(`CREATE TABLE test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER
+    ) STRICT;
+    CREATE INDEX test_machines_state ON test_machines(state);
+    CREATE INDEX test_machines_owner ON test_machines(owner);
+    CREATE TABLE test_machine_output (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,created_at,expires_at)
+      VALUES('tm-aaaaaaaaaa','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','init-failed','exit 3',1,2),
+            ('tm-bbbbbbbbbb','key:k2','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','destroyed',NULL,3,4);
+    INSERT INTO test_machine_output(machine,seq,at,data) VALUES('tm-aaaaaaaaaa',1,5,'one'),('tm-aaaaaaaaaa',2,6,'two');
+    UPDATE meta SET value='41' WHERE key='master_schema';`)
+    const before = {
+      machines: at40.prepare('SELECT * FROM test_machines ORDER BY id').all(),
+      output: at40
+        .prepare('SELECT * FROM test_machine_output ORDER BY machine, seq')
+        .all(),
+    }
+    at40.close()
+    const db = new DatabaseSync(file)
+    new MasterDatabase(db)
+    assert.deepEqual(
+      db
+        .prepare('SELECT * FROM test_machines ORDER BY id')
+        .all()
+        .map((row) => {
+          const { from_snapshot, ...rest } = row as Json
+          assert.equal(from_snapshot, null)
+          return rest
+        }),
+      before.machines.map((row) => ({ ...row })),
+    )
+    assert.deepEqual(
+      db
+        .prepare('SELECT * FROM test_machine_output ORDER BY machine, seq')
+        .all()
+        .map((row) => ({ ...row })),
+      before.output.map((row) => ({ ...row })),
+    )
+    // The output still references the machines, with foreign keys on.
+    assert.throws(() =>
+      db
+        .prepare(
+          "INSERT INTO test_machine_output(machine,seq,at,data) VALUES('tm-nonenonene',1,1,'x')",
+        )
+        .run(),
+    )
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    db.prepare(
+      "UPDATE test_machines SET state='snapshotting', from_snapshot='ts-aaaaaaaaaa' WHERE id='tm-aaaaaaaaaa'",
+    ).run()
+    db.prepare(
+      "UPDATE test_machines SET state='restoring' WHERE id='tm-aaaaaaaaaa'",
+    ).run()
+    assert.throws(() =>
+      db.prepare("UPDATE test_machines SET state='paused'").run(),
+    )
+    const names = (type: string): string[] =>
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type=? AND (tbl_name LIKE 'test_%') ORDER BY name",
+          )
+          .all(type) as Json[]
+      ).map((row) => row.name)
+    assert.deepEqual(names('table'), [
+      'test_machine_output',
+      'test_machines',
+      'test_restores',
+      'test_snapshots',
+    ])
+    assert.deepEqual(
+      names('index').filter((name) => !name.startsWith('sqlite_autoindex')),
+      [
+        'test_machines_owner',
+        'test_machines_state',
+        'test_restores_machine',
+        'test_snapshots_live_name',
+        'test_snapshots_machine',
+        'test_snapshots_state',
+      ],
+    )
+    const columns = (table: string): string[] =>
+      (db.prepare(`PRAGMA table_info(${table})`).all() as Json[]).map(
+        (column) => column.name,
+      )
+    assert(columns('test_snapshots').includes('action_id'))
+    assert(columns('test_snapshots').includes('ttl_hours'))
+    assert(columns('test_restores').includes('action_id'))
+    // Live names are unique; failed, deleting and deleted rows hold none.
+    const insert = db.prepare(
+      `INSERT INTO test_snapshots(id,name,machine,creator,provider,provider_name,os,version,arch,size,region,mode,state,created_at,expires_at)
+       VALUES(?,'same','tm-aaaaaaaaaa','key:k1','digitalocean','p','ubuntu','24.04','x64','s','r','live',?,1,2)`,
+    )
+    insert.run('ts-aaaaaaaaaa', 'available')
+    assert.throws(() => insert.run('ts-bbbbbbbbbb', 'creating'))
+    for (const [id, state] of [
+      ['ts-cccccccccc', 'failed'],
+      ['ts-dddddddddd', 'deleting'],
+      ['ts-eeeeeeeeee', 'deleted'],
+    ] as const)
+      insert.run(id, state)
+    // Replaying 39 rebuilds nothing and keeps every row.
+    db.exec("UPDATE meta SET value='41' WHERE key='master_schema'")
+    new MasterDatabase(db)
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS n FROM test_snapshots').get() as Json).n,
+      4,
+    )
+    assert.equal(
+      (
+        db
+          .prepare(
+            "SELECT from_snapshot FROM test_machines WHERE id='tm-aaaaaaaaaa'",
+          )
+          .get() as Json
+      ).from_snapshot,
+      'ts-aaaaaaaaaa',
     )
     db.close()
   })
@@ -3235,5 +3385,135 @@ export async function wait(ctx: Stage) {
       "INSERT INTO backup_runs(started_at,status) VALUES(7,'unchanged')",
     ).run()
     db.close()
+  })
+})
+
+describe('Snapshots of test machines across a master stop and start', function () {
+  this.timeout(120_000)
+
+  it('stops with a snapshot action open and a sync that never ends, then resumes the one and fails the other; a recovery failure is logged and the start goes on', async () => {
+    const top = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'snapshot-restart-'),
+    )
+    const cloud = new FakeCloud(top)
+    const provider = new FakeMachines()
+    const logs: string[] = []
+    const c = await cluster(path.join(top, 'cluster'), {
+      masterOptions: {
+        testMachines: { fixture: provider },
+        cloud: { provider: () => cloud },
+        log: (line: string): void => {
+          logs.push(line)
+        },
+      },
+    })
+    try {
+      const master = (): Master => c.master.master!
+      await master().settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do-test',
+            name: 'do-test',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'a'.repeat(64),
+          },
+        ],
+      })
+      const lease = master().keys.create(localOperator, {
+        name: 'lease',
+        role: 'manager',
+        permissions: ['testMachines.lease'],
+      }).token
+      const until = async (
+        check: () => boolean,
+        what: string,
+      ): Promise<void> => {
+        const end = Date.now() + 20_000
+        while (!check()) {
+          if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+      }
+      const ready = async (): Promise<string> => {
+        const made = await c.api(
+          'POST',
+          '/api/v2/test-machines',
+          { platform: { os: 'ubuntu' }, ttlMinutes: 60, purpose: 'restart' },
+          lease,
+        )
+        const id = made.json.id as string
+        await until(
+          () => master().testMachines.row(id)?.state === 'ready',
+          `${id} ready`,
+        )
+        master()
+          .database.db.prepare(
+            'UPDATE test_machines SET provider=\'digitalocean\', account=\'do-test\', capabilities=\'{"publicIp":true,"addressPair":true,"snapshot":true}\' WHERE id=?',
+          )
+          .run(id)
+        cloud.addDroplet(id)
+        return id
+      }
+      const held = await ready()
+      const syncing = await ready()
+      cloud.holdActions.add('snapshot')
+      provider.machines.get(syncing)!.overrides.set('sync', 'deaf')
+      const open = await c.api(
+        'POST',
+        `/api/v2/test-machines/${held}/snapshots`,
+        {},
+        lease,
+      )
+      const hung = await c.api(
+        'POST',
+        `/api/v2/test-machines/${syncing}/snapshots`,
+        {},
+        lease,
+      )
+      assert.equal(open.status, 202, open.text)
+      assert.equal(hung.status, 202, hung.text)
+      const row = (id: string): Json =>
+        master()
+          .database.db.prepare('SELECT * FROM test_snapshots WHERE id=?')
+          .get(id)
+      await until(() => row(open.json.id).action_id != null, 'the action id')
+      await until(
+        () => provider.machines.get(syncing)!.commands.includes('sync'),
+        'the sync',
+      )
+      const actionId = row(open.json.id).action_id as string
+      // A graceful stop: neither the open action nor the sync holds it up.
+      const started = Date.now()
+      cloud.dropletActions = async (): Promise<never> =>
+        await Promise.reject(new Error('the action list is down'))
+      await c.restartMaster()
+      assert(Date.now() - started < 15_000, 'the stop waited')
+      // The restarted master answers while its recovery is under way.
+      assert.equal(
+        (await c.api('GET', '/api/v2/snapshots', undefined, lease)).status,
+        200,
+      )
+      await until(
+        () =>
+          logs.includes(
+            `Resuming snapshot ${open.json.id} (action ${actionId})`,
+          ),
+        'the resume line',
+      )
+      // The refused action list fails the row that never sent its action, with a log line.
+      const unresumable = `Snapshot ${hung.json.id} cannot be resumed: the action list is down`
+      await until(
+        () => logs.includes(unresumable),
+        'the logged recovery failure',
+      )
+      assert.equal(row(hung.json.id).state, 'failed')
+      assert.equal(row(hung.json.id).reason, unresumable)
+      cloud.release(actionId)
+      await until(() => row(open.json.id).state === 'available', 'available')
+      assert.equal(row(open.json.id).reason, null)
+    } finally {
+      await c.close()
+      for (const machine of provider.machines.values()) await machine.close()
+    }
   })
 })

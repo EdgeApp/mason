@@ -14,7 +14,10 @@ import type {
 import { MasterDatabase } from '../master/database.js'
 import { clusterArea } from '../master/hostSettings.js'
 import { MasterKeys } from '../master/keys.js'
-import { TestMachines } from '../master/machines/machines.js'
+import {
+  TestMachines,
+  type TestMachinesOptions,
+} from '../master/machines/machines.js'
 import {
   MachineProviders,
   type MachineProvider,
@@ -181,7 +184,13 @@ export class RelayRig {
   readonly logs: string[] = []
   private readonly clients = new Set<SshClient>()
 
-  constructor(options: { records?: RelayRecords } = {}) {
+  constructor(
+    options: {
+      records?: RelayRecords
+      /** Test machines' timings and hooks, over the rig's own. */
+      machines?: Partial<TestMachinesOptions>
+    } = {},
+  ) {
     this.settings.register('sshCa', sshCaArea)
     this.settings.register('cluster', clusterArea)
     const spend = new CloudSpend({ now: (): number => this.clock.now })
@@ -208,6 +217,7 @@ export class RelayRig {
       log: (line): void => {
         this.logs.push(line)
       },
+      ...options.machines,
     })
     spend.register(this.machines.spendSource())
     this.ca = new SshCa({
