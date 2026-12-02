@@ -1,6 +1,8 @@
 package hub
 
-// mesh.go: membership. A hub dials every hub its launch browse found and
+// mesh.go: membership. (Mason's engine runs the cluster mode instead,
+// cluster.go: its peers, credentials and listener come from SetCluster
+// alone.) A hub dials every hub its launch browse found and
 // every --peer, and accepts the links other hubs dial. The first hello on
 // each link carries the sender's linked peers, and the receiver dials the
 // ones it is not linked to (join propagation), so one seed is enough for
@@ -52,6 +54,18 @@ func ValidName(name string) bool { return nameRe.MatchString(name) }
 
 // Config configures a hub's mesh.
 type Config struct {
+	// Cluster is Mason's engine's mode (cluster.go): Start makes no
+	// listener and dials no one, the peers and the mutual TLS credentials
+	// come from SetCluster, and links carry each request's principal. A
+	// cluster mesh takes no Token, PeerToken, Peers, Advertise, PeerCA or
+	// Discoverer.
+	Cluster bool
+	// MasonVersion is this node's Mason version (cluster mode): peers of
+	// another major, or more than one minor version away, are refused.
+	MasonVersion string
+	// MeshListen is the mesh listener's address (cluster mode), bound at
+	// the first SetCluster.
+	MeshListen string
 	// SelectorJournal records keyed mesh acquisitions with the hub's lease state.
 	SelectorJournal SelectorJournal
 	// Name is this hub's name, unique in the mesh.
@@ -77,7 +91,9 @@ type Config struct {
 	// ReservationLead is how far ahead this hub's reservations may start
 	// (the daemon enforces it); GET /v1/hub reports it.
 	ReservationLead time.Duration
-	// Discoverer finds hubs on the LAN (default Zeroconf).
+	// Discoverer finds hubs on the LAN and advertises this one
+	// (maestro-d-hub passes pkg/hub/mdns's Zeroconf). Nil means no LAN
+	// discovery and no advertising.
 	Discoverer Discoverer
 	// Logf receives the mesh's log lines (default: none).
 	Logf func(format string, args ...any)
@@ -122,16 +138,15 @@ func (c *Config) defaults() {
 	if c.MissedPongs <= 0 {
 		c.MissedPongs = 3
 	}
-	if c.Discoverer == nil {
-		c.Discoverer = Zeroconf{}
-	}
 }
 
 type peerState struct {
 	name, addr, instance, machine string
-	link                          *Link
-	since                         time.Time
-	reason                        string
+	// via and version are a cluster peer's, from the pushed list.
+	via, version string
+	link         *Link
+	since        time.Time
+	reason       string
 	// stopped: the peer closed its link because it was shutting down.
 	stopped bool
 }
@@ -197,16 +212,52 @@ type Mesh struct {
 
 	bulkMu   sync.Mutex
 	bulkSems map[string]chan struct{}
+
+	// Cluster mode (cluster.go). cl, cdialers, clusterErr and transports
+	// are guarded by mu; the mesh listener by lnMu.
+	cl         *clusterState
+	cdialers   map[string]*clusterDialer
+	clusterErr string
+	transports map[string]Transport
+	lnMu       sync.Mutex
+	meshSrv    *http.Server
+	meshAddr   string
+	// fwdRouter serves the requests cluster peers forward.
+	fwdRouter atomic.Pointer[router]
+	// apiVersion is the Maestro API version this mesh sends in its hello
+	// and link requests (tests change it).
+	apiVersion string
 }
 
-// New builds a mesh; Start links it.
+// New builds a mesh; Start links it. A cluster-mode Config with a token,
+// static peers, an advertised address, a peer CA or a discoverer is a
+// programming error: New panics.
 func New(cfg Config) *Mesh {
+	if cfg.Cluster {
+		switch {
+		case cfg.Token != "", cfg.PeerToken != "":
+			panic("hub: a cluster mesh takes no token")
+		case len(cfg.Peers) > 0:
+			panic("hub: a cluster mesh takes no static peers")
+		case cfg.Advertise != "":
+			panic("hub: a cluster mesh advertises no address")
+		case cfg.PeerCA != nil:
+			panic("hub: a cluster mesh takes its CA from SetCluster")
+		case cfg.Discoverer != nil:
+			panic("hub: a cluster mesh does no LAN discovery")
+		}
+	}
 	cfg.defaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Mesh{cfg: cfg, instance: uuid.New().String(), ctx: ctx, cancel: cancel,
 		peers: map[string]*peerState{}, dialers: map[string]*dialer{}, change: make(chan struct{}),
-		cache: fanoutCache{entries: map[string]fanoutEntry{}}, bulkSems: map[string]chan struct{}{}, peerIDs: map[string]peerID{}}
+		cache: fanoutCache{entries: map[string]fanoutEntry{}}, bulkSems: map[string]chan struct{}{}, peerIDs: map[string]peerID{},
+		cdialers: map[string]*clusterDialer{}, transports: map[string]Transport{}, apiVersion: daemon.APIVersion}
 }
+
+// mdns reports whether this mesh advertises and browses the LAN: it has a
+// Discoverer and no --no-mdns.
+func (m *Mesh) mdns() bool { return !m.cfg.NoMDNS && m.cfg.Discoverer != nil }
 
 // Browses is how many launch browses ran (one, or none with --no-mdns).
 func (m *Mesh) Browses() int { return int(m.browses.Load()) }
@@ -234,8 +285,14 @@ func (m *Mesh) signalLocked() {
 // or after ReadyWait. A --peer that reaches this hub itself is dropped.
 // When every other --peer refused this hub and the browse found no other
 // hub, it returns that refusal.
+//
+// In cluster mode it returns at once: it makes no listener and dials no
+// one until SetCluster.
 func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
 	m.self = self
+	if m.cfg.Cluster {
+		return nil
+	}
 	m.useTLS = self.TLS
 	if _, p, err := net.SplitHostPort(self.HTTPAddr); err == nil {
 		m.port, _ = strconv.Atoi(p)
@@ -248,7 +305,7 @@ func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
 		m.cfg.Advertise = addr
 	}
 	var found []Found
-	if !m.cfg.NoMDNS {
+	if m.mdns() {
 		stop, err := m.cfg.Discoverer.Advertise(m.cfg.Name, m.port, txtRecord(m.cfg.Name, daemon.APIVersion, m.useTLS))
 		if err != nil {
 			m.logf("mdns advertise: %v", err)
@@ -336,6 +393,7 @@ func (m *Mesh) Close() {
 	if m.stopAd != nil {
 		m.stopAd()
 	}
+	m.unbindMesh()
 	m.mu.Lock()
 	var links []*Link
 	for _, p := range m.peers {
@@ -421,7 +479,11 @@ func (m *Mesh) ensureDialer(addr, name string) *dialer {
 }
 
 // learn dials the peers another hub listed that this hub is not linked to.
+// A cluster mesh ignores them: its peers come from SetCluster.
 func (m *Mesh) learn(refs []PeerRef) {
+	if m.cfg.Cluster {
+		return
+	}
 	for _, r := range refs {
 		if r.Name == "" || r.Addr == "" || r.Name == m.cfg.Name {
 			continue
@@ -453,6 +515,32 @@ func (m *Mesh) linkedWait(name string) <-chan struct{} {
 		return p.link.closed
 	}
 	return nil
+}
+
+// awaitControl returns the closed channel of name's live control link,
+// waiting up to DialTimeout for one to register: a dialer may open a bulk
+// link the moment its control link registers, before this side has read
+// that link's hello and registered it. It returns nil when none comes, or
+// ctx or the mesh ends first.
+func (m *Mesh) awaitControl(ctx context.Context, name string) <-chan struct{} {
+	deadline := time.NewTimer(m.cfg.DialTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if ch := m.linkedWait(name); ch != nil {
+			return ch
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return nil
+		case <-ctx.Done():
+			return nil
+		case <-m.ctx.Done():
+			return nil
+		}
+	}
 }
 
 func (m *Mesh) sleep(d time.Duration) bool {
@@ -603,7 +691,12 @@ func (m *Mesh) httpClient() *http.Client {
 }
 
 func (m *Mesh) hello() Frame {
-	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: daemon.APIVersion,
+	if m.cfg.Cluster {
+		// A cluster node's address and peers come from the pushed list.
+		return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
+			MasonVersion: m.cfg.MasonVersion, Instance: m.instance}
+	}
+	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
 		Instance: m.instance, Addr: m.cfg.Advertise, Port: m.port, TLS: m.useTLS, Peers: m.peerRefs(), Cloud: m.cfg.Cloud}
 }
 
@@ -626,7 +719,16 @@ func (m *Mesh) peerRefs() []PeerRef {
 // dial opens a link to addr: a control link (with hello) or a bulk one
 // to peer, the hub whose control link it serves (named before its read
 // loop starts, which logs it).
+//
+// In cluster mode it dials the listed peer through its transport.
 func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
+	if m.cfg.Cluster {
+		cp, ok := m.listedPeer(peer)
+		if !ok {
+			return nil, daemon.Errorf(daemon.CodeDeviceNotFound, "no hub named %s in the mesh", peer).WithDetails("hub", peer)
+		}
+		return m.dialCluster(cp, bulk)
+	}
 	// A bulk link to a dialed-in peer uses the address it gave: on a
 	// secure hub that too goes over TLS.
 	addr, _ = m.secureAddr(addr)
@@ -636,7 +738,7 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 	h.Set("Authorization", "Bearer "+m.cfg.PeerToken)
 	h.Set(headerHub, m.cfg.Name)
 	h.Set(headerHubInstance, m.instance)
-	h.Set("X-Maestro-Api-Version", daemon.APIVersion)
+	h.Set("X-Maestro-Api-Version", m.apiVersion)
 	if m.cfg.Advertise != "" {
 		h.Set(headerHubAddr, m.cfg.Advertise)
 	}
@@ -654,7 +756,8 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 	l := newLink(m, conn, true, bulk)
 	l.addr, l.peer = addr, peer
 	if bulk {
-		go l.readLoop()
+		// Its read loop starts once it is tied to its control link
+		// (startBulk).
 		return l, nil
 	}
 	if err := l.writeFrame(m.hello()); err != nil {
@@ -672,9 +775,9 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 		l.close(websocket.StatusProtocolError, "no hello")
 		return nil, err
 	}
-	if f.APIVersion != daemon.APIVersion {
+	if f.APIVersion != m.apiVersion {
 		l.close(websocket.StatusPolicyViolation, "API version")
-		return nil, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s, this hub %s", f.Name, f.APIVersion, daemon.APIVersion)
+		return nil, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s, this hub %s", f.Name, f.APIVersion, m.apiVersion)
 	}
 	l.peer, l.instance, l.cloud, l.machine = f.Name, f.Instance, f.Cloud, f.Machine
 	l.dialable.Store(true)
@@ -739,7 +842,13 @@ func (m *Mesh) registerLink(l *Link) (bool, *daemon.Error) {
 		return false, nil
 	}
 	if l.outbound {
-		if e := m.checkNameLocked(l.peer, l.instance, l.addr); e != nil {
+		if e := m.checkNameLocked(l.peer, l.instance, l.address()); e != nil {
+			m.mu.Unlock()
+			return false, e
+		}
+	}
+	if m.cfg.Cluster {
+		if e := m.clusterLinkAllowedLocked(l); e != nil {
 			m.mu.Unlock()
 			return false, e
 		}
@@ -760,8 +869,8 @@ func (m *Mesh) registerLink(l *Link) (bool, *daemon.Error) {
 	}
 	p.machine = l.machine
 	p.link, p.instance, p.since, p.stopped, p.reason = l, l.instance, time.Now(), false, ""
-	if l.addr != "" {
-		p.addr = l.addr
+	if a := l.address(); a != "" {
+		p.addr = a
 	}
 	m.signalLocked()
 	m.mu.Unlock()
@@ -772,11 +881,15 @@ func (m *Mesh) registerLink(l *Link) (bool, *daemon.Error) {
 	if l.outbound {
 		dir = "outbound"
 	}
-	m.logf("link %s up (%s, %s)", l.peer, dir, l.addr)
+	m.logf("link %s up (%s, %s)", l.peer, dir, l.address())
 	m.cache.drop(l.peer)
 	go m.watch(l)
-	go m.broadcastPeers()
-	if !l.dialable.Load() && l.addr != "" {
+	if m.cfg.Cluster {
+		m.armExpiry(l)
+	} else {
+		go m.broadcastPeers()
+	}
+	if !l.dialable.Load() && l.address() != "" {
 		go m.probeBulk(l)
 	}
 	return true, nil
@@ -898,7 +1011,7 @@ func (m *Mesh) down() []daemon.UnreachablePeer {
 	var out []daemon.UnreachablePeer
 	for _, p := range m.peers {
 		if (p.link == nil || !p.link.alive()) && !p.stopped {
-			out = append(out, daemon.UnreachablePeer{Hub: p.name, Error: "link down: " + orUnknown(p.reason)})
+			out = append(out, daemon.UnreachablePeer{Hub: p.name, Error: m.downReasonLocked(p)})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hub < out[j].Hub })
@@ -914,14 +1027,19 @@ func (m *Mesh) peerAuthorized(r *http.Request) bool {
 	return m.cfg.PeerToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
-// acceptLink serves GET /v1/hub/link: a peer's control or bulk link.
+// acceptLink serves GET /v1/hub/link: a peer's control or bulk link. A
+// cluster mesh takes links only on its mesh listener (acceptClusterLink).
 func (m *Mesh) acceptLink(w http.ResponseWriter, r *http.Request) {
+	if m.cfg.Cluster {
+		writeError(w, 0, daemon.Errorf(daemon.CodeUsage, "peer links are made to the mesh listener"))
+		return
+	}
 	if !m.peerAuthorized(r) {
 		writeError(w, http.StatusUnauthorized, daemon.Errorf(daemon.CodeUsage, "missing or wrong peer token"))
 		return
 	}
-	if v := r.Header.Get("X-Maestro-Api-Version"); v != daemon.APIVersion {
-		writeError(w, 0, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s; this hub %s", r.Header.Get(headerHub), v, daemon.APIVersion))
+	if v := r.Header.Get("X-Maestro-Api-Version"); v != m.apiVersion {
+		writeError(w, 0, daemon.Errorf(daemon.CodeHubVersion, "hub %s speaks API %s; this hub %s", r.Header.Get(headerHub), v, m.apiVersion))
 		return
 	}
 	name := r.Header.Get(headerHub)
@@ -953,8 +1071,7 @@ func (m *Mesh) acceptLink(w http.ResponseWriter, r *http.Request) {
 	l := newLink(m, conn, false, bulk)
 	l.peer, l.addr = name, addr
 	if bulk {
-		go l.readLoop()
-		tieToControl(l, m.linkedWait(name))
+		startBulk(l, m.linkedWait(name))
 		<-l.closed
 		return
 	}
@@ -1065,7 +1182,7 @@ func (m *Mesh) routeCloud(named, provider string) (string, *daemon.Error) {
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
-		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, WebAddr: m.self.WebAddr, TLS: m.useTLS, MDNS: !m.cfg.NoMDNS, Peers: []daemon.HubPeer{},
+		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, WebAddr: m.self.WebAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
 		ReservationLeadSec: int(m.cfg.ReservationLead / time.Second)}
 	counts := m.deviceCounts(ctx)
 	m.mu.Lock()
@@ -1088,6 +1205,9 @@ func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
 		if !p.since.IsZero() {
 			hp.Since = p.since.UTC().Format(time.RFC3339)
 		}
+		if m.cfg.Cluster {
+			m.clusterPeerStatusLocked(p, &hp)
+		}
 		st.Peers = append(st.Peers, hp)
 	}
 	known := map[string]bool{}
@@ -1106,6 +1226,9 @@ func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
 		d.mu.Unlock()
 	}
 	m.mu.Unlock()
+	if m.cfg.Cluster {
+		st.Cluster = m.clusterStatus()
+	}
 	sort.Slice(st.Peers, func(i, j int) bool {
 		if st.Peers[i].Name != st.Peers[j].Name {
 			return st.Peers[i].Name < st.Peers[j].Name
