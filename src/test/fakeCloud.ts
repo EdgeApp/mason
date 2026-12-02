@@ -303,6 +303,11 @@ export class FakeCloud implements CloudProvider {
 
   /** The account's Spaces, when a test gives it some. */
   spaces: FakeSpaces | undefined
+  /**
+   * The account's Spaces in other regions, each built with `spaces.keys`,
+   * since a Spaces key is account-wide.
+   */
+  otherSpaces: FakeSpaces[] = []
   /** Spaces key calls, in order. */
   readonly spacesCalls: string[] = []
   async spacesKeys(): Promise<Array<{ id: string; name: string }>> {
@@ -316,11 +321,13 @@ export class FakeCloud implements CloudProvider {
   ): Promise<{ id: string; secret: string }> {
     if (this.spaces == null) throw new ProviderError('No Spaces', 'missing')
     this.spacesCalls.push(`create ${name}`)
-    // DigitalOcean grants a key only on a bucket that exists.
+    // DigitalOcean grants a key only on a bucket that exists, in any region.
+    const regions = [this.spaces, ...this.otherSpaces]
     if (
       grants.some(
         (grant) =>
-          grant.bucket !== '' && !this.spaces!.buckets.has(grant.bucket),
+          grant.bucket !== '' &&
+          !regions.some((region) => region.buckets.has(grant.bucket)),
       )
     )
       throw new ProviderError(
@@ -339,7 +346,9 @@ export class FakeCloud implements CloudProvider {
     return { id, secret }
   }
   async deleteSpacesKey(id: string): Promise<void> {
-    this.spacesCalls.push(`delete ${this.spaces?.keys.get(id)?.name ?? id}`)
+    const name = this.spaces?.keys.get(id)?.name ?? id
+    this.spacesCalls.push(`delete ${name}`)
+    this.spaces?.calls.push(`DeleteKey ${name}`)
     this.spaces?.keys.delete(id)
   }
 
