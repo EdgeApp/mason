@@ -55,6 +55,8 @@ const SessionLimit = 150 * time.Minute
 // returns is a *cloudprov.Error with a redacted message.
 type Provider struct {
 	c *Client
+	// limit is Options.SessionLimit: 0 is Device Farm's SessionLimit.
+	limit time.Duration
 }
 
 var _ cloudprov.RemoteProvider = (*Provider)(nil)
@@ -66,7 +68,7 @@ func NewProvider(ctx context.Context, opts Options) (*Provider, error) {
 	if err != nil {
 		return nil, Classify(err)
 	}
-	return &Provider{c: c}, nil
+	return &Provider{c: c, limit: opts.SessionLimit}, nil
 }
 
 // NewProviderFromClient wraps an existing client.
@@ -311,17 +313,23 @@ func withNote(err error, note string) error {
 }
 
 // abandon stops a session Allocate gives up, on a context of its own so a
-// cancelled request still stops it, then reports it to h.Abandoned. A stop
-// that fails is returned and the session is not reported abandoned, so its
-// record stays for the orphan pass.
+// cancelled request still stops it, then reports it to h.Abandoned with the
+// minutes it used: Device Farm's once settled, else estimated, as
+// ReleaseRef reports them, since Device Farm bills a session given up as it
+// bills a leased one. A stop that fails is returned and the session is not
+// reported abandoned, so its record stays for the orphan pass.
 func (p *Provider) abandon(ctx context.Context, arn string, h cloudprov.AllocateHooks) error {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
 	defer cancel()
-	if _, err := p.stopRef(sctx, arn); err != nil {
+	m, err := p.stopRef(sctx, arn)
+	if err != nil {
 		return err
 	}
 	if h.Abandoned != nil {
-		h.Abandoned(arn)
+		if m == nil || m.Total == 0 {
+			m = p.estimate(sctx, arn, time.Time{})
+		}
+		h.Abandoned(arn, m)
 	}
 	return nil
 }
@@ -346,8 +354,17 @@ func (p *Provider) allocation(platform string, m cloudprov.CloudModel, s *Sessio
 		Caps:     Capabilities(platform, spec.Caps),
 		Ref:      s.ARN,
 		Started:  started,
-		Expires:  started.Add(SessionLimit),
+		Expires:  started.Add(p.sessionLimit()),
 	}
+}
+
+// sessionLimit is how long a session this provider launches may run:
+// Options.SessionLimit, else Device Farm's SessionLimit.
+func (p *Provider) sessionLimit() time.Duration {
+	if p.limit > 0 && p.limit < SessionLimit {
+		return p.limit
+	}
+	return SessionLimit
 }
 
 // appiumVersionOf is the Appium version a session runs: the one asked for,

@@ -796,8 +796,13 @@ type Event struct {
 	Time             string `json:"time"`
 	// Type: step | nestedStep | device.attached | device.detached |
 	// device.booted | device.stopped | device.capture | daemon.shutdown |
-	// lease.granted | lease.released | lease.expired. device.capture's
-	// Message is capturing, unavailable or lost, and Error its reason.
+	// lease.granted | lease.released | lease.expired | session.abandoned.
+	// device.capture's Message is capturing, unavailable or lost, and Error
+	// its reason. session.abandoned is a cloud session a launch gave up
+	// before its device existed (a busy candidate, a failed or cancelled
+	// launch): it carries Cloud and DeviceMinutes as device.released does,
+	// but ends no device, since the launch may go on under the same device
+	// id with another candidate.
 	// lease.expired is a lease whose window ran out; every other end of a
 	// lease (a release, its device stopped or deleted, its attach failing,
 	// the hub stopping) is lease.released.
@@ -810,7 +815,37 @@ type Event struct {
 	Error      string `json:"error,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	Message    string `json:"message,omitempty"`
-	// DeviceMinutes, on device.released, is the device time the cloud
-	// session used.
+	// DeviceMinutes, on device.released and session.abandoned, is the
+	// device time the cloud session used.
 	DeviceMinutes *cloudprov.DeviceMinutes `json:"deviceMinutes,omitempty"`
+	// Cloud, on a cloud device's device.created and device.released and on
+	// session.abandoned, names its provider session, so a ledger can bill
+	// it.
+	Cloud *CloudEvent `json:"cloud,omitempty"`
+}
+
+// CloudEvent is the provider session behind a cloud device's event. A
+// device.released for a session the daemon held carries every field; one
+// for a session it never handed out (launch-failed, orphaned, the retried
+// release of one, or session.abandoned) carries Provider, Account, Ref,
+// Platform and StartedAt.
+type CloudEvent struct {
+	Provider string `json:"provider"`
+	// Account is the account whose credentials launched the session
+	// (CloudConfig.Account when the launch took its provider; Mason's
+	// engine: the master's id of the AWS account), "" when none was set.
+	Account string `json:"account,omitempty"`
+	// Ref is the provider's session reference (a Device Farm ARN).
+	Ref      string `json:"ref"`
+	Model    string `json:"model,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	// Holder is the lease holder (account:<id> or key:<id>).
+	Holder string `json:"holder,omitempty"`
+	// StartedAt is when the session started (RFC 3339), when known.
+	StartedAt string `json:"startedAt,omitempty"`
+	// ReleasePending marks the device.released of a release that failed
+	// (a held device's, or a launch's that failed after the session
+	// existed): the session still runs, and a later device.released
+	// (message retried) for the same Ref carries its minutes.
+	ReleasePending bool `json:"releasePending,omitempty"`
 }
