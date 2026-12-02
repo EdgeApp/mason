@@ -26,6 +26,21 @@ type Mesh interface {
 	Close()
 }
 
+// ForwardingMesh is a Mesh that serves the requests its peers forward with
+// a handler of the daemon's own (Config.MeshForwarding): the cluster mesh
+// of Mason's engine, whose links carry each request's caller.
+type ForwardingMesh interface {
+	Mesh
+	// ForwardedHandler puts the mesh's forwarded router in front of local,
+	// the daemon's handler for forwarded requests. The daemon calls it once,
+	// before Start.
+	ForwardedHandler(local http.Handler) http.Handler
+}
+
+// HubClusterAdminOnly answers PUT /v1/hub/cluster anywhere but the unix
+// socket.
+const HubClusterAdminOnly = "the mesh is configured only over the admin socket"
+
 // HubStatusResult answers GET /v1/hub.
 type HubStatusResult struct {
 	Envelope
@@ -51,6 +66,32 @@ type HubStatus struct {
 	// ReservationLeadSec is how far ahead this hub's reservations may
 	// start (--reservation-lead).
 	ReservationLeadSec int `json:"reservationLeadSec,omitempty"`
+	// Cluster is the cluster mesh (Mason's engine): nil outside cluster
+	// mode.
+	Cluster *HubCluster `json:"cluster,omitempty"`
+}
+
+// HubCluster is GET /v1/hub's view of a cluster mesh's credentials.
+type HubCluster struct {
+	// Listen is the bound mesh listener ("" before the first push).
+	Listen string `json:"listen"`
+	// CAFingerprint is sha256:<hex> of the cluster CA's DER ("" with no
+	// cluster).
+	CAFingerprint string `json:"caFingerprint,omitempty"`
+	// Certificate is this node's mesh certificate.
+	Certificate *HubClusterCertificate `json:"certificate,omitempty"`
+	// Revoked are the revoked serials, as canonical text.
+	Revoked []string `json:"revoked"`
+	// Error says why the cluster does not run: a refused push (the mesh
+	// listener could not be bound), or this node's expired certificate.
+	Error string `json:"error,omitempty"`
+}
+
+// HubClusterCertificate names a mesh certificate.
+type HubClusterCertificate struct {
+	// Serial is the canonical serial text: lowercase hex, no leading zeros.
+	Serial   string `json:"serial"`
+	NotAfter string `json:"notAfter"`
 }
 
 // HubPeer is one peer in GET /v1/hub.
@@ -71,6 +112,12 @@ type HubPeer struct {
 	// Cloud lists the cloud providers the peer launches devices on, from
 	// its hello (linked peers only).
 	Cloud []string `json:"cloud,omitempty"`
+	// Via, Version and CertificateNotAfter are a cluster peer's: the
+	// transport it is dialed through, its Mason version from the pushed
+	// list, and when its certificate on the live link expires.
+	Via                 string `json:"via,omitempty"`
+	Version             string `json:"version,omitempty"`
+	CertificateNotAfter string `json:"certificateNotAfter,omitempty"`
 }
 
 // UnreachablePeer is a hub a mesh-wide listing could not ask.

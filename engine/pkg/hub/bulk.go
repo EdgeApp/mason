@@ -95,14 +95,14 @@ func notDialableForStreams(l *Link, why string) *daemon.Error {
 // its own when bulk is set and the peer can be dialed. A screen stream to
 // a peer without a bulk link is refused (notDialableForStreams).
 func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*Response, error) {
-	if bulk && isScreenStream(req) && (l.addr == "" || !l.dialable.Load()) {
+	if bulk && isScreenStream(req) && (l.address() == "" || !l.dialable.Load()) {
 		why := "its address has not answered a bulk dial"
-		if l.addr == "" {
+		if l.address() == "" {
 			why = "it has no address this hub can dial"
 		}
 		return nil, notDialableForStreams(l, why)
 	}
-	if !bulk || l.addr == "" || !l.dialable.Load() {
+	if !bulk || l.address() == "" || !l.dialable.Load() {
 		return l.RoundTrip(ctx, req)
 	}
 	// An event stream or a screen stream would hold its slot for as long
@@ -118,7 +118,7 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		}
 		release = func() { <-sem }
 	}
-	bl, err := m.dial(l.addr, l.peer, true)
+	bl, err := m.dial(l.address(), l.peer, true)
 	if err != nil {
 		release()
 		if l.dialable.CompareAndSwap(true, false) {
@@ -181,15 +181,15 @@ func (m *Mesh) probeBulk(l *Link) {
 	}
 	defer l.probing.Store(false)
 	for l.alive() && m.ctx.Err() == nil {
-		bl, err := m.dial(l.addr, l.peer, true)
+		bl, err := m.dial(l.address(), l.peer, true)
 		if err == nil {
 			bl.close(websocket.StatusNormalClosure, "probe")
 			l.dialable.Store(true)
-			m.logf("bulk links to %s at %s work", l.peer, l.addr)
+			m.logf("bulk links to %s at %s work", l.peer, l.address())
 			go m.broadcastPeers()
 			return
 		}
-		m.logf("bulk links to %s at %s fail (%v); using the control link, testing again in %v", l.peer, l.addr, err, m.cfg.BulkRetry)
+		m.logf("bulk links to %s at %s fail (%v); using the control link, testing again in %v", l.peer, l.address(), err, m.cfg.BulkRetry)
 		t := time.NewTimer(m.cfg.BulkRetry)
 		select {
 		case <-t.C:

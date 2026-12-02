@@ -1,6 +1,6 @@
-package hub
+package mdns
 
-// discover_dnssd.go: browsing through the system's mDNS on macOS. There
+// dnssd.go: browsing through the system's mDNS on macOS. There
 // mDNSResponder owns UDP 5353, and zeroconf's own browser never hears the
 // answers of hubs on other machines (it sees only its own host). The
 // system's stack does, so on macOS the launch browse runs `dns-sd`: -B
@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/hub"
 )
 
 // dnssd runs dns-sd until ctx ends or each line it prints makes stop true.
@@ -51,7 +53,7 @@ var (
 )
 
 // browseDNSSD lists the hubs the system's mDNS sees within d, resolved.
-func browseDNSSD(ctx context.Context, d time.Duration) ([]Found, error) {
+func browseDNSSD(ctx context.Context, d time.Duration) ([]hub.Found, error) {
 	bctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
 	var names []string
@@ -62,11 +64,11 @@ func browseDNSSD(ctx context.Context, d time.Duration) ([]Found, error) {
 			names = append(names, m[1])
 		}
 		return false
-	}, "-B", ServiceType, "local.")
+	}, "-B", hub.ServiceType, "local.")
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Found, len(names))
+	out := make([]hub.Found, len(names))
 	var wg sync.WaitGroup
 	for i, name := range names {
 		wg.Add(1)
@@ -76,7 +78,7 @@ func browseDNSSD(ctx context.Context, d time.Duration) ([]Found, error) {
 		}(i, name)
 	}
 	wg.Wait()
-	var found []Found
+	var found []hub.Found
 	for _, f := range out {
 		if f.Name != "" {
 			found = append(found, f)
@@ -86,7 +88,7 @@ func browseDNSSD(ctx context.Context, d time.Duration) ([]Found, error) {
 }
 
 // resolveDNSSD resolves one instance to a Found.
-func resolveDNSSD(ctx context.Context, instance string) (Found, bool) {
+func resolveDNSSD(ctx context.Context, instance string) (hub.Found, bool) {
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	host, port := "", 0
@@ -102,9 +104,9 @@ func resolveDNSSD(ctx context.Context, instance string) (Found, bool) {
 			return true
 		}
 		return false
-	}, "-L", instance, ServiceType, "local.")
+	}, "-L", instance, hub.ServiceType, "local.")
 	if host == "" {
-		return Found{}, false
+		return hub.Found{}, false
 	}
 	gctx, gcancel := context.WithTimeout(ctx, 2*time.Second)
 	defer gcancel()
