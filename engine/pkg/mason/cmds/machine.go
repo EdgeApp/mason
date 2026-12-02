@@ -20,6 +20,7 @@ import (
 
 const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
    mason machine create <os>@<range> --ttl <duration> [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--snapshot] [--no-wait] [--json]
+   mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>] [the create options above]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
    mason machine logs <id> [--follow]
@@ -30,7 +31,7 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | snapshot <id> [--live | --stop] | restore <id> <s>"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | create --from-snapshot <s> --ttl <duration> [<os>@<range>] | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | snapshot <id> [--live | --stop] | restore <id> <s>"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -52,6 +53,11 @@ each state (creating, initializing, ready) as it comes, until it is ready
 --no-wait prints the id alone; --json prints only the final machine as JSON
 on stdout, and the rest on stderr. --purpose defaults to "mason machine
 create <this computer's name>"; --label may be given more than once.
+--from-snapshot <s> makes a new machine on a snapshot's disk, whoever took
+the snapshot: its platform is the snapshot's and its region one of the
+snapshot's, with its own id and keys. <os>@<range> is optional with it,
+and when given must match the snapshot (as must --arch and --lts, which
+need it). No init script runs unless --init is given.
 list shows your machines (--all: every machine), show one machine, logs its
 init output (--follow until the script ends), destroy ends a machine and
 waits until it is destroyed, and spend sums a month's spend (UTC; this month
@@ -173,12 +179,12 @@ func machine(env Env, argv []string) error {
 			return machinePlatformsCommand(env, a)
 		}
 	case "create":
-		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init"),
+		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--from-snapshot"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot", "--no-wait"})
 		if err != nil {
 			return err
 		}
-		if len(a.positional) == 1 {
+		if len(a.positional) == 1 || (len(a.positional) == 0 && len(a.values["--from-snapshot"]) != 0) {
 			return machineCreate(env, a)
 		}
 	case "list":
@@ -360,12 +366,9 @@ const testMachinesPath = "/api/v2/test-machines"
 // machineRequest is what create posts (TestMachineRequest): only the
 // fields given.
 type machineRequest struct {
-	Platform struct {
-		OS      string `json:"os"`
-		Version string `json:"version"`
-		Arch    string `json:"arch,omitempty"`
-		LTS     bool   `json:"lts,omitempty"`
-	} `json:"platform"`
+	// Platform is absent only with FromSnapshot, whose platform is the snapshot's.
+	Platform *machinePlatformRequest `json:"platform,omitempty"`
+
 	MinCores    int      `json:"minCores,omitempty"`
 	MinMemoryGb int      `json:"minMemoryGb,omitempty"`
 	MinDiskGb   int      `json:"minDiskGb,omitempty"`
@@ -376,6 +379,16 @@ type machineRequest struct {
 	PublicIP    bool     `json:"publicIp,omitempty"`
 	AddressPair bool     `json:"addressPair,omitempty"`
 	Snapshot    bool     `json:"snapshot,omitempty"`
+	// FromSnapshot is the snapshot to make the machine from: an id or a live snapshot's name.
+	FromSnapshot string `json:"fromSnapshot,omitempty"`
+}
+
+// machinePlatformRequest is the platform create asks for.
+type machinePlatformRequest struct {
+	OS      string `json:"os"`
+	Version string `json:"version"`
+	Arch    string `json:"arch,omitempty"`
+	LTS     bool   `json:"lts,omitempty"`
 }
 
 // testMachine is a test machine as every route answers it (TestMachine).
@@ -405,6 +418,8 @@ type testMachine struct {
 	InitExit     *float64            `json:"initExit"`
 	// Restore is the machine's latest restore, nil when it has none.
 	Restore *machineRestoreState `json:"restore"`
+	// FromSnapshot is the snapshot (ts-…) the machine was made from, empty when none.
+	FromSnapshot string `json:"fromSnapshot"`
 }
 
 // machineRestoreState is a machine's latest restore (TestMachineRestore).
@@ -511,17 +526,24 @@ func (p *progress) line(s string) {
 // machineCreate is mason machine create.
 func machineCreate(env Env, a *args) error {
 	var body machineRequest
-	osName, versions, _ := strings.Cut(a.positional[0], "@")
-	if osName == "" {
-		return usagef("create needs <os>@<range>: %s", machineLine)
-	}
-	if versions == "" {
-		versions = "*"
-	}
-	body.Platform.OS, body.Platform.Version, body.Platform.LTS = osName, versions, a.flags["--lts"]
-	v, err := a.singles("--ttl", "--arch", "--purpose", "--init")
+	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--from-snapshot")
 	if err != nil {
 		return err
+	}
+	body.FromSnapshot = v[4]
+	if len(a.positional) == 1 {
+		osName, versions, _ := strings.Cut(a.positional[0], "@")
+		if osName == "" {
+			return usagef("create needs <os>@<range>: %s", machineLine)
+		}
+		if versions == "" {
+			versions = "*"
+		}
+		body.Platform = &machinePlatformRequest{OS: osName, Version: versions, Arch: v[1], LTS: a.flags["--lts"]}
+	} else if body.FromSnapshot == "" {
+		return usagef("create needs <os>@<range> or --from-snapshot <s>: %s", machineLine)
+	} else if v[1] != "" || a.flags["--lts"] {
+		return usagef("--arch and --lts with --from-snapshot need <os>@<range>: %s", machineLine)
 	}
 	if v[0] == "" {
 		return usagef("create needs --ttl <duration> (30m, 2h): %s", machineLine)
@@ -536,7 +558,7 @@ func machineCreate(env Env, a *args) error {
 		return err
 	}
 	body.MinCores, body.MinMemoryGb, body.MinDiskGb = minimums[0], minimums[1], minimums[2]
-	body.Platform.Arch, body.Purpose, body.Labels = v[1], v[2], a.values["--label"]
+	body.Purpose, body.Labels = v[2], a.values["--label"]
 	if body.Purpose == "" {
 		body.Purpose = "mason machine create"
 		if host, err := hostname(); err == nil && host != "" {
@@ -707,6 +729,9 @@ func machineShow(env Env, a *args) error {
 	}
 	if m.InitExit != nil {
 		field("init exit", number(*m.InitExit))
+	}
+	if m.FromSnapshot != "" {
+		field("from snapshot", m.FromSnapshot)
 	}
 	if m.Restore != nil {
 		line := m.Restore.Snapshot + " " + m.Restore.State

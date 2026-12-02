@@ -8,6 +8,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { NotFound } from '../api.js'
 import { MasterDatabase } from '../database.js'
 import ssh2 from 'ssh2'
 import { OnwardConnections, OnwardError, sshKeyPair } from '../relay/onward.js'
@@ -268,6 +269,57 @@ describe('Test machines', function () {
         assert.throws(() => machineRequest(input, 10080), sentence)
     })
 
+    it('takes fromSnapshot with or without a platform, and still needs a platform without it', () => {
+      assert.deepEqual(
+        machineRequest(
+          { fromSnapshot: 'e3-one', ttlMinutes: 30, purpose: 'a test' },
+          10080,
+        ),
+        {
+          fromSnapshot: 'e3-one',
+          ttlMinutes: 30,
+          purpose: 'a test',
+          labels: [],
+        },
+      )
+      assert.deepEqual(
+        machineRequest(
+          body({
+            fromSnapshot: 'ts-abcdefghij',
+            platform: { os: 'ubuntu', version: '24.04', lts: true },
+          }),
+          10080,
+        ),
+        {
+          fromSnapshot: 'ts-abcdefghij',
+          os: 'ubuntu',
+          version: '24.04',
+          lts: true,
+          ttlMinutes: 30,
+          purpose: 'a test',
+          labels: [],
+        },
+      )
+      for (const value of ['', 7, 'x'.repeat(101)])
+        assert.throws(
+          () => machineRequest(body({ fromSnapshot: value }), 10080),
+          /fromSnapshot is a snapshot id or name/,
+        )
+      // A platform given with it is checked as any other.
+      assert.throws(
+        () =>
+          machineRequest(
+            body({ fromSnapshot: 's', platform: { arch: 'x64' } }),
+            10080,
+          ),
+        /platform.os is a platform name/,
+      )
+      assert.throws(
+        () => machineRequest({ ttlMinutes: 30, purpose: 'a test' }, 10080),
+        /platform is \{os/,
+      )
+    })
+
     it('takes a script of exactly 1 MiB and answers 413 one byte past it', () => {
       const fitted = ('#!/bin/bash\ntrue\n' + '#\n'.repeat(600_000)).slice(
         0,
@@ -384,6 +436,19 @@ describe('Test machines', function () {
       assert.equal(spec.name, answer.id)
       assert.deepEqual(spec.tags, ['mason-tm', 'mason-tm-m0', 'ci'])
       assert.match(spec.userData, /^#!\/bin\/bash\n/)
+    })
+
+    it('knows no snapshot while no TestSnapshots is registered', async () => {
+      const r = await rig()
+      await assert.rejects(
+        r.machines.create(lease, {
+          fromSnapshot: 'e3-one',
+          ttlMinutes: 30,
+          purpose: 'a test',
+        }),
+        (error: Error) =>
+          error instanceof NotFound && error.message === 'No snapshot e3-one',
+      )
     })
 
     it('refuses once the budget is spent, at 0 and at the budget', async () => {
