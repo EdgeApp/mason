@@ -58,15 +58,30 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 func (s *Server) Routes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/config/devices", s.localConfig(s.getConfigDevices))
-	mux.HandleFunc("PUT /v1/config/devices/{id}", s.localConfig(s.putConfigDevice))
-	mux.HandleFunc("DELETE /v1/config/devices/{id}", s.localConfig(s.deleteConfigDevice))
+	if s.cfg.NoConfigAPI {
+		// Mason's engine has no local config API: masond owns config.json.
+		mux.HandleFunc("/v1/config/devices", noConfigAPI)
+		mux.HandleFunc("/v1/config/devices/", noConfigAPI)
+	} else {
+		mux.HandleFunc("GET /v1/config/devices", s.localConfig(s.getConfigDevices))
+		mux.HandleFunc("PUT /v1/config/devices/{id}", s.localConfig(s.putConfigDevice))
+		mux.HandleFunc("DELETE /v1/config/devices/{id}", s.localConfig(s.deleteConfigDevice))
+	}
 	mux.HandleFunc("POST /v1/leases", s.acquisition(s.handleAcquireLease))
 	mux.HandleFunc("POST /v1/reservations", s.acquisition(s.handleReserve))
 	mux.HandleFunc("GET /v1/leases", s.handleListLeases)
 	mux.HandleFunc("GET /v1/leases/{lid}", s.handleGetLease)
 	mux.HandleFunc("POST /v1/leases/{lid}/renew", s.handleRenewLease)
 	mux.HandleFunc("DELETE /v1/leases/{lid}", s.handleReleaseLease)
+}
+
+// noConfigAPI answers every /v1/config/devices request on a hub with
+// NoConfigAPI: 404, as a route it does not have.
+func noConfigAPI(w http.ResponseWriter, r *http.Request) {
+	e := daemon.Errorf(daemon.CodeUsage, "%s: this engine has no config API; its devices are configured on the Mason master",
+		daemon.NoRouteMessage(r.Method, r.URL.Path))
+	w.Header().Set(daemon.HeaderErrorCode, string(e.Code))
+	daemon.WriteJSON(w, http.StatusNotFound, daemon.FailureEnvelope(e))
 }
 
 // PrepareStop commits outstanding changes before an ordinary stop suspends

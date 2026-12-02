@@ -90,8 +90,10 @@ type Config struct {
 	// in hello so peers can route cloud launches to it.
 	Cloud []string
 	// ReservationLead is how far ahead this hub's reservations may start
-	// (the daemon enforces it); GET /v1/hub reports it.
-	ReservationLead time.Duration
+	// (the daemon enforces it); GET /v1/hub reports it, reading it at each
+	// call: maestro-d-hub answers its flag's value, Mason's engine the
+	// lead its config.json sets now. Nil reports none.
+	ReservationLead func() time.Duration
 	// Discoverer finds hubs on the LAN and advertises this one
 	// (maestro-d-hub passes pkg/hub/mdns's Zeroconf). Nil means no LAN
 	// discovery and no advertising.
@@ -1254,11 +1256,19 @@ func (m *Mesh) routeCloud(named, provider string) (string, *daemon.Error) {
 	return daemon.RouteCloud(named, m.cfg.Name, m.cloudList(), m.cloudPeers(), provider)
 }
 
+// reservationLead is Config.ReservationLead's answer now; 0 without one.
+func (m *Mesh) reservationLead() time.Duration {
+	if m.cfg.ReservationLead == nil {
+		return 0
+	}
+	return m.cfg.ReservationLead()
+}
+
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
 		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, WebAddr: m.self.WebAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
-		ReservationLeadSec: int(m.cfg.ReservationLead / time.Second)}
+		ReservationLeadSec: int(m.reservationLead() / time.Second)}
 	counts := m.deviceCounts(ctx)
 	m.mu.Lock()
 	for _, p := range m.peers {

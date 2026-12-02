@@ -509,8 +509,11 @@ func (t *leaseTable) list() []daemon.Lease {
 // renew sets a live lease's window to ttlSec seconds from now (0: its own
 // window), refusing one over the lease's maximum, one that would reach
 // into the device's next reservation, and a reservation that has not
-// started.
-func (t *leaseTable) renew(id string, ttlSec int) (daemon.Lease, *daemon.Error) {
+// started. A max above zero is the device's maximum now (configured
+// sharing reads it live): it replaces the one the lease was granted with,
+// and caps the lease's own window, so a lowered maximum applies from the
+// next renewal on.
+func (t *leaseTable) renew(id string, ttlSec int, max time.Duration) (daemon.Lease, *daemon.Error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -526,6 +529,9 @@ func (t *leaseTable) renew(id string, ttlSec int) (daemon.Lease, *daemon.Error) 
 		return daemon.Lease{}, daemon.Errorf(daemon.CodeBusy, "lease %s is still being acquired", id)
 	}
 	ttl := e.ttl
+	if max > 0 {
+		e.max, ttl = max, min(ttl, max)
+	}
 	if ttlSec != 0 {
 		var we *daemon.Error
 		if ttl, we = leaseWindow(e.device, ttlSec, e.max); we != nil {
@@ -931,7 +937,7 @@ func shareMatches(entry string, d daemon.DeviceInfo) bool {
 
 // sharedInfo reports whether this hub exposes the device to remote callers.
 func (s *Server) sharedInfo(d daemon.DeviceInfo) bool {
-	return publiclyShared(s.DeviceConfig(), d, s.cfg.ShareLocal)
+	return s.publiclyShared(s.DeviceConfig(), d)
 }
 
 // shareList describes what a hub shares, for its log and refusals: "" when
@@ -982,12 +988,13 @@ type shareAnswer struct {
 // them to a remote caller, look the device up once, not per request and
 // per event: a lookup runs live discovery (adb, emulator, simctl).
 func (s *Server) shared(id string) bool {
-	// Exclude computer sessions before consulting configured shares or cached IDs.
+	// Exclude computer sessions before consulting configured shares or cached
+	// IDs; under configured sharing the computer is shared when listed.
 	if id == daemon.ComputerID {
-		return false
+		return s.cfg.ConfiguredSharing && s.sharedInfo(macDeviceInfo)
 	}
 	if rec, ok := s.Registry().Record(id); ok && daemon.IsComputer(rec) {
-		return false
+		return s.cfg.ConfiguredSharing && s.sharedInfo(rec)
 	}
 	if tv, ok := s.tvInfo(id); ok {
 		return s.sharedInfo(tv)
@@ -1038,6 +1045,9 @@ func (s *Server) OnEvent(ev daemon.Event) {
 		s.shareMu.Unlock()
 	}
 }
+
+// macDeviceInfo is the computer device as sharing sees it.
+var macDeviceInfo = daemon.DeviceInfo{ID: daemon.ComputerID, Kind: daemon.ComputerKind, Platform: daemon.ComputerPlatform}
 
 // heldBy recognizes only the exact credential for a device shared at grant.
 func (s *Server) heldBy(r *http.Request, id string) bool {
@@ -1107,9 +1117,14 @@ func (s *Server) PublicDevices(discovered []daemon.DeviceInfo) []daemon.DeviceIn
 
 func (s *Server) visible(devs []daemon.DeviceInfo, remote bool, credential string) []daemon.DeviceInfo {
 	out := make([]daemon.DeviceInfo, 0, len(devs))
+	cfg := s.DeviceConfig()
 	for _, d := range devs {
 		if remote && !s.sharedInfo(d) && !s.leases.holds(credential, s.leases.deviceKey(d)) {
 			continue
+		}
+		// Remote callers and the mesh see the name config.json gives it.
+		if name := s.configuredName(cfg, d); remote && name != "" {
+			d.Name = name
 		}
 		out = append(out, d)
 	}
@@ -1484,7 +1499,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	}
 	caller := daemon.CallerFrom(r.Context())
 	if req.Attach != nil && caller.Remote {
-		if e := checkRemoteAttach(req.Attach); e != nil {
+		if e := checkRemoteAttachTo(req.Attach, s.computerShared(req.Device)); e != nil {
 			s.LogForbidden(r, e)
 			daemon.WriteError(w, e)
 			return
@@ -1591,7 +1606,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 // late attach never touches a later holder's session.
 func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig) (*daemon.DeviceInfo, *daemon.Error) {
 	if daemon.CallerFrom(ctx).Remote {
-		if err := checkRemoteAttach(cfg); err != nil {
+		if err := checkRemoteAttachTo(cfg, s.computerShared(id)); err != nil {
 			return nil, err
 		}
 	}
@@ -1747,14 +1762,20 @@ func leaseWindow(device string, ttlSec int, maxTTL time.Duration) (time.Duration
 }
 
 // leaseMaxInfo is the longest window a lease on listed device d may have:
-// the first --lease-max DEVICE=DURATION that names it (by id or name),
-// else the hub's --lease-max, else DefaultLeaseMax.
+// under configured sharing its config.json entry's leaseMax; else the first
+// --lease-max DEVICE=DURATION that names it (by id or name), else the
+// hub's maximum (hubLeaseMax).
 func (s *Server) leaseMaxInfo(d daemon.DeviceInfo) time.Duration {
 	max := s.hubLeaseMax()
 	for _, m := range s.cfg.LeaseMaxDevices {
 		if shareMatches(m.Device, d) {
 			max = m.Max
 			break
+		}
+	}
+	if s.cfg.ConfiguredSharing && s.config != nil {
+		if e, ok := s.configuredEntry(s.DeviceConfig(), d); ok && e.LeaseMax > 0 {
+			max = e.LeaseMax
 		}
 	}
 	if d.Provider != "" {
@@ -1777,7 +1798,12 @@ func leaseMaxNote(devs []daemon.LeaseMax) string {
 	return b.String()
 }
 
+// hubLeaseMax is the hub's longest lease: config.json's engine.leaseMax
+// under configured sharing, else --lease-max, else DefaultLeaseMax.
 func (s *Server) hubLeaseMax() time.Duration {
+	if e := s.engineConfig(); e != nil && e.LeaseMax > 0 {
+		return e.LeaseMax
+	}
 	if s.cfg.LeaseMax > 0 {
 		return s.cfg.LeaseMax
 	}
@@ -2109,8 +2135,23 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	if done, ce := s.CloudBusy(le.device); ce == nil {
 		defer done()
 	}
+	// Under configured sharing the device's live limit applies, looked up
+	// with its names and kind: its Registry record, else the listing. A
+	// device in neither keeps the max its lease was granted with (0): by its
+	// bare id no name- or AVD-keyed limit can match, and the hub's maximum
+	// would replace the device's own.
+	var max time.Duration
+	if s.cfg.ConfiguredSharing {
+		d, ok := s.Registry().Record(le.device)
+		if !ok {
+			d, ok = s.Registry().Lookup(le.device)
+		}
+		if ok {
+			max = s.leaseMaxInfo(d)
+		}
+	}
 	s.leaseMu.Lock()
-	l, e := s.leases.renew(id, req.TTLSec)
+	l, e := s.leases.renew(id, req.TTLSec, max)
 	s.leaseMu.Unlock()
 	if e != nil {
 		s.recordLease(o, le, le.device, audit.LeaseRenew, nil, audit.ResultFailed, e.Message)

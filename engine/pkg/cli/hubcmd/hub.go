@@ -451,7 +451,7 @@ func meshConfig(o *daemonOpts, token, peerToken string, pool *x509.CertPool, clo
 	return hub.Config{
 		SelectorJournal: journal,
 		Name:            o.hub.name, Token: token, PeerToken: peerToken, Peers: o.hub.peers, Advertise: o.hub.advertise,
-		NoMDNS: o.hub.noMDNS, Discoverer: mdns.Zeroconf{}, PeerCA: pool, Version: version.Version, Cloud: cloud, ReservationLead: lead,
+		NoMDNS: o.hub.noMDNS, Discoverer: mdns.Zeroconf{}, PeerCA: pool, Version: version.Version, Cloud: cloud, ReservationLead: func() time.Duration { return lead },
 		Logf: func(format string, args ...any) { logger.Info(format, args...) },
 	}
 }
