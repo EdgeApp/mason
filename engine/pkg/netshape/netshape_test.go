@@ -680,7 +680,7 @@ func TestParse_PlaceholderInTheHostIsRefused(t *testing.T) {
 // A URL Go cannot build a request from is named redacted, with the cause.
 func TestShaper_AnUnbuildableURLIsRedacted(t *testing.T) {
 	s := &Shaper{DeviceID: "d"}
-	_, err := s.send(context.Background(), CommandSet, &Call{Method: "POST", URL: "http://h:bad port/x?token=SECRET"}, Values{})
+	_, err := s.send(context.Background(), CommandSet, &Call{Method: "POST", URL: "http://h:bad port/x?token=SECRET"}, Values{}, &Config{})
 	var fe *FetchError
 	if !errors.As(err, &fe) || strings.Contains(err.Error(), "SECRET") || err.Error() != `setTrafficShape: POST [unparsable URL]: invalid port ":bad port" after host` {
 		t.Fatalf("err = %v", err)

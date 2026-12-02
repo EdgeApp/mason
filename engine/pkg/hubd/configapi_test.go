@@ -412,3 +412,22 @@ func TestConfigRemovedWindowBound(t *testing.T) {
 		t.Fatalf("%d expired entries retained", len(env.s.leases.removed))
 	}
 }
+
+// With NoConfigAPI (Mason's engine) no listener mounts the config routes:
+// 404 locally and remotely, and the file is untouched. maestro-d-hub keeps
+// them (the tests above).
+func TestConfigAPI_NotMountedWithNoConfigAPI(t *testing.T) {
+	env := configuredEnv(t, `{"hubDevices": [{"id": "mock-1"}]}`, func(c *daemon.Config) { c.NoConfigAPI = true })
+	path := env.s.config.path
+	before := configFileBytes(t, path)
+	for _, c := range []*daemon.Client{env.local, env.remote} {
+		for _, test := range []struct{ method, path, body string }{{"GET", "", ""}, {"PUT", "/mock-2", `{"description": "x"}`}, {"DELETE", "/mock-1", ""}} {
+			if b := configRequest(t, c, test.method, test.path, test.body, 404); !bytes.Contains(b, []byte("this engine has no config API")) {
+				t.Fatalf("%s %s: %s", test.method, test.path, b)
+			}
+		}
+	}
+	if !bytes.Equal(before, configFileBytes(t, path)) {
+		t.Fatal("config.json changed")
+	}
+}

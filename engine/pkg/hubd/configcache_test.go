@@ -1,6 +1,7 @@
 package hubd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
 
@@ -219,5 +221,88 @@ func TestConfigCacheOverlappingTransitionsNeverBlockReaders(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(order, []string{"mock-2", "mock-3"}) {
 		t.Fatal(order)
+	}
+}
+
+// eventSeen reports whether the hub published an event of type typ for
+// device.
+func (e *hubEnv) eventSeen(typ, device string) bool {
+	for _, ev := range e.s.Events().Recent("", 0) {
+		if ev.Type == typ && ev.Device == device {
+			return true
+		}
+	}
+	return false
+}
+
+// Configured sharing follows config.json live: a device added is shared
+// within a second or two with no request (the lease sweeper reads the
+// file), one removed while leased stays its holder's to the lease's end
+// and is hidden from everyone else, a name change is an update, and a
+// broken file keeps the last good one.
+func TestConfigured_Reload(t *testing.T) {
+	ctx := context.Background()
+	env := configuredEnv(t, `{"hubDevices": [{"id": "mock-1"}]}`)
+	sweeping, stop := context.WithCancel(ctx)
+	defer stop()
+	env.s.DeviceConfig() // the first snapshot, as Start takes it
+	go env.s.runLeaseSweeper(sweeping)
+	if err := os.WriteFile(env.s.config.path, []byte(`{"hubDevices": [{"id": "mock-1"}, {"id": "mock-2"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	added := time.Now()
+	waitFor(t, func() bool { return env.eventSeen("device.shared", "mock-2") })
+	if took := time.Since(added); took > 3*time.Second {
+		t.Fatalf("device.shared took %v", took)
+	}
+	if !env.s.shared("mock-2") {
+		t.Fatal("mock-2 not shared")
+	}
+
+	holder := env.remote
+	other := daemon.NewHTTPClient(env.remote.BaseURL(), "t", nil)
+	l := env.lease(holder, daemon.LeaseRequest{Device: "mock-1", TTLSec: 120, Attach: &daemon.AttachConfig{Platform: "mock"}}).Lease
+	env.rewrite(`{"hubDevices": [{"id": "mock-2", "name": "Bench B"}]}`)
+	if !env.eventSeen("device.unshared", "mock-1") || !env.eventSeen("device.updated", "mock-2") {
+		t.Fatalf("events %+v", env.s.Events().Recent("", 0))
+	}
+	if _, err := holder.Command(ctx, "mock-1", "tapOn", "x", true); err != nil {
+		t.Fatalf("the holder lost its unshared device: %v", err)
+	}
+	devs, err := holder.Devices(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := deviceNames(devs)["mock-1"]; !ok {
+		t.Fatal("the holder's listing lost its leased device")
+	}
+	devs, err = other.Devices(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deviceNames(devs); got["mock-2"] != "Bench B" || len(got) != 1 {
+		t.Fatalf("another caller's listing %v", got)
+	}
+	_, err = other.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-1"})
+	wantErrCode(t, err, daemon.CodeDeviceNotFound)
+	if _, err := holder.ReleaseLease(ctx, l.ID); err != nil {
+		t.Fatal(err)
+	}
+	holder.SetLease("mock-1", "")
+	devs, _ = holder.Devices(ctx, "")
+	if _, ok := deviceNames(devs)["mock-1"]; ok {
+		t.Fatal("released unshared device still listed")
+	}
+
+	// A broken edit keeps the last good file.
+	if err := os.WriteFile(env.s.config.path, []byte(`{"hubDevices": [{"id": "mock-1", "leaseMax": "1s"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.s.config.snapshot(time.Now(), true); err == nil {
+		t.Fatal("an invalid file loaded")
+	}
+	devs, _ = other.Devices(ctx, "")
+	if got := deviceNames(devs); got["mock-2"] != "Bench B" || len(got) != 1 {
+		t.Fatalf("after a broken edit %v", got)
 	}
 }
