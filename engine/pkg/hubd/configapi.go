@@ -172,6 +172,8 @@ func (s *Server) publishLeaseEnd(e *leaseEntry, reason string) {
 		event.Reason = reason
 	}
 	s.Events().Publish(event)
+	// Every end of a live lease reaches here, once: its one end record.
+	s.recordLeaseEnd(e, device, reason)
 }
 
 type deviceRemoval struct {

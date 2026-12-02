@@ -540,7 +540,12 @@ func resolved(hook *RemoteTarget, fn func(context.Context, *daemonOpts, []string
 	}
 }
 
-// resolveRemote sets o.Remote from the hook's flags.
+// HeaderClientLabel carries the client's label to masond, which signs it
+// into the request's principal.
+const HeaderClientLabel = "X-Mason-Client-Label"
+
+// resolveRemote sets o.Remote from the hook's flags, with the client's
+// label in its headers.
 func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 	if o.remoteName == "" {
 		switch {
@@ -559,6 +564,15 @@ func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 		}
 		return daemon.WrapErr(daemon.CodeCommandFailed, err)
 	}
+	// The client's label, which masond signs into the principal and the
+	// engine records with each device step: --holder when given, else
+	// <user>@<short host>.
+	headers := make(map[string]string, len(t.Headers)+1)
+	for k, v := range t.Headers {
+		headers[k] = v
+	}
+	headers[HeaderClientLabel] = o.holder()
+	t.Headers = headers
 	o.Remote = t
 	// A node of the entry's mesh: --device names a device there, so the
 	// lease file, the emulator grants and the messages see the id the

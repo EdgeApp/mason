@@ -1,0 +1,737 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/aicheck"
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
+	"github.com/devicelab-dev/maestro-runner/pkg/executor"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/report"
+)
+
+// captureSink keeps every record, as the spool would number them.
+type captureSink struct {
+	mu   sync.Mutex
+	recs []audit.Record
+}
+
+func (c *captureSink) Append(rec *audit.Record) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec.Seq = uint64(len(c.recs) + 1)
+	rec.ID = "test:" + string(rune('0'+rec.Seq%10))
+	c.recs = append(c.recs, *rec)
+	return nil
+}
+
+func (c *captureSink) all() []audit.Record {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]audit.Record(nil), c.recs...)
+}
+
+func (c *captureSink) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recs = nil
+}
+
+// testPrincipal is the principal the audit tests' fake verifier names: the
+// X-Mason-Principal header is its JSON.
+var testPrincipal = Principal{Sub: "key:7", Role: "developer", Perms: []string{PermTestDevicesRead, PermTestDevicesLease},
+	Node: "n1", Addr: "192.0.2.10", Label: "call-label"}
+
+func auditVerify(key []byte, node, header string, now time.Time) (*Principal, error) {
+	var p Principal
+	if err := json.Unmarshal([]byte(header), &p); err != nil {
+		return nil, err
+	}
+	if p.Perms == nil {
+		p.Perms = []string{}
+	}
+	return &p, nil
+}
+
+type auditEnv struct {
+	t     *testing.T
+	s     *Server
+	sink  *captureSink
+	front http.Handler
+	unix  http.Handler
+	// lease, when set, is put on every front request's context as hubd's
+	// lease gate would.
+	lease *LeaseInfo
+	calls appCalls
+}
+
+func auditDeps(cleanups *int32) Deps {
+	d := testDeps(cleanups, 0)
+	d.NewDriver = func(ctx context.Context, id string, cfg AttachConfig) (core.Driver, DriverInfo, func(), error) {
+		mc := mock.Config{Platform: "mock", DeviceID: id}
+		if strings.HasPrefix(id, "fail-") {
+			mc.FailOnStep = 1
+		}
+		info := DriverInfo{DriverName: "mock", Device: report.Device{ID: id, Platform: "mock"}, App: report.App{ID: cfg.AppID},
+			Platform: "mock", Kind: "device", Name: "Mock " + id}
+		return mock.New(mc), info, func() { atomic.AddInt32(cleanups, 1) }, nil
+	}
+	d.ListDevices = func(platform string) []DeviceInfo {
+		return []DeviceInfo{
+			{ID: "mock-1", Platform: "mock", Model: "Mock Phone", Kind: "device", Ready: true, State: "Booted"},
+			{ID: "mock-2", Platform: "mock", Model: "Mock Phone", Kind: "device", Ready: true, State: "Booted"},
+			{ID: "fail-1", Platform: "mock", Model: "Mock Fail", Kind: "device", Ready: true, State: "Booted"},
+		}
+	}
+	return d
+}
+
+func newAuditEnv(t *testing.T, sink audit.Sink) *auditEnv {
+	t.Helper()
+	t.Setenv(EnvHome, t.TempDir())
+	var n int32
+	env := &auditEnv{t: t}
+	if c, ok := sink.(*captureSink); ok {
+		env.sink = c
+	}
+	env.s = New(Config{Name: "audit", HubName: "n1", ReportsDir: filepath.Join(t.TempDir(), "reports"),
+		PrincipalKey: []byte("k"), VerifyPrincipal: auditVerify, Audit: sink}, auditDeps(&n))
+	env.s.info = Info{Name: "audit", PID: os.Getpid(), APIVersion: APIVersion, Version: "test"}
+	t.Cleanup(env.s.detachAll)
+	front := env.s.FrontHandler()
+	env.front = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if env.lease != nil {
+			r = r.WithContext(WithLeaseInfo(r.Context(), *env.lease))
+		}
+		front.ServeHTTP(w, r)
+	})
+	env.unix = env.s.Handler()
+	var calls appCalls
+	appDeps(&callerEnv{s: env.s}, &calls)
+	env.calls = calls
+	return env
+}
+
+type answer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (a answer) json(t *testing.T) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(a.body, &m); err != nil {
+		t.Fatalf("answer %d is not JSON: %v\n%s", a.status, err, a.body)
+	}
+	return m
+}
+
+// do sends a request to h; body is JSON-encoded unless it is a string or
+// []byte, which go as they are.
+func do(t *testing.T, h http.Handler, method, path string, body any, headers map[string]string) answer {
+	t.Helper()
+	var rd io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rd = strings.NewReader(b)
+	case []byte:
+		rd = bytes.NewReader(b)
+	default:
+		data, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rd = bytes.NewReader(data)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return answer{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+}
+
+func principalHeader(t *testing.T, p Principal) map[string]string {
+	t.Helper()
+	data, _ := json.Marshal(p)
+	return map[string]string{HeaderPrincipal: string(data)}
+}
+
+// fdo sends a front-socket request as testPrincipal.
+func (e *auditEnv) fdo(method, path string, body any) answer {
+	e.t.Helper()
+	return do(e.t, e.front, method, path, body, principalHeader(e.t, testPrincipal))
+}
+
+func (e *auditEnv) attach(id string) {
+	e.t.Helper()
+	if a := do(e.t, e.unix, "POST", "/v1/devices/"+id+"/attach", AttachConfig{Platform: "mock", AppID: "com.example"}, nil); a.status != http.StatusOK {
+		e.t.Fatalf("attach %s: %d %s", id, a.status, a.body)
+	}
+}
+
+func argsJSON(t *testing.T, rec audit.Record) string {
+	t.Helper()
+	data, err := json.Marshal(rec.ArgsRedacted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestAudit_CommandRecord(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	env.lease = &LeaseInfo{ID: "L1", Label: "lease-label"}
+	if a := env.fdo("POST", "/v1/devices/mock-1/commands/tapOn", map[string]any{"text": "Login"}); a.status != http.StatusOK {
+		t.Fatalf("tapOn: %d %s", a.status, a.body)
+	}
+	recs := env.sink.all()
+	if len(recs) != 1 {
+		t.Fatalf("records: %+v", recs)
+	}
+	r := recs[0]
+	if r.Kind != audit.KindCommand || r.Name != "tapOn" || r.Node != "n1" || r.DeviceID != "mock-1@n1" ||
+		r.DeviceModel != "Mock Phone" || r.Platform != "mock" || r.LeaseID != "L1@n1" || r.Principal != "key:7" ||
+		r.ClientLabel != "call-label" || r.ClientAddress != "192.0.2.10" || r.EntryNode != "" ||
+		r.Result != audit.ResultOK || r.Error != "" || r.DurationMs < 0 || r.FlowID != "" || r.At == "" {
+		t.Errorf("record: %+v", r)
+	}
+	if got := argsJSON(t, r); got != `{"text":"Login"}` {
+		t.Errorf("args: %s", got)
+	}
+	// A compound one-shot is one record too: the handler's own.
+	env.sink.reset()
+	a := env.fdo("POST", "/v1/devices/mock-1/commands/runFlow", map[string]any{"commands": []any{map[string]any{"tapOn": "A"}, "back"}})
+	if a.status != http.StatusOK {
+		t.Fatalf("runFlow: %d %s", a.status, a.body)
+	}
+	if recs := env.sink.all(); len(recs) != 1 || recs[0].Kind != audit.KindCommand || recs[0].Name != "runFlow" {
+		t.Errorf("compound one-shot records: %+v", recs)
+	}
+}
+
+func TestAudit_InputTextShapeAndFailure(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	for _, body := range []any{`"hello"`, map[string]any{"text": "hello"}} {
+		env.sink.reset()
+		if a := env.fdo("POST", "/v1/devices/mock-1/commands/inputText", body); a.status != http.StatusOK {
+			t.Fatalf("inputText %v: %d %s", body, a.status, a.body)
+		}
+		recs := env.sink.all()
+		if len(recs) != 1 || argsJSON(t, recs[0]) != `{"text":"hello"}` {
+			t.Errorf("inputText %v: %+v", body, recs)
+		}
+	}
+	// A failing command records failed with its error, cut at 1,000.
+	env.sink.reset()
+	long := strings.Repeat("x", 1500)
+	a := env.fdo("POST", "/v1/devices/mock-1/commands/evalScript", `"throw new Error('`+long+`')"`)
+	if a.status == http.StatusOK {
+		t.Fatalf("evalScript threw and answered 200: %s", a.body)
+	}
+	recs := env.sink.all()
+	if len(recs) != 1 || recs[0].Result != audit.ResultFailed || recs[0].Error == "" || len([]rune(recs[0].Error)) > audit.MaxErrorChars {
+		t.Fatalf("failed command: %+v", recs)
+	}
+	if !strings.Contains(argsJSON(t, recs[0]), "throw new Error") {
+		t.Errorf("the script body is kept: %s", argsJSON(t, recs[0]))
+	}
+	// A remote ?cwd= is refused, and recorded refused.
+	env.sink.reset()
+	if a := env.fdo("POST", "/v1/devices/mock-1/commands/tapOn?cwd=/tmp", map[string]any{"text": "A"}); a.status != http.StatusForbidden {
+		t.Fatalf("cwd: %d", a.status)
+	}
+	if recs := env.sink.all(); len(recs) != 1 || recs[0].Result != audit.ResultRefused {
+		t.Errorf("refused: %+v", recs)
+	}
+}
+
+func TestAudit_StepsShareTheFlowID(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	a := env.fdo("POST", "/v1/devices/mock-1/steps", map[string]any{"yaml": "- tapOn: A\n- inputText: hunter2\n- back\n"})
+	if a.status != http.StatusOK {
+		t.Fatalf("steps: %d %s", a.status, a.body)
+	}
+	flowID := a.header.Get(HeaderFlowID)
+	recs := env.sink.all()
+	if len(recs) != 3 || flowID == "" || len(flowID) != 16 {
+		t.Fatalf("flow id %q, records %+v", flowID, recs)
+	}
+	want := []string{`{"text":"A"}`, `{"text":"hunter2"}`, `{}`}
+	for i, r := range recs {
+		if r.Kind != audit.KindStep || r.FlowID != flowID || argsJSON(t, r) != want[i] || r.Principal != "key:7" {
+			t.Errorf("step %d: %+v %s", i, r, argsJSON(t, r))
+		}
+	}
+	// A repeat of one tapOn: one record for the repeat, two for the tapOn.
+	env.sink.reset()
+	a = env.fdo("POST", "/v1/devices/mock-1/steps", map[string]any{"yaml": "- repeat:\n    times: 2\n    commands:\n      - tapOn: B\n"})
+	if a.status != http.StatusOK {
+		t.Fatalf("repeat: %d %s", a.status, a.body)
+	}
+	names := map[string]int{}
+	for _, r := range env.sink.all() {
+		names[r.Name]++
+		if r.FlowID != a.header.Get(HeaderFlowID) {
+			t.Errorf("flow id: %+v", r)
+		}
+	}
+	if names["repeat"] != 1 || names["tapOn"] != 2 || len(names) != 2 {
+		t.Errorf("repeat records: %v", names)
+	}
+}
+
+func TestAudit_FlowRecordAndSteps(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	env.lease = &LeaseInfo{ID: "L2", Label: "e2"}
+	yaml := "appId: com.example\nenv:\n  API_TOKEN: tok-secret-1\n  API_HOST: host.example\n  lease: y\nproperties:\n  device: x\n---\n" +
+		"- tapOn: A\n- runFlow:\n    env:\n      DB_PASSWORD: db-secret-2\n    commands:\n      - inputText: ${API_TOKEN}\n      - back\n"
+	a := env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": yaml, "env": map[string]string{"EXTRA_TOKEN": "extra-secret-3"}})
+	if a.status != http.StatusOK {
+		t.Fatalf("flow: %d %s", a.status, a.body)
+	}
+	flowID := a.header.Get(HeaderFlowID)
+	recs := env.sink.all()
+	var flows, steps []audit.Record
+	for _, r := range recs {
+		if r.FlowID != flowID || r.LeaseID != "L2@n1" || r.Principal != "key:7" || r.ClientLabel != "call-label" {
+			t.Errorf("record context: %+v", r)
+		}
+		switch r.Kind {
+		case audit.KindFlow:
+			flows = append(flows, r)
+		case audit.KindStep:
+			steps = append(steps, r)
+		}
+	}
+	// tapOn, runFlow, inputText, back.
+	if len(flows) != 1 || len(steps) != 4 {
+		t.Fatalf("flows %d steps %d: %+v", len(flows), len(steps), recs)
+	}
+	f := flows[0]
+	env2, _ := f.ArgsRedacted["env"].(map[string]any)
+	if f.Name != "inline.yaml" || f.ArgsRedacted["yaml"] != nil || f.ArgsRedacted["source"] != "inline" || env2["API_HOST"] != "host.example" ||
+		env2["lease"] != "y" || f.ArgsRedacted["appId"] != "com.example" {
+		t.Errorf("flow record: %+v", f)
+	}
+	for _, k := range []string{"API_TOKEN", "EXTRA_TOKEN"} {
+		if m, ok := env2[k].(map[string]any); !ok || m["redacted"] == nil {
+			t.Errorf("flow env %s: %v", k, env2[k])
+		}
+	}
+	if p, _ := f.ArgsRedacted["properties"].(map[string]any); p["device"] != "x" {
+		t.Errorf("properties: %v", f.ArgsRedacted["properties"])
+	}
+	all, _ := json.Marshal(recs)
+	for _, secret := range []string{"tok-secret-1", "db-secret-2", "extra-secret-3"} {
+		if bytes.Contains(all, []byte(secret)) {
+			t.Errorf("%s is in a record", secret)
+		}
+	}
+	if !bytes.Contains(all, []byte(`{"text":"${API_TOKEN}"}`)) || !bytes.Contains(all, []byte(`"DB_PASSWORD":{"redacted":11}`)) {
+		t.Errorf("records: %s", all)
+	}
+	// A test case is a flow of its own, with its own flow id.
+	env.sink.reset()
+	a = env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: case-typed\n", "test": map[string]any{}})
+	if a.status != http.StatusOK {
+		t.Fatalf("test case: %d %s", a.status, a.body)
+	}
+	recs = env.sink.all()
+	if len(recs) != 2 || recs[0].Kind != audit.KindStep || argsJSON(t, recs[0]) != `{"text":"case-typed"}` ||
+		recs[1].Kind != audit.KindFlow || recs[1].FlowID == flowID || recs[1].FlowID != a.header.Get(HeaderFlowID) {
+		t.Errorf("test case records: %+v", recs)
+	}
+	if _, ok := recs[1].ArgsRedacted["test"]; !ok {
+		t.Errorf("the test options: %+v", recs[1].ArgsRedacted)
+	}
+	// A remote file path is refused and recorded refused.
+	env.sink.reset()
+	if a := env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"file": "/tmp/a.yaml"}); a.status != http.StatusForbidden {
+		t.Fatalf("file: %d", a.status)
+	}
+	if recs := env.sink.all(); len(recs) != 1 || recs[0].Kind != audit.KindFlow || recs[0].Result != audit.ResultRefused || recs[0].Name != "a.yaml" {
+		t.Errorf("refused flow: %+v", recs)
+	}
+}
+
+func TestAudit_TypedTextStaysInEvents(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	ch, _, cancel := env.s.events.Subscribe("mock-1", 0)
+	defer cancel()
+	env.fdo("POST", "/v1/devices/mock-1/commands/inputText", map[string]any{"text": "typed-one"})
+	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-two\n"})
+	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-three\n", "test": map[string]any{}})
+	seen := map[string]string{}
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 3 {
+		select {
+		case ev := <-ch:
+			for _, w := range []string{"typed-one", "typed-two", "typed-three"} {
+				if strings.Contains(ev.Step, w) {
+					seen[w] = ev.Type
+				}
+			}
+		case <-deadline:
+			t.Fatalf("events seen: %v", seen)
+		}
+	}
+	if seen["typed-one"] != "step" || seen["typed-two"] != "nestedStep" || seen["typed-three"] != "step" {
+		t.Errorf("event types: %v", seen)
+	}
+	all, _ := json.Marshal(env.sink.all())
+	for _, w := range []string{"typed-one", "typed-two", "typed-three"} {
+		if !bytes.Contains(all, []byte(w)) {
+			t.Errorf("%s is not in the records", w)
+		}
+	}
+}
+
+func TestAudit_EvalVarsAndReplay(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	if a := env.fdo("POST", "/v1/devices/mock-1/eval", map[string]any{"script": "1+1"}); a.status != http.StatusOK {
+		t.Fatalf("eval: %d %s", a.status, a.body)
+	}
+	if a := env.fdo("POST", "/v1/devices/mock-1/eval", map[string]any{"script": "throw new Error('no')"}); a.status == http.StatusOK {
+		t.Fatalf("a throwing eval answered 200")
+	}
+	if a := env.fdo("PUT", "/v1/devices/mock-1/vars", map[string]any{"API_HOST": "h.example", "API_TOKEN": "s3cret-value"}); a.status != http.StatusOK {
+		t.Fatalf("vars: %d %s", a.status, a.body)
+	}
+	recs := env.sink.all()
+	if len(recs) != 3 || argsJSON(t, recs[0]) != `{"script":"1+1"}` || recs[0].Name != "eval" || recs[1].Result != audit.ResultFailed ||
+		recs[2].Name != "vars" || argsJSON(t, recs[2]) != `{"vars":{"API_HOST":"h.example","API_TOKEN":{"redacted":12}}}` {
+		t.Fatalf("records: %+v", recs)
+	}
+	// A replay of an idempotent request writes no second record.
+	env.sink.reset()
+	h := principalHeader(t, testPrincipal)
+	h[HeaderRequestID] = "r-1"
+	for i := 0; i < 2; i++ {
+		if a := do(t, env.front, "POST", "/v1/devices/mock-1/commands/tapOn", map[string]any{"text": "A"}, h); a.status != http.StatusOK {
+			t.Fatalf("tapOn %d: %d", i, a.status)
+		}
+	}
+	if recs := env.sink.all(); len(recs) != 1 {
+		t.Errorf("replayed records: %+v", recs)
+	}
+}
+
+func TestAudit_InstallAndUninstall(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	apk := []byte("PK\x03\x04 an apk")
+	h := sha(apk)
+	if a := do(t, env.front, "PUT", "/v1/devices/mock-1/blobs/"+h, apk, principalHeader(t, testPrincipal)); a.status >= 300 {
+		t.Fatalf("blob put: %d %s", a.status, a.body)
+	}
+	if recs := env.sink.all(); len(recs) != 0 {
+		t.Fatalf("a blob upload recorded: %+v", recs)
+	}
+	ref := "blob:sha256:" + h + "/settings.apk"
+	if a := env.fdo("POST", "/v1/devices/mock-1/apps", InstallRequest{App: ref}); a.status != http.StatusOK {
+		t.Fatalf("install: %d %s", a.status, a.body)
+	}
+	// A remote host path is refused.
+	if a := env.fdo("POST", "/v1/devices/mock-1/apps", InstallRequest{App: "/tmp/x.apk"}); a.status != http.StatusForbidden {
+		t.Fatalf("host path: %d", a.status)
+	}
+	if a := env.fdo("DELETE", "/v1/devices/mock-1/apps/io.appium.settings", nil); a.status != http.StatusOK {
+		t.Fatalf("uninstall: %d %s", a.status, a.body)
+	}
+	if a := env.fdo("DELETE", "/v1/devices/mock-1/apps/missing", nil); a.status == http.StatusOK {
+		t.Fatalf("uninstall missing answered 200")
+	}
+	recs := env.sink.all()
+	if len(recs) != 4 {
+		t.Fatalf("records: %+v", recs)
+	}
+	if recs[0].Kind != audit.KindInstall || recs[0].Name != "installApp" || argsJSON(t, recs[0]) != `{"app":"`+ref+`"}` || recs[0].Result != audit.ResultOK {
+		t.Errorf("install: %+v %s", recs[0], argsJSON(t, recs[0]))
+	}
+	if recs[1].Result != audit.ResultRefused || recs[1].Error == "" {
+		t.Errorf("refused install: %+v", recs[1])
+	}
+	if recs[2].Name != "uninstallApp" || argsJSON(t, recs[2]) != `{"appId":"io.appium.settings"}` || recs[2].Result != audit.ResultOK {
+		t.Errorf("uninstall: %+v", recs[2])
+	}
+	if recs[3].Result != audit.ResultFailed || !strings.Contains(recs[3].Error, "not installed") {
+		t.Errorf("failed uninstall: %+v", recs[3])
+	}
+}
+
+func TestAudit_InstallByURL(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	apk := []byte("PK\x03\x04 from a url")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write(apk)
+	}))
+	defer srv.Close()
+	url := srv.URL + "/app.apk?token=url-secret#frag"
+	for i := 0; i < 2; i++ {
+		// A local caller may install from a URL; the second is the cached skip.
+		if a := do(t, env.unix, "POST", "/v1/devices/mock-1/apps", InstallRequest{URL: url, AppID: "io.appium.settings"}, nil); a.status != http.StatusOK {
+			t.Fatalf("install %d: %d %s", i, a.status, a.body)
+		}
+	}
+	recs := env.sink.all()
+	if len(recs) != 2 {
+		t.Fatalf("records: %+v", recs)
+	}
+	for _, r := range recs {
+		if got := argsJSON(t, r); got != `{"appId":"io.appium.settings","url":"`+srv.URL+`/app.apk"}` || r.Principal != "unix socket" {
+			t.Errorf("url install: %+v %s", r, got)
+		}
+	}
+}
+
+func TestAudit_RecordCommandMapsAIVerdicts(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	cost := func(r audit.Record) float64 {
+		if r.CostUSD == nil {
+			t.Fatalf("no cost: %+v", r)
+		}
+		return *r.CostUSD
+	}
+	esc := []aicheck.Escalation{{Model: "a", CostUSD: 0.01}, {Model: "b", CostUSD: 0.02}}
+	for verdict, want := range map[string]audit.Result{aicheck.Unsure: audit.ResultUnsure, aicheck.Fail: audit.ResultFailed, aicheck.Pass: audit.ResultOK} {
+		env.sink.reset()
+		out := &executor.StepOutcome{Success: true, Data: &aicheck.Result{Verdict: verdict, Escalations: esc}}
+		env.s.recordCommand(audit.Origin{Principal: "key:7"}, "mock-1", "assertWithAI", map[string]any{"assertion": "ok?"}, out, StepResult{Envelope: Envelope{OK: true}}, time.Now())
+		recs := env.sink.all()
+		if len(recs) != 1 || recs[0].Result != want || cost(recs[0]) < 0.0299 || cost(recs[0]) > 0.0301 {
+			t.Errorf("%s: %+v", verdict, recs)
+		}
+	}
+	// A forbidden step is refused; a failed one is failed with its message.
+	env.sink.reset()
+	env.s.recordCommand(audit.Origin{}, "mock-1", "runShell", nil, &executor.StepOutcome{}, StepResult{Envelope: Envelope{Error: &ErrorBody{Code: CodeForbidden, Message: "no shell"}}}, time.Now())
+	env.s.recordCommand(audit.Origin{}, "mock-1", "tapOn", nil, nil, StepResult{Message: "gone"}, time.Now())
+	recs := env.sink.all()
+	if len(recs) != 2 || recs[0].Result != audit.ResultRefused || recs[0].Error != "no shell" || recs[1].Result != audit.ResultFailed || recs[1].Error != "gone" {
+		t.Errorf("records: %+v", recs)
+	}
+}
+
+func TestAudit_ConcurrentDevicesHaveTheirOwnSteps(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	env.attach("mock-2")
+	var wg sync.WaitGroup
+	ids := make([]string, 2)
+	for i, dev := range []string{"mock-1", "mock-2"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a := env.fdo("POST", "/v1/devices/"+dev+"/steps", map[string]any{"yaml": "- tapOn: A\n- tapOn: B\n- back\n"})
+			ids[i] = a.header.Get(HeaderFlowID)
+		}()
+	}
+	wg.Wait()
+	byFlow := map[string][]string{}
+	for _, r := range env.sink.all() {
+		byFlow[r.FlowID] = append(byFlow[r.FlowID], r.DeviceID)
+	}
+	for i, dev := range []string{"mock-1@n1", "mock-2@n1"} {
+		got := byFlow[ids[i]]
+		if len(got) != 3 || got[0] != dev || got[1] != dev || got[2] != dev {
+			t.Errorf("%s: %v", dev, got)
+		}
+	}
+}
+
+func TestAudit_NopRecordsNothing(t *testing.T) {
+	env := newAuditEnv(t, nil)
+	env.attach("mock-1")
+	if env.s.Audit().Enabled() {
+		t.Fatal("a daemon without an audit sink records")
+	}
+	a := env.fdo("POST", "/v1/devices/mock-1/steps", map[string]any{"yaml": "- tapOn: A\n"})
+	if a.status != http.StatusOK || a.header.Get(HeaderFlowID) != "" {
+		t.Errorf("steps: %d flow id %q", a.status, a.header.Get(HeaderFlowID))
+	}
+	// No source: the admin socket has no audit route.
+	if a := do(t, env.unix, "GET", "/v1/audit", nil, nil); a.status == http.StatusOK {
+		t.Errorf("GET /v1/audit without a spool: %d %s", a.status, a.body)
+	}
+}
+
+func TestAudit_AdminRoutes(t *testing.T) {
+	spool, err := audit.OpenSpool(filepath.Join(t.TempDir(), "audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	env := newAuditEnv(t, spool)
+	env.attach("mock-1")
+	env.fdo("PUT", "/v1/devices/mock-1/vars", map[string]any{"device": "x", "lease": "y"})
+	env.fdo("POST", "/v1/devices/mock-1/commands/back", nil)
+	a := do(t, env.unix, "GET", "/v1/audit?after=0&limit=10&wait=0", nil, nil)
+	if a.status != http.StatusOK || a.header.Get("Content-Type") != AuditContentType {
+		t.Fatalf("GET /v1/audit: %d %q %s", a.status, a.header.Get("Content-Type"), a.body)
+	}
+	var page struct {
+		Records []audit.Record `json:"records"`
+		Last    uint64         `json:"last"`
+	}
+	if err := json.Unmarshal(a.body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 2 || page.Last != 2 || page.Records[0].Seq != 1 || !strings.HasPrefix(page.Records[0].ID, spool.ID()+":") {
+		t.Fatalf("page: %+v", page)
+	}
+	if got := argsJSON(t, page.Records[0]); got != `{"vars":{"device":"x","lease":"y"}}` {
+		t.Errorf("vars args: %s", got)
+	}
+	// after and limit.
+	a = do(t, env.unix, "GET", "/v1/audit?after=1&limit=1", nil, nil)
+	if err := json.Unmarshal(a.body, &page); err != nil || len(page.Records) != 1 || page.Records[0].Seq != 2 {
+		t.Errorf("after=1: %s", a.body)
+	}
+	// wait returns once a record is appended.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		env.fdo("POST", "/v1/devices/mock-1/commands/back", nil)
+	}()
+	start := time.Now()
+	a = do(t, env.unix, "GET", "/v1/audit?after=2&wait=10", nil, nil)
+	if err := json.Unmarshal(a.body, &page); err != nil || len(page.Records) != 1 || time.Since(start) > 5*time.Second {
+		t.Errorf("wait: %s after %v", a.body, time.Since(start))
+	}
+	for _, q := range []string{"limit=x", "limit=0", "limit=1001", "after=-1", "wait=31", "wait=x"} {
+		a := do(t, env.unix, "GET", "/v1/audit?"+q, nil, nil)
+		if a.status != http.StatusBadRequest || !strings.HasPrefix(a.header.Get("Content-Type"), "application/json") {
+			t.Errorf("%s: %d %q", q, a.status, a.header.Get("Content-Type"))
+		}
+	}
+	if a := do(t, env.unix, "POST", "/v1/audit/ack", map[string]any{"seq": 3}, nil); a.status != http.StatusOK || a.json(t)["ok"] != true {
+		t.Errorf("ack: %d %s", a.status, a.body)
+	}
+	for _, body := range []any{map[string]any{}, "{bad"} {
+		if a := do(t, env.unix, "POST", "/v1/audit/ack", body, nil); a.status != http.StatusBadRequest {
+			t.Errorf("ack %v: %d", body, a.status)
+		}
+	}
+	// Every other listener refuses both.
+	for _, h := range []http.Handler{env.front, env.s.MeshHandler(), env.s.TCPHandler()} {
+		for _, req := range [][2]string{{"GET", "/v1/audit"}, {"POST", "/v1/audit/ack"}} {
+			a := do(t, h, req[0], req[1], map[string]any{"seq": 1}, principalHeader(t, testPrincipal))
+			if a.status != http.StatusForbidden || !strings.Contains(string(a.body), AuditAdminOnly) {
+				t.Errorf("%s %s off the unix socket: %d %s", req[0], req[1], a.status, a.body)
+			}
+		}
+	}
+}
+
+// failingSource is an audit source whose every call fails.
+type failingSource struct{ captureSink }
+
+func (f *failingSource) Read(uint64, int, time.Duration, <-chan struct{}) ([][]byte, uint64, error) {
+	return nil, 0, errors.New("disk gone")
+}
+func (f *failingSource) Ack(uint64) error { return errors.New("disk gone") }
+
+func TestAudit_AdminRoutesSourceErrors(t *testing.T) {
+	env := newAuditEnv(t, &failingSource{})
+	if a := do(t, env.unix, "GET", "/v1/audit", nil, nil); a.status < 500 || !strings.Contains(string(a.body), "disk gone") {
+		t.Errorf("read: %d %s", a.status, a.body)
+	}
+	if a := do(t, env.unix, "POST", "/v1/audit/ack", map[string]any{"seq": 1}, nil); a.status < 500 {
+		t.Errorf("ack: %d %s", a.status, a.body)
+	}
+}
+
+func TestAudit_RecordContext(t *testing.T) {
+	ctx := WithLeaseInfo(context.Background(), LeaseInfo{ID: "L", Label: "x"})
+	if o := RecordContext(ctx); o.Principal != "unix socket" || o.LeaseID != "L" || o.Label != "" {
+		t.Errorf("local: %+v", o)
+	}
+	p := testPrincipal
+	ctx = withCaller(ctx, Caller{Remote: true, Principal: &p})
+	if o := RecordContext(ctx); o.Principal != "key:7" || o.Label != "call-label" || o.Address != "192.0.2.10" || o.EntryNode != "n1" {
+		t.Errorf("principal: %+v", o)
+	}
+	if _, ok := LeaseInfoFrom(context.Background()); ok {
+		t.Error("lease info from nothing")
+	}
+	if id := newFlowID(); len(id) != 16 || id == newFlowID() {
+		t.Errorf("flow id %q", id)
+	}
+	s := New(Config{Name: "x"}, auditDeps(new(int32)))
+	if m, p, ok := s.deviceModel("mock-2"); !ok || m != "Mock Phone" || p != "mock" {
+		t.Errorf("model: %q %q %v", m, p, ok)
+	}
+	if _, _, ok := s.deviceModel("nope"); ok {
+		t.Error("an unlisted device has a model")
+	}
+}
+
+func TestAudit_FlowArgsAndWrappers(t *testing.T) {
+	f := &flow.Flow{Config: flow.Config{Name: "Login", URL: "https://example.test", Tags: []string{"smoke"}}, SourcePath: "/x/login.yaml"}
+	if flowName(f) != "Login" {
+		t.Errorf("name: %q", flowName(f))
+	}
+	f.Config.Name = ""
+	if flowName(f) != "login.yaml" || flowName(&flow.Flow{}) != "inline" {
+		t.Errorf("names: %q %q", flowName(f), flowName(&flow.Flow{}))
+	}
+	args := flowRecordArgs(f, FlowRequest{Bundle: &BundleManifest{Root: "flows/a.yaml"}})
+	if args["source"] != "bundle:flows/a.yaml" || args["url"] != "https://example.test" || args["appId"] != nil {
+		t.Errorf("bundle args: %v", args)
+	}
+	if tags, _ := args["tags"].([]string); len(tags) != 1 {
+		t.Errorf("tags: %v", args["tags"])
+	}
+	if args := flowRecordArgs(f, FlowRequest{File: "a/b.yaml"}); args["source"] != "a/b.yaml" {
+		t.Errorf("file args: %v", args)
+	}
+	// Without a recorder the wrappers only call through.
+	env := newAuditEnv(t, nil)
+	called := 0
+	h := func(w http.ResponseWriter, r *http.Request) {
+		called++
+		WriteJSON(w, http.StatusOK, Envelope{OK: true})
+	}
+	for _, wrapped := range []http.HandlerFunc{env.s.recordInstall(h), env.s.recordUninstall(h)} {
+		wrapped(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader("{}")))
+	}
+	if called != 2 {
+		t.Errorf("calls: %d", called)
+	}
+	// The capture writer passes the response through and unwraps.
+	rec := httptest.NewRecorder()
+	cw := &captureWriter{ResponseWriter: rec}
+	_, _ = cw.Write([]byte("body"))
+	if cw.status != http.StatusOK || cw.Unwrap() != rec || rec.Body.String() != "body" {
+		t.Errorf("capture: %d %q", cw.status, rec.Body.String())
+	}
+	if r, msg := stepResultOf(StepResult{Envelope: Envelope{Error: &ErrorBody{Code: CodeCommandFailed, Message: "boom"}}}); r != audit.ResultFailed || msg != "boom" {
+		t.Errorf("stepResultOf: %s %q", r, msg)
+	}
+}
