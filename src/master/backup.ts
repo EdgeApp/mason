@@ -240,6 +240,9 @@ export const DIGEST_LEAVES_OUT: {
     // Rewritten whole on every connect and report; its free disk is exact
     // bytes, and the worker reports it again on its next connect.
     worker_inventory: ['inventory', 'updated'],
+    // A test Space's size, measured every hour; a restored master measures
+    // again on its first pass.
+    test_storage: ['bytes', 'measured_at'],
   },
 }
 

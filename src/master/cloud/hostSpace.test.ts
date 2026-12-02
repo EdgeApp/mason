@@ -297,6 +297,62 @@ describe('Host storage on DigitalOcean Spaces', function () {
     assert.equal(storage().s3.bucket, 'mason-e2e')
   })
 
+  it('U6.6b a live test Space’s name is refused for a host’s Space and for new storage, with nothing made; a deleted one’s is not', async () => {
+    const db = c.master.master!.database.db
+    const testSpace = (name: string, state: string): void => {
+      // Made now and alive for a day, so no reaper pass touches the rows.
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,made) VALUES(?,'do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Tess',?,?,?,1)",
+      ).run(name, state, Date.now(), Date.now() + 86_400_000)
+    }
+    testSpace('ts-live', 'ready')
+    testSpace('ts-making', 'creating')
+    testSpace('ts-going', 'deleting')
+    testSpace('ts-gone', 'deleted')
+    const before = storage()
+    const keys = spaces.keys.size
+    const refusal = (name: string): string =>
+      `The Space name ${name} is a test Space’s (mason storage); choose another`
+    const host = await c.api('POST', '/api/v2/cloud/hosts/e2e/space', {
+      bucket: 'ts-live',
+      region: 'sfo3',
+    })
+    assert.equal(host.json.state, 'error')
+    assert.equal(host.json.error, refusal('ts-live'))
+    for (const name of ['ts-live', 'ts-making', 'ts-going']) {
+      const made = await c.api('POST', '/api/v2/storage/space/new', {
+        account: 'do',
+        bucket: name,
+        region: 'sfo3',
+      })
+      assert.equal(made.status, 400)
+      assert.equal(made.json.error, `Nothing was saved: ${refusal(name)}`)
+      assert(!spaces.buckets.has(name))
+    }
+    assert.equal(spaces.keys.size, keys)
+    assert.deepEqual(storage(), before)
+    const gone = await c.master.master!.hostSpace.makeSpace(cloud, {
+      bucket: 'ts-gone',
+      region: 'sfo3',
+      keyName: 'gone-key',
+    })
+    assert.equal(gone.made, true)
+    await c.master.master!.hostSpace.destroyBucket(cloud, {
+      bucket: 'ts-gone',
+      region: 'sfo3',
+      keyName: 'gone-key',
+    })
+    await cloud.deleteSpacesKey(gone.keyId)
+    // Back to its own Space.
+    const back = await c.api('POST', '/api/v2/cloud/hosts/e2e/space', {
+      bucket: 'mason-e2e',
+      region: 'sfo3',
+    })
+    assert.equal(back.json.state, 'ready', back.text)
+    assert.equal(storage().s3.bucket, 'mason-e2e')
+    db.exec("DELETE FROM test_storage WHERE name LIKE 'ts-%'")
+  })
+
   it('M2.14 a manager’s Space is stored and made by the next check of the host, never by a reconcile the manager starts', async () => {
     const manager = c.master.master!.keys.create(localOperator, {
       role: 'manager',

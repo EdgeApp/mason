@@ -43,12 +43,14 @@ export const permissions = [
   'testDevices.shell',
   'testMachines.lease',
   'testMachines.manage',
+  'testStorage.use',
+  'testStorage.admin',
 ] as const
 export type Permission = (typeof permissions)[number]
 
 /**
- * Permissions about the cluster's machines and devices, not about a
- * project: a key's project and branch scopes do not restrict them. Later
+ * Permissions about the cluster's machines, devices and test storage, not
+ * about a project: a key's project and branch scopes do not restrict them. Later
  * cluster permissions are appended here.
  */
 export const clusterPermissions = [
@@ -59,6 +61,8 @@ export const clusterPermissions = [
   'testDevices.shell',
   'testMachines.lease',
   'testMachines.manage',
+  'testStorage.use',
+  'testStorage.admin',
 ] as const satisfies readonly Permission[]
 
 /** Whether a permission is one a key's scopes do not restrict. */
@@ -110,6 +114,7 @@ const areaTable: ReadonlyArray<{
   },
   { area: 'testDevices', label: 'Test devices', prefixes: ['testDevices'] },
   { area: 'testMachines', label: 'Test machines', prefixes: ['testMachines'] },
+  { area: 'testStorage', label: 'Test storage', prefixes: ['testStorage'] },
 ]
 
 /** Permission names grouped into the form's areas, each name once, in the given order within an area. */

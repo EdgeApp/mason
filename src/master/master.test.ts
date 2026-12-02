@@ -189,6 +189,38 @@ describe('Master database, setup and import', function () {
     newer.close()
   })
 
+  it('migration 38 adds test_storage, with its index and state checks, to a schema 37 database', () => {
+    assert.equal(MASTER_SCHEMA, 38)
+    const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP TABLE test_storage;
+      UPDATE meta SET value='37' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as { value: string }
+      ).value,
+      '38',
+    )
+    assert.notEqual(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='index' AND name='test_storage_state' AND tbl_name='test_storage'",
+        )
+        .get(),
+      undefined,
+    )
+    const insert = db.prepare(
+      "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,delete_reason) VALUES(?,'do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona',?,1,2,?)",
+    )
+    insert.run('ok-space', 'ready', null)
+    assert.throws(() => insert.run('odd-state', 'lost', null), /CHECK/)
+    assert.throws(() => insert.run('odd-reason', 'deleted', 'bored'), /CHECK/)
+    db.close()
+  })
+
   it('migration 34 turns every address into a plain email of its person, collisions resolved and audited', () => {
     const db = new DatabaseSync(path.join(root, 'e.sqlite'), {
       enableForeignKeyConstraints: true,
@@ -833,7 +865,7 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert.equal(MASTER_SCHEMA, 37)
+    assert.equal(MASTER_SCHEMA, 38)
     assert.equal(
       (
         db
@@ -2368,6 +2400,7 @@ describe('U13.21 every settings write path backs up, and nothing else does', fun
           endpoint: () => spaces.endpoint,
           fetch: spaces.fetch as typeof fetch,
           wait: async () => undefined,
+          regions: ['sfo3'],
         },
       },
     })
