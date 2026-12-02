@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // Mesh is a hub's peer mesh. The daemon puts its router in front of both
@@ -143,6 +144,36 @@ func (c *Client) DeviceList(ctx context.Context, platform string) (*DevicesResul
 
 // DeviceListQuery is DeviceList filtered by q.
 func (c *Client) DeviceListQuery(ctx context.Context, q DeviceQuery) (*DevicesResult, error) {
+	if c.node == "" {
+		return c.deviceListQuery(ctx, q)
+	}
+	// Confined to one node: the entry must know it (a listing filtered to a
+	// node it does not know would be empty, not refused), and only that
+	// node's devices are kept.
+	hub, err := c.Hub(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if hub.Hub.Name != c.node && !slices.ContainsFunc(hub.Hub.Peers, func(p HubPeer) bool { return p.Name == c.node }) {
+		return nil, Errorf(CodeDeviceNotFound, "no hub named %s in the mesh", c.node).WithDetails("hub", c.node)
+	}
+	res, err := c.deviceListQuery(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	kept := []DeviceInfo{}
+	for _, d := range res.Devices {
+		if strings.HasSuffix(d.ID, "@"+c.node) {
+			kept = append(kept, d)
+		}
+	}
+	res.Devices = kept
+	// Only the node's own silence matters to its listing.
+	res.Unreachable = slices.DeleteFunc(res.Unreachable, func(p UnreachablePeer) bool { return p.Hub != c.node })
+	return res, nil
+}
+
+func (c *Client) deviceListQuery(ctx context.Context, q DeviceQuery) (*DevicesResult, error) {
 	var leases []string
 	c.leaseMu.Lock()
 	for _, lease := range c.leases {
