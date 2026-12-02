@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,7 +172,9 @@ func TestMesh_ReservationsOnAHubThatPredatesThem(t *testing.T) {
 // A start past one hub's lead is that hub's limit: a selector goes on to a
 // peer whose lead takes it, and answers the USAGE only when none does.
 func TestMesh_ReservationSelectorPassesAHubsLead(t *testing.T) {
-	_, b := twoHubs(t, func(m *Config, d *daemon.Config) { m.ReservationLead, d.ReservationLead = 2*time.Hour, 2*time.Hour })
+	_, b := twoHubs(t, func(m *Config, d *daemon.Config) {
+		m.ReservationLead, d.ReservationLead = func() time.Duration { return 2 * time.Hour }, 2*time.Hour
+	})
 	c := b.client()
 	ctx := context.Background()
 	r, err := c.Reserve(ctx, daemon.ReservationRequest{Select: &daemon.LeaseSelector{Platform: "mock"}, StartAt: rfc(time.Now().Add(3 * time.Hour)), TTLSec: 60})
@@ -186,13 +189,22 @@ func TestMesh_ReservationSelectorPassesAHubsLead(t *testing.T) {
 
 func TestMesh_HubStatusReportsTheReservationLead(t *testing.T) {
 	setupHome(t)
+	var lead atomic.Int64
+	lead.Store(int64(2 * time.Hour))
 	h := startHub(t, "hub-l", testDevices("l"), func(m *Config, d *daemon.Config) {
-		m.ReservationLead, d.ReservationLead = 2*time.Hour, 2*time.Hour
+		m.ReservationLead, d.ReservationLead = func() time.Duration { return time.Duration(lead.Load()) }, 2*time.Hour
 	})
 	st, err := h.client().Hub(context.Background())
 	if err != nil || st.Hub.ReservationLeadSec != 7200 {
 		t.Fatalf("status: %+v %v", st, err)
 	}
+	// Read at each call: a lead that changes (Mason's engine reloading its
+	// config.json) shows at once.
+	lead.Store(int64(3 * time.Hour))
+	if st, err = h.client().Hub(context.Background()); err != nil || st.Hub.ReservationLeadSec != 10800 {
+		t.Fatalf("changed lead: %+v %v", st, err)
+	}
+	lead.Store(int64(2 * time.Hour))
 	_, err = h.client().Reserve(context.Background(), daemon.ReservationRequest{Device: "l1", StartAt: rfc(time.Now().Add(3 * time.Hour))})
 	if !isCode(err, daemon.CodeUsage) {
 		t.Fatalf("over a 2h lead: %v", err)

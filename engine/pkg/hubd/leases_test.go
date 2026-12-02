@@ -2966,3 +2966,76 @@ func TestLeases_RestoredBindingCheckedAfterRequestBody(t *testing.T) {
 		env.mu.Unlock()
 	}
 }
+
+// Under configured sharing the engine block's leaseMax and reservationLead
+// replace the flags', a device's own leaseMax beats both, a lowered
+// maximum caps the next renewal and not the running lease, and the
+// WebDriverAgent team comes from engine.wda. maestro-d-hub ignores all of
+// it.
+func TestConfigured_LeaseLimits(t *testing.T) {
+	ctx := context.Background()
+	const body = `{"hubDevices": [{"id": "mock-1", "leaseMax": "2m"}, {"id": "mock-2"}],
+		"engine": {"leaseMax": "5m", "reservationLead": "2h", "wda": {"teamId": "TEAM000001", "bundleId": "com.example.wda"}}}`
+	flags := func(c *daemon.Config) { c.LeaseMax, c.ReservationLead = 8*time.Hour, 24*time.Hour }
+	env := configuredEnv(t, body, flags)
+
+	_, err := env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-1", TTLSec: 600})
+	if e := wantErrCode(t, err, daemon.CodeUsage); !strings.Contains(e.Message, "maximum of 2m0s") {
+		t.Fatalf("over the device's maximum: %v", e)
+	}
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-2", TTLSec: 600})
+	if e := wantErrCode(t, err, daemon.CodeUsage); !strings.Contains(e.Message, "maximum of 5m0s") {
+		t.Fatalf("over the engine's maximum: %v", e)
+	}
+	devs, err := env.remote.Devices(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range devs {
+		if want := map[string]int{"mock-1": 120, "mock-2": 300}[d.ID]; d.MaxSec != want {
+			t.Fatalf("%s maxSec %d, want %d", d.ID, d.MaxSec, want)
+		}
+	}
+	if got := env.s.ReservationLead(); got != 2*time.Hour {
+		t.Fatalf("reservation lead %v", got)
+	}
+	_, err = env.reserve(env.remote, daemon.ReservationRequest{Device: "mock-2", StartAt: env.at(3 * time.Hour), TTLSec: 60})
+	wantErrCode(t, err, daemon.CodeUsage)
+	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-2", StartAt: env.at(time.Hour), TTLSec: 60})
+	if team, bundle, ok := env.s.WDATeam(); !ok || team != "TEAM000001" || bundle != "com.example.wda" {
+		t.Fatalf("WDATeam %q %q %t", team, bundle, ok)
+	}
+
+	// A lowered maximum: the running lease keeps its window; its next
+	// renewal is capped.
+	l := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", TTLSec: 120}).Lease
+	env.rewrite(`{"hubDevices": [{"id": "mock-1", "leaseMax": "1m"}, {"id": "mock-2"}], "engine": {"leaseMax": "5m"}}`)
+	got, err := env.remote.Lease(ctx, l.ID)
+	if err != nil || got.Lease.ExpiresAt != l.ExpiresAt {
+		t.Fatalf("running lease after the edit: %+v %v", got, err)
+	}
+	_, err = env.remote.RenewLease(ctx, l.ID, 120)
+	wantErrCode(t, err, daemon.CodeUsage)
+	renewed, err := env.remote.RenewLease(ctx, l.ID, 0)
+	if err != nil || renewed.Lease.TTLSec != 60 || renewed.Lease.MaxSec != 60 {
+		t.Fatalf("renewal under the new maximum: %+v %v", renewed, err)
+	}
+	if _, _, ok := env.s.WDATeam(); ok {
+		t.Fatal("WDATeam without engine.wda")
+	}
+	// No engine block: the flags again.
+	env.rewrite(`{"hubDevices": [{"id": "mock-2"}]}`)
+	if got := env.s.ReservationLead(); got != 24*time.Hour {
+		t.Fatalf("lead without the block: %v", got)
+	}
+
+	hub := newHubEnv(t, daemon.Config{DeviceConfig: env.s.config.path})
+	hub.rewrite(body)
+	hub.lease(hub.remote, daemon.LeaseRequest{Device: "mock-1", TTLSec: 600})
+	if got := hub.s.ReservationLead(); got != daemon.DefaultReservationLead {
+		t.Fatalf("maestro-d-hub's lead %v", got)
+	}
+	if _, _, ok := hub.s.WDATeam(); ok {
+		t.Fatal("maestro-d-hub reads engine.wda")
+	}
+}

@@ -41,17 +41,22 @@ func RemoveDevices(path, id string, aliases []string) error {
 // of numbers, whitespace and escapes inside credentials and request bodies.
 type editableDevice struct {
 	ID             string          `json:"id"`
+	Name           json.RawMessage `json:"name,omitempty"`
 	Description    string          `json:"description,omitempty"`
 	Capabilities   json.RawMessage `json:"capabilities,omitempty"`
+	LeaseMax       json.RawMessage `json:"leaseMax,omitempty"`
 	TrafficShaping json.RawMessage `json:"trafficShaping,omitempty"`
 }
 
 // editableConfig is config.json as an edit rewrites it: the device list,
-// and the ai and installApp blocks carried over verbatim.
+// and the ai, installApp and engine blocks and secretsFile carried over
+// verbatim.
 type editableConfig struct {
-	Devices    []editableDevice `json:"hubDevices"`
-	AI         json.RawMessage  `json:"ai,omitempty"`
-	InstallApp json.RawMessage  `json:"installApp,omitempty"`
+	Devices     []editableDevice `json:"hubDevices"`
+	AI          json.RawMessage  `json:"ai,omitempty"`
+	InstallApp  json.RawMessage  `json:"installApp,omitempty"`
+	Engine      json.RawMessage  `json:"engine,omitempty"`
+	SecretsFile json.RawMessage  `json:"secretsFile,omitempty"`
 }
 
 // ErrInvalidDeviceID matches, with errors.Is, an edit refused for its device
@@ -140,6 +145,10 @@ func formatConfig(file editableConfig) []byte {
 		}
 		id, _ := json.Marshal(d.ID)
 		fmt.Fprintf(&b, "\n    {\n      \"id\": %s", id)
+		if len(d.Name) > 0 {
+			b.WriteString(",\n      \"name\": ")
+			b.Write(d.Name)
+		}
 		if d.Description != "" {
 			description, _ := json.Marshal(d.Description)
 			fmt.Fprintf(&b, ",\n      \"description\": %s", description)
@@ -147,6 +156,10 @@ func formatConfig(file editableConfig) []byte {
 		if len(d.Capabilities) > 0 {
 			b.WriteString(",\n      \"capabilities\": ")
 			b.Write(d.Capabilities)
+		}
+		if len(d.LeaseMax) > 0 {
+			b.WriteString(",\n      \"leaseMax\": ")
+			b.Write(d.LeaseMax)
 		}
 		if len(d.TrafficShaping) > 0 {
 			b.WriteString(",\n      \"trafficShaping\": ")
@@ -161,7 +174,7 @@ func formatConfig(file editableConfig) []byte {
 	for _, block := range []struct {
 		name string
 		raw  json.RawMessage
-	}{{"ai", file.AI}, {"installApp", file.InstallApp}} {
+	}{{"ai", file.AI}, {"installApp", file.InstallApp}, {"engine", file.Engine}, {"secretsFile", file.SecretsFile}} {
 		if len(block.raw) > 0 {
 			fmt.Fprintf(&b, ",\n  %q: ", block.name)
 			b.Write(block.raw)

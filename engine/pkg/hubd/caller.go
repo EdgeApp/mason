@@ -15,7 +15,14 @@ func (s *Server) TCPCaller(addr string, clientOutputs bool) daemon.Caller {
 // browser profile, an app file that is not a blob ref, or Appium (its
 // driver, server URL or capabilities file).
 func checkRemoteAttach(cfg *daemon.AttachConfig) *daemon.Error {
-	if strings.EqualFold(cfg.Platform, daemon.ComputerPlatform) {
+	return checkRemoteAttachTo(cfg, false)
+}
+
+// checkRemoteAttachTo is checkRemoteAttach for an attach that may name the
+// computer: computerShared when the device is the computer and configured
+// sharing shares it (Mason's engine, config.json lists mac).
+func checkRemoteAttachTo(cfg *daemon.AttachConfig, computerShared bool) *daemon.Error {
+	if strings.EqualFold(cfg.Platform, daemon.ComputerPlatform) && !computerShared {
 		return daemon.Forbidden("a remote caller cannot attach this computer: the computer device is local only").
 			WithDetails("field", "platform")
 	}
@@ -57,6 +64,12 @@ func checkRemoteAttach(cfg *daemon.AttachConfig) *daemon.Error {
 			WithDetails("field", "extra.capsFile")
 	}
 	return nil
+}
+
+// computerShared reports whether a remote attach to device id is an attach
+// to the computer that configured sharing shares.
+func (s *Server) computerShared(id string) bool {
+	return s.cfg.ConfiguredSharing && id == daemon.ComputerID && s.shared(id)
 }
 
 // isAppiumDriver matches the driver names upstream's CreateDriver routes to

@@ -34,8 +34,17 @@ import (
 // the hub's, and how far in the past a startAt may be and still mean now.
 const reservationSkew = 60 * time.Second
 
+// ReservationLead is the hub's lead, read live: config.json's
+// engine.reservationLead under configured sharing, else --reservation-lead,
+// else DefaultReservationLead. Mason's engine points its mesh's GET /v1/hub
+// at it.
+func (s *Server) ReservationLead() time.Duration { return s.reservationLead() }
+
 // reservationLead is the hub's lead.
 func (s *Server) reservationLead() time.Duration {
+	if e := s.engineConfig(); e != nil && e.ReservationLead > 0 {
+		return e.ReservationLead
+	}
 	if s.cfg.ReservationLead > 0 {
 		return s.cfg.ReservationLead
 	}

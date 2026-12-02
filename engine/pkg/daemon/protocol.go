@@ -578,6 +578,13 @@ type DeviceInfo struct {
 // upstream's RunConfig that describes how to open a driver on one device,
 // plus the flow-level settings the session applies. Field names are the
 // camelCase forms of the CLI flags.
+// ConfiguredWDA is a WebDriverAgent team and bundle id from a daemon's
+// configuration (AttachConfig.ConfiguredWDA).
+type ConfiguredWDA struct {
+	TeamID   string
+	BundleID string
+}
+
 type AttachConfig struct {
 	Platform    string `json:"platform,omitempty"`
 	Driver      string `json:"driver,omitempty"`
@@ -612,6 +619,11 @@ type AttachConfig struct {
 	// set before the driver is made so a driver can write beside the
 	// report (the Android trace). Never part of the wire format.
 	ReportDir string `json:"-"`
+	// ConfiguredWDA is the Apple team (and bundle id) the daemon's own
+	// configuration signs WebDriverAgent with (Config.WDAFromConfig, Mason's
+	// engine), set before the driver is made. It wins over TeamID and
+	// WDABundleID. Never part of the wire format.
+	ConfiguredWDA *ConfiguredWDA `json:"-"`
 	// FlowDir is the base for relative paths in steps — the client's cwd.
 	FlowDir string `json:"flowDir,omitempty"`
 	// Extra holds driver-specific options the wiring may understand

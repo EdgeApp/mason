@@ -423,7 +423,7 @@ func TestHub_MeshDiscoversWithMDNS(t *testing.T) {
 	o := &daemonOpts{hub: hubOpts{name: "lab-a", peers: []string{"hub-b:7433"}, noMDNS: true}}
 	cfg := meshConfig(o, "tok", "peer", nil, []string{"devicefarm"}, time.Hour, nil)
 	if _, ok := cfg.Discoverer.(mdns.Zeroconf); !ok || cfg.Cluster || cfg.Name != "lab-a" || !cfg.NoMDNS || cfg.PeerToken != "peer" ||
-		cfg.Token != "tok" || len(cfg.Peers) != 1 || cfg.Cloud[0] != "devicefarm" || cfg.ReservationLead != time.Hour || cfg.Logf == nil {
+		cfg.Token != "tok" || len(cfg.Peers) != 1 || cfg.Cloud[0] != "devicefarm" || cfg.ReservationLead() != time.Hour || cfg.Logf == nil {
 		t.Fatalf("mesh config: %+v", cfg)
 	}
 	cfg.Logf("logged %d", 1)
