@@ -214,6 +214,7 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
       '/audit',
       '/audit/ack',
       '/audit?after=0',
+      '/logs/limit',
     ]) {
       const refused = await fetch(`${base}${PREFIX}${route}`)
       assert.equal(refused.status, 404, route)
@@ -857,6 +858,7 @@ describe('/api/v2/test-devices on master and host', function () {
         '/hub/link',
         '/hub/cluster',
         '/viewer',
+        '/logs/limit',
       ]) {
         for (const method of ['GET', 'POST', 'PUT']) {
           const reply = await send(

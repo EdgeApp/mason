@@ -124,6 +124,8 @@ const REFUSED = [
   /^cloud(\/|$)/,
   // The audit records are masond's to read, on the admin socket.
   /^audit(\/|$)/,
+  // The engine's log limit is masond's to set, on the admin socket.
+  /^logs\/limit$/,
 ]
 
 function notFound(res: express.Response): void {

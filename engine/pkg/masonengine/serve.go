@@ -263,6 +263,9 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		CloudAdmin:      df,
 		CloudWording:    &daemon.CloudWording{Unconfigured: DeviceFarmUnconfigured},
 		Audit:           sink,
+		// masond limits daemon.log over the admin socket while its logs
+		// are shipped; maestro-d's own daemon has no such route.
+		LogLimit: logger.SizeLimit{},
 	}, deps)
 	df.srv = srv
 	return srv, nil

@@ -477,6 +477,58 @@ func TestListener_SocketDirectoryMustBePrivate(t *testing.T) {
 	}
 }
 
+// A listener that cannot bind fails Run and closes the listeners bound
+// before it, so the admin socket is gone and no READY line is written.
+func TestListener_RunClosesTheBoundListenersWhenALaterOneFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  func(t *testing.T, home string, cfg *Config)
+		want string
+	}{
+		{"front socket in a shared directory", func(t *testing.T, home string, cfg *Config) {
+			open := filepath.Join(home, "open")
+			if err := os.Mkdir(open, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(open, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg.FrontSocket = filepath.Join(open, "front.sock")
+			cfg.PrincipalKey = []byte("k")
+			cfg.VerifyPrincipal = fakeVerify
+		}, "private directory"},
+		{"TCP address in use", func(t *testing.T, home string, cfg *Config) {
+			taken, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = taken.Close() })
+			cfg.HTTPAddr = taken.Addr().String()
+			cfg.Token = "t"
+		}, "listen 127.0.0.1:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := shortTemp(t)
+			t.Setenv(EnvHome, filepath.Join(home, "home"))
+			admin := filepath.Join(home, "engine", "admin.sock")
+			ready := &syncBuf{}
+			cfg := Config{HubProcess: true, Hub: NewTestHub(), Ready: ready, Socket: admin}
+			tc.cfg(t, home, &cfg)
+			var n int32
+			err := New(cfg, testDeps(&n, 0)).Run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("run: %v", err)
+			}
+			if _, err := net.Dial("unix", admin); err == nil {
+				t.Fatal("the admin socket still answers")
+			}
+			if strings.Contains(ready.String(), "READY") {
+				t.Fatalf("startup line %q", ready.String())
+			}
+		})
+	}
+}
+
 func TestListener_HubSocketFallbackDirectoryStillRemoved(t *testing.T) {
 	// A home long enough that the hub socket falls back to /tmp.
 	home := filepath.Join(shortTemp(t), strings.Repeat("h", 100))
