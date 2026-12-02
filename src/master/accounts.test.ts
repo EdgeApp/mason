@@ -1611,6 +1611,9 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/devices/:id/:action': 'devices.register',
       'GET /api/v2/settings/:area': 'settings.read',
       'PUT /api/v2/settings/:area': 'settings.change',
+      'GET /api/v2/logs/opensearch': 'settings.read',
+      // It may send a stored password to any URL: administrators only.
+      'POST /api/v2/logs/opensearch/check': 'signIn.change',
       'GET /api/v2/keys': 'keys.read',
       'GET /api/v2/keys/permissions': 'keys.create',
       'POST /api/v2/keys': 'keys.create',
