@@ -33,7 +33,7 @@ import {
 } from '../helper/server.js'
 import { MasterDatabase } from '../master/database.js'
 import { Releases } from '../master/releases.js'
-import { Updates } from '../master/updates.js'
+import { FETCH_RETRY_MS, Updates } from '../master/updates.js'
 import { migrateMaster } from '../master/schema.js'
 import { loadIdentity } from '../node/identity.js'
 import { nodeMain, type MainIO } from '../node/main.js'
@@ -1019,11 +1019,61 @@ describe('Releases, install.sh and updates', function () {
       'tampered',
     )
     await assert.rejects(store.add(bad), /does not match SHA256SUMS/)
+    // A platform the store holds that GitHub's release lacks.
+    const extra = (
+      ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'] as const
+    ).find(
+      (platform) =>
+        !existsSync(
+          path.join(releases['1.99.2']!, tarballName('1.99.2', platform)),
+        ),
+    )!
+    const local = path.join(dir, 'local-1.99.2')
+    mkdirSync(local)
+    const localFiles: Record<string, string> = {
+      'install.sh': '#!/bin/bash\n',
+      [tarballName('1.99.2', extra)]: 'local tarball',
+    }
+    for (const [name, text] of Object.entries(localFiles))
+      writeFileSync(path.join(local, name), text)
+    writeFileSync(
+      path.join(local, 'SHA256SUMS'),
+      Object.entries(localFiles)
+        .map(
+          ([name, text]) =>
+            `${createHash('sha256').update(text).digest('hex')}  ${name}`,
+        )
+        .join('\n') + '\n',
+    )
+    assert.equal(await store.add(local), '1.99.2')
     const github = await serve(work, githubApi(releases))
     try {
       assert.equal(
         await store.fetch('v1.99.2', 'read-token', dir, github.base),
         '1.99.2',
+      )
+      // The fetch adds GitHub's platforms beside the stored one, and keeps it.
+      assert(store.platforms('1.99.2').includes(extra))
+      assert(store.platforms('1.99.2').includes(here))
+      assert.equal(
+        readFileSync(
+          path.join(store.root, '1.99.2', tarballName('1.99.2', extra)),
+          'utf8',
+        ),
+        'local tarball',
+      )
+      // Two fetches of one tag at once each use their own scratch directory,
+      // and neither leaves it behind.
+      assert.deepEqual(
+        await Promise.all([
+          store.fetch('v1.99.2', 'read-token', dir, github.base),
+          store.fetch('v1.99.2', 'read-token', dir, github.base),
+        ]),
+        ['1.99.2', '1.99.2'],
+      )
+      assert.deepEqual(
+        readdirSync(dir).filter((name) => name.startsWith('release-')),
+        [],
       )
       await assert.rejects(
         store.fetch('v1.99.2', 'wrong', dir, github.base),
@@ -1648,6 +1698,7 @@ describe('Releases, install.sh and updates', function () {
       { list: () => [node], link: () => link } as never,
       {
         current: () => '1.99.1',
+        platforms: () => ['linux-x64'],
         signed: async () => ({
           version: '1.99.1',
           platform: 'linux-x64',
@@ -1693,6 +1744,7 @@ describe('Releases, install.sh and updates', function () {
       { list: () => [node], link: () => link } as never,
       {
         current: () => '1.99.1-dev.5',
+        platforms: () => ['linux-x64'],
         signed: async () => ({
           version: '1.99.1-dev.5',
           platform: 'linux-x64',
@@ -1712,6 +1764,194 @@ describe('Releases, install.sh and updates', function () {
     version = '1.99.1-dev.6'
     await updates.tick()
     assert.deepEqual(offered, ['1.99.1-dev.5'])
+  })
+
+  it('U9.13 downloads the release for a worker whose platform the store lacks, once, and again only after a pause when that fails', async () => {
+    const dir = root()
+    const file = path.join(dir, 'mason-1.99.1-darwin-arm64.tar.gz')
+    writeFileSync(file, 'tarball')
+    const node = { fingerprint: 'fp', role: 'worker', name: 'mac-1' }
+    const offered: string[] = []
+    const link = {
+      openStream: (_method: string, params: Json): EventEmitter => {
+        offered.push(params.manifest.platform)
+        const stream = Object.assign(new EventEmitter(), {
+          write: async (): Promise<void> => undefined,
+          end: (): void => {
+            setImmediate(() => stream.emit('abort', 'Link closed'))
+          },
+        })
+        return stream
+      },
+    }
+    // The master updated itself: only its own linux-x64 tarball is stored.
+    const stored = ['linux-x64']
+    let now = 1_000_000
+    let fail = true
+    const fetched: string[] = []
+    const updates = new Updates(
+      { list: () => [node], link: () => link } as never,
+      {
+        current: () => '1.99.1',
+        platforms: () => [...stored],
+        signed: async (_version: string, platform: string) =>
+          stored.includes(platform)
+            ? {
+                version: '1.99.1',
+                platform,
+                sha256: 'x',
+                signature: 's',
+                file,
+              }
+            : undefined,
+      } as never,
+      () => ({ version: '1.99.0', os: 'macos', arch: 'arm64' }) as never,
+      () => false,
+      () => now,
+      () => false,
+      async (version) => {
+        fetched.push(version)
+        if (fail) throw new Error('GitHub answered 503')
+        stored.push('darwin-arm64', 'darwin-x64', 'linux-arm64')
+      },
+    )
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1'])
+    assert.equal(updates.state('fp')?.status, 'failed')
+    assert.equal(
+      updates.state('fp')?.reason,
+      'Release 1.99.1 has no darwin-arm64 tarball, and downloading it failed: GitHub answered 503',
+    )
+    assert.deepEqual(offered, [])
+    // Within the pause, no second download.
+    now += FETCH_RETRY_MS - 1
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1'])
+    // After it (and the minute between a worker's update attempts), the
+    // download works and the worker is offered its platform.
+    now += 60_000
+    fail = false
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1', '1.99.1'])
+    assert.deepEqual(offered, ['darwin-arm64'])
+    // Stored now: a later tick downloads nothing.
+    now += FETCH_RETRY_MS
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1', '1.99.1'])
+  })
+
+  it('U9.13 downloads a release once when it has no tarball for the worker’s platform at all', async () => {
+    const node = { fingerprint: 'fp', role: 'worker', name: 'mac-1' }
+    const stored = ['linux-x64']
+    let now = 1_000_000
+    const fetched: string[] = []
+    const updates = new Updates(
+      { list: () => [node], link: () => ({}) } as never,
+      {
+        current: () => '1.99.1',
+        platforms: () => [...stored],
+        signed: async () => undefined,
+      } as never,
+      () => ({ version: '1.99.0', os: 'macos', arch: 'x64' }) as never,
+      () => false,
+      () => now,
+      () => false,
+      async (version) => {
+        fetched.push(version)
+        // Published without darwin-x64.
+        stored.push('darwin-arm64', 'linux-arm64')
+      },
+    )
+    for (let tick = 0; tick < 4; tick++) {
+      await updates.tick()
+      now += FETCH_RETRY_MS + 60_000
+    }
+    assert.deepEqual(fetched, ['1.99.1'])
+    assert.equal(
+      updates.state('fp')?.reason,
+      'Release 1.99.1 has no darwin-x64 tarball',
+    )
+  })
+
+  it('U9.13 sends a worker one update while its platform downloads, however many ticks come meanwhile', async () => {
+    const dir = root()
+    const file = path.join(dir, 'mason-1.99.1-darwin-arm64.tar.gz')
+    writeFileSync(file, 'tarball')
+    const node = { fingerprint: 'fp', role: 'worker', name: 'mac-1' }
+    const offered: string[] = []
+    const link = {
+      openStream: (_method: string, params: Json): EventEmitter => {
+        offered.push(params.manifest.platform)
+        const stream = Object.assign(new EventEmitter(), {
+          write: async (): Promise<void> => undefined,
+          end: (): void => {
+            setImmediate(() => stream.emit('abort', 'Link closed'))
+          },
+        })
+        return stream
+      },
+    }
+    const stored = ['linux-x64']
+    let release: () => void = () => undefined
+    let busy = false
+    const updates = new Updates(
+      { list: () => [node], link: () => link } as never,
+      {
+        current: () => '1.99.1',
+        platforms: () => [...stored],
+        signed: async (_version: string, platform: string) =>
+          stored.includes(platform)
+            ? { version: '1.99.1', platform, sha256: 'x', signature: 's', file }
+            : undefined,
+      } as never,
+      () => ({ version: '1.99.0', os: 'macos', arch: 'arm64' }) as never,
+      () => busy,
+      () => 1_000_000,
+      () => false,
+      async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        stored.push('darwin-arm64')
+      },
+    )
+    const ticks = [updates.tick(), updates.tick(), updates.tick()]
+    await new Promise((resolve) => setImmediate(resolve))
+    release()
+    await Promise.all(ticks)
+    assert.deepEqual(offered, ['darwin-arm64'])
+    // A worker that took a stage while the tarball downloaded is not sent it.
+    stored.pop()
+    const next = new Updates(
+      { list: () => [node], link: () => link } as never,
+      {
+        current: () => '1.99.1',
+        platforms: () => [...stored],
+        signed: async () => ({
+          version: '1.99.1',
+          platform: 'darwin-arm64',
+          sha256: 'x',
+          signature: 's',
+          file,
+        }),
+      } as never,
+      () => ({ version: '1.99.0', os: 'macos', arch: 'arm64' }) as never,
+      () => busy,
+      () => 1_000_000,
+      () => false,
+      async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        stored.push('darwin-arm64')
+      },
+    )
+    const tick = next.tick()
+    await new Promise((resolve) => setImmediate(resolve))
+    busy = true
+    release()
+    await tick
+    assert.deepEqual(offered, ['darwin-arm64'])
   })
 
   it('U9.13 pushes the current release to idle workers, signed, and they install and restart into it', async () => {
