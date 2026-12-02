@@ -57,3 +57,53 @@ export interface MeshStatus {
   members: MeshMemberView[]
   revoked: MeshRevokedView[]
 }
+
+/** `POST /api/v2/nodes/:fingerprint/mesh-name`: a member's new mesh name; the master's own fingerprint renames the master. */
+export const meshNamePath = (fingerprint: string): string =>
+  `/api/v2/nodes/${encodeURIComponent(fingerprint)}/mesh-name`
+
+/** `POST /api/v2/nodes/:fingerprint/mesh-name`'s body: without `confirm: true` only the preview is answered. */
+export interface MeshRenameRequest {
+  meshName: string
+  confirm?: boolean
+}
+
+/**
+ * What a rename changes, shown before it is confirmed: the device ids
+ * the master's engine lists now that end `@<from>`, each with its new id,
+ * and the live leases on them, whose holders must use the new ids.
+ * `devicesListed` is false when the member is not linked or the master's
+ * engine is not running, so the ids could not be listed. A confirmed
+ * rename answers the same, with `renamed: true`.
+ */
+export interface MeshRenamePreview {
+  fingerprint: string
+  from: string
+  to: string
+  devices: Array<{ from: string; to: string }>
+  devicesListed: boolean
+  leases: number
+  renamed?: boolean
+}
+
+/** One other member, as a node gets it in `mesh.update`. */
+export interface MeshPeer {
+  name: string
+  /** `https://<host>:<port>`; empty when no member can dial it. */
+  addr: string
+  version: string
+  via: string
+}
+
+/**
+ * What the master sends a member over its link (`mesh.update`): its mesh
+ * name, the cluster CA and its own certificate (PEM), every other member,
+ * and the revoked serials whose certificates have not expired.
+ */
+export interface MeshUpdate {
+  name: string
+  ca: string
+  certificate: string
+  peers: MeshPeer[]
+  revoked: string[]
+}
