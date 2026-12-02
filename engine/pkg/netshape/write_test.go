@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/fsage"
 )
@@ -111,6 +112,45 @@ func TestEditDeviceKeepsCapabilitiesAndBlocks(t *testing.T) {
 	cfg, err := ParseConfig(got)
 	if err != nil || cfg.AI == nil || cfg.InstallApp == nil || len(cfg.Shared) != 2 {
 		t.Fatalf("%v %+v", err, cfg)
+	}
+}
+
+// The offline editor and the config API keep the fields Mason's engine
+// reads: each entry's name and leaseMax, the engine block and secretsFile.
+func TestEditDeviceKeepsEngineFields(t *testing.T) {
+	const engine = `{"leaseMax": "5m", "reservationLead": "12h", "wda": {"teamId": "TEAM000001", "bundleId": "com.example.wda"}}`
+	path := filepath.Join(t.TempDir(), ConfigFileName)
+	data := `{"hubDevices": [{"id": "one", "name": "Bench \u0041", "leaseMax": "30m"}, {"id": "mac", "name": "Screen"}], "engine": ` + engine + `, "secretsFile": "shaping.json"}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	description := "edited"
+	if _, err := UpsertDevice(path, "one", DeviceFields{Description: &description}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpsertDevice(path, "two", DeviceFields{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"name": "Bench \u0041"`, `"leaseMax": "30m"`, `"name": "Screen"`, `"engine": ` + engine, `"secretsFile": "shaping.json"`, `"description": "edited"`} {
+		if !bytes.Contains(got, []byte(want)) {
+			t.Fatalf("lost %s:\n%s", want, got)
+		}
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil || cfg.Devices["one"].Name != "Bench A" || cfg.Devices["one"].LeaseMax != 30*time.Minute ||
+		cfg.Engine == nil || cfg.Engine.WDA.TeamID != "TEAM000001" || cfg.SecretsFile != filepath.Join(filepath.Dir(path), "shaping.json") ||
+		!slices.Equal(cfg.Shared, []string{"one", "mac", "two"}) {
+		t.Fatalf("%v %+v", err, cfg)
+	}
+	if err := RemoveDevice(path, "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = os.ReadFile(path); !bytes.Contains(got, []byte(`"engine": `+engine)) || bytes.Contains(got, []byte("Screen")) {
+		t.Fatalf("after remove:\n%s", got)
 	}
 }
 

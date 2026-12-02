@@ -2,6 +2,7 @@ package hubd
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -67,4 +68,64 @@ func TestLeases_ComputerLocalOnly(t *testing.T) {
 		}
 		_, _ = env.local.ReleaseLease(ctx, l.ID)
 	}
+}
+
+// Under configured sharing (Mason's engine) the computer is shared when
+// config.json lists mac: listed, leased and attached by a remote caller.
+// Not listed, it stays local only.
+func TestConfigured_ComputerSharedWhenListed(t *testing.T) {
+	ctx := context.Background()
+	env := configuredEnv(t, `{"hubDevices": [{"id": "mac", "name": "Lab screen"}, {"id": "mock-1"}]}`)
+	env.mu.Lock()
+	env.phones = append(env.phones, macDevice)
+	env.mu.Unlock()
+	devs, err := env.remote.Devices(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deviceNames(devs); got["mac"] != "Lab screen" || len(got) != 2 {
+		t.Fatalf("remote listing %v", got)
+	}
+	if !env.s.shared("mac") {
+		t.Fatal("shared(mac)")
+	}
+	l := env.lease(env.remote, daemon.LeaseRequest{Device: "mac", TTLSec: 60, Attach: &daemon.AttachConfig{Platform: "macos"}}).Lease
+	if l.Device != "mac" {
+		t.Fatalf("lease %+v", l)
+	}
+	if _, err := env.remote.Command(ctx, "mac", "tapOn", "x", true); err != nil {
+		t.Fatal(err)
+	}
+	evCtx, cancel := context.WithTimeout(ctx, time.Second)
+	err = env.remote.Events(evCtx, "mac", 0, func(daemon.Event) bool { return false })
+	cancel()
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("events for the shared computer: %v", err)
+	}
+	if _, err := env.remote.ReleaseLease(ctx, l.ID); err != nil {
+		t.Fatal(err)
+	}
+	// A selector never lands on it unless it asks for the computer.
+	l = env.lease(env.remote, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Kind: "computer"}}).Lease
+	if l.Device != "mac" {
+		t.Fatalf("kind selector leased %s", l.Device)
+	}
+	_, _ = env.remote.ReleaseLease(ctx, l.ID)
+	// The platform is still refused for any other device.
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "macos"}})
+	wantErrCode(t, err, daemon.CodeForbidden)
+
+	// Unlisted: not shared.
+	env.rewrite(`{"hubDevices": [{"id": "mock-1"}]}`)
+	if env.s.shared("mac") || env.s.computerShared("mac") {
+		t.Fatal("shared(mac) after it was unlisted")
+	}
+	devs, _ = env.remote.Devices(ctx, "")
+	if _, ok := deviceNames(devs)["mac"]; ok {
+		t.Fatal("unlisted computer in the remote listing")
+	}
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mac"})
+	wantErrCode(t, err, daemon.CodeDeviceNotFound)
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mac", Attach: &daemon.AttachConfig{Platform: "macos"}})
+	wantErrCode(t, err, daemon.CodeForbidden)
 }

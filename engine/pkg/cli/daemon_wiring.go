@@ -139,8 +139,13 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 	// The CLI sends its own MAESTRO_TEAM_ID / DEVELOPMENT_TEAM as teamId; a
 	// REST or JavaScript attach sends none, so the daemon's environment
 	// supplies it. WebDriverAgent is signed with that team and its device
-	// build is cached under it.
-	if rc.TeamID == "" {
+	// build is cached under it. A team the daemon's configuration names
+	// (Mason's engine) wins over both: the node keeps no identity, and its
+	// build is cached under the configured team and bundle id.
+	switch {
+	case cfg.ConfiguredWDA != nil:
+		rc.TeamID, rc.WDABundleID = cfg.ConfiguredWDA.TeamID, cfg.ConfiguredWDA.BundleID
+	case rc.TeamID == "":
 		rc.TeamID = teamIDFromEnv(os.LookupEnv)
 	}
 	if cfg.WaitForIdleTimeout != nil {
