@@ -19,19 +19,36 @@ import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import type { Actor } from '../roles.js'
 import {
+  noneAnswered,
+  NoPlatform,
+  resolve,
+  snapshotOffers,
+  type OfferFilter,
+  type Resolved,
+} from './catalog.js'
+import {
   HELD,
   MachineRefusal,
+  type MachineRequest,
   type MachineRow,
   type ResumeOutcome,
+  type SnapshotUse,
   type TestMachines,
 } from './machines.js'
-import { providerLabel } from './providers.js'
+import {
+  CAPABILITIES,
+  providerLabel,
+  type MachineProviders,
+  type PlatformCatalog,
+  type ProviderFailure,
+} from './providers.js'
 import {
   DEFAULT_SNAPSHOT_TTL_HOURS,
   MAX_SNAPSHOT_TTL_HOURS,
   type TestMachinesSetting,
 } from './settings.js'
 import type { CloudSpend } from './spend.js'
+import { parseRange } from './versions.js'
 
 /** One `test_snapshots` row. */
 export interface SnapshotRow {
@@ -165,6 +182,8 @@ const stamp = (ms: number): string =>
 export interface TestSnapshotsOptions {
   database: MasterDatabase
   machines: TestMachines
+  /** The test-machine providers: a machine made from a snapshot is made in the snapshot's account. */
+  providers: Pick<MachineProviders, 'list'>
   /** A cloud account's provider while it has a key (`Pools.providerOf`). */
   cloudOf: (account: string) => CloudProvider | undefined
   /** The `testMachines` setting. */
@@ -191,17 +210,20 @@ const OFF_SETTLE_MS = 60_000
 /**
  * Snapshots of test machines, a shared resource of the Mason instance:
  * records, unique names, the sliding expiry, taking and deleting them,
- * restoring a machine in place from one, start-up recovery of the
- * provider's actions, and a graceful stop.
+ * restoring a machine in place from one, making a new machine from one
+ * (it registers itself with `TestMachines` for that), start-up recovery of
+ * the provider's actions, and a graceful stop.
  */
-export class TestSnapshots {
+export class TestSnapshots implements SnapshotUse {
   private stopped = false
   private readonly controller = new AbortController()
   private readonly tasks = new Set<Promise<void>>()
   /** Provider deletes running, by snapshot id. */
   private readonly deletes = new Map<string, Promise<void>>()
 
-  constructor(private readonly options: TestSnapshotsOptions) {}
+  constructor(private readonly options: TestSnapshotsOptions) {
+    options.machines.useSnapshots(this)
+  }
 
   private get db(): MasterDatabase['db'] {
     return this.options.database.db
@@ -803,6 +825,128 @@ export class TestSnapshots {
     machines.held(id)
     this.track(this.runRestore(restore))
     return machines.view(machines.row(id)!)
+  }
+
+  /**
+   * Create's `fromSnapshot`, before its insert: any available snapshot,
+   * whoever took it (404 for none or a deleted one, 409 for one in another
+   * state); a platform the request gives must be the snapshot's (422).
+   * Then P10's resolution over the snapshot's platform in each of its
+   * regions its account's catalog lists, with the request's minimums and
+   * flags and the disk raised to the snapshot's minimum, and, for a
+   * request with an address pair, only regions that have a free one
+   * (`accept`, the address pool's filter).
+   */
+  async resolveFrom(
+    key: string,
+    request: MachineRequest,
+    accept?: OfferFilter,
+  ): Promise<{ snapshot: string; resolved: Resolved }> {
+    const found = this.find(key)
+    if (found == null || found.state === 'deleted')
+      throw new NotFound(`No snapshot ${key}`)
+    if (found.state !== 'available')
+      throw new Conflict(`Snapshot ${found.id} is ${found.state}`)
+    if (
+      request.os != null &&
+      (request.os !== found.os ||
+        (request.arch != null && request.arch !== found.arch) ||
+        !parseRange(request.version ?? '*').holds(found.version))
+    )
+      throw new MachineRefusal(
+        422,
+        `Snapshot ${found.id} is ${found.os} ${found.version} ${found.arch}, which does not satisfy ${request.os}@${request.version ?? '*'}${request.arch == null ? '' : ` on ${request.arch}`}`,
+      )
+    const account = found.account
+    const provider = this.options.providers
+      .list()
+      .find(
+        (entry) =>
+          entry.name === found.provider && (entry.account ?? null) === account,
+      )
+    if (provider == null) {
+      if (account == null || this.options.cloudOf(account) == null)
+        throw new Conflict(
+          `Snapshot ${found.id}'s cloud account ${account ?? '-'} has no key`,
+        )
+      throw new Conflict(
+        `Snapshot ${found.id}'s cloud account ${account} is not in testMachines.accounts`,
+      )
+    }
+    let catalog: PlatformCatalog
+    try {
+      catalog = await provider.platforms()
+    } catch (error) {
+      const failed: ProviderFailure[] = [
+        {
+          provider: provider.name,
+          ...(provider.account == null ? {} : { account: provider.account }),
+          kind: error instanceof ProviderError ? error.kind : 'other',
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      ]
+      throw new MachineRefusal(502, noneAnswered(failed), failed)
+    }
+    const offers = snapshotOffers(catalog, {
+      os: found.os,
+      version: found.version,
+      arch: found.arch,
+      regions:
+        found.regions == null ? [] : (JSON.parse(found.regions) as string[]),
+      image: found.provider_id!,
+    })
+    if (offers.length === 0)
+      throw new MachineRefusal(
+        422,
+        `No region of snapshot ${found.id} is offered now`,
+      )
+    const minDiskGb = Math.max(request.minDiskGb ?? 0, found.min_disk_gb ?? 0)
+    try {
+      const resolved = resolve(
+        {
+          os: found.os,
+          version: found.version,
+          arch: found.arch,
+          ...(request.lts == null ? {} : { lts: request.lts }),
+          ...(request.minCores == null ? {} : { minCores: request.minCores }),
+          ...(request.minMemoryGb == null
+            ? {}
+            : { minMemoryGb: request.minMemoryGb }),
+          ...(minDiskGb === 0 ? {} : { minDiskGb }),
+          ...Object.fromEntries(
+            CAPABILITIES.flatMap((flag) =>
+              request[flag] == null ? [] : [[flag, request[flag]]],
+            ),
+          ),
+        },
+        { answered: [{ provider, catalog: { offers, skipped: 0 } }] },
+        this.options.setting()?.regions ?? [],
+        accept,
+      )
+      return { snapshot: found.id, resolved }
+    } catch (error) {
+      if (error instanceof NoPlatform)
+        throw new MachineRefusal(422, error.message, [])
+      throw error
+    }
+  }
+
+  /**
+   * In create's insert transaction, after its last `await`: the snapshot
+   * re-read (409 when it is no longer available, 404 once deleted), its
+   * expiry set to now plus its TTL (a create from it is a use), and the
+   * `testSnapshot.use` audit row.
+   */
+  use(actor: Actor, id: string): void {
+    const row = this.row(id)
+    if (row == null || row.state === 'deleted')
+      throw new NotFound(`No snapshot ${id}`)
+    if (row.state !== 'available')
+      throw new Conflict(`Snapshot ${id} is ${row.state}`)
+    this.db
+      .prepare('UPDATE test_snapshots SET expires_at=? WHERE id=?')
+      .run(this.now() + this.ttlHours(row) * 3_600_000, id)
+    this.options.database.audit(actor, 'testSnapshot.use', id)
   }
 
   /** A restore that is still `running` fails with a reason. */

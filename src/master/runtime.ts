@@ -1003,6 +1003,7 @@ export class Master {
     this.testSnapshots = new TestSnapshots({
       database: this.database,
       machines: this.testMachines,
+      providers: this.machineProviders,
       cloudOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
       setting: (): TestMachinesSetting | undefined =>

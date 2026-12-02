@@ -151,9 +151,12 @@ export type TestMachineState =
   | 'snapshotting'
   | 'restoring'
 
-/** What `POST /api/v2/test-machines` takes. */
+/**
+ * What `POST /api/v2/test-machines` takes. `platform` may be left out only
+ * with `fromSnapshot`; given with it, it must match the snapshot's.
+ */
 export interface TestMachineRequest {
-  platform: {
+  platform?: {
     os: string
     /** A version range; `*` when absent. */
     version?: string
@@ -177,6 +180,12 @@ export interface TestMachineRequest {
   snapshot?: boolean
   /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
   addressPairName?: string
+  /**
+   * Makes the machine on a snapshot's disk: a snapshot id (`ts-…`), or the
+   * name of a snapshot being taken or available. Its platform is the
+   * snapshot's, and its region one of the snapshot's.
+   */
+  fromSnapshot?: string
 }
 
 /** A test machine as every route answers it: never a key, token or script. */
@@ -213,6 +222,8 @@ export interface TestMachine {
    * machine back, so its `state` alone cannot tell the two apart.
    */
   restore?: TestMachineRestore
+  /** The snapshot (`ts-…`) the machine was made from, absent when none. */
+  fromSnapshot?: string
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -295,6 +306,7 @@ export const asTestMachine = asObject<TestMachine>({
       endedAt: asOptional(asNumber),
     }),
   ),
+  fromSnapshot: asOptional(asString),
 })
 
 export const asTestMachines = asArray(asTestMachine)
