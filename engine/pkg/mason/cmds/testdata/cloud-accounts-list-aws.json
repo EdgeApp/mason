@@ -1,0 +1,189 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "list"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.accounts.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": "df",
+        "name": "Device Farm",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "region": "us-west-2",
+        "deviceFarmProject": "mason-e2e",
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "aws": {
+            "trialMinutes": {
+              "total": 1000,
+              "remaining": 600
+            },
+            "unmeteredDevices": {
+              "ANDROID": 0,
+              "IOS": 0
+            },
+            "project": {
+              "name": "mason-e2e",
+              "missing": true
+            }
+          }
+        }
+      },
+      {
+        "id": "df2",
+        "name": "Farm two",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPL2",
+        "region": "eu-central-1",
+        "deviceFarmProject": "mason"
+      },
+      {
+        "id": "df3",
+        "name": "Farm three",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "region": "us-west-2",
+        "deviceFarmProject": "arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001",
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "aws": {
+            "unmeteredDevices": {},
+            "project": {
+              "name": "farm",
+              "arn": "arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001"
+            }
+          }
+        }
+      },
+      {
+        "id": "df4",
+        "name": "Farm four",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "region": "us-west-2",
+        "deviceFarmProject": "mason",
+        "check": {
+          "state": "refused",
+          "checkedAt": 1796000000000,
+          "message": "Device Farm refused the key"
+        }
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/cloud/accounts",
+      "status": 200,
+      "answer": [
+        {
+          "id": "df",
+          "name": "Device Farm",
+          "provider": "aws",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+          "region": "us-west-2",
+          "deviceFarmProject": "mason-e2e",
+          "check": {
+            "state": "ok",
+            "checkedAt": 1796000000000,
+            "aws": {
+              "trialMinutes": {
+                "total": 1000,
+                "remaining": 600
+              },
+              "unmeteredDevices": {
+                "ANDROID": 0,
+                "IOS": 0
+              },
+              "project": {
+                "name": "mason-e2e",
+                "missing": true
+              }
+            }
+          }
+        },
+        {
+          "id": "df2",
+          "name": "Farm two",
+          "provider": "aws",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "accessKeyId": "AKIAIOSFODNN7EXAMPL2",
+          "region": "eu-central-1",
+          "deviceFarmProject": "mason"
+        },
+        {
+          "id": "df3",
+          "name": "Farm three",
+          "provider": "aws",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+          "region": "us-west-2",
+          "deviceFarmProject": "arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001",
+          "check": {
+            "state": "ok",
+            "checkedAt": 1796000000000,
+            "aws": {
+              "unmeteredDevices": {},
+              "project": {
+                "name": "farm",
+                "arn": "arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001"
+              }
+            }
+          }
+        },
+        {
+          "id": "df4",
+          "name": "Farm four",
+          "provider": "aws",
+          "key": {
+            "set": true
+          },
+          "adminKeyed": true,
+          "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+          "region": "us-west-2",
+          "deviceFarmProject": "mason",
+          "check": {
+            "state": "refused",
+            "checkedAt": 1796000000000,
+            "message": "Device Farm refused the key"
+          }
+        }
+      ]
+    }
+  ]
+}

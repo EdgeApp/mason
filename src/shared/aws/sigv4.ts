@@ -1,9 +1,19 @@
 /**
- * AWS Signature V4 for S3-compatible object storage: request headers and
- * presigned URLs. Shared by the host's S3 storage, the master's Spaces
- * client, the Apple notary upload and the test fakes.
+ * AWS Signature V4: request headers and presigned URLs. Shared by the
+ * host's S3 storage, the master's Spaces client, the Apple notary upload,
+ * Device Farm and the test fakes.
  */
 import { createHash, createHmac } from 'node:crypto'
+
+/** The key a request is signed with, and the scope it is signed for. */
+export interface SigV4Credentials {
+  accessKeyId: string
+  secretAccessKey: string
+  /** A temporary credential's session token, signed with the request. */
+  sessionToken?: string
+  region: string
+  service: string
+}
 
 export function sha256Hex(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex')
@@ -43,7 +53,10 @@ function canonicalQuery(url: URL): string {
     .join('&')
 }
 
-/** AWS Signature V4 headers for one request. */
+/**
+ * AWS Signature V4 headers for one request, with `x-amz-security-token`
+ * when the credentials carry a session token.
+ */
 export function signV4(
   request: {
     method: string
@@ -56,12 +69,7 @@ export function signV4(
     headers: Record<string, string>
     payloadHash: string
   },
-  credentials: {
-    accessKeyId: string
-    secretAccessKey: string
-    region: string
-    service: string
-  },
+  credentials: SigV4Credentials,
   now: Date,
 ): Record<string, string> {
   const amzDate = now
@@ -76,6 +84,8 @@ export function signV4(
   headers.set('host', request.url.host)
   headers.set('x-amz-date', amzDate)
   headers.set('x-amz-content-sha256', request.payloadHash)
+  if (credentials.sessionToken != null)
+    headers.set('x-amz-security-token', credentials.sessionToken)
   const names = [...headers.keys()].sort()
   const signedHeaders = names.join(';')
   const canonicalRequest = [
@@ -112,6 +122,9 @@ export function signV4(
     Authorization: `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
     'x-amz-date': amzDate,
     'x-amz-content-sha256': request.payloadHash,
+    ...(credentials.sessionToken == null
+      ? {}
+      : { 'x-amz-security-token': credentials.sessionToken }),
   }
 }
 
@@ -119,16 +132,12 @@ export function signV4(
  * A GET URL signed with AWS Signature V4 in its query string, valid for
  * `expiresSeconds` from `now`: whoever holds it reads that one object, and
  * the query's other parameters (`response-content-disposition`, say) are
- * signed with it.
+ * signed with it. A session token goes in the query as
+ * `X-Amz-Security-Token`, signed too.
  */
 export function presignV4(
   request: { method: string; url: URL },
-  credentials: {
-    accessKeyId: string
-    secretAccessKey: string
-    region: string
-    service: string
-  },
+  credentials: SigV4Credentials,
   now: Date,
   expiresSeconds: number,
 ): string {
@@ -153,6 +162,8 @@ export function presignV4(
   url.searchParams.set('X-Amz-Date', amzDate)
   url.searchParams.set('X-Amz-Expires', String(expiresSeconds))
   url.searchParams.set('X-Amz-SignedHeaders', 'host')
+  if (credentials.sessionToken != null)
+    url.searchParams.set('X-Amz-Security-Token', credentials.sessionToken)
   const query = canonicalQuery(url)
   const canonicalRequest = [
     request.method.toUpperCase(),

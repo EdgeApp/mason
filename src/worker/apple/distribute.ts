@@ -263,15 +263,13 @@ export async function notarize(
   )
   const body = readFileSync(file)
   const payloadHash = createHash('sha256').update(body).digest('hex')
-  const headers = {
-    'content-length': String(body.length),
-    'x-amz-security-token': upload.sessionToken,
-  }
+  const headers = { 'content-length': String(body.length) }
   const signed = signV4(
     { method: 'PUT', url, headers, payloadHash },
     {
       accessKeyId: upload.accessKeyId,
       secretAccessKey: upload.secretAccessKey,
+      sessionToken: upload.sessionToken,
       region: upload.region,
       service: 's3',
     },

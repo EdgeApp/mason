@@ -477,7 +477,11 @@ export function PoolsCard({
   onChanged: () => void
 }): JSX.Element {
   const [adding, setAdding] = useState<string | undefined>()
-  const all = accounts.data ?? []
+  // Pools run on DigitalOcean and NoMac only; an AWS account is Device Farm's.
+  const all = (accounts.data ?? []).filter(
+    (account) =>
+      account.provider === 'digitalocean' || account.provider === 'nomac',
+  )
   const money = budget.data
   return (
     <section className="m-card" aria-labelledby="nodes-pools-title">
@@ -529,7 +533,7 @@ export function PoolsCard({
             retry={budget.reload}
           />
         )}
-        {canChange && accounts.data?.length === 0 && (
+        {canChange && accounts.data != null && all.length === 0 && (
           <p className="m-t-subhead m-secondary m-nodes__flush">
             Add a DigitalOcean or NoMac account on the{' '}
             <Link to="/cloud">Cloud</Link> page to make pools.

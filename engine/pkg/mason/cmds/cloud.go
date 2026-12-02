@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v2"
 )
 
 const cloudUsage = `mason cloud accounts list [--json] | add --provider <digitalocean|nomac> --name <n> [--id <id>] --key-stdin | check <id> | remove <id>
+   mason cloud accounts add --provider aws --name <n> [--id <id>] --access-key-id <id> [--region <r>] [--project <name|arn>] --key-stdin
    mason cloud hosts list [--json] | add --file <json> | reconcile <name> | remove <name>
    mason cloud nodes list [--json] | add --file <json> | reconcile <name> | remove <name>
    (each with --target <name> or --data <dir>)`
@@ -23,9 +25,10 @@ func cloudCommand(version string) *cli.Command {
 
 Over HTTPS (--target, else the default) or a local master's control
 socket (--data). accounts add reads the account's key from stdin and
-never prints it. accounts check exits 1 unless the provider accepts the
-key; hosts and nodes reconcile exit 1 when the machine is in error.
-remove destroys the machine.`, func(c *cli.Context, argv []string) error {
+never prints it, and takes no key on the command line; an AWS account's
+key is its secret access key. accounts check exits 1 unless the provider
+accepts the key; hosts and nodes reconcile exit 1 when the machine is in
+error. remove destroys the machine.`, func(c *cli.Context, argv []string) error {
 		return cloud(envOf(c, version), argv)
 	})
 }
@@ -44,7 +47,10 @@ func cloud(env Env, argv []string) error {
 	if len(argv) > 2 {
 		rest = argv[2:]
 	}
-	a, err := parseArgs(rest, valued("--provider", "--name", "--id", "--file"), []string{"--json", "--key-stdin"})
+	if group == "accounts" && slices.Contains(rest, "--key") {
+		return usagef("--key is not taken: a secret never goes on a command line; pipe it to --key-stdin")
+	}
+	a, err := parseArgs(rest, valued("--provider", "--name", "--id", "--file", "--access-key-id", "--region", "--project"), []string{"--json", "--key-stdin"})
 	if err != nil {
 		return err
 	}
@@ -60,15 +66,17 @@ func cloud(env Env, argv []string) error {
 // accountAnswer is the part of a cloud account both transports answer
 // that the commands print.
 type accountAnswer struct {
-	ID, Provider, Name raw
-	Check              raw
+	ID, Provider, Name        raw
+	AccessKeyID               raw `json:"accessKeyId"`
+	Region, DeviceFarmProject raw
+	Check                     raw
 }
 
 // describeAccount is lib/cli.js's line for an account and its last check.
 func describeAccount(account accountAnswer) (string, error) {
 	state := "not checked"
 	if !nullish(account.Check) {
-		var check struct{ State, Message, Digitalocean, Nomac raw }
+		var check struct{ State, Message, Digitalocean, Nomac, Aws raw }
 		if err := json.Unmarshal(account.Check, &check); err != nil {
 			return "", fmt.Errorf("the account's check is not an object: %w", err)
 		}
@@ -79,6 +87,25 @@ func describeAccount(account accountAnswer) (string, error) {
 			var do struct{ Email, DropletLimit raw }
 			_ = json.Unmarshal(check.Digitalocean, &do)
 			state = fmt.Sprintf("ok: %s, %s droplets", text(do.Email), text(do.DropletLimit))
+		case !nullish(check.Aws):
+			var aws struct {
+				TrialMinutes *struct{ Total, Remaining raw }
+				Project      *struct {
+					Name    raw
+					Missing bool
+				}
+			}
+			if json.Unmarshal(check.Aws, &aws) != nil || aws.Project == nil {
+				return "", fmt.Errorf("the account's check has no Device Farm project: %s", check.Aws)
+			}
+			state = "ok: "
+			if aws.TrialMinutes != nil {
+				state += fmt.Sprintf("%s of %s trial minutes left, ", text(aws.TrialMinutes.Remaining), text(aws.TrialMinutes.Total))
+			}
+			state += "project " + text(aws.Project.Name)
+			if aws.Project.Missing {
+				state += " (made on first use)"
+			}
 		default:
 			var nomac struct {
 				Credit      *float64
@@ -89,6 +116,15 @@ func describeAccount(account accountAnswer) (string, error) {
 			}
 			state = fmt.Sprintf("ok: $%s credit, %s at a time", toFixed(*nomac.Credit, 2), text(nomac.Concurrency))
 		}
+	}
+	if isString(account.Provider, "aws") {
+		// The access key id's last four characters, as the Cloud page shows it.
+		id := text(account.AccessKeyID)
+		if len(id) > 4 {
+			id = id[len(id)-4:]
+		}
+		return fmt.Sprintf("%s  %s  %s  key …%s, region %s, project %s  %s", text(account.ID), text(account.Provider), text(account.Name),
+			id, text(account.Region), text(account.DeviceFarmProject), state), nil
 	}
 	return fmt.Sprintf("%s  %s  %s  %s", text(account.ID), text(account.Provider), text(account.Name), state), nil
 }
@@ -120,13 +156,20 @@ func cloudAccounts(env Env, action string, a *args) error {
 		}
 		return nil
 	case action == "add" && len(a.positional) == 0:
-		v, err := a.singles("--provider", "--name", "--id")
+		v, err := a.singles("--provider", "--name", "--id", "--access-key-id", "--region", "--project")
 		if err != nil {
 			return err
 		}
 		provider, name, id := v[0], v[1], v[2]
 		if provider == "" || name == "" || !a.flags["--key-stdin"] {
-			return usagef("usage: mason cloud accounts add --provider <digitalocean|nomac> --name <n> [--id <id>] --key-stdin")
+			return usagef("usage: mason cloud accounts add --provider <digitalocean|nomac|aws> --name <n> [--id <id>] --key-stdin")
+		}
+		aws := map[string]string{"accessKeyId": v[3], "region": v[4], "deviceFarmProject": v[5]}
+		if provider == "aws" && v[3] == "" {
+			return usagef("usage: mason cloud accounts add --provider aws --name <n> [--id <id>] --access-key-id <id> [--region <r>] [--project <name|arn>] --key-stdin")
+		}
+		if provider != "aws" && v[3]+v[4]+v[5] != "" {
+			return usagef("--access-key-id, --region and --project are for --provider aws")
 		}
 		r, err := connect(env, a)
 		if err != nil {
@@ -139,6 +182,11 @@ func cloudAccounts(env Env, action string, a *args) error {
 		body := map[string]string{"provider": provider, "name": name, "key": key}
 		if _, given := a.values["--id"]; given {
 			body["id"] = id
+		}
+		for field, value := range aws {
+			if value != "" {
+				body[field] = value
+			}
 		}
 		var account accountAnswer
 		if err := r.call("cloud.accounts.add", body, "POST", "/api/v2/cloud/accounts", body, &account); err != nil {

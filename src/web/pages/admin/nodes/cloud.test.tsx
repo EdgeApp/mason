@@ -712,6 +712,43 @@ describe('Cloud pools', () => {
     })
   })
 
+  it('offers no pool on an AWS account, and with only an AWS account says to add one', async () => {
+    const aws = doAccount({
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      region: 'us-west-2',
+      deviceFarmProject: 'mason',
+    })
+    const app = openNodes({
+      [PATHS.accounts]: [doAccount(), nomacAccount(), aws],
+    })
+    const card = await poolsCard()
+    await within(card).findByRole('button', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    within(card).getByRole('button', { name: 'Add a pool on NoMac' })
+    assert.equal(
+      within(card).queryByRole('button', { name: 'Add a pool on Device Farm' }),
+      null,
+    )
+    assert.equal(within(card).queryByText(/to make pools\./), null)
+    assert(
+      app.node.requests.every((request) => !request.includes('/accounts/df/')),
+      app.node.requests.join('\n'),
+    )
+    cleanup()
+    const only = openNodes({ [PATHS.accounts]: [aws] })
+    const alone = await poolsCard()
+    await within(alone).findByText(/to make pools\./)
+    assert.equal(
+      within(alone).queryByRole('button', { name: /Add a pool on/ }),
+      null,
+    )
+    assert(only.node.requests.every((request) => !request.includes('/df/')))
+  })
+
   it('keeps a stored pool value the catalog no longer lists', async () => {
     openNodes({ [PATHS.pools]: [pool({ size: 's-old' }), macPool()] })
     fireEvent.click(
