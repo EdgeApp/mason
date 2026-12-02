@@ -237,6 +237,89 @@ function frontHandler(
   }
 }
 
+/** One `PUT /v1/hub/cluster` the fake engine's admin socket got: the body without its key. */
+export interface FakeClusterPush {
+  /** The engine's `--name` when it got it. */
+  engine: string
+  body: Record<string, unknown>
+  /** Whether the body carried a PEM private key. */
+  key: boolean
+  /** The 409 it answered, when a refusal was set. */
+  refused?: string
+}
+
+/** The cluster pushes a fake engine got, in a home. */
+export function fakeClusterPushes(home: string): FakeClusterPush[] {
+  const file = path.join(home, 'fake-engine-cluster.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as FakeClusterPush)
+}
+
+/** Makes the fake engine refuse cluster pushes with a 409 of this message and code (`HUB_RUNNING`, its failed mesh bind, by default); undefined accepts them again. */
+export function refuseClusterPushes(
+  home: string,
+  message: string | undefined,
+  code = 'HUB_RUNNING',
+): void {
+  const file = path.join(home, 'fake-engine-cluster-refuse')
+  if (message == null) rmSync(file, { force: true })
+  else {
+    mkdirSync(home, { recursive: true })
+    writeFileSync(file, JSON.stringify({ message, code }))
+  }
+}
+
+/** The admin socket's `PUT /v1/hub/cluster`: recorded, then accepted or refused as the home says. */
+function clusterPush(
+  home: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  const chunks: Buffer[] = []
+  req.on('data', (chunk: Buffer) => chunks.push(chunk))
+  req.on('end', () => {
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<
+      string,
+      unknown
+    >
+    const { key, ...rest } = body
+    const refuse = path.join(home, 'fake-engine-cluster-refuse')
+    const refusal = existsSync(refuse)
+      ? (JSON.parse(readFileSync(refuse, 'utf8')) as {
+          message: string
+          code: string
+        })
+      : undefined
+    const refused = refusal?.message
+    const push: FakeClusterPush = {
+      engine: flag(process.argv.slice(2), '--name') ?? '',
+      body: rest,
+      key: typeof key === 'string' && key.includes('PRIVATE KEY'),
+      ...(refused == null ? {} : { refused }),
+    }
+    appendFileSync(
+      path.join(home, 'fake-engine-cluster.jsonl'),
+      JSON.stringify(push) + '\n',
+    )
+    if (refused != null) {
+      res.writeHead(409, { 'Content-Type': 'application/json' }).end(
+        JSON.stringify({
+          ok: false,
+          exitCode: 1,
+          error: { code: refusal!.code, message: refused },
+        }),
+      )
+      return
+    }
+    res
+      .writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ ok: true, exitCode: 0 }))
+  })
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')
@@ -331,6 +414,40 @@ async function serve(argv: string[]): Promise<void> {
   const delay = mode.startsWith('slow:') ? Number(mode.slice(5)) : 0
   servers.push(
     await listen(admin, (req, res) => {
+      if (req.method === 'PUT' && req.url === '/v1/hub/cluster') {
+        clusterPush(home, req, res)
+        return
+      }
+      // The admin listing a rename's preview reads: its one linked peer,
+      // its devices, as the engine names them, and one live lease.
+      const named = flag(argv, '--name') ?? 'node'
+      if (req.method === 'GET' && req.url === '/v1/devices') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            ok: true,
+            devices: [{ id: `mock-1@${named}` }, { id: `mock-2@${named}` }, {}],
+          }),
+        )
+        return
+      }
+      if (req.method === 'GET' && req.url === '/v1/hub') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            ok: true,
+            hub: { name: named, peers: [{ name: 'peer', state: 'linked' }] },
+          }),
+        )
+        return
+      }
+      if (req.method === 'GET' && req.url === '/v1/leases') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            ok: true,
+            leases: [{ id: 'lease-1', device: `mock-1@${named}` }, {}],
+          }),
+        )
+        return
+      }
       if (req.url !== '/v1/status') {
         res.writeHead(404).end()
         return

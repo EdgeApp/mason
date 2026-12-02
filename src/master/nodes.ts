@@ -517,13 +517,33 @@ export class NodeRegistry extends EventEmitter {
     return this.get(fingerprint)!
   }
 
-  /** Closes the node's link, tells it it was removed, and stops dialing it. */
+  /**
+   * Closes the node's link, tells it it was removed, and stops dialing it.
+   * A mesh member's unexpired mesh certificates are revoked in the same
+   * transaction, so the removal's backup carries them; the in-process
+   * worker's row, which carries the master's fingerprint, revokes nothing.
+   */
   remove(fingerprint: string): void {
     const row = this.row(fingerprint)
     if (row == null || row.removed) throw new Error('No such node')
-    this.db
-      .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
-      .run(fingerprint)
+    const now = this.now()
+    const own = !this.db.isTransaction
+    if (own) this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
+        .run(fingerprint)
+      if (meshMember(row))
+        this.db
+          .prepare(
+            'UPDATE mesh_certificates SET revoked_at=? WHERE node_fingerprint=? AND revoked_at IS NULL AND not_after > ?',
+          )
+          .run(now, fingerprint, now)
+      if (own) this.db.exec('COMMIT')
+    } catch (error) {
+      if (own) this.db.exec('ROLLBACK')
+      throw error
+    }
     this.emit('edited')
     clearTimeout(this.timers.get(fingerprint))
     this.timers.delete(fingerprint)
@@ -538,6 +558,15 @@ export class NodeRegistry extends EventEmitter {
       }
     }
     this.emit('removed', fingerprint)
+  }
+
+  /** Sets a member's mesh name; the caller revokes its certificates and audits it, in its transaction. */
+  setMeshName(fingerprint: string, meshName: string): void {
+    const row = this.row(fingerprint)
+    if (row == null || !meshMember(row)) throw new Error('No such node')
+    this.db
+      .prepare('UPDATE nodes SET mesh_name=? WHERE fingerprint=?')
+      .run(meshName, fingerprint)
   }
 
   private async attach(

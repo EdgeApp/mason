@@ -93,6 +93,12 @@ export interface EngineOptions {
   appRoot?: string
   /** The node's name; `nodeName()` of the host name by default. */
   name?: string
+  /** `--mesh-listen`: the address and port of the engine's cluster mesh listener. */
+  meshListen?: string
+  /** `--mason-version`: this Mason's version, which the mesh's peers compare. */
+  masonVersion?: string
+  /** Called at each READY, after the engine runs; masond pushes the cluster from here. */
+  onReady?: () => void
 }
 
 /** The environment variables the engine gets from masond; nothing else, so no secret reaches it. */
@@ -280,7 +286,8 @@ const describeExit = (
  */
 export class EngineSupervisor {
   readonly paths: ReturnType<typeof enginePaths>
-  readonly name: string
+  /** The engine's `--name`: the node's mesh name once it has one. */
+  name: string
   readonly home: string
   private readonly env: NodeJS.ProcessEnv
   private readonly spawnChild: EngineSpawn
@@ -304,6 +311,11 @@ export class EngineSupervisor {
   private healthTimer: unknown
   private stopping = false
   private exited: Promise<void> = Promise.resolve()
+  /** The engine stopped by `restartAs`, which starts again at once. */
+  private renaming: ChildProcess | undefined
+  private readonly meshListen: string | undefined
+  private readonly masonVersion: string | undefined
+  private readonly onReady: (() => void) | undefined
 
   constructor(
     dir: string,
@@ -322,6 +334,9 @@ export class EngineSupervisor {
     this.random = options.random ?? Math.random
     this.appRoot = options.appRoot ?? defaultAppRoot()
     this.explicitBinary = options.binary
+    this.meshListen = options.meshListen
+    this.masonVersion = options.masonVersion
+    this.onReady = options.onReady
   }
 
   status(): EngineStatus {
@@ -367,15 +382,55 @@ export class EngineSupervisor {
     if (this.state !== 'missing') this.state = 'stopped'
   }
 
-  /** A request on the admin socket. */
+  /**
+   * Runs the engine under a new `--name`: the running engine stops and a
+   * new one starts at once with that name (masond pushes it its cluster at
+   * READY). Without a running engine the next start takes the name.
+   */
+  restartAs(name: string): void {
+    if (name === this.name) return
+    this.name = name
+    this.log(`engine: restarting as ${name}`)
+    if (this.child == null || this.stopping) return
+    // Until the next engine's READY the node runs none under its name:
+    // the old one, stopping, still answers under the old one.
+    this.state = 'restarting'
+    this.renaming = this.child
+    this.terminate(this.child)
+  }
+
+  /**
+   * A request on the admin socket, with a JSON body when one is given, and
+   * any extra headers.
+   */
   async admin(
     method: string,
     requestPath: string,
-    timeoutMs = HEALTH_TIMEOUT_MS,
+    options: {
+      body?: unknown
+      timeoutMs?: number
+      headers?: Record<string, string>
+    } = {},
   ): Promise<{ status: number; body: string }> {
+    const timeoutMs = options.timeoutMs ?? HEALTH_TIMEOUT_MS
+    const body =
+      options.body === undefined ? undefined : JSON.stringify(options.body)
     return await new Promise((resolve, reject) => {
       const req = request(
-        { socketPath: this.paths.admin, method, path: requestPath },
+        {
+          socketPath: this.paths.admin,
+          method,
+          path: requestPath,
+          headers: {
+            ...options.headers,
+            ...(body == null
+              ? {}
+              : {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(body),
+                }),
+          },
+        },
         (res) => {
           let body = ''
           res.setEncoding('utf8')
@@ -396,7 +451,7 @@ export class EngineSupervisor {
         this.timers.delete(timer)
         reject(error)
       })
-      req.end()
+      req.end(body)
     })
   }
 
@@ -427,7 +482,8 @@ export class EngineSupervisor {
     child.stdout?.on('data', (chunk: string) => (out += chunk))
     child.on('error', () => undefined)
     const timer = this.after(KILL_AFTER_MS, () => child.kill('SIGKILL'))
-    child.on('exit', () => {
+    // 'close', not 'exit': the child may exit before its output is read.
+    child.on('close', () => {
       this.clock.clearTimeout(timer)
       this.timers.delete(timer)
       const line = out.split('\n')[0]?.trim() ?? ''
@@ -490,6 +546,10 @@ export class EngineSupervisor {
       this.name,
       '--share-local',
       '--exit-with-stdin',
+      ...(this.meshListen == null ? [] : ['--mesh-listen', this.meshListen]),
+      ...(this.masonVersion == null
+        ? []
+        : ['--mason-version', this.masonVersion]),
     ]
     let child: ChildProcess
     try {
@@ -526,6 +586,12 @@ export class EngineSupervisor {
     })
     if (child.stdout != null)
       createInterface({ input: child.stdout }).on('line', (line) => {
+        // A line read after the engine exited (stopped for a new name, say)
+        // is only logged: its READY must not touch the next engine's key.
+        if (this.child !== child) {
+          this.log(`engine: ${line}`)
+          return
+        }
         if (!ready && !failed && line.startsWith('READY ')) {
           ready = true
           this.clock.clearTimeout(readyTimer)
@@ -536,6 +602,7 @@ export class EngineSupervisor {
           this.runningSince = this.clock.now()
           this.log(`engine: running (PID ${child.pid ?? '?'})`)
           this.scheduleHealth(child)
+          this.onReady?.()
           return
         }
         if (!ready && !failed && line.startsWith('FAILED ')) {
@@ -586,6 +653,15 @@ export class EngineSupervisor {
       this.runningSince = undefined
       resolveExit()
       if (this.stopping) return
+      // Stopped for a new name: the next one starts at once.
+      if (this.renaming === child) {
+        this.renaming = undefined
+        this.attempt = 0
+        this.restarts++
+        this.state = 'restarting'
+        this.spawnEngine()
+        return
+      }
       if (ranFor >= STABLE_MS) this.attempt = 0
       this.state = ready && !failed ? 'restarting' : 'failed'
       this.scheduleRestart(true)

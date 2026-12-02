@@ -65,6 +65,7 @@ const roleValued = [
   '--data',
   '--port',
   '--link-port',
+  '--mesh-port',
   '--listen',
   '--link-listen',
   '--web-cert',
@@ -117,6 +118,8 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
   if (portValue != null) options.port = portValue
   const linkPort = port(single(args, '--link-port'), '--link-port')
   if (linkPort != null) options.linkPort = linkPort
+  const meshPort = port(single(args, '--mesh-port'), '--mesh-port')
+  if (meshPort != null) options.meshPort = meshPort
   for (const [flag, key] of [
     ['--listen', 'listen'],
     ['--link-listen', 'linkListen'],
@@ -139,6 +142,7 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
   for (const name of [
     '--port',
     '--link-port',
+    '--mesh-port',
     '--listen',
     '--link-listen',
     '--web-cert',
