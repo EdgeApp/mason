@@ -135,15 +135,24 @@ type hookedMesh struct {
 }
 
 func (hm *hookedMesh) Handler(local http.Handler, tcp bool) http.Handler {
+	return hm.Mesh.Handler(hm.hooked(local), tcp)
+}
+
+// ForwardedHandler hooks the handler of the requests cluster peers forward.
+func (hm *hookedMesh) ForwardedHandler(local http.Handler) http.Handler {
+	return hm.Mesh.ForwardedHandler(hm.hooked(local))
+}
+
+func (hm *hookedMesh) hooked(local http.Handler) http.Handler {
 	h := hm.h
-	return hm.Mesh.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n, _ := h.seen.LoadOrStore(r.Method+" "+r.URL.Path, new(atomic.Int32))
 		n.(*atomic.Int32).Add(1)
 		if f := h.hook.Load(); f != nil && (*f)(w, r) {
 			return
 		}
 		local.ServeHTTP(w, r)
-	}), tcp)
+	})
 }
 
 func (h *testHub) count(key string) int {

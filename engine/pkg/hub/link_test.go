@@ -76,7 +76,60 @@ func TestLink_BulkDialNamesThePeerBeforeReading(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bl.close(websocket.StatusNormalClosure, "done")
+	startBulk(bl, make(chan struct{}))
 	lm.waitLog(t, "link hub-a: bad frame")
+}
+
+// A dialed bulk link reads nothing before it is tied to its control link:
+// one whose control link closed meanwhile closes unread, so a request the
+// peer sent at once is never served (run it under -race).
+func TestLink_BulkDialReadsNothingUntilTied(t *testing.T) {
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		data, _ := encodeFrame(Frame{T: frameReq, ID: "r1", Method: http.MethodGet, Path: "/v1/devices"})
+		_ = conn.Write(r.Context(), websocket.MessageText, data)
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				got <- "closed: " + err.Error()
+				return
+			}
+			if f, _ := decodeFrame(data); f.T == frameRes {
+				got <- "served"
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	lm := newLogMesh("hub-b")
+	defer lm.Close()
+	bl, err := lm.dial(strings.TrimPrefix(srv.URL, "http://"), "hub-a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bl.close(websocket.StatusNormalClosure, "done")
+	time.Sleep(50 * time.Millisecond) // the request has arrived
+	ctl := make(chan struct{})
+	close(ctl)
+	if startBulk(bl, ctl) {
+		t.Fatal("started a bulk link whose control link had closed")
+	}
+	select {
+	case g := <-got:
+		if !strings.Contains(g, "control link to hub-a closed") {
+			t.Fatalf("the peer saw %q, not the tie's close", g)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bulk link never closed")
+	}
+	if _, err := bl.RoundTrip(context.Background(), Request{Method: http.MethodGet, Path: "/v1/devices"}); !errors.Is(err, errLinkDown) {
+		t.Fatalf("a round trip on it: %v", err)
+	}
 }
 
 // A response body nobody reads holds up only its own exchange: its sender
