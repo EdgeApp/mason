@@ -6,10 +6,11 @@ import ssh2, { type Client as SshClient } from 'ssh2'
 import { createWebSocketStream, WebSocket } from 'ws'
 import { RelayRig } from '../../test/relayRig.js'
 import { certAuth, run } from '../../test/ssh2ProxyClient.js'
+import { sshKeyPair } from './onward.js'
 import { certKey } from './sshCert.js'
 import { isSshPath, serveSsh } from './websocket.js'
 
-const { Client, utils } = ssh2
+const { Client } = ssh2
 
 interface Rig {
   r: RelayRig
@@ -132,7 +133,7 @@ describe('The SSH WebSocket', function () {
     const { r, url } = await rig()
     const lease = r.key('manager', ['testMachines.lease'])
     const id = await r.machine(lease.actor)
-    const pair = utils.generateKeyPairSync('ed25519')
+    const pair = sshKeyPair()
     const issued = await r.ca.issue({
       actor: lease.actor,
       machine: id,

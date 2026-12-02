@@ -19,6 +19,7 @@ import { Recorded } from '../test/relayRig.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import ssh2 from 'ssh2'
 import { MASTER_SESSION_COOKIE } from './auth.js'
+import { sshKeyPair } from './relay/onward.js'
 import { parseCertificate } from './relay/sshCert.js'
 import { UNBACKED_CA } from './relay/sshCa.js'
 import {
@@ -703,7 +704,7 @@ describe('The test-machine routes', function () {
     const made = await api('POST', '/api/v2/test-machines', create)
     const id = asTestMachine(made.json).id
     await until(id, 'ready')
-    const pair = ssh2.utils.generateKeyPairSync('ed25519', { comment: 'me' })
+    const pair = sshKeyPair('me')
     const trade = async (
       machineId: string,
       key = keys.lease,

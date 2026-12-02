@@ -4,6 +4,7 @@ import ssh2 from 'ssh2'
 import { RelayRig } from '../../test/relayRig.js'
 import { BackupFailed } from '../backup.js'
 import { localOperator } from '../roles.js'
+import { sshKeyPair } from './onward.js'
 import { UNBACKED_CA, type IssuedCertificate } from './sshCa.js'
 import { parseCertificate, signedBy } from './sshCert.js'
 
@@ -99,7 +100,7 @@ describe('The SSH CA', () => {
   it('issues increasing serials, each recorded and audited, for an ed25519 key only', async () => {
     const r = rig()
     const lease = r.key('manager', ['testMachines.lease'])
-    const pair = ssh2.utils.generateKeyPairSync('ed25519')
+    const pair = sshKeyPair()
     const issue = async (hours: number): Promise<IssuedCertificate> =>
       await r.ca.issue({
         actor: lease.actor,

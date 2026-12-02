@@ -21,6 +21,7 @@ import {
 } from '../master/machines/providers.js'
 import { CloudSpend } from '../master/machines/spend.js'
 import { OnwardConnections } from '../master/relay/onward.js'
+import { sshKeyPair } from '../master/relay/onward.js'
 import type { RelayRecords, SessionRecord } from '../master/relay/records.js'
 import { SshRelay } from '../master/relay/relay.js'
 import {
@@ -252,7 +253,7 @@ export class RelayRig {
     actor: Actor,
     machine: string,
   ): Promise<{ privateKey: string; publicKey: string; certificate: string }> {
-    const pair = utils.generateKeyPairSync('ed25519')
+    const pair = sshKeyPair()
     const issued = await this.ca.issue({
       actor,
       machine,

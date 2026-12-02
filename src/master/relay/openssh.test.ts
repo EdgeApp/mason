@@ -14,11 +14,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { after, before, describe, it } from 'mocha'
-import ssh2 from 'ssh2'
+import { sshKeyPair } from './onward.js'
 import { RelayRig } from '../../test/relayRig.js'
 import { connectThroughMason, main, run } from '../../test/ssh2ProxyClient.js'
-
-const { utils } = ssh2
 
 /** Runs an OpenSSH tool: its exit status and output. */
 async function tool(
@@ -56,7 +54,7 @@ describe('OpenSSH through the relay', function () {
   before(async () => {
     const lease = r.key('manager', ['testMachines.lease'])
     id = await r.machine(lease.actor)
-    const pair = utils.generateKeyPairSync('ed25519', { comment: 'openssh' })
+    const pair = sshKeyPair('openssh')
     const issued = await r.ca.issue({
       actor: lease.actor,
       machine: id,

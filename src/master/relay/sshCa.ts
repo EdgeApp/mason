@@ -8,6 +8,7 @@ import {
   type SettingsArea,
   type SettingValue,
 } from '../settings.js'
+import { sshKeyPair } from './onward.js'
 import {
   certificateLine,
   ed25519Bytes,
@@ -113,12 +114,8 @@ export class SshCa {
   private async make(): Promise<SshCaSetting> {
     const { database, backups } = this.options
     const fresh = (): SshCaSetting => {
-      const ca = utils.generateKeyPairSync('ed25519', {
-        comment: 'mason ssh ca',
-      })
-      const host = utils.generateKeyPairSync('ed25519', {
-        comment: 'mason relay',
-      })
+      const ca = sshKeyPair('mason ssh ca')
+      const host = sshKeyPair('mason relay')
       return {
         publicKey: ca.public,
         privateKey: ca.private,

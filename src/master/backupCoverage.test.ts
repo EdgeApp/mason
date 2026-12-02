@@ -29,8 +29,8 @@ import {
 } from './backup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
+import { sshKeyPair } from './relay/onward.js'
 import { localOperator } from './roles.js'
-import ssh2 from 'ssh2'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -1182,7 +1182,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       )
       assert.equal(live().length, 0, 'an hourly-state row scheduled a backup')
       const pushes = commits()
-      const pair = ssh2.utils.generateKeyPairSync('ed25519')
+      const pair = sshKeyPair()
       const issued = await master.sshCa.issue({
         actor: localOperator,
         machine: 'tm-bbbbbbbbbb',

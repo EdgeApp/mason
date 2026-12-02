@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'mocha'
 import ssh2 from 'ssh2'
+import { sshKeyPair } from './onward.js'
 import {
   CERT_ALGO,
   certificateBlob,
@@ -27,8 +28,8 @@ const dir = mkdtempSync(
 )
 after(() => rmSync(dir, { recursive: true, force: true }))
 
-const ca = utils.generateKeyPairSync('ed25519', { comment: 'ca' })
-const user = utils.generateKeyPairSync('ed25519', { comment: 'user' })
+const ca = sshKeyPair('ca')
+const user = sshKeyPair('user')
 const now = Date.UTC(2026, 11, 2, 12)
 
 const make = (
@@ -137,7 +138,7 @@ describe('SSH certificates', () => {
     const flipped = Buffer.from(good)
     flipped.writeUInt8(flipped.readUInt8(60) ^ 1, 60)
     assert.equal(problem(flipped), 'not signed by the CA')
-    const other = utils.generateKeyPairSync('ed25519')
+    const other = sshKeyPair()
     assert.equal(
       problem(make({ caPrivateKey: other.private })),
       'not signed by the CA',
@@ -215,7 +216,7 @@ describe('SSH certificates', () => {
     assert.ok(
       signatureMatches(parseCertificate(line), Buffer.from('x'), signature),
     )
-    const other = utils.generateKeyPairSync('ed25519')
+    const other = sshKeyPair()
     assert.throws(() => certKey(other.private, line), /not for this key/)
     const ecdsa = utils.generateKeyPairSync('ecdsa', { bits: 256 })
     assert.throws(() => certKey(ecdsa.private, line), /not an ed25519 key/)
