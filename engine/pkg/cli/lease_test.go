@@ -563,6 +563,8 @@ func TestTargetNode_SelectorHub(t *testing.T) {
 	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
 	e := newMeshEntry(t)
 	app := NewApp(meshBrand(e))
+	// NewApp sets the process's brand: put maestro-d's back for the tests after.
+	t.Cleanup(func() { NewApp(MaestroD) })
 	for _, c := range []struct {
 		args []string
 		path string
@@ -623,6 +625,8 @@ func TestTargetNode_UnknownNode(t *testing.T) {
 	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
 	e := newMeshEntry(t)
 	app := NewApp(meshBrand(e))
+	// NewApp sets the process's brand: put maestro-d's back for the tests after.
+	t.Cleanup(func() { NewApp(MaestroD) })
 	for _, args := range [][]string{{"devices", "--target", "scratch/nowhere"}, {"devices", "--target", "scratch/nowhere", "--json"}} {
 		e.reset()
 		out, errOut, code := runApp(t, app, args...)
