@@ -125,7 +125,13 @@ async function body(req: IncomingMessage): Promise<Buffer> {
 export class FakeAppleConnect {
   server!: Server
   origin = ''
-  readonly calls: Array<{ method: string; path: string; body?: Doc }> = []
+  /** Each request, with the team whose key signed it once that is known. */
+  readonly calls: Array<{
+    method: string
+    path: string
+    body?: Doc
+    team?: string
+  }> = []
   readonly certificates = new Map<string, Doc>()
   readonly bundleIds = new Map<string, Doc>()
   readonly capabilities = new Map<string, string[]>()
@@ -138,6 +144,8 @@ export class FakeAppleConnect {
   /** The Apple ID session's cookie the developer site takes; undefined: none. */
   portalCookie: string | undefined = 'myacinfo=fake-session'
   readonly devices: Doc[] = []
+  /** The team each registered device belongs to: Apple lists a team's own. One a test adds by hand is every team's. */
+  readonly deviceTeams = new Map<string, string>()
   /** The class Apple gives a registered UDID, when not an iPhone. */
   readonly deviceClasses = new Map<string, string>()
   readonly profiles = new Map<string, Doc>()
@@ -152,6 +160,8 @@ export class FakeAppleConnect {
   throttle = 0
   /** Answers device registrations with 500 this many times. */
   failDevices = 0
+  /** Teams whose every API request answers 403, as when an agreement is missing or has expired. */
+  readonly unsignedAgreements = new Set<string>()
   /** Status reads (a build, a notary submission) that answer 503 first, as during an Apple outage. */
   failStatus = 0
   /** Apple's reason for rejecting the next upload, as when the app has no icon. */
@@ -389,15 +399,17 @@ export class FakeAppleConnect {
     }
     const json =
       raw.length === 0 ? undefined : (JSON.parse(raw.toString()) as Doc)
-    this.calls.push({
+    const call: (typeof this.calls)[number] = {
       method,
       path: p + url.search,
       ...(json == null ? {} : { body: json }),
-    })
+    }
+    this.calls.push(call)
     // The developer site's own API, with the Apple ID session's cookie.
     const portalBundle = /^\/services-account\/v1\/bundleIds\/([^/]+)$/.exec(p)
     if (portalBundle != null) return this.portal(req, portalBundle[1]!, json)
     const team = this.authorized(req)
+    if (team != null) call.team = team
     if (team == null)
       return {
         status: 401,
@@ -407,6 +419,21 @@ export class FakeAppleConnect {
               status: '401',
               code: 'NOT_AUTHORIZED',
               title: 'Authentication credentials are missing or invalid.',
+            },
+          ],
+        },
+      }
+    if (this.unsignedAgreements.has(team))
+      return {
+        status: 403,
+        json: {
+          errors: [
+            {
+              status: '403',
+              code: 'FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED',
+              title: 'A required agreement is missing or has expired.',
+              detail:
+                'This request requires an in-effect agreement that has not been signed or has expired.',
             },
           ],
         },
@@ -571,6 +598,7 @@ export class FakeAppleConnect {
         },
       }
       this.devices.push(item)
+      this.deviceTeams.set(item.id, team)
       return { status: 201, json: { data: item } }
     }
     if (p === '/v1/devices') {
@@ -584,6 +612,7 @@ export class FakeAppleConnect {
           url,
           this.devices.filter(
             (device) =>
+              (this.deviceTeams.get(device.id) ?? team) === team &&
               wanted('status', device.attributes.status) &&
               wanted('platform', device.attributes.platform) &&
               wanted('udid', device.attributes.udid),

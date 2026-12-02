@@ -802,18 +802,20 @@ export class Scheduler {
     const worker = this.pick(undefined, id)
     if (worker == null) {
       // With no node for setup connected, only a cloud machine can run it.
-      const connected = this.options.registry
+      const labelled = this.options.registry
         .list()
-        .some(
+        .filter(
           (node) =>
             node.role === 'worker' &&
             node.connected &&
             node.labels.includes(SETUP_LABEL),
         )
-      const reason = connected
+      const reason = labelled.some((node) => node.slots > 0)
         ? undefined
         : (this.options.cloud?.setupDemand?.() ??
-          `No connected node is labelled ${SETUP_LABEL}, and no cloud pool's machines are: label a node or pool ${SETUP_LABEL} to run setup`)
+          (labelled.length > 0
+            ? `Every connected node labelled ${SETUP_LABEL} is disabled (0 slots): give one a slot to run setup`
+            : `No connected node is labelled ${SETUP_LABEL}, and no cloud pool's machines are: label a node or pool ${SETUP_LABEL} to run setup`))
       if (reason != null && this.stage(id, SETUP)?.reason !== reason) {
         this.db
           .prepare(
@@ -1730,6 +1732,8 @@ export class Scheduler {
     node: NodeRecord,
     inventory: FullInventory,
   ): boolean {
+    // A worker with no slots is disabled: it matches no stage.
+    if (node.slots === 0) return false
     const choices = alternatives(stage.on)
     return (
       choices.length === 0 ||

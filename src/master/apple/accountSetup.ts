@@ -404,6 +404,8 @@ export interface AppleSetupOptions {
   now?: () => number
   /** Each read of the Apple ID's teams, whoever made it. */
   onTeams?: (teams: SetupTeam[]) => void
+  /** Teams disconnected from this master: nothing is made at Apple for them. */
+  disconnected?: () => string[]
 }
 
 /** A team of the Apple ID, as setup offers it. */
@@ -502,6 +504,10 @@ export class AppleSetup {
           : teamId == null
             ? 'Choose the team to set up'
             : `This Apple ID is not in team ${teamId}`,
+      )
+    if (this.options.disconnected?.().includes(team.id) === true)
+      throw new AppleWebError(
+        `${team.name} is disconnected from this master: connect it in Settings → Apple before setting it up`,
       )
     try {
       return await this.setupTeam(web, team)

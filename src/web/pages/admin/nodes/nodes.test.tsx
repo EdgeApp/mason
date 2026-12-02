@@ -103,6 +103,11 @@ describe('Nodes', () => {
       'worker · macos-arm64 · 1 slot',
     )
     assert.equal(
+      nodeSummary(workerNode({ slots: 0, labels: ['setup'] })),
+      'worker · macos-arm64 · disabled · setup',
+      'a worker with no slots is disabled',
+    )
+    assert.equal(
       nodeTools({
         a: ['1'],
         b: '2',
@@ -387,6 +392,81 @@ describe('Edit a node', () => {
     assert.ok(
       app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length >= 2,
     )
+  })
+
+  it('removes a node from its sheet after a confirm, Remove on the left of Cancel and Save, and keeps a refusal', async () => {
+    const key = `DELETE /api/v2/nodes/${encodeURIComponent('mldsa65:bern')}`
+    const remove = held()
+    const app = openNodes({ [key]: remove.reply })
+    await screen.findByRole('article', { name: 'bern' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit bern' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+    const foot = sheet.querySelector('.m-formsheet__foot')!
+    assert.deepEqual(
+      [...foot.querySelectorAll('button')].map((button) => text(button)),
+      ['Remove', 'Cancel', 'Save'],
+    )
+    const button = within(sheet).getByRole('button', { name: 'Remove' })
+    assert.match(button.className, /m-btn--danger/)
+    assert.match(button.className, /m-formsheet__lead/)
+    // Cancelled, nothing is sent.
+    fireEvent.click(button)
+    let confirm = await screen.findByRole('alertdialog', {
+      name: 'Remove the node bern?',
+    })
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }))
+    await until(
+      () => screen.queryByRole('alertdialog') == null,
+      'the confirm closed',
+    )
+    assert.equal(remove.body(), undefined)
+    // A refusal stays in the sheet.
+    fireEvent.click(button)
+    confirm = await screen.findByRole('alertdialog', {
+      name: 'Remove the node bern?',
+    })
+    fireEvent.click(
+      within(confirm).getByRole('button', { name: 'Remove node' }),
+    )
+    await until(() => app.node.requests.includes(key), 'the request')
+    remove.answer(403, { error: 'Not allowed' })
+    await within(sheet).findByText('Not allowed')
+    // Confirmed, the node is removed and the list read again.
+    const reads = (): number =>
+      app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length
+    const before = reads()
+    fireEvent.click(button)
+    confirm = await screen.findByRole('alertdialog', {
+      name: 'Remove the node bern?',
+    })
+    fireEvent.click(
+      within(confirm).getByRole('button', { name: 'Remove node' }),
+    )
+    await until(
+      () => app.node.requests.filter((r) => r === key).length === 2,
+      'the second request',
+    )
+    remove.answer(200, null)
+    await screen.findByText('bern removed')
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    await until(() => reads() > before, 'the nodes read again')
+  })
+
+  it('offers no Remove for a node something else removes: a pool’s machine, a cloud node or the master’s worker', async () => {
+    for (const managedBy of ['pool', 'cloud', 'master'] as const) {
+      openNodes({ [PATHS.nodes]: [workerNode({ managedBy })] })
+      await screen.findByRole('article', { name: 'bern' })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit bern' }))
+      const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+      assert.deepEqual(
+        [...sheet.querySelectorAll('.m-formsheet__foot button')].map((button) =>
+          text(button),
+        ),
+        ['Cancel', 'Save'],
+        managedBy,
+      )
+      cleanup()
+    }
   })
 
   it('edits only a host’s name, and keeps a refusal in the sheet', async () => {

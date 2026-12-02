@@ -19,7 +19,8 @@ import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { backupArea, Backups, type BackupSetting } from './backup.js'
-import { NodeRegistry } from './nodes.js'
+import { IN_PROCESS, NodeRegistry } from './nodes.js'
+import type { NodeManager } from '../shared/api/admin.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
 import { clearSetting, Settings, type SettingValue } from './settings.js'
@@ -64,6 +65,7 @@ import { RuntimeStore } from './runtimes.js'
 import {
   cloudArea,
   Pools,
+  providerLabel,
   type CloudSetting,
   type PoolAnswer,
   type PoolsOptions,
@@ -468,6 +470,7 @@ export class Master {
       if (
         team != null &&
         this.storedAppleTeams()[team] == null &&
+        !this.appleSigning.disconnected().includes(team) &&
         (this.appleListedTeams == null || listed?.connect === true) &&
         this.appleSigning.setupFailures()[team] == null &&
         !this.appleTeamsSettingUp.has(team) &&
@@ -758,6 +761,7 @@ export class Master {
             )
           : undefined,
       signedOut: (): string | undefined => this.apple.status().notice,
+      disconnected: (): string[] => this.appleSigning.disconnected(),
       teamKey: (team): { keyId: string } | undefined =>
         this.storedAppleTeams()[team],
       saveTeamKey: async (team, key): Promise<void> => {
@@ -858,6 +862,7 @@ export class Master {
       (fingerprint) => this.scheduler.busy(fingerprint),
       Date.now,
       (fingerprint) => this.pools.owns(fingerprint),
+      async (version) => await this.fetchRelease(`v${version}`),
     )
     this.registry.on('retyped', (fingerprint: string) => {
       this.nodeStates.reconcile(fingerprint)
@@ -930,10 +935,16 @@ export class Master {
   /** Runs the Apple setup of the matching app IDs in the background; stop() waits for it. */
   setupApple(which: (app: ProjectApp) => boolean): void {
     if (this.stopped) return
+    const disconnected = this.appleSigning.disconnected()
     for (const app of this.projects
       .list()
       .flatMap((project) => project.apps)
-      .filter((entry) => entry.apple != null && which(entry))) {
+      .filter(
+        (entry) =>
+          entry.apple != null &&
+          !disconnected.includes(entry.apple.team) &&
+          which(entry),
+      )) {
       // One setup per app ID at a time: a second waits, then finds what the
       // first made, so Apple never gets the same profile twice.
       const previous = this.appleQueue.get(app.bundleId) ?? Promise.resolve()
@@ -977,10 +988,14 @@ export class Master {
       else this.appleTeamsSettingUp.delete(team)
     }
     count(1)
+    const stored = this.storedAppleTeams()
     try {
       const result = await run
       this.database.audit(actor, 'apple.setup', result.team.id)
       this.appleSigning.setupSucceeded(result.team.id)
+      // A team set up for the first time gets the devices registered before it.
+      if (stored[result.team.id] == null)
+        void this.provisioning.join(result.team.id)
       return result
     } catch (error) {
       // A session that ended says so itself: sign in again.
@@ -995,6 +1010,45 @@ export class Master {
   /** The teams being set up now. */
   appleTeamsInSetup(): string[] {
     return [...this.appleTeamsSettingUp.keys()]
+  }
+
+  /**
+   * Connects an Apple team to this master or disconnects it
+   * (`POST /api/v2/apple/teams/:team/connection`). A disconnected team's
+   * key, if stored, is kept but not used: no device is registered with it,
+   * nothing is made at Apple for it, and its app IDs do not sign. Connected
+   * again, it is set up as a team this master uses, and the registered
+   * devices of its apps' classes are registered with it.
+   */
+  async setAppleTeamConnected(
+    actor: Actor,
+    team: string,
+    connected: boolean,
+  ): Promise<{ team: string; connected: boolean }> {
+    allow(actor, 'apple.change')
+    const others = this.appleSigning
+      .disconnected()
+      .filter((entry) => entry !== team)
+    await this.settings.set(actor, 'apple', {
+      disconnected: connected ? others : [...others, team],
+    })
+    this.database.audit(
+      actor,
+      connected ? 'apple.connect' : 'apple.disconnect',
+      team,
+    )
+    this.noteMissingAppleTeams()
+    if (connected && this.apple.ready()) {
+      if (this.storedAppleTeams()[team] == null) this.setupNewAppleTeam(team)
+      else
+        this.setupApple(
+          (app) =>
+            app.apple?.team === team && this.appleSigning.incomplete(app),
+        )
+    }
+    if (connected && this.storedAppleTeams()[team] != null)
+      void this.provisioning.join(team)
+    return { team, connected }
   }
 
   /**
@@ -1026,11 +1080,13 @@ export class Master {
       const assigned = new Set(this.appleTeamApps().keys())
       // The only team paired with its App Store Connect provider, and those this master uses.
       const listed = teams.filter((team) => team.paired)
+      const disconnected = this.appleSigning.disconnected()
       const chosen = teams.filter(
         (team) =>
-          (listed.length === 1 && listed[0]!.id === team.id) ||
-          stored[team.id] != null ||
-          assigned.has(team.id),
+          !disconnected.includes(team.id) &&
+          ((listed.length === 1 && listed[0]!.id === team.id) ||
+            stored[team.id] != null ||
+            assigned.has(team.id)),
       )
       const failed = this.appleSigning.setupFailures()
       for (const team of chosen) {
@@ -1101,6 +1157,24 @@ export class Master {
     this.appleSetups.add(run)
   }
 
+  /**
+   * Downloads a GitHub release of Mason into the store, every platform
+   * (`mason releases fetch`, and a worker the store has no tarball for),
+   * with the GitHub token when one is set.
+   */
+  async fetchRelease(tag: string): Promise<string> {
+    const connection = this.settings.value('github') as
+      | { kind?: string; token?: string }
+      | undefined
+    return await this.releases.fetch(
+      tag,
+      connection?.kind === 'token'
+        ? connection.token
+        : (process.env.GITHUB_TOKEN ?? undefined),
+      this.options.scratch ?? '/tmp',
+    )
+  }
+
   /** The teams whose App Store Connect key is stored, by team ID. */
   storedAppleTeams(): Record<string, { keyId: string; name?: string }> {
     return (
@@ -1137,8 +1211,9 @@ export class Master {
     const before = this.appleSigning.missingTeams()
     let appleId: string | undefined | null = null
     const missing: Record<string, { name: string; error: string }> = {}
+    const disconnected = this.appleSigning.disconnected()
     for (const [team, apps] of this.appleTeamApps()) {
-      if (stored[team] != null) continue
+      if (stored[team] != null || disconnected.includes(team)) continue
       if (listed == null ? !before.includes(team) : listed.includes(team))
         continue
       // The session is read only when a team is missing.
@@ -1292,6 +1367,30 @@ export class Master {
     return status
   }
 
+  /**
+   * A node's name as a run shows it: a cloud machine's, named by its
+   * provider, carries the provider too (`NoMac: <session>`, `DO: <droplet>`).
+   */
+  nodeLabel(fingerprint: string): string | undefined {
+    const node = this.registry.get(fingerprint)
+    if (node == null) return undefined
+    const provider = node.host.startsWith('nomac:')
+      ? 'nomac'
+      : (this.pools.providerOf(fingerprint) ??
+        this.cloudHosts.providerOf(fingerprint))
+    return providerLabel(node.name, provider)
+  }
+
+  /** Who removes a node, when not a person: see `NodeView.managedBy`. */
+  nodeManager(fingerprint: string): NodeManager | undefined {
+    const node = this.registry.get(fingerprint)
+    if (node == null) return undefined
+    if (node.host === IN_PROCESS) return 'master'
+    if (this.pools.owns(fingerprint)) return 'pool'
+    if (this.cloudHosts.providerOf(fingerprint) != null) return 'cloud'
+    return undefined
+  }
+
   /** A node's last inventory summary and update state, for the nodes API. */
   nodeDetails(fingerprint: string): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
@@ -1303,8 +1402,10 @@ export class Master {
       ),
       ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
     ]
+    const managedBy = this.nodeManager(fingerprint)
     return {
       checklist,
+      ...(managedBy == null ? {} : { managedBy }),
       ...this.nodeStates.details(fingerprint),
       ...(inventory == null
         ? {}
@@ -1460,18 +1561,8 @@ export class Master {
         void this.updates.tick()
         return added
       },
-      'releases.fetch': async (args): Promise<string> => {
-        const connection = this.settings.value('github') as
-          | { kind?: string; token?: string }
-          | undefined
-        return await this.releases.fetch(
-          String(args.tag ?? ''),
-          connection?.kind === 'token'
-            ? connection.token
-            : (process.env.GITHUB_TOKEN ?? undefined),
-          this.options.scratch ?? '/tmp',
-        )
-      },
+      'releases.fetch': async (args): Promise<string> =>
+        await this.fetchRelease(String(args.tag ?? '')),
       'releases.current': (args): { current: string | null } => {
         if (typeof args.version === 'string') {
           this.releases.setCurrent(args.version)

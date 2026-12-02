@@ -1101,12 +1101,12 @@ for a key with no scheme, a missing branch, or a `last` in another format.
 
 Workers and the host paired with the master.
 
-| Method and path                     | What it does                                                                                                                                                                                    | Permission                                 |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                               |
-| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change` |
-| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                             |
-| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change` |
+| Method and path                     | What it does                                                                                                                                                                                                                                                                     | Permission                                 |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`), and `managedBy` for a node something else removes (`master`, `pool` or `cloud`). | `nodes.read`                               |
+| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                                                                                                                | `nodes.change`; a host also `hosts.change` |
+| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                                                                                                      | `nodes.change`                             |
+| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                                                                                                  | `nodes.change`; a host also `hosts.change` |
 
 A node:
 
@@ -1161,7 +1161,7 @@ the key.
 | `name`           | 1–128 characters, not all spaces, without control characters                                                                         |
 | `type`           | up to 64 letters, digits, dots, dashes and underscores, or `""` for none                                                             |
 | `labels`         | a list of up to 20 labels like a type, repeats dropped; it replaces the node's labels, so a node that runs setup keeps `setup` in it |
-| `slots`          | 1–64 stages at a time                                                                                                                |
+| `slots`          | 0–64 stages at a time; 0 disables a worker: it stays paired and linked but is given no setup or stage                                |
 | `workspaceRoots` | absolute paths for custom workspace paths                                                                                            |
 
 A field left out is kept. Every field is checked before any is written, and
@@ -1172,7 +1172,9 @@ new type and labels. 404 for an unknown node. The Nodes page edits the same
 fields, and `mason nodes set` on the master's computer does too.
 
 **`DELETE /api/v2/nodes/:fingerprint`** answers `null`; 404 for an unknown
-node.
+node; 409 for one with `managedBy`: the master's own worker, a cloud pool's
+machine (its pool removes it when it retires it) or a cloud node (removed
+under Cloud).
 
 ## 9. Cloud accounts, pools, hosts and nodes
 
@@ -1568,19 +1570,20 @@ signing certificates and provisioning profiles. All routes need
 `apple.change`. The password is write-only and the session never leaves the
 master.
 
-| Method and path                         | What it does                                                                                                                                                                                                                                                                           |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v2/apple/signing`             | What Settings shows: the Apple ID (`signedIn`, `needsCode`, `appleId`, `notice`), its teams with each configured team's key and current distribution certificate (`setup`), why a team's last setup failed (`failures`) and the teams being set up now (`settingUp`). `settings.read`. |
-| `GET /api/v2/apple/session`             | The Apple ID session's state.                                                                                                                                                                                                                                                          |
-| `POST /api/v2/apple/session`            | Signs the Apple ID in; Apple usually asks for a code next.                                                                                                                                                                                                                             |
-| `POST /api/v2/apple/session/code`       | Sends Apple's two-factor code.                                                                                                                                                                                                                                                         |
-| `POST /api/v2/apple/session/resend`     | Asks Apple for a new two-factor code: signs the stored Apple ID in again with its stored password.                                                                                                                                                                                     |
-| `GET /api/v2/apple/setup`               | The teams the signed-in Apple ID belongs to.                                                                                                                                                                                                                                           |
-| `POST /api/v2/apple/setup`              | Checks a team's signing again: its App Store Connect key and distribution certificate.                                                                                                                                                                                                 |
-| `GET /api/v2/apple/certificates`        | The signing certificates, without private keys.                                                                                                                                                                                                                                        |
-| `POST /api/v2/apple/certificates`       | Imports or creates a certificate. 201.                                                                                                                                                                                                                                                 |
-| `DELETE /api/v2/apple/certificates/:id` | Removes a certificate.                                                                                                                                                                                                                                                                 |
-| `GET /api/v2/apple/profiles`            | The provisioning profiles: `{ team, bundleId, distribution, platform, name, uuid, expiresAt }` each, `platform` being `ios`, `macos` or `tvos`.                                                                                                                                        |
+| Method and path                             | What it does                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v2/apple/signing`                 | What Settings shows: the Apple ID (`signedIn`, `needsCode`, `appleId`, `notice`), its teams with each configured team's key and current distribution certificate (`setup`), why a team's last setup failed (`failures`), the teams being set up now (`settingUp`) and the teams disconnected from this master (`disconnected`, and `disconnectedLabels`: each one's name and ID, signed in or not). `settings.read`. |
+| `GET /api/v2/apple/session`                 | The Apple ID session's state.                                                                                                                                                                                                                                                                                                                                                                                        |
+| `POST /api/v2/apple/session`                | Signs the Apple ID in; Apple usually asks for a code next.                                                                                                                                                                                                                                                                                                                                                           |
+| `POST /api/v2/apple/session/code`           | Sends Apple's two-factor code.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `POST /api/v2/apple/session/resend`         | Asks Apple for a new two-factor code: signs the stored Apple ID in again with its stored password.                                                                                                                                                                                                                                                                                                                   |
+| `GET /api/v2/apple/setup`                   | The teams the signed-in Apple ID belongs to.                                                                                                                                                                                                                                                                                                                                                                         |
+| `POST /api/v2/apple/setup`                  | Checks a team's signing again: its App Store Connect key and distribution certificate.                                                                                                                                                                                                                                                                                                                               |
+| `POST /api/v2/apple/teams/:team/connection` | Takes `{ "connected": false }` to disconnect a team from this master, or `true` to connect it again, and answers `{ team, connected }`. A disconnected team signs nothing and gets no device, and nothing is made at Apple for it; its stored key stays. Connected again, the registered devices of its apps go to it. Needs no Apple ID session.                                                                    |
+| `GET /api/v2/apple/certificates`            | The signing certificates, without private keys.                                                                                                                                                                                                                                                                                                                                                                      |
+| `POST /api/v2/apple/certificates`           | Imports or creates a certificate. 201.                                                                                                                                                                                                                                                                                                                                                                               |
+| `DELETE /api/v2/apple/certificates/:id`     | Removes a certificate.                                                                                                                                                                                                                                                                                                                                                                                               |
+| `GET /api/v2/apple/profiles`                | The provisioning profiles: `{ team, bundleId, distribution, platform, name, uuid, expiresAt }` each, `platform` being `ios`, `macos` or `tvos`.                                                                                                                                                                                                                                                                      |
 
 - The session routes answer the state:
   `{ "appleId", "state", "since", "notice", "codeVia", "error" }`, `state`
@@ -1833,8 +1836,10 @@ app IDs, success rate over the last finished runs, finished runs, storage
 bytes), counts per platform, the filter, each project's card (repository,
 webhook, latest commit, latest runs, and each app ID's latest build per
 branch, push branches first, with how many branches have one), the queue,
-the latest builds and, on the master only, `nodes`: its workers, each
-`idle`, `busy` or `offline`.
+the latest builds, each with the `run` that published it while that run is
+kept, and, on the master only, `nodes`: its workers, each `idle`, `busy` or
+`offline`, a busy one with the `run` it is working on. A cloud machine's
+name carries its provider: `NoMac: <session>` or `DO: <droplet>`.
 
 **`GET /api/v2/queue`** answers the queue panel's entries, as the `/live`
 `queue` event carries them.
@@ -1910,7 +1915,8 @@ export const detail: ArtifactRunDetail = {
 
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
 times, commit, description, reason, project), its stages (each with the
-node it ran on, by name) and saved artifacts (each with the `url` it
+node it ran on, by name; a cloud machine's as `NoMac: <session>` or
+`DO: <droplet>`) and saved artifacts (each with the `url` it
 downloads from: the host's origin), and the parts `include` names,
 comma-separated:
 

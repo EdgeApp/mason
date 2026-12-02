@@ -36,8 +36,9 @@ const asBase = (value: unknown, name: string): string => {
 }
 
 /**
- * The `apple` settings area: the Apple ID for Xcode downloads (M9), and per
- * team the App Store Connect key — its private key write-only — and, only
+ * The `apple` settings area: the Apple ID for Xcode downloads (M9), per
+ * team the App Store Connect key — its private key write-only — the teams
+ * disconnected from this master, and, only
  * when the master runs with `--test-endpoints`, the base URLs of a fake
  * Apple.
  */
@@ -48,6 +49,7 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
       const stored = (previous ?? {}) as {
         appleId?: string
         teams?: Record<string, ConnectKey & { name?: string }>
+        disconnected?: string[]
         endpoints?: SettingValue
       }
       const out: SettingValue = {}
@@ -85,6 +87,22 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
         out.teams = teams
       } else if (value.teams === undefined && stored.teams != null)
         out.teams = stored.teams
+      // Teams Mason leaves alone: no device registration, nothing made at Apple.
+      const disconnected =
+        value.disconnected === undefined
+          ? stored.disconnected
+          : value.disconnected
+      if (disconnected != null) {
+        if (
+          !Array.isArray(disconnected) ||
+          disconnected.some(
+            (team) => typeof team !== 'string' || !/^[A-Z0-9]{10}$/.test(team),
+          )
+        )
+          throw new Error('disconnected lists Apple team IDs')
+        const teams = [...new Set(disconnected as string[])].sort()
+        if (teams.length > 0) out.disconnected = teams
+      }
       if (value.endpoints === undefined && stored.endpoints != null)
         out.endpoints = stored.endpoints
       if (value.endpoints != null) {
@@ -211,7 +229,27 @@ export class AppleService {
     return Object.keys((this.options.setting()?.teams ?? {}) as object).sort()
   }
 
+  /**
+   * Teams disconnected from this master: their key, if stored, is not used,
+   * so no device is registered with them and nothing is made at Apple.
+   */
+  disconnected(): string[] {
+    return (this.options.setting()?.disconnected as string[] | undefined) ?? []
+  }
+
+  /** A team as people know it: its name and ID, or the ID alone. */
+  teamLabel(team: string): string {
+    const name = (
+      this.options.setting()?.teams as
+        | Record<string, { name?: string }>
+        | undefined
+    )?.[team]?.name
+    return name == null ? team : `${name} (${team})`
+  }
+
+  /** The team's App Store Connect client: none without a stored key, or for a disconnected team. */
   connect(team: string): AppStoreConnect | undefined {
+    if (this.disconnected().includes(team)) return undefined
     const key = (
       this.options.setting()?.teams as Record<string, ConnectKey> | undefined
     )?.[team]
@@ -253,6 +291,10 @@ export class AppleService {
         `The app ID ${appId} has no Apple team configured on the master`,
       )
     const team = app.apple.team
+    if (this.disconnected().includes(team))
+      throw new Error(
+        `${this.teamLabel(team)} is disconnected from this master: connect it in Settings → Apple to sign ${appId}`,
+      )
     const bundleIds = options.bundleIds ?? app.apple.bundleIds
     const unknown = bundleIds.filter((id) => !app.apple!.bundleIds.includes(id))
     if (unknown.length !== 0)

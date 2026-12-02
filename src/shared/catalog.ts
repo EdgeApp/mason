@@ -89,6 +89,28 @@ export const devicesPending = (
       (d.status === 'registered' && d.message === ''),
   )
 
+/** How a registered device's note begins when an Apple team refused it, naming the team. */
+export const TEAM_REFUSED_NOTE = 'Not registered with '
+
+/**
+ * Whether preparing a device again can help: Apple refused it in every team,
+ * or it is registered and its note names a team that refused it.
+ */
+export const deviceRetryable = (
+  device: Pick<DeviceInfo, 'status' | 'message'>,
+): boolean =>
+  device.status === 'error' ||
+  (device.status === 'registered' &&
+    device.message.startsWith(TEAM_REFUSED_NOTE))
+
+/** `deviceRetryable` as a condition on the `devices` table, with its parameters. */
+export const DEVICE_RETRYABLE_SQL =
+  "(status='error' OR (status='registered' AND substr(message,1,?)=?))"
+export const DEVICE_RETRYABLE_PARAMS = [
+  TEAM_REFUSED_NOTE.length,
+  TEAM_REFUSED_NOTE,
+] as const
+
 /**
  * A branch's key in catalog addresses: its UTF-8 bytes in base64url, as the
  * server's `branchKey` makes it, in any JavaScript runtime.

@@ -16,7 +16,7 @@ import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import { quietMac } from '../../test/fakeMac.js'
 import { ProviderError } from './digitalocean.js'
-import { refusalBackoff } from './pools.js'
+import { providerLabel, refusalBackoff } from './pools.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -325,6 +325,21 @@ export async function work(ctx: Stage) {
     )
     const machine = machines()[0]
     assert.equal(machine.state, 'ready')
+    // A run names the droplet by its provider too; a node of no pool keeps its name.
+    const registry = c.master.master!.registry
+    assert.equal(
+      c.master.master!.nodeLabel(machine.fingerprint),
+      `DO: ${registry.get(machine.fingerprint)!.name}`,
+    )
+    const other = registry
+      .list()
+      .find((node) => node.fingerprint !== machine.fingerprint)
+    if (other != null)
+      assert.equal(c.master.master!.nodeLabel(other.fingerprint), other.name)
+    assert.equal(c.master.master!.nodeLabel('mldsa65:none'), undefined)
+    assert.equal(providerLabel('i-0abc', 'aws'), 'AWS: i-0abc')
+    assert.equal(providerLabel('box', 'elsewhere'), 'box')
+    assert.equal(providerLabel('box'), 'box')
     const stored = c.master
       .master!.database.db.prepare(
         'SELECT certificate_hash FROM nodes WHERE fingerprint=?',
@@ -518,6 +533,50 @@ export async function work(ctx: Stage) {
     assert.equal((await finish(id)).status, 'succeeded')
     offset += 6 * MINUTE
     await wait(() => machines().length === 0, 15_000, 'retired')
+  })
+
+  it('U11.4 a pool machine is not removed from the Nodes page, and one whose node was removed anyway is still destroyed when retired', async () => {
+    const id = await run()
+    await wait(() => machines()[0]?.state === 'ready', 30_000, 'a machine')
+    assert.equal((await finish(id)).status, 'succeeded')
+    const machine = machines()[0]
+    const listed = (await c.api('GET', '/api/v2/nodes')).json.find(
+      (node: Json) => node.fingerprint === machine.fingerprint,
+    )
+    assert.equal(listed.managedBy, 'pool')
+    const refused = await c.api(
+      'DELETE',
+      `/api/v2/nodes/${encodeURIComponent(machine.fingerprint)}`,
+    )
+    assert.equal(refused.status, 409, refused.text)
+    assert.match(refused.json.error, /removed by its pool when it retires it/)
+    assert.notEqual(
+      c.master.master!.registry.get(machine.fingerprint),
+      undefined,
+    )
+    // Nor is the master's own worker.
+    const own = c.master
+      .master!.registry.list()
+      .find((node) => node.host === IN_PROCESS)!
+    assert.equal(
+      (await c.api('GET', '/api/v2/nodes')).json.find(
+        (node: Json) => node.fingerprint === own.fingerprint,
+      ).managedBy,
+      'master',
+    )
+    const kept = await c.api(
+      'DELETE',
+      `/api/v2/nodes/${encodeURIComponent(own.fingerprint)}`,
+    )
+    assert.equal(kept.status, 409, kept.text)
+    assert.match(kept.json.error, /master’s own worker/)
+    // Removed by the control socket (mason nodes remove), the pool still retires it.
+    c.master.master!.registry.remove(machine.fingerprint)
+    const deleted = cloud.deleted.length
+    offset += 6 * MINUTE
+    await wait(() => machines().length === 0, 15_000, 'the retirement')
+    assert.equal(cloud.deleted.length, deleted + 1)
+    assert.equal(cloud.deleted.at(-1), machine.provider_id)
   })
 
   it('U11.5 deletes its own tagged machines and snapshots it has no record of, keeping its own and other masters’', async () => {

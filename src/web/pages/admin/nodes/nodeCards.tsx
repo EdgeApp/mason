@@ -1,6 +1,7 @@
 // The paired nodes (screen-09-nodes): a card per node with its status, what
 // it runs and reported, and its checklist; Edit as a form sheet (a host has
 // only its name); and Pair a node, the how-to and its fields in a sheet.
+import { asUnknown } from 'cleaners'
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
@@ -15,6 +16,7 @@ import { NODES_PATH } from '../../../../shared/api/admin.js'
 import { bytes } from '../../../../shared/format.js'
 import { useApi } from '../../../api/context.js'
 import type { Resource } from '../../../hooks/useResource.js'
+import { Alert } from '../../../ui/Alert.js'
 import { Button } from '../../../ui/Button.js'
 import { EmptyState } from '../../../ui/EmptyState.js'
 import { StepperInput, TextInput } from '../../../ui/Field.js'
@@ -42,14 +44,16 @@ const OS_NAMES: Record<string, string> = {
   windows: 'Windows',
 }
 
-/** `worker · macos-arm64 · 2 slots · setup, mac-signing`. */
+/** `worker · macos-arm64 · 2 slots · setup, mac-signing`; `disabled` for no slots. */
 export const nodeSummary = (node: Node): string =>
   [
     node.role,
     node.type,
-    node.role === 'worker'
-      ? `${node.slots} slot${node.slots === 1 ? '' : 's'}`
-      : '',
+    node.role !== 'worker'
+      ? ''
+      : node.slots === 0
+        ? 'disabled'
+        : `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
     node.labels.join(', '),
   ]
     .filter((part) => part !== '')
@@ -203,7 +207,7 @@ export function NodeCard({
   )
 }
 
-/** Edit a node: its name; a worker's type, labels and slots too. */
+/** Edit a node: its name; a worker's type, labels and slots too; or remove it. */
 export function EditNodeSheet({
   node,
   onClose,
@@ -216,6 +220,8 @@ export function EditNodeSheet({
   const client = useApi()
   const toast = useToast()
   const submit = useSubmit()
+  const remove = useSubmit()
+  const [removing, setRemoving] = useState(false)
   const [form, setForm] = useState<{
     for: string | undefined
     name: string
@@ -235,6 +241,7 @@ export function EditNodeSheet({
     })
     setErrors({})
     submit.clear()
+    remove.clear()
   }
   const worker = node?.role === 'worker'
   const dirty =
@@ -288,6 +295,19 @@ export function EditNodeSheet({
       dirty={dirty}
       footer={(requestClose) => (
         <>
+          {/* The master's worker, a pool's machine or a cloud node is removed by what made it. */}
+          {node?.managedBy == null && (
+            <Button
+              variant="danger"
+              icon="delete"
+              className="m-formsheet__lead"
+              aria-haspopup="dialog"
+              busy={remove.busy}
+              onClick={() => setRemoving(true)}
+            >
+              Remove
+            </Button>
+          )}
           <Button variant="secondary" onClick={requestClose}>
             Cancel
           </Button>
@@ -302,6 +322,31 @@ export function EditNodeSheet({
         </>
       )}
     >
+      <SubmitError submit={remove} />
+      <Alert
+        open={removing}
+        title={`Remove the node ${node?.name ?? ''}?`}
+        message="It is unpaired: no more stages go to it, and a stage it runs now fails. To use it again, install it anew and pair it with its new pairing key."
+        confirm="Remove node"
+        tone="danger"
+        busy={remove.busy}
+        onCancel={() => setRemoving(false)}
+        onConfirm={() => {
+          if (node == null) return
+          const name = node.name
+          void remove
+            .run(async () => {
+              await client.delete(nodePath(node.fingerprint), asUnknown)
+            })
+            .then((done) => {
+              setRemoving(false)
+              if (!done) return
+              toast({ text: `${name} removed`, icon: 'delete' })
+              close()
+              onSaved()
+            })
+        }}
+      />
       <form
         noValidate
         id="node-edit"
@@ -345,10 +390,10 @@ export function EditNodeSheet({
               label="Slots"
               value={form.slots}
               onChange={(slots) => setForm({ ...form, slots })}
-              min={1}
+              min={0}
               max={64}
               unit="slots"
-              help="Stages it runs at a time, 1–64."
+              help="Stages it runs at a time, 0–64. With 0 it is disabled: it stays paired but runs nothing."
             />
           </>
         )}

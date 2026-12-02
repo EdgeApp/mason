@@ -23,8 +23,10 @@ import {
   APPLE_SESSION_PATH,
   APPLE_SESSION_RESEND_PATH,
   APPLE_SETUP_PATH,
+  appleTeamConnectionPath,
   asAppleSession,
   asAppleSetupResult,
+  asAppleTeamConnection,
   type AppleSession,
 } from '../../../../shared/api/settings.js'
 import { useApi } from '../../../api/context.js'
@@ -326,6 +328,77 @@ function NewCode({
   )
 }
 
+/**
+ * Teams disconnected from this master that no list above shows, each with
+ * Connect: connecting needs only the team's stored key, so they are shown
+ * whether or not the Apple ID is signed in.
+ */
+function DisconnectedTeams({
+  signing,
+  shown,
+  change,
+  done,
+}: {
+  signing: AppleSigning
+  /** Teams another list already shows. */
+  shown: string[]
+  change: boolean
+  done: () => void
+}): JSX.Element | null {
+  const client = useApi()
+  const toast = useToast()
+  const actions = useActions()
+  const teams = signing.disconnected.filter((team) => !shown.includes(team))
+  if (teams.length === 0) return null
+  const connect = async (team: string, label: string): Promise<void> => {
+    await actions.run(`connection-${team}`, async () => {
+      await client.post(appleTeamConnectionPath(team), asAppleTeamConnection, {
+        body: { connected: true },
+      })
+      toast({ text: `${label} connected`, icon: 'check_circle' })
+    })
+    done()
+  }
+  return (
+    <ul
+      className="m-list m-settings__teams"
+      aria-label="Teams disconnected from this master"
+    >
+      {teams.map((team) => {
+        const label = signing.disconnectedLabels?.[team] ?? team
+        return (
+          <li
+            key={team}
+            className="m-list__row m-settings__team"
+            data-team={team}
+          >
+            <StatusPill status="disconnected" />
+            <span className="m-list__main">
+              <span className="m-t-headline">{label}</span>
+              <span className="m-list__sub">
+                {`Mason does not use ${label}: no device is registered with it, nothing is made at Apple for it, and its app IDs do not sign. Connect it to use it again.`}
+              </span>
+            </span>
+            {change && (
+              <span className="m-list__end">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="link"
+                  busy={actions.busy === `connection-${team}`}
+                  onClick={() => void connect(team, label)}
+                >
+                  Connect {label}
+                </Button>
+              </span>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 /** Each team's signing, and checking it again. */
 function Signing({
   signing,
@@ -359,6 +432,23 @@ function Signing({
     // A failed check may have ended the session or left a notice: read it again either way.
     done()
   }
+  const connect = async (
+    entry: { id: string; name: string },
+    connected: boolean,
+  ): Promise<void> => {
+    await actions.run(`connection-${entry.id}`, async () => {
+      await client.post(
+        appleTeamConnectionPath(entry.id),
+        asAppleTeamConnection,
+        { body: { connected } },
+      )
+      toast({
+        text: `${entry.name} ${connected ? 'connected' : 'disconnected'}`,
+        icon: connected ? 'check_circle' : 'block',
+      })
+    })
+    done()
+  }
   const configured = new Map(setup.configured.map((entry) => [entry.id, entry]))
   // The Apple ID's teams, then any set up before that it no longer lists.
   const teams = [
@@ -384,25 +474,44 @@ function Signing({
             const done = configured.get(entry.id)
             const failure = signing.failures[entry.id]
             const settingUp = signing.settingUp.includes(entry.id)
+            const disconnected = signing.disconnected.includes(entry.id)
             // App Store Connect does not list it to the Apple ID: setting it up can only fail.
             const unlisted =
               'connect' in entry && entry.connect === false && done == null
-            const button = change &&
+            const setUp = !disconnected &&
               !settingUp &&
               !unlisted &&
               (failure != null || done == null) && (
-                <span className="m-list__end">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon="key"
-                    busy={actions.busy === `setup-${entry.id}`}
-                    onClick={() => void check(entry.id)}
-                  >
-                    Set up {entry.name}
-                  </Button>
-                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="key"
+                  busy={actions.busy === `setup-${entry.id}`}
+                  onClick={() => void check(entry.id)}
+                >
+                  Set up {entry.name}
+                </Button>
               )
+            // A team this master uses can be disconnected, and connected again.
+            const connection = (disconnected ||
+              done != null ||
+              failure != null) && (
+              <Button
+                variant={disconnected ? 'secondary' : 'plain'}
+                size="sm"
+                icon={disconnected ? 'link' : 'block'}
+                busy={actions.busy === `connection-${entry.id}`}
+                onClick={() => void connect(entry, disconnected)}
+              >
+                {disconnected ? 'Connect' : 'Disconnect'} {entry.name}
+              </Button>
+            )
+            const button = change && (setUp || connection) && (
+              <span className="m-list__end">
+                {setUp}
+                {connection}
+              </span>
+            )
             const label = `${entry.name} (${entry.id})`
             return (
               <li
@@ -410,7 +519,9 @@ function Signing({
                 className="m-list__row m-settings__team"
                 data-team={entry.id}
               >
-                {settingUp ? (
+                {disconnected ? (
+                  <StatusPill status="disconnected" />
+                ) : settingUp ? (
                   <StatusPill status="setting_up" />
                 ) : failure != null ? (
                   <StatusPill status="failed" />
@@ -425,19 +536,21 @@ function Signing({
                     <span className="m-t-mono-sm m-secondary">{entry.id}</span>
                   </span>
                   <span className="m-list__sub">
-                    {settingUp
-                      ? `Setting signing up for ${label}…`
-                      : failure != null
-                        ? failure
-                        : unlisted
-                          ? `App Store Connect does not list ${label} to this Apple ID: add the Apple ID to the team in App Store Connect’s Users and Access, then check signing again.`
-                          : done == null
-                            ? `Signing is not set up for ${label}.`
-                            : `Signing is set up for ${label}: App Store Connect API key ${setup.keyName} (${done.keyId}), ${
-                                done.certificate == null
-                                  ? 'no distribution certificate yet'
-                                  : `${done.certificate.name}, expires ${day(done.certificate.expiresAt)}`
-                              }.`}
+                    {disconnected
+                      ? `Mason does not use ${label}: no device is registered with it, nothing is made at Apple for it, and its app IDs do not sign. Connect it to use it again.`
+                      : settingUp
+                        ? `Setting signing up for ${label}…`
+                        : failure != null
+                          ? failure
+                          : unlisted
+                            ? `App Store Connect does not list ${label} to this Apple ID: add the Apple ID to the team in App Store Connect’s Users and Access, then check signing again.`
+                            : done == null
+                              ? `Signing is not set up for ${label}.`
+                              : `Signing is set up for ${label}: App Store Connect API key ${setup.keyName} (${done.keyId}), ${
+                                  done.certificate == null
+                                    ? 'no distribution certificate yet'
+                                    : `${done.certificate.name}, expires ${day(done.certificate.expiresAt)}`
+                                }.`}
                   </span>
                 </span>
                 {button}
@@ -446,6 +559,12 @@ function Signing({
           })}
         </ul>
       )}
+      <DisconnectedTeams
+        signing={signing}
+        shown={teams.map((entry) => entry.id)}
+        change={change}
+        done={done}
+      />
       <p className="m-t-subhead m-secondary">
         When the Apple ID signs in, Mason sets up its team by itself: it makes
         the team’s App Store Connect API key{' '}
@@ -558,13 +677,22 @@ function AppleBody({
       {signing.signedIn && signing.setup != null ? (
         <Signing signing={signing} change={change} done={done} />
       ) : (
-        // Signed out, a team whose setup failed is still shown.
-        failures.map((failure) => (
-          <div key={failure} className="m-callout m-settings__notice">
-            <Icon name="error" />
-            <span>{failure}</span>
-          </div>
-        ))
+        // Signed out, a team whose setup failed is still shown, and a
+        // disconnected team can still be connected.
+        <>
+          {failures.map((failure) => (
+            <div key={failure} className="m-callout m-settings__notice">
+              <Icon name="error" />
+              <span>{failure}</span>
+            </div>
+          ))}
+          <DisconnectedTeams
+            signing={signing}
+            shown={[]}
+            change={change}
+            done={done}
+          />
+        </>
       )}
     </div>
   )

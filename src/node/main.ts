@@ -1084,7 +1084,7 @@ async function nodesCommand(argv: string[], io: MainIO): Promise<number> {
     io.out(
       args.flags.has('--json')
         ? JSON.stringify(node)
-        : `${node.name}: type ${node.type || '(none)'}, labels ${node.labels.join(',') || '(none)'}, ${node.slots} slot(s)`,
+        : `${node.name}: type ${node.type || '(none)'}, labels ${node.labels.join(',') || '(none)'}, ${node.slots === 0 ? 'disabled' : `${node.slots} slot(s)`}`,
     )
     return 0
   }

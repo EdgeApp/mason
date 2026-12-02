@@ -153,7 +153,13 @@ describe('Master web API: administration, Install apps and Devices', function ()
         asAppleSigning,
         (await get('/api/v2/apple/signing', as('manager'))).json,
       ),
-      { signedIn: false, needsCode: false, failures: {}, settingUp: [] },
+      {
+        signedIn: false,
+        needsCode: false,
+        failures: {},
+        settingUp: [],
+        disconnected: [],
+      },
     )
   })
 

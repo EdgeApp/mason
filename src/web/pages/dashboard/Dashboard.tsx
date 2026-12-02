@@ -1,7 +1,8 @@
 // Projects & apps (DESIGN-LANGUAGE.md §14, screen-01-dashboard): the tiles,
 // the platform pills and the app-ID filter, each project's card with its
-// latest commit, latest runs and app IDs with their builds, and the aside
-// (the queue, the master's workers, the latest builds). The queue and the
+// latest commit and app IDs with their builds (or, for a project with no
+// app IDs, its latest runs), and the aside (the queue, the master's
+// workers, the latest builds), each row opening its run. The queue and the
 // run chips stay current from /live.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
@@ -28,6 +29,7 @@ import { useInvalidations, useLive } from '../../live/LiveProvider.js'
 import { useRunStatuses } from '../../live/useRunStatuses.js'
 import { useProfile } from '../../profile/NodeProfile.js'
 import { Count } from '../../ui/Badge.js'
+import { cx } from '../../ui/cx.js'
 import { Button, ButtonLink } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
 import { EmptyState } from '../../ui/EmptyState.js'
@@ -40,8 +42,8 @@ import { Skeleton } from '../../ui/Skeleton.js'
 import { StatTile, Gauge, Meter } from '../../ui/StatTile.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 
-/** How many builds an app ID's row shows before "+N more". */
-export const BUILD_CHIPS = 6
+/** How many chips an app ID's row, or a project's latest runs, stack before "+N more". */
+export const BUILD_CHIPS = 3
 
 const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`
 const projectHref = (slug: string): string =>
@@ -215,7 +217,7 @@ function AppRow({
           </span>
         )}
       </span>
-      <span className="m-runchips">
+      <span className="m-runchips m-runchips--stack">
         {app.builds.length === 0 ? (
           <span className="m-t-callout m-secondary">No builds yet</span>
         ) : (
@@ -264,6 +266,12 @@ function ProjectCardView({
   statuses: Record<string, string>
 }): JSX.Element {
   const runs = withQueued(card, queue)
+  const runsPath = `${projectHref(card.slug)}/runs`
+  const runsLink = (
+    <Link to={runsPath} className="m-t-subhead">
+      Runs and builds
+    </Link>
+  )
   return (
     <article
       className="m-card"
@@ -300,8 +308,8 @@ function ProjectCardView({
           />
         )}
       </header>
-      <div className="m-card__body m-stack">
-        {card.latest != null && (
+      {card.latest != null && (
+        <div className="m-card__body">
           <div className="m-well m-commit">
             <span className="m-commit__sha" title={card.latest.commit}>
               {card.latest.commit.slice(0, 8)}
@@ -315,19 +323,25 @@ function ProjectCardView({
               {relativeTime(card.latest.at, now)}
             </span>
           </div>
-        )}
-        <div className="m-stack m-stack--tight">
+        </div>
+      )}
+      {card.apps.length === 0 ? (
+        // A project that builds no app ID shows its latest runs instead.
+        <div
+          className={cx(
+            'm-card__body m-stack m-stack--tight',
+            card.latest != null && 'm-card__body--after',
+          )}
+        >
           <div className="m-row m-row--between">
             <h3 className="m-t-eyebrow">Latest runs</h3>
-            <Link to={`${projectHref(card.slug)}/runs`} className="m-t-subhead">
-              Runs and builds
-            </Link>
+            {runsLink}
           </div>
           {runs.length === 0 ? (
             <p className="m-t-callout m-secondary">No runs yet.</p>
           ) : (
-            <div className="m-runchips">
-              {runs.map((run) => (
+            <div className="m-runchips m-runchips--stack">
+              {runs.slice(0, BUILD_CHIPS).map((run) => (
                 <RunChip
                   key={run.id}
                   branch={run.branch}
@@ -336,31 +350,36 @@ function ProjectCardView({
                   to={runHref(run.id)}
                 />
               ))}
+              {runs.length > BUILD_CHIPS && (
+                <MoreChip
+                  count={runs.length - BUILD_CHIPS}
+                  to={runsPath}
+                  name={`${runs.length - BUILD_CHIPS} more runs of ${card.name}`}
+                />
+              )}
             </div>
           )}
         </div>
-      </div>
-      <div className="m-card__section">
-        <h3 className="m-t-eyebrow">
-          App IDs <Count count={apps.length} />
-        </h3>
-      </div>
-      {apps.length === 0 ? (
-        <div className="m-card__body m-card__body--after">
-          <p className="m-t-callout m-secondary">No app IDs.</p>
-        </div>
       ) : (
-        <ul className="m-list" aria-label={`${card.name} app IDs`}>
-          {apps.map((app) => (
-            <AppRow
-              key={app.id}
-              project={card.slug}
-              app={app}
-              now={now}
-              statuses={statuses}
-            />
-          ))}
-        </ul>
+        <>
+          <div className="m-card__section m-row m-row--between">
+            <h3 className="m-t-eyebrow">
+              App IDs <Count count={apps.length} />
+            </h3>
+            {runsLink}
+          </div>
+          <ul className="m-list" aria-label={`${card.name} app IDs`}>
+            {apps.map((app) => (
+              <AppRow
+                key={app.id}
+                project={card.slug}
+                app={app}
+                now={now}
+                statuses={statuses}
+              />
+            ))}
+          </ul>
+        </>
       )}
     </article>
   )
@@ -422,39 +441,43 @@ export function QueuePanel({
                 ? undefined
                 : Math.round(entry.progress * 100)
             return (
-              <li
-                key={`${entry.job}-${entry.stage}`}
-                className="m-list__row m-queue__entry"
-              >
-                <div className="m-row m-row--between">
-                  <span className="m-t-mono m-queue__name">
-                    {entry.project} · {entry.stage}
-                  </span>
-                  <StatusPill quiet status={entry.status} />
-                </div>
-                <span className="m-t-subhead m-secondary">
-                  Run {entry.number}
-                  {entry.workflow === 'build'
-                    ? ''
-                    : ` · ${entry.workflow}`} ·{' '}
-                  <span className="m-t-mono-sm">{entry.branch}</span>
-                  {entry.elapsed == null ? '' : ` · ${duration(entry.elapsed)}`}
-                </span>
-                {percent != null && (
-                  <div
-                    className="m-progress"
-                    role="progressbar"
-                    aria-valuenow={percent}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={`${entry.stage}, about ${percent}% of its usual time`}
-                  >
-                    <span
-                      className="m-progress__running"
-                      style={{ width: `${percent}%` }}
-                    />
+              <li key={`${entry.job}-${entry.stage}`}>
+                <Link
+                  to={runHref(entry.job)}
+                  className="m-list__row m-queue__entry"
+                >
+                  <div className="m-row m-row--between">
+                    <span className="m-t-mono m-queue__name">
+                      {entry.project} · {entry.stage}
+                    </span>
+                    <StatusPill quiet status={entry.status} />
                   </div>
-                )}
+                  <span className="m-t-subhead m-secondary">
+                    Run {entry.number}
+                    {entry.workflow === 'build'
+                      ? ''
+                      : ` · ${entry.workflow}`} ·{' '}
+                    <span className="m-t-mono-sm">{entry.branch}</span>
+                    {entry.elapsed == null
+                      ? ''
+                      : ` · ${duration(entry.elapsed)}`}
+                  </span>
+                  {percent != null && (
+                    <div
+                      className="m-progress"
+                      role="progressbar"
+                      aria-valuenow={percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={`${entry.stage}, about ${percent}% of its usual time`}
+                    >
+                      <span
+                        className="m-progress__running"
+                        style={{ width: `${percent}%` }}
+                      />
+                    </div>
+                  )}
+                </Link>
               </li>
             )
           })}
@@ -490,15 +513,32 @@ function WorkersPanel({
         <Nothing text="No nodes are linked." />
       ) : (
         <ul className="m-list">
-          {nodes.map((node) => (
-            <li key={node.name} className="m-list__row m-list__row--compact">
-              <span className="m-list__main">
-                <span className="m-t-mono m-queue__name">{node.name}</span>
-                <span className="m-list__sub m-t-mono-sm">{node.detail}</span>
-              </span>
-              <StatusPill quiet status={node.status} />
-            </li>
-          ))}
+          {nodes.map((node) => {
+            const row = (
+              <>
+                <span className="m-list__main">
+                  <span className="m-t-mono m-queue__name">{node.name}</span>
+                  <span className="m-list__sub m-t-mono-sm">{node.detail}</span>
+                </span>
+                <StatusPill quiet status={node.status} />
+              </>
+            )
+            // A busy node opens the run it is working on.
+            return node.run == null ? (
+              <li key={node.name} className="m-list__row m-list__row--compact">
+                {row}
+              </li>
+            ) : (
+              <li key={node.name}>
+                <Link
+                  to={runHref(node.run)}
+                  className="m-list__row m-list__row--compact"
+                >
+                  {row}
+                </Link>
+              </li>
+            )
+          })}
         </ul>
       )}
     </Panel>
@@ -519,8 +559,8 @@ function BuildsPanel({
         <Nothing text="No builds yet." />
       ) : (
         <ul className="m-list">
-          {builds.map((build) => (
-            <li key={build.id} className="m-list__row">
+          {builds.map((build) => {
+            const row = (
               <span className="m-list__main">
                 <span className="m-t-mono m-queue__name">
                   {build.app} {build.version}{' '}
@@ -534,8 +574,20 @@ function BuildsPanel({
                   </span>
                 </span>
               </span>
-            </li>
-          ))}
+            )
+            // A build opens the run that published it, while that run is kept.
+            return build.run == null ? (
+              <li key={build.id} className="m-list__row">
+                {row}
+              </li>
+            ) : (
+              <li key={build.id}>
+                <Link to={runHref(build.run)} className="m-list__row">
+                  {row}
+                </Link>
+              </li>
+            )
+          })}
         </ul>
       )}
     </Panel>
@@ -619,16 +671,19 @@ export function DashboardPage({
   const statuses = useRunStatuses(
     useMemo(
       () =>
-        (data?.projects ?? []).flatMap((card) => [
-          ...withQueued(card, queue),
-          ...card.apps.flatMap((app) =>
-            app.builds.flatMap((build) =>
-              build.run == null
-                ? []
-                : [{ id: build.run, status: build.status }],
-            ),
-          ),
-        ]),
+        (data?.projects ?? []).flatMap((card) =>
+          card.apps.length === 0
+            ? withQueued(card, queue).slice(0, BUILD_CHIPS)
+            : card.apps.flatMap((app) =>
+                app.builds
+                  .slice(0, BUILD_CHIPS)
+                  .flatMap((build) =>
+                    build.run == null
+                      ? []
+                      : [{ id: build.run, status: build.status }],
+                  ),
+              ),
+        ),
       [data, queue],
     ),
   )

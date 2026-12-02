@@ -5,6 +5,7 @@ import express, {
   type Response,
 } from 'express'
 import { LinkError } from '../link/link.js'
+import type { NodeManager } from '../shared/api/admin.js'
 import { HandshakeRefused } from '../link/handshake.js'
 import { PinMismatch } from '../link/network.js'
 import { MasterKeys } from './keys.js'
@@ -35,6 +36,13 @@ import { Settings, UnknownArea } from './settings.js'
 
 export class NotFound extends Error {}
 export class Conflict extends Error {}
+
+/** Why a node is not removed from the Nodes page, by who removes it. */
+const MANAGED_NODES: Record<NodeManager, string> = {
+  master: 'The master’s own worker is part of the master and cannot be removed',
+  pool: 'A cloud pool’s machine is removed by its pool when it retires it',
+  cloud: 'A cloud node is removed under Cloud, which made it',
+}
 export class Unauthorized extends Error {
   constructor() {
     super('An API key is required')
@@ -49,6 +57,8 @@ export interface ApiContext {
   registry: NodeRegistry
   /** What the master knows about a node beyond its record: inventory and update state. */
   nodeDetails?: (fingerprint: string) => Record<string, unknown>
+  /** Who removes a node, when not a person. */
+  nodeManager?: (fingerprint: string) => NodeManager | undefined
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
   nodes?: () => unknown[]
   /** The master's Apple ID session for Xcode downloads. */
@@ -459,6 +469,8 @@ export function masterApi(context: ApiContext): Router {
       const node = context.registry.get(fingerprint)
       if (node == null) throw new NotFound('No such node')
       if (node.role === 'host') allow(actorOf(res), 'hosts.change')
+      const manager = context.nodeManager?.(fingerprint)
+      if (manager != null) throw new Conflict(MANAGED_NODES[manager])
       context.registry.remove(fingerprint)
       return null
     }),

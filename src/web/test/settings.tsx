@@ -69,6 +69,7 @@ export const signingFixture = (
       'Apple refused the certificate request: the team has reached its limit of distribution certificates.',
   },
   settingUp: ['ABCDE12345'],
+  disconnected: [],
   ...fields,
 })
 
@@ -80,6 +81,7 @@ export const signedOut = (
   needsCode: false,
   failures: {},
   settingUp: [],
+  disconnected: [],
   ...fields,
 })
 

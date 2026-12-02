@@ -134,6 +134,19 @@ export function refusalBackoff(error: unknown): number {
 /** The cloud pools' monthly budget in dollars when none is set. */
 export const DEFAULT_MONTHLY_BUDGET = 200
 
+/** The short name a cloud machine's node name carries, by its provider. */
+const PROVIDER_PREFIXES: Record<string, string> = {
+  aws: 'AWS',
+  digitalocean: 'DO',
+  nomac: 'NoMac',
+}
+
+/** A node's name with its cloud provider's, as `NoMac: <session>`; unchanged for any other node. */
+export function providerLabel(name: string, provider?: string): string {
+  const prefix = provider == null ? undefined : PROVIDER_PREFIXES[provider]
+  return prefix == null ? name : `${prefix}: ${name}`
+}
+
 export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
   return {
     validate: (input): SettingValue => {
@@ -393,6 +406,21 @@ export class Pools {
             "SELECT * FROM cloud_machines WHERE pool=? AND state<>'destroyed' ORDER BY id",
           )
           .all(pool)) as unknown as MachineRow[]
+  }
+
+  /** The provider a pool machine was made with, by its node's fingerprint. */
+  providerOf(fingerprint: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+      )
+      .get(fingerprint) as MachineRow | undefined
+    if (row == null) return undefined
+    const account = this.accountOf(row)
+    return (
+      (account == null ? undefined : this.options.accountProvider?.(account)) ??
+      this.pool(row.pool)?.provider
+    )
   }
 
   /** Whether a node is one of this master's pool machines. */
@@ -911,7 +939,12 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     this.pending.delete(row.id)
     if (row.provider_id != null)
       await provider.destroy(row.provider_id).catch(() => undefined)
-    if (row.fingerprint != null) this.options.registry.remove(row.fingerprint)
+    // A node a person already removed stays removed.
+    if (
+      row.fingerprint != null &&
+      this.options.registry.get(row.fingerprint) != null
+    )
+      this.options.registry.remove(row.fingerprint)
     this.db
       .prepare(
         "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
@@ -961,7 +994,12 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
             `Machine ${row.id} did not scrub: ${(error as Error).message}`,
           )
         }
-      if (row.fingerprint != null) this.options.registry.remove(row.fingerprint)
+      // A node a person already removed stays removed.
+      if (
+        row.fingerprint != null &&
+        this.options.registry.get(row.fingerprint) != null
+      )
+        this.options.registry.remove(row.fingerprint)
       await provider.powerOff(row.provider_id).catch(() => undefined)
       // A provider without snapshots (NoMac) just stops the machine.
       if (clean && provider.supportsSnapshots !== false) {

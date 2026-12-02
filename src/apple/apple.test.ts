@@ -1782,6 +1782,28 @@ describe('Apple on the master', function () {
       }),
       /endpoints\.api is a URL/,
     )
+    // A disconnected team keeps its key but gets no client; a change that leaves it out keeps it disconnected.
+    await settings.set({ role: 'admin', label: 't' }, 'apple', {
+      disconnected: [TEAM, TEAM],
+    })
+    assert.deepEqual(service.disconnected(), [TEAM])
+    assert.equal(service.connect(TEAM), undefined)
+    assert.equal(service.teams().join(), TEAM)
+    await settings.set({ role: 'admin', label: 't' }, 'apple', {
+      appleId: 'builds@example.com',
+    })
+    assert.deepEqual(service.disconnected(), [TEAM])
+    await assert.rejects(
+      settings.set({ role: 'admin', label: 't' }, 'apple', {
+        disconnected: ['bad'],
+      }),
+      /disconnected lists Apple team IDs/,
+    )
+    await settings.set({ role: 'admin', label: 't' }, 'apple', {
+      disconnected: [],
+    })
+    assert.deepEqual(service.disconnected(), [])
+    assert.notEqual(service.connect(TEAM), undefined)
   })
 })
 

@@ -751,12 +751,13 @@ describe('Configuration-free nodes', function () {
     assert(system.dirs.includes('/Users/builder/.mason 501 700'))
     assert.deepEqual(system.commands, [
       'launchctl bootout gui/501/app.mason.worker',
+      'launchctl enable gui/501/app.mason.worker',
       'launchctl bootstrap gui/501 /Users/builder/Library/LaunchAgents/app.mason.worker.plist',
     ])
     // Installing again rewrites the same file and reloads it.
     installService(request, system)
     assert.equal(system.files.size, 1)
-    assert.equal(system.commands.length, 4)
+    assert.equal(system.commands.length, 6)
     const master = installService(
       {
         role: 'master',
@@ -975,8 +976,18 @@ describe('Configuration-free nodes', function () {
       ),
     )
     linux.run('false', [], true)
-    assert.throws(() => linux.run('false', []), /exit 2/)
+    assert.throws(() => linux.run('false', []), /^Error: false failed: exit 2$/)
     linux.run('true', [])
+    // A failure carries the command's own error output.
+    const refusing = hostSystem('darwin', () => {
+      throw Object.assign(new Error('Command failed'), {
+        stderr: 'Bootstrap failed: 5: Input/output error\n',
+      })
+    })
+    assert.throws(
+      () => refusing.run('launchctl', ['bootstrap', 'gui/501', 'x.plist']),
+      /^Error: launchctl bootstrap gui\/501 x\.plist failed: Bootstrap failed: 5: Input\/output error$/,
+    )
     const failing = hostSystem('linux', (command) => {
       if (command === 'id') throw new Error('no such user')
       return ''

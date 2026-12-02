@@ -35,13 +35,17 @@ export function cluster(master: Master): {
     .filter((node) => node.role === 'worker')
   const nodes = workers.map((node): WorkerNode => {
     const inventory = master.scheduler.inventoryOf(node.fingerprint)
+    const stage = runningStage(master, node.fingerprint)
     return {
-      name: node.name,
+      name: master.nodeLabel(node.fingerprint) ?? node.name,
       status: workerStatus(master, node),
+      ...(stage == null ? {} : { run: stage.split(' ')[0]! }),
       detail: [
         node.type,
         inventory == null ? undefined : `${inventory.os} ${inventory.arch}`,
-        `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
+        node.slots === 0
+          ? 'disabled'
+          : `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
       ]
         .filter((part) => part != null && part !== '')
         .join(' · '),
@@ -231,6 +235,7 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
             error: (error as Error).message,
           }),
         )
+  const disconnected = master.appleSigning.disconnected()
   return {
     signedIn: apple.state === 'signedIn',
     needsCode: apple.state === 'needsCode',
@@ -239,6 +244,17 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
     ...(setup == null ? {} : { setup }),
     failures: master.appleSigning.setupFailures(),
     settingUp: master.appleTeamsInSetup(),
+    disconnected,
+    ...(disconnected.length === 0
+      ? {}
+      : {
+          disconnectedLabels: Object.fromEntries(
+            disconnected.map((team) => [
+              team,
+              master.appleSigning.teamLabel(team),
+            ]),
+          ),
+        }),
   }
 }
 
@@ -320,7 +336,7 @@ export function masterReader(
             .prepare('SELECT repository FROM projects WHERE id=?')
             .get(project) as { repository: string } | undefined
         )?.repository,
-      nodeName: (fingerprint) => master.registry.get(fingerprint)?.name,
+      nodeName: (fingerprint) => master.nodeLabel(fingerprint),
       requester: (label) => requesterName(db, label),
       buildNumber: (job) => reservedBuildNumber(db, job),
     }),

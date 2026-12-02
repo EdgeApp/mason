@@ -29,7 +29,9 @@ import {
 } from './accountSetup.js'
 
 /** Apple setup over the fake website, with the master's key store and certificates in memory. */
-function harness(options: { createFails?: Error } = {}): {
+function harness(
+  options: { createFails?: Error; disconnected?: string[] } = {},
+): {
   apple: FakeAppleWebSession
   setup: AppleSetup
   keys: Map<
@@ -74,6 +76,7 @@ function harness(options: { createFails?: Error } = {}): {
       'Apple Distribution: Two (expires 2027-02-01)',
     ],
     fingerprint: 'mldsa65:AbCdEfGh123',
+    disconnected: () => options.disconnected ?? [],
   }
   const setup = new AppleSetup(setupOptions)
   return { apple, setup, keys, certificates }
@@ -126,6 +129,25 @@ describe('Apple setup from an Apple ID', () => {
     assert(keys.has('ZYXWV98765'))
     apple.teams.length = 0
     await assert.rejects(setup.setup(), /belongs to no developer team/)
+  })
+
+  it('U8.2 a team disconnected from this master is not set up, named or as the only one; nothing is made at Apple', async () => {
+    const { apple, setup, keys, certificates } = harness({
+      disconnected: ['ABCDE12345'],
+    })
+    for (const team of [undefined, 'ABCDE12345'])
+      await assert.rejects(
+        setup.setup(team),
+        (error: Error) =>
+          error instanceof AppleWebError &&
+          !(error instanceof AppleTeamError) &&
+          /Example Team is disconnected from this master: connect it/.test(
+            error.message,
+          ),
+      )
+    assert.equal(apple.keys.length, 0)
+    assert.equal(keys.size, 0)
+    assert.equal(certificates.length, 0)
   })
 
   it('U8.3 setting up again makes nothing; a key named for this master without its stored key is replaced', async () => {
@@ -715,6 +737,31 @@ describe('Apple setup on a master', function () {
         (await c.api(method, '/api/v2/apple/setup', body, developer)).status,
         403,
       )
+    // A team is disconnected from this master and connected again by a manager or administrator.
+    const connection = '/api/v2/apple/teams/ABCDE12345/connection'
+    assert.equal(
+      (await c.api('POST', connection, { connected: false }, developer)).status,
+      403,
+    )
+    assert.equal(
+      (
+        await c.api('POST', '/api/v2/apple/teams/bad/connection', {
+          connected: false,
+        })
+      ).status,
+      400,
+    )
+    assert.equal((await c.api('POST', connection, {})).status, 400)
+    assert.deepEqual(
+      (await c.api('POST', connection, { connected: false })).json,
+      { team: 'ABCDE12345', connected: false },
+    )
+    assert.deepEqual((await settingsPage()).disconnected, ['ABCDE12345'])
+    assert.deepEqual(
+      (await c.api('POST', connection, { connected: true })).json,
+      { team: 'ABCDE12345', connected: true },
+    )
+    assert.deepEqual((await settingsPage()).disconnected, [])
 
     // The Settings page says what is set up, and offers checking again.
     const signing = await settingsPage()

@@ -51,7 +51,16 @@ export interface NodeView {
   checklist: unknown[]
   /** What it reported of itself. */
   inventory?: unknown
+  /**
+   * Who removes it, when not a person: the master's own worker (`master`),
+   * a cloud pool that retires its machine (`pool`), or Cloud, which made it
+   * (`cloud`).
+   */
+  managedBy?: NodeManager
 }
+
+/** Who removes a node a person may not remove from the Nodes page. */
+export type NodeManager = 'master' | 'pool' | 'cloud'
 
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
@@ -86,6 +95,10 @@ export interface AppleSigning {
   failures: Record<string, string>
   /** Teams being set up now. */
   settingUp: string[]
+  /** Teams disconnected from this master: no device is registered with them, and nothing is made at Apple. */
+  disconnected: string[]
+  /** How people know each disconnected team, signed in or not: its name and ID, or the ID alone. */
+  disconnectedLabels?: Record<string, string>
 }
 
 /** What `GET /api/v2/groups/:id` answers. */
@@ -131,6 +144,7 @@ export const asNodeView = asObject<NodeView>({
   stage: asOptional(asString),
   checklist: asArray(asUnknown),
   inventory: asUnknown,
+  managedBy: asOptional(asValue('master', 'pool', 'cloud')),
 })
 export const asNodeViews = asArray(asNodeView)
 
@@ -171,6 +185,8 @@ export const asAppleSigning = asObject<AppleSigning>({
   ),
   failures: asRecord(asString),
   settingUp: asArray(asString),
+  disconnected: asArray(asString),
+  disconnectedLabels: asOptional(asObject(asString)),
 })
 
 export const asGroupDetail = asObject<GroupDetail>({

@@ -378,6 +378,55 @@ export function sign() { return null }
     }
   })
 
+  it('U7.2 gives a worker with no slots neither setup nor a stage until it has slots again', async () => {
+    await project('disabled', {
+      'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.stage('signed', { on: { labels: ['signing'] }, run: sign })
+}
+export function sign(ctx: Stage) { return ctx.node.name }
+`,
+    })
+    const registry = c.master.master!.registry
+    const alpha = c.fingerprint('alpha')
+    const beta = c.fingerprint('beta')
+    // Alpha, the only node for setup, is disabled: setup waits and says why.
+    await registry.assign(alpha, { slots: 0 })
+    let id: string
+    try {
+      id = await request('disabled')
+      await c.until(
+        () =>
+          stageRow(id, '@setup')?.reason ===
+          'Every connected node labelled setup is disabled (0 slots): give one a slot to run setup',
+        10000,
+        'the setup reason',
+      )
+      assert.equal(stageRow(id, '@setup').status, 'queued')
+      // Beta, the only signing node, is disabled before setup can run.
+      await registry.assign(beta, { slots: 0 })
+    } finally {
+      await registry.assign(alpha, { slots: 2 })
+    }
+    try {
+      await c.until(
+        () => stageRow(id, '@setup')?.status === 'succeeded',
+        30000,
+        'setup',
+      )
+      await sleep(1500)
+      assert.equal(stageRow(id, 'signed').status, 'queued')
+      assert.equal(stageRow(id, 'signed').worker, null)
+    } finally {
+      await registry.assign(beta, { slots: 1 })
+    }
+    const run = await finished(c, id)
+    assert.equal(run.status, 'succeeded')
+    assert.equal(stageRow(id, 'signed').output, '"beta"')
+  })
+
   it('U7.2 assigns by type, labels and slots, and never to a quarantined worker', async () => {
     await project('placement', {
       'Masonfile.ts': `

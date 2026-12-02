@@ -25,6 +25,7 @@ import {
 } from '../../../shared/api/index.js'
 import {
   deviceStateLabel,
+  deviceRetryable,
   devicesPending,
   DEVICE_STATE_LABELS,
 } from '../../../shared/catalog.js'
@@ -329,7 +330,7 @@ function DeviceCard({
             Rename
           </Button>
         )}
-        {device.status === 'error' && (
+        {deviceRetryable(device) && (
           <Button
             variant="secondary"
             size="sm"

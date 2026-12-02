@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -95,8 +96,13 @@ export class Releases {
    * `SHA256SUMS` lists must be present and match, and the tarballs must be one
    * version. With `partial`, files absent from the directory are left out (the
    * copy `install.sh` keeps beside an install holds only its own platform).
+   * With `merge`, the version's stored files the directory lacks are kept
+   * beside it; otherwise the directory replaces the version.
    */
-  async add(dir: string, options: { partial?: boolean } = {}): Promise<string> {
+  async add(
+    dir: string,
+    options: { partial?: boolean; merge?: boolean } = {},
+  ): Promise<string> {
     const listed = sums(dir)
     let version: string | undefined
     const present: string[] = []
@@ -126,9 +132,17 @@ export class Releases {
     mkdirSync(partial, { recursive: true, mode: 0o700 })
     for (const name of present)
       copyFileSync(path.join(dir, name), path.join(partial, name))
+    const digests = new Map(present.map((name) => [name, listed.get(name)!]))
+    if (options.merge && existsSync(path.join(target, 'SHA256SUMS')))
+      for (const [name, digest] of sums(target))
+        if (!digests.has(name) && existsSync(path.join(target, name))) {
+          copyFileSync(path.join(target, name), path.join(partial, name))
+          digests.set(name, digest)
+        }
     writeFileSync(
       path.join(partial, 'SHA256SUMS'),
-      present.map((name) => `${listed.get(name)!}  ${name}`).join('\n') + '\n',
+      [...digests].map(([name, digest]) => `${digest}  ${name}`).join('\n') +
+        '\n',
     )
     rmSync(target, { recursive: true, force: true })
     renameSync(partial, target)
@@ -136,7 +150,11 @@ export class Releases {
     return version
   }
 
-  /** Downloads a GitHub release of Mason's repository (`owner/name`) into the store. */
+  /**
+   * Downloads a GitHub release of Mason's repository (`owner/name`) into the
+   * store, beside what the store already holds of that version: a platform
+   * the release lacks but the store has stays.
+   */
   async fetch(
     tag: string,
     token: string | undefined,
@@ -162,9 +180,10 @@ export class Releases {
     const release = (await response.json()) as {
       assets: Array<{ name: string; url: string }>
     }
-    const dir = path.join(scratch, `release-${tag}-${process.pid}`)
-    rmSync(dir, { recursive: true, force: true })
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // Each fetch its own directory: an automatic one and `mason releases
+    // fetch` of the same tag may run at once.
+    mkdirSync(scratch, { recursive: true })
+    const dir = mkdtempSync(path.join(scratch, `release-${tag}-`))
     try {
       for (const asset of release.assets) {
         if (
@@ -183,7 +202,7 @@ export class Releases {
           Buffer.from(await body.arrayBuffer()),
         )
       }
-      return await this.add(dir)
+      return await this.add(dir, { merge: true })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -21,31 +21,6 @@ export function asReleaseVersion(value: unknown): string {
 }
 
 /**
- * Orders two release versions as semver does: by x.y.z, then a prerelease
- * before its release, then prerelease identifiers (numeric ones by value).
- */
-export function compareRelease(a: string, b: string): number {
-  const core = compareSemver(a, b)
-  if (core !== 0) return core
-  const [x, y] = [a, b].map((value) => value.split('-').slice(1).join('-'))
-  if (x === y) return 0
-  if (x === '') return 1
-  if (y === '') return -1
-  const [xs, ys] = [x!.split('.'), y!.split('.')]
-  for (let i = 0; i < Math.max(xs.length, ys.length); i++) {
-    const [p, q] = [xs[i], ys[i]]
-    if (p == null) return -1
-    if (q == null) return 1
-    if (p === q) continue
-    const [m, n] = [/^\d+$/.test(p), /^\d+$/.test(q)]
-    if (m && n) return Number(p) - Number(q)
-    if (m !== n) return m ? -1 : 1
-    return p < q ? -1 : 1
-  }
-  return 0
-}
-
-/**
  * Reads and removes an update request: the version to install, or undefined
  * when this is that version already. The request is gone before anything
  * else happens, so the path unit cannot start the updater again with it.
@@ -72,7 +47,7 @@ export function takeUpdateRequest(
     )
   }
   if (version === running) return undefined
-  if (compareRelease(version, running) < 0)
+  if (compareSemver(version, running) < 0)
     throw new Error(
       `The update request asks for ${version}, older than the running ${running}; Mason does not go back by request`,
     )
