@@ -8,6 +8,7 @@ import {
 } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { sshKeyPair } from '../master/relay/onward.js'
 import ssh2, { type PseudoTtyInfo, type ServerChannel } from 'ssh2'
 
 const { Server, utils } = ssh2
@@ -51,7 +52,7 @@ export class FakeMachine {
   connections = 0
   port = 0
   private listener: NetServer | undefined
-  private readonly image = utils.generateKeyPairSync('ed25519')
+  private readonly image = sshKeyPair()
   private pinned: { hostKey: string; authorized: string } | undefined
   /** Keeps the image's host key after the bootstrap, until `release`. */
   private held = false
@@ -97,8 +98,7 @@ export class FakeMachine {
 
   /** Changes the host key, as a machine that was replaced would. */
   rekey(): void {
-    if (this.pinned != null)
-      this.pinned.hostKey = utils.generateKeyPairSync('ed25519').private
+    if (this.pinned != null) this.pinned.hostKey = sshKeyPair().private
   }
 
   /** Ends every open connection. */

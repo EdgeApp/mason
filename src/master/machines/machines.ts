@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import type { Duplex } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
-import ssh2, { type Client as SshClient } from 'ssh2'
+import type { Client as SshClient } from 'ssh2'
 import type {
   TestMachine,
   TestMachineCapabilities,
@@ -40,12 +40,11 @@ import {
 import { parseRange } from './versions.js'
 import {
   OnwardError,
+  sshKeyPair,
   type MachineReach,
   type OnwardConnections,
   type OnwardTarget,
 } from '../relay/onward.js'
-
-const { utils } = ssh2
 
 /** The most an init script may be: 1 MiB of UTF-8. */
 export const INIT_SCRIPT_BYTES = 1_048_576
@@ -471,10 +470,8 @@ export class TestMachines extends EventEmitter {
     }
     let id = machineId()
     while (this.row(id) != null) id = machineId()
-    const machineKey = utils.generateKeyPairSync('ed25519', {
-      comment: `mason ${id}`,
-    })
-    const hostKey = utils.generateKeyPairSync('ed25519', { comment: id })
+    const machineKey = sshKeyPair(`mason ${id}`)
+    const hostKey = sshKeyPair(id)
     const { offer, size, provider } = resolved
     const token =
       offer.reach === 'outbound'

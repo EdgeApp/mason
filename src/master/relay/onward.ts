@@ -11,6 +11,29 @@ export type MachineReach =
   | { kind: 'inbound'; host: string; port: number }
   | { kind: 'outbound'; stream: () => Promise<Duplex> }
 
+/**
+ * An ed25519 key pair in OpenSSH form. ssh2's `generateKeyPairSync` drops
+ * the leading zero byte of a public key that starts with one (about one
+ * pair in two hundred), writing a pair neither ssh2 nor OpenSSH reads
+ * back; such a pair is made again.
+ */
+export function sshKeyPair(comment?: string): {
+  private: string
+  public: string
+} {
+  for (;;) {
+    const pair =
+      comment == null
+        ? utils.generateKeyPairSync('ed25519')
+        : utils.generateKeyPairSync('ed25519', { comment })
+    if (
+      !(utils.parseKey(pair.public) instanceof Error) &&
+      !(utils.parseKey(pair.private) instanceof Error)
+    )
+      return pair
+  }
+}
+
 /** One machine as the onward connection reaches it. */
 export interface OnwardTarget {
   id: string

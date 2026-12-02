@@ -9,7 +9,8 @@ import {
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
 import { MasterDatabase } from '../database.js'
-import { OnwardConnections, OnwardError } from '../relay/onward.js'
+import ssh2 from 'ssh2'
+import { OnwardConnections, OnwardError, sshKeyPair } from '../relay/onward.js'
 import { localOperator, type Actor } from '../roles.js'
 import {
   machineId,
@@ -199,6 +200,23 @@ const output = (r: Rig, id: string): string =>
 
 describe('Test machines', function () {
   this.timeout(60_000)
+
+  it('makes key pairs ssh2 reads back, past its generator’s dropped leading zero', () => {
+    const { generateKeyPairSync } = ssh2.utils
+    let short = 0
+    for (let i = 0; i < 2000; i++) {
+      const pair = sshKeyPair(i % 2 === 0 ? `tm-${i}` : undefined)
+      assert(!(ssh2.utils.parseKey(pair.public) instanceof Error), pair.public)
+      assert(!(ssh2.utils.parseKey(pair.private) instanceof Error))
+      // The generator's own pairs fail now and then: the case retried.
+      if (
+        ssh2.utils.parseKey(generateKeyPairSync('ed25519').public) instanceof
+        Error
+      )
+        short++
+    }
+    assert(short < 100, `${short} short keys in 2000`)
+  })
 
   describe('requests', () => {
     it('refuses each invalid field with its sentence', () => {

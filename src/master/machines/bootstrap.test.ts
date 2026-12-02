@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { describe, it } from 'mocha'
-import ssh2 from 'ssh2'
 import { bootstrapFile } from '../../test/fakeMachine.js'
+import { sshKeyPair } from '../relay/onward.js'
 import { bootstrapScript, machineTags, SSHD_DROP_IN } from './bootstrap.js'
 
-const { utils } = ssh2
-
 describe('The bootstrap script', () => {
-  const machine = utils.generateKeyPairSync('ed25519', { comment: 'mason' })
-  const host = utils.generateKeyPairSync('ed25519', { comment: 'host' })
+  const machine = sshKeyPair('mason')
+  const host = sshKeyPair('host')
   const input = {
     id: 'tm-abcdefgh23',
     machinePublicKey: machine.public,
