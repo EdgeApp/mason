@@ -1223,5 +1223,46 @@ describe('Backup coverage of the 1.x master schema', function () {
         snapshot.close()
       }
     })
+
+    it('U13.22p a node removal’s revocation is in the backup that follows it', async () => {
+      const master = c.master.master!
+      await c.startWorker({ name: 'w9' })
+      const fingerprint = c.fingerprint('w9')
+      await c.until(
+        () => master.mesh.latest(fingerprint),
+        10_000,
+        'w9 certified',
+      )
+      await quiet()
+      const pushes = commits()
+      clock += 120_000
+      master.registry.remove(fingerprint)
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        const rows = snapshot
+          .prepare(
+            'SELECT revoked_at FROM mesh_certificates WHERE node_fingerprint=?',
+          )
+          .all(fingerprint) as Array<{ revoked_at: number | null }>
+        assert(rows.length > 0)
+        for (const row of rows) assert.notEqual(row.revoked_at, null)
+        assert.equal(
+          (
+            snapshot
+              .prepare('SELECT removed FROM nodes WHERE fingerprint=?')
+              .get(fingerprint) as { removed: number }
+          ).removed,
+          1,
+        )
+      } finally {
+        snapshot.close()
+      }
+      await c.stopWorker('w9')
+    })
   })
 })

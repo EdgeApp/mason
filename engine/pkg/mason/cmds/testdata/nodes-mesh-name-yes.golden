@@ -1,0 +1,5 @@
+bravo → bravo-two
+  bravo-1@bravo → bravo-1@bravo-two
+  bravo-2@bravo → bravo-2@bravo-two
+Live leases on them: 1 (their holders must use the new ids)
+Renamed bravo to bravo-two
