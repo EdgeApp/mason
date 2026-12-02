@@ -833,7 +833,7 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert.equal(MASTER_SCHEMA, 37)
+    assert(MASTER_SCHEMA >= 37)
     assert.equal(
       (
         db
@@ -893,6 +893,56 @@ describe('Master database, setup and import', function () {
     })
     third.db.close()
     database.db.close()
+  })
+
+  it('migration 38 adds the mesh CA and certificates, and leaves existing nodes without a mesh name', () => {
+    const file = path.join(root, 'migration-38.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db
+      .prepare(
+        "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('mldsa65:old','','','worker','192.0.2.9',9310,'Renamed label',1)",
+      )
+      .run()
+    // Back to schema 37: no mesh tables, no mesh columns.
+    made.db.exec(`
+      DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
+      ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
+      UPDATE meta SET value='37' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert.equal(MASTER_SCHEMA, 38)
+    assert.deepEqual(
+      {
+        ...(db.prepare('SELECT mesh_name,mesh_port FROM nodes').get() as Json),
+      },
+      { mesh_name: null, mesh_port: null },
+    )
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM mesh_ca').get() as Json).n,
+      0,
+    )
+    assert.throws(
+      () =>
+        db
+          .prepare(
+            "INSERT INTO mesh_ca(id,master_name,certificate,private_key,created_at) VALUES(2,'m','c','k',1)",
+          )
+          .run(),
+      /CHECK constraint/,
+    )
+    db.prepare(
+      "INSERT INTO mesh_certificates(serial,node_fingerprint,mesh_name,public_key,not_before,not_after,issued_at) VALUES('5ab','mldsa65:old','old','pk',1,2,1)",
+    ).run()
+    // Replaying 38 keeps what is there.
+    db.exec("UPDATE meta SET value='37' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
+        .n,
+      1,
+    )
+    db.close()
   })
 
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {
