@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 38
+export const MASTER_SCHEMA = 39
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -871,6 +871,25 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
       valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
     ) STRICT;`),
+  // 39: address pairs' assignments: a row per claim of a pool pair by a test
+  // machine, per span the pair's reserved IP was on a droplet outside Mason
+  // (`outside`), and per span the reserved IP was gone (`gone`). Rows are
+  // never deleted. At most one open row per pair, and at most one open claim
+  // per machine.
+  (db): void =>
+    db.exec(`CREATE TABLE IF NOT EXISTS address_assignments (
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL,
+      account TEXT NOT NULL, machine TEXT, droplet TEXT,
+      state TEXT NOT NULL CHECK(state IN ('pending','assigned','outside','gone','released')),
+      claimed_by TEXT NOT NULL,
+      via TEXT NOT NULL CHECK(via IN ('request','create','reconcile')),
+      created_at INTEGER NOT NULL, assigned_at INTEGER, released_at INTEGER,
+      release_via TEXT CHECK(release_via IN ('request','destroy','ttl','stuck','create-failed','host-key-mismatch','outside','missed','failed','reconcile','removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_pair
+      ON address_assignments(name) WHERE state IN ('pending','assigned','outside','gone');
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_machine
+      ON address_assignments(machine) WHERE state IN ('pending','assigned');`),
 ]
 
 /**

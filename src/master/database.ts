@@ -4,8 +4,9 @@ import { migrateMaster } from './schema.js'
 
 /**
  * Audited actions that are not settings edits, so they do not back up
- * before the hourly tick: runs, sign-ins, a discovery run, and the Apple
- * sign-in's code steps. An entry ending in `.` names every action under it.
+ * before the hourly tick: runs, sign-ins, a discovery run, the Apple
+ * sign-in's code steps, and address pairs' claims, releases and DNS fixes
+ * (hourly state). An entry ending in `.` names every action under it.
  */
 export const NOT_EDITS: readonly string[] = [
   'run.',
@@ -15,6 +16,9 @@ export const NOT_EDITS: readonly string[] = [
   'apple.code',
   'testMachine.',
   'ssh.session',
+  'addressPair.claim',
+  'addressPair.release',
+  'addressPair.dnsFix',
 ]
 
 const isEdit = (action: string): boolean =>

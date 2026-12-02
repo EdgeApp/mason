@@ -79,6 +79,8 @@ import {
 } from './machines/fixtureProvider.js'
 import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
+import { AddressPairs } from './addresses/pairs.js'
+import { addressPairsArea } from './addresses/settings.js'
 import { CloudSpend, monthStart } from './machines/spend.js'
 import { OnwardConnections } from './relay/onward.js'
 import { auditRecords, type RelayRecords } from './relay/records.js'
@@ -309,6 +311,8 @@ export class Master {
   readonly pools: Pools
   /** The providers test machines are made in, in order. */
   readonly machineProviders: MachineProviders
+  /** The pool of DNS/IP address pairs test machines can be given. */
+  readonly addressPairs: AddressPairs
   /** Every source of cloud spend, under one monthly budget. */
   readonly cloudSpend: CloudSpend
   readonly testMachines: TestMachines
@@ -640,6 +644,7 @@ export class Master {
             .filter((pool) => pool.account === id)
             .map((pool) => `pool ${pool.name}`),
           ...this.cloudHosts.usedBy(id),
+          ...this.addressPairs.usedBy(id),
         ],
         (id) => this.cloudHosts.list().some((row) => row.account === id),
       ),
@@ -671,6 +676,14 @@ export class Master {
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       setting: (): TestMachinesSetting | undefined =>
         this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      providerOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+    })
+    this.settings.register('addressPairs', addressPairsArea)
+    this.addressPairs = new AddressPairs({
+      database: this.database,
+      settings: this.settings,
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
     })

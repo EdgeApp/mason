@@ -31,6 +31,7 @@ import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { sshKeyPair } from './relay/onward.js'
 import { localOperator } from './roles.js'
+import { storeSetting } from './settings.js'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -115,6 +116,7 @@ const HOURLY = [
   'xcode_mirrors',
   'test_machines',
   'test_machine_output',
+  'address_assignments',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']
@@ -136,7 +138,20 @@ const SETTINGS_AREAS = [
   'storage',
   'testMachines',
   'sshCa',
+  'addressPairs',
 ]
+/** A placeholder pool pair: the `addressPairs` area refuses API writes. */
+const POOL_PAIR = {
+  name: 'pair-1.example.com',
+  ip: '203.0.113.10',
+  account: 'do-a',
+  region: 'nyc3',
+  domain: 'example.com',
+  label: 'pair-1',
+  recordId: '1',
+  addedAt: 1796032800000,
+  addedBy: 'local operator',
+}
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
 
@@ -529,6 +544,13 @@ describe('Backup coverage of the 1.x master schema', function () {
         regions: ['nyc3'],
         maxTtlMinutes: 600,
       })
+      storeSetting(
+        db,
+        'addressPairs',
+        { pairs: [POOL_PAIR] },
+        localOperator,
+        clock,
+      )
       // The SSH CA, made on the push-then-save path (backups are configured),
       // and a certificate it issued.
       await master.sshCa.ensure()
@@ -1251,6 +1273,82 @@ describe('Backup coverage of the 1.x master schema', function () {
         })
         assert.deepEqual(value('testMachines'), { maxTtlMinutes: 900 })
         assert.deepEqual(value('sshCa'), master.sshCa.stored())
+      } finally {
+        restored.db.close()
+      }
+    })
+
+    it('U13.22r a restore keeps the addressPairs pool and the address_assignments rows; an import backs up within the debounce, claims and releases do not', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      assert(SETTINGS_AREAS.includes('addressPairs'))
+      assert(HOURLY.includes('address_assignments'))
+      const pool = {
+        pairs: [
+          POOL_PAIR,
+          {
+            ...POOL_PAIR,
+            name: 'pair-2.example.com',
+            ip: '203.0.113.11',
+            label: 'pair-2',
+            recordId: '2',
+          },
+        ],
+      }
+      storeSetting(db, 'addressPairs', pool, localOperator, clock)
+      db.prepare(
+        "INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at,assigned_at) VALUES('pair-1.example.com','203.0.113.10','do-a','tm-aaaaaaaaaa','101','assigned','key:k1','request',?,?)",
+      ).run(clock, clock)
+      db.prepare(
+        "INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at,released_at,release_via) VALUES('pair-2.example.com','203.0.113.11','do-a',NULL,'202','released','master reconcile','reconcile',?,?,'reconcile')",
+      ).run(clock - 60_000, clock)
+      clock += 120_000
+      master.database.audit(
+        localOperator,
+        'addressPair.claim',
+        'pair-1.example.com tm-aaaaaaaaaa',
+      )
+      master.database.audit(
+        localOperator,
+        'addressPair.release',
+        'pair-1.example.com tm-aaaaaaaaaa',
+      )
+      master.database.audit(localOperator, 'addressPair.dnsFix', 'pair-1')
+      assert.equal(live().length, 0, 'a claim or release scheduled a backup')
+      master.database.audit(
+        localOperator,
+        'addressPair.import',
+        'pair-2.example.com',
+      )
+      assert.equal(live().length, 1, 'an import is a settings edit')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      const target = path.join(c.root, 'restored-pairs.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-pairs-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        assert.deepEqual(
+          JSON.parse(
+            (
+              restored.db
+                .prepare("SELECT value FROM settings WHERE area='addressPairs'")
+                .get() as { value: string }
+            ).value,
+          ),
+          pool,
+        )
+        assert.deepEqual(
+          rowsOf(restored.db, 'address_assignments'),
+          rowsOf(db, 'address_assignments'),
+        )
+        assert.equal(rowsOf(restored.db, 'address_assignments').length, 2)
       } finally {
         restored.db.close()
       }

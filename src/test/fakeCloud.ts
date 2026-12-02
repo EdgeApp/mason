@@ -9,6 +9,8 @@ import {
   type Catalog,
   type FirewallRule,
   type SpacesGrant,
+  type ARecord,
+  type ReservedIp,
 } from '../master/cloud/digitalocean.js'
 import { PAIRING_FILE } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
@@ -346,5 +348,55 @@ export class FakeCloud implements CloudProvider {
   /** Stops every machine still running. */
   async close(): Promise<void> {
     for (const machine of this.machines.values()) await machine.node?.close()
+  }
+  /** The account's reserved IPs, by address. */
+  readonly reservedIpList = new Map<string, ReservedIp>()
+  /** Mason's reserved-IP calls, in order: `assign <ip> <droplet>`, `unassign <ip>`, `read <ip>`. */
+  readonly ipCalls: string[] = []
+  /** Adds a reserved IP to the account, on no droplet. */
+  addReservedIp(ip: string, region: string): void {
+    this.reservedIpList.set(ip, { ip, region, locked: false })
+  }
+  /** Assigns an IP as someone outside Mason would. */
+  assignOutside(ip: string, droplet: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) entry.dropletId = droplet
+  }
+  /** Unassigns an IP as someone outside Mason would. */
+  unassignOutside(ip: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  /** Deletes a reserved IP as someone outside Mason would. */
+  removeReservedIp(ip: string): void {
+    this.reservedIpList.delete(ip)
+  }
+  async reservedIps(): Promise<ReservedIp[]> {
+    return [...this.reservedIpList.values()].map((entry) => ({ ...entry }))
+  }
+  async reservedIp(ip: string): Promise<ReservedIp | undefined> {
+    this.ipCalls.push(`read ${ip}`)
+    const entry = this.reservedIpList.get(ip)
+    return entry == null ? undefined : { ...entry }
+  }
+  async assignReservedIp(ip: string, dropletId: string): Promise<void> {
+    this.ipCalls.push(`assign ${ip} ${dropletId}`)
+    const entry = this.reservedIpList.get(ip)
+    if (entry == null)
+      throw new ProviderError(`Fake has no reserved IP ${ip}`, 'missing')
+    entry.dropletId = dropletId
+  }
+  async unassignReservedIp(ip: string): Promise<void> {
+    this.ipCalls.push(`unassign ${ip}`)
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  async aRecords(domain: string): Promise<ARecord[]> {
+    return (this.dns.get(domain) ?? []).map((record) => ({
+      id: record.id,
+      name: record.name === '@' ? domain : `${record.name}.${domain}`,
+      label: record.name,
+      data: record.data,
+    }))
   }
 }

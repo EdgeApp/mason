@@ -605,3 +605,317 @@ describe('DigitalOcean provider', () => {
     )
   })
 })
+
+/**
+ * DigitalOcean's reserved-IP and A-record routes. Any DNS write fails the
+ * test: no reserved-IP or record read writes DNS.
+ */
+class ReservedIpApi {
+  server!: Server
+  base = ''
+  readonly requests: string[] = []
+  readonly bodies: Json[] = []
+  /** By address: region, droplet, and how many more reads it stays locked. */
+  readonly ips = new Map<
+    string,
+    { region: string; droplet: number | null; lockedReads: number }
+  >()
+  /** By action id: how many polls before it settles, and how it ends. */
+  readonly actions = new Map<
+    number,
+    {
+      ip: string
+      polls: number
+      end: 'completed' | 'errored' | 'never'
+      apply: () => void
+    }
+  >()
+  /** How the next action ends, and after how many polls. */
+  nextEnd: { end: 'completed' | 'errored' | 'never'; polls: number } = {
+    end: 'completed',
+    polls: 1,
+  }
+  /** A 404 for the next action's POST, as for an IP deleted meanwhile. */
+  vanishOnPost = false
+  records: Array<{ id: number; name: string; data: string }> = []
+  dnsWrites: string[] = []
+  private next = 900
+
+  async start(): Promise<void> {
+    this.server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString()
+        const body = text === '' ? undefined : (JSON.parse(text) as Json)
+        const url = new URL(req.url!, 'http://api')
+        this.requests.push(`${req.method} ${url.pathname}${url.search}`)
+        if (body != null) this.bodies.push(body)
+        const send = (status: number, value?: unknown): void => {
+          res.writeHead(status, { 'Content-Type': 'application/json' })
+          res.end(value == null ? '' : JSON.stringify(value))
+        }
+        const missing = (): void =>
+          send(404, {
+            id: 'not_found',
+            message: 'The resource you were accessing could not be found.',
+          })
+        const view = (ip: string): Json => {
+          const entry = this.ips.get(ip)!
+          const locked = entry.lockedReads > 0
+          if (locked) entry.lockedReads--
+          return {
+            ip,
+            region: { slug: entry.region, name: entry.region },
+            droplet: entry.droplet == null ? null : { id: entry.droplet },
+            locked,
+            project_id: 'p',
+          }
+        }
+        let match: RegExpExecArray | null
+        const route = `${req.method} ${url.pathname}`
+        if (url.pathname.startsWith('/v2/domains') && req.method !== 'GET') {
+          this.dnsWrites.push(route)
+          send(500, { id: 'error', message: 'no DNS writes here' })
+        } else if (route === 'GET /v2/reserved_ips') {
+          const page = Number(url.searchParams.get('page'))
+          const all = [...this.ips.keys()]
+          send(200, {
+            reserved_ips: all.slice(page - 1, page).map(view),
+            links: page < all.length ? { pages: { next: 'more' } } : {},
+          })
+        } else if (
+          (match = /^GET \/v2\/reserved_ips\/([0-9.]+)$/.exec(route)) != null
+        ) {
+          if (this.ips.has(match[1]!))
+            send(200, { reserved_ip: view(match[1]!) })
+          else missing()
+        } else if (
+          (match = /^POST \/v2\/reserved_ips\/([0-9.]+)\/actions$/.exec(
+            route,
+          )) != null
+        ) {
+          const ip = match[1]!
+          if (this.vanishOnPost || !this.ips.has(ip)) {
+            this.vanishOnPost = false
+            missing()
+            return
+          }
+          const id = this.next++
+          const entry = this.ips.get(ip)!
+          this.actions.set(id, {
+            ip,
+            ...this.nextEnd,
+            apply: () => {
+              entry.droplet = body.type === 'assign' ? body.droplet_id : null
+            },
+          })
+          send(201, { action: { id, status: 'in-progress', type: body.type } })
+        } else if (
+          (match = /^GET \/v2\/reserved_ips\/([0-9.]+)\/actions\/(\d+)$/.exec(
+            route,
+          )) != null
+        ) {
+          const action = this.actions.get(Number(match[2]))!
+          let status = 'in-progress'
+          if (action.end !== 'never' && --action.polls <= 0) {
+            status = action.end
+            if (status === 'completed') action.apply()
+          }
+          send(200, { action: { id: Number(match[2]), status } })
+        } else if (
+          (match = /^GET \/v2\/domains\/([^/]+)\/records$/.exec(route)) != null
+        ) {
+          const page = Number(url.searchParams.get('page'))
+          assert.equal(url.searchParams.get('type'), 'A')
+          send(200, {
+            domain_records: this.records.slice((page - 1) * 2, page * 2),
+            links:
+              page * 2 < this.records.length ? { pages: { next: 'more' } } : {},
+          })
+        } else missing()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      this.server.listen(0, '127.0.0.1', resolve),
+    )
+    this.base = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/v2`
+  }
+}
+
+describe('DigitalOcean reserved IPs and A records', () => {
+  const api = new ReservedIpApi()
+  let clock = 1_000_000
+  const waits: number[] = []
+  let provider: DigitalOcean
+  before(async () => {
+    await api.start()
+    provider = new DigitalOcean(
+      'dop_v1_token',
+      api.base,
+      async (ms) => {
+        waits.push(ms)
+        clock += ms
+      },
+      () => clock,
+    )
+  })
+  after(() => {
+    api.server.close()
+  })
+  const reset = (): void => {
+    api.requests.length = 0
+    api.bodies.length = 0
+    waits.length = 0
+    api.nextEnd = { end: 'completed', polls: 1 }
+  }
+
+  it('lists reserved IPs across pages and reads one; a missing one is undefined', async () => {
+    api.ips.set('203.0.113.10', {
+      region: 'nyc3',
+      droplet: null,
+      lockedReads: 0,
+    })
+    api.ips.set('203.0.113.11', { region: 'sfo3', droplet: 42, lockedReads: 0 })
+    reset()
+    assert.deepEqual(await provider.reservedIps(), [
+      { ip: '203.0.113.10', region: 'nyc3', locked: false },
+      { ip: '203.0.113.11', region: 'sfo3', dropletId: '42', locked: false },
+    ])
+    assert.deepEqual(api.requests, [
+      'GET /v2/reserved_ips?per_page=200&page=1',
+      'GET /v2/reserved_ips?per_page=200&page=2',
+    ])
+    assert.deepEqual(await provider.reservedIp('203.0.113.11'), {
+      ip: '203.0.113.11',
+      region: 'sfo3',
+      dropletId: '42',
+      locked: false,
+    })
+    assert.equal(await provider.reservedIp('203.0.113.99'), undefined)
+  })
+
+  it('assigns through an action it polls every 2 s to completed, after waiting out a lock', async () => {
+    api.ips.set('203.0.113.10', {
+      region: 'nyc3',
+      droplet: null,
+      lockedReads: 2,
+    })
+    reset()
+    api.nextEnd = { end: 'completed', polls: 3 }
+    await provider.assignReservedIp('203.0.113.10', '77')
+    assert.equal(api.ips.get('203.0.113.10')!.droplet, 77)
+    assert.deepEqual(api.bodies, [{ type: 'assign', droplet_id: 77 }])
+    assert.deepEqual(
+      api.requests.map((request) => request.replace(/\d{3}$/, 'N')),
+      [
+        'GET /v2/reserved_ips/203.0.113.10',
+        'GET /v2/reserved_ips/203.0.113.10',
+        'GET /v2/reserved_ips/203.0.113.10',
+        'POST /v2/reserved_ips/203.0.113.10/actions',
+        'GET /v2/reserved_ips/203.0.113.10/actions/N',
+        'GET /v2/reserved_ips/203.0.113.10/actions/N',
+        'GET /v2/reserved_ips/203.0.113.10/actions/N',
+      ],
+    )
+    assert(waits.every((ms) => ms === 2000))
+    // Already on that droplet: nothing is posted.
+    reset()
+    await provider.assignReservedIp('203.0.113.10', '77')
+    assert.deepEqual(api.requests, ['GET /v2/reserved_ips/203.0.113.10'])
+    // No such IP.
+    await assert.rejects(
+      provider.assignReservedIp('203.0.113.99', '77'),
+      (error: unknown) =>
+        error instanceof ProviderError &&
+        error.kind === 'missing' &&
+        error.message === 'DigitalOcean has no reserved IP 203.0.113.99',
+    )
+    // Deleted between the read and the action.
+    api.vanishOnPost = true
+    await assert.rejects(
+      provider.assignReservedIp('203.0.113.11', '77'),
+      (error: unknown) =>
+        error instanceof ProviderError && error.kind === 'missing',
+    )
+  })
+
+  it('fails an errored action, and one or a lock that outlasts 90 s', async () => {
+    api.ips.set('203.0.113.10', {
+      region: 'nyc3',
+      droplet: null,
+      lockedReads: 0,
+    })
+    reset()
+    api.nextEnd = { end: 'errored', polls: 1 }
+    await assert.rejects(
+      provider.assignReservedIp('203.0.113.10', '78'),
+      (error: unknown) =>
+        error instanceof ProviderError &&
+        error.kind === 'other' &&
+        error.message ===
+          'DigitalOcean assign of reserved IP 203.0.113.10 failed',
+    )
+    reset()
+    api.nextEnd = { end: 'never', polls: 0 }
+    const start = clock
+    await assert.rejects(
+      provider.assignReservedIp('203.0.113.10', '78'),
+      (error: unknown) =>
+        error instanceof ProviderError &&
+        error.kind === 'other' &&
+        error.message ===
+          'DigitalOcean assign of reserved IP 203.0.113.10 did not finish in 90 s',
+    )
+    assert.equal(clock - start, 90_000)
+    reset()
+    api.ips.get('203.0.113.11')!.lockedReads = 1000
+    await assert.rejects(
+      provider.unassignReservedIp('203.0.113.11'),
+      /did not finish in 90 s/,
+    )
+    api.ips.get('203.0.113.11')!.lockedReads = 0
+  })
+
+  it('unassigns through an action; an IP on no droplet, or none at all, is done', async () => {
+    api.ips.set('203.0.113.11', { region: 'sfo3', droplet: 42, lockedReads: 0 })
+    reset()
+    await provider.unassignReservedIp('203.0.113.11')
+    assert.equal(api.ips.get('203.0.113.11')!.droplet, null)
+    assert.deepEqual(api.bodies, [{ type: 'unassign' }])
+    reset()
+    await provider.unassignReservedIp('203.0.113.11')
+    assert.deepEqual(api.requests, ['GET /v2/reserved_ips/203.0.113.11'])
+    reset()
+    await provider.unassignReservedIp('203.0.113.99')
+    assert.deepEqual(api.requests, ['GET /v2/reserved_ips/203.0.113.99'])
+    // Deleted between the read and the action: done.
+    api.ips.get('203.0.113.11')!.droplet = 43
+    api.vanishOnPost = true
+    await provider.unassignReservedIp('203.0.113.11')
+  })
+
+  it('lists a domain’s A records across pages, with @ as the domain, and writes no DNS', async () => {
+    api.records = [
+      { id: 1, name: '@', data: '203.0.113.10' },
+      { id: 2, name: 'pair-1', data: '203.0.113.11' },
+      { id: 3, name: 'www', data: '198.51.100.5' },
+    ]
+    reset()
+    assert.deepEqual(await provider.aRecords('example.com'), [
+      { id: '1', name: 'example.com', label: '@', data: '203.0.113.10' },
+      {
+        id: '2',
+        name: 'pair-1.example.com',
+        label: 'pair-1',
+        data: '203.0.113.11',
+      },
+      { id: '3', name: 'www.example.com', label: 'www', data: '198.51.100.5' },
+    ])
+    assert.deepEqual(api.requests, [
+      'GET /v2/domains/example.com/records?type=A&per_page=200&page=1',
+      'GET /v2/domains/example.com/records?type=A&per_page=200&page=2',
+    ])
+    assert.deepEqual(api.dnsWrites, [])
+  })
+})

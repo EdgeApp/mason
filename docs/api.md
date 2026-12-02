@@ -3374,3 +3374,154 @@ which stderr says too: there, write `ssh <id>@<id>` and `scp <file>
 A Node `ssh2` client reaches a machine the same way: run `mason ssh
 --ensure-cert` for the certificate, spawn `mason ssh --proxy` as the
 socket, and authenticate with the store's key offering that certificate.
+
+## 20. Address pairs
+
+An address pair is a DNS name and an address that go together: a
+DigitalOcean reserved IP that already has an A record in one of the same
+account's domains. The master keeps a pool of them for test machines.
+Pairs are imported from DigitalOcean, never typed in, and Mason never
+creates, changes or deletes a reserved IP. The master answers these
+routes; a host forwards them to its master as it forwards the rest of
+`/api/v2`.
+
+### The pool and its states
+
+**`GET /api/v2/addresses`** (`testMachines.lease`) lists the pool by name;
+`?available=1` lists only the `free` pairs.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/addresses"
+```
+
+```ts
+import type { AddressPairs } from "@mason/api";
+
+export const answer: AddressPairs = {
+  pairs: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      account: "do-test",
+      region: "nyc3",
+      state: "assigned",
+      machine: "tm-abcdefghij",
+      assignedAt: 1796032800000,
+    },
+    {
+      name: "pair-2.example.com",
+      ip: "203.0.113.11",
+      account: "do-test",
+      region: "sfo3",
+      state: "free",
+    },
+  ],
+};
+```
+
+A pair's `state` is one of:
+
+- `free`: in the pool and on no droplet;
+- `pending`: held for a machine still being made, or a claim in progress;
+- `assigned`: on a Mason test machine, named in `machine` (every caller with
+  `testMachines.lease` sees which machine holds a pair) since `assignedAt`;
+- `outside`: DigitalOcean has the reserved IP on a droplet that is not a
+  Mason test machine; Mason never claims or unassigns it;
+- `invalid`: the reserved IP is gone, or the name's A record could not be
+  put back; `reason` says which. `invalid` wins over the other states.
+
+### Candidates
+
+**`GET /api/v2/addresses/candidates[?account=<id>]`**
+(`testMachines.manage`) reads the account's reserved IPs, domains and A
+records from DigitalOcean now. `account` may be left out when the master
+has one DigitalOcean account; with more it is 400 `Name the account: <ids>`,
+and an unknown account, a NoMac one or one with no key is 404 `No
+DigitalOcean account named <id>`. A candidate is an A record whose address
+is one of the account's reserved IPs. A name with more than one A record
+cannot join the pool and is listed in `skipped`; an IP with several names
+lists each, and only one of them can join. `held` says who has the
+reserved IP now: nobody (`free`), a Mason test machine (`mason`), or a
+droplet outside Mason (`outside`). A DigitalOcean error is 502 with its
+sentence.
+
+```ts
+import type { AddressCandidates } from "@mason/api";
+
+export const candidates: AddressCandidates = {
+  account: "do-test",
+  candidates: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      region: "nyc3",
+      domain: "example.com",
+      inPool: false,
+      held: "free",
+    },
+  ],
+  skipped: [
+    { name: "twice.example.com", reason: "twice.example.com has 2 A records" },
+  ],
+};
+```
+
+### Import and removal
+
+**`POST /api/v2/addresses`** (`testMachines.manage`) with `{account?,
+names: [...]}` adds the named candidates, all or none, and answers 201 with
+the listing. Each name is read again from DigitalOcean: one that is not a
+candidate now is 422 `<name> is not an A record of a reserved IP in
+<account>`; a name already in the pool is 409 `<name> is already in the
+pool`, and an IP already there under another name is 409 `<ip> is already
+in the pool as <other>`. Each name imported is one `addressPair.import`
+audit row, and the pool is backed up within the debounce like every
+settings edit. The account's token must be able to read its reserved IPs
+and domains, and to update and create records in the pair's domain: the
+master puts a pair's A record back when it drifts.
+
+```ts
+import type { AddressImportRequest } from "@mason/api";
+
+export const body: AddressImportRequest = {
+  account: "do-test",
+  names: ["pair-1.example.com"],
+};
+```
+
+**`DELETE /api/v2/addresses/:name`** (`testMachines.manage`) takes a pair
+out of the pool and answers `{ "removed": "<name>" }`; DigitalOcean is not
+asked. A pair a machine holds (`pending` or `assigned`) is 409 `Release
+<name> from <machine> first`; an unknown name is 404 `No address pair
+<name>`. Each removal is one `addressPair.remove` audit row.
+
+A cloud account whose pool has pairs cannot be removed: the refusal names
+them, `Account <id> is used by address pair <name>; change or remove it
+first`.
+
+### The addressPairs setting
+
+The pool is the `addressPairs` settings area, `{pairs: [{name, ip, account,
+region, domain, label, recordId, addedAt, addedBy}]}`, so it is in every
+backup. Only the address routes change it: `PUT
+/api/v2/settings/addressPairs` is refused with 403 `Address pairs are
+changed with mason address`. Where each pair is lives in the
+`address_assignments` table (hourly state in the backup); DigitalOcean is
+always read again for it.
+
+### mason address
+
+```
+mason address list [--available] [--json]
+mason address candidates [--account <id>] [--json]
+mason address import <name>... [--account <id>] [--json]
+mason address remove <name>
+```
+
+Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
+control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
+MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
+and a `Skipped <name>: <reason>` line for each skipped name, `import`
+prints `Added <name> (<ip>, <region>)` for each name, and `remove` prints
+`Removed <name>`. `--json` prints the answer as it is. A refusal exits 1
+with `HTTP <status>: <error>`.
