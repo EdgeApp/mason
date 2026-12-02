@@ -1,0 +1,5 @@
+CA  sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1  made 2026-11-30T00:53:20.000Z  master mason-master  not backed up
+State  unbacked: The mesh CA is not backed up: configure backups. A master restored without it reissues every mesh certificate
+NAME          ROLE    ADDRESS  VERSION  CERTIFICATE-UNTIL         CONNECTED
+mason-master  master  -        1.2.2    2026-12-03T01:03:20.000Z  yes
+Revoked: none

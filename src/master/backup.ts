@@ -472,6 +472,8 @@ export class Backups {
   private failures = 0
   /** The deploy key and repository a save has just paired (`untriedPairing`), until that save's edit. */
   private newPairing: string | undefined
+  /** Called after each backup that succeeded or found nothing changed (`onSucceeded`). */
+  private readonly succeeded = new Set<() => void>()
   constructor(
     private readonly options: {
       master: MasterDatabase
@@ -706,6 +708,19 @@ export class Backups {
     }
   }
 
+  /**
+   * Calls `listener` after each backup run or change that succeeded or
+   * found nothing changed, once its retry is cleared: never after a failed
+   * one, nor once stopping. A listener that throws is logged and the others
+   * still run. Returns its unsubscribe.
+   */
+  onSucceeded(listener: () => void): () => void {
+    this.succeeded.add(listener)
+    return () => {
+      this.succeeded.delete(listener)
+    }
+  }
+
   /** Runs `work` once everything queued before it has finished. */
   private exclusive<T>(work: () => Promise<T>): Promise<T> {
     const result = this.queue.then(work, work)
@@ -912,6 +927,14 @@ export class Backups {
     if (this.scheduled?.retry === true) this.cancel()
     if (this.scheduled == null && !this.pending)
       this.db.prepare("DELETE FROM meta WHERE key='backup_due_at'").run()
+    for (const listener of [...this.succeeded])
+      try {
+        listener()
+      } catch (error) {
+        ;(this.options.log ?? console.log)(
+          `A backup listener failed: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
   }
 
   /**

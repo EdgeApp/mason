@@ -105,18 +105,22 @@ export async function serveControl(
     })
     socket.on('error', () => socket.destroy())
   })
-  const previous = process.umask(0o177)
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
+  // The socket is bound inside listen(), synchronously, so the owner-only
+  // umask is held for that call alone: held across the wait for
+  // 'listening', it would apply to whatever else the process creates
+  // meanwhile (a backup's scratch directory, made 0600 and unusable).
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    const previous = process.umask(0o177)
+    try {
       server.listen(socketPath, () => {
         server.off('error', reject)
         resolve()
       })
-    })
-  } finally {
-    process.umask(previous)
-  }
+    } finally {
+      process.umask(previous)
+    }
+  })
   chmodSync(socketPath, 0o600)
   return {
     path: socketPath,
