@@ -228,6 +228,13 @@ export interface PoolsOptions {
   tickMs?: number
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
+  /** Other cloud spend in `[start, end)`, in dollars: test storage's stored bytes. */
+  storageSpend?: (start: number, end: number) => number
+  /**
+   * Whether any cloud account exists: each pass then works out the month's
+   * spend even with no pool, since test storage spends too.
+   */
+  hasCloudAccount?: () => boolean
   log?: (line: string) => void
 }
 
@@ -477,7 +484,10 @@ export class Pools {
     await this.ticking
   }
 
-  /** This month's spend: machine time at each size's price, plus snapshot storage. */
+  /**
+   * This month's spend: machine time at each size's price, snapshot
+   * storage, and test storage's stored bytes.
+   */
   async spend(now = this.now()): Promise<number> {
     const start = monthStart(now)
     const end = Math.min(now, monthEnd(now))
@@ -520,6 +530,7 @@ export class Pools {
         month
       total += Math.max(0, share) * row.size_gb * SNAPSHOT_GB_MONTH
     }
+    total += this.options.storageSpend?.(start, end) ?? 0
     return total
   }
 
@@ -530,6 +541,13 @@ export class Pools {
     if (this.spent != null && this.spent.dollars >= budget)
       return `The monthly cloud budget of $${budget} is spent`
     return undefined
+  }
+  /**
+   * Why cloud spend is refused: the month's spend, as the last pass found
+   * it, is at or over the budget. Test storage refuses a create with it.
+   */
+  budgetRefusal(): string | undefined {
+    return this.budgetReason()
   }
   /** The budget warning, for the master's notices. */
   notice(): string | undefined {
@@ -1028,8 +1046,13 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
   }
 
   private async pass(): Promise<void> {
-    if (this.stopped || this.accounts().length === 0) return
+    if (this.stopped) return
+    const accounts = this.accounts()
+    if (accounts.length === 0 && this.options.hasCloudAccount?.() !== true)
+      return
     this.spent = { at: this.now(), dollars: await this.spend() }
+    // No pool or machine: the spend is all there is to do.
+    if (accounts.length === 0) return
     const overBudget = this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {
       const provider = this.provider(account)

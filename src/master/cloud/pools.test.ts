@@ -1035,6 +1035,59 @@ export async function work(ctx: Stage) {
       'the removed pool’s machine retired',
     )
   })
+
+  it('U11.10 counts test storage’s stored bytes in the month’s spend, and a spent budget refuses a test Space', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const now = Date.now() + offset
+    const date = new Date(now)
+    const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+    const month =
+      Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - start
+    const before = await master.pools.spend(now)
+    // 1000 GiB stored since the month began: 1000 × $0.02 × the month's share so far.
+    db.prepare(
+      "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,bytes) VALUES('spend-check','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',?,?,?)",
+    ).run(start, now + 3_600_000, 1000 * 2 ** 30)
+    try {
+      const added = (await master.pools.spend(now)) - before
+      const expected = (1000 * 0.02 * (now - start)) / month
+      assert(Math.abs(added - expected) < 1e-9, `${added} vs ${expected}`)
+    } finally {
+      db.prepare("DELETE FROM test_storage WHERE name='spend-check'").run()
+    }
+    // A spent budget, once a pass has seen it, refuses a create and writes no row.
+    const cloudSetting = master.settings.value('cloud') as Json
+    await master.settings.set(admin, 'cloud', {
+      ...cloudSetting,
+      monthlyBudget: 0,
+    })
+    try {
+      offset += 1000
+      await wait(
+        () => master.pools.budgetRefusal() != null,
+        10_000,
+        'the pass to see the budget',
+      )
+      await assert.rejects(
+        master.testStorage.create(
+          { role: 'admin', accountId: 1, label: 'account:1' },
+          { region: 'sfo3', name: 'over-budget' },
+        ),
+        { message: 'The monthly cloud budget of $0 is spent' },
+      )
+      assert.equal(
+        db
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='over-budget'",
+          )
+          .get()!.n,
+        0,
+      )
+    } finally {
+      await master.settings.set(admin, 'cloud', cloudSetting)
+    }
+  })
 })
 
 describe('Pool machines older than the master', function () {
