@@ -607,7 +607,16 @@ describe('Projects, branch rules and build numbers', function () {
   })
 
   it('queues requested jobs only for branches the rules and key scopes allow', async () => {
-    const { node, admin } = await master()
+    // No network: the scheduler's mirror fetch waits on this remote, so the
+    // requested jobs stay queued, and fails once the test is done.
+    let release!: (error: Error) => void
+    const held = new Promise<never>((_resolve, reject) => {
+      release = reject
+    })
+    held.catch(() => undefined)
+    const { node, admin } = await master({
+      masterOptions: { remote: async () => await held },
+    })
     try {
       const keys = node.master!.keys
       assert.equal(
@@ -798,6 +807,7 @@ describe('Projects, branch rules and build numbers', function () {
         /disabled/,
       )
     } finally {
+      release(new Error('No network in this test'))
       await node.close()
     }
   })
