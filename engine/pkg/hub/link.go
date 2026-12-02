@@ -83,6 +83,10 @@ type Link struct {
 	// peerCert is a cluster peer's verified mesh certificate.
 	peerCert *x509.Certificate
 	cloud    []string
+	// sentCloud is the cloud list this hub last sent the peer (in its
+	// hello or a cloud frame). cloudMu orders those sends (Mesh.syncCloud).
+	cloudMu   sync.Mutex
+	sentCloud []string
 	// outbound is true on the side that dialed.
 	outbound bool
 	// bulk links carry one exchange and are never pinged.
@@ -283,6 +287,8 @@ func (l *Link) readLoop() {
 			l.onCredit(f)
 		case frameHello, framePeers:
 			l.m.learn(f.Peers)
+		case frameCloud:
+			l.m.learnCloud(l, f.Cloud)
 		}
 	}
 }

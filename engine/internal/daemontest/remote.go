@@ -93,6 +93,10 @@ type Cloud struct {
 	// is cancelled.
 	FailAfterCreated error
 	Hold             chan struct{}
+	// BusyFirst is how many candidates Allocate records, finds busy and
+	// stops (Abandoned) before the one it launches, as Device Farm's
+	// provider does under one device id.
+	BusyFirst int
 }
 
 func NewCloud() *Cloud {
@@ -104,6 +108,16 @@ func (f *Cloud) Allocate(ctx context.Context, spec cloudprov.CloudSpec, h cloudp
 	if f.AllocErr != nil {
 		return nil, f.AllocErr
 	}
+	for i := 0; i < f.BusyFirst; i++ {
+		busy := fmt.Sprintf("arn:aws:devicefarm:us-west-2:1:session:p/%s/busy%d", h.DeviceID, i)
+		if err := h.Created(busy); err != nil {
+			return nil, err
+		}
+		f.Mu.Lock()
+		f.Released = append(f.Released, busy)
+		f.Mu.Unlock()
+		h.Abandoned(busy, &cloudprov.DeviceMinutes{Metered: 1, Total: 1})
+	}
 	ref := "arn:aws:devicefarm:us-west-2:1:session:p/" + h.DeviceID + "/00000"
 	if h.Progress != nil {
 		h.Progress("PENDING")
@@ -112,7 +126,7 @@ func (f *Cloud) Allocate(ctx context.Context, spec cloudprov.CloudSpec, h cloudp
 		f.Mu.Lock()
 		f.Released = append(f.Released, ref)
 		f.Mu.Unlock()
-		h.Abandoned(ref)
+		h.Abandoned(ref, &cloudprov.DeviceMinutes{Metered: 1, Total: 1})
 		return nil, cloudprov.Errorf(cloudprov.Other, "cannot record the cloud session; it was stopped (%v)", err)
 	}
 	f.Mu.Lock()
@@ -128,7 +142,7 @@ func (f *Cloud) Allocate(ctx context.Context, spec cloudprov.CloudSpec, h cloudp
 		}
 	}
 	if ctx.Err() != nil {
-		h.Abandoned(ref)
+		h.Abandoned(ref, &cloudprov.DeviceMinutes{Metered: 1, Total: 1})
 		return nil, cloudprov.Errorf(cloudprov.Other, "cancelled")
 	}
 	now := time.Now()

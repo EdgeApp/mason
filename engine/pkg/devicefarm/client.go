@@ -3,7 +3,8 @@
 // sessions and account settings) and a cloudprov.RemoteProvider built on it.
 //
 // Device Farm lives in us-west-2 only. Credentials come from the standard AWS
-// chain of the process, or from an explicit credentials file or profile. The
+// chain of the process, from an explicit credentials file or profile, or,
+// in Mason's engine, from static credentials its master pushed. The
 // session endpoint URL is itself a credential, so everything this package
 // reports passes through Redact first.
 package devicefarm
@@ -57,6 +58,22 @@ type Options struct {
 	// Endpoint overrides the API endpoint, ahead of MAESTRO_D_DEVICEFARM_ENDPOINT.
 	// It is for tests.
 	Endpoint string
+	// Static, when set, are the only credentials the client uses: the
+	// shared files, the profile and the process's environment are not
+	// read (Mason's engine, whose master pushes them).
+	Static *StaticCredentials
+	// SessionLimit bounds each remote access session the provider
+	// launches (Allocation.Expires); 0, or more than Device Farm's
+	// SessionLimit, is SessionLimit.
+	SessionLimit time.Duration
+}
+
+// StaticCredentials are an access key, its secret and, for temporary
+// credentials, a session token.
+type StaticCredentials struct {
+	AccessKeyID     string
+	SecretAccessKey string
+	SessionToken    string
 }
 
 // Client talks to the Device Farm API for one project.
@@ -78,6 +95,13 @@ type Client struct {
 // New loads the AWS configuration, resolves credentials once (so a daemon
 // without credentials fails fast) and returns a client.
 func New(ctx context.Context, opts Options) (*Client, error) {
+	endpoint := opts.Endpoint
+	if endpoint == "" {
+		endpoint = os.Getenv(EnvEndpoint)
+	}
+	if opts.Static != nil {
+		return newStatic(opts, endpoint)
+	}
 	loadOpts := []func(*config.LoadOptions) error{config.WithRegion(Region)}
 	if opts.CredentialsFile != "" {
 		loadOpts = append(loadOpts, config.WithSharedCredentialsFiles([]string{opts.CredentialsFile}))
@@ -89,10 +113,6 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	}
 	if opts.Profile != "" {
 		loadOpts = append(loadOpts, config.WithSharedConfigProfile(opts.Profile))
-	}
-	endpoint := opts.Endpoint
-	if endpoint == "" {
-		endpoint = os.Getenv(EnvEndpoint)
 	}
 	if endpoint != "" {
 		// A test endpoint never needs retries; they only slow failures down.
@@ -112,7 +132,32 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	if !creds.HasKeys() {
 		return nil, ErrNoCredentials
 	}
-	project := opts.Project
+	return newClient(cfg, creds, opts.Project), nil
+}
+
+// newStatic is New with Options.Static: an AWS configuration built from
+// those credentials alone, in Region, reading no shared file and no
+// environment variable but the test endpoint.
+func newStatic(opts Options, endpoint string) (*Client, error) {
+	st := opts.Static
+	if st.AccessKeyID == "" || st.SecretAccessKey == "" {
+		return nil, ErrNoCredentials
+	}
+	creds := aws.Credentials{AccessKeyID: st.AccessKeyID, SecretAccessKey: st.SecretAccessKey, SessionToken: st.SessionToken, Source: "static"}
+	cfg := aws.Config{
+		Region:      Region,
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return creds, nil }),
+	}
+	if endpoint != "" {
+		// A test endpoint never needs retries; they only slow failures down.
+		cfg.BaseEndpoint, cfg.RetryMaxAttempts = aws.String(endpoint), 1
+	}
+	return newClient(cfg, creds, opts.Project), nil
+}
+
+// newClient is the client for cfg, whose credentials resolved to creds,
+// and project (empty: MAESTRO_D_DEVICEFARM_PROJECT, then "maestro-d").
+func newClient(cfg aws.Config, creds aws.Credentials, project string) *Client {
 	if project == "" {
 		project = os.Getenv(EnvProject)
 	}
@@ -126,7 +171,7 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		project:  project,
 		catalog:  map[string]catalogEntry{},
 		now:      time.Now,
-	}, nil
+	}
 }
 
 // noCredentials wraps a credential resolution failure as ErrNoCredentials,

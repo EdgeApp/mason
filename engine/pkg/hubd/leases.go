@@ -654,7 +654,7 @@ func (t *leaseTable) remove(e *leaseEntry, removedDevice string) bool {
 // A cloud device's hint is a new cloud lease, since its id never comes back.
 func (s *Server) goneLeaseErr(lease, id string) *daemon.Error {
 	hint := "maestro-d device list"
-	if local, _, _ := strings.Cut(id, "@"); len(s.deps.Providers) > 0 && cloudIDPattern.MatchString(local) {
+	if local, _, _ := strings.Cut(id, "@"); s.HasCloudProviders() && cloudIDPattern.MatchString(local) {
 		hint = "maestro-d lease --location cloud --platform ios|android"
 	}
 	return daemon.Errorf(daemon.CodeLeaseExpired, "lease %s on device %s has ended, and the device is gone with it; take a new lease (%s)", lease, id, hint).
@@ -1052,7 +1052,7 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 				daemon.WriteError(w, daemon.Errorf(daemon.CodeLeaseExpired, "lease %s on %s %s", header, id, endRemoved).WithDetails("lease", header))
 				return
 			}
-			if header := r.Header.Get(daemon.HeaderLease); mode != daemon.LeaseOpen && header != "" && len(s.deps.Providers) > 0 && cloudIDPattern.MatchString(id) && !s.leases.isLive(header) && !s.known(id) {
+			if header := r.Header.Get(daemon.HeaderLease); mode != daemon.LeaseOpen && header != "" && s.HasCloudProviders() && cloudIDPattern.MatchString(id) && !s.leases.isLive(header) && !s.known(id) {
 				daemon.WriteError(w, s.goneLeaseErr(header, id))
 				return
 			}
@@ -1625,7 +1625,7 @@ func (s *Server) leaseMaxInfo(d daemon.DeviceInfo) time.Duration {
 	}
 	if d.Provider != "" {
 		// A cloud device lives at most as long as its provider's session.
-		max = min(max, cloudLeaseMax)
+		max = min(max, s.cloudLeaseMax())
 	}
 	return max
 }

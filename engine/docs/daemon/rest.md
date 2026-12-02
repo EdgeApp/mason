@@ -295,8 +295,14 @@ name), `app.installed` and `app.uninstalled` (`message` the app id),
 `device.allocating` (a cloud launch: `message` is the provider session's
 state, such as `PENDING_CONCURRENCY`), `device.released` (a cloud device's
 session ended: `message` is the reason — `idle`, `session-limit`,
-`deleted`, `stopped`, `daemon-exit`, `lease-end` or `orphaned` — and
-`deviceMinutes` the time it used), `device.ended` (the provider ended a
+`deleted`, `stopped`, `daemon-exit`, `lease-end`, `orphaned`,
+`launch-failed`, `credentials-removed` or `retried` — `deviceMinutes` the
+time it used, and `cloud` its session: provider, account, ref, platform,
+start, with `releasePending: true` when the stop failed and a `retried` one
+follows), `session.abandoned` (a cloud session a launch gave up before its
+device existed, such as a busy candidate: `cloud` and `deviceMinutes` as on
+`device.released`, but no device ends, since the launch may still create
+that device id), `device.ended` (the provider ended a
 cloud session: `message` the reason), `device.capture` (a device with screen capture: `message`
 is `capturing`, `unavailable` or `lost`, `error` the reason; an on-demand
 capture stopping when nobody watches is not published), `daemon.shutdown`,

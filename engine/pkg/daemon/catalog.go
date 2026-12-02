@@ -354,6 +354,9 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
+	if slices.Contains(q.Location, LocationCloud) && !s.requireCloudPerm(w, r) {
+		return
+	}
 	res := CatalogResult{Envelope: Envelope{OK: true}}
 	if len(q.Location) == 0 || slices.Contains(q.Location, LocationLocal) || slices.Contains(q.Location, LocationMesh) {
 		if res, e = s.registry.Catalog(q.Platform, q.Available); e != nil {

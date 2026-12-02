@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -192,6 +193,9 @@ type Mesh struct {
 	peers   map[string]*peerState
 	dialers map[string]*dialer
 	change  chan struct{}
+	// cloud lists the cloud providers this hub launches devices on: the
+	// Config's, then SetCloud's. Guarded by mu, as each link's cloud is.
+	cloud []string
 
 	// browses counts the launch browses (tests assert there is one).
 	browses atomic.Int32
@@ -199,6 +203,8 @@ type Mesh struct {
 	// afterLinked, when set (tests), runs in a merged event stream's loop
 	// right after it read the linked peers.
 	afterLinked atomic.Pointer[func()]
+	// beforeRegister, when set (tests), runs as registerLink starts.
+	beforeRegister atomic.Pointer[func(*Link)]
 
 	cache fanoutCache
 
@@ -249,7 +255,7 @@ func New(cfg Config) *Mesh {
 	}
 	cfg.defaults()
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Mesh{cfg: cfg, instance: uuid.New().String(), ctx: ctx, cancel: cancel,
+	return &Mesh{cfg: cfg, instance: uuid.New().String(), ctx: ctx, cancel: cancel, cloud: slices.Clone(cfg.Cloud),
 		peers: map[string]*peerState{}, dialers: map[string]*dialer{}, change: make(chan struct{}),
 		cache: fanoutCache{entries: map[string]fanoutEntry{}}, bulkSems: map[string]chan struct{}{}, peerIDs: map[string]peerID{},
 		cdialers: map[string]*clusterDialer{}, transports: map[string]Transport{}, apiVersion: daemon.APIVersion}
@@ -694,10 +700,74 @@ func (m *Mesh) hello() Frame {
 	if m.cfg.Cluster {
 		// A cluster node's address and peers come from the pushed list.
 		return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-			MasonVersion: m.cfg.MasonVersion, Instance: m.instance}
+			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList()}
 	}
 	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-		Instance: m.instance, Addr: m.cfg.Advertise, Port: m.port, TLS: m.useTLS, Peers: m.peerRefs(), Cloud: m.cfg.Cloud}
+		Instance: m.instance, Addr: m.cfg.Advertise, Port: m.port, TLS: m.useTLS, Peers: m.peerRefs(), Cloud: m.cloudList()}
+}
+
+// cloudList is the cloud providers this hub announces.
+func (m *Mesh) cloudList() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.cloud)
+}
+
+// SetCloud changes the cloud providers this hub announces (Mason's engine:
+// ["devicefarm"] once its master pushed Device Farm credentials, nil once
+// they are removed). Linked peers get a cloud frame at once, and new links
+// the list in the hello, so their routeCloud picks this hub. A link that
+// sent its hello before this call and registers after it gets the frame
+// from registerLink (syncCloud). A peer that predates the frame ignores it
+// and keeps the hello's list.
+func (m *Mesh) SetCloud(providers []string) {
+	m.mu.Lock()
+	m.cloud = slices.Clone(providers)
+	var links []*Link
+	for _, p := range m.peers {
+		if p.link != nil && p.link.alive() && !p.link.bulk {
+			links = append(links, p.link)
+		}
+	}
+	m.mu.Unlock()
+	for _, l := range links {
+		m.syncCloud(l)
+	}
+}
+
+// writeHello sends l's peer this hub's hello and records the cloud list it
+// carried.
+func (m *Mesh) writeHello(l *Link) error {
+	l.cloudMu.Lock()
+	defer l.cloudMu.Unlock()
+	f := m.hello()
+	l.sentCloud = f.Cloud
+	return l.writeFrame(f)
+}
+
+// syncCloud sends l's peer a cloud frame when this hub's cloud list differs
+// from the one it last sent the peer. Sends to one link are serialized and
+// each reads the current list, so the last one carries the latest.
+func (m *Mesh) syncCloud(l *Link) {
+	l.cloudMu.Lock()
+	defer l.cloudMu.Unlock()
+	cur := m.cloudList()
+	if slices.Equal(cur, l.sentCloud) {
+		return
+	}
+	if err := l.writeFrame(Frame{T: frameCloud, Cloud: slices.Clone(cur)}); err != nil {
+		m.logf("link %s: cloud frame: %v", l.peer, err)
+		return
+	}
+	l.sentCloud = cur
+}
+
+// learnCloud records the cloud providers a linked peer announced in a
+// cloud frame.
+func (m *Mesh) learnCloud(l *Link, providers []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l.cloud = slices.Clone(providers)
 }
 
 // peerRefs lists the linked peers, for hello and peers frames. Only an
@@ -760,7 +830,7 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 		// (startBulk).
 		return l, nil
 	}
-	if err := l.writeFrame(m.hello()); err != nil {
+	if err := m.writeHello(l); err != nil {
 		l.close(websocket.StatusInternalError, "hello failed")
 		return nil, err
 	}
@@ -833,6 +903,9 @@ func (m *Mesh) register(l *Link) bool {
 // with this hub's name, or a second hub with a linked peer's name, is
 // refused rather than replacing the live link.
 func (m *Mesh) registerLink(l *Link) (bool, *daemon.Error) {
+	if f := m.beforeRegister.Load(); f != nil {
+		(*f)(l)
+	}
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		// Close has collected (or is collecting) the links to end: one
@@ -882,6 +955,8 @@ func (m *Mesh) registerLink(l *Link) (bool, *daemon.Error) {
 		dir = "outbound"
 	}
 	m.logf("link %s up (%s, %s)", l.peer, dir, l.address())
+	// A SetCloud between the hello and this registration skipped l.
+	m.syncCloud(l)
 	m.cache.drop(l.peer)
 	go m.watch(l)
 	if m.cfg.Cluster {
@@ -1081,7 +1156,7 @@ func (m *Mesh) acceptLink(w http.ResponseWriter, r *http.Request) {
 	// away, going away, once this hub is stopping.
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DialTimeout)
 	defer cancel()
-	if err := l.writeFrame(m.hello()); err != nil {
+	if err := m.writeHello(l); err != nil {
 		l.close(websocket.StatusInternalError, "hello failed")
 		return
 	}
@@ -1176,7 +1251,7 @@ func (m *Mesh) cloudPeers() []daemon.PeerCloud {
 // routeCloud is daemon.RouteCloud for this mesh: named, else this hub when
 // it has the provider, else the first linked peer by name that has it.
 func (m *Mesh) routeCloud(named, provider string) (string, *daemon.Error) {
-	return daemon.RouteCloud(named, m.cfg.Name, m.cfg.Cloud, m.cloudPeers(), provider)
+	return daemon.RouteCloud(named, m.cfg.Name, m.cloudList(), m.cloudPeers(), provider)
 }
 
 // Status is GET /v1/hub's hub.
