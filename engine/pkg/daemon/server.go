@@ -113,6 +113,11 @@ type Config struct {
 	// only (Mason's engine: masond pushes the cluster mesh's credentials
 	// and peers there). Every other listener answers it FORBIDDEN.
 	HubCluster http.Handler
+	// LogLimit, when set, serves GET and PUT /v1/logs/limit on the unix
+	// socket only (Mason's engine: masond limits daemon.log while its logs
+	// are shipped). Every other listener answers it FORBIDDEN; a daemon
+	// without it (maestro-d's own) has no such route.
+	LogLimit LogLimit
 }
 
 // WebListener is a bound hub dashboard, served when the mesh is ready.
@@ -678,6 +683,7 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 			writeErrorStatus(w, http.StatusForbidden, Forbidden("%s", HubClusterAdminOnly))
 		})
 	}
+	s.logLimitRoutes(mux, kind)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, Errorf(CodeUsage, "%s", NoRouteMessage(r.Method, r.URL.Path)))
 	})

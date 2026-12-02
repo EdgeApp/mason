@@ -119,6 +119,8 @@ const REFUSED = [
   /^viewer(\/|$)/,
   // The cluster is masond's to push, on the admin socket.
   /^hub\/cluster$/,
+  // The engine's log limit is masond's to set, on the admin socket.
+  /^logs\/limit$/,
 ]
 
 function notFound(res: express.Response): void {
