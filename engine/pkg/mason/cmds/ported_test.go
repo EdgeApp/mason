@@ -220,7 +220,7 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 		"releases-list", "releases-list-json", "releases-list-stored", "releases-list-stored-json", "releases-add", "releases-fetch",
 		"releases-current", "releases-current-set", "apple-status", "apple-status-json", "apple-status-signed-in",
 		"apple-status-signed-in-json", "apple-sign-out", "cluster-check", "cluster-check-json", "cluster-check-updating",
-		"cluster-check-green", "cluster-check-none", "recover", "host-trust-root",
+		"cluster-check-green", "cluster-check-none", "cluster-mesh", "cluster-mesh-json", "cluster-mesh-unbacked", "recover", "host-trust-root",
 		"backup", "backup-unchanged", "backup-failed", "backup-failed-unknown"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no recorded case %s", want)

@@ -51,6 +51,10 @@ export interface NodeView {
   checklist: unknown[]
   /** What it reported of itself. */
   inventory?: unknown
+  /** Its name in the cluster mesh; null until it has one, and for the in-process worker. */
+  meshName?: string | null
+  /** Its engine's mesh port, as it reported it; null until it does. */
+  meshPort?: number | null
 }
 
 /** What `GET /api/v2/cloud/budget` answers. */
@@ -140,6 +144,8 @@ export const asNodeView = asObject<NodeView>({
   stage: asOptional(asString),
   checklist: asArray(asUnknown),
   inventory: asUnknown,
+  meshName: asOptional(asString),
+  meshPort: asOptional(asNumber),
 })
 export const asNodeViews = asArray(asNodeView)
 

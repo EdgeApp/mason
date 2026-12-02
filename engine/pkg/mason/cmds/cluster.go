@@ -12,7 +12,11 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-const clusterUsage = `mason cluster check [--json] [--data <dir>]`
+const clusterUsage = `mason cluster check [--json] [--data <dir>]
+   mason cluster mesh [--json] [--target <name> | --data <dir>]`
+
+// clusterLine is the one-line usage a usage error prints.
+const clusterLine = "mason cluster check [--json] [--data <dir>] | mesh [--json]"
 
 // now is the clock cluster check measures an inventory's age by; tests
 // set it.
@@ -24,7 +28,12 @@ func clusterCommand(version string) *cli.Command {
 check asks the master for every node's state: linked or not, its Mason
 version against the master's, a worker's last inventory and quarantine,
 and the host's cache lag, outbox and refused messages. It exits 1 unless
-all is green. It runs on the master, over its control socket.`, func(c *cli.Context, argv []string) error {
+all is green. It runs on the master, over its control socket.
+
+mesh shows the cluster mesh: the CA (and whether a backup holds it), each
+member with its mesh address, Mason version, certificate and link, and
+the revoked serials. Over HTTPS (--target, else the default) or a local
+master's control socket (--data).`, func(c *cli.Context, argv []string) error {
 		return cluster(envOf(c, version), argv)
 	})
 }
@@ -37,15 +46,18 @@ type nodeCheck struct {
 }
 
 func cluster(env Env, argv []string) error {
+	if len(argv) > 0 && argv[0] == "mesh" {
+		return clusterMesh(env, argv[1:])
+	}
 	if len(argv) == 0 || argv[0] != "check" {
-		return usagef("usage: %s (see `mason cluster --help`)", clusterUsage)
+		return usagef("usage: %s (see `mason cluster --help`)", clusterLine)
 	}
 	a, err := parseArgs(argv[1:], valued(), []string{"--json"})
 	if err != nil {
 		return err
 	}
 	if len(a.positional) != 0 {
-		return usagef("usage: %s (see `mason cluster --help`)", clusterUsage)
+		return usagef("usage: %s (see `mason cluster --help`)", clusterLine)
 	}
 	ctl, err := controlOnly(env, a, "mason cluster check")
 	if err != nil {
@@ -142,4 +154,140 @@ func padEnd(s string, n int) string {
 		return s + strings.Repeat(" ", n-l)
 	}
 	return s
+}
+
+// meshStatus is the part of src/shared/api/mesh.ts's MeshStatus that
+// cluster mesh prints.
+type meshStatus struct {
+	State, Reason raw
+	CA            *struct{ Fingerprint, CreatedAt, MasterName, BackedUp raw }
+	Members       []struct {
+		Name, Role, Addr, Version, Connected, Refused raw
+		Certificate                                   *struct{ Serial, NotAfter raw }
+	}
+	Revoked []struct{ Serial, Name, RevokedAt, NotAfter raw }
+}
+
+// clusterMesh is `mason cluster mesh`: GET /api/v2/mesh, or mesh.status
+// over the control socket.
+func clusterMesh(env Env, argv []string) error {
+	a, err := parseArgs(argv, valued(), []string{"--json"})
+	if err != nil {
+		return err
+	}
+	if len(a.positional) != 0 {
+		return usagef("usage: %s (see `mason cluster --help`)", clusterLine)
+	}
+	r, err := connect(env, a)
+	if err != nil {
+		return err
+	}
+	var answer raw
+	if err := r.call("mesh.status", nil, "GET", "/api/v2/mesh", nil, &answer); err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printIndented(env.Stdout, answer)
+	}
+	var st meshStatus
+	if err := json.Unmarshal(answer, &st); err != nil {
+		return fmt.Errorf("the mesh answer is not a mesh status: %w", err)
+	}
+	_, err = fmt.Fprintln(env.Stdout, formatMesh(st))
+	return err
+}
+
+// formatMesh is cluster mesh's text: the CA, a table of the members, and
+// the revoked serials.
+func formatMesh(st meshStatus) string {
+	var lines []string
+	if st.CA == nil {
+		lines = append(lines, "CA  none yet")
+	} else {
+		backed := "backed up"
+		if !truthy(st.CA.BackedUp) {
+			backed = "not backed up"
+		}
+		lines = append(lines, fmt.Sprintf("CA  %s  made %s  master %s  %s", text(st.CA.Fingerprint), msTime(st.CA.CreatedAt), text(st.CA.MasterName), backed))
+	}
+	if !isString(st.State, "ready") {
+		state := text(st.State)
+		if !nullish(st.Reason) {
+			state += ": " + text(st.Reason)
+		}
+		lines = append(lines, "State  "+state)
+	}
+	if len(st.Members) == 0 {
+		lines = append(lines, "No members.")
+	} else {
+		rows := [][]string{{"NAME", "ROLE", "ADDRESS", "VERSION", "CERTIFICATE-UNTIL", "CONNECTED"}}
+		for _, m := range st.Members {
+			addr := textOr(m.Addr, "")
+			if addr == "" {
+				addr = "-"
+			}
+			until := "-"
+			if m.Certificate != nil {
+				until = msTime(m.Certificate.NotAfter)
+			}
+			connected := "no"
+			if truthy(m.Connected) {
+				connected = "yes"
+			}
+			rows = append(rows, []string{text(m.Name), text(m.Role), addr, text(m.Version), until, connected})
+		}
+		table := columns(rows)
+		lines = append(lines, table[0])
+		for i, m := range st.Members {
+			lines = append(lines, table[i+1])
+			if !nullish(m.Refused) {
+				lines = append(lines, fmt.Sprintf("    %s refused: %s", text(m.Name), text(m.Refused)))
+			}
+		}
+	}
+	if len(st.Revoked) == 0 {
+		lines = append(lines, "Revoked: none")
+	} else {
+		lines = append(lines, "Revoked:")
+		for _, r := range st.Revoked {
+			lines = append(lines, fmt.Sprintf("  %s  %s  revoked %s  until %s", text(r.Serial), text(r.Name), msTime(r.RevokedAt), msTime(r.NotAfter)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// columns pads each cell but the last of every row to its column's width,
+// two spaces apart.
+func columns(rows [][]string) []string {
+	var widths []int
+	for _, row := range rows {
+		for i, cell := range row {
+			if i >= len(widths) {
+				widths = append(widths, 0)
+			}
+			widths[i] = max(widths[i], len(utf16.Encode([]rune(cell))))
+		}
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		cells := make([]string, len(row))
+		for i, cell := range row {
+			if i == len(row)-1 {
+				cells[i] = cell
+			} else {
+				cells[i] = padEnd(cell, widths[i])
+			}
+		}
+		out = append(out, strings.Join(cells, "  "))
+	}
+	return out
+}
+
+// msTime is new Date(ms).toISOString() of a time in milliseconds.
+func msTime(v raw) string {
+	ms, err := strconv.ParseInt(text(v), 10, 64)
+	if err != nil {
+		return text(v)
+	}
+	return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
 }
