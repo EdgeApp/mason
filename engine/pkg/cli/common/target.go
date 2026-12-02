@@ -86,13 +86,16 @@ type Target struct {
 	Pin string
 	// Headers are set on every request.
 	Headers map[string]string
+	// Node is one node of the entry's cluster mesh (--target <name>/<node>):
+	// the client's daemon.HTTPOptions.Node ("" for the entry's whole mesh).
+	Node string
 }
 
 // ConnectTo returns a client for t, as ConnectTarget does for a
 // --target-hub. It does not contact the node. A pin on an origin that is
 // not https is USAGE.
 func ConnectTo(t Target) (*daemon.Client, error) {
-	c, err := daemon.NewHTTPClientWith(t.URL, daemon.HTTPOptions{Token: t.Token, Prefix: t.Prefix, Pin: t.Pin, Headers: t.Headers})
+	c, err := daemon.NewHTTPClientWith(t.URL, daemon.HTTPOptions{Token: t.Token, Prefix: t.Prefix, Pin: t.Pin, Headers: t.Headers, Node: t.Node})
 	if err != nil {
 		return nil, err
 	}
