@@ -195,6 +195,8 @@ export interface MasterOptions {
     /** The regions test storage looks a new Space's name up in; every Spaces region by default. */
     regions?: string[]
   }
+  /** Test storage's reaper interval, for tests. */
+  testStorage?: { tickMs?: number }
   /** How the master checks cloud accounts: a fake provider API in tests. */
   cloudAccounts?: Pick<
     CloudAccountsOptions,
@@ -784,6 +786,10 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
+      // Test storage's stored bytes count against the one cloud budget.
+      storageSpend: (start, end): number =>
+        this.testStorage.spendBetween(start, end),
+      hasCloudAccount: (): boolean => this.cloudAccounts.all().length > 0,
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -905,6 +911,10 @@ export class Master {
       provider: (account): CloudProvider | undefined =>
         this.cloudHosts.provider(account),
       spaces: this.spacesOptions,
+      budgetRefusal: (): string | undefined => this.pools.budgetRefusal(),
+      ...(options.testStorage?.tickMs == null
+        ? {}
+        : { tickMs: options.testStorage.tickMs }),
       log: options.log ?? ((line): void => console.log(line)),
     })
     this.updates = new Updates(
@@ -952,6 +962,7 @@ export class Master {
     this.workerAuth.start()
     this.pools.start()
     this.cloudHosts.start()
+    this.testStorage.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.
     this.expiry = setInterval(
       () => {
@@ -1356,6 +1367,7 @@ export class Master {
       ...this.appleSigning.notices(),
       ...(apple.notice == null ? [] : [apple.notice]),
       ...(cloud == null ? [] : [cloud]),
+      ...this.testStorage.notices(),
     ]
   }
 
