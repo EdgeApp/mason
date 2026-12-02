@@ -128,7 +128,16 @@ function fakeSecurity(sha1: () => string): {
     }
     if (args[0] === 'find-identity')
       return `  1) ${sha1()} "Apple Distribution: Mason Test"\n     1 identities found\n`
+    if (args[0] === 'default-keychain')
+      return '    "/Users/x/Library/Keychains/login.keychain-db"\n'
     if (args[0] === 'create-keychain') writeFileSync(args.at(-1)!, 'keychain')
+    // The login keychain refuses one, as a locked or read-only one would.
+    if (
+      args[0] === 'add-certificates' &&
+      args[2] === '/Users/x/Library/Keychains/login.keychain-db' &&
+      args.at(-1)!.endsWith(`.${appleRoots[0]!.name}.pem`)
+    )
+      throw new Error('security: write permissions error')
     // The .p12 brought the first intermediate along, as Apple's exports do.
     if (
       args[0] === 'add-certificates' &&
@@ -285,8 +294,11 @@ describe('Apple signing on a worker', function () {
       const signing = signingFixture()
       const keychain = stageKeychainPath(dir, 'job/ship/1')
       const other = path.join(dir, 'other-program.keychain-db')
+      // Apple's authorities go to a keychain of the test's own, not the login keychain.
+      const shared = path.join(dir, 'shared.keychain-db')
+      security(['create-keychain', '-p', 'shared', shared])
       try {
-        await createStageKeychain(keychain, signing.identity)
+        await createStageKeychain(keychain, signing.identity, undefined, shared)
         const during = parseKeychains(
           security(['list-keychains', '-d', 'user']),
         )
@@ -304,6 +316,17 @@ describe('Apple signing on a worker', function () {
           keychain,
         ]).match(/^SHA-1 hash:/gm)
         assert.equal(authorities?.length, appleAuthorities.length + 1)
+        // And in the shared keychain, without a key.
+        assert.equal(
+          security(['find-certificate', '-a', '-Z', shared]).match(
+            /^SHA-1 hash:/gm,
+          )?.length,
+          appleAuthorities.length,
+        )
+        assert.doesNotMatch(
+          security(['find-identity', '-p', 'codesigning', shared]),
+          new RegExp(signing.identity.sha1, 'i'),
+        )
         // Another program adds its keychain while the stage runs.
         security(['create-keychain', '-p', 'other', other])
         security([
@@ -322,11 +345,12 @@ describe('Apple signing on a worker', function () {
       } finally {
         await removeStageKeychain(keychain).catch(() => undefined)
         await removeFromSearchList(other)
-        try {
-          security(['delete-keychain', other])
-        } catch {
-          // already gone
-        }
+        for (const made of [other, shared])
+          try {
+            security(['delete-keychain', made])
+          } catch {
+            // already gone
+          }
       }
       assert.deepEqual(
         parseKeychains(security(['list-keychains', '-d', 'user'])),
@@ -355,9 +379,19 @@ describe('Apple signing on a worker', function () {
       /did not import/,
     )
     assert(wrong.calls.some((call) => call[1] === 'delete-keychain'))
-    // Each intermediate and root on its own, one already in the keychain from the .p12.
+    // Each intermediate and root on its own, one already in the keychain
+    // from the .p12; then each into the account's default keychain, one it
+    // refuses passed over.
     const added = wrong.calls.filter((call) => call[1] === 'add-certificates')
-    assert.equal(added.length, appleAuthorities.length)
+    assert.deepEqual(
+      added.map((call) => call[3]),
+      [
+        ...appleAuthorities.map(() => keychain),
+        ...appleAuthorities.map(
+          () => '/Users/x/Library/Keychains/login.keychain-db',
+        ),
+      ],
+    )
     assert(added.every((call) => call.length === 5))
     // The authorities' files are gone with the keychain.
     assert(added.every((call) => !existsSync(call[4]!)))

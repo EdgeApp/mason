@@ -115,14 +115,23 @@ export function stageKeychainPath(dir: string, key: string): string {
 /**
  * A temporary keychain for one stage: a random password, the signing
  * identity imported for `codesign` and the packaging tools with Apple's
- * intermediate and root authorities beside it, the partition list set so nothing
- * prompts, and the keychain appended to the search list so `xcodebuild`
- * finds the identity.
+ * intermediate and root authorities beside it, the partition list set so
+ * nothing prompts, and the keychain appended to the search list so
+ * `xcodebuild` finds the identity.
+ *
+ * Apple's authorities also go into `shared`, the account's default keychain
+ * unless named (the login keychain, where Xcode installs them): codesign on
+ * macOS 27 sees a new keychain's certificates only some of the time, and
+ * without the issuer and root fails with "unable to build chain to
+ * self-signed root" and errSecInternalComponent. They are certificates
+ * alone and grant no trust; one already there stays as it is, and a
+ * keychain that refuses them (locked, read-only) is left alone.
  */
 export async function createStageKeychain(
   keychain: string,
   identity: { certificate: string; privateKey: string; sha1: string },
   run: Command = runCommand,
+  shared?: string,
 ): Promise<StageKeychain> {
   const password = randomBytes(24).toString('base64url')
   const env = {
@@ -191,6 +200,18 @@ export async function createStageKeychain(
             if (!/already in/.test((error as Error).message)) throw error
           },
         )
+      const account =
+        shared ??
+        parseKeychains(
+          await run(SECURITY, ['default-keychain', '-d', 'user']).catch(
+            () => '',
+          ),
+        )[0]
+      if (account != null)
+        for (const file of authorities)
+          await run(SECURITY, ['add-certificates', '-k', account, file]).catch(
+            () => undefined,
+          )
     } finally {
       for (const file of authorities) rmSync(file, { force: true })
     }
