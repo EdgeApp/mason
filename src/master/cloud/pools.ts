@@ -233,6 +233,8 @@ export interface PoolsOptions {
   masterId: string
   /** The link port machines listen on. */
   linkPort?: number
+  /** The mesh port their engines listen on, open to everyone (mutual TLS guards it). */
+  meshPort?: number
   tickMs?: number
   /**
    * Every cloud spend source, the pools' among them: the budget is checked
@@ -1145,7 +1147,11 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     }
   }
 
-  /** The link port admits only the master's current public address. */
+  /**
+   * The link port admits only the master's current public address; the
+   * mesh port admits everyone, so a node that cannot be dialed can dial
+   * the pool's machines (it answers nothing without a cluster certificate).
+   */
   private async firewall(
     account: string,
     provider: CloudProvider,
@@ -1155,12 +1161,15 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     if (address == null || address === this.firewallFor.get(account)) return
     await provider.firewall(
       `mason-pools-${this.options.masterId}`,
-      [{ port: this.options.linkPort ?? 9310, sources: [address] }],
+      [
+        { port: this.options.linkPort ?? 9310, sources: [address] },
+        { port: this.options.meshPort ?? 9330, sources: ['0.0.0.0/0', '::/0'] },
+      ],
       this.tag(),
     )
     this.firewallFor.set(account, address)
     this.log(
-      `Cloud firewall of account ${account} admits the link port from ${address}`,
+      `Cloud firewall of account ${account} admits the link port from ${address} and the mesh port from anywhere`,
     )
   }
 

@@ -1024,6 +1024,7 @@ describe('Configuration-free nodes', function () {
       host: 9200,
       link: 9310,
       worker: 9320,
+      mesh: 9330,
     })
   })
 

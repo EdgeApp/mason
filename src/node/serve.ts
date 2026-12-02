@@ -65,6 +65,7 @@ import {
   type EngineOptions,
   type EngineStatus,
 } from './engine.js'
+import { MeshMember, savedMeshName } from './mesh.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -72,6 +73,8 @@ export const defaultPorts = {
   host: 9200,
   link: 9310,
   worker: 9320,
+  /** The engine's cluster mesh listener, on every role. */
+  mesh: 9330,
 }
 
 /**
@@ -89,6 +92,8 @@ export interface NodeOptions {
   data: string
   port?: number
   linkPort?: number
+  /** The port of the engine's cluster mesh listener; `defaultPorts.mesh` by default. */
+  meshPort?: number
   listen?: string
   /** The link listener's address when it differs from `listen` (a host whose web port is behind a local TLS terminator). */
   linkListen?: string
@@ -200,6 +205,10 @@ export interface NodeStatus {
   sync?: { online: boolean; revision: number; syncedAt?: number }
   /** The node's device engine, when it runs one. */
   engine?: EngineStatus
+  /** Why the engine is not in the cluster mesh: it refused the last push. */
+  mesh?: string
+  /** That refusal was the engine's failed mesh bind: another node holds its mesh port. */
+  meshBindFailed?: boolean
 }
 
 export interface RunningNode {
@@ -224,6 +233,8 @@ export interface RunningNode {
   host?: HostRuntime
   /** The node's `mason-engine`, when it runs one. */
   engine?: EngineSupervisor
+  /** Its member of the cluster mesh. */
+  mesh: MeshMember
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -389,8 +400,32 @@ export async function startNode(
     // The device engine starts before the web listener and, as cleanup runs
     // in reverse, stops after it.
     let engine: EngineSupervisor | undefined
+    // The engine joins the cluster mesh on its mesh port, at the link
+    // listener's address (a master's web address), under its saved name.
+    const meshPort = options.meshPort ?? defaultPorts.mesh
+    const meshHost = options.linkListen ?? options.listen ?? ''
+    const meshMember = new MeshMember({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      port: meshPort,
+      log,
+    })
     if (options.engine != null) {
-      const supervisor = new EngineSupervisor(dir, options.engine, log)
+      const saved = savedMeshName(dir)
+      const supervisor = new EngineSupervisor(
+        dir,
+        {
+          ...(saved == null ? {} : { name: saved }),
+          meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
+          masonVersion: version,
+          ...options.engine,
+          onReady: (): void => {
+            options.engine?.onReady?.()
+            meshMember.ready()
+          },
+        },
+        log,
+      )
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
       supervisor.start()
@@ -451,6 +486,8 @@ export async function startNode(
             ...options.masterOptions,
             scratch: privateScratch(dir),
             dir,
+            // Its engine's mesh listener; a master without an engine has none.
+            ...(engine == null ? {} : { meshPort }),
           })
     // The identity is kept in the database, so a restored master is the same
     // master; a database holding another master's identity is refused.
@@ -695,10 +732,12 @@ export async function startNode(
     const workerMethods = (): MethodTable => ({
       requests: {
         ...worker?.methods().requests,
+        ...meshMember.methods().requests,
         ...options.nodeMethods?.requests,
       },
       events: {
         ...replicaLink?.methods().events,
+        ...meshMember.methods().events,
         ...options.nodeMethods?.events,
       },
       streams: {
@@ -718,10 +757,12 @@ export async function startNode(
             : {
                 requests: {
                   ...hostRuntime?.methods().requests,
+                  ...meshMember.methods().requests,
                   ...options.nodeMethods?.requests,
                 },
                 events: {
                   ...hostRuntime?.methods().events,
+                  ...meshMember.methods().events,
                   ...options.nodeMethods?.events,
                 },
                 streams: {
@@ -746,8 +787,11 @@ export async function startNode(
           worker?.trustMaster()
         },
         log,
-        onRemoved: () =>
-          log('Removed by its master; start with --new-key to pair it again.'),
+        onRemoved: () => {
+          log('Removed by its master; start with --new-key to pair it again.')
+          // Its mesh key and state go, and its engine leaves the mesh.
+          meshMember.clear()
+        },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
             ...(options.updaterExists == null
@@ -772,6 +816,14 @@ export async function startNode(
       registry = nodes
       const running = master
       cleanup.push(async () => await running.stop())
+      // The master's own engine is a member too, fed in process.
+      running.mesh.attachLocal({
+        apply: (update): void => {
+          meshMember.apply(update)
+        },
+        certificate: (): string | undefined => meshMember.saved()?.certificate,
+        listing: async () => await engineListing(engine),
+      })
       if (options.coWorker) {
         const [masterWire, workerWire] = memoryPair()
         const methods = workerMethods()
@@ -831,6 +883,8 @@ export async function startNode(
           }),
       ...backupLine(master),
       ...(engine == null ? {} : { engine: engine.status() }),
+      ...(meshMember.status() == null ? {} : { mesh: meshMember.status()! }),
+      ...(meshMember.bindFailed() ? { meshBindFailed: true } : {}),
       ...noticesOf([
         ...(webNotice == null ? [] : [webNotice]),
         ...(master?.notices() ?? []),
@@ -920,6 +974,7 @@ export async function startNode(
       ...(master == null ? {} : { master }),
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
       ...(engine == null ? {} : { engine }),
+      mesh: meshMember,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),
@@ -930,6 +985,79 @@ export async function startNode(
   } catch (error) {
     await close()
     throw error
+  }
+}
+
+/**
+ * The device ids and the devices of live leases the engine lists on its
+ * admin socket, with the mesh peers it is linked to and those its merged
+ * listing could not reach (`unreachable`): a peer not linked, or
+ * unreachable, has no devices in the listing. Undefined when the engine is
+ * not running or does not answer.
+ */
+export async function engineListing(
+  engine: EngineSupervisor | undefined,
+): Promise<
+  | {
+      devices: string[]
+      leases: string[]
+      linked: string[]
+      unreachable: string[]
+    }
+  | undefined
+> {
+  if (engine == null || engine.status().state !== 'running') return undefined
+  try {
+    // The links first: a peer that links after this is counted as not
+    // listed, and one that drops after it is named unreachable below.
+    const hub = await engine.admin('GET', '/v1/hub')
+    const devices = await engine.admin('GET', '/v1/devices')
+    // Asked now, not from the mesh's fan-out cache: a lease released
+    // through another node would still be counted.
+    const leases = await engine.admin('GET', '/v1/leases', {
+      headers: { 'Cache-Control': 'no-cache' },
+    })
+    if (hub.status !== 200 || devices.status !== 200 || leases.status !== 200)
+      return undefined
+    const devicesBody = JSON.parse(devices.body) as {
+      devices?: Array<{ id?: unknown }>
+      unreachable?: Array<{ hub?: unknown }>
+    }
+    const leasesBody = JSON.parse(leases.body) as {
+      leases?: Array<{ device?: unknown }>
+      unreachable?: Array<{ hub?: unknown }>
+    }
+    const hubs = (list: Array<{ hub?: unknown }> | undefined): string[] =>
+      (list ?? []).flatMap((peer) =>
+        typeof peer.hub === 'string' ? [peer.hub] : [],
+      )
+    return {
+      devices: (devicesBody.devices ?? []).flatMap((device) =>
+        typeof device.id === 'string' ? [device.id] : [],
+      ),
+      leases: (leasesBody.leases ?? []).flatMap((lease) =>
+        typeof lease.device === 'string' ? [lease.device] : [],
+      ),
+      linked: (
+        (
+          JSON.parse(hub.body) as {
+            hub?: { peers?: Array<{ name?: unknown; state?: unknown }> }
+          }
+        ).hub?.peers ?? []
+      ).flatMap((peer) =>
+        typeof peer.name === 'string' && peer.state === 'linked'
+          ? [peer.name]
+          : [],
+      ),
+      unreachable: [
+        ...new Set([
+          ...hubs(devicesBody.unreachable),
+          ...hubs(leasesBody.unreachable),
+        ]),
+      ],
+    }
+  } catch {
+    return undefined
   }
 }
 

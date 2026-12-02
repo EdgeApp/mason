@@ -110,7 +110,14 @@ const testDevicePerms = (actor: Actor): Permission[] =>
   actorPermissions(actor).filter((name) => name.startsWith('testDevices.'))
 
 /** Kept off the public surface: the engine refuses most of them to a remote caller too. */
-const REFUSED = [/^shutdown$/, /^config(\/|$)/, /^hub\/link$/, /^viewer(\/|$)/]
+const REFUSED = [
+  /^shutdown$/,
+  /^config(\/|$)/,
+  /^hub\/link$/,
+  /^viewer(\/|$)/,
+  // The cluster is masond's to push, on the admin socket.
+  /^hub\/cluster$/,
+]
 
 function notFound(res: express.Response): void {
   res.status(404).json({ error: 'Not found' })
