@@ -31,6 +31,9 @@ type serveE2E struct {
 	dir string
 	env []string
 	key []byte
+	// configured leaves --share-local out: the engine shares config.json's
+	// list.
+	configured bool
 }
 
 // newServeE2E builds cmd/mason-engine, with -cover when `make
@@ -82,8 +85,12 @@ func (e *serveE2E) adminSocket() string { return filepath.Join(e.dir, "engine", 
 func (e *serveE2E) frontSocket() string { return filepath.Join(e.dir, "engine", "front.sock") }
 
 func (e *serveE2E) args(extra ...string) []string {
-	return append([]string{"serve", "--home", e.home(), "--admin-socket", e.adminSocket(), "--front-socket", e.frontSocket(),
-		"--principal-key-file", filepath.Join(e.dir, "key"), "--name", "scratch", "--share-local"}, extra...)
+	args := []string{"serve", "--home", e.home(), "--admin-socket", e.adminSocket(), "--front-socket", e.frontSocket(),
+		"--principal-key-file", filepath.Join(e.dir, "key"), "--name", "scratch"}
+	if !e.configured {
+		args = append(args, "--share-local")
+	}
+	return append(args, extra...)
 }
 
 // run runs the binary to its end.
@@ -345,6 +352,70 @@ func TestE2E_MasonEngineServe(t *testing.T) {
 	s = e.start()
 	if l := e.leases(); len(l) != 1 {
 		t.Fatalf("leases after stdin: %v", l)
+	}
+	_ = s.cmd.Process.Signal(syscall.SIGTERM)
+	if code := s.waitExit(t, 15*time.Second); code != 0 {
+		t.Fatalf("SIGTERM: exit %d", code)
+	}
+	e.configuredSharing()
+}
+
+// configuredSharing runs the built engine without --share-local: it shares
+// only what config.json lists, under its names, picks up an edit with no
+// restart, and serves no /v1/config/devices on either socket.
+func (e *serveE2E) configuredSharing() {
+	t := e.t
+	t.Helper()
+	e.configured = true
+	s := e.start()
+	now := time.Now().Unix()
+	header := SignPrincipal(e.key, daemon.Principal{Sub: "key:1", Role: "developer", Perms: []string{"testDevices.read", "testDevices.lease"},
+		Node: "scratch", IssuedAt: now, Expires: now + 60})
+	front := func() map[string]string {
+		code, body := e.call(e.frontSocket(), "GET", "/v1/devices", header, nil)
+		if code != 200 {
+			t.Fatalf("front devices: %d %v", code, body)
+		}
+		out := map[string]string{}
+		devs, _ := body["devices"].([]any)
+		for _, d := range devs {
+			m := d.(map[string]any)
+			out[m["id"].(string)], _ = m["name"].(string)
+		}
+		return out
+	}
+	if got := front(); len(got) != 0 {
+		t.Fatalf("shared with no config.json: %v", got)
+	}
+	if code, body := e.call(e.adminSocket(), "GET", "/v1/devices", "", nil); code != 200 || len(body["devices"].([]any)) != 2 {
+		t.Fatalf("admin devices: %d %v", code, body)
+	}
+	data := []byte(`{"hubDevices": [{"id": "mock-1", "name": "Bench A", "leaseMax": "2m"}], "engine": {"leaseMax": "5m"}}`)
+	if err := os.WriteFile(filepath.Join(e.home(), "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if got = front(); len(got) > 0 {
+			break
+		}
+	}
+	if len(got) != 1 || got["mock-1@scratch"] != "Bench A" {
+		t.Fatalf("configured share: %v", got)
+	}
+	if code, body := e.call(e.frontSocket(), "POST", "/v1/leases", header, map[string]any{"device": "mock-2"}); code != 404 {
+		t.Fatalf("lease an unlisted device: %d %v", code, body)
+	}
+	for _, sock := range []string{e.adminSocket(), e.frontSocket()} {
+		for _, m := range []string{"GET", "PUT", "DELETE"} {
+			path := "/v1/config/devices"
+			if m != "GET" {
+				path += "/mock-2"
+			}
+			if code, body := e.call(sock, m, path, header, map[string]any{}); code != 404 || !strings.Contains(fmt.Sprint(body), "no config API") {
+				t.Fatalf("%s %s on %s: %d %v", m, path, sock, code, body)
+			}
+		}
 	}
 	_ = s.cmd.Process.Signal(syscall.SIGTERM)
 	if code := s.waitExit(t, 15*time.Second); code != 0 {

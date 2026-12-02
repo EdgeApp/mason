@@ -111,6 +111,12 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		return nil, e
 	}
 	cfg.ReportDir = reportDir
+	cfg.ConfiguredWDA = nil
+	if s.cfg.WDAFromConfig != nil {
+		if team, bundle, ok := s.cfg.WDAFromConfig(); ok {
+			cfg.ConfiguredWDA = &ConfiguredWDA{TeamID: team, BundleID: bundle}
+		}
+	}
 
 	rd := s.remote(id)
 	if rd != nil {

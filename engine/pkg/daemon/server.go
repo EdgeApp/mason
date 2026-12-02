@@ -105,6 +105,19 @@ type Config struct {
 	// computer, except the computer device, with remote callers
 	// (mason-engine serve --share-local).
 	ShareLocal bool
+	// ConfiguredSharing, on a hub (mason-engine serve without
+	// --share-local), shares exactly what config.json's hubDevices lists,
+	// the computer device included when it is listed, under each entry's
+	// name, with each entry's leaseMax and the engine block's leaseMax and
+	// reservationLead in place of the flags'. maestro-d-hub leaves it off.
+	ConfiguredSharing bool
+	// NoConfigAPI, on a hub, mounts no /v1/config/devices routes on any
+	// listener (Mason's engine: masond owns config.json).
+	NoConfigAPI bool
+	// WDAFromConfig, when set, answers the WebDriverAgent team and bundle
+	// id the daemon's configuration names (Mason's engine: config.json's
+	// engine.wda); every attach uses them, whatever team the caller sent.
+	WDAFromConfig func() (teamID, bundleID string, ok bool)
 	// MeshForwarding has the daemon give its Mesh, which must be a
 	// ForwardingMesh, the handler of the mesh kind: the requests cluster
 	// peers forward are served there, each with the caller its frame names
