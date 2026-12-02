@@ -565,3 +565,109 @@ describe('Master web API: the audit log through the master’s app', function ()
     )
   })
 })
+
+describe('Master web API: the logShipping area', function () {
+  this.timeout(120_000)
+  let c: Cluster
+  before(async () => {
+    c = await cluster(root())
+  })
+  after(async () => {
+    await c?.close()
+  })
+
+  it('a manager reads it and is refused a write; an administrator writes it; the password reads as {set: true}; provisioned is refused over HTTP and the control socket', async () => {
+    const master = c.master.master!
+    const token = (role: Role): string =>
+      master.keys.create(localOperator, { role, name: `logShipping ${role}` })
+        .token
+    const auth = (role: Role): Record<string, string> => ({
+      authorization: `Bearer ${token(role)}`,
+    })
+    const read = await request(
+      c.master,
+      'GET',
+      '/api/v2/settings/logShipping',
+      auth('manager'),
+    )
+    assert.equal(read.status, 200, read.text)
+    assert.equal(read.json.store, 'local')
+    assert.deepEqual(read.json.password, { set: false })
+    const refused = await c.api(
+      'PUT',
+      '/api/v2/settings/logShipping',
+      { retentionDays: 40 },
+      token('manager'),
+    )
+    assert.equal(refused.status, 403, refused.text)
+    const admin = token('admin')
+    const written = await c.api(
+      'PUT',
+      '/api/v2/settings/logShipping',
+      {
+        url: 'https://opensearch.example.test:9200',
+        username: 'mason',
+        password: 'pw-logshipping-route',
+        retentionDays: 40,
+      },
+      admin,
+    )
+    assert.equal(written.status, 200, written.text)
+    assert.deepEqual(written.json.password, { set: true })
+    assert(!written.text.includes('pw-logshipping-route'))
+    const again = await request(
+      c.master,
+      'GET',
+      '/api/v2/settings/logShipping',
+      { authorization: `Bearer ${admin}` },
+    )
+    assert(!again.text.includes('pw-logshipping-route'))
+    assert.equal(again.json.retentionDays, 40)
+    const short = await c.api(
+      'PUT',
+      '/api/v2/settings/logShipping',
+      { retentionDays: 20 },
+      admin,
+    )
+    assert.equal(short.status, 400, short.text)
+    assert.match(
+      short.json.error,
+      /retentionDays is a whole number from 30 to 365/,
+    )
+    const provisioned = await c.api(
+      'PUT',
+      '/api/v2/settings/logShipping',
+      { provisioned: null },
+      admin,
+    )
+    assert.equal(provisioned.status, 400, provisioned.text)
+    assert.match(provisioned.json.error, /set by Create on DigitalOcean/)
+    await assert.rejects(
+      controlRequest(c.master.dir, 'settings.set', {
+        area: 'logShipping',
+        value: {
+          provisioned: {
+            account: 'do',
+            databaseId: 'x',
+            name: 'mason-logs-x',
+            region: 'nyc3',
+            size: 's',
+            version: '2',
+            state: 'online',
+            createdAt: 1,
+          },
+        },
+      }),
+      /set by Create on DigitalOcean/,
+    )
+    await controlRequest(c.master.dir, 'settings.set', {
+      area: 'logShipping',
+      value: { retentionDays: 50 },
+    })
+    assert.equal(master.settings.value('logShipping')!.retentionDays, 50)
+    assert.equal(
+      master.settings.value('logShipping')!.url,
+      'https://opensearch.example.test:9200',
+    )
+  })
+})

@@ -47,6 +47,7 @@ export type SettingsArea =
   | 'nodeTypes'
   | 'cloud'
   | 'cluster'
+  | 'logShipping'
 /** `GET|PUT /api/v2/settings/:area`. */
 export const settingsPath = (area: SettingsArea): string =>
   `/api/v2/settings/${area}`
