@@ -1032,9 +1032,20 @@ func TestMesh_UnixSocketRouting(t *testing.T) {
 // may be that peer's device, so it fails PEER_UNAVAILABLE (retryable) naming
 // the peer, not DEVICE_NOT_FOUND.
 func TestMesh_UnqualifiedIDWithSilentPeer(t *testing.T) {
-	_, b := twoHubs(t, func(c *Config, _ *daemon.Config) {
+	a, b := twoHubs(t, func(c *Config, _ *daemon.Config) {
 		c.FanoutTimeout = time.Nanosecond
 		c.CacheFor = time.Nanosecond
+	})
+	// hub-a holds its list until the test ends: with only the short timeout,
+	// an answer that arrived while the request was still being written could
+	// win the race with the expired deadline.
+	silent := make(chan struct{})
+	t.Cleanup(func() { close(silent) })
+	a.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/devices" {
+			<-silent
+		}
+		return false
 	})
 	code, body := b.do(t, http.MethodGet, "/v1/devices/a1", nil)
 	if code != http.StatusServiceUnavailable || codeIn(body) != daemon.CodePeerUnavailable || !strings.Contains(string(body), "hub-a") {
