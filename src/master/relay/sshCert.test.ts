@@ -76,8 +76,9 @@ describe('SSH certificates', () => {
       listed,
       /Extensions: \n\s+permit-port-forwarding\n\s+permit-pty\n/,
     )
-    const caLine = execFileSync('ssh-keygen', ['-l', '-f', '/dev/stdin'], {
-      input: `${ca.public}\n`,
+    const caFile = path.join(dir, 'listed-ca.pub')
+    writeFileSync(caFile, `${ca.public}\n`)
+    const caLine = execFileSync('ssh-keygen', ['-l', '-f', caFile], {
       encoding: 'utf8',
     })
     assert.ok(listed.includes(caLine.split(' ')[1]!), 'the signing CA')
