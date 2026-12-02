@@ -665,10 +665,12 @@ export async function work(ctx: Stage) {
       createdAt: 0,
       from: 'x',
     })
-    // Another master's snapshot, and one from before snapshots named their master.
+    // Another master's snapshot, one from before snapshots named their
+    // master, and this master's snapshot of a test machine.
     for (const [key, name] of [
       ['snap-theirs', 'mason-pool-0123456789-android-2026'],
       ['snap-legacy', 'mason-pool-android-2026'],
+      ['snap-tm', `mason-tm-${id}-ts-aaaaaaaaaa`],
     ] as const)
       cloud.snapshotList.set(key, {
         id: key,
@@ -687,6 +689,7 @@ export async function work(ctx: Stage) {
     assert(theirs == null || cloud.machines.has(theirs.id))
     assert(cloud.snapshotList.has('snap-theirs'))
     assert(cloud.snapshotList.has('snap-legacy'))
+    assert(cloud.snapshotList.has('snap-tm'))
   })
 
   it('U11.6 a provider failure fails only the placement, with the reason, and retries later', async () => {

@@ -1,0 +1,992 @@
+import { randomBytes } from 'node:crypto'
+import type {
+  TestMachineState,
+  TestSnapshot,
+  TestSnapshotMode,
+  TestSnapshotState,
+} from '../../shared/api/index.js'
+import { Conflict, NotFound } from '../api.js'
+import {
+  ACTION_MS,
+  isPendingEvent,
+  isTransient,
+  ProviderError,
+  type CloudProvider,
+  type ProviderSnapshot,
+} from '../cloud/digitalocean.js'
+import type { MasterDatabase } from '../database.js'
+import { pause } from '../pause.js'
+import type { Actor } from '../roles.js'
+import { HELD, type MachineRow, type TestMachines } from './machines.js'
+import { providerLabel } from './providers.js'
+import {
+  DEFAULT_SNAPSHOT_TTL_HOURS,
+  MAX_SNAPSHOT_TTL_HOURS,
+  type TestMachinesSetting,
+} from './settings.js'
+import type { CloudSpend } from './spend.js'
+
+/** One `test_snapshots` row. */
+export interface SnapshotRow {
+  id: string
+  name: string
+  machine: string
+  creator: string
+  creator_account: number | null
+  provider: string
+  account: string | null
+  provider_id: string | null
+  provider_name: string
+  action_id: string | null
+  os: string
+  version: string
+  arch: string
+  size: string
+  region: string
+  regions: string | null
+  size_gb: number | null
+  min_disk_gb: number | null
+  mode: TestSnapshotMode
+  prior_state: TestMachineState | null
+  state: TestSnapshotState
+  reason: string | null
+  ttl_hours: number | null
+  created_at: number
+  completed_at: number | null
+  expires_at: number
+  deleted_at: number | null
+  deleted_via: 'request' | 'ttl' | null
+  delete_attempts: number
+}
+
+/** A snapshot request, checked. */
+export interface SnapshotRequest {
+  name?: string
+  ttlHours?: number
+  mode: TestSnapshotMode
+}
+
+const NAME = /^[a-z0-9][a-z0-9._-]{0,59}$/
+const FIELDS = ['name', 'ttlHours', 'mode']
+
+/** Checks a snapshot body; every refusal is a 400 sentence. */
+export function snapshotRequest(input: unknown): SnapshotRequest {
+  const body = (input ?? {}) as Record<string, unknown>
+  if (typeof body !== 'object' || Array.isArray(body))
+    throw new Error('A snapshot request is a JSON object')
+  for (const field of Object.keys(body))
+    if (!FIELDS.includes(field))
+      throw new Error(`A snapshot request has no field ${field.slice(0, 40)}`)
+  const out: SnapshotRequest = { mode: 'live' }
+  if (body.name != null) {
+    if (
+      typeof body.name !== 'string' ||
+      !NAME.test(body.name) ||
+      body.name.startsWith('ts-')
+    )
+      throw new Error(
+        `Snapshot name ${String(body.name).slice(0, 80)} is invalid`,
+      )
+    out.name = body.name
+  }
+  if (body.ttlHours != null) {
+    const hours = body.ttlHours
+    if (
+      typeof hours !== 'number' ||
+      !Number.isInteger(hours) ||
+      hours < 1 ||
+      hours > MAX_SNAPSHOT_TTL_HOURS
+    )
+      throw new Error('ttlHours is a whole number of hours from 1 to 720')
+    out.ttlHours = hours
+  }
+  if (body.mode != null) {
+    if (body.mode !== 'live' && body.mode !== 'stop')
+      throw new Error('mode is live or stop')
+    out.mode = body.mode
+  }
+  return out
+}
+
+/** `ts-` and ten lowercase base32 characters. */
+export function snapshotId(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
+  return `ts-${[...randomBytes(10)].map((byte) => alphabet[byte & 31]).join('')}`
+}
+
+/** `YYYYMMDDHHmm`, UTC. */
+const stamp = (ms: number): string =>
+  new Date(ms).toISOString().slice(0, 16).replace(/[-T:]/g, '')
+
+export interface TestSnapshotsOptions {
+  database: MasterDatabase
+  machines: TestMachines
+  /** A cloud account's provider while it has a key (`Pools.providerOf`). */
+  cloudOf: (account: string) => CloudProvider | undefined
+  /** The `testMachines` setting. */
+  setting: () => TestMachinesSetting | undefined
+  /** The `cloud.monthlyBudget`. */
+  budget: () => number
+  spend: CloudSpend
+  /** Names this master's snapshots: `mason-tm-<master id>-<snapshot id>`. */
+  masterId: string
+  log?: (line: string) => void
+  /** Waits; the tests' fake clock advances instead. */
+  sleep?: (ms: number) => Promise<void>
+}
+
+/** Why a task stopped: the master is stopping, and nothing more is written. */
+class Stopped extends Error {}
+
+/** Droplet actions that power a droplet off; with `POWER_ON`, those that set its power state. */
+const POWER_OFF = ['power_off', 'shutdown']
+const POWER_ON = ['power_on', 'power_cycle', 'reboot']
+/** How long a droplet may still report `active` after its power-off completed, polled every 5 s. */
+const OFF_SETTLE_MS = 60_000
+
+/**
+ * Snapshots of test machines, a shared resource of the Mason instance:
+ * records, unique names, the sliding expiry, taking and deleting them,
+ * start-up recovery of the provider's actions, and a graceful stop.
+ */
+export class TestSnapshots {
+  private stopped = false
+  private readonly controller = new AbortController()
+  private readonly tasks = new Set<Promise<void>>()
+  /** Provider deletes running, by snapshot id. */
+  private readonly deletes = new Map<string, Promise<void>>()
+
+  constructor(private readonly options: TestSnapshotsOptions) {}
+
+  private get db(): MasterDatabase['db'] {
+    return this.options.database.db
+  }
+  private now(): number {
+    return this.options.database.now()
+  }
+  private log(line: string): void {
+    this.options.log?.(line)
+  }
+  private get signal(): AbortSignal {
+    return this.controller.signal
+  }
+
+  private track(task: Promise<void>): Promise<void> {
+    const tracked = task.catch((error: unknown) => {
+      if (!this.stopped)
+        this.log(`A test snapshot task failed: ${(error as Error).message}`)
+    })
+    this.tasks.add(tracked)
+    void tracked.finally(() => this.tasks.delete(tracked))
+    return tracked
+  }
+
+  /** Throws `Stopped` once the master is stopping, so a task writes nothing more. */
+  private live(): void {
+    if (this.stopped) throw new Stopped()
+  }
+
+  row(id: string): SnapshotRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM test_snapshots WHERE id=?')
+      .get(id) as SnapshotRow | undefined
+  }
+
+  /** A snapshot by id (any state), or the live one (`creating` or `available`) with that name. */
+  find(key: string): SnapshotRow | undefined {
+    if (key.startsWith('ts-')) return this.row(key)
+    return this.db
+      .prepare(
+        "SELECT * FROM test_snapshots WHERE name=? AND state IN ('creating','available')",
+      )
+      .get(key) as SnapshotRow | undefined
+  }
+
+  /** The TTL in force: the snapshot's own, else the setting's, else 168 hours. */
+  ttlHours(row: Pick<SnapshotRow, 'ttl_hours'>): number {
+    return (
+      row.ttl_hours ??
+      this.options.setting()?.snapshotTtlHours ??
+      DEFAULT_SNAPSHOT_TTL_HOURS
+    )
+  }
+
+  /** The answer for a row: never a provider id, an action id or a key. */
+  view(row: SnapshotRow): TestSnapshot {
+    return {
+      id: row.id,
+      name: row.name,
+      machine: row.machine,
+      platform: { os: row.os, version: row.version, arch: row.arch },
+      provider: providerLabel({
+        name: row.provider,
+        ...(row.account == null ? {} : { account: row.account }),
+      }),
+      region: row.region,
+      regions: row.regions == null ? [] : (JSON.parse(row.regions) as string[]),
+      size: row.size,
+      ...(row.size_gb == null ? {} : { sizeGb: row.size_gb }),
+      ...(row.min_disk_gb == null ? {} : { minDiskGb: row.min_disk_gb }),
+      mode: row.mode,
+      ...(row.prior_state == null ? {} : { priorState: row.prior_state }),
+      ttlHours: this.ttlHours(row),
+      state: row.state,
+      ...(row.reason == null ? {} : { reason: row.reason }),
+      ...(row.deleted_via == null ? {} : { deletedVia: row.deleted_via }),
+      creator: row.creator,
+      createdAt: row.created_at,
+      ...(row.completed_at == null ? {} : { completedAt: row.completed_at }),
+      expiresAt: row.expires_at,
+      ...(row.deleted_at == null ? {} : { deletedAt: row.deleted_at }),
+    }
+  }
+
+  /** A snapshot by id or live name; 404 "No snapshot <s>" otherwise. */
+  get(key: string): TestSnapshot {
+    const row = this.find(key)
+    if (row == null) throw new NotFound(`No snapshot ${key}`)
+    return this.view(row)
+  }
+
+  /** Every snapshot, whoever took it, newest first; deleted ones only when asked. */
+  list(query: { machine?: string; deleted?: boolean } = {}): TestSnapshot[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM test_snapshots
+         WHERE (? IS NULL OR machine=?) AND (?=1 OR state<>'deleted')
+         ORDER BY created_at DESC, id`,
+      )
+      .all(
+        query.machine ?? null,
+        query.machine ?? null,
+        query.deleted === true ? 1 : 0,
+      ) as unknown as SnapshotRow[]
+    return rows.map((row) => this.view(row))
+  }
+
+  /**
+   * The provider that snapshots a machine: its DigitalOcean account's,
+   * while the account has a key and the machine's record carries the
+   * snapshot capability. 409 for any other machine.
+   */
+  providerFor(row: MachineRow): CloudProvider {
+    const capabilities = JSON.parse(row.capabilities) as { snapshot?: boolean }
+    const cloud =
+      row.provider === 'digitalocean' &&
+      row.account != null &&
+      capabilities.snapshot === true
+        ? this.options.cloudOf(row.account)
+        : undefined
+    if (
+      cloud?.startSnapshot == null ||
+      cloud.waitAction == null ||
+      cloud.dropletActions == null
+    )
+      throw new Conflict(`Test machine ${row.id}'s provider takes no snapshots`)
+    return cloud
+  }
+
+  /** What makes a machine busy: a snapshot being taken or a restore running. */
+  private busy(machine: string): string | undefined {
+    const snapshot = this.db
+      .prepare(
+        "SELECT id FROM test_snapshots WHERE machine=? AND state='creating' LIMIT 1",
+      )
+      .get(machine) as { id: string } | undefined
+    if (snapshot != null) return `snapshot ${snapshot.id} is being taken`
+    const restore = this.db
+      .prepare(
+        "SELECT snapshot FROM test_restores WHERE machine=? AND state='running' LIMIT 1",
+      )
+      .get(machine) as { snapshot: string } | undefined
+    if (restore != null) return `restore from ${restore.snapshot} is running`
+    return undefined
+  }
+
+  /** Whether a live snapshot holds a name. */
+  private nameHolder(name: string): string | undefined {
+    return (
+      this.db
+        .prepare(
+          "SELECT id FROM test_snapshots WHERE name=? AND state IN ('creating','available')",
+        )
+        .get(name) as { id: string } | undefined
+    )?.id
+  }
+
+  /**
+   * `POST /api/v2/test-machines/:id/snapshots`: checks the request, the
+   * provider and the budget, then, in one synchronous transaction after
+   * the last `await`, busy, the machine's state and the name, and writes
+   * the row `creating`. The snapshot runs in the background.
+   */
+  async take(actor: Actor, id: string, input: unknown): Promise<TestSnapshot> {
+    const machine = this.options.machines.access(actor, id)
+    const request = snapshotRequest(input)
+    this.providerFor(machine)
+    const budget = this.options.budget()
+    if ((await this.options.spend.total()) >= budget)
+      throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    const row = this.options.database.transaction((): SnapshotRow => {
+      const current = this.options.machines.row(id)!
+      const busy = this.busy(id)
+      if (busy != null)
+        throw new Conflict(`Test machine ${id} is busy: ${busy}`)
+      if (current.state !== 'ready' && current.state !== 'init-failed')
+        throw new Conflict(`Test machine ${id} is ${current.state}`)
+      const now = this.now()
+      let name = request.name
+      if (name != null) {
+        const holder = this.nameHolder(name)
+        if (holder != null)
+          throw new Conflict(`Snapshot name ${name} is taken by ${holder}`)
+      } else {
+        const base = `${id}-${stamp(now)}`
+        name = base
+        for (let n = 2; this.nameHolder(name) != null; n++)
+          name = `${base}-${n}`
+      }
+      let snapshot = snapshotId()
+      while (this.row(snapshot) != null) snapshot = snapshotId()
+      const ttl = this.ttlHours({ ttl_hours: request.ttlHours ?? null })
+      this.db
+        .prepare(
+          `INSERT INTO test_snapshots(id,name,machine,creator,creator_account,provider,account,provider_name,os,version,arch,size,region,mode,state,ttl_hours,created_at,expires_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?)`,
+        )
+        .run(
+          snapshot,
+          name,
+          id,
+          actor.label,
+          actor.accountId ?? actor.creator ?? null,
+          current.provider,
+          current.account,
+          `mason-tm-${this.options.masterId}-${snapshot}`,
+          current.os,
+          current.version,
+          current.arch,
+          current.size,
+          current.region,
+          request.mode,
+          request.ttlHours ?? null,
+          now,
+          now + ttl * 3_600_000,
+        )
+      this.options.database.audit(actor, 'testSnapshot.create', snapshot)
+      return this.row(snapshot)!
+    })
+    this.track(this.run(row.id))
+    return this.view(row)
+  }
+
+  /** A snapshot that is still `creating` fails with a reason. */
+  private fail(id: string, reason: string): void {
+    this.live()
+    this.db
+      .prepare(
+        "UPDATE test_snapshots SET state='failed', reason=? WHERE id=? AND state='creating'",
+      )
+      .run(reason, id)
+  }
+
+  /**
+   * Turns a stop snapshot's droplet off: a graceful shutdown, which
+   * flushes and unmounts its disks so the image holds every write, then
+   * a power-off (a power cut, crash-consistent like a live snapshot) when
+   * the shutdown errors or is not done within `SHUTDOWN_MS`.
+   *
+   * A shutdown the master stopped waiting for is still running at
+   * DigitalOcean, which refuses another action on the droplet until it
+   * ends; the power-off is posted again every 5 s for up to an hour
+   * (an action's limit), and is not needed once the droplet's latest
+   * power action is a completed power-off (the shutdown got there).
+   * Any other refusal fails the snapshot.
+   */
+  private async turnOff(cloud: CloudProvider, droplet: string): Promise<void> {
+    if (cloud.shutdown != null)
+      try {
+        await cloud.shutdown(droplet, this.signal)
+        this.live()
+        return
+      } catch (error) {
+        this.live()
+        if (this.signal.aborted) throw error
+        this.log(
+          `Graceful shutdown of droplet ${droplet} failed, so it is powered off: ${(error as Error).message}`,
+        )
+      }
+    const first = this.now()
+    for (let tries = 1; ; tries++) {
+      try {
+        await cloud.powerOff(droplet, this.signal)
+        this.live()
+        return
+      } catch (error) {
+        this.live()
+        if (
+          !isPendingEvent(error) ||
+          this.now() - first >= ACTION_MS ||
+          tries >= ACTION_MS / 5000
+        )
+          throw error
+      }
+      await pause(5000, { signal: this.signal, sleep: this.options.sleep })
+      this.live()
+      if (await this.poweredOff(droplet, cloud)) return
+    }
+  }
+
+  /** Whether the droplet's latest power action is a completed power-off. */
+  private async poweredOff(
+    droplet: string,
+    cloud: CloudProvider,
+  ): Promise<boolean> {
+    if (cloud.dropletActions == null) return false
+    let actions
+    try {
+      actions = await cloud.dropletActions(droplet)
+    } catch (error) {
+      this.live()
+      // A listing missed for now: the next power-off post decides.
+      if (isTransient(error)) return false
+      throw error
+    }
+    this.live()
+    const latest = actions
+      .filter((action) => [...POWER_OFF, ...POWER_ON].includes(action.type))
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .at(-1)
+    return (
+      latest != null &&
+      POWER_OFF.includes(latest.type) &&
+      latest.status === 'completed'
+    )
+  }
+
+  /** Takes a snapshot: `sync`, the hold and shutdown for `stop`, the action, then the resume. */
+  private async run(id: string): Promise<void> {
+    const snapshot = this.row(id)!
+    const machines = this.options.machines
+    const machine = machines.row(snapshot.machine)!
+    try {
+      let cloud: CloudProvider
+      try {
+        cloud = this.providerFor(machine)
+      } catch (error) {
+        this.fail(id, (error as Error).message)
+        return
+      }
+      await machines.sync(machine.id, { signal: this.signal })
+      this.live()
+      let prior: TestMachineState | undefined
+      if (snapshot.mode === 'stop') {
+        try {
+          prior = machines.hold(machine.id, 'snapshotting')
+        } catch (error) {
+          this.fail(id, (error as Error).message)
+          return
+        }
+        this.db
+          .prepare('UPDATE test_snapshots SET prior_state=? WHERE id=?')
+          .run(prior, id)
+      }
+      try {
+        if (prior != null) await this.turnOff(cloud, machine.provider_id!)
+        this.live()
+        const action = await cloud.startSnapshot!(
+          machine.provider_id!,
+          snapshot.provider_name,
+        )
+        // Saved even while the master stops, so the next start resumes it.
+        this.db
+          .prepare('UPDATE test_snapshots SET action_id=? WHERE id=?')
+          .run(action.actionId, id)
+        this.live()
+        await this.finish(id, cloud, action.actionId)
+      } catch (error) {
+        this.live()
+        this.fail(id, (error as Error).message)
+      }
+      if (prior != null)
+        await this.bringBack(
+          machine.id,
+          prior,
+          `The stop snapshot ${id} left the machine unreachable`,
+        )
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+    }
+  }
+
+  /** Waits for a snapshot's action, then records it `available` from the provider's listing. */
+  private async finish(
+    id: string,
+    cloud: CloudProvider,
+    actionId: string,
+  ): Promise<void> {
+    await cloud.waitAction!(actionId, this.signal)
+    this.live()
+    const row = this.row(id)!
+    const found = await this.listed(cloud, row.provider_name)
+    if (found == null)
+      throw new ProviderError(
+        `Snapshot ${row.provider_name} is missing after it completed`,
+        'other',
+      )
+    this.available(id, found)
+  }
+
+  /**
+   * The provider's snapshot of a name, from its listing, asked again
+   * while the provider rate-limits or fails it: the snapshot is there
+   * either way.
+   */
+  private async listed(
+    cloud: CloudProvider,
+    name: string,
+  ): Promise<ProviderSnapshot | undefined> {
+    return (await this.retried(async () => await cloud.snapshots())).find(
+      (entry) => entry.name === name,
+    )
+  }
+
+  /**
+   * A provider call the provider rate-limits or fails (`isTransient`) is
+   * made again every 5 s for up to an hour, as an action's poll is missed;
+   * any other error, or a transient one past that hour, is thrown.
+   */
+  private async retried<T>(call: () => Promise<T>): Promise<T> {
+    const first = this.now()
+    for (let tries = 1; ; tries++) {
+      try {
+        const result = await call()
+        this.live()
+        return result
+      } catch (error) {
+        this.live()
+        if (
+          !isTransient(error) ||
+          this.now() - first >= ACTION_MS ||
+          tries >= ACTION_MS / 5000
+        )
+          throw error
+      }
+      await pause(5000, { signal: this.signal, sleep: this.options.sleep })
+      this.live()
+    }
+  }
+
+  private available(
+    id: string,
+    found: {
+      id: string
+      sizeGb: number
+      regions?: string[]
+      minDiskGb?: number
+    },
+  ): void {
+    const row = this.row(id)!
+    this.db
+      .prepare(
+        "UPDATE test_snapshots SET state='available', provider_id=?, size_gb=?, min_disk_gb=?, regions=?, completed_at=? WHERE id=? AND state='creating'",
+      )
+      .run(
+        found.id,
+        found.sizeGb,
+        found.minDiskGb ?? null,
+        JSON.stringify(found.regions ?? [row.region]),
+        this.now(),
+        id,
+      )
+  }
+
+  /**
+   * Powers a machine on when the provider reports it off (DigitalOcean
+   * refuses `power_on` on an active droplet). A power-off still running,
+   * as after a restart, is waited out first, and after a completed
+   * power-off the droplet is read until it reports `off` (DigitalOcean
+   * reports it `active` for some seconds), for up to a minute. Each read
+   * and the power-on the provider rate-limits or fails is made again
+   * (`retried`); any other failure, or one past that bound, is logged.
+   */
+  private async powerOn(
+    machine: MachineRow,
+    cloud: CloudProvider,
+  ): Promise<void> {
+    const droplet = machine.provider_id
+    if (droplet == null) return
+    const read = async (): Promise<string | undefined> =>
+      (await this.retried(async () => await cloud.get(droplet)))?.status
+    try {
+      const off = await this.settlePowerOff(droplet, cloud)
+      let status = await read()
+      for (
+        let waited = 0;
+        off && status !== 'off' && waited < OFF_SETTLE_MS;
+        waited += 5000
+      ) {
+        await pause(5000, { signal: this.signal, sleep: this.options.sleep })
+        this.live()
+        status = await read()
+      }
+      if (status === 'off')
+        await this.retried(
+          async () => await cloud.powerOn!(droplet, this.signal),
+        )
+    } catch (error) {
+      this.live()
+      this.log(`Power-on of ${machine.id} failed: ${(error as Error).message}`)
+    }
+  }
+
+  /**
+   * Waits for the droplet's power-offs still in progress; answers whether
+   * its latest power action is a completed power-off.
+   */
+  private async settlePowerOff(
+    droplet: string,
+    cloud: CloudProvider,
+  ): Promise<boolean> {
+    if (cloud.dropletActions == null || cloud.waitAction == null) return false
+    const power = (
+      await this.retried(async () => await cloud.dropletActions!(droplet))
+    )
+      .filter((action) => [...POWER_OFF, ...POWER_ON].includes(action.type))
+      .sort((a, b) => a.startedAt - b.startedAt)
+    this.live()
+    for (const action of power) {
+      if (action.status !== 'in-progress' || !POWER_OFF.includes(action.type))
+        continue
+      try {
+        await cloud.waitAction(action.actionId, this.signal)
+        action.status = 'completed'
+      } catch (error) {
+        this.live()
+        if (this.signal.aborted) throw error
+        action.status = 'errored'
+      }
+      this.live()
+    }
+    const latest = power.at(-1)
+    return (
+      latest != null &&
+      POWER_OFF.includes(latest.type) &&
+      latest.status === 'completed'
+    )
+  }
+
+  /** Ends a hold: power-on by the rule, then `resume` once SSH answers. */
+  private async bringBack(
+    id: string,
+    prior: TestMachineState,
+    reason: string,
+  ): Promise<void> {
+    this.live()
+    const machine = this.options.machines.row(id)
+    if (machine == null || !HELD.includes(machine.state)) return
+    const cloud =
+      machine.account == null
+        ? undefined
+        : this.options.cloudOf(machine.account)
+    if (cloud?.powerOn != null) await this.powerOn(machine, cloud)
+    this.live()
+    await this.options.machines.resume(id, prior, {
+      waitSsh: true,
+      signal: this.signal,
+      reason,
+    })
+  }
+
+  /**
+   * `DELETE /api/v2/snapshots/:id`: any snapshot but one being taken or in
+   * use. The check and the write of `deleting` are one synchronous
+   * transaction; a failed snapshot with no provider id is `deleted` at once.
+   */
+  delete(actor: Actor, key: string): TestSnapshot {
+    const found = this.find(key)
+    if (found == null) throw new NotFound(`No snapshot ${key}`)
+    const id = found.id
+    const start = this.options.database.transaction((): boolean => {
+      const row = this.row(id)!
+      if (row.state === 'creating')
+        throw new Conflict(`Snapshot ${id} is creating`)
+      if (row.state === 'deleted') return false
+      if (row.state === 'deleting') {
+        // A delete the provider refused is tried again.
+        if (this.deletes.has(id)) return false
+        this.options.database.audit(actor, 'testSnapshot.delete', id)
+        return true
+      }
+      const user = this.user(id)
+      if (user != null)
+        throw new Conflict(`Snapshot ${id} is in use by ${user}`)
+      this.options.database.audit(actor, 'testSnapshot.delete', id)
+      if (row.provider_id == null) {
+        this.db
+          .prepare(
+            "UPDATE test_snapshots SET state='deleted', deleted_via='request', deleted_at=? WHERE id=?",
+          )
+          .run(this.now(), id)
+        return false
+      }
+      this.db
+        .prepare(
+          "UPDATE test_snapshots SET state='deleting', deleted_via='request' WHERE id=?",
+        )
+        .run(id)
+      return true
+    })
+    if (start) this.startDelete(id)
+    return this.view(this.row(id)!)
+  }
+
+  /** The machine using a snapshot: one restoring from it, or one being made from it. */
+  private user(id: string): string | undefined {
+    return (
+      (
+        this.db
+          .prepare(
+            "SELECT machine FROM test_restores WHERE snapshot=? AND state='running' LIMIT 1",
+          )
+          .get(id) as { machine: string } | undefined
+      )?.machine ??
+      (
+        this.db
+          .prepare(
+            "SELECT id AS machine FROM test_machines WHERE from_snapshot=? AND state='creating' LIMIT 1",
+          )
+          .get(id) as { machine: string } | undefined
+      )?.machine
+    )
+  }
+
+  /** Deletes a `deleting` snapshot at the provider; a failure is counted and left for a retry. */
+  private startDelete(id: string): Promise<void> {
+    const running = this.track(this.deleteNow(id))
+    this.deletes.set(id, running)
+    void running.finally(() => {
+      if (this.deletes.get(id) === running) this.deletes.delete(id)
+    })
+    return running
+  }
+
+  private async deleteNow(id: string): Promise<void> {
+    const row = this.row(id)!
+    try {
+      const cloud =
+        row.account == null ? undefined : this.options.cloudOf(row.account)
+      if (cloud == null)
+        throw new Error(`cloud account ${row.account ?? '-'} has no key`)
+      await cloud.deleteSnapshot(row.provider_id!)
+      this.live()
+      this.db
+        .prepare(
+          "UPDATE test_snapshots SET state='deleted', deleted_at=? WHERE id=? AND state='deleting'",
+        )
+        .run(this.now(), id)
+    } catch (error) {
+      if (error instanceof Stopped || this.stopped) return
+      this.db
+        .prepare(
+          'UPDATE test_snapshots SET delete_attempts=delete_attempts+1 WHERE id=?',
+        )
+        .run(id)
+      this.log(
+        `Snapshot ${id} could not be deleted: ${(error as Error).message}`,
+      )
+    }
+  }
+
+  /**
+   * At master start, in the background: each snapshot still `creating`
+   * resumes its action (saved, or adopted from the machine's action list),
+   * and a machine held with no open row is resumed.
+   */
+  recover(): Promise<void> {
+    return this.track(this.recovering())
+  }
+
+  private async recovering(): Promise<void> {
+    // Read before the resumes start: a resume that ends its row at once
+    // (no key for the account) brings its own machine back.
+    const held = (
+      this.db
+        .prepare(
+          "SELECT * FROM test_machines WHERE state IN ('snapshotting','restoring')",
+        )
+        .all() as unknown as MachineRow[]
+    ).filter((machine) => this.busy(machine.id) == null)
+    const open = this.db
+      .prepare("SELECT * FROM test_snapshots WHERE state='creating'")
+      .all() as unknown as SnapshotRow[]
+    for (const row of open) void this.track(this.resumeSnapshot(row))
+    for (const machine of held) {
+      const latest = this.db
+        .prepare(
+          `SELECT id, prior_state, at, kind FROM (
+             SELECT id, prior_state, created_at AS at, 'snapshot' AS kind FROM test_snapshots WHERE machine=? AND prior_state IS NOT NULL
+             UNION ALL
+             SELECT snapshot AS id, prior_state, started_at AS at, 'restore' AS kind FROM test_restores WHERE machine=?
+           ) ORDER BY at DESC LIMIT 1`,
+        )
+        .get(machine.id, machine.id) as
+        | { id: string; prior_state: TestMachineState; kind: string }
+        | undefined
+      const prior = latest?.prior_state ?? 'ready'
+      const reason =
+        latest?.kind === 'restore'
+          ? `Restore from ${latest.id} left the machine unreachable`
+          : `The stop snapshot ${latest?.id ?? ''} left the machine unreachable`
+      void this.track(
+        this.bringBack(machine.id, prior, reason).catch((error: unknown) => {
+          if (!(error instanceof Stopped)) throw error
+        }),
+      )
+    }
+  }
+
+  /**
+   * The action of a row the master did not save: the earliest unclaimed
+   * action of its type on the droplet that started at or after the row
+   * (floored to the second, less 60 s for clock skew). The droplet's list
+   * is asked again while the provider rate-limits or fails it (`retried`).
+   */
+  private async adopt(
+    type: 'snapshot' | 'restore',
+    since: number,
+    cloud: CloudProvider,
+    droplet: string,
+  ): Promise<string | undefined> {
+    const floor = Math.floor(since / 1000) * 1000 - 60_000
+    const claimed = new Set(
+      (
+        this.db
+          .prepare(
+            'SELECT action_id FROM test_snapshots WHERE action_id IS NOT NULL UNION SELECT action_id FROM test_restores WHERE action_id IS NOT NULL',
+          )
+          .all() as Array<{ action_id: string }>
+      ).map((entry) => entry.action_id),
+    )
+    const actions = (
+      await this.retried(async () => await cloud.dropletActions!(droplet))
+    )
+      .filter(
+        (action) =>
+          action.type === type &&
+          action.startedAt >= floor &&
+          !claimed.has(action.actionId),
+      )
+      .sort((a, b) => a.startedAt - b.startedAt)
+    return actions[0]?.actionId
+  }
+
+  /** Finishes a snapshot a restart left `creating`, as the master would have. */
+  private async resumeSnapshot(row: SnapshotRow): Promise<void> {
+    const machine = this.options.machines.row(row.machine)
+    const cloud =
+      row.account == null ? undefined : this.options.cloudOf(row.account)
+    try {
+      if (cloud?.waitAction == null) {
+        // Nothing can finish the action: the row fails, and a stop
+        // snapshot's machine leaves the hold (no power-on without a key).
+        const reason = `Snapshot ${row.id} cannot be resumed: cloud account ${row.account ?? '-'} has no key`
+        this.log(reason)
+        this.fail(row.id, reason)
+        if (row.mode === 'stop' && row.prior_state != null)
+          await this.bringBack(
+            row.machine,
+            row.prior_state,
+            `The stop snapshot ${row.id} left the machine unreachable`,
+          )
+        return
+      }
+      let actionId = row.action_id
+      let adopted = false
+      let settled = false
+      if (actionId == null) {
+        try {
+          if (machine?.provider_id == null)
+            throw new ProviderError('no droplet', 'missing')
+          actionId =
+            (await this.adopt(
+              'snapshot',
+              row.created_at,
+              cloud,
+              machine.provider_id,
+            )) ?? null
+          this.live()
+        } catch (error) {
+          this.live()
+          // Settled here, and a stop snapshot's machine still leaves the
+          // hold below.
+          settled = true
+          if (error instanceof ProviderError && error.kind === 'missing')
+            // The droplet is gone: the snapshot is whatever the provider lists.
+            try {
+              const found = await this.listed(cloud, row.provider_name)
+              if (found != null) this.available(row.id, found)
+              else
+                this.fail(
+                  row.id,
+                  'The machine was destroyed before the snapshot finished',
+                )
+            } catch (error) {
+              this.live()
+              this.unresumable(row.id, error)
+            }
+          else this.unresumable(row.id, error)
+        }
+        if (actionId != null) {
+          adopted = true
+          this.db
+            .prepare('UPDATE test_snapshots SET action_id=? WHERE id=?')
+            .run(actionId, row.id)
+        }
+      }
+      if (settled) {
+        // Settled above.
+      } else if (actionId == null) {
+        this.log(`No action to resume for snapshot ${row.id}`)
+        this.fail(row.id, 'The master restarted before the action was sent')
+      } else {
+        this.log(
+          `Resuming snapshot ${row.id} (${adopted ? 'adopted action' : 'action'} ${actionId})`,
+        )
+        try {
+          await this.finish(row.id, cloud, actionId)
+        } catch (error) {
+          this.live()
+          this.fail(row.id, (error as Error).message)
+        }
+      }
+      const current = this.row(row.id)!
+      if (current.mode === 'stop' && current.prior_state != null)
+        await this.bringBack(
+          row.machine,
+          current.prior_state,
+          `The stop snapshot ${row.id} left the machine unreachable`,
+        )
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+    }
+  }
+
+  /** Fails a snapshot whose resume the provider refused, with the log line. */
+  private unresumable(id: string, error: unknown): void {
+    const reason = `Snapshot ${id} cannot be resumed: ${(error as Error).message}`
+    this.log(reason)
+    this.fail(id, reason)
+  }
+
+  /**
+   * Ends the background work without deciding it: every wait is aborted,
+   * and a task that sees the stop writes nothing more, so the next start's
+   * `recover()` finishes it as after a crash.
+   */
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.controller.abort(new Stopped('The master is stopping'))
+    while (this.tasks.size > 0) await Promise.all([...this.tasks])
+  }
+}

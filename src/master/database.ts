@@ -19,6 +19,7 @@ export const NOT_EDITS: readonly string[] = [
   'addressPair.claim',
   'addressPair.release',
   'addressPair.dnsFix',
+  'testSnapshot.',
 ]
 
 const isEdit = (action: string): boolean =>
