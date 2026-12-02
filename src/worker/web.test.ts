@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { createServer } from 'node:http'
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  type KeyObject,
+} from 'node:crypto'
+import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { mkdtempSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { Agent, fetch, type Response } from 'undici'
 import type { Link } from '../link/link.js'
+import { signClaims, verifyClaims } from '../master/artifacts.js'
+import {
+  signDeviceTicket,
+  type DeviceTicketClaims,
+} from '../master/deviceTickets.js'
 import { localOperator } from '../master/roles.js'
+import { nodeName } from '../node/engine.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { signPrincipal, type Principal } from '../node/principal.js'
 import { asWorkerNodeInfo } from '../shared/api/index.js'
@@ -26,7 +37,14 @@ import {
   WAITING_FOR_MASTER,
 } from './authReplica.js'
 import { Journal } from './journal.js'
-import { workerApp, workerNodeInfo } from './web.js'
+import {
+  workerApp,
+  workerNodeInfo,
+  workerSessionCookie,
+  workerSessionKey,
+  WorkerSessions,
+  WORKER_SESSION_MS,
+} from './web.js'
 
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'wweb-'))
@@ -419,5 +437,603 @@ describe('the worker listener’s options', function () {
     } finally {
       await node.close()
     }
+  })
+})
+
+describe('a worker’s device tickets and sessions', () => {
+  const FP = 'mldsa65:' + 'w'.repeat(43)
+  const OTHER = 'mldsa65:' + 'o'.repeat(43)
+  const pair = generateKeyPairSync('ml-dsa-65')
+  const stranger = generateKeyPairSync('ml-dsa-65')
+  const sessionKey = randomBytes(32)
+  const clock = { now: 1_800_000_000_000 }
+  let revision = 1
+  let replica: AuthReplica
+  let linked: Link | undefined
+  let server: Server
+  let base: string
+  /** The replica's accounts and settings, as a push would leave them. */
+  const push = (
+    accounts: Array<[number, string, number?, number?]>,
+    settings: Record<string, Record<string, unknown>> = {},
+  ): void => {
+    replica.apply({
+      kind: 'snapshot',
+      revision: ++revision,
+      entities: {
+        key: [],
+        workerAccount: accounts.map(([id, role, disabled, removed]) => ({
+          row: {
+            id,
+            role,
+            disabled: disabled ?? 0,
+            removed_at: removed ?? null,
+          },
+        })),
+        setting: Object.entries(settings).map(([area, value]) => ({
+          row: { area, value: JSON.stringify(value) },
+        })),
+      },
+    })
+  }
+  const ticket = (
+    claims: Partial<DeviceTicketClaims> = {},
+    key: KeyObject = pair.privateKey,
+  ): string => {
+    const iat = Math.floor(clock.now / 1000)
+    return signDeviceTicket(
+      {
+        sub: 'account:7',
+        role: 'developer',
+        perms: ['testDevices.read', 'testDevices.lease'],
+        node: FP,
+        iat,
+        exp: iat + 300,
+        ...claims,
+      },
+      key,
+    )
+  }
+  const call = async (
+    route: string,
+    headers: Record<string, string> = {},
+    method = 'GET',
+  ): Promise<Response> =>
+    await fetch(base + route, { method, headers, redirect: 'manual' })
+  /** Opens a ticket and answers the session cookie it set. */
+  const open = async (t: string = ticket()): Promise<string> => {
+    const reply = await call(`/ticket?t=${t}&next=%2Fapi%2Fv2%2Fsession`)
+    assert.equal(reply.status, 302, await reply.text())
+    return reply.headers.get('set-cookie')!.split(';')[0]!
+  }
+  const json = async (reply: Response): Promise<unknown> => await reply.json()
+
+  before(async () => {
+    const db = new DatabaseSync(':memory:')
+    new Journal(db)
+    replica = new AuthReplica(db, { now: (): number => clock.now })
+    push([
+      [7, 'developer'],
+      [8, 'tester'],
+      [9, 'manager'],
+    ])
+    // As a sync applied on the link that is up leaves it.
+    replica.setCurrent(true)
+    linked = someLink
+    server = createServer(
+      workerApp({
+        link: () => linked,
+        replica,
+        masterKey: () => pair.publicKey,
+        fingerprint: FP,
+        sessionKey,
+        now: (): number => clock.now,
+      }),
+    )
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+  after(() => {
+    server?.close()
+  })
+
+  it('a good ticket sets an eight-hour Lax session cookie and goes on to next; none goes to /', async () => {
+    const reply = await call(
+      `/ticket?t=${ticket()}&next=${encodeURIComponent('/api/v2/test-devices/devices?platform=ios')}`,
+    )
+    assert.equal(reply.status, 302)
+    assert.equal(
+      reply.headers.get('location'),
+      '/api/v2/test-devices/devices?platform=ios',
+    )
+    const cookie = reply.headers.get('set-cookie')!
+    assert.equal(cookie.split('=')[0], workerSessionCookie(FP))
+    assert.match(
+      cookie,
+      /^mason_worker_[0-9a-f]{16}=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+;/,
+    )
+    for (const flag of [
+      'Max-Age=28800',
+      'Path=/',
+      'HttpOnly',
+      'Secure',
+      'SameSite=Lax',
+    ])
+      assert.ok(cookie.includes(flag), `${flag} in ${cookie}`)
+    const bare = await call(`/ticket?t=${ticket()}`)
+    assert.equal(bare.status, 302)
+    assert.equal(bare.headers.get('location'), '/')
+  })
+
+  it('a next that is not a path on this worker is 400, before the ticket, with no cookie', async () => {
+    for (const next of [
+      'https://evil.example',
+      '//evil.example',
+      '/\\evil.example',
+      '/\tx',
+    ]) {
+      const reply = await call(
+        `/ticket?t=${ticket()}&next=${encodeURIComponent(next)}`,
+      )
+      assert.equal(reply.status, 400, next)
+      assert.deepEqual(await json(reply), {
+        error: 'next must be a path on this worker',
+      })
+      assert.equal(reply.headers.get('set-cookie'), null)
+      assert.equal(reply.headers.get('location'), null)
+    }
+    // Checked first: a bad next with a bad ticket is still the next's 400.
+    assert.equal((await call('/ticket?t=nope&next=//x')).status, 400)
+  })
+
+  it('a bad ticket is 401 naming the check: form, key, claims prefix, expiry and node', async () => {
+    const good = ticket()
+    const [tag, payload, signature] = good.split('.') as [
+      string,
+      string,
+      string,
+    ]
+    const tampered = JSON.parse(Buffer.from(payload, 'base64url').toString())
+    tampered.role = 'admin'
+    const claims = signClaims(
+      {
+        kind: 'download',
+        host: 'h',
+        key: 'k',
+        digest: 'd',
+        size: 1,
+        expires: clock.now + 60_000,
+      } as unknown as Parameters<typeof signClaims>[0],
+      pair.privateKey,
+    )
+    const cases: Array<[string | undefined, string]> = [
+      [undefined, 'No device ticket'],
+      ['nope', 'The device ticket is malformed'],
+      [claims, 'The device ticket is malformed'],
+      [`mdt1.${claims}`, 'The device ticket’s signature does not verify'],
+      [
+        `${tag}.${Buffer.from(JSON.stringify(tampered)).toString('base64url')}.${signature}`,
+        'The device ticket’s signature does not verify',
+      ],
+      [
+        ticket({}, stranger.privateKey),
+        'The device ticket’s signature does not verify',
+      ],
+      [
+        ticket({
+          iat: Math.floor(clock.now / 1000) - 660,
+          exp: Math.floor(clock.now / 1000) - 360,
+        }),
+        'The device ticket has expired',
+      ],
+      [ticket({ node: OTHER }), 'The device ticket is for another node'],
+      [ticket({ node: 'w1' }), 'The device ticket is for another node'],
+      [ticket({ node: nodeName() }), 'The device ticket is for another node'],
+    ]
+    for (const [t, error] of cases) {
+      const reply = await call(
+        t == null ? '/ticket' : `/ticket?t=${encodeURIComponent(t)}`,
+      )
+      assert.equal(reply.status, 401, error)
+      assert.deepEqual(await json(reply), { error }, String(t))
+      assert.equal(reply.headers.get('set-cookie'), null)
+    }
+    // A ticket is never a claims token either.
+    assert.throws(
+      () => verifyClaims(good, pair.publicKey, 'download', clock.now),
+      /signature does not verify/,
+    )
+  })
+
+  it('a ticket for an account the replica does not know, or has disabled or removed, is 401', async () => {
+    push([
+      [7, 'developer'],
+      [10, 'developer', 1],
+      [11, 'developer', 0, clock.now],
+    ])
+    try {
+      for (const sub of ['account:10', 'account:11', 'account:12']) {
+        const reply = await call(`/ticket?t=${ticket({ sub })}`)
+        assert.equal(reply.status, 401, sub)
+        assert.deepEqual(await json(reply), {
+          error: 'This account cannot use this worker',
+        })
+      }
+    } finally {
+      push([
+        [7, 'developer'],
+        [8, 'tester'],
+        [9, 'manager'],
+      ])
+    }
+  })
+
+  it('a session reaches the gate as its account; writes need its csrf; GET /api/v2/session answers it', async () => {
+    const cookie = await open()
+    const session = await call('/api/v2/session', { cookie })
+    assert.equal(session.status, 200)
+    const body = (await json(session)) as {
+      sub: string
+      role: string
+      permissions: string[]
+      csrf: string
+    }
+    assert.equal(body.sub, 'account:7')
+    assert.equal(body.role, 'developer')
+    assert.deepEqual(body.permissions, [
+      'testDevices.read',
+      'testDevices.lease',
+    ])
+    assert.match(body.csrf, /^[A-Za-z0-9_-]{32}$/)
+    // Past authentication and the gate: this app has no engine.
+    const list = await call('/api/v2/test-devices/devices', { cookie })
+    assert.equal(list.status, 503)
+    assert.deepEqual(await json(list), {
+      error: 'This node has no device engine',
+    })
+    // The host's rule: an Origin on the worker's own Host, and the proof.
+    const attempts: Array<Record<string, string>> = [
+      { cookie, origin: base },
+      { cookie, origin: base, 'x-mason-csrf': 'x'.repeat(32) },
+      { cookie, 'x-mason-csrf': body.csrf },
+      {
+        cookie,
+        origin: 'https://elsewhere.example',
+        'x-mason-csrf': body.csrf,
+      },
+      { cookie, origin: 'null', 'x-mason-csrf': body.csrf },
+    ]
+    for (const headers of attempts) {
+      const refused = await call('/api/v2/test-devices/leases', headers, 'POST')
+      assert.equal(refused.status, 403, JSON.stringify(headers))
+      assert.deepEqual(await json(refused), { error: 'Invalid request proof' })
+    }
+    const proven = await call(
+      '/api/v2/test-devices/leases',
+      { cookie, origin: base, 'x-mason-csrf': body.csrf },
+      'POST',
+    )
+    assert.equal(proven.status, 503)
+    // A key is not a session.
+    const keyed = await call('/api/v2/session', {
+      authorization: `Bearer mason_v1_${'ab'.repeat(16)}.${'x'.repeat(43)}`,
+    })
+    assert.equal(keyed.status, 401)
+    assert.equal((await call('/api/v2/session')).status, 401)
+  })
+
+  it('permissions are the ticket’s cut to the account’s current role', async () => {
+    // A developer whose ticket carries only testDevices.read cannot lease.
+    const reader = await open(ticket({ perms: ['testDevices.read'] }))
+    const csrf = (
+      (await json(await call('/api/v2/session', { cookie: reader }))) as {
+        csrf: string
+      }
+    ).csrf
+    const refused = await call(
+      '/api/v2/test-devices/leases',
+      { cookie: reader, origin: base, 'x-mason-csrf': csrf },
+      'POST',
+    )
+    assert.equal(refused.status, 403)
+    // A session is not a key: the refusal names the permission, not a list.
+    assert.deepEqual(await json(refused), {
+      error: 'This needs the testDevices.lease permission',
+    })
+    // A tester's ticket claiming more gets only the tester's.
+    const tester = await open(
+      ticket({
+        sub: 'account:8',
+        perms: ['testDevices.read', 'testDevices.lease', 'testDevices.shell'],
+      }),
+    )
+    const session = (await json(
+      await call('/api/v2/session', { cookie: tester }),
+    )) as { role: string; permissions: string[]; csrf: string }
+    assert.equal(session.role, 'tester')
+    assert.deepEqual(session.permissions, ['testDevices.read'])
+    const lease = await call(
+      '/api/v2/test-devices/leases',
+      { cookie: tester, origin: base, 'x-mason-csrf': session.csrf },
+      'POST',
+    )
+    assert.equal(lease.status, 403)
+    assert.deepEqual(await json(lease), {
+      error: 'This needs the testDevices.lease permission',
+    })
+    // The role is re-read: demoted to tester, the developer's session lists only.
+    const cookie = await open()
+    push([
+      [7, 'tester'],
+      [8, 'tester'],
+      [9, 'manager'],
+    ])
+    try {
+      const demoted = (await json(
+        await call('/api/v2/session', { cookie }),
+      )) as { role: string; permissions: string[] }
+      assert.deepEqual(
+        [demoted.role, demoted.permissions],
+        ['tester', ['testDevices.read']],
+      )
+      // Disabled since: 401 on the next request.
+      push([
+        [7, 'developer', 1],
+        [8, 'tester'],
+        [9, 'manager'],
+      ])
+      const disabled = await call('/api/v2/test-devices/devices', { cookie })
+      assert.equal(disabled.status, 401)
+      assert.deepEqual(await json(disabled), {
+        error: 'This account cannot use this worker',
+      })
+    } finally {
+      push([
+        [7, 'developer'],
+        [8, 'tester'],
+        [9, 'manager'],
+      ])
+    }
+  })
+
+  it('sessions on two workers at one host name both stay valid: each worker has its own cookie', async () => {
+    assert.notEqual(workerSessionCookie(FP), workerSessionCookie(OTHER))
+    assert.equal(workerSessionCookie(undefined), 'mason_worker')
+    const other = createServer(
+      workerApp({
+        link: () => linked,
+        replica,
+        masterKey: () => pair.publicKey,
+        fingerprint: OTHER,
+        sessionKey: randomBytes(32),
+        now: (): number => clock.now,
+      }),
+    )
+    await new Promise<void>((resolve) =>
+      other.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`
+    try {
+      const mine = await open()
+      const theirs = (
+        await fetch(
+          `${otherBase}/ticket?t=${ticket({ node: OTHER })}&next=%2Fapi%2Fv2%2Fsession`,
+          { redirect: 'manual' },
+        )
+      ).headers
+        .get('set-cookie')!
+        .split(';')[0]!
+      assert.notEqual(mine.split('=')[0], theirs.split('=')[0])
+      // The browser sends both cookies to either port of the host name.
+      const jar = `${mine}; ${theirs}`
+      for (const at of [base, otherBase]) {
+        const session = await fetch(`${at}/api/v2/session`, {
+          headers: { cookie: jar },
+        })
+        assert.equal(session.status, 200, at)
+        assert.equal(
+          ((await session.json()) as { sub: string }).sub,
+          'account:7',
+        )
+      }
+    } finally {
+      other.close()
+    }
+  })
+
+  it('a forged or expired cookie is 401', async () => {
+    const cookie = await open()
+    const [name, value] = cookie.split('=') as [string, string]
+    const [payload] = value.split('.') as [string]
+    const forged = new WorkerSessions(randomBytes(32)).seal(
+      JSON.parse(Buffer.from(payload, 'base64url').toString()),
+    )
+    const expired = new WorkerSessions(sessionKey).seal({
+      sub: 'account:7',
+      perms: ['testDevices.read'],
+      csrf: 'c',
+      exp: clock.now,
+    })
+    for (const sent of [
+      `${name}=${forged}`,
+      `${name}=${expired}`,
+      `${name}=${payload}`,
+      `${name}=x.y.z`,
+      `${cookie}; ${cookie}`,
+    ]) {
+      const reply = await call('/api/v2/test-devices/devices', {
+        cookie: sent,
+      })
+      assert.equal(reply.status, 401, sent)
+    }
+    // And one past its eight hours.
+    clock.now += WORKER_SESSION_MS
+    try {
+      const late = await call('/api/v2/test-devices/devices', { cookie })
+      assert.equal(late.status, 401)
+      assert.deepEqual(await json(late), {
+        error: 'The worker session has expired; open the worker again',
+      })
+    } finally {
+      clock.now -= WORKER_SESSION_MS
+    }
+  })
+
+  it('a browser without credentials goes to the host’s sign-in, else the master’s; with neither, 401 JSON', async () => {
+    const page = { accept: 'text/html,application/xhtml+xml' }
+    const route = '/api/v2/test-devices/devices?platform=android'
+    const none = await call(route, page)
+    assert.equal(none.status, 401)
+    assert.deepEqual(await json(none), {
+      error: 'Sign in on the master: no address is set',
+    })
+    const accounts: Array<[number, string]> = [
+      [7, 'developer'],
+      [8, 'tester'],
+      [9, 'manager'],
+    ]
+    try {
+      push(accounts, { master: { origin: 'https://master.example' } })
+      const master = await call(route, page)
+      assert.equal(master.status, 302)
+      assert.equal(
+        master.headers.get('location'),
+        `https://master.example/device-ticket?node=${encodeURIComponent(FP)}&next=${encodeURIComponent(route)}`,
+      )
+      push(accounts, {
+        master: { origin: 'https://master.example' },
+        host: { origin: 'https://host.example' },
+      })
+      const host = await call('/', page)
+      assert.equal(
+        host.headers.get('location'),
+        `https://host.example/device-ticket?node=${encodeURIComponent(FP)}&next=%2F`,
+      )
+      // A cookie that does not open is no credential to a page: expired,
+      // or signed with a key since recreated.
+      const claims = {
+        sub: 'account:7',
+        perms: ['testDevices.read' as const],
+        csrf: 'c',
+      }
+      for (const sent of [
+        new WorkerSessions(sessionKey).seal({ ...claims, exp: clock.now }),
+        new WorkerSessions(randomBytes(32)).seal({
+          ...claims,
+          exp: clock.now + WORKER_SESSION_MS,
+        }),
+      ]) {
+        const again = await call(route, {
+          ...page,
+          cookie: `${workerSessionCookie(FP)}=${sent}`,
+        })
+        assert.equal(again.status, 302)
+        assert.equal(
+          again.headers.get('location'),
+          `https://host.example/device-ticket?node=${encodeURIComponent(FP)}&next=${encodeURIComponent(route)}`,
+        )
+        // Anything but a page is still 401 JSON.
+        const refused = await call(route, {
+          accept: 'application/json',
+          cookie: `${workerSessionCookie(FP)}=${sent}`,
+        })
+        assert.equal(refused.status, 401)
+        assert.deepEqual(await json(refused), {
+          error: 'The worker session has expired; open the worker again',
+        })
+      }
+      // Anything but a page is 401 JSON, as before.
+      const api = await call(route, { accept: 'application/json' })
+      assert.equal(api.status, 401)
+      assert.deepEqual(await json(api), { error: 'An API key is required' })
+    } finally {
+      push(accounts)
+    }
+  })
+
+  it('past the grace, a ticket and a session cookie are 503 too', async () => {
+    const cookie = await open()
+    linked = undefined
+    clock.now += 73 * 3_600_000
+    try {
+      const t = ticket()
+      for (const reply of [
+        await call('/api/v2/test-devices/devices', { cookie }),
+        await call(`/ticket?t=${t}`),
+      ]) {
+        assert.equal(reply.status, 503)
+        assert.deepEqual(await json(reply), { error: notReachedFor(73) })
+      }
+    } finally {
+      clock.now -= 73 * 3_600_000
+      linked = someLink
+    }
+  })
+
+  it('only GET /api/v2/node and GET /ticket answer without credentials', async () => {
+    assert.equal((await call('/api/v2/node')).status, 200)
+    const t = await call('/ticket')
+    assert.deepEqual(await json(t), { error: 'No device ticket' })
+    for (const [method, route] of [
+      ['GET', '/'],
+      ['GET', '/api/v2/session'],
+      ['GET', '/api/v2/test-devices/devices'],
+      ['POST', '/api/v2/test-devices/leases'],
+      ['POST', '/ticket'],
+      ['GET', '/api/v2/runs'],
+      ['GET', '/health'],
+    ] as const) {
+      const reply = await call(route, {}, method)
+      assert.equal(reply.status, 401, `${method} ${route}`)
+      assert.deepEqual(await json(reply), { error: 'An API key is required' })
+    }
+  })
+
+  it('without a replica or a master key, a ticket waits for the master', async () => {
+    const app = workerApp({ link: () => someLink, fingerprint: FP })
+    const other = createServer(app)
+    await new Promise<void>((resolve) =>
+      other.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const keyless = createServer(
+      workerApp({ link: () => someLink, replica, fingerprint: FP }),
+    )
+    await new Promise<void>((resolve) =>
+      keyless.listen(0, '127.0.0.1', () => resolve()),
+    )
+    try {
+      for (const server of [other, keyless]) {
+        const reply = await fetch(
+          `http://127.0.0.1:${(server.address() as AddressInfo).port}/ticket?t=${ticket()}`,
+          { redirect: 'manual' },
+        )
+        assert.equal(reply.status, 503)
+        assert.deepEqual(await reply.json(), { error: WAITING_FOR_MASTER })
+      }
+      const cookie = await open()
+      const waiting = await fetch(
+        `http://127.0.0.1:${(other.address() as AddressInfo).port}/api/v2/test-devices/devices`,
+        { headers: { cookie } },
+      )
+      assert.equal(waiting.status, 503)
+    } finally {
+      other.close()
+      keyless.close()
+    }
+  })
+
+  it('keeps its session key in the data directory, owner-only, and reuses it', () => {
+    const dir = root()
+    const key = workerSessionKey(dir)
+    assert.equal(key.length, 32)
+    const file = path.join(dir, 'worker-session.key')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.deepEqual(workerSessionKey(dir), key)
+    writeFileSync(file, 'short\n', { mode: 0o600 })
+    const renewed = workerSessionKey(dir)
+    assert.equal(renewed.length, 32)
+    assert.notDeepEqual(renewed, key)
   })
 })

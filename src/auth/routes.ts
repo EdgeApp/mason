@@ -8,6 +8,7 @@ import express, {
 } from 'express'
 import { Store } from '../store.js'
 import { text } from '../validation.js'
+import { requestCookie } from '../shared/routes.js'
 import { sendShell } from '../node/webRoutes.js'
 import { Accounts, sameSecret, type Account, type Session } from './accounts.js'
 import { beginSignIn, finishSignIn } from './flow.js'
@@ -23,13 +24,8 @@ export const cookieOptions = {
   path: '/',
 }
 export function cookie(req: Request, name: string): string | undefined {
-  const entries = (req.headers.cookie ?? '')
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => part.startsWith(name + '='))
-  if (entries.length !== 1) return undefined
-  const value = entries[0]!.slice(name.length + 1)
-  return /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined
+  const value = requestCookie(req.headers.cookie, name)
+  return value != null && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined
 }
 export function returnPath(value: unknown): string {
   // `text` refuses control characters, which the URL parser drops (`/\t/x` is `//x`).

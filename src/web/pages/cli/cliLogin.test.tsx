@@ -202,7 +202,7 @@ describe('Approve sign-in', () => {
     }
   })
 
-  it('M3 the master’s sign-in returns to the CLI sign-in page, and opens at home otherwise', async () => {
+  it('M3 the master’s sign-in returns to the CLI sign-in page or a device ticket, and opens at home otherwise', async () => {
     const parameters = clientParameters('ab'.repeat(16))
     const signedIn = {
       'POST /api/v2/session/parameters': parameters,
@@ -210,6 +210,7 @@ describe('Approve sign-in', () => {
     }
     for (const [from, to] of [
       [`/cli/login?code=${CODE}`, `/cli/login?code=${CODE}`],
+      ['/device-ticket?node=w&next=%2Fx', '/device-ticket?node=w&next=%2Fx'],
       ['/nodes', '/'],
     ] as const) {
       const app = renderApp({
@@ -230,7 +231,7 @@ describe('Approve sign-in', () => {
     }
   })
 
-  it('M3 reads a typed code, and the master’s return is only the CLI sign-in page', () => {
+  it('M3 reads a typed code, and the master’s return is only the CLI sign-in page or a device ticket', () => {
     assert.equal(normalCode('abcd-efgh'), CODE)
     assert.equal(normalCode(' abcdefgh '), CODE)
     assert.equal(normalCode('abc'), 'ABC')
@@ -239,6 +240,16 @@ describe('Approve sign-in', () => {
     assert.equal(masterReturn('/cli/login/x'), '/')
     assert.equal(masterReturn('//evil/cli/login'), '/')
     assert.equal(masterReturn(null), '/')
+    assert.equal(
+      masterReturn('/device-ticket?node=w&next=%2Fx'),
+      '/device-ticket?node=w&next=%2Fx',
+    )
+    assert.equal(masterReturn('/device-ticket/x'), '/')
+    assert.equal(masterReturn('/projects'), '/')
+    assert.equal(
+      masterSignIn('/device-ticket?node=w&next=%2Fx'),
+      '/sign-in?return=%2Fdevice-ticket%3Fnode%3Dw%26next%3D%252Fx',
+    )
     assert.equal(masterSignIn('/nodes'), '/sign-in')
     assert.equal(
       masterSignIn('/cli/login?code=X'),

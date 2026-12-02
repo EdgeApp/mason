@@ -564,6 +564,20 @@ describe('Master sign-in, setup, people and permissions', function () {
         (await request(node, 'GET', '/sign-in', { cookie })).status,
         303,
       )
+      // Signed in already, sign-in goes on to a device ticket, and to / otherwise.
+      for (const [from, to] of [
+        ['/device-ticket?node=w', '/device-ticket?node=w'],
+        ['/projects', '/'],
+      ] as const) {
+        const reply = await request(
+          node,
+          'GET',
+          `/sign-in?return=${encodeURIComponent(from)}`,
+          { cookie },
+        )
+        assert.equal(reply.status, 303, from)
+        assert.equal(reply.headers.get('location'), to, from)
+      }
     } finally {
       await node.close()
     }
@@ -1467,11 +1481,14 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/cli/login/token',
     ]
     // A signed-in person's routes, which every key is answered 401: the
-    // CLI sign-in's read, approve and deny (cliLogin.test.ts checks roles).
+    // CLI sign-in's read, approve and deny (cliLogin.test.ts checks roles),
+    // and a device ticket.
     const personal = [
       'GET /api/v2/cli/login/:code',
       'POST /api/v2/cli/login/:code/approve',
       'POST /api/v2/cli/login/:code/deny',
+      // A device ticket opens a worker for a person (deviceTickets.test.ts).
+      'POST /api/v2/device-tickets',
     ]
     const table: Record<string, Action> = {
       'GET /api/v2/settings/backup': 'settings.read',

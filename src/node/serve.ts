@@ -55,7 +55,7 @@ import type { NodeRegistry } from '../master/nodes.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
-import { workerApp } from '../worker/web.js'
+import { workerApp, workerSessionKey } from '../worker/web.js'
 import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
 import {
   EngineSupervisor,
@@ -563,6 +563,17 @@ export async function startNode(
       link = { server, port: boundPort(server) }
     }
     let pairing: Pairing | undefined
+    /** The paired master's identity key, which signs device tickets; none before pairing. */
+    const pairedMasterKey = (): KeyObject | undefined => {
+      const paired = pairing?.master()
+      return paired == null
+        ? undefined
+        : createPublicKey({
+            key: Buffer.from(paired.publicKey, 'base64'),
+            format: 'der',
+            type: 'spki',
+          })
+    }
     let links: NodeLinks | undefined
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
@@ -622,6 +633,9 @@ export async function startNode(
           workerApp({
             link: (): Link | undefined => workerLink(),
             ...(replicaLink == null ? {} : { replica: replicaLink.replica }),
+            masterKey: pairedMasterKey,
+            fingerprint: identity.fingerprint,
+            sessionKey: workerSessionKey(dir),
             engine: engineStatus,
             testDevices: (): EngineSupervisor | undefined => engine,
             ...(options.webVersion == null
