@@ -31,6 +31,9 @@ import {
   type BackupSetting,
 } from './backup.js'
 import { MeshCa } from './meshCa.js'
+import { detachedLogHost } from './logs/host.js'
+import { LogShipping } from './logs/shipping.js'
+import { FakeOpenSearch } from '../test/fakeOpenSearch.js'
 import { Settings } from './settings.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
@@ -142,6 +145,7 @@ const SETTINGS_AREAS = [
   'nodeTypes',
   'signIn',
   'storage',
+  'logShipping',
 ]
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
@@ -479,6 +483,12 @@ describe('Backup coverage of the 1.x master schema', function () {
       await master.settings.set(localOperator, 'apple', { teams: {} })
       await master.settings.set(localOperator, 'cluster', {
         offlineGraceHours: 24,
+      })
+      await master.settings.set(localOperator, 'logShipping', {
+        store: 'local',
+        url: 'https://opensearch.example.test:9200',
+        username: 'mason',
+        retentionDays: 45,
       })
       // Stored as the settings API stores a checked connection and a checked Space.
       const storage = {
@@ -1263,6 +1273,70 @@ describe('Backup coverage of the 1.x master schema', function () {
         snapshot.close()
       }
       await c.stopWorker('w9')
+    })
+
+    it('U13.22r a master connected to OpenSearch backs up its logShipping area, password included; the restore has it, and the snapshot no log table', async () => {
+      const master = c.master.master!
+      const fake = new FakeOpenSearch()
+      await fake.start()
+      try {
+        await master.settings.set(localOperator, 'logShipping', {
+          store: 'opensearch',
+          url: fake.url,
+          username: fake.username,
+          password: fake.password,
+          caCertificate: fake.ca,
+          retentionDays: 45,
+        })
+        await master.logShipping.idle()
+        assert.equal(master.logShipping.status().switch?.phase, 'done')
+        const status = await master.backups.backup()
+        assert.equal(status.backedUp, true, JSON.stringify(status))
+        const target = path.join(c.root, 'restored-logShipping.sqlite')
+        await restoreBackup({
+          repository: bare,
+          branch: 'backups',
+          key: master.backups.keyText(),
+          target,
+          scratch: path.join(c.root, 'restore-logShipping-scratch'),
+        })
+        const restored = new MasterDatabase(new DatabaseSync(target))
+        try {
+          const row = restored.db
+            .prepare("SELECT value FROM settings WHERE area='logShipping'")
+            .get() as { value: string }
+          const value = JSON.parse(row.value) as Record<string, unknown>
+          assert.deepEqual(value, master.settings.value('logShipping'))
+          assert.equal(value.password, fake.password)
+          assert.equal(value.retentionDays, 45)
+          const settings = new Settings(restored)
+          settings.register(
+            'logShipping',
+            new LogShipping({
+              host: detachedLogHost(),
+              setting: (): Record<string, unknown> | undefined =>
+                settings.value('logShipping'),
+            }).area(),
+          )
+          const view = settings.get(localOperator, 'logShipping')
+          assert.deepEqual(view.password, { set: true })
+          assert.equal(view.url, fake.url)
+          assert.equal(view.store, 'opensearch')
+          assert.deepEqual(
+            LOG_TABLES.filter((table) => tablesOf(restored.db).includes(table)),
+            [],
+          )
+        } finally {
+          restored.db.close()
+        }
+        await master.settings.set(localOperator, 'logShipping', {
+          store: 'local',
+        })
+        await master.logShipping.idle()
+        assert.equal(master.logShipping.status().systemSource, 'link')
+      } finally {
+        await fake.close()
+      }
     })
   })
 })
