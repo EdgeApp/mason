@@ -215,6 +215,7 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 		"groups-list", "groups-add", "groups-set", "groups-remove",
 		"cloud-accounts-list", "cloud-accounts-list-json", "cloud-accounts-list-checked", "cloud-accounts-add", "cloud-accounts-remove",
 		"cloud-accounts-check-digitalocean", "cloud-accounts-check-nomac", "cloud-accounts-check-refused",
+		"cloud-accounts-add-aws", "cloud-accounts-list-aws", "cloud-accounts-check-aws",
 		"cloud-hosts-list", "cloud-hosts-list-json", "cloud-hosts-list-made", "cloud-hosts-add", "cloud-hosts-reconcile",
 		"cloud-hosts-reconcile-error", "cloud-hosts-remove",
 		"cloud-nodes-list", "cloud-nodes-list-json", "cloud-nodes-list-made", "cloud-nodes-add", "cloud-nodes-reconcile",

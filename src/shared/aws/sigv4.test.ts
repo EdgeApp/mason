@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, it } from 'mocha'
-import { presignV4, signV4 } from './sigv4.js'
+import { presignV4, sha256Hex, signV4 } from './sigv4.js'
 
 // src/shared/aws/ under tsx and lib/shared/aws/ compiled are both three
 // levels below the root.
@@ -120,6 +120,71 @@ describe('SigV4', function () {
     assert.notEqual(sign('https://h/k?a=1'), sign('https://h/k?a=2'))
     assert.equal(sign('https://h/a%20b'), sign('https://h/a b'))
     assert.equal(sign('https://h'), sign('https://h/'))
+  })
+
+  const example = {
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    region: 'us-east-1',
+    service: 's3',
+  }
+  const at = new Date('2013-05-24T00:00:00Z')
+  const token = 'FQoGZXIvYXdzEXAMPLE//session+token=='
+
+  it('signV4 signs a session token and returns it as x-amz-security-token', (): void => {
+    const request = {
+      method: 'GET',
+      url: new URL('https://examplebucket.s3.amazonaws.com/test.txt'),
+      headers: { Range: 'bytes=0-9' },
+      payloadHash: sha256Hex(''),
+    }
+    const signed = signV4(request, { ...example, sessionToken: token }, at)
+    assert.equal(signed['x-amz-security-token'], token)
+    assert.match(
+      signed.Authorization!,
+      /SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,/,
+    )
+    // The same as signing the header by hand: the token is part of the
+    // canonical request, not only sent beside it.
+    const byHand = signV4(
+      {
+        ...request,
+        headers: { ...request.headers, 'X-Amz-Security-Token': token },
+      },
+      example,
+      at,
+    )
+    assert.equal(signed.Authorization, byHand.Authorization)
+    const without = signV4(request, example, at)
+    assert.equal(without['x-amz-security-token'], undefined)
+    assert.notEqual(without.Authorization, signed.Authorization)
+  })
+
+  it('presignV4 puts a session token in the signed query as X-Amz-Security-Token', (): void => {
+    const target = new URL('https://examplebucket.s3.amazonaws.com/test.txt')
+    const signed = new URL(
+      presignV4(
+        { method: 'GET', url: target },
+        { ...example, sessionToken: token },
+        at,
+        86400,
+      ),
+    )
+    assert.equal(signed.searchParams.get('X-Amz-Security-Token'), token)
+    const byHand = new URL(target.href)
+    byHand.searchParams.set('X-Amz-Security-Token', token)
+    assert.equal(
+      signed.href,
+      presignV4({ method: 'GET', url: byHand }, example, at, 86400),
+    )
+    const plain = new URL(
+      presignV4({ method: 'GET', url: target }, example, at, 86400),
+    )
+    assert.equal(plain.searchParams.get('X-Amz-Security-Token'), null)
+    assert.notEqual(
+      plain.searchParams.get('X-Amz-Signature'),
+      signed.searchParams.get('X-Amz-Signature'),
+    )
   })
 
   it('TS1 no source imports the signer from host/storage.js', (): void => {

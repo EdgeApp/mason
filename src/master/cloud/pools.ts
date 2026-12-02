@@ -4,7 +4,7 @@ import type { MasterDatabase } from '../database.js'
 import type { NodeRegistry } from '../nodes.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
 import type { Duplex } from 'node:stream'
-import type { CloudAccount } from './accounts.js'
+import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -92,6 +92,11 @@ function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
       typeof input.account === 'string'
         ? `pool.account: no cloud account named ${input.account}`
         : 'pool.account names a cloud account',
+    )
+  // The account's own provider decides, whatever the input says.
+  if (account.provider !== 'digitalocean' && account.provider !== 'nomac')
+    throw new Error(
+      `${typeof input.name === 'string' ? `pool ${input.name}` : 'pool'}: account ${account.id} is an AWS account; pools use DigitalOcean or NoMac accounts`,
     )
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
@@ -210,7 +215,7 @@ export interface PoolsOptions {
   /** A cloud account's key, by its ID. */
   accountKey: (account: string) => string | undefined
   /** A cloud account's provider, by its ID. */
-  accountProvider?: (account: string) => 'digitalocean' | 'nomac' | undefined
+  accountProvider?: (account: string) => CloudProviderName | undefined
   /** The master's NoMac SSH key, and NoMac's API and gateway for tests. */
   nomac?: Omit<NoMacOptions, 'sshKey'> & {
     sshKey?: NoMacOptions['sshKey']
@@ -332,20 +337,25 @@ export class Pools {
   }
 
   /**
-   * The provider of a cloud account, while the account has a key: one
-   * instance per key, which test machines share. DigitalOcean's measures
-   * its page cache with the master's clock.
+   * The provider of a cloud account, while the account has a key: NoMac for
+   * a NoMac account, DigitalOcean for a DigitalOcean one (or when the
+   * account's provider is not known, as in tests), and none for any other,
+   * so no other account's key ever reaches DigitalOcean. One instance per
+   * key, which test machines share; DigitalOcean's measures its page cache
+   * with the master's clock.
    */
   providerOf(account: string | null | undefined): CloudProvider | undefined {
     if (account == null) return undefined
+    const kind = this.options.accountProvider?.(account)
+    if (kind != null && kind !== 'digitalocean' && kind !== 'nomac')
+      return undefined
     const token = this.options.accountKey(account)
     if (token == null) return undefined
     let provider = this.providers.get(token)
     if (provider == null) {
       const nomac = this.options.nomac
       provider =
-        this.options.accountProvider?.(account) === 'nomac' &&
-        nomac?.sshKey != null
+        kind === 'nomac' && nomac?.sshKey != null
           ? new NoMac(token, { ...nomac, sshKey: nomac.sshKey })
           : (
               this.options.provider ??

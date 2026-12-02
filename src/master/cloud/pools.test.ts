@@ -55,6 +55,8 @@ describe('Cloud node pools', function () {
   let cloud: FakeCloud
   let offset = 0
   let address = '203.0.113.7'
+  /** Every key the DigitalOcean provider factory was handed. */
+  const tokens: string[] = []
   // The master's own GitHub release, which new machines install, and its assets.
   const releaseAssets = async (): Promise<string[]> => [
     `mason-${version}-linux-x64.tar.gz`,
@@ -92,7 +94,10 @@ describe('Cloud node pools', function () {
         now: () => Date.now() + offset,
         cloudHosts: { provider: () => cloud },
         cloud: {
-          provider: () => cloud,
+          provider: (token: string) => {
+            tokens.push(token)
+            return cloud
+          },
           publicAddress: async () => address,
           releaseAssets: async () => await assets(),
           github: () => gitHub,
@@ -1201,6 +1206,94 @@ export async function work(ctx: Stage) {
       db.prepare("DELETE FROM test_machines WHERE id='tm-onebudget0'").run()
       await master.settings.set(admin, 'cloud', cloudSetting)
     }
+  })
+
+  it('U11.12 a pool never uses an AWS account, and a stored one gets no provider and sends DigitalOcean no AWS secret', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    await settings.set(admin, 'cloudAccounts', {
+      accounts: [
+        ...master.cloudAccounts.all().map((account) => ({
+          ...account,
+          key: { keep: true },
+        })),
+        {
+          id: 'df',
+          name: 'Device Farm',
+          provider: 'aws',
+          key: secret,
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+        },
+      ],
+    })
+    const stored = (settings.value('cloud') ?? {
+      monthlyBudget: 200,
+      pools: [],
+    }) as Json
+    for (const provider of [undefined, 'digitalocean', 'nomac'])
+      await assert.rejects(
+        settings.set(admin, 'cloud', {
+          ...stored,
+          pools: [
+            ...stored.pools,
+            pool({ name: 'farm', account: 'df', provider }),
+          ],
+        }),
+        /pool farm: account df is an AWS account; pools use DigitalOcean or NoMac accounts/,
+      )
+    await assert.rejects(
+      settings.set(admin, 'cloud', { pools: [{ account: 'df' }] }),
+      /^Error: pool: account df is an AWS account/,
+    )
+    const refused = await c.api(
+      'POST',
+      '/api/v2/cloud/pools',
+      poolInput({ ...pool({ name: 'farm', account: 'df' }), maxNodes: '1' }),
+      c.admin,
+    )
+    assert.equal(refused.status, 400, refused.text)
+    assert.match(refused.json.error, /account df is an AWS account/)
+    // A row edited to name the AWS account gets no provider: no pass hands
+    // its secret to DigitalOcean.
+    const db = master.database.db
+    db.prepare("UPDATE settings SET value=? WHERE area='cloud'").run(
+      JSON.stringify({
+        ...stored,
+        pools: [
+          {
+            ...pool({ name: 'farm', type: 'farm', account: 'df' }),
+            provider: 'digitalocean',
+            labels: [],
+            maxHoursPerNode: 24,
+          },
+          ...stored.pools,
+        ],
+      }),
+    )
+    try {
+      const pools = master.pools as unknown as {
+        provider(account: string): unknown
+      }
+      assert.equal(pools.provider('df'), undefined)
+      assert.notEqual(pools.provider('do'), undefined)
+      tokens.length = 0
+      const firewalls = cloud.firewalls.length
+      await master.pools.tick()
+      await master.pools.tick()
+      assert(!tokens.includes(secret), 'the AWS secret reached DigitalOcean')
+      assert.equal(cloud.firewalls.length, firewalls)
+    } finally {
+      db.prepare("UPDATE settings SET value=? WHERE area='cloud'").run(
+        JSON.stringify(stored),
+      )
+    }
+    await settings.set(admin, 'cloudAccounts', {
+      accounts: master.cloudAccounts
+        .all()
+        .filter((account) => account.id !== 'df')
+        .map((account) => ({ ...account, key: { keep: true } })),
+    })
   })
 })
 

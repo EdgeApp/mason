@@ -38,6 +38,8 @@ describe('Mason hosts on DigitalOcean', function () {
   this.timeout(120_000)
   let c: Cluster
   let cloud: FakeCloud
+  /** Every key the DigitalOcean provider factory was handed. */
+  const tokens: string[] = []
   const io = (): MainIO & { lines: string[] } => {
     const lines: string[] = []
     return {
@@ -61,7 +63,10 @@ describe('Mason hosts on DigitalOcean', function () {
       workers: [],
       masterOptions: {
         cloudHosts: {
-          provider: () => cloud,
+          provider: (token: string) => {
+            tokens.push(token)
+            return cloud
+          },
           publicAddress: async () => '203.0.113.7',
           // Reconciled by hand here, besides a host settling on its own.
           tickMs: 3_600_000,
@@ -657,6 +662,64 @@ describe('Mason hosts on DigitalOcean', function () {
       null,
     )
     assert.equal(c.master.master!.cloudHosts.get('e2e'), undefined)
+  })
+
+  it('U4.9 the domains route builds a DigitalOcean client only for a DigitalOcean account: an AWS secret or a NoMac key never reaches it', async () => {
+    const master = c.master.master!
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    const macKey = master.cloudAccounts.get('mac')!.key
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        ...master.cloudAccounts.all().map((account) => ({
+          ...account,
+          key: { keep: true },
+        })),
+        {
+          id: 'df',
+          name: 'Device Farm',
+          provider: 'aws',
+          key: secret,
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+        },
+      ],
+    })
+    cloud.domains_.add('example.test')
+    const manager = master.keys.create(localOperator, {
+      role: 'manager',
+      name: 'domains manager',
+    }).token
+    for (const key of [manager, undefined]) {
+      for (const id of ['df', 'mac']) {
+        const reply = await c.api(
+          'GET',
+          `/api/v2/cloud/accounts/${id}/domains`,
+          undefined,
+          key,
+        )
+        assert.equal(reply.status, 200, reply.text)
+        assert.deepEqual(reply.json, [])
+      }
+      const listed = await c.api(
+        'GET',
+        '/api/v2/cloud/accounts/do/domains',
+        undefined,
+        key,
+      )
+      assert.deepEqual(listed.json, ['example.test'])
+    }
+    assert.equal(master.cloudHosts.provider('df'), undefined)
+    assert.equal(master.cloudHosts.provider('mac'), undefined)
+    assert.equal(master.cloudHosts.provider('none'), undefined)
+    assert.notEqual(master.cloudHosts.provider('do'), undefined)
+    assert(!tokens.includes(secret), 'the AWS secret reached DigitalOcean')
+    assert(!tokens.includes(macKey), 'the NoMac key reached DigitalOcean')
+    cloud.domains_.delete('example.test')
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: master.cloudAccounts
+        .all()
+        .filter((account) => account.id !== 'df')
+        .map((account) => ({ ...account, key: { keep: true } })),
+    })
   })
 })
 
