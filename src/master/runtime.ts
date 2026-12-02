@@ -64,6 +64,7 @@ import { RuntimeStore } from './runtimes.js'
 import {
   cloudArea,
   Pools,
+  providerLabel,
   type CloudSetting,
   type PoolAnswer,
   type PoolsOptions,
@@ -1363,6 +1364,20 @@ export class Master {
       void this.setupAppleTeams(actor)
     }
     return status
+  }
+
+  /**
+   * A node's name as a run shows it: a cloud machine's, named by its
+   * provider, carries the provider too (`NoMac: <session>`, `DO: <droplet>`).
+   */
+  nodeLabel(fingerprint: string): string | undefined {
+    const node = this.registry.get(fingerprint)
+    if (node == null) return undefined
+    const provider = node.host.startsWith('nomac:')
+      ? 'nomac'
+      : (this.pools.providerOf(fingerprint) ??
+        this.cloudHosts.providerOf(fingerprint))
+    return providerLabel(node.name, provider)
   }
 
   /** A node's last inventory summary and update state, for the nodes API. */

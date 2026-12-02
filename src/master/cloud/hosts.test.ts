@@ -257,6 +257,15 @@ describe('Mason hosts on DigitalOcean', function () {
     )
     const node = c.master.master!.registry.get(ready.fingerprint)!
     assert.equal(node.role, 'host')
+    // Named by its provider where a run or the dashboard shows it.
+    assert.equal(
+      c.master.master!.cloudHosts.providerOf(ready.fingerprint),
+      'digitalocean',
+    )
+    assert.equal(
+      c.master.master!.nodeLabel(ready.fingerprint),
+      `DO: ${node.name}`,
+    )
     assert.equal(ready.pairing, false, 'the pairing secret is spent')
     assert.equal(row().pairing_secret, null)
     assert.equal(ready.origin, 'https://127.0.0.1')

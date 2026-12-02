@@ -36,7 +36,7 @@ export function cluster(master: Master): {
   const nodes = workers.map((node): WorkerNode => {
     const inventory = master.scheduler.inventoryOf(node.fingerprint)
     return {
-      name: node.name,
+      name: master.nodeLabel(node.fingerprint) ?? node.name,
       status: workerStatus(master, node),
       detail: [
         node.type,
@@ -334,7 +334,7 @@ export function masterReader(
             .prepare('SELECT repository FROM projects WHERE id=?')
             .get(project) as { repository: string } | undefined
         )?.repository,
-      nodeName: (fingerprint) => master.registry.get(fingerprint)?.name,
+      nodeName: (fingerprint) => master.nodeLabel(fingerprint),
       requester: (label) => requesterName(db, label),
       buildNumber: (job) => reservedBuildNumber(db, job),
     }),

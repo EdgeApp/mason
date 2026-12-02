@@ -1054,7 +1054,7 @@ export function masterLiveSource(
           ...(worker == null
             ? {}
             : {
-                node: master.registry.get(worker)?.name ?? worker.slice(0, 12),
+                node: master.nodeLabel(worker) ?? worker.slice(0, 12),
               }),
           ...optional(
             'started',

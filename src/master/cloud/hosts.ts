@@ -434,6 +434,16 @@ export class CloudHosts {
     return provider
   }
 
+  /** The provider of the host or permanent node with this fingerprint. */
+  providerOf(fingerprint: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT provider FROM cloud_hosts WHERE fingerprint=? AND state<>'removed'",
+      )
+      .get(fingerprint) as { provider: string } | undefined
+    return row?.provider
+  }
+
   /** The host (by default), the permanent nodes, or both. */
   list(role: CloudRole | 'all' = 'host'): CloudHostRow[] {
     return (
