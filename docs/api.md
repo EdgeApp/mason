@@ -1161,7 +1161,7 @@ the key.
 | `name`           | 1–128 characters, not all spaces, without control characters                                                                         |
 | `type`           | up to 64 letters, digits, dots, dashes and underscores, or `""` for none                                                             |
 | `labels`         | a list of up to 20 labels like a type, repeats dropped; it replaces the node's labels, so a node that runs setup keeps `setup` in it |
-| `slots`          | 1–64 stages at a time                                                                                                                |
+| `slots`          | 0–64 stages at a time; 0 disables a worker: it stays paired and linked but is given no setup or stage                                |
 | `workspaceRoots` | absolute paths for custom workspace paths                                                                                            |
 
 A field left out is kept. Every field is checked before any is written, and

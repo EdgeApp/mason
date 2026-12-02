@@ -41,7 +41,9 @@ export function cluster(master: Master): {
       detail: [
         node.type,
         inventory == null ? undefined : `${inventory.os} ${inventory.arch}`,
-        `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
+        node.slots === 0
+          ? 'disabled'
+          : `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
       ]
         .filter((part) => part != null && part !== '')
         .join(' · '),

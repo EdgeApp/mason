@@ -42,14 +42,16 @@ const OS_NAMES: Record<string, string> = {
   windows: 'Windows',
 }
 
-/** `worker · macos-arm64 · 2 slots · setup, mac-signing`. */
+/** `worker · macos-arm64 · 2 slots · setup, mac-signing`; `disabled` for no slots. */
 export const nodeSummary = (node: Node): string =>
   [
     node.role,
     node.type,
-    node.role === 'worker'
-      ? `${node.slots} slot${node.slots === 1 ? '' : 's'}`
-      : '',
+    node.role !== 'worker'
+      ? ''
+      : node.slots === 0
+        ? 'disabled'
+        : `${node.slots} slot${node.slots === 1 ? '' : 's'}`,
     node.labels.join(', '),
   ]
     .filter((part) => part !== '')
@@ -345,10 +347,10 @@ export function EditNodeSheet({
               label="Slots"
               value={form.slots}
               onChange={(slots) => setForm({ ...form, slots })}
-              min={1}
+              min={0}
               max={64}
               unit="slots"
-              help="Stages it runs at a time, 1–64."
+              help="Stages it runs at a time, 0–64. With 0 it is disabled: it stays paired but runs nothing."
             />
           </>
         )}
