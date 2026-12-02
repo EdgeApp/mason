@@ -14,12 +14,11 @@ import {
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { after, before, describe, it } from 'mocha'
+import { signV4 } from '../shared/aws/sigv4.js'
 import { FakeS3 } from '../test/fakeS3.js'
 import {
   DiskStorage,
-  presignV4,
   S3Storage,
-  signV4,
   validateKey,
   type StorageDriver,
 } from './storage.js'
@@ -353,82 +352,6 @@ describe('Artifact storage', function () {
       })
     }
 
-    it('U12.10 signV4 reproduces the AWS GET Object example', (): void => {
-      // AWS docs, "Signature Calculations for the Authorization Header:
-      // Transferring Payload in a Single Chunk", GET Object example.
-      const headers = signV4(
-        {
-          method: 'GET',
-          url: new URL('https://examplebucket.s3.amazonaws.com/test.txt'),
-          headers: { Range: 'bytes=0-9' },
-          payloadHash:
-            'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-        },
-        {
-          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-          secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-          region: 'us-east-1',
-          service: 's3',
-        },
-        new Date('2013-05-24T00:00:00Z'),
-      )
-      assert.equal(
-        headers.Authorization,
-        'AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41',
-      )
-      assert.equal(headers['x-amz-date'], '20130524T000000Z')
-      assert.equal(
-        headers['x-amz-content-sha256'],
-        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-      )
-    })
-
-    it('presignV4 reproduces the AWS presigned URL example', (): void => {
-      // AWS docs, "Authenticating Requests: Using Query Parameters", GET
-      // Object example: test.txt for 86400 seconds.
-      const url = new URL(
-        presignV4(
-          {
-            method: 'GET',
-            url: new URL('https://examplebucket.s3.amazonaws.com/test.txt'),
-          },
-          {
-            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-            secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-            region: 'us-east-1',
-            service: 's3',
-          },
-          new Date('2013-05-24T00:00:00Z'),
-          86400,
-        ),
-      )
-      assert.equal(
-        url.searchParams.get('X-Amz-Signature'),
-        'aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404',
-      )
-      assert.equal(
-        url.searchParams.get('X-Amz-Credential'),
-        'AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request',
-      )
-      assert.equal(url.pathname, '/test.txt')
-      for (const seconds of [0, 604801, 1.5])
-        assert.throws(
-          () =>
-            presignV4(
-              { method: 'GET', url: new URL('https://h/k') },
-              {
-                accessKeyId: 'a',
-                secretAccessKey: 's',
-                region: 'r',
-                service: 's3',
-              },
-              new Date(0),
-              seconds,
-            ),
-          /1 second to 7 days/,
-        )
-    })
-
     it('a presigned URL reads the object with its disposition until it expires', async (): Promise<void> => {
       const driver = client()
       await driver.put('signed/app.apk', small)
@@ -477,28 +400,6 @@ describe('Artifact storage', function () {
       assert.match(await expired.text(), /AccessDenied/)
       assert.throws(() => driver.presign('../x', 300), /Invalid storage key/)
       await driver.delete('signed/app.apk')
-    })
-
-    it('U12.10 signV4 canonicalises the query string and encoded path', (): void => {
-      const sign = (url: string): string =>
-        signV4(
-          { method: 'get', url: new URL(url), headers: {}, payloadHash: 'x' },
-          {
-            accessKeyId: 'a',
-            secretAccessKey: 's',
-            region: 'r',
-            service: 's3',
-          },
-          new Date(0),
-        ).Authorization!
-      // Parameter order does not change the signature; values do.
-      assert.equal(
-        sign('https://h/k?b=2&a=1&a=0'),
-        sign('https://h/k?a=0&a=1&b=2'),
-      )
-      assert.notEqual(sign('https://h/k?a=1'), sign('https://h/k?a=2'))
-      assert.equal(sign('https://h/a%20b'), sign('https://h/a b'))
-      assert.equal(sign('https://h'), sign('https://h/'))
     })
 
     it('U12.10 a wrong secret fails with a 403 that leaks no credentials', async (): Promise<void> => {
