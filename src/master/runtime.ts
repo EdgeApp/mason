@@ -156,6 +156,8 @@ import { LogOutbox } from '../node/logOutbox.js'
 import { LogService } from './logs/ingest.js'
 import { LinkSystemLogSource } from './logs/systemSource.js'
 import type { SystemLogTail } from '../node/systemLog.js'
+import { detachedLogHost, type LogFlags } from './logs/host.js'
+import { LogShipping } from './logs/shipping.js'
 
 const sshUtils = ssh2.utils
 
@@ -271,6 +273,11 @@ export interface MasterOptions {
     DeviceFarmPushOptions,
     'debounceMs' | 'retryMs' | 'reconcileMs' | 'catalogMs' | 'log'
   >
+  /**
+   * The master's own process's log flags, each time LogShipping sets the
+   * nodes': system-line shipping on with OpenSearch and the local tail's size.
+   */
+  onLogConfigure?: (flags: LogFlags) => void
 }
 
 /**
@@ -398,6 +405,8 @@ export class Master {
   readonly mesh: ClusterMesh
   /** The audit log: the outbox, the nodes' deliveries, the store and its 30 days. */
   readonly logs: LogService
+  /** Where log records are kept: the local store or OpenSearch, and the switch between them. */
+  readonly logShipping: LogShipping
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -876,6 +885,24 @@ export class Master {
       settings: this.settings,
       backups: this.backups,
     })
+    // The log store; P7's LogService is its host from J2 on.
+    this.logShipping = new LogShipping({
+      host: detachedLogHost(),
+      setting: (): SettingValue | undefined =>
+        this.settings.value('logShipping'),
+      save: async (actor, input): Promise<unknown> =>
+        await this.settings.set(actor, 'logShipping', input),
+      audit: (actor, action, target): void => {
+        this.database.audit(actor, action, target)
+      },
+      testEndpoints: options.testEndpoints === true,
+      ...(options.onLogConfigure == null
+        ? {}
+        : { onLogConfigure: options.onLogConfigure }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      now: this.database.now,
+    })
+    this.settings.register('logShipping', this.logShipping.area())
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),
@@ -1340,6 +1367,8 @@ export class Master {
     void this.meshCa.ensure()
     // Records drain into the store, and what is 30 days old goes, now and hourly.
     this.logs.start()
+    // The log store in use; an unreachable OpenSearch does not stop the master.
+    void this.logShipping.start()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
     void this.apple.check().catch(() => undefined)
@@ -1672,6 +1701,7 @@ export class Master {
     this.mesh.stop()
     this.meshCa.stop()
     await this.logs.stop()
+    await this.logShipping.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()
@@ -1737,6 +1767,7 @@ export class Master {
       ...this.testStorage.notices(),
       ...(ca == null ? [] : [ca]),
       ...this.deviceFarm.notices(),
+      ...this.logShipping.notices(),
     ]
   }
 

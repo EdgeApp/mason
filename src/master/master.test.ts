@@ -3207,6 +3207,13 @@ export async function wait(ctx: Stage) {
     await touches('clearSetting', () =>
       clearSetting(master().settings, localOperator, 'master'),
     )
+    await touches('the logShipping area set', () =>
+      master().settings.set(localOperator, 'logShipping', {
+        url: 'https://opensearch.touch.test:9200',
+        username: 'mason',
+        retentionDays: 60,
+      }),
+    )
     const accounts = (extra: unknown[]): unknown => ({
       accounts: [
         {

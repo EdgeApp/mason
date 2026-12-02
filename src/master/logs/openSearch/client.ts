@@ -448,4 +448,9 @@ export class OpenSearchClient {
   async close(): Promise<void> {
     await this.agent.close()
   }
+
+  /** Closes the connections at once, failing the requests still under way. */
+  async destroy(): Promise<void> {
+    await this.agent.destroy()
+  }
 }
