@@ -2347,6 +2347,148 @@ describe('Master database, setup and import', function () {
     ])
     for (const name of reads) assert(allowed.has(name), name)
   })
+
+  it('runs the test-storage reaper at start and stops it with the master; a Space whose teardown failed ten times is in its notices, and a failed pass leaves it serving', async () => {
+    const spaces = new FakeSpaces()
+    await spaces.start()
+    const cloud = new FakeCloud(root)
+    cloud.spaces = spaces
+    const logs: string[] = []
+    const options = {
+      masterOptions: {
+        cloudHosts: {
+          provider: (): FakeCloud => cloud,
+          publicAddress: async (): Promise<string> => '203.0.113.7',
+          tickMs: 3_600_000,
+          settleMs: 50,
+        },
+        spaces: {
+          endpoint: (): string => spaces.endpoint,
+          fetch: spaces.fetch as typeof fetch,
+          wait: async (): Promise<void> => undefined,
+          regions: ['sfo3'],
+        },
+        log: (line: string): number => logs.push(line),
+      },
+    }
+    try {
+      let node = await master('reaper', options)
+      let running = node.master!
+      await running.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'd'.repeat(64),
+          },
+        ],
+      })
+      const id = Number(
+        running.database.db
+          .prepare(
+            "INSERT INTO accounts(name,role,created_at) VALUES('Mona','manager',0)",
+          )
+          .run().lastInsertRowid,
+      )
+      const mona = {
+        role: 'manager' as const,
+        accountId: id,
+        label: `account:${id}`,
+      }
+      await running.testStorage.create(mona, {
+        region: 'sfo3',
+        name: 'reaped-at-start',
+      })
+      await running.testStorage.create(mona, { region: 'sfo3', name: 'stuck' })
+      const db = (): DatabaseSync => node.databases.get('master.sqlite')!
+      const state = (name: string): string =>
+        String(
+          db().prepare('SELECT state FROM test_storage WHERE name=?').get(name)!
+            .state,
+        )
+      db()
+        .prepare(
+          "UPDATE test_storage SET expires_at=0 WHERE name='reaped-at-start'",
+        )
+        .run()
+      await node.close()
+      // The timer goes with the master.
+      assert.equal(
+        (running.testStorage as unknown as { timer?: unknown }).timer,
+        undefined,
+      )
+      node = await master('reaper', options)
+      running = node.master!
+      for (let tries = 0; state('reaped-at-start') !== 'deleted'; tries++) {
+        assert(tries < 500, 'the pass at start')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      assert(!spaces.buckets.has('reaped-at-start'))
+      // Nine failures: no notice; the tenth names the Space.
+      db()
+        .prepare(
+          "UPDATE test_storage SET state='deleting',delete_reason='deleted',attempts=9,next_attempt_at=NULL WHERE name='stuck'",
+        )
+        .run()
+      assert(!running.notices().some((line) => line.includes('stuck')))
+      spaces.failNext.set('DeleteBucket', 1)
+      await running.testStorage.pass()
+      assert.deepEqual(
+        running.notices().filter((line) => line.includes('stuck')),
+        [
+          `Test Space stuck could not be deleted: ${String(db().prepare("SELECT error FROM test_storage WHERE name='stuck'").get()!.error)}`,
+        ],
+      )
+      // A pass that fails logs one line; the master keeps serving, and the
+      // next pass succeeds and clears the notice.
+      db().exec('ALTER TABLE test_storage RENAME TO test_storage_away')
+      logs.length = 0
+      await running.testStorage.pass()
+      db().exec('ALTER TABLE test_storage_away RENAME TO test_storage')
+      assert.deepEqual(
+        logs.filter((line) => line.startsWith('Test storage')),
+        ['Test storage pass failed: no such table: test_storage'],
+      )
+      assert.equal((await api(node, 'GET', '/api/v2/node')).status, 200)
+      db()
+        .prepare("UPDATE test_storage SET next_attempt_at=0 WHERE name='stuck'")
+        .run()
+      await running.testStorage.pass()
+      assert.equal(state('stuck'), 'deleted')
+      assert(!running.notices().some((line) => line.includes('stuck')))
+      // With a cloud account and no pool, the pools' pass still works out
+      // the spend, so a spent budget refuses a create.
+      await running.settings.set(localOperator, 'cloud', { monthlyBudget: 0 })
+      await running.pools.tick()
+      await assert.rejects(
+        running.testStorage.create(mona, {
+          region: 'sfo3',
+          name: 'over-budget',
+        }),
+        { message: 'The monthly cloud budget of $0 is spent' },
+      )
+      assert.equal(
+        db()
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='over-budget'",
+          )
+          .get()!.n,
+        0,
+      )
+      await running.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+      })
+      await running.pools.tick()
+      await running.testStorage.create(mona, {
+        region: 'sfo3',
+        name: 'over-budget',
+      })
+      await node.close()
+    } finally {
+      await spaces.close()
+    }
+  })
 })
 
 describe('U13.21 every settings write path backs up, and nothing else does', function () {

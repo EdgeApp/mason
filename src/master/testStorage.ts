@@ -8,7 +8,7 @@ import type {
 } from '../shared/api/testStorage.js'
 import { Conflict, NotFound } from './api.js'
 import type { CloudAccount } from './cloud/accounts.js'
-import type { CloudProvider } from './cloud/digitalocean.js'
+import { SPACES_GB_MONTH, type CloudProvider } from './cloud/digitalocean.js'
 import { spacesRegions } from './cloud/regions.js'
 import { settled, withSetupKey } from './cloud/spaceKeys.js'
 import {
@@ -19,8 +19,9 @@ import {
   type SpaceCredentials,
 } from './cloud/spaces.js'
 import type { MasterDatabase } from './database.js'
+import { creatorLimitedRole } from './keys.js'
 import { allow, can } from './permissions.js'
-import { Forbidden, type Actor } from './roles.js'
+import { Forbidden, type Actor, type Role } from './roles.js'
 import type { SettingsArea, SettingValue } from './settings.js'
 
 /**
@@ -29,7 +30,10 @@ import type { SettingsArea, SettingValue } from './settings.js'
  * and read objects without reaching any other Space. The key's secret is
  * answered once and never stored; its id is, so the key can be revoked.
  * Keys and buckets are made with a short-lived full-access setup key minted
- * from the cloud account's API token, as the host's Space is.
+ * from the cloud account's API token, as the host's Space is. A reaper
+ * measures the Spaces hourly and tears down the expired, the ownerless,
+ * the abandoned and the missing; their stored bytes count against the
+ * one cloud budget.
  */
 
 /** One test Space's change, for the log records PI connects. */
@@ -110,6 +114,10 @@ export interface TestStorageOptions {
     regions?: string[]
   }
   events?: TestStorageEvents
+  /** Why the cloud budget refuses a create: the pools' last pass found it spent. */
+  budgetRefusal?: () => string | undefined
+  /** The reaper's pass interval: ten minutes. */
+  tickMs?: number
   log?: (line: string) => void
 }
 
@@ -117,6 +125,12 @@ const HOUR = 3_600_000
 const MINUTE = 60_000
 const DAY = 24 * HOUR
 const LIVE = "('creating','ready','deleting')"
+/** A `creating` row this old whose create is not running was left by a stopped master. */
+const ABANDONED_MS = 15 * MINUTE
+/** From this many failed teardowns, the master's notices name the Space. */
+const NOTICE_ATTEMPTS = 10
+/** Who the reaper's teardowns and audit rows are by. */
+const REAPER: Actor = { role: 'admin', label: 'reaper' }
 
 const regionEndpoint = (region: string): string =>
   `https://${region}.digitaloceanspaces.com`
@@ -126,6 +140,19 @@ const scopedKeyName = (masterId: string, name: string): string =>
 /** The create and teardown setup key of a Space, before `withSetupKey`'s `-setup`. */
 const setupKeyName = (masterId: string, name: string): string =>
   `mason-tss-${masterId}-${name}`
+/** The usage pass's setup key of a cloud account, before `withSetupKey`'s `-setup`. */
+const usageKeyName = (masterId: string, account: string): string =>
+  `mason-tsu-${masterId}-${account}`
+
+/** The length of the UTC month holding `at`. */
+const monthLength = (at: number): number => {
+  const date = new Date(at)
+  return (
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) -
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+  )
+}
+
 const wholeNumber = (value: unknown, low: number, high: number): boolean =>
   typeof value === 'number' &&
   Number.isInteger(value) &&
@@ -219,9 +246,13 @@ export class TestStorage {
   private readonly creating = new Map<string, Promise<void>>()
   /** Names being torn down, and their teardowns. */
   private readonly tearing = new Map<string, Promise<void>>()
+  /** When each cloud account's Spaces were last measured, in this process. */
+  private readonly measured = new Map<string, number>()
+  private timer: NodeJS.Timeout | undefined
+  private passing: Promise<void> | undefined
   /**
-   * Set by `stop`, and never cleared: creates are refused for the rest of
-   * the master's shutdown.
+   * Set by `stop`, and never cleared: a running pass ends after its current
+   * Space, and creates are refused for the rest of the master's shutdown.
    */
   private stopping = false
 
@@ -409,6 +440,8 @@ export class TestStorage {
       throw new Conflict(
         'The master is stopping; make the Space once it is back',
       )
+    const budget = this.options.budgetRefusal?.()
+    if (budget != null) throw new Conflict(budget)
     const { id: account, provider } = this.account()
     const now = this.now()
     const expiresAt = now + (request.ttlHours ?? setting.defaultTtlHours) * HOUR
@@ -861,22 +894,295 @@ export class TestStorage {
     })
   }
 
+  /** Runs a reaper pass now, then every `tickMs` (ten minutes). */
+  start(): void {
+    void this.pass()
+    this.timer = setInterval(
+      () => {
+        void this.pass()
+      },
+      this.options.tickMs ?? 10 * MINUTE,
+    )
+    this.timer.unref()
+  }
+
   /**
-   * Refuses new creates from now on, then waits for `idle`: a teardown
-   * stops between pages of objects (its row stays `deleting` for the next
-   * pass), and a running create answers, rolled back if it fails, before
-   * the database closes. The instance stays stopped, like `Pools` and
+   * Stops the timer and refuses new creates from now on, then waits for
+   * `idle`: a running pass ends after its current Space, a teardown stops
+   * between pages of objects (its row stays `deleting` for the next pass),
+   * and a running create answers, rolled back if it fails, before the
+   * database closes. The instance stays stopped, like `Pools` and
    * `CloudHosts`: the rest of the master's shutdown, and the web listener
    * that closes after it, see the refusal.
    */
   async stop(): Promise<void> {
+    clearInterval(this.timer)
+    this.timer = undefined
     this.stopping = true
     await this.idle()
   }
 
-  /** Waits for every running create and every background teardown. */
+  /** Waits for a running pass, every running create and every background teardown. */
   async idle(): Promise<void> {
+    await this.passing
     while (this.tearing.size > 0 || this.creating.size > 0)
       await Promise.all([...this.tearing.values(), ...this.creating.values()])
+  }
+
+  /**
+   * One reaper pass: measure, then tear down the expired, those whose owner
+   * is gone, abandoned creates, and failed teardowns that are due. Passes
+   * never overlap: a call while one runs gets that pass. A pass that fails
+   * logs one line.
+   */
+  pass(): Promise<void> {
+    return (this.passing ??= this.reap()
+      .catch((error: unknown) => {
+        this.log(`Test storage pass failed: ${messageOf(error)}`)
+      })
+      .finally(() => {
+        this.passing = undefined
+      }))
+  }
+
+  private rows(
+    where: string,
+    ...params: Array<string | number>
+  ): TestStorageRow[] {
+    return (
+      this.db
+        .prepare(`SELECT * FROM test_storage WHERE ${where} ORDER BY name`)
+        .all(...params) as Array<Record<string, unknown>>
+    ).map((row) => ({ ...row }) as unknown as TestStorageRow)
+  }
+
+  private async reap(): Promise<void> {
+    await this.measure()
+    const now = this.now()
+    for (const row of this.rows("state='ready' AND expires_at<=?", now)) {
+      if (this.stopping) return
+      await this.reapOne(row, 'expired')
+    }
+    for (const row of this.rows("state='ready'")) {
+      if (this.stopping) return
+      if (this.ownerGone(row.owner, now)) await this.reapOne(row, 'ownerGone')
+    }
+    for (const row of this.rows(
+      "state='creating' AND created_at<=?",
+      now - ABANDONED_MS,
+    )) {
+      if (this.stopping) return
+      if (!this.creating.has(row.name)) await this.reapOne(row, 'abandoned')
+    }
+    for (const row of this.rows(
+      "state='deleting' AND (next_attempt_at IS NULL OR next_attempt_at<=?)",
+      now,
+    )) {
+      if (this.stopping) return
+      if (!this.tearing.has(row.name))
+        await this.teardown(row, row.delete_reason ?? 'deleted', REAPER)
+    }
+  }
+
+  /**
+   * Moves a row to `deleting` with the reaper's reason, audited as the
+   * reaper in the same transaction, then tears it down. A row that changed
+   * meanwhile, or is being torn down, is left to that.
+   */
+  private async reapOne(
+    row: TestStorageRow,
+    reason: TestSpaceDeleteReason,
+  ): Promise<void> {
+    if (this.tearing.has(row.name)) return
+    let moved = false
+    this.options.master.transaction(() => {
+      moved =
+        Number(
+          this.db
+            .prepare(
+              "UPDATE test_storage SET state='deleting',delete_reason=? WHERE name=? AND state=?",
+            )
+            .run(reason, row.name, row.state).changes,
+        ) !== 0
+      if (moved)
+        this.options.master.audit(
+          REAPER,
+          'testStorage.reap',
+          `${row.name} ${reason}`,
+        )
+    })
+    if (!moved) return
+    this.emit({
+      action: 'reap',
+      name: row.name,
+      region: row.region,
+      owner: row.owner,
+      principal: REAPER.label,
+      reason,
+    })
+    await this.teardown(this.row(row.name)!, reason, REAPER)
+  }
+
+  /**
+   * Whether a Space's owner can no longer use it: an account missing,
+   * disabled or removed; a key missing, revoked or expired, or one whose
+   * creator `MasterKeys.actor()` would refuse it for.
+   */
+  private ownerGone(owner: string, now: number): boolean {
+    const live = (account: {
+      disabled: unknown
+      removed_at: unknown
+    }): boolean => Number(account.disabled) === 0 && account.removed_at == null
+    if (owner.startsWith('account:')) {
+      const account = this.db
+        .prepare('SELECT disabled,removed_at FROM accounts WHERE id=?')
+        .get(Number(owner.slice('account:'.length))) as
+        | { disabled: number; removed_at: number | null }
+        | undefined
+      return account == null || !live(account)
+    }
+    if (!owner.startsWith('key:')) return false
+    const key = this.db
+      .prepare(
+        'SELECT k.role key_role,k.revoked,k.expires_at,k.creator,a.role,a.disabled,a.removed_at FROM api_keys k LEFT JOIN accounts a ON a.id=k.creator WHERE k.id=?',
+      )
+      .get(owner.slice('key:'.length)) as
+      | {
+          key_role: Role
+          revoked: number
+          expires_at: number | null
+          creator: number | null
+          role: string | null
+          disabled: number | null
+          removed_at: number | null
+        }
+      | undefined
+    if (
+      key == null ||
+      Number(key.revoked) !== 0 ||
+      (key.expires_at != null && key.expires_at <= now)
+    )
+      return true
+    try {
+      creatorLimitedRole(
+        key.key_role,
+        key.creator,
+        key.role == null
+          ? undefined
+          : {
+              role: key.role,
+              disabled: key.disabled,
+              removed_at: key.removed_at,
+            },
+      )
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * At most once an hour per cloud account: one setup key measures every
+   * `ready` Space of the account at its own region. A Space that is gone is
+   * torn down (`missing`); any other failure keeps the old figures.
+   */
+  private async measure(): Promise<void> {
+    const now = this.now()
+    const ready = this.rows("state='ready'")
+    for (const account of new Set(ready.map((row) => row.account))) {
+      if (this.stopping) return
+      const last = this.measured.get(account)
+      if (last != null && now - last < HOUR) continue
+      this.measured.set(account, now)
+      const missing: TestStorageRow[] = []
+      try {
+        const provider = this.options.provider(account)
+        if (
+          provider?.createSpacesKey == null ||
+          provider.deleteSpacesKey == null
+        )
+          throw new Error(`Account ${account} cannot reach its Spaces`)
+        // A usage key a stopped master left.
+        const leftover = `${usageKeyName(this.options.masterId, account)}-setup`
+        for (const key of (await provider.spacesKeys?.()) ?? [])
+          if (key.name === leftover) await provider.deleteSpacesKey(key.id)
+        await withSetupKey(
+          provider,
+          usageKeyName(this.options.masterId, account),
+          (at, credentials) => this.client(at, credentials),
+          async (at) => {
+            for (const row of ready.filter((one) => one.account === account)) {
+              // A stop waits for this pass: it ends after the current Space.
+              if (this.stopping) break
+              try {
+                const { bytes } = await this.settled(
+                  async () => await at(row.region).usage(row.name),
+                )
+                this.db
+                  .prepare(
+                    'UPDATE test_storage SET bytes=?,measured_at=? WHERE name=?',
+                  )
+                  .run(bytes, this.now(), row.name)
+              } catch (error) {
+                if (
+                  error instanceof SpaceError &&
+                  error.code === 'NoSuchBucket'
+                )
+                  missing.push(row)
+                else
+                  this.log(
+                    `Test Space ${row.name} could not be measured: ${messageOf(error)}`,
+                  )
+              }
+            }
+          },
+        )
+      } catch (error) {
+        this.log(
+          `Test storage in account ${account} could not be measured: ${messageOf(error)}`,
+        )
+      }
+      for (const row of missing) await this.reapOne(row, 'missing')
+    }
+  }
+
+  /**
+   * Test storage's spend in `[start, end)`, in dollars: each Space's
+   * measured bytes at `SPACES_GB_MONTH`, for the share of the month it was
+   * alive. A deleted Space stops counting at `deleted_at`.
+   */
+  spendBetween(start: number, end: number): number {
+    const month = monthLength(start)
+    let total = 0
+    for (const row of this.db
+      .prepare(
+        'SELECT bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+      )
+      .all(end, start) as Array<{
+      bytes: number
+      created_at: number
+      deleted_at: number | null
+    }>) {
+      const share =
+        (Math.min(row.deleted_at ?? end, end) -
+          Math.max(row.created_at, start)) /
+        month
+      total += (Math.max(0, share) * row.bytes * SPACES_GB_MONTH) / 2 ** 30
+    }
+    return total
+  }
+
+  /** Spaces whose teardown has failed ten times or more, for the master's notices. */
+  notices(): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT name,error FROM test_storage WHERE state='deleting' AND attempts>=? ORDER BY name",
+        )
+        .all(NOTICE_ATTEMPTS) as Array<{ name: string; error: string | null }>
+    ).map(
+      (row) =>
+        `Test Space ${row.name} could not be deleted: ${row.error ?? 'unknown error'}`,
+    )
   }
 }

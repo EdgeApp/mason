@@ -1775,6 +1775,12 @@ when there is none. Both answer the `nodeTypes` area.
 dollars per calendar month across all pools, and keeps the pools. It
 answers the `cloud` area.
 
+The month's spend counts pool machine time, snapshot storage, and test
+storage's stored bytes (section 19) at $0.02 per GiB-month. The master
+works it out every 15 seconds while a cloud account exists; once it is at
+or over the budget, pools start no machine and retire idle ones, and a
+test Space create is 409 `The monthly cloud budget of $<n> is spent`.
+
 ## 13. Apple
 
 The master's Apple ID session (for Xcode downloads and team setup) and its
@@ -2971,6 +2977,8 @@ keys.
   takes over a Space it did not make for test storage, such as the host's
   builds Space.
 - 409 `The Space name <name> is taken by another account; choose another`.
+- 409 `The monthly cloud budget of $<n> is spent`: the month's cloud spend
+  (section 12, "Cloud budget") is at or over the budget.
 - 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
   most `maxSpaces` test Spaces (default 50) are alive at once, counting
   those being made and those being deleted, so test storage never uses up
@@ -3014,3 +3022,44 @@ a deleted one is 404. A failed teardown keeps the Space `deleting` with its
 A cloud account holding a live test Space cannot be removed
 (`Account <id> is used by test storage (<n> Spaces); change or remove it first`);
 its key can be changed.
+
+**The reaper.** The master runs a pass when it starts and every 10 minutes
+after. Each pass, in this order:
+
+1. **Measures**, at most once an hour per cloud account: one short-lived
+   full-access key (`mason-tsu-<master>-<account>-setup`, deleted after; one a
+   stopped master left is deleted first) lists every `ready` Space at its
+   own region and sets its `bytes` and `measuredAt`. A Space that no
+   longer exists is torn down with reason `missing`; any other failure
+   keeps the last figures.
+2. Tears down `ready` Spaces whose TTL has passed: `expired`.
+3. Tears down `ready` Spaces whose owner is gone: `ownerGone`. An account
+   owner is gone when it is disabled or removed; a key owner when the key
+   is revoked, expired or deleted, or when the person who made it is
+   disabled or removed (the rule that refuses the key itself). Removing a
+   person revokes their keys, so the Spaces their CI keys made go too.
+4. Tears down Spaces still `creating` 15 minutes after the create began
+   whose create is no longer running (a master stopped mid-create):
+   `abandoned`. The teardown also finds, by name, the keys such a create
+   made before the master stopped.
+5. Retries failed teardowns that are due.
+
+A teardown by the reaper is the same as a `DELETE`: the key first, then
+the Space. It is audited `testStorage.reap <name> <reason>` by `reaper`,
+then `testStorage.deleted <name> <reason>`. From a Space's 10th failed
+teardown, the master's notices (`mason status`, the dashboard) say
+`Test Space <name> could not be deleted: <error>` until it succeeds.
+
+**Spend.** Stored bytes count against the one cloud budget
+(`cloud.monthlyBudget`, section 12) at $0.02 per GiB-month, DigitalOcean's
+price beyond the subscription's included 250 GiB, prorated over the part
+of the month each Space was alive. The $5 monthly Spaces subscription is
+not counted. While the month's spend is at or over the budget, a create is
+409.
+
+**After a restore.** Creates, deletes and reaps back up within the
+debounce. A Space deleted after the backup was taken reads `ready` again
+in the restored master; its first pass finds it missing and marks it
+`deleted` (`missing`). A Space made after the backup is not in the
+restored master: find it by its key's name, `mason-ts-<master>-<name>`, among the
+account's Spaces keys, and delete the key and the Space by hand.
