@@ -11,7 +11,7 @@ import {
 import { open } from 'node:fs/promises'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { signV4 } from '../../host/storage.js'
+import { signV4 } from '../../shared/aws/sigv4.js'
 import { packageIdentity } from '../../upload/metadata.js'
 import type { Exec } from './archive.js'
 
@@ -263,15 +263,13 @@ export async function notarize(
   )
   const body = readFileSync(file)
   const payloadHash = createHash('sha256').update(body).digest('hex')
-  const headers = {
-    'content-length': String(body.length),
-    'x-amz-security-token': upload.sessionToken,
-  }
+  const headers = { 'content-length': String(body.length) }
   const signed = signV4(
     { method: 'PUT', url, headers, payloadHash },
     {
       accessKeyId: upload.accessKeyId,
       secretAccessKey: upload.secretAccessKey,
+      sessionToken: upload.sessionToken,
       region: upload.region,
       service: 's3',
     },

@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
-import { signV4 } from '../host/storage.js'
+import { signV4 } from '../shared/aws/sigv4.js'
 import { createCertificate, publicKeyPin } from '../node/certificate.js'
 import { pinnedAgent } from '../node/pinnedFetch.js'
 

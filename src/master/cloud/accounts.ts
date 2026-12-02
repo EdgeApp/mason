@@ -1,3 +1,8 @@
+import {
+  DEVICE_FARM_REGION,
+  DeviceFarmError,
+  deviceFarmCall,
+} from '../../shared/aws/deviceFarm.js'
 import { allow, can } from '../permissions.js'
 import { Forbidden, type Actor } from '../roles.js'
 import type { Settings, SettingsArea, SettingValue } from '../settings.js'
@@ -8,7 +13,7 @@ import type { Settings, SettingsArea, SettingValue } from '../settings.js'
  * are in its encrypted backups; a key is write-only once stored.
  */
 
-export const cloudProviders = ['digitalocean', 'nomac'] as const
+export const cloudProviders = ['digitalocean', 'nomac', 'aws'] as const
 export type CloudProviderName = (typeof cloudProviders)[number]
 
 export interface CloudAccount {
@@ -16,12 +21,19 @@ export interface CloudAccount {
   id: string
   name: string
   provider: CloudProviderName
+  /** The API key; an `aws` account's secret access key. */
   key: string
   /**
    * Whether an administrator set its key: only then may a host be made in
    * it, since the host's droplet belongs to whoever holds the account.
    */
   adminKeyed?: true
+  /** An `aws` account's access key id. */
+  accessKeyId?: string
+  /** An `aws` account's region, for EC2 later; Device Farm is in us-west-2. */
+  region?: string
+  /** An `aws` account's Device Farm project: a name or a project ARN. */
+  deviceFarmProject?: string
 }
 
 export interface CloudAccountsSetting {
@@ -31,16 +43,78 @@ export interface CloudAccountsSetting {
 export const providerNames: Record<CloudProviderName, string> = {
   digitalocean: 'DigitalOcean',
   nomac: 'NoMac',
+  aws: 'Amazon Web Services',
 }
+
+/** An `aws` account's region when none is given. */
+export const DEFAULT_AWS_REGION = 'us-west-2'
+/** An `aws` account's Device Farm project when none is given. */
+export const DEFAULT_DEVICE_FARM_PROJECT = 'mason'
+
+// A long-lived key id: the account stores no session token, so a temporary
+// (ASIA…) one would always be refused.
+const accessKeyIdFormat = /^AKIA[A-Z0-9]{16}$/
+const regionFormat = /^[a-z]{2}(-[a-z]+)+-\d$/
+const projectArnFormat =
+  /^arn:aws:devicefarm:[a-z0-9-]+:\d{12}:project:[0-9a-f-]{36}$/
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
 const keyFormats: Record<CloudProviderName, RegExp[]> = {
   digitalocean: [/^dop_v1_[0-9a-f]{64}$/, /^[A-Za-z0-9_-]{20,200}$/],
   nomac: [/^nmk_[A-Za-z0-9_-]{16,200}$/],
+  aws: [/^[A-Za-z0-9/+=]{40}$/],
 }
 const keyNames: Record<CloudProviderName, string> = {
   digitalocean: 'a DigitalOcean API token',
   nomac: 'a NoMac API key (nmk_…)',
+  aws: 'an AWS secret access key (40 characters)',
+}
+
+/** The readable fields of an `aws` account, checked, with their defaults. */
+function awsFields(
+  id: string,
+  account: Record<string, unknown>,
+): Required<
+  Pick<CloudAccount, 'accessKeyId' | 'region' | 'deviceFarmProject'>
+> {
+  const { accessKeyId } = account
+  if (typeof accessKeyId === 'string' && accessKeyId.startsWith('ASIA'))
+    throw new Error(
+      `account ${id}: accessKeyId ${accessKeyId.slice(0, 4)}… is a temporary key id; temporary credentials are not supported, so use a long-lived access key (AKIA…)`,
+    )
+  if (typeof accessKeyId !== 'string' || !accessKeyIdFormat.test(accessKeyId))
+    throw new Error(
+      `account ${id}: accessKeyId is an AWS access key id (AKIA and 16 letters or digits)`,
+    )
+  const region = account.region ?? DEFAULT_AWS_REGION
+  if (typeof region !== 'string' || !regionFormat.test(region))
+    throw new Error(`account ${id}: region is an AWS region such as us-west-2`)
+  const project = account.deviceFarmProject ?? DEFAULT_DEVICE_FARM_PROJECT
+  if (
+    typeof project !== 'string' ||
+    (project.startsWith('arn:')
+      ? !projectArnFormat.test(project)
+      : project.trim() === '' ||
+        project.length > 256 ||
+        /[\p{Cc}]/u.test(project))
+  )
+    throw new Error(
+      `account ${id}: deviceFarmProject is a project name of 1 to 256 characters or a Device Farm project ARN`,
+    )
+  return { accessKeyId, region, deviceFarmProject: project }
+}
+
+/** The readable fields an account carries: an `aws` account's three. */
+function readable(
+  account: CloudAccount,
+): Pick<CloudAccount, 'accessKeyId' | 'region' | 'deviceFarmProject'> {
+  return account.provider === 'aws'
+    ? {
+        accessKeyId: account.accessKeyId,
+        region: account.region,
+        deviceFarmProject: account.deviceFarmProject,
+      }
+    : {}
 }
 
 /** The stored accounts, for code on the master. */
@@ -109,7 +183,7 @@ export function cloudAccountsArea(
           const provider = account.provider
           if (!cloudProviders.includes(provider as CloudProviderName))
             throw new Error(
-              `account ${id}: provider is ${cloudProviders.join(' or ')}`,
+              `account ${id}: provider is ${cloudProviders.slice(0, -1).join(', ')} or ${cloudProviders.at(-1)}`,
             )
           const name = account.name
           if (
@@ -150,12 +224,21 @@ export function cloudAccountsArea(
             throw new Error(
               `account ${id}: key is ${keyNames[provider as CloudProviderName]}`,
             )
+          let fields = {}
+          if (provider === 'aws') fields = awsFields(id, account)
+          else
+            for (const field of ['accessKeyId', 'region', 'deviceFarmProject'])
+              if (account[field] != null)
+                throw new Error(
+                  `account ${id}: ${field} is for AWS accounts only`,
+                )
           return {
             id,
             name: name.trim(),
             provider: provider as CloudProviderName,
             key,
             ...(adminKeyed ? { adminKeyed: true as const } : {}),
+            ...fields,
           }
         },
       )
@@ -210,6 +293,14 @@ export interface AccountCheck {
     concurrency: number
     spendingBlocked: boolean
   }
+  aws?: {
+    /** The account's Device Farm free trial, when it has one. */
+    trialMinutes?: { total: number; remaining: number }
+    /** Unmetered remote-access device slots, by platform (ANDROID, IOS). */
+    unmeteredDevices: Record<string, number>
+    /** The Device Farm project; a name not made yet is made on first use. */
+    project: { name: string; arn: string } | { name: string; missing: true }
+  }
 }
 
 /** An account as the API and the Cloud page show it: the key only as set. */
@@ -220,6 +311,10 @@ export interface AccountView {
   key: { set: true }
   /** Whether an administrator set its key, so a host may be made in it. */
   adminKeyed: boolean
+  /** An `aws` account's access key id, region and Device Farm project. */
+  accessKeyId?: string
+  region?: string
+  deviceFarmProject?: string
   check?: AccountCheck
 }
 
@@ -228,7 +323,7 @@ export interface CloudAccountsOptions {
   now: () => number
   fetch?: typeof fetch
   /** API bases; fakes in tests. */
-  endpoints?: { digitalocean?: string; nomac?: string }
+  endpoints?: { digitalocean?: string; nomac?: string; aws?: string }
   /** How long a check may take. */
   timeoutMs?: number
 }
@@ -261,6 +356,7 @@ export class CloudAccounts {
       provider: account.provider,
       key: { set: true },
       adminKeyed: account.adminKeyed === true,
+      ...readable(account),
       ...(check == null ? {} : { check }),
     }
   }
@@ -274,6 +370,7 @@ export class CloudAccounts {
         name: account.name,
         provider: account.provider,
         key: { keep: true },
+        ...readable(account),
       }))
   }
 
@@ -288,10 +385,16 @@ export class CloudAccounts {
     if (typeof id === 'string' && taken.includes(id))
       throw new Error(`An account named ${id} already exists`)
     const key = typeof body.key === 'string' ? body.key.trim() : body.key
+    const fields: Record<string, unknown> = {}
+    for (const field of ['accessKeyId', 'region', 'deviceFarmProject']) {
+      const value = body[field]
+      if (value != null && value !== '')
+        fields[field] = typeof value === 'string' ? value.trim() : value
+    }
     await this.options.settings.set(actor, 'cloudAccounts', {
       accounts: [
         ...this.kept(),
-        { id, name: body.name, provider: body.provider, key },
+        { id, name: body.name, provider: body.provider, key, ...fields },
       ],
     })
     this.checks.delete(id as string)
@@ -299,8 +402,10 @@ export class CloudAccounts {
   }
 
   /**
-   * Replaces an account's key. Entered by an administrator, the account may
-   * then hold the host; entered by a manager, it may not.
+   * Replaces an account's key, and an `aws` account's access key id with it
+   * when given (AWS issues a new id with each new secret). Entered by an
+   * administrator, the account may then hold the host; entered by a
+   * manager, it may not.
    */
   async replaceKey(
     actor: Actor,
@@ -310,11 +415,22 @@ export class CloudAccounts {
     allow(actor, 'settings.change')
     const account = this.get(id)
     if (account == null) throw new MissingAccount(id)
-    const key = (input as { key?: unknown } | null)?.key
+    const { key, accessKeyId } =
+      (input as { key?: unknown; accessKeyId?: unknown } | null) ?? {}
+    const newKeyId =
+      accessKeyId == null || accessKeyId === ''
+        ? undefined
+        : typeof accessKeyId === 'string'
+          ? accessKeyId.trim()
+          : accessKeyId
     await this.options.settings.set(actor, 'cloudAccounts', {
       accounts: this.kept().map((entry) =>
         entry.id === id
-          ? { ...entry, key: typeof key === 'string' ? key.trim() : key }
+          ? {
+              ...entry,
+              key: typeof key === 'string' ? key.trim() : key,
+              ...(newKeyId === undefined ? {} : { accessKeyId: newKeyId }),
+            }
           : entry,
       ),
     })
@@ -365,7 +481,9 @@ export class CloudAccounts {
             checkedAt,
             digitalocean: await this.digitalOcean(account),
           }
-        : { state: 'ok', checkedAt, nomac: await this.noMac(account) }
+        : account.provider === 'aws'
+          ? { state: 'ok', checkedAt, aws: await this.aws(account) }
+          : { state: 'ok', checkedAt, nomac: await this.noMac(account) }
     } catch (error) {
       const failure =
         error instanceof CheckFailed
@@ -441,6 +559,116 @@ export class CloudAccounts {
       email: String(info.email ?? ''),
       dropletLimit: Number(info.droplet_limit ?? 0),
       status: String(info.status ?? ''),
+    }
+  }
+
+  /**
+   * An `aws` account's Device Farm: its settings, then its project, by ARN
+   * or by name. A name not made yet is not a failure: the engine makes it on
+   * first use. Always in us-west-2, Device Farm's only region.
+   */
+  private async aws(
+    account: CloudAccount,
+  ): Promise<NonNullable<AccountCheck['aws']>> {
+    const label = providerNames.aws
+    const credentials = {
+      accessKeyId: account.accessKeyId ?? '',
+      secretAccessKey: account.key,
+    }
+    const call = async (
+      target: string,
+      body: Record<string, unknown> = {},
+    ): Promise<Record<string, unknown>> => {
+      try {
+        return await deviceFarmCall(credentials, target, body, {
+          ...(this.options.endpoints?.aws == null
+            ? {}
+            : { endpoint: this.options.endpoints.aws }),
+          ...(this.options.fetch == null ? {} : { fetch: this.options.fetch }),
+          now: () => new Date(this.options.now()),
+          signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        })
+      } catch (error) {
+        if (error instanceof DeviceFarmError) {
+          if (error.kind === 'auth')
+            throw new CheckFailed('refused', 'Device Farm refused the key')
+          if (error.status >= 500 || error.kind === 'throttled')
+            throw new CheckFailed(
+              'unavailable',
+              `Device Farm answered ${error.code}; try again later`,
+            )
+          throw new CheckFailed('error', error.message)
+        }
+        const name = (error as Error).name
+        if (name === 'TimeoutError' || name === 'AbortError')
+          throw new CheckFailed('timeout', `${label} did not answer in time`)
+        throw new CheckFailed(
+          'unavailable',
+          `${label} is unreachable: ${(error as Error).message}`,
+        )
+      }
+    }
+    const settings = ((await call('GetAccountSettings')).accountSettings ??
+      {}) as {
+      trialMinutes?: { total?: unknown; remaining?: unknown }
+      unmeteredRemoteAccessDevices?: Record<string, unknown>
+    }
+    const unmeteredDevices: Record<string, number> = {}
+    for (const [platform, count] of Object.entries(
+      settings.unmeteredRemoteAccessDevices ?? {},
+    ))
+      unmeteredDevices[platform] = Number(count)
+    const wanted = account.deviceFarmProject ?? DEFAULT_DEVICE_FARM_PROJECT
+    let project: NonNullable<AccountCheck['aws']>['project'] = {
+      name: wanted,
+      missing: true,
+    }
+    if (wanted.startsWith('arn:')) {
+      const found = (
+        await call('GetProject', { arn: wanted }).catch((error: unknown) => {
+          // A project ARN that does not exist is a mistake; a name is not.
+          if (
+            error instanceof CheckFailed &&
+            error.state === 'error' &&
+            /NotFoundException/.test(error.message)
+          )
+            throw new CheckFailed(
+              'error',
+              `Device Farm has no project ${wanted} in ${DEVICE_FARM_REGION}`,
+            )
+          throw error
+        })
+      ).project as { name?: unknown; arn?: unknown } | undefined
+      project = { name: String(found?.name ?? ''), arn: wanted }
+    } else {
+      let nextToken: string | undefined
+      for (let page = 0; page < 50; page++) {
+        const answer = await call(
+          'ListProjects',
+          nextToken == null ? {} : { nextToken },
+        )
+        const match = (
+          (answer.projects ?? []) as Array<{ name?: unknown; arn?: unknown }>
+        ).find((one) => one.name === wanted)
+        if (match != null) {
+          project = { name: wanted, arn: String(match.arn ?? '') }
+          break
+        }
+        if (typeof answer.nextToken !== 'string') break
+        nextToken = answer.nextToken
+      }
+    }
+    return {
+      ...(settings.trialMinutes == null
+        ? {}
+        : {
+            trialMinutes: {
+              total: Number(settings.trialMinutes.total ?? 0),
+              remaining: Number(settings.trialMinutes.remaining ?? 0),
+            },
+          }),
+      unmeteredDevices,
+      project,
     }
   }
 

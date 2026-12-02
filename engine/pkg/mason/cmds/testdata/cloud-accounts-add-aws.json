@@ -1,0 +1,72 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "add",
+    "--provider",
+    "aws",
+    "--name",
+    "Device Farm",
+    "--id",
+    "df",
+    "--access-key-id",
+    "AKIAIOSFODNN7EXAMPLE",
+    "--project",
+    "mason-e2e",
+    "--key-stdin"
+  ],
+  "synthetic": true,
+  "stdin": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+  "control": {
+    "request": {
+      "command": "cloud.accounts.add",
+      "args": {
+        "provider": "aws",
+        "name": "Device Farm",
+        "key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "id": "df",
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "deviceFarmProject": "mason-e2e"
+      }
+    },
+    "result": {
+      "id": "df",
+      "name": "Device Farm",
+      "provider": "aws",
+      "key": {
+        "set": true
+      },
+      "adminKeyed": true,
+      "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+      "region": "us-west-2",
+      "deviceFarmProject": "mason-e2e"
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/cloud/accounts",
+      "body": {
+        "provider": "aws",
+        "name": "Device Farm",
+        "key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "id": "df",
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "deviceFarmProject": "mason-e2e"
+      },
+      "status": 201,
+      "answer": {
+        "id": "df",
+        "name": "Device Farm",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "region": "us-west-2",
+        "deviceFarmProject": "mason-e2e"
+      }
+    }
+  ]
+}

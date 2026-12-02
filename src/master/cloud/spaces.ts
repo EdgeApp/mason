@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { signV4 } from '../../host/storage.js'
+import { signV4 } from '../../shared/aws/sigv4.js'
 
 /**
  * DigitalOcean Spaces for a host's builds. A Space is an S3 bucket; the host

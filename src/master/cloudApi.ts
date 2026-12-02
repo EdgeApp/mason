@@ -145,6 +145,8 @@ export function cloudApi(master: Master): Router {
   ): Promise<PoolSetting[]> =>
     (
       (await master.settings.set(actorOf(res), 'cloud', {
+        // The area's other fields stay as they are.
+        ...setting(),
         monthlyBudget: setting().monthlyBudget ?? 200,
         pools,
       })) as unknown as CloudSetting

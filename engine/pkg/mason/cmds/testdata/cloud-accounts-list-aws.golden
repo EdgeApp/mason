@@ -1,0 +1,4 @@
+df  aws  Device Farm  key …MPLE, region us-west-2, project mason-e2e  ok: 600 of 1000 trial minutes left, project mason-e2e (made on first use)
+df2  aws  Farm two  key …MPL2, region eu-central-1, project mason  not checked
+df3  aws  Farm three  key …MPLE, region us-west-2, project arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001  ok: project farm
+df4  aws  Farm four  key …MPLE, region us-west-2, project mason  refused: Device Farm refused the key
