@@ -6,17 +6,30 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
 import { FakeCloud } from '../../test/fakeCloud.js'
-import { RelayRig, type RigKey } from '../../test/relayRig.js'
+import { FakeMachines, RelayRig, type RigKey } from '../../test/relayRig.js'
 import { run } from '../../test/ssh2ProxyClient.js'
 import { Conflict, NotFound } from '../api.js'
-import { isPendingEvent } from '../cloud/digitalocean.js'
-import { MachineRefusal, type TestMachinesOptions } from './machines.js'
+import {
+  isPendingEvent,
+  type MachineSpec,
+  type ProviderMachine,
+} from '../cloud/digitalocean.js'
+import {
+  MachineRefusal,
+  type MachineRow,
+  type TestMachinesOptions,
+} from './machines.js'
 import {
   snapshotRequest,
   TestSnapshots,
   type RestoreRow,
   type SnapshotRow,
 } from './snapshots.js'
+import type {
+  MachineProvider,
+  PlatformCatalog,
+  PlatformOffer,
+} from './providers.js'
 import { CloudSpend, type SpendRow } from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
 
@@ -39,6 +52,70 @@ class Clock {
   }
 }
 
+/** Sizes in every region of do-test's catalog, cheapest first. */
+const SIZES = [
+  { slug: 's-10gb', cores: 1, memoryGb: 1, diskGb: 10, priceHourly: 0.005 },
+  { slug: 's-50gb', cores: 1, memoryGb: 2, diskGb: 50, priceHourly: 0.01 },
+  { slug: 's-160gb', cores: 4, memoryGb: 8, diskGb: 160, priceHourly: 0.07 },
+]
+
+/** One base-image offer of do-test's catalog. */
+const baseOffer = (
+  region: string,
+  extra: Partial<PlatformOffer> = {},
+): PlatformOffer => ({
+  os: 'debian',
+  version: '12',
+  arch: 'x64',
+  image: 'debian-12-x64',
+  region,
+  sizes: SIZES,
+  capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  reach: 'inbound',
+  ...extra,
+})
+
+/**
+ * The DigitalOcean account do-test as create-from sees it. Its catalog
+ * offers only debian 12 (so a snapshot's platform needs no base image in
+ * it), in nyc3 and sfo3; its machines are the rig's fake ones.
+ */
+class DoTest implements MachineProvider {
+  name = 'digitalocean'
+  account = 'do-test'
+  offers: PlatformOffer[] = [baseOffer('nyc3'), baseOffer('sfo3')]
+  /** Each create's spec and offer. */
+  readonly made: Array<{ spec: MachineSpec; offer: PlatformOffer }> = []
+  /** How many times platforms() was asked. */
+  asked = 0
+  /** platforms() waits for it. */
+  gate: Promise<void> | undefined
+  /** create() waits for it. */
+  createGate: Promise<void> | undefined
+  fail: Error | undefined
+  constructor(private readonly fakes: FakeMachines) {}
+  platforms = async (): Promise<PlatformCatalog> => {
+    this.asked++
+    await this.gate
+    if (this.fail != null) throw this.fail
+    return { skipped: 0, offers: this.offers }
+  }
+  create = async (
+    spec: MachineSpec,
+    offer: PlatformOffer,
+  ): Promise<ProviderMachine> => {
+    this.made.push({ spec, offer })
+    await this.createGate
+    return await this.fakes.create(spec)
+  }
+  get = async (): Promise<undefined> => await Promise.resolve(undefined)
+  destroy = async (id: string): Promise<void> => {
+    await this.fakes.destroy(id)
+  }
+  priceHourly = async (): Promise<number> => await Promise.resolve(0)
+  list = async (): Promise<ProviderMachine[]> => await Promise.resolve([])
+}
+
 interface Rig {
   relay: RelayRig
   clock: Clock
@@ -51,6 +128,10 @@ interface Rig {
   other: RigKey
   manage: RigKey
   dev: RigKey
+  /** The account do-test as create-from sees it. */
+  doTest: DoTest
+  /** The providers create-from lists: do-test, unless a test takes it out. */
+  providers: MachineProvider[]
   /** Another TestSnapshots on the same database and cloud, as after a restart. */
   restart(): TestSnapshots
 }
@@ -80,10 +161,13 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
   spend.register(relay.machines.spendSource())
   const setting: TestMachinesSetting = {}
   const budget = { dollars: 200 }
+  const doTest = new DoTest(relay.provider)
+  const providers: MachineProvider[] = [doTest]
   const make = (): TestSnapshots =>
     new TestSnapshots({
       database: relay.database,
       machines: relay.machines,
+      providers: { list: (): MachineProvider[] => providers },
       cloudOf: (account) => (account === 'do-test' ? cloud : undefined),
       setting: () => setting,
       budget: () => budget.dollars,
@@ -104,6 +188,8 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
     other: relay.key('manager', ['testMachines.lease']),
     manage: relay.key('admin'),
     dev: relay.key('developer'),
+    doTest,
+    providers,
     restart: () => {
       const made = make()
       extra.push(made)
@@ -2275,5 +2361,438 @@ describe('Restoring a test machine in place', function () {
       )
       assert.equal(machineState(r, id), 'destroyed')
     })
+  })
+})
+
+/** A machine row, re-read. */
+const machineRow = (r: Rig, id: string): MachineRow => r.relay.machines.row(id)!
+
+/** Every audit row of test machines and snapshots, after the first `skip`. */
+const allAudits = (
+  r: Rig,
+  skip = 0,
+): Array<{ action: string; target: string; via: string }> =>
+  (
+    r.relay.database.db
+      .prepare(
+        "SELECT action,target,via FROM audit WHERE action LIKE 'testMachine.%' OR action LIKE 'testSnapshot.%' ORDER BY id",
+      )
+      .all() as Array<{ action: string; target: string; via: string }>
+  )
+    .slice(skip)
+    .map((entry) => ({ ...entry }))
+
+/** A create-from body. */
+const from = (
+  snapshot: string,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  fromSnapshot: snapshot,
+  ttlMinutes: 30,
+  purpose: 'e3',
+  ...extra,
+})
+
+describe('Making a test machine from a snapshot', function () {
+  this.timeout(60_000)
+
+  it('makes a machine on a snapshot another key took: its platform, its own keys, the snapshot as image, no init; renews the expiry; audits create and use', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-one')
+    const taken = row(r, s).expires_at
+    const before = allAudits(r).length
+    r.clock.advance(HOUR)
+    const made = await r.relay.machines.create(r.other.actor, from('e3-one'))
+    assert.equal(made.state, 'creating')
+    assert.equal(made.fromSnapshot, s)
+    assert.deepEqual(made.platform, {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+    })
+    assert.equal(made.provider, 'digitalocean do-test')
+    assert.equal(made.owner, r.other.actor.label)
+    // The sliding expiry: now plus the snapshot's TTL.
+    assert.equal(row(r, s).expires_at, r.clock.now() + 168 * HOUR)
+    assert(row(r, s).expires_at > taken)
+    await r.relay.until(
+      () => machineRow(r, made.id).state === 'ready',
+      `${made.id} ready`,
+      20_000,
+      () => `${machineRow(r, made.id).state}; ${r.relay.logs.join('; ')}`,
+    )
+    const madeRow = machineRow(r, made.id)
+    const source = machineRow(r, a)
+    assert.equal(madeRow.from_snapshot, s)
+    assert.equal(
+      (JSON.parse(madeRow.request) as { fromSnapshot: string }).fromSnapshot,
+      s,
+    )
+    assert.equal(madeRow.init_script, null)
+    assert.equal(madeRow.init_exit, null)
+    assert.deepEqual(
+      r.relay.machines.logs(r.other.actor, made.id, 0).chunks,
+      [],
+    )
+    // Its own key pairs, in the bootstrap user data it was made with.
+    assert.notEqual(madeRow.host_key, source.host_key)
+    assert.notEqual(madeRow.machine_key, source.machine_key)
+    const { spec, offer } = r.doTest.made[0]!
+    assert.equal(spec.image, row(r, s).provider_id)
+    assert.equal(offer.image, row(r, s).provider_id)
+    assert.equal(spec.name, made.id)
+    assert(spec.userData.includes(madeRow.host_key.split(' ')[1]!))
+    assert(!spec.userData.includes(source.host_key.split(' ')[1]!))
+    // The snapshot's region; the 25 GB disk floor skips the 10 GB size.
+    assert.equal(madeRow.region, 'nyc3')
+    assert.equal(madeRow.size, 's-50gb')
+    assert.deepEqual(allAudits(r, before), [
+      {
+        action: 'testMachine.create',
+        target: made.id,
+        via: r.other.actor.label,
+      },
+      { action: 'testSnapshot.use', target: s, via: r.other.actor.label },
+    ])
+    // Its answer reads back the same.
+    assert.equal(r.relay.machines.view(madeRow).fromSnapshot, s)
+    assert.equal('fromSnapshot' in r.relay.machines.view(source), false)
+  })
+
+  it('runs an init script only when the request carries one', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-init')
+    const made = await r.relay.machines.create(
+      r.lease.actor,
+      from(s, { initScript: '#!/bin/bash\necho one\necho two\necho three\n' }),
+    )
+    await r.relay.until(
+      () => machineRow(r, made.id).state === 'ready',
+      `${made.id} ready`,
+      20_000,
+      () =>
+        `${machineRow(r, made.id).state} ${machineRow(r, made.id).reason}; ${r.relay.logs.join('; ')}`,
+    )
+    assert.equal(machineRow(r, made.id).init_exit, 0)
+    assert.equal(
+      r.relay.machines
+        .logs(r.lease.actor, made.id, 0)
+        .chunks.map((chunk) => chunk.data)
+        .join(''),
+      'one\ntwo\nthree\n',
+    )
+  })
+
+  it('resolves over the snapshot’s account, its regions the catalog offers and its disk; the request’s platform must match', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-res')
+    const expiry = row(r, s).expires_at
+    const setRow = (sql: string, ...values: unknown[]): void => {
+      r.relay.database.db
+        .prepare(`UPDATE test_snapshots SET ${sql} WHERE id=?`)
+        .run(...(values as string[]), s)
+    }
+    const resolved = async (
+      extra: Record<string, unknown> = {},
+    ): Promise<{ region: string; size: string; offer: PlatformOffer }> => {
+      const { resolved } = await r.snapshots.resolveFrom(s, {
+        ...from(s),
+        labels: [],
+        ...extra,
+      } as never)
+      return {
+        region: resolved.offer.region,
+        size: resolved.size.slug,
+        offer: resolved.offer,
+      }
+    }
+    // Only the regions the catalog lists: in the snapshot's order, else the
+    // regions setting's.
+    setRow('regions=?', JSON.stringify(['ams3', 'sfo3', 'nyc3']))
+    assert.equal((await resolved()).region, 'sfo3')
+    r.setting.regions = ['nyc3']
+    assert.equal((await resolved()).region, 'nyc3')
+    r.setting.regions = ['sfo3']
+    const there = await resolved()
+    assert.equal(there.region, 'sfo3')
+    assert.deepEqual(
+      { ...there.offer, sizes: undefined },
+      {
+        os: 'ubuntu',
+        version: '24.04',
+        arch: 'x64',
+        lts: true,
+        image: row(r, s).provider_id,
+        region: 'sfo3',
+        sizes: undefined,
+        capabilities: { publicIp: true, addressPair: true, snapshot: true },
+        reach: 'inbound',
+      },
+    )
+    // The disk floor is the snapshot's minimum, or the request's when higher.
+    assert.equal(there.size, 's-50gb')
+    assert.equal((await resolved({ minDiskGb: 100 })).size, 's-160gb')
+    setRow('min_disk_gb=?', 5)
+    assert.equal((await resolved()).size, 's-10gb')
+    assert.equal((await resolved({ minCores: 2 })).size, 's-160gb')
+    // A region without a requested capability is skipped.
+    r.doTest.offers = [
+      baseOffer('nyc3'),
+      baseOffer('sfo3', {
+        capabilities: { publicIp: true, addressPair: false, snapshot: true },
+      }),
+    ]
+    assert.equal((await resolved({ addressPair: true })).region, 'nyc3')
+    // The request's platform: matched, or each 422.
+    assert.equal(
+      (
+        await resolved({
+          os: 'ubuntu',
+          version: '>=24.04 <26',
+          arch: 'x64',
+          lts: true,
+        })
+      ).region,
+      'sfo3',
+    )
+    const refused = async (
+      extra: Record<string, unknown>,
+      type: new (...args: never[]) => Error,
+      sentence: string,
+      status?: number,
+    ): Promise<void> => {
+      await rejects(
+        r.snapshots.resolveFrom(s, {
+          ...from(s),
+          labels: [],
+          ...extra,
+        } as never),
+        type,
+        sentence,
+      )
+      if (status != null)
+        await assert.rejects(
+          r.snapshots.resolveFrom(s, {
+            ...from(s),
+            labels: [],
+            ...extra,
+          } as never),
+          (error: MachineRefusal) => error.status === status,
+        )
+    }
+    await refused(
+      { os: 'debian', version: '>=12' },
+      MachineRefusal,
+      `Snapshot ${s} is ubuntu 24.04 x64, which does not satisfy debian@>=12`,
+      422,
+    )
+    await refused(
+      { os: 'ubuntu', version: '>=25' },
+      MachineRefusal,
+      `Snapshot ${s} is ubuntu 24.04 x64, which does not satisfy ubuntu@>=25`,
+    )
+    await refused(
+      { os: 'ubuntu', version: '*', arch: 'arm64' },
+      MachineRefusal,
+      `Snapshot ${s} is ubuntu 24.04 x64, which does not satisfy ubuntu@* on arm64`,
+    )
+    await refused(
+      { minCores: 64 },
+      MachineRefusal,
+      'No size has 64 cores for ubuntu 24.04',
+      422,
+    )
+    r.doTest.offers = [
+      baseOffer('nyc3', {
+        capabilities: { publicIp: true, addressPair: false, snapshot: true },
+      }),
+    ]
+    await refused(
+      { addressPair: true },
+      MachineRefusal,
+      'No region offers addressPair for ubuntu 24.04',
+      422,
+    )
+    // An LTS snapshot takes lts; a 25.04 one is refused with the (LTS) sentence.
+    setRow('version=?', '25.04')
+    assert.equal((await resolved()).offer.lts, undefined)
+    await refused(
+      { lts: true },
+      MachineRefusal,
+      'No platform satisfies ubuntu@25.04 (LTS)',
+      422,
+    )
+    // No region of the snapshot is offered now.
+    setRow('regions=?', JSON.stringify(['ams3']))
+    await refused(
+      {},
+      MachineRefusal,
+      `No region of snapshot ${s} is offered now`,
+      422,
+    )
+    // The account: not in testMachines.accounts, no key, or not answering.
+    r.providers.splice(0)
+    await refused(
+      {},
+      Conflict,
+      `Snapshot ${s}'s cloud account do-test is not in testMachines.accounts`,
+    )
+    setRow('account=?', 'do-gone')
+    await refused(
+      {},
+      Conflict,
+      `Snapshot ${s}'s cloud account do-gone has no key`,
+    )
+    setRow('account=?', 'do-test')
+    r.providers.push(r.doTest)
+    r.doTest.fail = new Error('catalog down')
+    await refused(
+      {},
+      MachineRefusal,
+      'No test-machine provider answered: digitalocean do-test: catalog down',
+      502,
+    )
+    // No refusal or resolution renews the expiry.
+    assert.equal(row(r, s).expires_at, expiry)
+  })
+
+  it('refuses an unknown, deleted or unavailable snapshot and a spent budget, writing nothing and leaving the expiry alone', async () => {
+    const budget = { dollars: 200 }
+    const r = rig({ budget: () => budget.dollars })
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-ref')
+    const expiry = row(r, s).expires_at
+    const machines = (): number =>
+      (
+        r.relay.database.db
+          .prepare('SELECT COUNT(*) AS n FROM test_machines')
+          .get() as { n: number }
+      ).n
+    const count = machines()
+    const before = allAudits(r).length
+    const create = (
+      snapshot: string,
+      key: RigKey = r.lease,
+    ): Promise<unknown> => r.relay.machines.create(key.actor, from(snapshot))
+    await rejects(
+      create('ts-aaaaaaaaaa'),
+      NotFound,
+      'No snapshot ts-aaaaaaaaaa',
+    )
+    await rejects(create('no-such-name'), NotFound, 'No snapshot no-such-name')
+    budget.dollars = 0
+    await rejects(
+      create(s),
+      Conflict,
+      'The monthly cloud budget of $0 is spent',
+    )
+    budget.dollars = 200
+    // Being taken.
+    r.cloud.holdActions.add('snapshot')
+    const pending = await r.snapshots.take(r.lease.actor, a, {
+      name: 'e3-held',
+    })
+    await rejects(
+      create('e3-held'),
+      Conflict,
+      `Snapshot ${pending.id} is creating`,
+    )
+    // Failed: by id (its name holds nothing).
+    await r.relay.until(
+      () => row(r, pending.id).action_id != null,
+      'the snapshot action posted',
+    )
+    r.cloud.release(row(r, pending.id).action_id!, 'errored')
+    await settled(r, pending.id, 'failed')
+    await rejects(
+      create(pending.id),
+      Conflict,
+      `Snapshot ${pending.id} is failed`,
+    )
+    await rejects(create('e3-held'), NotFound, 'No snapshot e3-held')
+    assert.equal(machines(), count)
+    assert.deepEqual(allAudits(r, before), [
+      {
+        action: 'testSnapshot.create',
+        target: pending.id,
+        via: r.lease.actor.label,
+      },
+    ])
+    assert.equal(row(r, s).expires_at, expiry)
+    assert.equal(r.doTest.made.length, 0)
+    // Deleted: 404 by id and by name.
+    r.snapshots.delete(r.other.actor, s)
+    await settled(r, s, 'deleted')
+    await rejects(create(s), NotFound, `No snapshot ${s}`)
+    await rejects(create('e3-ref'), NotFound, 'No snapshot e3-ref')
+    // Without fromSnapshot, a request with no platform is still the 400.
+    await assert.rejects(
+      r.relay.machines.create(r.lease.actor, { ttlMinutes: 30, purpose: 'x' }),
+      /platform is \{os/,
+    )
+  })
+
+  it('checks the snapshot again inside the insert: a delete while the catalog is asked makes the create 409 with nothing written; a create first makes the delete 409', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-race')
+    const count = (
+      r.relay.database.db
+        .prepare('SELECT COUNT(*) AS n FROM test_machines')
+        .get() as { n: number }
+    ).n
+    const before = allAudits(r).length
+    let release!: () => void
+    r.doTest.gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const creating = r.relay.machines.create(r.lease.actor, from('e3-race'))
+    await r.relay.until(() => r.doTest.asked === 1, 'the catalog asked')
+    // The delete lands first, and its provider call fails, so it stays deleting.
+    r.cloud.failDeleteSnapshot = 'other'
+    assert.equal(r.snapshots.delete(r.other.actor, s).state, 'deleting')
+    release()
+    await rejects(creating, Conflict, `Snapshot ${s} is deleting`)
+    assert.equal(
+      (
+        r.relay.database.db
+          .prepare('SELECT COUNT(*) AS n FROM test_machines')
+          .get() as { n: number }
+      ).n,
+      count,
+    )
+    assert.deepEqual(allAudits(r, before), [
+      { action: 'testSnapshot.delete', target: s, via: r.other.actor.label },
+    ])
+    assert.equal(r.doTest.made.length, 0)
+    r.cloud.failDeleteSnapshot = undefined
+    r.snapshots.delete(r.other.actor, s)
+    await settled(r, s, 'deleted')
+
+    // The other order: the create commits, then the delete is in use.
+    r.doTest.gate = undefined
+    const t = await snapshotOf(r, a, 'e3-race2')
+    let made!: () => void
+    r.doTest.createGate = new Promise<void>((resolve) => {
+      made = resolve
+    })
+    const answer = await r.relay.machines.create(r.lease.actor, from(t))
+    assert.equal(answer.state, 'creating')
+    await rejects(
+      () => r.snapshots.delete(r.other.actor, 'e3-race2'),
+      Conflict,
+      `Snapshot ${t} is in use by ${answer.id}`,
+    )
+    assert.equal(row(r, t).state, 'available')
+    made()
+    await r.relay.until(
+      () => machineRow(r, answer.id).state === 'ready',
+      `${answer.id} ready`,
+    )
+    // Ready, it no longer holds the snapshot.
+    assert.equal(r.snapshots.delete(r.other.actor, t).state, 'deleting')
   })
 })
