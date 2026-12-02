@@ -114,7 +114,7 @@ func TestTree(t *testing.T) {
 		}
 	}
 	want := []string{"test", "devices", "device", "lease", "reserve", "claim", "renew", "release", "stream", "screenshot",
-		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "nodes", "people", "groups", "settings", "releases", "apple", "cluster", "recover", "host", "backup", "daemon", "version"}
+		"install", "pack", "doctor", "lint", "login", "logout", "targets", "api", "runs", "builds", "keys", "projects", "cloud", "nodes", "people", "groups", "settings", "releases", "apple", "cluster", "recover", "host", "backup", "storage", "daemon", "version"}
 	if !slices.Equal(visible, want) {
 		t.Errorf("commands = %v, want %v", visible, want)
 	}
@@ -309,6 +309,7 @@ func TestHelpAndVersion(t *testing.T) {
 		"mason version":                   devVersion,
 		"mason api --help":                "mason api <GET|POST|PUT|DELETE> <path>",
 		"mason login --help":              "mason login <origin> [--name <target>]",
+		"mason storage --help":            "mason storage create --region",
 	} {
 		var code int
 		out := captureStdout(t, func() { code = run(strings.Fields(argv), nil, &stderr, newApp) })
