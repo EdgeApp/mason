@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,13 @@ type remoteDevice struct {
 	// launched is the listing entry the launch recorded, set before the
 	// device is shared: the create answer, which a release cannot empty.
 	launched DeviceInfo
+	// spec is what the launch asked for, and holder the lease holder it
+	// was launched for ("" in direct mode): its events name both.
+	spec   cloudprov.CloudSpec
+	holder string
+	// account is the account the launch took with its provider
+	// (CloudConfig.Account): its events name it.
+	account string
 
 	// mu guards the clock: requests in flight, the last activity, the
 	// last ping and the end state. Idle release checks and marks under it,
@@ -279,11 +287,12 @@ func newCloudID(prefix string) string {
 // holds it. The provider records every session in the ledger through the
 // Created hook before it waits, and stops every session it gives up on.
 // ctx is the request's: a client that leaves cancels the launch.
-func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, reserve ...func(id string)) (*remoteDevice, *Error) {
-	p, e := s.provider(spec.Provider)
+func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, holder string, reserve ...func(id string)) (*remoteDevice, *Error) {
+	taken, e := s.providerAt(spec.Provider)
 	if e != nil {
 		return nil, e
 	}
+	p, removals, account := taken.p, taken.removals, taken.account
 	if s.deps.NewRemoteDriver == nil {
 		return nil, Errorf(CodeInternal, "cloud devices are not configured")
 	}
@@ -292,18 +301,46 @@ func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, rese
 	defer unjoin()
 	id := newCloudID(p.IDPrefix())
 	pid := os.Getpid()
+	// createdAt keeps when each session was recorded: a session the launch
+	// gives up is billed from then.
+	var createdMu sync.Mutex
+	createdAt := map[string]string{}
+	orphan := func(ref, startedAt string) *CloudEvent {
+		return &CloudEvent{Provider: spec.Provider, Account: account, Ref: ref, Platform: spec.Platform, StartedAt: startedAt}
+	}
+	// pending publishes, with reason, a session whose stop failed and is
+	// retried in the background: the ledger opens its row, so it counts while it runs,
+	// and the retried release closes it.
+	pending := func(reason string, ev *CloudEvent) {
+		running := *ev
+		running.ReleasePending = true
+		s.events.Publish(Event{Type: "device.released", Device: id, Message: reason, Cloud: &running})
+	}
 	hooks := cloudprov.AllocateHooks{
 		DeviceID: id,
 		Progress: func(state string) {
 			s.events.Publish(Event{Type: "device.allocating", Device: id, Message: state})
 		},
 		Created: func(ref string) error {
-			return addLedgerEntry(CloudEntry{Daemon: s.cfg.Name, Hub: s.cfg.HubProcess, PID: pid, ID: id, Provider: spec.Provider, ProviderRef: ref, StartedAt: nowRFC3339()})
+			at := nowRFC3339()
+			createdMu.Lock()
+			createdAt[ref] = at
+			createdMu.Unlock()
+			return addLedgerEntry(CloudEntry{Daemon: s.cfg.Name, Hub: s.cfg.HubProcess, PID: pid, ID: id, Provider: spec.Provider, Account: account,
+				ProviderRef: ref, StartedAt: at, Platform: spec.Platform})
 		},
-		Abandoned: func(ref string) {
+		// A session the provider stopped as it gave it up is billed as a
+		// leased one is: its minutes go out as session.abandoned, which
+		// ends no device, since the launch may go on under the same id
+		// with another candidate.
+		Abandoned: func(ref string, minutes *cloudprov.DeviceMinutes) {
 			if err := removeLedgerEntry(ref); err != nil {
 				logger.Warn("cloud ledger: %v", err)
 			}
+			createdMu.Lock()
+			at := createdAt[ref]
+			createdMu.Unlock()
+			s.events.Publish(Event{Type: "session.abandoned", Device: id, Message: "launch-failed", DeviceMinutes: minutes, Cloud: orphan(ref, at)})
 		},
 	}
 	logger.Info("Launching a %s %s device %s", spec.Provider, spec.Platform, id)
@@ -311,29 +348,44 @@ func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, rese
 	if err != nil {
 		logger.Warn("launch %s: %s", id, p.Redact(err.Error()))
 		// A session the provider could not stop as it gave up is still in
-		// the ledger under this launch: release it in the background.
+		// the ledger under this launch: published as pending, then released
+		// in the background.
 		if entries, lerr := ReadLedger(); lerr == nil {
 			for _, en := range entries {
 				if en.ID == id && en.PID == pid {
-					go s.retryReleaseRef(p, id, en.ProviderRef, time.Time{})
+					ev := orphan(en.ProviderRef, en.StartedAt)
+					pending("launch-failed", ev)
+					go s.retryReleaseRef(p, id, en.ProviderRef, time.Time{}, ev)
 				}
 			}
 		}
 		return nil, cloudError(err)
 	}
 	// From here the session exists: every failure releases it, retrying
-	// in the background when the provider refuses.
-	fail := func(e *Error) (*remoteDevice, *Error) {
+	// in the background when the provider refuses. reason is the release
+	// event's.
+	failAs := func(reason string, e *Error) (*remoteDevice, *Error) {
 		rctx, cancel := context.WithTimeout(context.Background(), t.releaseTimeout)
 		defer cancel()
-		if _, rerr := p.Release(rctx, alloc); rerr != nil {
+		ev := orphan(alloc.Ref, alloc.Started.UTC().Format(time.RFC3339))
+		res, rerr := p.Release(rctx, alloc)
+		if rerr != nil {
 			logger.Warn("launch %s: releasing the session: %s (retrying in the background)", id, p.Redact(rerr.Error()))
-			go s.retryReleaseRef(p, id, alloc.Ref, alloc.Expires)
-		} else if lerr := removeLedgerEntry(alloc.Ref); lerr != nil {
+			pending(reason, ev)
+			go s.retryReleaseRef(p, id, alloc.Ref, alloc.Expires, ev)
+			return nil, e
+		}
+		if lerr := removeLedgerEntry(alloc.Ref); lerr != nil {
 			logger.Warn("cloud ledger: %v", lerr)
 		}
+		var minutes *cloudprov.DeviceMinutes
+		if res != nil {
+			minutes = res.Minutes
+		}
+		s.events.Publish(Event{Type: "device.released", Device: id, Message: reason, DeviceMinutes: minutes, Cloud: ev})
 		return nil, e
 	}
+	fail := func(e *Error) (*remoteDevice, *Error) { return failAs("launch-failed", e) }
 	proxy, err := newRemoteProxy(alloc.Endpoint)
 	if err != nil {
 		return fail(WrapErr(CodeDeviceError, err))
@@ -350,7 +402,7 @@ func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, rese
 	dinfo.App.ID = spec.AppID
 	now := time.Now()
 	rd := &remoteDevice{id: id, provider: p, alloc: alloc, driver: driver, dinfo: dinfo, proxy: proxy, appID: spec.AppID,
-		idle: time.Duration(spec.IdleReleaseSec) * time.Second, timing: t, lastActivity: now,
+		spec: spec, holder: holder, account: account, idle: time.Duration(spec.IdleReleaseSec) * time.Second, timing: t, lastActivity: now,
 		stop: make(chan struct{}), released: make(chan struct{})}
 	if ctx.Err() != nil {
 		rd.closeDriver()
@@ -368,6 +420,15 @@ func (s *Server) launchCloud(ctx context.Context, spec cloudprov.CloudSpec, rese
 		s.remoteMu.Unlock()
 		rd.closeDriver()
 		return fail(Errorf(CodeDaemonUnavailable, "daemon is shutting down"))
+	}
+	// Read under remoteMu: a removal after this read is followed by its
+	// ReleaseAllCloud, which takes remoteMu after this and so finds the
+	// device; one before it releases the session here.
+	if s.cloudRemovals(spec.Provider) != removals {
+		s.remoteMu.Unlock()
+		rd.closeDriver()
+		return failAs(ReleaseCredentialsRemoved, Errorf(CodeDeviceError,
+			"cloud device %s: the %s credentials were removed while it launched; its session was released", id, spec.Provider))
 	}
 	if s.remotes == nil {
 		s.remotes = map[string]*remoteDevice{}
@@ -394,6 +455,15 @@ func (s *Server) cloudInfo(rd *remoteDevice, spec cloudprov.CloudSpec) DeviceInf
 		FormFactor: a.Device.FormFactor, Manufacturer: a.Device.Manufacturer, Machine: MachineName(),
 		AppiumVersion: a.Device.AppiumVersion,
 	}
+}
+
+// cloudEvent is the provider session behind rd, for its events.
+func (rd *remoteDevice) cloudEvent() *CloudEvent {
+	ev := &CloudEvent{Provider: rd.spec.Provider, Account: rd.account, Ref: rd.alloc.Ref, Model: rd.alloc.Device.Model, Platform: rd.spec.Platform, Holder: rd.holder}
+	if !rd.alloc.Started.IsZero() {
+		ev.StartedAt = rd.alloc.Started.UTC().Format(time.RFC3339)
+	}
+	return ev
 }
 
 // watchRemote keeps rd alive while it is idle and releases it after its
@@ -570,12 +640,16 @@ func (s *Server) finishRemote(rd *remoteDevice, reason string, drop bool) (*clou
 		rd.closeDriver()
 		ctx, cancel := context.WithTimeout(context.Background(), rd.timing.releaseTimeout)
 		defer cancel()
+		ev := rd.cloudEvent()
 		res, err := rd.provider.Release(ctx, rd.alloc)
 		if err != nil {
 			msg := rd.provider.Redact(err.Error())
 			logger.Warn("release %s: %s (retrying in the background; kept in the cloud ledger until it succeeds)", rd.id, msg)
 			rd.releaseErr = Errorf(CodeDeviceError, "cloud device %s: releasing its session failed: %s; the daemon keeps retrying", rd.id, msg)
 			go s.retryRelease(rd)
+			// The session still runs: the retried release that ends it
+			// carries its minutes.
+			ev.ReleasePending = true
 		} else {
 			if res != nil {
 				rd.minutes = res.Minutes
@@ -586,7 +660,7 @@ func (s *Server) finishRemote(rd *remoteDevice, reason string, drop bool) (*clou
 		}
 		s.idle.Release()
 		logger.Info("Released cloud device %s (%s)%s", rd.id, reason, minutesNote(rd.minutes))
-		s.events.Publish(Event{Type: "device.released", Device: rd.id, Message: reason, DeviceMinutes: rd.minutes})
+		s.events.Publish(Event{Type: "device.released", Device: rd.id, Message: reason, DeviceMinutes: rd.minutes, Cloud: ev})
 	})
 	<-rd.released
 	if drop || rd.ended == "" {
@@ -601,12 +675,14 @@ func (s *Server) finishRemote(rd *remoteDevice, reason string, drop bool) (*clou
 // it. Its ledger entry stays until then, so a daemon that dies meanwhile
 // leaves it to the next start's self-release and to device stop --orphans.
 func (s *Server) retryRelease(rd *remoteDevice) {
-	s.retryReleaseRef(rd.provider, rd.id, rd.alloc.Ref, rd.alloc.Expires)
+	s.retryReleaseRef(rd.provider, rd.id, rd.alloc.Ref, rd.alloc.Expires, rd.cloudEvent())
 }
 
 // retryReleaseRef is retryRelease for session ref of device id, which
-// expires at expires (zero when not known).
-func (s *Server) retryReleaseRef(p cloudprov.RemoteProvider, id, ref string, expires time.Time) {
+// expires at expires (zero when not known). Its device.released (message
+// retried) carries ev, the session as the device's first device.released
+// named it, or as an orphan's for a launch that failed.
+func (s *Server) retryReleaseRef(p cloudprov.RemoteProvider, id, ref string, expires time.Time, ev *CloudEvent) {
 	t := cloudTimings()
 	deadline := expires.Add(10 * time.Minute)
 	if expires.IsZero() {
@@ -629,7 +705,7 @@ func (s *Server) retryReleaseRef(p cloudprov.RemoteProvider, id, ref string, exp
 			logger.Warn("cloud ledger: %v", lerr)
 		}
 		logger.Info("Released cloud device %s on a retry%s", id, minutesNote(minutes))
-		s.events.Publish(Event{Type: "device.released", Device: id, Message: "retried", DeviceMinutes: minutes})
+		s.events.Publish(Event{Type: "device.released", Device: id, Message: "retried", DeviceMinutes: minutes, Cloud: ev})
 		return
 	}
 	logger.Warn("release %s: gave up retrying past the session cap; kept in the cloud ledger for device stop --orphans", id)
@@ -681,8 +757,16 @@ func minutesNote(m *cloudprov.DeviceMinutes) string {
 	return fmt.Sprintf(", %g device minutes", m.Total)
 }
 
-// releaseAllRemote releases every cloud device, at daemon exit.
-func (s *Server) releaseAllRemote(reason string) {
+// ReleaseAllCloud releases every cloud device this daemon holds with
+// reason (credentials-removed: Mason's engine lost its Device Farm
+// credentials), ending their leases, and reports how many it released.
+func (s *Server) ReleaseAllCloud(reason string) int {
+	return s.releaseAllRemote(reason)
+}
+
+// releaseAllRemote releases every cloud device, at daemon exit, and
+// reports how many.
+func (s *Server) releaseAllRemote(reason string) int {
 	s.remoteMu.Lock()
 	all := make([]*remoteDevice, 0, len(s.remotes))
 	for _, rd := range s.remotes {
@@ -698,13 +782,20 @@ func (s *Server) releaseAllRemote(reason string) {
 		}(rd)
 	}
 	wg.Wait()
+	return len(all)
 }
 
 // selfRelease releases the sessions the ledger holds for this daemon's name
 // from an earlier run (a crash, kill -9, a launchd restart): every entry of
-// this name whose pid is not this process's. It runs after the daemon is
-// serving, so a spawning client never waits on it.
+// this name whose pid is not this process's and whose account is the one
+// installed, since another account's credentials cannot stop its session.
+// It runs after the daemon is serving, so a spawning client never waits on
+// it, and again at the first SetCloud that installs a provider (Mason's
+// engine starts with none) and at each SetCloud that installs another
+// account.
 func (s *Server) selfRelease() {
+	s.cloud.releasing.Lock()
+	defer s.cloud.releasing.Unlock()
 	entries, err := ReadLedger()
 	if err != nil {
 		logger.Warn("cloud ledger: %v", err)
@@ -715,14 +806,19 @@ func (s *Server) selfRelease() {
 		if e.Daemon != s.cfg.Name || e.Hub != s.cfg.HubProcess || e.PID == pid {
 			continue
 		}
-		if _, ok := s.deps.Providers[e.Provider]; !ok {
+		if !slices.Contains(s.providerNames(), e.Provider) {
 			continue // left for device stop --orphans
 		}
-		p, pe := s.provider(e.Provider)
+		at, pe := s.providerAt(e.Provider)
 		if pe != nil {
 			logger.Warn("cloud device %s left by an earlier run: %s", e.ID, pe.Message)
 			continue
 		}
+		if at.account != e.Account {
+			logger.Info("cloud device %s left by an earlier run on account %q waits for that account (%q is installed)", e.ID, e.Account, at.account)
+			continue
+		}
+		p := at.p
 		ctx, cancel := context.WithTimeout(context.Background(), cloudTimings().releaseTimeout)
 		minutes, err := p.ReleaseRef(ctx, e.ProviderRef)
 		cancel()
@@ -734,7 +830,8 @@ func (s *Server) selfRelease() {
 			logger.Warn("cloud ledger: %v", err)
 		}
 		logger.Info("released orphaned cloud device %s (started %s)%s", e.ID, e.StartedAt, minutesNote(minutes))
-		s.events.Publish(Event{Type: "device.released", Device: e.ID, Message: "orphaned", DeviceMinutes: minutes})
+		s.events.Publish(Event{Type: "device.released", Device: e.ID, Message: "orphaned", DeviceMinutes: minutes,
+			Cloud: &CloudEvent{Provider: e.Provider, Account: e.Account, Ref: e.ProviderRef, Platform: e.Platform, StartedAt: e.StartedAt}})
 	}
 }
 
@@ -793,7 +890,7 @@ func (s *Server) handleCreateCloud(w http.ResponseWriter, r *http.Request, req B
 	}
 	s.idle.Hold()
 	defer s.idle.Release()
-	rd, e := s.launchCloud(r.Context(), spec)
+	rd, e := s.launchCloud(r.Context(), spec, "")
 	if e != nil {
 		WriteError(w, e)
 		return
@@ -805,7 +902,7 @@ func (s *Server) handleCreateCloud(w http.ResponseWriter, r *http.Request, req B
 	devs := []DeviceInfo{rd.launched}
 	SetLocations(devs, s.callerMachine(r))
 	s.decorateCloud(devs)
-	s.events.Publish(Event{Type: "device.created", Device: rd.id, Message: rd.launched.Name})
+	s.events.Publish(Event{Type: "device.created", Device: rd.id, Message: rd.launched.Name, Cloud: rd.cloudEvent()})
 	s.events.Publish(Event{Type: "device.booted", Device: rd.id, Message: rd.launched.Name})
 	WriteJSON(w, http.StatusOK, DeviceResult{Envelope: Envelope{OK: true}, Device: devs[0]})
 }
@@ -875,6 +972,9 @@ func (s *Server) handleStopCloud(w http.ResponseWriter, r *http.Request, rd *rem
 // handleProviderSessions serves GET /v1/providers/{provider}/sessions: the
 // provider's sessions, newest first.
 func (s *Server) handleProviderSessions(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCloudPerm(w, r) {
+		return
+	}
 	p, e := s.provider(r.PathValue("provider"))
 	if e != nil {
 		WriteError(w, e)
@@ -926,6 +1026,11 @@ func (s *Server) PrepareCloudLease(sel LeaseSelector, cloud *cloudprov.CloudSpec
 	spec.OSVersion = firstNonEmpty(sel.OSVersion, spec.OSVersion)
 	spec.OSVersionMin = firstNonEmpty(sel.OSVersionMin, spec.OSVersionMin)
 	spec.OSVersionMax = firstNonEmpty(sel.OSVersionMax, spec.OSVersionMax)
+	if idle := int(s.CloudIdleRelease() / time.Second); idle > 0 && (spec.IdleReleaseSec == 0 || spec.IdleReleaseSec > idle) {
+		// The pushed idle release is the default and the longest a lease
+		// may ask for.
+		spec.IdleReleaseSec = idle
+	}
 	if e := validateCloudSpec(&spec, cloudTimings()); e != nil {
 		return spec, e
 	}
@@ -941,16 +1046,20 @@ type CloudAllocation struct {
 	ID      string
 	OnEnd   func(func())
 	Release func(forget bool) *cloudprov.DeviceMinutes
+	// Cloud is the provider session, for the device's device.created.
+	Cloud *CloudEvent
 }
 
-// LaunchCloudAllocation reserves an id before the device appears in the catalog.
-func (s *Server) LaunchCloudAllocation(ctx context.Context, spec cloudprov.CloudSpec, reserve func(string)) (*CloudAllocation, *Error) {
-	rd, e := s.launchCloud(ctx, spec, reserve)
+// LaunchCloudAllocation launches a cloud device for holder's lease,
+// reserving its id before the device appears in the catalog.
+func (s *Server) LaunchCloudAllocation(ctx context.Context, spec cloudprov.CloudSpec, holder string, reserve func(string)) (*CloudAllocation, *Error) {
+	rd, e := s.launchCloud(ctx, spec, holder, reserve)
 	if e != nil {
 		return nil, e
 	}
 	return &CloudAllocation{
 		ID:    rd.id,
+		Cloud: rd.cloudEvent(),
 		OnEnd: rd.setOwner,
 		Release: func(forget bool) *cloudprov.DeviceMinutes {
 			minutes, _ := s.releaseRemote(rd, "lease-end")
@@ -1154,6 +1263,9 @@ type ProviderUploadResult struct {
 }
 
 func (s *Server) handleProviderAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCloudPerm(w, r) {
+		return
+	}
 	p, e := s.provider(r.PathValue("provider"))
 	if e != nil {
 		WriteError(w, e)
@@ -1168,6 +1280,9 @@ func (s *Server) handleProviderAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProviderApps(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCloudPerm(w, r) {
+		return
+	}
 	p, e := s.provider(r.PathValue("provider"))
 	if e != nil {
 		WriteError(w, e)
@@ -1188,6 +1303,9 @@ func (s *Server) handleProviderApps(w http.ResponseWriter, r *http.Request) {
 // caller's only. A remote caller's app reaches the provider through the
 // install route on a leased cloud device.
 func (s *Server) handleProviderUpload(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCloudPerm(w, r) {
+		return
+	}
 	if CallerFrom(r.Context()).Remote {
 		e := Forbidden("upload reads a file on the daemon's own machine; a remote caller installs through install on a leased cloud device (the app is uploaded under the lease)")
 		s.LogForbidden(r, e)

@@ -190,6 +190,15 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rt.local.ServeHTTP(w, r)
 		return
 	}
+	// So is Device Farm, on Mason's engine.
+	if path == "/v1/cloud" || strings.HasPrefix(path, "/v1/cloud/") {
+		if rt.remote() || fwd != "" {
+			writeError(w, http.StatusForbidden, daemon.Forbidden("%s", daemon.CloudAdminOnly))
+			return
+		}
+		rt.local.ServeHTTP(w, r)
+		return
+	}
 	// The viewer page carries no device data and takes its token from its
 	// URL fragment: served here without one, path-exactly.
 	if daemon.IsViewerRequest(r) && fwd == "" {
@@ -233,7 +242,11 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rt.boot(w, r, fwd)
 	case len(seg) >= 3 && seg[0] == "v1" && seg[1] == "providers" && fwd == "":
 		// A provider's utilities need its credentials: the hub named with
-		// ?hub=, else the launch routing rule's.
+		// ?hub=, else the launch routing rule's. A principal needs
+		// testDevices.cloud before either.
+		if !cloudAllowed(w, r) {
+			return
+		}
 		h := hubName(r.URL.Query().Get("hub"))
 		if h == "" {
 			target, e := m.routeCloud("", strings.ToLower(seg[2]))
@@ -249,6 +262,9 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.serveLocal(w, r)
 	case path == "/v1/catalog" && r.Method == http.MethodGet && fwd == "":
+		if wantsCloud(r) && !cloudAllowed(w, r) {
+			return
+		}
 		h := hubName(r.URL.Query().Get("hub"))
 		if h == "" && wantsCloud(r) {
 			// The cloud catalog is not fanned out: it is answered by the
@@ -274,6 +290,18 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		rt.serveLocal(w, r)
 	}
+}
+
+// cloudAllowed answers 403 and reports false for a request whose principal
+// (a front-socket caller's) lacks testDevices.cloud: the entry node refuses
+// a cloud request before it routes it. A request with no principal passes;
+// the serving daemon checks a forwarded one again.
+func cloudAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if e := daemon.RequireCloudPerm(r); e != nil {
+		writeError(w, http.StatusForbidden, e)
+		return false
+	}
+	return true
 }
 
 // serveLocal runs the daemon's own handler, qualifying its answer's ids.
@@ -649,7 +677,11 @@ func (rt *router) selectLease(w http.ResponseWriter, r *http.Request, obj, sel m
 	if !reserve && strings.EqualFold(rawString(sel["location"]), daemon.LocationCloud) {
 		// A cloud lease launches a device, once: it goes to the one hub
 		// the launch routing rule names, and that hub's answer, whatever
-		// it is, is the client's.
+		// it is, is the client's. A principal needs testDevices.cloud
+		// first: the entry refuses it without forwarding.
+		if !cloudAllowed(w, r) {
+			return
+		}
 		target, e := m.routeCloud(selHub, strings.ToLower(rawString(sel["provider"])))
 		if e != nil {
 			writeError(w, 0, e)

@@ -698,7 +698,7 @@ func (m *Mesh) acceptClusterLink(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DialTimeout)
 	defer cancel()
-	if err := l.writeFrame(m.hello()); err != nil {
+	if err := m.writeHello(l); err != nil {
 		l.close(websocket.StatusInternalError, "hello failed")
 		return
 	}
@@ -777,7 +777,7 @@ func (m *Mesh) dialCluster(cp ClusterPeer, bulk bool) (*Link, error) {
 		go l.readLoop()
 		return l, nil
 	}
-	if err := l.writeFrame(m.hello()); err != nil {
+	if err := m.writeHello(l); err != nil {
 		l.close(websocket.StatusInternalError, "hello failed")
 		return nil, err
 	}

@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
 	"github.com/urfave/cli/v2"
@@ -111,6 +113,11 @@ func startEngine(t *testing.T, mutate func(*Options), mode string) *engine {
 				return "booted-" + name, nil
 			},
 			ShutdownDevice: func(daemon.DeviceInfo) error { return nil },
+			// Cloud devices (devicefarm_test.go) are driven by a mock.
+			NewRemoteDriver: func(context.Context, string, map[string]any) (daemon.RemoteDriver, daemon.DriverInfo, error) {
+				return &daemontest.RemoteDriver{Driver: mock.New(mock.Config{Platform: "android"})},
+					daemon.DriverInfo{DriverName: "appium", Platform: "android", Kind: "cloud"}, nil
+			},
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
