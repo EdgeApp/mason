@@ -3,7 +3,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import { Changes, publishedSettings } from './changes.js'
 import { MasterDatabase } from './database.js'
-import { clusterArea, hostArea, hostProjection } from './hostSettings.js'
+import {
+  clusterArea,
+  hostArea,
+  hostProjection,
+  sshCertHoursOf,
+} from './hostSettings.js'
 import { localOperator, type Actor } from './roles.js'
 import { Settings } from './settings.js'
 
@@ -143,6 +148,52 @@ describe('The cluster setting', () => {
     assert.deepEqual(
       JSON.parse(String(changes.projection('setting', 'cluster')!.row.value)),
       { offlineGraceHours: 5 },
+    )
+  })
+
+  it('C5 sshCertHours: 24 to 720, stored only once a write names it, kept by a write that leaves it out', async () => {
+    const { settings, changes } = settingsOn()
+    // Nothing stored: no field, and its readers answer 24.
+    assert.equal(settings.value('cluster')!.sshCertHours, undefined)
+    assert.equal(sshCertHoursOf(settings.value('cluster')), 24)
+    assert.equal(sshCertHoursOf(undefined), 24)
+    // A grace-only write with nothing stored stores the grace alone.
+    await settings.set(admin, 'cluster', { offlineGraceHours: 72 })
+    assert.deepEqual(settings.value('cluster'), { offlineGraceHours: 72 })
+    for (const hours of [23, 721, 24.5, '48']) {
+      await assert.rejects(
+        settings.set(admin, 'cluster', {
+          offlineGraceHours: 72,
+          sshCertHours: hours,
+        }),
+        /cluster\.sshCertHours is a whole number of hours from 24 to 720/,
+      )
+    }
+    await settings.set(admin, 'cluster', {
+      offlineGraceHours: 72,
+      sshCertHours: 48,
+    })
+    assert.equal(sshCertHoursOf(settings.value('cluster')), 48)
+    // An older client's grace-only write keeps the stored hours.
+    await settings.set(admin, 'cluster', { offlineGraceHours: 10 })
+    assert.deepEqual(settings.value('cluster'), {
+      offlineGraceHours: 10,
+      sshCertHours: 48,
+    })
+    // The manager is refused, as for the grace.
+    await assert.rejects(
+      settings.set(manager, 'cluster', {
+        offlineGraceHours: 10,
+        sshCertHours: 24,
+      }),
+    )
+    // The host projection reads the grace alone.
+    await settings.set(localOperator, 'host', {
+      origin: 'https://h.example.test',
+    })
+    assert.deepEqual(
+      JSON.parse(String(changes.projection('setting', 'host')!.row.value)),
+      { origin: 'https://h.example.test', offlineGraceHours: 10 },
     )
   })
 })

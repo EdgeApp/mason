@@ -1106,3 +1106,51 @@ describe('Live streams over a link', () => {
     assert.equal(source.listeners.size, 0)
   })
 })
+
+describe('Live socket server beside another upgrade handler', () => {
+  it('leaves the paths others names to their own handler, still upgrades /live and still refuses the rest', async () => {
+    const server = createServer((_req, res) => res.end('page'))
+    const own: string[] = []
+    server.on('upgrade', (req: IncomingMessage, socket) => {
+      if (req.url !== '/api/v2/ssh/tm-aaaaaaaaaa') return
+      own.push(req.url)
+      socket.end('HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\n\r\n')
+    })
+    const live = serveLive(
+      server,
+      () => ({
+        open: (): { receive(): void; end(): void } => ({
+          receive: (): void => undefined,
+          end: (): void => undefined,
+        }),
+        valid: (): boolean => true,
+      }),
+      { others: (pathname) => pathname.startsWith('/api/v2/ssh/') },
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}`
+    const status = async (target: string): Promise<number> => {
+      const ws = new WebSocket(`${url}${target}`)
+      return await new Promise((resolve) => {
+        ws.once('open', () => {
+          ws.terminate()
+          resolve(101)
+        })
+        ws.once('unexpected-response', (_req, res) => {
+          resolve(res.statusCode ?? 0)
+          ws.terminate()
+        })
+        ws.once('error', () => resolve(0))
+      })
+    }
+    try {
+      assert.equal(await status('/live'), 101)
+      assert.equal(await status('/api/v2/ssh/tm-aaaaaaaaaa'), 418)
+      assert.deepEqual(own, ['/api/v2/ssh/tm-aaaaaaaaaa'])
+      assert.equal(await status('/link'), 404)
+    } finally {
+      live.close()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+})

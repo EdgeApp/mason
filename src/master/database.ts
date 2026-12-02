@@ -14,6 +14,7 @@ export const NOT_EDITS: readonly string[] = [
   'apple.resend',
   'apple.code',
   'testMachine.',
+  'ssh.session',
 ]
 
 const isEdit = (action: string): boolean =>

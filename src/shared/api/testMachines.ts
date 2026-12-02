@@ -278,3 +278,32 @@ export const asTestMachineSpend = asObject<TestMachineSpend>({
   ),
   total: asNumber,
 })
+
+/**
+ * `POST /api/v2/test-machines/:id/ssh-certificate`'s answer: an OpenSSH
+ * user certificate for the key sent (principal: the machine id), and the
+ * relay's host key to pin. Times are milliseconds since the epoch.
+ */
+export interface TestMachineSshCertificate {
+  /** `ssh-ed25519-cert-v01@openssh.com <base64> <key id>`. */
+  certificate: string
+  serial: number
+  validAfter: number
+  validBefore: number
+  /** The user to log in as: the machine id. */
+  user: string
+  /** The relay's host key, an OpenSSH public line. */
+  relayHostKey: string
+  /** Why the certificate may not outlive a restore: the CA is not backed up. */
+  warning?: string
+}
+
+export const asTestMachineSshCertificate = asObject<TestMachineSshCertificate>({
+  certificate: asString,
+  serial: asNumber,
+  validAfter: asNumber,
+  validBefore: asNumber,
+  user: asString,
+  relayHostKey: asString,
+  warning: asOptional(asString),
+})
