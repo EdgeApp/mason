@@ -72,6 +72,10 @@ export const policy = {
   'testMachines.lease': 'manager',
   /** Configure test machines. */
   'testMachines.manage': 'admin',
+  /** Make test Spaces, and list, read and delete one's own. */
+  'testStorage.use': 'manager',
+  /** List, read and delete every test Space. */
+  'testStorage.admin': 'admin',
 } as const satisfies Record<Permission, Role>
 
 export type Action = Permission
@@ -150,8 +154,8 @@ export function covers(actor: Actor, target: Target): boolean {
 /**
  * Refuses an action the actor may not take, and one outside a scoped key's
  * projects and branches; a scoped key cannot act on anything that is not
- * about a project. Cluster permissions (test devices and machines) are not
- * about a project, so scopes do not restrict them.
+ * about a project. Cluster permissions (test devices, machines and storage) are
+ * not about a project, so scopes do not restrict them.
  */
 export function allow(actor: Actor, action: Action, target?: Target): void {
   allowRole(actor, action)

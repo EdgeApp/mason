@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 37
+export const MASTER_SCHEMA = 38
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -839,6 +839,33 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // 37: a key may carry a permission list, and the offline grace moves
   // from the host setting to the cluster's.
   (db): void => migrateClusterSetting(db),
+  // 38: test Spaces, each with a key scoped to it; the key's id, never its
+  // secret. Deleted rows are kept for the month's spend and the record.
+  // `made` is 1 once the create found the name free and sent its PUT: only
+  // then may a teardown delete a bucket of that name.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS test_storage (
+      name TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      region TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      key_id TEXT,
+      owner TEXT NOT NULL,
+      owner_label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('creating','ready','deleting','deleted')),
+      error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      delete_reason TEXT CHECK(delete_reason IN ('deleted','expired','ownerGone','abandoned','missing','failedCreate')),
+      bytes INTEGER NOT NULL DEFAULT 0,
+      measured_at INTEGER,
+      made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`),
 ]
 
 /**
