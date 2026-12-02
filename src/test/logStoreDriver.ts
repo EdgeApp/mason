@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import { readFileSync, realpathSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { OpenSearchClient } from '../master/logs/openSearch/client.js'
 import {
@@ -14,6 +16,17 @@ import {
 } from '../master/logs/openSearch/openSearchStore.js'
 import { LogReadError, type Page } from '../master/logs/store.js'
 import type { OutboxRow, OutboxStream } from '../master/logs/types.js'
+import { QueueBound } from '../master/logs/queueBound.js'
+import { LogShipping, SWITCH_META } from '../master/logs/shipping.js'
+import type {
+  DeviceCommandRecord,
+  SshSessionRecord,
+} from '../shared/api/logs.js'
+import {
+  FakeLocalLogStore,
+  fakeLogHost,
+  openFakeLogs,
+} from './fakeLocalLogStore.js'
 
 // The log store's end-to-end driver: writes, reads and prunes against a real
 // OpenSearch (or the fake) through the store Mason uses. Usage: `usage` below.
@@ -37,7 +50,18 @@ read    device-commands | ssh-sessions | system, one page or more
         [--since <ISO|30m|2h|7d>] [--until <…>] [--before <cursor>]
         [--limit <n>] (100)  [--pages <n>] (1)  [--all]  [--show]
 prune   deletes the daily indices past the retention
-        [--now <ISO|+31d>]`
+        [--now <ISO|+31d>]
+
+seed-local  fills a fake local store (P7's tables) with records over days
+        --db <logs.sqlite>  [--records <n>] (50000)  [--sessions <n>] (200)
+        [--days <n>] (32)  [--run <tag>]
+switch  switches a fake local store to OpenSearch, or back, through
+        LogShipping; a second run resumes a switch a kill stopped
+        --db <logs.sqlite>  --to opensearch|local  (and the connection)
+        [--tail-mb <n>] (4)  [--page-size <n>] (1000)
+bound   the master queue's bound: fills a fake outbox to it, then shows
+        what is dropped, refused and held, and that a drain accepts again
+        [--db <logs.sqlite>]  [--queue-mb <n>] (1)`
 
 const DAY_MS = 86_400_000
 
@@ -520,6 +544,271 @@ async function prune(
   }
 }
 
+/** `seed-local`: records and sessions spread over days in a fake local store. */
+async function seedLocal(
+  options: Options,
+  out: (line: string) => void,
+): Promise<number> {
+  const file = required(options, 'db')
+  const records = count(options, 'records', 50_000)
+  const sessionCount = count(options, 'sessions', 200)
+  const days = Math.max(1, count(options, 'days', 32))
+  const run = text(options, 'run') ?? randomBytes(3).toString('hex')
+  const now = Date.now()
+  const made = generate(run, now, {
+    records,
+    days,
+    sessions: 0,
+    system: 0,
+    nodes: 2,
+    pagedDevice: 0,
+    malformed: 0,
+  })
+  const commands = made.commands.map(
+    (row) => JSON.parse(row.data) as DeviceCommandRecord,
+  )
+  // Sessions over the same days as the records, each closed.
+  const today = Math.floor(now / DAY_MS) * DAY_MS
+  const span = Math.max(1, now - today)
+  const sessions: SshSessionRecord[] = []
+  for (let k = 0; k < sessionCount; k++) {
+    const start =
+      today - (k % days) * DAY_MS + Math.floor(((k * 0.414213562) % 1) * span)
+    sessions.push({
+      id: `${run}:ssh:${k}`,
+      node: 'm',
+      principal: `key:k${k % 5}`,
+      machine: `machine-${k % 4}`,
+      transport: (['websocket', 'host', 'stage', 'local'] as const)[k % 4]!,
+      address: '127.0.0.1',
+      start: new Date(start).toISOString(),
+      end: new Date(start + 60_000).toISOString(),
+      endReason: 'client',
+      bytesIn: 1000 + k,
+      bytesOut: 2000 + k,
+      forwards: [],
+    })
+  }
+  const db = openFakeLogs(file)
+  try {
+    const local = new FakeLocalLogStore(db)
+    local.insert(commands, sessions)
+    const since = now - 30 * DAY_MS
+    const recent =
+      commands.filter((r) => Date.parse(r.at) >= since).length +
+      sessions.filter((r) => Date.parse(r.start) >= since).length
+    const status = await local.status()
+    out(
+      `seeded ${commands.length} device commands and ${sessions.length} ssh sessions over ${days} days into ${file}`,
+    )
+    out(
+      `local store: device commands ${status.counts.deviceCommands}, ssh sessions ${status.counts.sshSessions}, oldest ${status.oldest ?? 'none'}; within the last 30 days: ${recent}`,
+    )
+    return 0
+  } finally {
+    db.close()
+  }
+}
+
+/** The `logShipping` value a `switch` run connects with. */
+function shippingValue(options: Options): Record<string, unknown> {
+  const caFile = text(options, 'ca')
+  return {
+    store: 'opensearch',
+    url: required(options, 'url'),
+    username: required(options, 'user'),
+    password: readFileSync(required(options, 'password-file'), 'utf8').replace(
+      /\r?\n$/,
+      '',
+    ),
+    ...(caFile == null ? {} : { caCertificate: readFileSync(caFile, 'utf8') }),
+    indexPrefix: required(options, 'prefix'),
+    retentionDays: count(options, 'retention-days', 30),
+    tailMb: count(options, 'tail-mb', 4),
+    queueMb: 1024,
+  }
+}
+
+/** `switch`: LogShipping over a fake host on the given database. */
+async function switchStore(
+  options: Options,
+  out: (line: string) => void,
+): Promise<number> {
+  const file = required(options, 'db')
+  const to = required(options, 'to')
+  if (to !== 'opensearch' && to !== 'local')
+    throw new UsageError('--to is opensearch or local')
+  let value = shippingValue(options)
+  const db = openFakeLogs(file)
+  const local = new FakeLocalLogStore(db)
+  const host = fakeLogHost(local, db)
+  const saved = host.meta.get(SWITCH_META)
+  if (saved != null) {
+    const record = JSON.parse(saved) as {
+      phase: string
+      copied: number
+      total: number
+      cursor?: { stream: string }
+    }
+    out(
+      `saved switch: phase ${record.phase}, copied ${record.copied}/${record.total}${record.cursor == null ? '' : `, cursor in ${record.cursor.stream}`}`,
+    )
+  } else out('saved switch: none')
+  const shipping = new LogShipping({
+    host,
+    setting: (): Record<string, unknown> => value,
+    audit: (_actor, action, target): void => {
+      out(`audit ${action} ${target}`)
+    },
+    testEndpoints: options.get('allow-http') === true,
+    log: out,
+    pageSize: Math.max(1, count(options, 'page-size', 1000)),
+    onSwitch: (status): void => {
+      out(
+        `phase ${status.phase} copied ${status.copied}/${status.total} store ${host.current().kind} systemSource ${host.systemSource().kind} drain ${host.held() ? 'held' : 'running'}${status.error == null ? '' : ` error ${status.error}`}`,
+      )
+    },
+  })
+  try {
+    await shipping.start()
+    await shipping.idle()
+    if (to === 'local') {
+      value = { ...value, store: 'local' }
+      await shipping.apply(value)
+      await shipping.idle()
+    }
+    for (const event of host.events) out(`host ${event}`)
+    const status = await local.status()
+    out(
+      `local store: device commands ${status.counts.deviceCommands}, ssh sessions ${status.counts.sshSessions}`,
+    )
+    out(
+      `in use: store ${host.current().kind}, systemSource ${host.systemSource().kind}, flags ${JSON.stringify(host.flags() ?? null)}`,
+    )
+    const { client, prefix } = connect(options)
+    try {
+      await client.refresh(streamPatterns(prefix))
+      const commands = await client.count([
+        streamPattern(prefix, 'device-commands'),
+      ])
+      const sessions = await client.count([streamPattern(prefix, 'ssh')])
+      out(
+        `opensearch ${prefix}: device commands ${commands}, ssh sessions ${sessions}`,
+      )
+    } finally {
+      await client.close()
+    }
+    const record = shipping.status().switch
+    out(
+      `switch: ${record == null ? 'none' : `phase ${record.phase} copied ${record.copied}/${record.total}`}`,
+    )
+    return record == null || record.phase === 'done' ? 0 : 3
+  } finally {
+    await shipping.stop()
+    await host.close()
+    db.close()
+  }
+}
+
+/** `bound`: the master queue at its bound, then drained. */
+async function bound(
+  options: Options,
+  out: (line: string) => void,
+): Promise<number> {
+  const queueMb = Math.max(1, count(options, 'queue-mb', 1))
+  const file =
+    text(options, 'db') ??
+    path.join(mkdtempSync(path.join(tmpdir(), 'mason-bound-')), 'logs.sqlite')
+  const db = openFakeLogs(file)
+  const local = new FakeLocalLogStore(db)
+  const host = fakeLogHost(local, db)
+  const queue = new QueueBound({
+    queue: (): { rows: number; bytes: number } => host.queue(),
+    queueMb: (): number => queueMb,
+  })
+  const now = Date.now()
+  const made = generate('bound', now, {
+    records: 2000,
+    days: 1,
+    sessions: 0,
+    system: 0,
+    nodes: 2,
+    pagedDevice: 0,
+    malformed: 0,
+  })
+  let n = 0
+  const record = (origin: string): Omit<OutboxRow, 'seq'> => {
+    const base = made.commands[n++ % made.commands.length]!
+    const id = `${origin}-${n}`
+    return {
+      stream: 'device_command',
+      id,
+      at: base.at,
+      data: JSON.stringify({ ...JSON.parse(base.data), id }),
+    }
+  }
+  const system = (i: number): Omit<OutboxRow, 'seq'> => {
+    const id = `w1:masond:bound:${i}`
+    return {
+      stream: 'system',
+      id,
+      at: now,
+      data: JSON.stringify({
+        id,
+        at: new Date(now).toISOString(),
+        node: 'w1',
+        role: 'worker',
+        source: 'masond',
+        text: `line ${i} `.padEnd(400, '.'),
+      }),
+    }
+  }
+  try {
+    // The drain is held: the queue grows to its bound.
+    let accepted = 0
+    for (let i = 0; queue.decide('device_command', 'node') === 'accept'; i++) {
+      accepted += host.enqueue([record('node')])
+      if (i > 1_000_000) throw new Error('the queue never reached its bound')
+    }
+    const filled = host.queue()
+    out(
+      `queue at its bound: ${accepted} node records accepted, ${filled.rows} rows, ${filled.bytes} bytes of ${queue.boundBytes()} (${queueMb} MB)`,
+    )
+    let dropped = 0
+    for (let i = 0; i < 50; i++)
+      if (queue.decide('system', i % 2 === 0 ? 'node' : 'master') === 'drop')
+        dropped++
+    out(
+      `system lines dropped: ${dropped} of 50 (from nodes and the master), droppedSystem ${queue.droppedSystem}`,
+    )
+    out(`a node's record: ${queue.decide('device_command', 'node')}`)
+    out(`the master's own record: ${queue.decide('ssh_session', 'master')}`)
+    out(`notice: ${queue.notice() ?? 'none'}`)
+    const unchanged = host.queue()
+    out(
+      `queue unchanged: ${unchanged.rows === filled.rows && unchanged.bytes === filled.bytes}`,
+    )
+    host.resume()
+    while (host.queue().rows > 0) await host.drainOnce()
+    const drained = host.queue()
+    out(
+      `after a drain: ${drained.rows} rows, ${drained.bytes} bytes; local store ${(await local.status()).counts.deviceCommands} device commands`,
+    )
+    const after = [
+      `system ${queue.decide('system', 'node')}`,
+      `node record ${queue.decide('device_command', 'node')}`,
+      `master record ${queue.decide('device_command', 'master')}`,
+    ]
+    out(`accepted again: ${after.join(', ')}`)
+    host.enqueue([system(1), record('node'), record('master')])
+    out(`notice: ${queue.notice() ?? 'none'}`)
+    return 0
+  } finally {
+    await host.close()
+    db.close()
+  }
+}
+
 /** Runs the driver; returns the exit code. */
 export async function runDriver(
   argv: string[],
@@ -531,6 +820,9 @@ export async function runDriver(
     if (command === 'store') return await store(options, out)
     if (command === 'read') return await read(args[0], options, out)
     if (command === 'prune') return await prune(options, out)
+    if (command === 'seed-local') return await seedLocal(options, out)
+    if (command === 'switch') return await switchStore(options, out)
+    if (command === 'bound') return await bound(options, out)
     throw new UsageError(`Unknown subcommand ${command}`)
   } catch (error) {
     if (error instanceof UsageError) {
