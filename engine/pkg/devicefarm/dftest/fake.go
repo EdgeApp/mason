@@ -23,8 +23,10 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,7 +87,10 @@ type Request struct {
 	Method string
 	Path   string // URL path without the query
 	Body   []byte // the JSON body; nil for upload PUTs
-	At     time.Time
+	// KeyID is the access key id the request was signed with ("" for an
+	// unsigned request: uploads and Appium).
+	KeyID string
+	At    time.Time
 }
 
 // Session is a remote access session as the fake holds it.
@@ -183,6 +188,12 @@ type Fake struct {
 	// failMade, when set, is the error the next CreateRemoteAccessSession
 	// answers after it has made its session (FailCreateAfterMaking).
 	failMade *madeErr
+	// requireKey, when set, is the only access key id the fake accepts
+	// (RequireAccessKey); keys lists every key id seen, in order of first
+	// use; logf, when set, is told of every operation (SetLog).
+	requireKey string
+	keys       []string
+	logf       func(Request)
 }
 
 // madeErr is an error reply with its HTTP status.
@@ -201,7 +212,23 @@ func New(t TB) *Fake {
 
 // NewServer starts a fake; Close stops it.
 func NewServer() *Fake {
-	f := &Fake{
+	f := newFake()
+	f.srv = httptest.NewServer(f.mux())
+	return f
+}
+
+// NewServerOn starts a fake on ln (dffake's --listen); Close stops it.
+func NewServerOn(ln net.Listener) *Fake {
+	f := newFake()
+	f.srv = httptest.NewUnstartedServer(f.mux())
+	_ = f.srv.Listener.Close()
+	f.srv.Listener = ln
+	f.srv.Start()
+	return f
+}
+
+func newFake() *Fake {
+	return &Fake{
 		devices:    SeedDevices(),
 		fail:       map[string]apiErr{},
 		holdDevice: map[string]string{},
@@ -209,12 +236,14 @@ func NewServer() *Fake {
 		trialTotal: 1000,
 		trialLeft:  1000,
 	}
+}
+
+func (f *Fake) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/remote-endpoint/", f.serveAppium)
 	mux.HandleFunc("/upload/", f.serveUpload)
 	mux.HandleFunc("/", f.serveAWS)
-	f.srv = httptest.NewServer(mux)
-	return f
+	return mux
 }
 
 // Close releases any held reply and stops the server.
@@ -233,6 +262,31 @@ func (f *Fake) Close() {
 func (f *Fake) URL() string { return f.srv.URL }
 
 // --- scripting ---
+
+// RequireAccessKey makes the fake accept only requests signed with access
+// key id: any other key id gets UnrecognizedClientException, as AWS answers
+// an unknown key. "" accepts every key again.
+func (f *Fake) RequireAccessKey(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requireKey = id
+}
+
+// AccessKeys lists the access key ids the fake's requests were signed with,
+// each once, in the order first seen.
+func (f *Fake) AccessKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.keys...)
+}
+
+// SetLog has the fake call logf with every Device Farm operation it serves,
+// after it is recorded (dffake prints them).
+func (f *Fake) SetLog(logf func(Request)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logf = logf
+}
 
 // SetPageSize sets how many items each List page holds (default 3).
 func (f *Fake) SetPageSize(n int) {
@@ -560,9 +614,21 @@ func (f *Fake) serveAWS(w http.ResponseWriter, r *http.Request) {
 	}()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reqs = append(f.reqs, Request{Op: op, Method: r.Method, Path: r.URL.Path, Body: body, At: time.Now()})
+	key := keyIDOf(r.Header.Get("Authorization"))
+	req := Request{Op: op, Method: r.Method, Path: r.URL.Path, Body: body, KeyID: key, At: time.Now()}
+	f.reqs = append(f.reqs, req)
+	if key != "" && !slices.Contains(f.keys, key) {
+		f.keys = append(f.keys, key)
+	}
+	if f.logf != nil {
+		f.logf(req)
+	}
 	if r.Method != http.MethodPost || op == "" {
 		writeErr(w, "UnknownOperationException", "not a Device Farm operation")
+		return
+	}
+	if f.requireKey != "" && key != f.requireKey {
+		writeErr(w, "UnrecognizedClientException", "The security token included in the request is invalid.")
 		return
 	}
 	if e, ok := f.fail[op]; ok {
@@ -1234,6 +1300,17 @@ func (h *heldReply) send(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(h.rec.Code)
 	_, _ = w.Write(h.rec.Body.Bytes())
+}
+
+// keyIDOf reads the access key id from a SigV4 Authorization header
+// ("AWS4-HMAC-SHA256 Credential=<key id>/<date>/…"); "" when there is none.
+func keyIDOf(auth string) string {
+	_, cred, ok := strings.Cut(auth, "Credential=")
+	if !ok {
+		return ""
+	}
+	id, _, _ := strings.Cut(cred, "/")
+	return id
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

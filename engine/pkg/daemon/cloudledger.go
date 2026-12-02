@@ -27,9 +27,16 @@ type CloudEntry struct {
 	// ID is the device id the daemon gave it.
 	ID       string `json:"id"`
 	Provider string `json:"provider"`
+	// Account is the account whose credentials launched the session
+	// (CloudConfig.Account); entries written before it was recorded, and
+	// a daemon's with none, have none.
+	Account string `json:"account,omitempty"`
 	// ProviderRef is the provider's session reference (a Device Farm ARN).
 	ProviderRef string `json:"providerRef"`
 	StartedAt   string `json:"startedAt"`
+	// Platform is the launch's platform (android, ios); entries written
+	// before it was recorded have none.
+	Platform string `json:"platform,omitempty"`
 }
 
 // ledgerLockWait is how long a ledger write waits for another holder.

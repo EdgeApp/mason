@@ -192,8 +192,8 @@ A cloud device costs money while it runs, so the daemon releases it:
   minutes.
 
 Every release reports the device minutes the session used
-(`device.released` events, the stop and delete answers, `release`, `device
-stop --orphans`). Device Farm settles its billed figure only once a session
+(`device.released` events, `session.abandoned` for a session a launch gave
+up, the stop and delete answers, `release`, `device stop --orphans`). Device Farm settles its billed figure only once a session
 has completed, and it bills the cleanup after the release too, which for
 an iPhone can be ten minutes or more. Until then the minutes are counted
 from the session's creation to the release, rounded down to a tenth, and

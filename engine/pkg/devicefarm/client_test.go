@@ -126,3 +126,56 @@ func TestNewCredentialPrecedence(t *testing.T) {
 		})
 	}
 }
+
+// Static credentials are the only ones a client uses: a key in the
+// environment and one in the shared credentials file are not read.
+func TestNewStaticCredentials(t *testing.T) {
+	pinAWS(t)
+	f := dftest.New(t)
+	f.RequireAccessKey("AKIASTATICSTATICSTAT")
+	if err := os.WriteFile(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), []byte("[default]\naws_access_key_id = FILEKEYID\naws_secret_access_key = FILESECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "ENVKEYID")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "ENVSECRET")
+	t.Setenv("AWS_REGION", "eu-west-1")
+	static := &StaticCredentials{AccessKeyID: "AKIASTATICSTATICSTAT", SecretAccessKey: "staticSecret0000000000000000000000000000", SessionToken: "staticToken"}
+	c, err := New(context.Background(), Options{Endpoint: f.URL(), Static: static})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.api.Options().Region != Region || c.project != DefaultProject {
+		t.Fatalf("region %q project %q", c.api.Options().Region, c.project)
+	}
+	if _, err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if keys := f.AccessKeys(); len(keys) != 1 || keys[0] != static.AccessKeyID {
+		t.Fatalf("signed with %v", keys)
+	}
+	// The redactor knows the static key id, secret and token.
+	msg := c.Redactor().Redact("id " + static.AccessKeyID + " secret " + static.SecretAccessKey + " token " + static.SessionToken)
+	for _, s := range []string{static.AccessKeyID, static.SecretAccessKey, static.SessionToken} {
+		if strings.Contains(msg, s) {
+			t.Fatalf("not redacted: %q", msg)
+		}
+	}
+	// The endpoint comes from the environment when the option has none.
+	t.Setenv(EnvEndpoint, f.URL())
+	if c, err = New(context.Background(), Options{Static: static, Project: "p"}); err != nil || c.project != "p" {
+		t.Fatalf("from the environment's endpoint: %v", err)
+	}
+	if _, err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// An empty or half-empty static key is no credentials, and calls nothing.
+	before := len(f.Requests())
+	for _, st := range []*StaticCredentials{{}, {AccessKeyID: "AKIASTATICSTATICSTAT"}, {SecretAccessKey: "x"}} {
+		if _, err := New(context.Background(), Options{Endpoint: f.URL(), Static: st}); !errors.Is(err, ErrNoCredentials) {
+			t.Fatalf("%+v: err = %v", st, err)
+		}
+	}
+	if len(f.Requests()) != before {
+		t.Fatal("a client without credentials called the API")
+	}
+}

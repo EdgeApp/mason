@@ -505,11 +505,11 @@ func TestRemote_LaunchFailures(t *testing.T) {
 	}
 	// No remote driver configured.
 	e.s.deps.NewRemoteDriver = nil
-	if _, err := e.s.launchCloud(ctx, cloudprov.CloudSpec{Provider: "devicefarm", Platform: "android"}); err == nil || err.Code != CodeInternal {
+	if _, err := e.s.launchCloud(ctx, cloudprov.CloudSpec{Provider: "devicefarm", Platform: "android"}, ""); err == nil || err.Code != CodeInternal {
 		t.Fatalf("no driver factory: %v", err)
 	}
 	// An unknown provider.
-	if _, err := e.s.launchCloud(ctx, cloudprov.CloudSpec{Provider: "nope", Platform: "android"}); err == nil || err.Code != CodeUsage {
+	if _, err := e.s.launchCloud(ctx, cloudprov.CloudSpec{Provider: "nope", Platform: "android"}, ""); err == nil || err.Code != CodeUsage {
 		t.Fatalf("unknown provider: %v", err)
 	}
 }

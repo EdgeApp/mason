@@ -28,7 +28,7 @@ func TestNewRemoteAppiumDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 	alloc, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "ios", Name: "Apple iPhone 15"},
-		cloudprov.AllocateHooks{DeviceID: "df-00000001", Created: func(string) error { return nil }, Abandoned: func(string) {}})
+		cloudprov.AllocateHooks{DeviceID: "df-00000001", Created: func(string) error { return nil }, Abandoned: func(string, *cloudprov.DeviceMinutes) {}})
 	if err != nil {
 		t.Fatal(err)
 	}
