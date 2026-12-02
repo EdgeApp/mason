@@ -546,6 +546,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-runchip__branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .m-runchip__num { color: var(--m-text-tertiary); flex: none; }
 .m-runchips { display: flex; flex-wrap: wrap; gap: var(--m-space-3); }
+.m-runchips--stack { flex-direction: column; flex-wrap: nowrap; align-items: flex-start; }
 
 /* Build line: branch + build number + age. */
 .m-buildline { display: flex; align-items: baseline; gap: var(--m-space-3); font-size: 0.8125rem; min-width: 0; }
@@ -710,7 +711,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 /* App ID row (dashboard): glyph | identity | build chips; chips drop below on narrow content. */
 .m-approw { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 26rem); gap: var(--m-space-3) var(--m-space-4); align-items: start; padding: var(--m-space-4) var(--m-space-6); border-top: 1px solid var(--m-border-subtle); }
 .m-approw .m-runchips { justify-content: flex-end; }
-@container main (max-width: 55.99rem) { .m-approw { grid-template-columns: auto minmax(0, 1fr); } .m-approw .m-runchips { grid-column: 1 / -1; justify-content: flex-start; } }
+.m-approw .m-runchips--stack { align-items: flex-end; }
+@container main (max-width: 55.99rem) { .m-approw { grid-template-columns: auto minmax(0, 1fr); } .m-approw .m-runchips { grid-column: 1 / -1; justify-content: flex-start; } .m-approw .m-runchips--stack { align-items: flex-start; } }
 @container main (max-width: 37.49rem) { .m-approw { padding: var(--m-space-4) var(--m-space-5); } }
 
 /* =====================================================================

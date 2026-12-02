@@ -16,7 +16,7 @@ import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import { quietMac } from '../../test/fakeMac.js'
 import { ProviderError } from './digitalocean.js'
-import { refusalBackoff } from './pools.js'
+import { providerLabel, refusalBackoff } from './pools.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -325,6 +325,21 @@ export async function work(ctx: Stage) {
     )
     const machine = machines()[0]
     assert.equal(machine.state, 'ready')
+    // A run names the droplet by its provider too; a node of no pool keeps its name.
+    const registry = c.master.master!.registry
+    assert.equal(
+      c.master.master!.nodeLabel(machine.fingerprint),
+      `DO: ${registry.get(machine.fingerprint)!.name}`,
+    )
+    const other = registry
+      .list()
+      .find((node) => node.fingerprint !== machine.fingerprint)
+    if (other != null)
+      assert.equal(c.master.master!.nodeLabel(other.fingerprint), other.name)
+    assert.equal(c.master.master!.nodeLabel('mldsa65:none'), undefined)
+    assert.equal(providerLabel('i-0abc', 'aws'), 'AWS: i-0abc')
+    assert.equal(providerLabel('box', 'elsewhere'), 'box')
+    assert.equal(providerLabel('box'), 'box')
     const stored = c.master
       .master!.database.db.prepare(
         'SELECT certificate_hash FROM nodes WHERE fingerprint=?',

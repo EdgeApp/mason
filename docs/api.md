@@ -1833,8 +1833,10 @@ app IDs, success rate over the last finished runs, finished runs, storage
 bytes), counts per platform, the filter, each project's card (repository,
 webhook, latest commit, latest runs, and each app ID's latest build per
 branch, push branches first, with how many branches have one), the queue,
-the latest builds and, on the master only, `nodes`: its workers, each
-`idle`, `busy` or `offline`.
+the latest builds, each with the `run` that published it while that run is
+kept, and, on the master only, `nodes`: its workers, each `idle`, `busy` or
+`offline`, a busy one with the `run` it is working on. A cloud machine's
+name carries its provider: `NoMac: <session>` or `DO: <droplet>`.
 
 **`GET /api/v2/queue`** answers the queue panel's entries, as the `/live`
 `queue` event carries them.
@@ -1910,7 +1912,8 @@ export const detail: ArtifactRunDetail = {
 
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
 times, commit, description, reason, project), its stages (each with the
-node it ran on, by name) and saved artifacts (each with the `url` it
+node it ran on, by name; a cloud machine's as `NoMac: <session>` or
+`DO: <droplet>`) and saved artifacts (each with the `url` it
 downloads from: the host's origin), and the parts `include` names,
 comma-separated:
 

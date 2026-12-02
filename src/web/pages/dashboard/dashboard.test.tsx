@@ -85,6 +85,29 @@ const website = (): DashboardData['projects'][number] => ({
   apps: [],
 })
 
+/** Tools: no app IDs, so its card shows its latest runs: five of them. */
+const tools = (): DashboardData['projects'][number] => ({
+  id: 3,
+  slug: 'tools',
+  name: 'Tools',
+  defaultBranch: 'main',
+  webhook: true,
+  runs: [
+    ['run-282', 'paul/offline', 282, 'running'],
+    ['run-281', 'develop', 281, 'succeeded'],
+    ['run-280', 'main', 280, 'failed'],
+    ['run-279', 'main', 279, 'succeeded'],
+    ['run-278', 'main', 278, 'succeeded'],
+  ].map(([id, branch, number, status]) => ({
+    id: id as string,
+    branch: branch as string,
+    number: number as number,
+    status: status as string,
+    workflow: 'build',
+  })),
+  apps: [],
+})
+
 const queued: QueueEntry[] = [
   {
     job: 'run-182',
@@ -120,7 +143,7 @@ function answer(fields: Partial<DashboardData> = {}): DashboardData {
     },
     counts: { all: 2, ios: 1, android: 1, macos: 1, windows: 0, tvos: 0 },
     filter: {},
-    projects: [fixture(), website()],
+    projects: [fixture(), website(), tools()],
     queue: queued,
     builds: [
       {
@@ -132,11 +155,27 @@ function answer(fields: Partial<DashboardData> = {}): DashboardData {
         branch: 'master',
         at: NOW - DAY,
         size: 84_100_000,
+        run: 'build-run-3',
+      },
+      {
+        id: 6,
+        app: 'Alpha',
+        platform: 'android',
+        buildNumber: '26110700',
+        version: '4.18.1',
+        branch: 'old',
+        at: NOW - 9 * DAY,
+        size: 52_000_000,
       },
     ],
     nodes: [
       { name: 'bern', status: 'idle', detail: 'macos-arm64 · 2 slots' },
-      { name: 'mason-android-1', status: 'busy', detail: 'linux-x64' },
+      {
+        name: 'NoMac: 7f3a9c',
+        status: 'busy',
+        detail: 'macos-arm64',
+        run: 'run-182',
+      },
     ],
     ...fields,
   }
@@ -455,7 +494,7 @@ describe('Projects & apps', () => {
     assert.equal(filterApps(fixture(), 'zzz'), undefined)
   })
 
-  it('draws a project’s card: its link, default branch, repository, webhook, latest commit, runs and app IDs with build chips and +N more', async () => {
+  it('draws a project’s card: its link, default branch, repository, webhook, latest commit and app IDs with three stacked build chips and +N more', async () => {
     dashboardFor()
     await loaded()
     const fixtureCard = card('Fixture')
@@ -477,14 +516,12 @@ describe('Projects & apps', () => {
         .getAttribute('href'),
       '/projects/fixture/runs',
     )
-    const run = within(fixtureCard).getByRole('link', {
-      name: 'paul/offline, Run 182, Running',
-    })
-    assert.equal(run.getAttribute('href'), '/runs/run-182')
-    assert(run.classList.contains('m-runchip--running'))
-    within(fixtureCard).getByRole('link', {
-      name: 'develop, Run 181, Succeeded',
-    })
+    // A project with app IDs shows its runs in their rows, not as runs.
+    assert.equal(within(fixtureCard).queryByText('Latest runs'), null)
+    assert.equal(
+      within(fixtureCard).queryByRole('link', { name: /, Run 18[12],/ }),
+      null,
+    )
     // App IDs: the count, each one's link, name and platforms.
     assert.match(
       fixtureCard.querySelector('.m-card__section')!.textContent!,
@@ -506,17 +543,20 @@ describe('Projects & apps', () => {
       ),
       ['iOS', 'Android'],
     )
-    // Six builds, then +N more for the branches beyond them.
-    const builds = alpha.querySelectorAll('a.m-runchip:not(.m-runchip--more)')
-    assert.equal(builds.length, 6)
+    // Three builds stacked, then +N more beneath for the branches beyond them.
+    const stack = alpha.querySelector('.m-runchips')!
+    assert(stack.classList.contains('m-runchips--stack'))
+    const builds = stack.querySelectorAll('a.m-runchip:not(.m-runchip--more)')
+    assert.equal(builds.length, 3)
     const master = within(alpha).getByRole('link', {
       name: 'master, build 26110800, Running, 1d',
     })
     assert.equal(master.getAttribute('href'), '/runs/build-run-0')
     const more = within(alpha).getByRole('link', {
-      name: '3 more branches of com.example.alpha',
+      name: '6 more branches of com.example.alpha',
     })
-    assert.equal(more.textContent, '+3 more')
+    assert.equal(more.textContent, '+6 more')
+    assert.equal(stack.lastElementChild, more)
     assert.equal(
       more.getAttribute('href'),
       '/projects/fixture/apps/com.example.alpha',
@@ -525,6 +565,43 @@ describe('Projects & apps', () => {
       .getByRole('link', { name: 'com.example.beta' })
       .closest('li')!
     within(beta).getByText('No builds yet')
+  })
+
+  it('shows a project with no app IDs its latest runs at the bottom: three stacked and +N more', async () => {
+    dashboardFor()
+    await loaded()
+    const toolsCard = card('Tools')
+    assert.equal(toolsCard.querySelector('.m-card__section'), null)
+    assert.equal(within(toolsCard).queryByText(/App IDs/), null)
+    within(toolsCard).getByText('Latest runs')
+    assert.equal(
+      within(toolsCard)
+        .getByRole('link', { name: 'Runs and builds' })
+        .getAttribute('href'),
+      '/projects/tools/runs',
+    )
+    const stack = toolsCard.querySelector('.m-runchips')!
+    assert(stack.classList.contains('m-runchips--stack'))
+    assert.equal(toolsCard.lastElementChild!.contains(stack), true)
+    const runs = [
+      ...stack.querySelectorAll('a.m-runchip:not(.m-runchip--more)'),
+    ]
+    assert.deepEqual(
+      runs.map((chip) => chip.getAttribute('aria-label')),
+      [
+        'paul/offline, Run 282, Running',
+        'develop, Run 281, Succeeded',
+        'main, Run 280, Failed',
+      ],
+    )
+    assert.equal(runs[0]!.getAttribute('href'), '/runs/run-282')
+    assert(runs[0]!.classList.contains('m-runchip--running'))
+    const more = within(toolsCard).getByRole('link', {
+      name: '2 more runs of Tools',
+    })
+    assert.equal(more.textContent, '+2 more')
+    assert.equal(more.getAttribute('href'), '/projects/tools/runs')
+    assert.equal(stack.lastElementChild, more)
   })
 
   it('says what an empty project, a build without its run and an empty dashboard have', async () => {
@@ -549,7 +626,7 @@ describe('Projects & apps', () => {
     const empty = card('Website')
     within(empty).getByText('Webhook not set up')
     within(empty).getByText('No runs yet.')
-    within(empty).getByText('No app IDs.')
+    assert.equal(within(empty).queryByText(/App IDs/), null)
     assert.equal(empty.querySelector('.m-commit'), null)
     within(card('Fixture')).getByText('No description')
     // A build whose run is gone is a plain chip.
@@ -567,7 +644,7 @@ describe('Projects & apps', () => {
     )
   })
 
-  it('lists the queue with progress, the master’s workers and the latest builds in the aside', async () => {
+  it('lists the queue with progress, the master’s workers and the latest builds in the aside, each opening its run', async () => {
     dashboardFor()
     await loaded()
     const queue = panel('Queue')
@@ -580,10 +657,29 @@ describe('Projects & apps', () => {
     assert.equal(bar.getAttribute('aria-valuenow'), '64')
     within(queue).getByText('Queued')
     assert.equal(within(queue).getAllByRole('progressbar').length, 1)
+    // Each queued stage, anywhere in its row, opens its run.
+    const rows = queue.querySelectorAll('li')
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      const link = row.firstElementChild!
+      assert.equal(link.tagName, 'A')
+      assert.equal(link.getAttribute('href'), '/runs/run-182')
+      assert(link.contains(row.querySelector('.m-queue__name')))
+    }
+    assert(rows[0]!.firstElementChild!.contains(bar))
     const workers = panel('Worker nodes')
     within(workers).getByText('bern')
     within(workers).getByText('Idle')
     within(workers).getByText('Busy')
+    // A busy node opens the run it is on; an idle one opens nothing.
+    assert.equal(
+      within(workers)
+        .getByText('NoMac: 7f3a9c')
+        .closest('a')!
+        .getAttribute('href'),
+      '/runs/run-182',
+    )
+    assert.equal(within(workers).getByText('bern').closest('a'), null)
     assert.equal(
       within(workers).getByRole('link', { name: 'Nodes' }).getAttribute('href'),
       '/nodes',
@@ -591,6 +687,20 @@ describe('Projects & apps', () => {
     const builds = panel('Recent builds')
     assert.match(builds.textContent!, /Alpha 4\.18\.2 \(26110803\)/)
     assert.match(builds.textContent!, /84\.1 MB/)
+    // A build opens the run that published it; one whose run is gone, nothing.
+    assert.equal(
+      within(builds)
+        .getByText(/Alpha 4\.18\.2/)
+        .closest('a')!
+        .getAttribute('href'),
+      '/runs/build-run-3',
+    )
+    assert.equal(
+      within(builds)
+        .getByText(/Alpha 4\.18\.1/)
+        .closest('a'),
+      null,
+    )
   })
 
   it('updates the queue, inserts a new run’s chip and announces it from /live, then reads the dashboard again', async () => {
@@ -616,10 +726,10 @@ describe('Projects & apps', () => {
     assert.equal(dashboardReads(app).length, before)
     const next: QueueEntry[] = [
       {
-        job: 'run-183',
-        project: 'fixture',
+        job: 'run-283',
+        project: 'tools',
         workflow: 'build',
-        number: 183,
+        number: 283,
         branch: 'develop',
         stage: 'checkout',
         status: 'queued',
@@ -633,16 +743,20 @@ describe('Projects & apps', () => {
         data: next,
       }),
     )
-    within(panel('Queue')).getByText('fixture · checkout')
+    within(panel('Queue')).getByText('tools · checkout')
     within(panel('Queue')).getByText('0 running')
     screen.getByText('0 running, 1 queued')
-    // Run 183 takes develop's place at the front of Fixture's runs.
-    const chips = card('Fixture').querySelectorAll(
-      '.m-card__body .m-runchips a',
+    // Run 283 takes develop's place at the front of Tools' runs.
+    const chips = card('Tools').querySelectorAll(
+      '.m-runchips a.m-runchip:not(.m-runchip--more)',
     )
     assert.deepEqual(
       [...chips].map((chip) => chip.getAttribute('aria-label')),
-      ['develop, Run 183, Queued', 'paul/offline, Run 182, Running'],
+      [
+        'develop, Run 283, Queued',
+        'paul/offline, Run 282, Running',
+        'main, Run 280, Failed',
+      ],
     )
     await until(
       () => dashboardReads(app).length > before,
@@ -657,7 +771,7 @@ describe('Projects & apps', () => {
         data: 'nonsense',
       })
     })
-    within(panel('Queue')).getByText('fixture · checkout')
+    within(panel('Queue')).getByText('tools · checkout')
     await act(async () =>
       app.live.socket.frame({
         key: 'dashboard-queue',
@@ -679,11 +793,12 @@ describe('Projects & apps', () => {
       )
       .map((message) => message.run)
       .sort()
-    // The running run and the running build's run; finished ones are not watched.
-    assert.deepEqual(watched, ['build-run-0', 'run-182'])
+    // The running run and the running build's run among the chips shown;
+    // finished ones are not watched.
+    assert.deepEqual(watched, ['build-run-0', 'run-282'])
     await act(async () => {
       app.live.socket.frame({
-        key: 'run-status:run-182',
+        key: 'run-status:run-282',
         event: 'run',
         data: { status: 'failed' },
       })
@@ -693,15 +808,15 @@ describe('Projects & apps', () => {
         data: { status: 'succeeded' },
       })
       // Not a status, or not its run's line: ignored.
-      app.live.socket.frame({ key: 'run-status:run-182', event: 'stages' })
+      app.live.socket.frame({ key: 'run-status:run-282', event: 'stages' })
       app.live.socket.frame({
-        key: 'run-status:run-182',
+        key: 'run-status:run-282',
         event: 'run',
         data: {},
       })
     })
-    within(card('Fixture')).getByRole('link', {
-      name: 'paul/offline, Run 182, Failed',
+    within(card('Tools')).getByRole('link', {
+      name: 'paul/offline, Run 282, Failed',
     })
     within(card('Fixture')).getByRole('link', {
       name: 'master, build 26110800, Succeeded, 1d',

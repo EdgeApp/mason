@@ -34,6 +34,8 @@ export interface WorkerNode {
   status: 'idle' | 'busy' | 'offline'
   /** Type, operating system and slots. */
   detail: string
+  /** The run it is running a stage of, when busy. */
+  run?: string
 }
 
 /** One project's card. */
@@ -109,6 +111,8 @@ export interface DashboardData {
     branch: string
     at: number
     size: number
+    /** The run that published it, while that run is kept. */
+    run?: string
   }>
   /** The master's workers; the host has none. */
   nodes?: WorkerNode[]
@@ -118,6 +122,7 @@ export const asWorkerNode = asObject<WorkerNode>({
   name: asString,
   status: asValue('idle', 'busy', 'offline'),
   detail: asString,
+  run: asOptional(asString),
 })
 
 export const asQueueEntry = asObject<QueueEntry>({
@@ -210,6 +215,7 @@ export const asDashboardData = asObject<DashboardData>({
       branch: asString,
       at: asNumber,
       size: asNumber,
+      run: asOptional(asString),
     }),
   ),
   nodes: asOptional(asArray(asWorkerNode)),

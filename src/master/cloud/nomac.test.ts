@@ -605,6 +605,22 @@ export async function build(ctx: Stage) {
     )
     // A dropped tunnel is a dropped link; the master dials again through a new token.
     const machine = c.master.master!.pools.machines()[0]! as Json
+    // The run names the Mac by its provider and session.
+    assert.equal(
+      c.master.master!.nodeLabel(machine.fingerprint),
+      `NoMac: ${session.id}`,
+    )
+    const page = await c.api(
+      'GET',
+      `/api/v2/runs/${encodeURIComponent(id)}?include=details`,
+    )
+    assert.equal(page.status, 200, page.text)
+    assert(
+      (page.json.stages as Json[]).some(
+        (stage) => stage.node === `NoMac: ${session.id}`,
+      ),
+      JSON.stringify(page.json.stages),
+    )
     const tokens = fake.requests.filter((request) =>
       request.path.endsWith('/access'),
     ).length

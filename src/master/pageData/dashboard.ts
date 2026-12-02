@@ -209,7 +209,7 @@ export function dashboardData(
   const builds = (
     db
       .prepare(
-        `SELECT b.id,b.app_id,a.name,b.platform,b.build_number,b.version,b.branch,b.published_at,b.size FROM builds b JOIN apps a ON a.id=b.app_id WHERE b.state='ready' AND b.deleted_at IS NULL AND ${leadsItsBuild('b')} AND a.enabled=1 ORDER BY b.published_at DESC,b.id DESC LIMIT 20`,
+        `SELECT b.id,b.app_id,a.name,b.platform,b.build_number,b.version,b.branch,b.published_at,b.size,b.run FROM builds b JOIN apps a ON a.id=b.app_id WHERE b.state='ready' AND b.deleted_at IS NULL AND ${leadsItsBuild('b')} AND a.enabled=1 ORDER BY b.published_at DESC,b.id DESC LIMIT 20`,
       )
       .all() as Array<{
       id: number
@@ -221,6 +221,7 @@ export function dashboardData(
       branch: string
       published_at: number
       size: number
+      run: string | null
     }>
   )
     .filter((row) => source.appVisible(row.app_id))
@@ -234,6 +235,7 @@ export function dashboardData(
       branch: row.branch,
       at: row.published_at,
       size: row.size,
+      ...(row.run == null ? {} : { run: row.run }),
     }))
   return {
     tiles: {
