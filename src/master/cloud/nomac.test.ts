@@ -4,17 +4,14 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
-import ssh2 from 'ssh2'
 import { dialWire, PinMismatch } from '../../link/network.js'
 import { openTunnel, type GatewayAccess } from '../../link/sshGateway.js'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
-import { FakeNoMac } from '../../test/fakeNoMac.js'
+import { FakeNoMac, sshKeyPair } from '../../test/fakeNoMac.js'
 import { ProviderError } from './digitalocean.js'
 import { NoMac, NOMAC_PARALLEL_DRIVE } from './nomac.js'
 import { nomacLimits } from './pools.js'
-
-const { utils } = ssh2
 
 // Runs and requests are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -22,7 +19,7 @@ type Json = any
 
 const root = (name: string): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
-const key = utils.generateKeyPairSync('ed25519')
+const key = sshKeyPair()
 const sshKey = (): { privateKey: string; publicKey: string } => ({
   privateKey: key.private,
   publicKey: key.public,
@@ -330,7 +327,7 @@ describe('NoMac Macs', function () {
         headers: { Authorization: `Bearer ${FakeNoMac.KEY}` },
       })
     ).json()) as GatewayAccess
-    const other = utils.generateKeyPairSync('ed25519')
+    const other = sshKeyPair()
     await assert.rejects(
       openTunnel({
         sessionId: session.id,
