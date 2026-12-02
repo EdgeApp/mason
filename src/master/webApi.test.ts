@@ -16,6 +16,7 @@ import { repository, version } from '../version.js'
 import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
 import { controlRequest } from '../node/control.js'
 import { asKeyPermissions, asApiKey } from '../shared/api/settings.js'
+import type { MeshStatus } from '../shared/api/mesh.js'
 import { policy, permissionsOf } from './permissions.js'
 import { localOperator, rank } from './roles.js'
 import { masterNodeInfo } from './web.js'
@@ -168,6 +169,34 @@ describe('Master web API: node and session', function () {
       (error: Error) => error.message,
     )
     assert.match(refused!, /The tester role cannot use testDevices\.lease/)
+  })
+
+  it('GET /api/v2/mesh shows the CA, the members and the revoked serials to nodes.read, never a key; a tester gets 403', async () => {
+    const admin = master().keys.create(localOperator, { role: 'admin' }).token
+    const tester = master().keys.create(localOperator, { role: 'tester' }).token
+    const shown = await request(c.master, 'GET', '/api/v2/mesh', {
+      authorization: `Bearer ${admin}`,
+    })
+    assert.equal(shown.status, 200, shown.text)
+    const status = shown.json as MeshStatus
+    assert.match(status.ca!.fingerprint, /^sha256:[0-9a-f]{64}$/)
+    assert.equal(status.members[0]!.role, 'master')
+    assert.equal(status.members[0]!.name, status.ca!.masterName)
+    assert.deepEqual(status.revoked, [])
+    assert(!shown.text.includes('PRIVATE KEY'))
+    assert(!shown.text.includes('private_key'))
+    assert(!shown.text.includes('privateKey'))
+    // The control socket answers the same.
+    const control = (await controlRequest(
+      c.master.dir,
+      'mesh.status',
+      {},
+    )) as MeshStatus
+    assert.equal(control.ca!.fingerprint, status.ca!.fingerprint)
+    const refused = await request(c.master, 'GET', '/api/v2/mesh', {
+      authorization: `Bearer ${tester}`,
+    })
+    assert.equal(refused.status, 403, refused.text)
   })
 
   it('GET /api/v2/node answers without a session: role, version, sign-in, state and test endpoints', async () => {

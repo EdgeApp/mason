@@ -1,2 +1,2 @@
-mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8  worker  worker  in-process:0  not linked
-mldsa65:QQo3UMOyhTwN9knO6GsUKCwSi-KqSWQ5zL7T1dcA4zk  host  host  127.0.0.1:19212  linked
+mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8  worker  worker  -  in-process:0  not linked
+mldsa65:QQo3UMOyhTwN9knO6GsUKCwSi-KqSWQ5zL7T1dcA4zk  host  host  mason-host  127.0.0.1:19212  linked

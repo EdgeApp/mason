@@ -33,13 +33,14 @@ and workspace roots (a host takes only a name).`, func(c *cli.Context, argv []st
 // nodeRecordKeys are a node record's members (src/master/nodes.ts
 // NodeRecord), which nodes.list answers over the control socket.
 var nodeRecordKeys = []string{"id", "fingerprint", "role", "host", "port", "name", "type", "labels", "slots",
-	"workspaceRoots", "version", "addedAt", "lastSeen", "connected"}
+	"workspaceRoots", "version", "addedAt", "lastSeen", "connected", "meshName", "meshPort"}
 
 // nodeAnswer is the part of a node both transports answer that nodes
 // prints.
 type nodeAnswer struct {
 	Fingerprint, Role, Name, Host, Port, Connected raw
 	Type, Labels, Slots                            raw
+	MeshName                                       raw
 }
 
 func nodes(env Env, argv []string) error {
@@ -106,7 +107,11 @@ func nodes(env Env, argv []string) error {
 			if truthy(n.Connected) {
 				linked = "linked"
 			}
-			fmt.Fprintf(env.Stdout, "%s  %s  %s  %s:%s  %s\n", text(n.Fingerprint), text(n.Role), text(n.Name), text(n.Host), text(n.Port), linked)
+			mesh := "-"
+			if !nullish(n.MeshName) {
+				mesh = text(n.MeshName)
+			}
+			fmt.Fprintf(env.Stdout, "%s  %s  %s  %s  %s:%s  %s\n", text(n.Fingerprint), text(n.Role), text(n.Name), mesh, text(n.Host), text(n.Port), linked)
 		}
 		return nil
 	case action == "set" && len(a.positional) == 1:

@@ -1,0 +1,76 @@
+{
+  "argv": [
+    "cluster",
+    "mesh"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "mesh.status",
+      "args": {}
+    },
+    "result": {
+      "state": "unbacked",
+      "reason": "The mesh CA is not backed up: configure backups. A master restored without it reissues every mesh certificate",
+      "ca": {
+        "fingerprint": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "createdAt": 1796000000000,
+        "masterName": "mason-master",
+        "backedUp": false
+      },
+      "members": [
+        {
+          "name": "mason-master",
+          "role": "master",
+          "fingerprint": "mldsa65:goldenMasterFingerprint000000000000000",
+          "addr": "",
+          "version": "1.2.2",
+          "via": "direct",
+          "certificate": {
+            "serial": "1f2e3d4c5b6a79881726354453627180",
+            "notBefore": 1796000300000,
+            "notAfter": 1796259800000
+          },
+          "connected": true,
+          "meshReady": true
+        }
+      ],
+      "revoked": []
+    }
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/mesh",
+      "status": 200,
+      "answer": {
+        "state": "unbacked",
+        "reason": "The mesh CA is not backed up: configure backups. A master restored without it reissues every mesh certificate",
+        "ca": {
+          "fingerprint": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "createdAt": 1796000000000,
+          "masterName": "mason-master",
+          "backedUp": false
+        },
+        "members": [
+          {
+            "name": "mason-master",
+            "role": "master",
+            "fingerprint": "mldsa65:goldenMasterFingerprint000000000000000",
+            "addr": "",
+            "version": "1.2.2",
+            "via": "direct",
+            "certificate": {
+              "serial": "1f2e3d4c5b6a79881726354453627180",
+              "notBefore": 1796000300000,
+              "notAfter": 1796259800000
+            },
+            "connected": true,
+            "meshReady": true
+          }
+        ],
+        "revoked": []
+      }
+    }
+  ]
+}

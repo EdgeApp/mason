@@ -137,6 +137,7 @@ export function masterApp(context: MasterWebContext): express.Express {
       nodeDetails: (fingerprint) => master.nodeDetails(fingerprint),
       nodeManager: (fingerprint) => master.nodeManager(fingerprint),
       nodes: () => nodeViews(master),
+      mesh: () => master.mesh.status(),
       apple: {
         status: () => master.apple.status(),
         signIn: async (actor, appleId, password) =>
