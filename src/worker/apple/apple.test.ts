@@ -46,7 +46,11 @@ import {
   stageKeychainPath,
   type Command,
 } from './keychain.js'
-import { appleIntermediates } from './intermediates.js'
+import {
+  appleAuthorities,
+  appleIntermediates,
+  appleRoots,
+} from './intermediates.js'
 import {
   c99,
   exportOptions,
@@ -292,14 +296,14 @@ describe('Apple signing on a worker', function () {
           security(['find-identity', '-p', 'codesigning', keychain]),
           new RegExp(signing.identity.sha1, 'i'),
         )
-        // Apple's intermediates are in the stage keychain itself.
+        // Apple's intermediates and roots are in the stage keychain itself.
         const authorities = security([
           'find-certificate',
           '-a',
           '-Z',
           keychain,
         ]).match(/^SHA-1 hash:/gm)
-        assert.equal(authorities?.length, appleIntermediates.length + 1)
+        assert.equal(authorities?.length, appleAuthorities.length + 1)
         // Another program adds its keychain while the stage runs.
         security(['create-keychain', '-p', 'other', other])
         security([
@@ -351,13 +355,35 @@ describe('Apple signing on a worker', function () {
       /did not import/,
     )
     assert(wrong.calls.some((call) => call[1] === 'delete-keychain'))
-    // Each intermediate on its own, one already in the keychain from the .p12.
+    // Each intermediate and root on its own, one already in the keychain from the .p12.
     const added = wrong.calls.filter((call) => call[1] === 'add-certificates')
-    assert.equal(added.length, appleIntermediates.length)
+    assert.equal(added.length, appleAuthorities.length)
     assert(added.every((call) => call.length === 5))
     // The authorities' files are gone with the keychain.
     assert(added.every((call) => !existsSync(call[4]!)))
     assert(!wrong.list.includes(keychain))
+  })
+
+  it('U14.5 a stage keychain holds each intermediate with the self-signed root that issued it', () => {
+    const roots = appleRoots.map((entry) => new X509Certificate(entry.pem))
+    for (const root of roots) {
+      assert(root.checkIssued(root), `${root.subject} is self-signed`)
+      assert(root.verify(root.publicKey))
+    }
+    for (const entry of appleIntermediates) {
+      const certificate = new X509Certificate(entry.pem)
+      assert(
+        roots.some(
+          (root) =>
+            certificate.checkIssued(root) && certificate.verify(root.publicKey),
+        ),
+        `${entry.name} chains to a bundled root`,
+      )
+    }
+    assert.deepEqual(
+      appleAuthorities.map((entry) => entry.name),
+      [...appleIntermediates, ...appleRoots].map((entry) => entry.name),
+    )
   })
 
   it('U14.6 profiles by UUID where Xcode reads them, export options per distribution, and per-target build settings', () => {

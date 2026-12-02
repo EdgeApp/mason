@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { appleIntermediates } from './intermediates.js'
+import { appleAuthorities } from './intermediates.js'
 
 /** Runs `security` (or `openssl`) with arguments and secrets only in its environment. */
 export type Command = (
@@ -115,7 +115,7 @@ export function stageKeychainPath(dir: string, key: string): string {
 /**
  * A temporary keychain for one stage: a random password, the signing
  * identity imported for `codesign` and the packaging tools with Apple's
- * intermediate authorities beside it, the partition list set so nothing
+ * intermediate and root authorities beside it, the partition list set so nothing
  * prompts, and the keychain appended to the search list so `xcodebuild`
  * finds the identity.
  */
@@ -175,9 +175,9 @@ export async function createStageKeychain(
       rmSync(pem, { force: true })
       rmSync(p12, { force: true })
     }
-    // Apple's intermediates, so the identity's chain builds from this
-    // keychain alone and codesign accepts it.
-    const authorities = appleIntermediates.map((entry) => {
+    // Apple's intermediates and roots, so the identity's chain builds from
+    // this keychain alone and codesign accepts it.
+    const authorities = appleAuthorities.map((entry) => {
       const file = `${keychain}.${entry.name}.pem`
       writeFileSync(file, entry.pem + '\n', { mode: 0o600 })
       return file
