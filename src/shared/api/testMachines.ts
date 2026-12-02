@@ -202,6 +202,25 @@ export interface TestMachine {
   /** The init script's SHA-256, kept after the script is deleted. */
   initSha256?: string
   initExit?: number
+  /**
+   * The machine's latest restore from a snapshot of itself, absent when it
+   * has none. `done` means the action completed and the machine answered
+   * SSH and is back in the state it was in; a failed restore also puts the
+   * machine back, so its `state` alone cannot tell the two apart.
+   */
+  restore?: TestMachineRestore
+}
+
+/** A restore of a test machine in place, as the machine's answer carries it. */
+export interface TestMachineRestore {
+  id: number
+  /** The snapshot it restores from (`ts-…`). */
+  snapshot: string
+  state: 'running' | 'done' | 'failed'
+  /** Why it failed. */
+  reason?: string
+  startedAt: number
+  endedAt?: number
 }
 
 /** `GET /api/v2/test-machines/:id/logs?after=<seq>`: the init script's output after a chunk. */
@@ -261,6 +280,16 @@ export const asTestMachine = asObject<TestMachine>({
   destroyedAt: asOptional(asNumber),
   initSha256: asOptional(asString),
   initExit: asOptional(asNumber),
+  restore: asOptional(
+    asObject<TestMachineRestore>({
+      id: asNumber,
+      snapshot: asString,
+      state: asValue('running', 'done', 'failed'),
+      reason: asOptional(asString),
+      startedAt: asNumber,
+      endedAt: asOptional(asNumber),
+    }),
+  ),
 })
 
 export const asTestMachines = asArray(asTestMachine)

@@ -38,6 +38,8 @@ type recordedMachines struct {
 	Destroyed    exchange `json:"destroyed"`
 	Spend        exchange `json:"spend"`
 	SpendProject exchange `json:"spendProject"`
+	Restore      exchange `json:"restore"`
+	ShowRestored exchange `json:"showRestored"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -269,7 +271,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "snapshot <id> [--name <name>]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}

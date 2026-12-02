@@ -1,5 +1,5 @@
 {
-  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it.",
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none).",
   "digitalocean": {
     "regions": [
       {
@@ -1457,6 +1457,91 @@
         }
       ],
       "total": 0.44643
+    }
+  },
+  "restore": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/restore",
+    "status": 202,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "restoring",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0,
+      "restore": {
+        "id": 1,
+        "snapshot": "ts-abcdefghij",
+        "state": "running",
+        "startedAt": 1796030400000
+      }
+    }
+  },
+  "showRestored": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "ready",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0,
+      "restore": {
+        "id": 1,
+        "snapshot": "ts-abcdefghij",
+        "state": "done",
+        "startedAt": 1796030400000,
+        "endedAt": 1796030520000
+      }
     }
   },
   "logsSequence": {
