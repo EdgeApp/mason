@@ -47,6 +47,8 @@ type recordedMachines struct {
 	ReleaseNone  exchange `json:"releaseNone"`
 	Restore      exchange `json:"restore"`
 	ShowRestored exchange `json:"showRestored"`
+	// ShowFromSnapshot is a machine made from a snapshot.
+	ShowFromSnapshot exchange `json:"showFromSnapshot"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -278,7 +280,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}

@@ -920,9 +920,10 @@ func (s *snapshotStandIn) answer(t *testing.T, file string, names ...string) {
 }
 
 // TestE2E_MasonSnapshot runs the built mason machine snapshot, mason
-// machine restore and mason snapshot list, show and delete against a
-// stand-in master answering the recorded exchanges: the waits, the exit
-// statuses, --json and the lost master's sentence.
+// machine restore, mason machine create --from-snapshot and mason snapshot
+// list, show and delete against a stand-in master answering the recorded
+// exchanges: the waits, the exit statuses, --json and the lost master's
+// sentence.
 func TestE2E_MasonSnapshot(t *testing.T) {
 	e := newBinE2E(t)
 	s := newSnapshotStandIn(t, "e2e-key")
@@ -1003,6 +1004,23 @@ func TestE2E_MasonSnapshot(t *testing.T) {
 	if r := run("machine", "restore", "tm-abcdefghij", "e1-live"); r.code != 1 ||
 		!strings.Contains(r.stderr, "Lost the master; the restore goes on: mason machine show tm-abcdefghij") {
 		t.Errorf("restore lost: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+
+	// A machine made from a snapshot, with no platform argument: ready with
+	// no output, and show names the snapshot.
+	s.answer(t, "machine.api.json", "showFromSnapshot")
+	s.mu.Lock()
+	s.answers["POST /api/v2/test-machines"] = []json.RawMessage{json.RawMessage(`{"id":"tm-cdefghijkl","state":"creating","fromSnapshot":"ts-abcdefghij"}`)}
+	s.statuses["POST /api/v2/test-machines"] = []int{201}
+	s.answers["GET /api/v2/test-machines/tm-cdefghijkl/logs?after=0"] = []json.RawMessage{json.RawMessage(`{"state":"ready","chunks":[],"done":true}`)}
+	s.statuses["GET /api/v2/test-machines/tm-cdefghijkl/logs?after=0"] = []int{200}
+	s.mu.Unlock()
+	if r := run("machine", "create", "--from-snapshot", "e1-live", "--ttl", "30m"); r.code != 0 ||
+		r.stdout != "tm-cdefghijkl\ncreating\nready\n" {
+		t.Errorf("create from: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	if r := run("machine", "show", "tm-cdefghijkl"); r.code != 0 || !strings.Contains(r.stdout, "from snapshot: ts-abcdefghij\n") {
+		t.Errorf("show from: %q exit %d", r.stdout, r.code)
 	}
 
 	// list, show, delete.
