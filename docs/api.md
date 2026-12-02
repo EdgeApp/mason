@@ -48,7 +48,7 @@ the builds routes and the pages' reads itself (see [Builds](#14-builds) and
   | other `/api/v2/projects…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/build-numbers/…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/runs…`, `/api/v2/queue…`                                                                                                                                                  | 16 KB |
-  | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/cloud…`                                      | 64 KB |
+  | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/test-storage…`, `/api/v2/cloud…`             | 64 KB |
   | every other `/api/v2/…` route                                                                                                                                                      | 1 MB  |
 
   A host forwards at most 512 KB.
@@ -346,13 +346,15 @@ each permission needs (`src/master/permissions.ts`):
 |                     |           |     | `testDevices.shell`   | admin     |
 |                     |           |     | `testMachines.lease`  | manager   |
 |                     |           |     | `testMachines.manage` | admin     |
+|                     |           |     | `testStorage.use`     | manager   |
+|                     |           |     | `testStorage.admin`   | admin     |
 
 A key with a permission list (section 3) may use a permission only when
 its role, its list and its creator's current role all allow it: the list
 narrows the role and never widens it. A key with no list has its role's
-permissions. The `testDevices.*` and `testMachines.*` permissions are about
-the cluster's devices and machines, not a project, so a key's project and
-branch scopes do not restrict them. A refusal because of the list says
+permissions. The `testDevices.*`, `testMachines.*` and `testStorage.*`
+permissions are about the cluster's devices, machines and test storage, not
+a project, so a key's project and branch scopes do not restrict them. A refusal because of the list says
 `This key's permission list does not include <permission>`.
 
 `builds.read` is checked by the builds routes (section 14), on the master
@@ -2872,3 +2874,143 @@ session.
   `node` and the path it asked for as `next`; to the master's when the
   `host` setting has no origin. With neither origin set it is 401
   `Sign in on the master: no address is set`.
+
+## 19. Test storage
+
+`/api/v2/test-storage` makes private DigitalOcean Spaces for tests, each
+with its own access key granted `readwrite` on that Space only. It is the
+master's: a host forwards it with the caller's key, so it works through a
+host only while the master is reachable, and a host session cannot use it.
+`/api/v2/storage` (section 10) is where the host keeps builds; it is a
+different API.
+
+**Private is the bucket, not every object.** A Space is made private: no
+one lists it or reads its objects without a key. Its own key, though, can
+upload an object with a public ACL (`x-amz-acl: public-read`), and
+DigitalOcean then serves that object to anyone at the bucket URL. A
+`readwrite` key cannot be kept from setting object ACLs, and Mason does not
+check them, so a test's data stays private only while its uploads send no
+ACL header (or `private`). Deleting the Space deletes every object in it.
+
+| Method and path                     | What it does                                                                        |
+| ----------------------------------- | ----------------------------------------------------------------------------------- |
+| `POST /api/v2/test-storage`         | Makes a Space and its key; answers the key's secret, once (201).                    |
+| `GET /api/v2/test-storage`          | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days. |
+| `GET /api/v2/test-storage/:name`    | One Space, deleted ones included.                                                   |
+| `DELETE /api/v2/test-storage/:name` | Revokes its key, then empties and deletes the Space in the background (202).        |
+
+**Who may call.** Every route checks `testStorage.use` (manager) before it
+reads its body or name, and `testStorage.admin` (admin) sees and deletes
+every Space. Both are cluster permissions: a key's project and branch
+scopes do not restrict them, and a key's permission list does (a list
+without `testStorage.use` is 403
+`This key's permission list does not include testStorage.use`). The caller
+must be a person's session (`account:<id>`) or an API key (`key:<id>`);
+any other caller is 403 `This caller cannot use test storage`.
+
+**Owners.** A Space's owner is the principal that made it. A caller's own
+Spaces are those it made and, when it has an account (a session's, or the
+account that made the calling key), those that account made and those its
+other keys made. So a person sees and deletes the Spaces their CI keys
+made, and each of those keys sees the person's. A key no account made sees
+only its own. A Space the caller may not see is 404, the same as an
+unknown name.
+
+**Create.** The body is `{ "region": "sfo3", "ttlHours": 24, "name":
+"ci-artifacts-42" }`:
+
+- `region` is one of `sfo3`, `nyc3`, `ams3`, `fra1`, `lon1`, `sgp1`,
+  `syd1`, `blr1`, `tor1`, `atl1`;
+- `ttlHours` is optional, a whole number from 1 to the `testStorage`
+  area's `maxTtlHours`; without it the Space lives `defaultTtlHours`. A TTL
+  is not extended: make a new Space;
+- `name` is optional, a Space name (3 to 63 lowercase letters, digits and
+  dashes, a letter or digit at each end); without it Mason names the Space
+  `mason-ts-<16 hex digits>`.
+
+The answer is the only time the secret is shown. Mason stores the key's id,
+so it can revoke it, and never its secret:
+
+```ts
+import type { TestSpaceCreated } from "@mason/api";
+
+export const created: TestSpaceCreated = {
+  name: "ci-artifacts-42",
+  region: "sfo3",
+  endpoint: "https://sfo3.digitaloceanspaces.com",
+  bucketUrl: "https://ci-artifacts-42.sfo3.digitaloceanspaces.com",
+  accessKeyId: "DO00EXAMPLEKEYID0000",
+  secretAccessKey: "example-secret-shown-once",
+  owner: "key:0123456789abcdef0123456789abcdef",
+  createdAt: 1796083200000,
+  expiresAt: 1796169600000,
+};
+```
+
+Mason makes the Space and the key with a short-lived full-access key minted
+from the cloud account's API token (`mason-tss-<master>-<name>-setup`,
+deleted after), names the scoped key `mason-ts-<master>-<name>`, and before
+it answers checks that the key can write, read and delete in the Space. A
+new key is refused by DigitalOcean for a few seconds, so a create usually
+takes 5 to 20 seconds and at most about three minutes. The key cannot reach another
+Space, make a bucket, or change a bucket's configuration (versioning,
+lifecycle, CORS), which DigitalOcean keeps to full-access keys.
+`<master>` is the 10 hex digits that name this master's cloud resources,
+so another master on the same DigitalOcean account never touches these
+keys.
+
+**Refusals.**
+
+- 400: a body that breaks the rules above, with the rule
+  (`region is one of sfo3, nyc3, …`,
+  `ttlHours is a whole number from 1 to 720`,
+  `name is a Space name: 3 to 63 lowercase letters, digits and dashes`).
+- 409 `A test Space named <name> already exists`: the name was used for a
+  test Space before, in any state.
+- 409 `A Space named <name> already exists in this account`: Mason never
+  takes over a Space it did not make for test storage, such as the host's
+  builds Space.
+- 409 `The Space name <name> is taken by another account; choose another`.
+- 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
+  most `maxSpaces` test Spaces (default 50) are alive at once, counting
+  those being made and those being deleted, so test storage never uses up
+  the account's 100 Spaces.
+- 409 `No DigitalOcean account for test storage: set testStorage.account`,
+  when there is no DigitalOcean cloud account or more than one and the area
+  names none; `testStorage.account names <id>, which is not a DigitalOcean
+account` when the account it names is gone.
+- 502 `Test Space <name> could not be made: <the provider's sentence>`: a
+  DigitalOcean failure after the name was reserved. Whatever was made is
+  removed again, and the row ends `deleted` with reason `failedCreate`.
+
+**A Space** in the list and the read has no key id and no secret:
+`{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",
+"state", "createdAt", "expiresAt", "bytes", "measuredAt", "deletedAt",
+"deleteReason", "error" }`. `state` is `creating`, `ready`, `deleting` or
+`deleted`; `ownerLabel` is the person's or the key's name when it was made;
+`error` is the last teardown failure while it is retried.
+
+**Delete** answers 202 with the Space, `deleting`, and works in the
+background: it revokes the key first, so its holder cannot keep writing,
+then aborts unfinished multipart uploads, deletes the objects and deletes
+the Space. Poll `GET …/:name` until `state` is `deleted`. A Space whose
+create is still running is 409
+`Test Space <name> is still being created; delete it once the create ends`;
+a deleted one is 404. A failed teardown keeps the Space `deleting` with its
+`error` and is retried 1, 2, 4 … minutes later, up to an hour apart; a
+`DELETE` of a `deleting` Space retries it now.
+
+**The `testStorage` settings area** (`GET|PUT /api/v2/settings/testStorage`,
+`settings.read` and `settings.change`, or
+`mason settings get|set testStorage`):
+
+| Field             | Default | Meaning                                                                                   |
+| ----------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `defaultTtlHours` | 168     | A Space's TTL when the request names none; 1 to 720.                                      |
+| `maxTtlHours`     | 720     | The longest TTL a request may ask; 1 to 720, at least `defaultTtlHours`.                  |
+| `maxSpaces`       | 50      | How many test Spaces may be alive at once; 1 to 90.                                       |
+| `account`         | —       | The DigitalOcean cloud account Spaces are made in; without it, the only DigitalOcean one. |
+
+A cloud account holding a live test Space cannot be removed
+(`Account <id> is used by test storage (<n> Spaces); change or remove it first`);
+its key can be changed.
