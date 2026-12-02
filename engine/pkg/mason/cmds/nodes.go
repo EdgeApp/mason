@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"slices"
+	"strings"
 
 	"github.com/urfave/cli/v2"
 )
@@ -14,10 +17,11 @@ const nodesUsage = `mason nodes add --address <address> --key <pairing key>
    mason nodes list [--json]
    mason nodes set <name|fingerprint> [--name <n>] [--type <t>] [--label <l>]… [--slots <n>] [--workspace-root <dir>]… [--json]
    mason nodes remove <fingerprint>
+   mason nodes mesh-name <mesh name|fingerprint|master> <new name> [--yes] [--json]
    (each with --target <name> or --data <dir>)`
 
 // nodesLine is the one-line usage a usage error prints.
-const nodesLine = "mason nodes add --address <address> --key <pairing key> | list [--json] | set <name|fingerprint> [--name <n>] [--type <t>] [--label <l>]… [--slots <n>] [--workspace-root <dir>]… | remove <fingerprint>"
+const nodesLine = "mason nodes add --address <address> --key <pairing key> | list [--json] | set <name|fingerprint> [--name <n>] [--type <t>] [--label <l>]… [--slots <n>] [--workspace-root <dir>]… | remove <fingerprint> | mesh-name <mesh name|fingerprint|master> <new name> [--yes] [--json]"
 
 func nodesCommand(version string) *cli.Command {
 	return command("nodes", "Pair, list, assign and remove a master's nodes", nodesUsage+`
@@ -25,7 +29,11 @@ func nodesCommand(version string) *cli.Command {
 Over HTTPS (--target, else the default) or a local master's control
 socket (--data). add pairs the node listening at the address with the
 pairing key it printed. set changes a worker's name, type, labels, slots
-and workspace roots (a host takes only a name).`, func(c *cli.Context, argv []string) error {
+and workspace roots (a host takes only a name). mesh-name renames a
+member's mesh name (the master's with master): it shows the device ids
+it changes, <device>@<old> to <device>@<new>, and asks before it
+renames; without a terminal it renames only with --yes. An
+administrator's.`, func(c *cli.Context, argv []string) error {
 		return nodes(envOf(c, version), argv)
 	})
 }
@@ -48,7 +56,7 @@ func nodes(env Env, argv []string) error {
 	if len(argv) > 0 {
 		action, rest = argv[0], argv[1:]
 	}
-	a, err := parseArgs(rest, valued("--address", "--key", "--name", "--type", "--label", "--slots", "--workspace-root"), []string{"--json"})
+	a, err := parseArgs(rest, valued("--address", "--key", "--name", "--type", "--label", "--slots", "--workspace-root"), []string{"--json", "--yes"})
 	if err != nil {
 		return err
 	}
@@ -116,6 +124,8 @@ func nodes(env Env, argv []string) error {
 		return nil
 	case action == "set" && len(a.positional) == 1:
 		return setNode(env, a)
+	case action == "mesh-name" && len(a.positional) == 2:
+		return meshName(env, a)
 	case action == "remove" && len(a.positional) == 1:
 		fingerprint := a.positional[0]
 		r, err := connect(env, a)
@@ -211,4 +221,123 @@ func assignNode(r *remote, target string, value map[string]any) (raw, error) {
 	var answer raw
 	err := r.json("PUT", "/api/v2/nodes/"+url.PathEscape(fingerprint), value, &answer)
 	return answer, err
+}
+
+// meshRename is a rename's preview, and its result once confirmed
+// (src/shared/api/mesh.ts MeshRenamePreview).
+type meshRename struct {
+	Fingerprint string `json:"fingerprint"`
+	From        string `json:"from"`
+	To          string `json:"to"`
+	Devices     []struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	} `json:"devices"`
+	DevicesListed bool `json:"devicesListed"`
+	Leases        int  `json:"leases"`
+	Renamed       bool `json:"renamed"`
+}
+
+// isTerminal reports whether the command's stdin is a terminal (it has
+// terminal settings: /dev/null, a character device too, has none), where
+// a rename asks before it renames; tests swap it.
+var isTerminal = func(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	_, err := getTermios(f.Fd())
+	return err == nil
+}
+
+// meshName is `mason nodes mesh-name`: the preview of what the rename
+// changes, then the rename, confirmed by --yes or on the terminal.
+func meshName(env Env, a *args) error {
+	word, to := a.positional[0], a.positional[1]
+	r, err := connect(env, a)
+	if err != nil {
+		return err
+	}
+	// Over HTTPS the member is found in the mesh's status by its mesh name,
+	// its fingerprint or `master`; the control method finds it itself.
+	fingerprint := ""
+	if r.ctl == nil {
+		var status struct {
+			Members []struct{ Name, Role, Fingerprint string }
+		}
+		if err := r.json("GET", "/api/v2/mesh", nil, &status); err != nil {
+			return err
+		}
+		for _, m := range status.Members {
+			if (word == "master" && m.Role == "master") || m.Name == word || m.Fingerprint == word {
+				fingerprint = m.Fingerprint
+				break
+			}
+		}
+		if fingerprint == "" {
+			return fmt.Errorf("No member has the mesh name or fingerprint %s", word) //nolint:staticcheck // the master's words
+		}
+	}
+	ask := func(confirm bool) (raw, error) {
+		var answer raw
+		if r.ctl != nil {
+			err := r.ctl.Request("nodes.meshName", map[string]any{"node": word, "meshName": to, "confirm": confirm}, &answer)
+			return answer, err
+		}
+		err := r.json("POST", "/api/v2/nodes/"+url.PathEscape(fingerprint)+"/mesh-name", map[string]any{"meshName": to, "confirm": confirm}, &answer)
+		return answer, err
+	}
+	yes := a.flags["--yes"]
+	answer, err := ask(yes)
+	if err != nil {
+		return err
+	}
+	var rename meshRename
+	if err := json.Unmarshal(answer, &rename); err != nil {
+		return fmt.Errorf("the rename answer is not an object: %w", err)
+	}
+	if !a.flags["--json"] {
+		printRename(env.Stdout, rename)
+	}
+	if !yes {
+		if !isTerminal(env.Stdin) {
+			if a.flags["--json"] {
+				_ = printCompact(env.Stdout, answer)
+			}
+			return cli.Exit("Not renamed: run again with --yes to confirm", 1)
+		}
+		reply, err := terminalPrompt("Rename? [y/N] ", false)
+		if err != nil {
+			return err
+		}
+		if reply != "y" && reply != "Y" && !strings.EqualFold(reply, "yes") {
+			return cli.Exit("Not renamed", 1)
+		}
+		if answer, err = ask(true); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(answer, &rename); err != nil {
+			return fmt.Errorf("the rename answer is not an object: %w", err)
+		}
+	}
+	if a.flags["--json"] {
+		return printCompact(env.Stdout, answer)
+	}
+	_, err = fmt.Fprintf(env.Stdout, "Renamed %s to %s\n", rename.From, rename.To)
+	return err
+}
+
+// printRename prints what a rename changes: the names, each device id,
+// and the live leases on them.
+func printRename(w io.Writer, p meshRename) {
+	fmt.Fprintf(w, "%s → %s\n", p.From, p.To)
+	if !p.DevicesListed {
+		fmt.Fprintf(w, "  The devices of %s could not be listed: it is not linked, or the master's engine is not running.\n", p.From)
+	} else if len(p.Devices) == 0 {
+		fmt.Fprintf(w, "  No device ids change.\n")
+	}
+	for _, d := range p.Devices {
+		fmt.Fprintf(w, "  %s → %s\n", d.From, d.To)
+	}
+	fmt.Fprintf(w, "Live leases on them: %d (their holders must use the new ids)\n", p.Leases)
 }

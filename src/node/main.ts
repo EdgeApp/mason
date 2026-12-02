@@ -27,6 +27,7 @@ import {
   type RunningNode,
 } from './serve.js'
 import type { EngineStatus, EngineOptions } from './engine.js'
+import { MESH_PORT_HINT } from './mesh.js'
 import { importDeployment } from '../master/import.js'
 import { importHost } from '../host/import.js'
 import type { ClientPasswordCosts } from '../auth/passwordProtocol.js'
@@ -136,7 +137,7 @@ const usage = `Usage:
   masond import --distribution <db> --builder <db> [--data <dir>]
   masond host import --distribution <db> [--storage <dir>] [--data <dir>]
   masond helper --user <name>             the privileged helper, run as root by its service
-Options: --data <dir> --port <n> --link-port <n> --listen <address> --link-listen <address>
+Options: --data <dir> --port <n> --link-port <n> --mesh-port <n> --listen <address> --link-listen <address>
   --web-cert <file> --web-key <file> --web-plain --web-origin <https origin> (a worker)
   --new-key --test-endpoints --slots <n>
   --install [--user <name>] --uninstall
@@ -191,6 +192,13 @@ function printStatus(status: NodeStatus, io: MainIO): void {
     ['Test endpoints', status.testEndpoints ? 'enabled' : undefined],
     ['Backup', status.backup],
     ['Engine', status.engine == null ? undefined : engineLine(status.engine)],
+    [
+      'Mesh',
+      status.mesh == null
+        ? undefined
+        : `not joined: ${status.mesh}` +
+          (status.meshBindFailed === true ? `; ${MESH_PORT_HINT}` : ''),
+    ],
   ]
   for (const [label, value] of lines)
     if (value != null) io.out(`${label}: ${value}`)

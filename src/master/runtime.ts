@@ -136,8 +136,8 @@ import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
-import { ClusterMesh } from './mesh.js'
-import type { MeshStatus } from '../shared/api/mesh.js'
+import { ClusterMesh, MeshRefusal } from './mesh.js'
+import type { MeshRenamePreview, MeshStatus } from '../shared/api/mesh.js'
 
 const sshUtils = ssh2.utils
 
@@ -160,6 +160,8 @@ export interface MasterOptions {
   scratch?: string
   /** The data directory: mirrors, stashes and logs live under it. */
   dir?: string
+  /** The port of the master's own engine's mesh listener (`--mesh-port`); none without an engine. */
+  meshPort?: number
   /** Push attempts before a backup fails. */
   backupAttempts?: number
   /** The timers scheduled backups wait on; tests capture them to drive the master's fake clock. */
@@ -651,7 +653,13 @@ export class Master {
       },
     })
     this.settings.register('host', hostArea)
-    this.settings.register('cluster', clusterArea)
+    this.settings.register('cluster', {
+      ...clusterArea,
+      // A new offlineGraceHours gives every connected member a new certificate.
+      changed: (): void => {
+        if (!this.stopped) this.mesh.check()
+      },
+    })
     this.cloudAccounts = new CloudAccounts({
       settings: this.settings,
       now: this.database.now,
@@ -734,7 +742,13 @@ export class Master {
       },
     })
     this.settings.register('signIn', signInArea)
-    this.settings.register('master', masterArea)
+    this.settings.register('master', {
+      ...masterArea,
+      // The master's origin is its mesh address.
+      changed: (): void => {
+        if (!this.stopped) this.mesh.schedulePush()
+      },
+    })
     this.backups = new Backups({
       master: this.database,
       dir,
@@ -786,6 +800,11 @@ export class Master {
       graceHours: (): number =>
         Number(this.settings.value('cluster')?.offlineGraceHours ?? 72),
       ...(options.dir == null ? {} : { dataDir: options.dir }),
+      ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
+      origin: (): string | undefined => {
+        const origin = this.settings.value('master')?.origin
+        return typeof origin === 'string' ? origin : undefined
+      },
       log: meshLog,
     })
     this.settings.register('backup', this.backups.area())
@@ -1219,7 +1238,9 @@ export class Master {
     this.backupTimer.unref()
     this.provisioning.start()
     this.apple.start()
-    // The mesh CA, then the master's own mesh certificate and its renewal.
+    // The mesh CA, then the master's own mesh certificate and its renewal,
+    // and each member's at its link up.
+    this.mesh.listen()
     this.mesh.start()
     void this.meshCa.ensure()
     for (const warning of this.appleSigning.startupWarnings())
@@ -1825,6 +1846,29 @@ export class Master {
     return this.options.spaces ?? {}
   }
 
+  /**
+   * The fingerprint of the member a word names: its current mesh name, its
+   * full fingerprint, or `master`; never a node's `name`, which is a label
+   * two nodes may share.
+   */
+  meshMemberOf(word: string): string {
+    if (word === 'master' || word === this.meshCa.row()?.masterName)
+      return this.identity.fingerprint
+    const node = this.registry
+      .list()
+      .find(
+        (entry) =>
+          entry.host !== IN_PROCESS &&
+          (entry.meshName === word || entry.fingerprint === word),
+      )
+    if (node != null) return node.fingerprint
+    if (word === this.identity.fingerprint) return word
+    throw new MeshRefusal(
+      `No member has the mesh name or fingerprint ${word}`,
+      404,
+    )
+  }
+
   /** Operator commands; the control socket proves ownership of the data directory. */
   controlHandlers(): Record<string, ControlHandler> {
     const actor = localOperator
@@ -1860,6 +1904,13 @@ export class Master {
       'nodes.list': () => this.registry.list(),
       'cluster.check': async () => await clusterCheck(this),
       'mesh.status': (): MeshStatus => this.mesh.status(),
+      'nodes.meshName': async (args): Promise<MeshRenamePreview> =>
+        await this.mesh.rename(
+          actor,
+          this.meshMemberOf(String(args.node ?? '')),
+          args.meshName,
+          args.confirm === true,
+        ),
       'nodes.set': async (args): Promise<unknown> => {
         const node = this.registry
           .list()

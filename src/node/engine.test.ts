@@ -47,7 +47,7 @@ import {
   type EngineSpawn,
 } from './engine.js'
 import { engineLine, nodeMain, type MainIO } from './main.js'
-import { startNode, type RunningNode } from './serve.js'
+import { defaultPorts, startNode, type RunningNode } from './serve.js'
 import type { ServiceSystem } from './service.js'
 
 let root: string
@@ -118,6 +118,8 @@ class FakeChild extends EventEmitter {
     this.exitCode = code
     this.signalCode = signal
     this.emit('exit', code, signal)
+    // As a process does, 'close' follows once its streams are done.
+    setImmediate(() => this.emit('close', code, signal))
   }
 }
 
@@ -480,6 +482,30 @@ describe('mason-engine supervision', function () {
       void engine.stop()
     })
 
+    it('reads the version a --version child writes after it has exited', async () => {
+      const spawn: EngineSpawn = (_command, args, options) => {
+        const child = new FakeChild(3000, args, options)
+        if (args[0] === '--version')
+          setImmediate(() => {
+            // The exit comes first; the output and 'close' after it.
+            child.stdout.on('end', () => child.emit('close', 0, null))
+            child.emit('exit', 0, null)
+            child.stdout.end('mason-engine version 4.0.1\n')
+          })
+        return child as unknown as ChildProcess
+      }
+      const { engine } = supervisor('late-version', {
+        binary: '/opt/mason-engine',
+        spawn,
+      })
+      engine.start()
+      assert.equal(
+        await until(() => engine.status().version, 2000, 'version'),
+        '4.0.1',
+      )
+      void engine.stop()
+    })
+
     it('restarts when the spawn itself throws, or the program cannot run', async () => {
       const clock = new FakeClock()
       let throws = true
@@ -536,6 +562,122 @@ describe('mason-engine supervision', function () {
       assert.match(lines[0]!, /^engine: could not prepare .*engine: /)
       assert.equal(spawn.children.length, 0)
       await engine.stop()
+    })
+  })
+
+  describe('the cluster mesh', () => {
+    it('adds --mesh-listen and --mason-version; restartAs stops the engine and starts it at once under the new name, calling onReady at each READY', async () => {
+      const spawn = fakeSpawn()
+      const clock = new FakeClock()
+      let ready = 0
+      const { engine, lines } = supervisor('meshed', {
+        binary: '/opt/mason-engine',
+        spawn,
+        clock,
+        random: () => 0.5,
+        name: 'alpha',
+        meshListen: '127.0.0.1:19390',
+        masonVersion: '2.1.0',
+        onReady: (): void => {
+          ready++
+        },
+      })
+      // Without a running engine the next start takes the name.
+      engine.restartAs('alpha')
+      engine.start()
+      const first = spawn.children[0]!
+      assert.deepEqual(first.args.slice(-7), [
+        'alpha',
+        '--share-local',
+        '--exit-with-stdin',
+        '--mesh-listen',
+        '127.0.0.1:19390',
+        '--mason-version',
+        '2.1.0',
+      ])
+      first.line('READY socket=a front=b pid=1')
+      await until(() => engine.status().state === 'running')
+      assert.equal(ready, 1)
+      engine.restartAs('bravo')
+      assert.equal(engine.name, 'bravo')
+      // Not running under the new name until the next READY: the old
+      // engine, stopping, is not it, and its key signs nothing more.
+      assert.equal(engine.status().state, 'restarting')
+      assert.equal(engine.principalKey(), undefined)
+      assert.deepEqual(first.kills, ['SIGTERM'])
+      await until(() => spawn.children.length === 2)
+      const second = spawn.children[1]!
+      assert.equal(second.args[second.args.indexOf('--name') + 1], 'bravo')
+      // No backoff: started at once, counted as a restart.
+      assert.deepEqual(
+        clock.pending().filter((ms) => ms > 30_000),
+        [],
+      )
+      assert.equal(engine.status().restarts, 1)
+      second.line('READY socket=a front=b pid=2')
+      await until(() => ready === 2)
+      assert.equal(engine.status().state, 'running')
+      assert(lines.includes('engine: restarting as bravo'))
+      // The same name does nothing; with no child, only the name changes.
+      engine.restartAs('bravo')
+      assert.deepEqual(second.kills, [])
+      await engine.stop()
+      engine.restartAs('charlie')
+      assert.equal(spawn.children.length, 2)
+      assert.equal(engine.name, 'charlie')
+    })
+
+    it('a READY read after its engine exited leaves the next engine alone: its key stays and it is not counted as running', async () => {
+      // The stopped engine's last line reaches masond after its exit.
+      const spawn = fakeSpawn((_signal, child) => {
+        child.exit(0)
+        child.line('READY socket=a front=b pid=1')
+      })
+      let ready = 0
+      const { engine, lines } = supervisor('late', {
+        binary: '/opt/mason-engine',
+        spawn,
+        clock: new FakeClock(),
+        random: () => 0.5,
+        name: 'alpha',
+        onReady: (): void => {
+          ready++
+        },
+      })
+      engine.start()
+      engine.restartAs('bravo')
+      await until(() => spawn.children.length === 2)
+      await until(() => lines.includes('engine: READY socket=a front=b pid=1'))
+      assert.equal(engine.status().state, 'starting')
+      assert.equal(ready, 0)
+      assert(existsSync(engine.paths.key), 'the new engine’s key is kept')
+      spawn.children[1]!.line('READY socket=a front=b pid=2')
+      await until(() => engine.status().state === 'running')
+      assert.equal(ready, 1)
+      await engine.stop()
+    })
+
+    it('admin sends a JSON body', async () => {
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const { engine } = supervisor('admin-body', { binary })
+      engine.start()
+      await until(() => engine.status().state === 'running')
+      const answer = await engine.admin('PUT', '/v1/hub/cluster', {
+        body: { name: 'x' },
+      })
+      assert.equal(answer.status, 200)
+      await engine.stop()
+    })
+
+    it('--mesh-port parses and passes to an installed service; defaultPorts.mesh is 9330', () => {
+      assert.equal(defaultPorts.mesh, 9330)
+      const parsed = parseRoleCommand('worker', ['--mesh-port', '19391'])
+      assert.equal(parsed.options.meshPort, 19391)
+      assert.deepEqual(parsed.serviceArgs, ['--mesh-port', '19391'])
+      assert.throws(
+        () => parseRoleCommand('worker', ['--mesh-port', 'x']),
+        /--mesh-port must be a port number/,
+      )
     })
   })
 
@@ -1184,14 +1326,39 @@ const wait = setInterval(() => {
       })
       try {
         const host = await c.startHost('h1')
-        for (const node of [c.master, c.workers.get('w1')!, host])
-          await until(() => node.engine?.status().state === 'running')
-        for (const name of ['master', 'w1', 'h1'])
-          assert.equal(
-            fakeEngineStarts(path.join(root, 'cluster', `${name}-daemon`))
-              .length,
-            1,
+        // Each engine runs under its node's mesh name: the master's is its
+        // host name's, and the nodes on the same computer took -2 and -3,
+        // so their engines restarted once under them.
+        for (const [name, node] of [
+          ['master', c.master],
+          ['w1', c.workers.get('w1')!],
+          ['h1', host],
+        ] as const)
+          await until(
+            () =>
+              node.engine?.status().state === 'running' &&
+              node.mesh.saved()?.name === node.engine.name,
+            30_000,
+          ).catch((error: unknown) => {
+            const state = node.engine?.status()
+            throw new Error(
+              `${name}: ${(error as Error).message}: engine ${state?.state} as ${node.engine?.name} (restarts ${state?.restarts}, last exit ${state?.lastExit}), saved ${node.mesh.saved()?.name}, push refused ${node.mesh.status()}`,
+            )
+          })
+        // The last start runs under the mesh name (a first start stopped
+        // at once for its new name may not have recorded itself).
+        for (const [name, node] of [
+          ['master', c.master],
+          ['w1', c.workers.get('w1')!],
+          ['h1', host],
+        ] as const) {
+          const starts = fakeEngineStarts(
+            path.join(root, 'cluster', `${name}-daemon`),
           )
+          assert(starts.length <= (name === 'master' ? 1 : 2), name)
+          const argv = starts.at(-1)!.argv
+          assert.equal(argv[argv.indexOf('--name') + 1], node.engine!.name)
+        }
         for (const node of [c.master, host]) {
           await until(() => node.engine?.status().version)
           const response = await fetch(
@@ -1202,7 +1369,7 @@ const wait = setInterval(() => {
           const info = asNodeInfo(await response.json())
           assert.deepEqual(info.engine, {
             state: 'running',
-            restarts: 0,
+            restarts: node === host ? 1 : 0,
             version: FAKE_ENGINE_VERSION,
           })
         }
