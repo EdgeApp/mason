@@ -137,8 +137,9 @@ export function asAssignment(value: unknown): NodeAssignment {
     labels: asOptional(asNodeLabels),
     slots: asOptional((slots: unknown): number => {
       const out = asNumber(slots)
-      if (!Number.isSafeInteger(out) || out < 1 || out > 64)
-        throw new Error('slots is 1–64')
+      // No slots disables a worker: it keeps its link but is given no work.
+      if (!Number.isSafeInteger(out) || out < 0 || out > 64)
+        throw new Error('slots is 0–64')
       return out
     }),
     workspaceRoots: asOptional((roots: unknown): string[] => {

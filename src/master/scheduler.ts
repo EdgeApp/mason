@@ -808,6 +808,7 @@ export class Scheduler {
           (node) =>
             node.role === 'worker' &&
             node.connected &&
+            node.slots > 0 &&
             node.labels.includes(SETUP_LABEL),
         )
       const reason = connected
@@ -1730,6 +1731,8 @@ export class Scheduler {
     node: NodeRecord,
     inventory: FullInventory,
   ): boolean {
+    // A worker with no slots is disabled: it matches no stage.
+    if (node.slots === 0) return false
     const choices = alternatives(stage.on)
     return (
       choices.length === 0 ||

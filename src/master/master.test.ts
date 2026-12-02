@@ -871,6 +871,93 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('schema 36 keeps every node and lets a worker have no slots', () => {
+    const db = new DatabaseSync(path.join(root, 'no-slots.sqlite'))
+    migrateMaster(db)
+    // Back to schema 35, whose nodes table checked slots 1–64.
+    db.exec(`DROP TABLE nodes;
+    CREATE TABLE nodes (
+      id INTEGER PRIMARY KEY,
+      fingerprint TEXT NOT NULL UNIQUE,
+      public_key TEXT NOT NULL,
+      certificate_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('worker','host')),
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL CHECK(port >= 0 AND port <= 65535),
+      name TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT '',
+      labels TEXT NOT NULL DEFAULT '[]',
+      version TEXT NOT NULL DEFAULT '',
+      added_at INTEGER NOT NULL,
+      last_seen INTEGER,
+      removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+      slots INTEGER NOT NULL DEFAULT 1 CHECK(slots BETWEEN 1 AND 64),
+      workspace_roots TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
+    INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots) VALUES
+      ('a','pa','ca','worker','h',1,'a','mac','["setup"]','1.0.0',5,6,0,2,'["/w"]'),
+      ('b','pb','cb','host','h',2,'b','','[]','',7,NULL,1,1,'[]');
+    UPDATE meta SET value='35' WHERE key='master_schema';`)
+    assert.throws(() =>
+      db.exec("UPDATE nodes SET slots=0 WHERE fingerprint='a'"),
+    )
+    migrateMaster(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT id,fingerprint,public_key,certificate_hash,role,host,port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots FROM nodes ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        {
+          id: 1,
+          fingerprint: 'a',
+          public_key: 'pa',
+          certificate_hash: 'ca',
+          role: 'worker',
+          host: 'h',
+          port: 1,
+          name: 'a',
+          type: 'mac',
+          labels: '["setup"]',
+          version: '1.0.0',
+          added_at: 5,
+          last_seen: 6,
+          removed: 0,
+          slots: 2,
+          workspace_roots: '["/w"]',
+        },
+        {
+          id: 2,
+          fingerprint: 'b',
+          public_key: 'pb',
+          certificate_hash: 'cb',
+          role: 'host',
+          host: 'h',
+          port: 2,
+          name: 'b',
+          type: '',
+          labels: '[]',
+          version: '',
+          added_at: 7,
+          last_seen: null,
+          removed: 1,
+          slots: 1,
+          workspace_roots: '[]',
+        },
+      ],
+    )
+    db.exec("UPDATE nodes SET slots=0 WHERE fingerprint='a'")
+    assert.throws(() =>
+      db.exec("UPDATE nodes SET slots=65 WHERE fingerprint='a'"),
+    )
+    assert.throws(() =>
+      db.exec("UPDATE nodes SET slots=-1 WHERE fingerprint='a'"),
+    )
+    db.close()
+  })
+
   it('U18.10 schema 19 turns project_env and project_files into default variants and drops them', () => {
     const db = new DatabaseSync(path.join(root, 'variants.sqlite'))
     migrateMaster(db)
@@ -2006,8 +2093,15 @@ describe('Master database, setup and import', function () {
         [kept.name, kept.labels, kept.slots],
         ['alpha', ['setup', 'fast'], 3],
       )
+      // No slots disables a worker; fewer, more or a fraction is refused.
+      const disabled = await api(node, 'PUT', route, admin, { slots: 0 })
+      assert.equal(disabled.status, 200)
+      assert.equal(disabled.json.slots, 0)
+      await api(node, 'PUT', route, admin, { slots: 3 })
       for (const body of [
-        { slots: 0 },
+        { slots: -1 },
+        { slots: 65 },
+        { slots: 1.5 },
         { name: '' },
         { labels: 'setup' },
         { labels: Array.from({ length: 21 }, (_, i) => `l${i}`) },

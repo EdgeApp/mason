@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 35
+export const MASTER_SCHEMA = 36
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -815,6 +815,35 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       key TEXT PRIMARY KEY, project_id INTEGER NOT NULL, commit_sha TEXT NOT NULL,
       file TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL
     ) STRICT;`),
+  // 36: a worker with no slots is disabled, so slots may be 0. SQLite
+  // cannot change a column's check, so the table is copied.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE nodes_36 (
+      id INTEGER PRIMARY KEY,
+      fingerprint TEXT NOT NULL UNIQUE,
+      public_key TEXT NOT NULL,
+      certificate_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('worker','host')),
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL CHECK(port >= 0 AND port <= 65535),
+      name TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT '',
+      labels TEXT NOT NULL DEFAULT '[]',
+      version TEXT NOT NULL DEFAULT '',
+      added_at INTEGER NOT NULL,
+      last_seen INTEGER,
+      removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+      slots INTEGER NOT NULL DEFAULT 1 CHECK(slots BETWEEN 0 AND 64),
+      workspace_roots TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
+    INSERT INTO nodes_36(id,fingerprint,public_key,certificate_hash,role,host,
+      port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots)
+      SELECT id,fingerprint,public_key,certificate_hash,role,host,
+      port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots
+      FROM nodes;
+    DROP TABLE nodes;
+    ALTER TABLE nodes_36 RENAME TO nodes;`),
 ]
 
 /** Moves `account_addresses` into `account_emails` (migration 34). */

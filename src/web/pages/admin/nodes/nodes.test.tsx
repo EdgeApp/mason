@@ -103,6 +103,11 @@ describe('Nodes', () => {
       'worker · macos-arm64 · 1 slot',
     )
     assert.equal(
+      nodeSummary(workerNode({ slots: 0, labels: ['setup'] })),
+      'worker · macos-arm64 · disabled · setup',
+      'a worker with no slots is disabled',
+    )
+    assert.equal(
       nodeTools({
         a: ['1'],
         b: '2',
