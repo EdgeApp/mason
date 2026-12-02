@@ -2739,14 +2739,18 @@ with `--web-plain` must name one, as its session cookie is HTTPS-only. A
 worker in the master's process (`masond master --worker`) has no listener
 of its own: the master's 9300 serves its engine.
 
-The listener serves `GET /api/v2/node`, which needs no credential, and
-`/api/v2/test-devices`; every other path is 404 `Not found`. There is no
-web page and no sign-in: only an API key (`Authorization: Bearer`) may use
-test devices, with the permissions above. The worker decides each key from
-its own copy of the master's keys (Worker authentication, below), so it
-keeps serving while its master is away, for the cluster's offline grace.
-No credential, or a key its copy does not hold (unknown, revoked, expired
-or with the wrong secret), is 401 `An API key is required`.
+The listener serves `GET /api/v2/node` and `GET /ticket`, which need no
+credential, `/api/v2/test-devices` and `GET /api/v2/session`; every other
+path is 404 `Not found`. There is no web page yet. An API key
+(`Authorization: Bearer`) may use test devices with the permissions above,
+and so may a person signed in at the host or the master, through a device
+ticket (Device tickets, below). The worker decides each key and session
+from its own copy of the master's keys and accounts (Worker
+authentication, below), so it keeps serving while its master is away, for
+the cluster's offline grace. A key its copy does not hold (unknown,
+revoked, expired or with the wrong secret) is 401 `An API key is
+required`, as is a request with no credential, except a browser's (one
+that accepts `text/html`), which is sent to sign in.
 
 ```ts
 import type { WorkerNodeInfo } from "@mason/api";
@@ -2798,3 +2802,67 @@ none: the master's own listener serves its engine.
 - **Revocation while away.** A key revoked, or a creator disabled, while
   a worker cannot reach its master keeps working on that worker until its
   link is back or the grace runs out.
+
+### Device tickets
+
+Every worker page needs sign-in, and a worker has no sign-in of its own:
+a person signs in at the host or the master, which sends the browser on to
+the worker with a device ticket. The worker turns the ticket into its own
+session.
+
+- **A ticket** is `mdt1.<payload>.<signature>`: a JSON payload
+  `{sub, role, perms, node, iat, exp}` (the person's `account:<id>`, their
+  role and `testDevices.*` permissions, and the worker it is for), signed
+  by the master's identity key. Only the master signs tickets; it may be
+  used for five minutes. `node` is the worker's fingerprint
+  (`mldsa65:…`, as `GET /api/v2/nodes` lists it), never its name, which
+  need not be unique.
+- **`POST /api/v2/device-tickets`**, on the master or the host, for a
+  signed-in person with `testDevices.read` and the session's CSRF proof,
+  takes `{"node": "<fingerprint>", "next": "/api/v2/test-devices/devices"}`
+  and answers `{"ticket": "mdt1.…", "url": "https://<worker>/ticket?t=…"}`.
+  `next` is a path on the worker (`/` when left out); anything else is 400
+  `next must be a path`. An API key is 401
+  `Device tickets are for signed-in people; API keys call /api/v2/test-devices directly`.
+  A node that is not a connected worker (unknown, removed, a host, or
+  named by its name) is 404 `No connected worker has that fingerprint`; a
+  worker that has not reported its address on its current link (one in
+  the master's own process has none, and one whose last sync carried no
+  listener has none either) is 409 `The worker has not reported its address`.
+- **`GET /device-ticket?node=<fingerprint>&next=<path>`** is the browser's
+  form: signed in, a 302 to that `url`; signed out, a 302 to sign-in
+  (`/sign-in` on the master, `/auth/login` on the host), which comes back
+  here. The master's session cookie is SameSite=Strict, so a browser that
+  arrives from another site without it gets a page (no script, `no-store`)
+  that opens the same address again from the master's own origin.
+- **On the host** the host asks its master over the link, which re-checks
+  the account (enabled, its current role) before it signs. With its
+  master unreachable the host answers 503
+  `The host cannot open a worker while its master is unreachable`.
+- **On the worker**, `GET /ticket?t=<ticket>&next=<path>` checks `next`
+  first (a path on the worker, else 400
+  `next must be a path on this worker`), then the ticket: its signature by
+  the paired master's key, its expiry, that it names this worker's
+  fingerprint, and that the worker's copy holds the account, enabled. A
+  ticket that fails is 401 naming the check, for example
+  `The device ticket is for another node`. A good ticket sets the
+  worker's own session cookie (HttpOnly, Secure, SameSite=Lax, eight
+  hours) and 302s to `next`. Lax lets the cookie go with that redirect,
+  which continues a navigation another site started. The cookie is
+  `mason_worker_<16 hex>`, from a digest of the worker's fingerprint:
+  cookies are not scoped by port, and two workers at one host name keep a
+  session each.
+- **A worker session** acts as `account:<id>`. Its role is read from the
+  worker's copy on every request (an account disabled or removed since is
+  401), and its permissions are the ticket's, cut to that role's. Any
+  request but `GET` and `HEAD` comes from the worker's own origin (an
+  `Origin` on the `Host` it was sent to) and sends the session's proof in
+  `x-mason-csrf`, as on the host, else 403 `Invalid request proof`. Sessions and tickets
+  follow the same offline grace as keys. `GET /api/v2/session` on the
+  worker answers a session's `sub`, `role`, `permissions` and `csrf`, and
+  401 otherwise.
+- **A browser without a credential** (one that accepts `text/html`) is
+  sent to the host's `/device-ticket`, with this worker's fingerprint as
+  `node` and the path it asked for as `next`; to the master's when the
+  `host` setting has no origin. With neither origin set it is 401
+  `Sign in on the master: no address is set`.

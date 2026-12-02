@@ -9,6 +9,7 @@ import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { WorkerAuth } from './workerAuth.js'
+import { deviceTicketMethods } from './deviceTickets.js'
 import { MasterAuth } from './auth.js'
 import { Forwarder } from './forward.js'
 import { People } from './people.js'
@@ -336,7 +337,7 @@ export class Master {
                 ),
                 this.workerAuth.methods(),
               )
-            : this.hosts.methods(),
+            : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
           options.methods?.(role) ?? {},
         ),
       ...(options.heartbeatMs == null

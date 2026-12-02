@@ -4,7 +4,7 @@ import {
   type IncomingHttpHeaders,
   type OutgoingHttpHeaders,
 } from 'node:http'
-import { actorPermissions, can } from '../master/permissions.js'
+import { actorPermissions, can, listRefusal } from '../master/permissions.js'
 import type { Actor } from '../master/roles.js'
 import type { Permission } from '../shared/permissions.js'
 import type { EngineStatus } from './engine.js'
@@ -102,9 +102,7 @@ function refusal(
       return undefined
   }
   if (can(actor, needed)) return undefined
-  return actor.permissions != null && !actor.permissions.includes(needed)
-    ? `This key's permission list does not include ${needed}`
-    : `This needs the ${needed} permission`
+  return listRefusal(actor, needed) ?? `This needs the ${needed} permission`
 }
 
 /** The actor's `testDevices.*` permissions, in the shared list's order, for the engine. */

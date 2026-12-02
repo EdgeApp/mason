@@ -106,14 +106,27 @@ export function actorPermissions(actor: Actor): Permission[] {
 }
 
 /**
+ * The refusal for an action the actor's list leaves out, or none when the
+ * list has it: a key's names its permission list; a worker session, whose
+ * list is its ticket's, names the permission it needs.
+ */
+export function listRefusal(actor: Actor, action: Action): string | undefined {
+  if (actor.permissions == null || actor.permissions.includes(action))
+    return undefined
+  return actor.label.startsWith('key:')
+    ? `This key's permission list does not include ${action}`
+    : `This needs the ${action} permission`
+}
+
+/**
  * Refuses an action the actor may not take, before the request names its
  * project: a list then shows only what a key's scopes cover.
  */
 export function allowRole(actor: Actor, action: Action): void {
   if (can(actor, action)) return
-  if (actor.permissions != null && !actor.permissions.includes(action))
-    throw new Forbidden(`This key's permission list does not include ${action}`)
-  throw new Forbidden(`Not allowed for the ${actor.role} role`)
+  throw new Forbidden(
+    listRefusal(actor, action) ?? `Not allowed for the ${actor.role} role`,
+  )
 }
 
 /** What a request acts on, for a key's project and branch scopes. */
