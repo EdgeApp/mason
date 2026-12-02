@@ -10,13 +10,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/config"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
+	"github.com/devicelab-dev/maestro-runner/pkg/report"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
 	"github.com/urfave/cli/v2"
 )
@@ -567,5 +571,177 @@ func TestCommand_Arguments(t *testing.T) {
 	err := app.Run([]string{"mason-engine", "serve", "--admin-socket", "a", "--front-socket", "f", "--principal-key-file", "k", "--name", "n", "extra"})
 	if err == nil || !strings.Contains(err.Error(), "no arguments") || ExitCode(err) != 2 {
 		t.Fatalf("extra argument: %v", err)
+	}
+}
+
+// startAuditEngine is an in-process engine named n1 with an audit dir,
+// whose mock phones attach with the mock driver.
+func startAuditEngine(t *testing.T) *engine {
+	t.Helper()
+	dir := shortTemp(t)
+	t.Setenv(daemon.EnvHome, "")
+	t.Cleanup(func() { config.SetCacheDir("") })
+	e := &engine{t: t, dir: dir, key: bytes.Repeat([]byte{7}, KeySize), out: &syncBuf{}, done: make(chan error, 1)}
+	if err := os.WriteFile(filepath.Join(dir, "key"), e.key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opts = Options{Home: filepath.Join(dir, "home"), AdminSocket: filepath.Join(dir, "engine", "admin.sock"),
+		FrontSocket: filepath.Join(dir, "engine", "front.sock"), KeyFile: filepath.Join(dir, "key"), Name: "n1",
+		ShareLocal: true, AuditDir: filepath.Join(dir, "audit")}
+	deps := func() daemon.Deps {
+		return daemon.Deps{
+			Version: "test",
+			NewDriver: func(ctx context.Context, id string, cfg daemon.AttachConfig) (core.Driver, daemon.DriverInfo, func(), error) {
+				return mock.New(mock.Config{Platform: "android", DeviceID: id}), daemon.DriverInfo{DriverName: "mock", Platform: "android",
+					Device: report.Device{ID: id, Platform: "android"}}, func() {}, nil
+			},
+			ListDevices: func(platform string) []daemon.DeviceInfo {
+				return []daemon.DeviceInfo{
+					{ID: "mock-1", Name: "Pixel One", Model: "Pixel 8", Platform: "android", Kind: "device", Ready: true, State: "device"},
+					{ID: "mock-2", Name: "Pixel Two", Model: "Pixel 8", Platform: "android", Kind: "device", Ready: true, State: "device"},
+				}
+			},
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.stop = cancel
+	stdin, w := io.Pipe()
+	e.stdin = w
+	go func() { e.done <- Serve(ctx, e.opts, stdin, e.out, deps) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-e.done:
+		case <-time.After(15 * time.Second):
+			t.Error("engine did not stop")
+		}
+	})
+	if line := e.ready(); !strings.Contains(line, "READY") {
+		t.Fatalf("startup: %s", line)
+	}
+	return e
+}
+
+// auditPage is GET /v1/audit on the admin socket, raw.
+func (e *engine) auditPage(after int) (status int, contentType string, records []map[string]any, last float64) {
+	e.t.Helper()
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", e.opts.AdminSocket)
+	}}}
+	res, err := c.Get("http://engine/v1/audit?after=" + strconv.Itoa(after))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var page struct {
+		Records []map[string]any `json:"records"`
+		Last    float64          `json:"last"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&page)
+	return res.StatusCode, res.Header.Get("Content-Type"), page.Records, page.Last
+}
+
+func (e *engine) frontLabel(method, path, lease string, body any) answer {
+	e.t.Helper()
+	now := time.Now().Unix()
+	p := SignPrincipal(e.key, daemon.Principal{Sub: "key:7", Role: "developer", Perms: []string{daemon.PermTestDevicesRead, daemon.PermTestDevicesLease},
+		Node: e.opts.Name, IssuedAt: now, Expires: now + 60, Addr: "192.0.2.10", Label: "call-label"})
+	return e.callWith(e.opts.FrontSocket, method, path, p, map[string]string{daemon.HeaderLease: lease}, body)
+}
+
+// Ids in the client's form (P23): every request on the front socket
+// passes the mesh router, which takes this node's @n1 off the lease and
+// puts it back on every id in the answer; the records hold the ids as the
+// client does.
+func TestServe_AuditIdsInTheClientsForm(t *testing.T) {
+	e := startAuditEngine(t)
+	a := e.frontLabel("POST", "/v1/leases", "", map[string]any{"device": "mock-1", "holder": "lease-label"})
+	lease, _ := a.body["lease"].(map[string]any)
+	id, _ := lease["id"].(string)
+	if a.status != 200 || !strings.HasSuffix(id, "@n1") {
+		t.Fatalf("lease: %+v", a)
+	}
+	if a := e.frontLabel("POST", "/v1/devices/mock-1@n1/attach", id, map[string]any{"platform": "android"}); a.status != 200 && a.code() != "" {
+		t.Logf("attach: %+v", a)
+	}
+	if a := e.frontLabel("POST", "/v1/devices/mock-1@n1/commands/tapOn", id, map[string]any{"text": "Login"}); a.status != 200 {
+		t.Fatalf("tapOn: %+v", a)
+	}
+	if a := e.frontLabel("DELETE", "/v1/leases/"+id, id, nil); a.status != 200 {
+		t.Fatalf("release: %+v", a)
+	}
+	status, ct, recs, last := e.auditPage(0)
+	if status != 200 || ct != daemon.AuditContentType || len(recs) == 0 || int(last) != len(recs) {
+		t.Fatalf("audit: %d %q %d records, last %v", status, ct, len(recs), last)
+	}
+	names := []string{}
+	for _, r := range recs {
+		names = append(names, r["name"].(string))
+		if r["leaseId"] != id || r["deviceId"] != "mock-1@n1" || r["node"] != "n1" || r["platform"] != "android" || r["deviceModel"] != "Pixel 8" {
+			t.Errorf("record %v", r)
+		}
+		if r["name"] == "tapOn" && (r["clientLabel"] != "call-label" || r["clientAddress"] != "192.0.2.10" || r["principal"] != "key:7") {
+			t.Errorf("tapOn record %v", r)
+		}
+		if strings.HasPrefix(r["name"].(string), "lease.") && r["clientLabel"] != "lease-label" {
+			t.Errorf("lease record %v", r)
+		}
+	}
+	if strings.Join(names, ",") != "lease.acquire,tapOn,lease.release" {
+		t.Errorf("names: %v", names)
+	}
+}
+
+// Records leave the engine as they were spooled (P25): the mesh router
+// rewrites no id inside a record's args, the answer is typed
+// application/vnd.mason.audit+json, and an error answer stays JSON.
+func TestServe_AuditRecordsLeaveAsSpooled(t *testing.T) {
+	e := startAuditEngine(t)
+	a := e.frontLabel("POST", "/v1/leases", "", map[string]any{"device": "mock-2", "holder": "e2"})
+	lease, _ := a.body["lease"].(map[string]any)
+	id, _ := lease["id"].(string)
+	if a.status != 200 {
+		t.Fatalf("lease: %+v", a)
+	}
+	e.frontLabel("POST", "/v1/devices/mock-2@n1/attach", id, map[string]any{"platform": "android"})
+	if a := e.frontLabel("PUT", "/v1/devices/mock-2@n1/vars", id, map[string]any{"device": "x", "lease": "y"}); a.status != 200 {
+		t.Fatalf("vars: %+v", a)
+	}
+	yaml := "appId: com.example\nenv:\n  lease: y\nproperties:\n  device: x\n---\n- back\n"
+	if a := e.frontLabel("POST", "/v1/devices/mock-2@n1/flows", id, map[string]any{"yaml": yaml}); a.status != 200 {
+		t.Fatalf("flow: %+v", a)
+	}
+	status, ct, recs, _ := e.auditPage(0)
+	if status != 200 || ct != daemon.AuditContentType {
+		t.Fatalf("audit: %d %q", status, ct)
+	}
+	var vars, flow map[string]any
+	for _, r := range recs {
+		switch r["name"] {
+		case "vars":
+			vars = r
+		case "inline.yaml":
+			flow = r
+		}
+	}
+	if vars == nil || flow == nil {
+		t.Fatalf("records: %v", recs)
+	}
+	raw, _ := json.Marshal(vars["argsRedacted"])
+	if string(raw) != `{"vars":{"device":"x","lease":"y"}}` || vars["deviceId"] != "mock-2@n1" || vars["leaseId"] != id {
+		t.Errorf("vars record: %s %v", raw, vars)
+	}
+	args, _ := flow["argsRedacted"].(map[string]any)
+	env, _ := args["env"].(map[string]any)
+	props, _ := args["properties"].(map[string]any)
+	if env["lease"] != "y" || props["device"] != "x" || flow["leaseId"] != id {
+		t.Errorf("flow record: %v", flow)
+	}
+	a = e.admin("GET", "/v1/audit?limit=x", nil)
+	if a.status != 400 || !strings.HasPrefix(a.header.Get("Content-Type"), "application/json") {
+		t.Errorf("a bad query: %d %q", a.status, a.header.Get("Content-Type"))
+	}
+	if a := e.front("GET", "/v1/audit", nil); a.status != 403 {
+		t.Errorf("front audit: %+v", a)
 	}
 }

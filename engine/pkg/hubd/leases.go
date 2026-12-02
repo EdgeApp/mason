@@ -43,6 +43,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -95,6 +96,15 @@ type leaseEntry struct {
 	releaseCloud func() *cloudprov.DeviceMinutes
 	cloudDone    chan struct{}
 	cloudMinutes *cloudprov.DeviceMinutes
+	// recorded is set once the lease's lease.acquire or lease.reserve is
+	// recorded ok, or restore brought the lease back: only such a lease
+	// records its end. unrecordedEnd is the reason of an end that came
+	// before that, recorded once the acquisition is (recordGrant). endedBy
+	// is the record context of the request that ended the lease, nil when
+	// none did. All three are under leaseTable.mu.
+	recorded      bool
+	unrecordedEnd string
+	endedBy       *audit.Origin
 }
 
 // The reasons a lease ends, as the hub logs them; leaseEndEvent names the
@@ -121,6 +131,111 @@ func leaseEndEvent(reason string) string {
 		return "lease.expired"
 	}
 	return "lease.released"
+}
+
+// leaseEndName is the record an ended lease writes: lease.release for a
+// release, lease.expire when its window ran out or its cloud device was
+// released, lease.end for every other end.
+func leaseEndName(reason string) string {
+	switch reason {
+	case endReleased:
+		return audit.LeaseRelease
+	case endExpired, endCloudReleased:
+		return audit.LeaseExpire
+	}
+	return audit.LeaseEnd
+}
+
+// recordLease records lease action name on device, about lease e: with
+// o's principal, address and entry node, or as e's holder when o names no
+// principal (an action the engine took on its own), and always with e's
+// id and label. The caller holds neither Server.leaseMu nor
+// leaseTable.mu.
+func (s *Server) recordLease(o audit.Origin, e *leaseEntry, device, name string, args any, result audit.Result, errText string) {
+	rec := s.Audit()
+	if !rec.Enabled() {
+		return
+	}
+	s.leases.mu.Lock()
+	if o.Principal == "" {
+		o = audit.Origin{Principal: e.holder}
+	}
+	o.Label, o.LeaseID, o.FlowID = e.label, e.id, ""
+	s.leases.mu.Unlock()
+	rec.Record(audit.Entry{Origin: o, Device: device, Kind: audit.KindLease, Name: name, Args: args, Result: result, Error: errText})
+}
+
+// recordGrant records the lease.acquire or lease.reserve (name) of e,
+// whose acquisition committed, and marks e recorded, so its end is
+// recorded too; an end that came before this is recorded now.
+func (s *Server) recordGrant(o audit.Origin, e *leaseEntry, name string) {
+	if !s.Audit().Enabled() {
+		return
+	}
+	s.recordLease(o, e, e.device, name, nil, audit.ResultOK, "")
+	s.leases.mu.Lock()
+	e.recorded = true
+	reason := e.unrecordedEnd
+	e.unrecordedEnd = ""
+	s.leases.mu.Unlock()
+	if reason != "" {
+		s.recordLeaseEnd(e, e.device, reason)
+	}
+}
+
+// recordRefusedGrant records the refusal of an acquire or reserve (name)
+// of listed device: the record context of the request, with the label its
+// lease would have had.
+func (s *Server) recordRefusedGrant(o audit.Origin, label, device, name string, e *daemon.Error) {
+	rec := s.Audit()
+	if !rec.Enabled() {
+		return
+	}
+	o.Label, o.LeaseID, o.FlowID = label, "", ""
+	rec.Record(audit.Entry{Origin: o, Device: device, Kind: audit.KindLease, Name: name, Result: audit.ResultRefused, Error: e.Message})
+}
+
+// recordLeaseEnd records the end of e on device, by reason (leaseEndName),
+// with the record context of the request that ended it (endedBy), or as
+// its holder's. A lease whose acquisition is not recorded records no end
+// here: the end is kept for recordGrant, which records it once the
+// acquisition is, and is never recorded when the acquisition failed.
+func (s *Server) recordLeaseEnd(e *leaseEntry, device, reason string) {
+	if !s.Audit().Enabled() {
+		return
+	}
+	s.leases.mu.Lock()
+	if !e.recorded {
+		e.unrecordedEnd = reason
+		s.leases.mu.Unlock()
+		return
+	}
+	var o audit.Origin
+	if e.endedBy != nil {
+		o = *e.endedBy
+	}
+	s.leases.mu.Unlock()
+	s.recordLease(o, e, device, leaseEndName(reason), map[string]any{"reason": reason}, audit.ResultOK, "")
+}
+
+// leaseRoute is the route of a request, as a lease.refused record names
+// it: the pattern it was served under, else its method and path.
+func leaseRoute(r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	return r.Method + " " + r.URL.Path
+}
+
+// refuse answers a request the lease gate refused on device id, and
+// records it as lease.refused with the route and the request's own record
+// context.
+func (s *Server) refuse(w http.ResponseWriter, r *http.Request, id string, e *daemon.Error) {
+	if rec := s.Audit(); rec.Enabled() {
+		rec.Record(audit.Entry{Origin: daemon.RecordContextFrom(r), Device: id, Kind: audit.KindLease, Name: audit.LeaseRefused,
+			Args: map[string]any{"route": leaseRoute(r)}, Result: audit.ResultRefused, Error: e.Message})
+	}
+	daemon.WriteError(w, e)
 }
 
 // startWork counts a request or an attach under live lease e; false when
@@ -781,6 +896,8 @@ func withLease(r *http.Request, e *leaseEntry) *http.Request {
 // request that runs it.
 func withLeaseWork(r *http.Request, e *leaseEntry, doneWork func()) *http.Request {
 	ctx := daemon.WithLeaseWindow(r.Context(), e.ended)
+	// The daemon's records of the request carry the lease.
+	ctx = daemon.WithLeaseInfo(ctx, daemon.LeaseInfo{ID: e.id, Label: e.label})
 	return r.WithContext(context.WithValue(ctx, leaseCtxKey{}, leaseCtx{e: e, doneWork: doneWork}))
 }
 
@@ -1074,22 +1191,24 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 				} else {
 					le = daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", id)
 				}
+				daemon.WriteError(w, le)
+				return
 			}
-			daemon.WriteError(w, le)
+			s.refuse(w, r, id, le)
 			return
 		}
 		if e != nil && s.leases.tearingDown(key) {
 			// A lease the sweeper started as the one before it ended: that
 			// lease's teardown (detach, shutdown) still runs on the device,
 			// and nothing under this one may run beside it.
-			daemon.WriteError(w, beingReleasedErr(id))
+			s.refuse(w, r, id, beingReleasedErr(id))
 			return
 		}
 		if e == nil && mode == daemon.LeaseIfHeld && s.leases.releasing(target) {
 			// The teardown of the device's ended lease may be shutting
 			// it down, or a selector lease booting it (an emulator by its
 			// AVD too): a stop or delete beside it would race it.
-			daemon.WriteError(w, beingReleasedErr(id))
+			s.refuse(w, r, id, beingReleasedErr(id))
 			return
 		}
 		if e == nil {
@@ -1098,7 +1217,7 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 		}
 		if fe := foreignLease(r, e, e.id); fe != nil {
 			s.LogForbidden(r, fe)
-			daemon.WriteError(w, fe)
+			s.refuse(w, r, id, fe)
 			return
 		}
 		if mode == daemon.LeaseIfHeld {
@@ -1111,7 +1230,7 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 			// (endStoppedLease), leaving its own work out first, so the
 			// teardown is done before it answers.
 			if !s.leases.startWork(e) {
-				daemon.WriteError(w, leaseExpiredErr(e))
+				s.refuse(w, r, id, leaseExpiredErr(e))
 				return
 			}
 			var once sync.Once
@@ -1141,7 +1260,7 @@ var leaseUnwindGrace = time.Second
 // available and a new lease on it is DEVICE_IN_USE ("being released").
 func (s *Server) serveLeased(w http.ResponseWriter, r *http.Request, e *leaseEntry, h http.HandlerFunc) {
 	if !s.leases.startWork(e) {
-		daemon.WriteError(w, leaseExpiredErr(e))
+		s.refuse(w, r, e.device, leaseExpiredErr(e))
 		return
 	}
 	lr, stop := underLease(r, e)
@@ -1395,7 +1514,12 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, req.TTLSec, claimNone)
+		if e != nil {
+			s.recordRefusedGrant(daemon.RecordContextFrom(r), label, d.ID, audit.LeaseAcquire, e)
+		}
 	} else {
+		// A selector that matches no device it can lease records nothing:
+		// no device was touched.
 		entry, e = s.leaseSelect(r, *req.Select, req.Cloud, holder, req.TTLSec)
 	}
 	if e != nil {
@@ -1419,8 +1543,10 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		attachedInfo, ae := s.Attach(ar.Context(), entry.device, &cfg)
 		stop()
 		if ae != nil {
-			// The request answers with the attach error.
+			// The request answers with the attach error. The lease was
+			// never recorded, so its end records nothing.
 			_ = s.endLease(entry, endAttachFailed)
+			s.recordLease(daemon.RecordContextFrom(r), entry, entry.device, audit.LeaseAcquire, nil, audit.ResultFailed, ae.Message)
 			daemon.WriteError(w, ae)
 			return
 		}
@@ -1441,9 +1567,12 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		s.leases.mu.Unlock()
 	}
 	result := daemon.LeaseResult{Envelope: daemon.Envelope{OK: true}, Lease: l, Device: info}
-	if s.commitAcquisition(w, r, entry, result) {
-		daemon.WriteJSON(w, http.StatusOK, result)
+	if ce := s.commitAcquisition(w, r, entry, result); ce != nil {
+		s.recordLease(daemon.RecordContextFrom(r), entry, entry.device, audit.LeaseAcquire, nil, audit.ResultFailed, ce.Message)
+		return
 	}
+	s.recordGrant(daemon.RecordContextFrom(r), entry, audit.LeaseAcquire)
+	daemon.WriteJSON(w, http.StatusOK, result)
 }
 
 // attachLeased is ensureAttached for a request: under a lease (ctx from
@@ -1964,8 +2093,10 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 		s.leaseGone(w, id)
 		return
 	}
+	o := daemon.RecordContextFrom(r)
 	if fe := foreignLease(r, le, id); fe != nil {
 		s.LogForbidden(r, fe)
+		s.recordLease(o, le, le.device, audit.LeaseRenew, nil, audit.ResultRefused, fe.Message)
 		daemon.WriteError(w, fe)
 		return
 	}
@@ -1977,11 +2108,13 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	l, e := s.leases.renew(id, req.TTLSec)
 	s.leaseMu.Unlock()
 	if e != nil {
+		s.recordLease(o, le, le.device, audit.LeaseRenew, nil, audit.ResultFailed, e.Message)
 		daemon.WriteError(w, e)
 		return
 	}
 	if !le.cloud {
 		if err := s.saveLeases(); err != nil {
+			s.recordLease(o, le, le.device, audit.LeaseRenew, nil, audit.ResultFailed, err.Error())
 			daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
 			return
 		}
@@ -1989,6 +2122,7 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	l.Device = s.resolvedDevice(le)
 	l.AwaitingAttach = le.awaitingAttach.Load()
 	logger.Info("lease %s: %s renewed until %s", l.ID, l.Device, l.ExpiresAt)
+	s.recordLease(o, le, l.Device, audit.LeaseRenew, nil, audit.ResultOK, "")
 	daemon.WriteJSON(w, http.StatusOK, daemon.LeaseResult{Envelope: daemon.Envelope{OK: true}, Lease: l})
 }
 
@@ -2006,6 +2140,7 @@ func (s *Server) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 		p := daemon.CallerFrom(r.Context()).Principal
 		if !p.Has(daemon.PermTestDevicesManage) {
 			s.LogForbidden(r, fe)
+			s.recordLease(daemon.RecordContextFrom(r), e, e.device, audit.LeaseRelease, nil, audit.ResultRefused, fe.Message)
 			daemon.WriteError(w, fe)
 			return
 		}
@@ -2015,7 +2150,10 @@ func (s *Server) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 	l := e.view()
 	s.leases.mu.Unlock()
 	l.Device = s.resolvedDevice(e)
-	if err := s.endLease(e, endReleased); err != nil {
+	// The end records with this request's record context: a
+	// testDevices.manage release names the manager, not the holder.
+	o := daemon.RecordContextFrom(r)
+	if err := s.endLeaseBy(e, endReleased, &o); err != nil {
 		daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
 		return
 	}
@@ -2043,7 +2181,21 @@ var cloudLeaseReleaseWait = 30 * time.Second
 // endLease ends a lease: the device is detached, and shut down when the
 // hub booted it for the lease.
 func (s *Server) endLease(e *leaseEntry, reason string) error {
+	return s.endLeaseBy(e, reason, nil)
+}
+
+// endLeaseBy is endLease for a request that ends e: by, the request's
+// record context, becomes e's endedBy when this call is the one that ends
+// it, so its end record names that request's principal.
+func (s *Server) endLeaseBy(e *leaseEntry, reason string, by *audit.Origin) error {
 	s.leaseMu.Lock()
+	if by != nil {
+		s.leases.mu.Lock()
+		if s.leases.byID[e.id] == e {
+			e.endedBy = by
+		}
+		s.leases.mu.Unlock()
+	}
 	teardown := s.endLeaseLocked(e, reason)
 	s.leaseMu.Unlock()
 	teardown()
@@ -2194,13 +2346,15 @@ func (s *Server) shutDownBooted(e *leaseEntry, reason string) (teardown func()) 
 // The request's own work on its lease ends first, so unless other work
 // runs under the lease, the teardown is done before the request answers.
 func (s *Server) endStoppedLease(ctx context.Context, reason string, devices ...string) error {
+	// The ends record with the request's record context.
+	by := daemon.RecordContext(ctx)
 	ended := map[*leaseEntry]bool{}
 	end := func(e *leaseEntry) {
 		if e != nil && !ended[e] {
 			ended[e] = true
 			e.stopped.Store(true)
 			// A failed journal save comes back from the wait at the end.
-			_ = s.endLease(e, reason)
+			_ = s.endLeaseBy(e, reason, &by)
 		}
 	}
 	if v, ok := ctx.Value(leaseCtxKey{}).(leaseCtx); ok && v.e != nil {
@@ -2209,7 +2363,7 @@ func (s *Server) endStoppedLease(ctx context.Context, reason string, devices ...
 		if v.doneWork != nil {
 			v.doneWork()
 		}
-		_ = s.endLease(v.e, reason)
+		_ = s.endLeaseBy(v.e, reason, &by)
 	}
 	for _, d := range devices {
 		s.leases.mu.Lock()
@@ -2271,6 +2425,11 @@ func (s *Server) sweepLeases() {
 	for _, e := range missed {
 		logger.Info("lease %s: the window of the reservation on %s passed before it could start", e.id, e.device)
 		s.Events().Publish(daemon.Event{Type: "lease.expired", Device: e.device, Message: daemon.HolderName(e.holder)})
+		// It never reaches publishLeaseEnd: its end is recorded here.
+		s.recordLeaseEnd(e, e.device, endExpired)
+	}
+	for _, e := range started {
+		s.recordLease(audit.Origin{}, e, e.device, audit.LeaseStart, nil, audit.ResultOK, "")
 	}
 	granted := func(e *leaseEntry) {
 		logger.Info("lease %s: %s reserved by %s starts until %s", e.id, e.device, daemon.HolderName(e.holder), e.expires.UTC().Format(time.RFC3339))

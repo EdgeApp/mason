@@ -588,3 +588,46 @@ func TestRemoteHelp(t *testing.T) {
 		t.Errorf("test --help:\n%s", test)
 	}
 }
+
+// resolveRemote sends the client's label with every request to the
+// target: --holder when given, else defaultHolder(); without --target it
+// sets nothing.
+func TestResolveRemote_ClientLabel(t *testing.T) {
+	hook := hookBrand(nil).Remote
+	o := &daemonOpts{remoteName: "t"}
+	if err := resolveRemote(hook, o); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.Remote.Headers[HeaderClientLabel]; got != defaultHolder() || got == "" || o.Remote.Headers["X-Mason-Cli-Version"] != "2.0.0-test" {
+		t.Errorf("default label: %v", o.Remote.Headers)
+	}
+	o = &daemonOpts{remoteName: "t"}
+	o.lease.holder = "ci run 42"
+	if err := resolveRemote(hook, o); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.Remote.Headers[HeaderClientLabel]; got != "ci run 42" {
+		t.Errorf("--holder label: %q", got)
+	}
+	o = &daemonOpts{}
+	o.lease.holder = "ci run 42"
+	if err := resolveRemote(hook, o); err != nil || o.Remote != nil {
+		t.Errorf("without --target: %+v %v", o.Remote, err)
+	}
+	// Through the app, every request to the node carries it.
+	brandEnv(t)
+	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
+	n := newTestNode(t)
+	if _, errOut, code := runApp(t, NewApp(hookBrand(n)), "lease", "--target", "t", "--device", "mock-1", "--holder", "e1-lease"); code != 0 {
+		t.Fatalf("lease: exit %d %q", code, errOut)
+	}
+	reqs := n.requests()
+	if len(reqs) == 0 {
+		t.Fatal("no request reached the node")
+	}
+	for _, r := range reqs {
+		if got := r.header.Get(HeaderClientLabel); got != "e1-lease" {
+			t.Errorf("%s %s: label %q", r.method, r.path, got)
+		}
+	}
+}

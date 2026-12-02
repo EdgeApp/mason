@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
@@ -240,6 +242,9 @@ func (t *leaseTable) restore(r leaseRecord) (*leaseEntry, bool) {
 	}
 	e.awaitingAttach.Store(e.restored)
 	e.sharedAtGrant.Store(r.Shared)
+	// Its acquire or reserve was recorded before the restart: its end is
+	// recorded as any other's.
+	e.recorded = true
 	t.byID[e.id] = e
 	if starts.After(now) {
 		t.scheduleLocked(e)
@@ -380,9 +385,17 @@ func (s *Server) loadLeases() error {
 	changed := t.pruneJournal(time.Now()) || prunedRemoved
 	t.mu.Unlock()
 	var restored, kept, started, over int
+	// The records of the restart, made once the journal write that drops
+	// or starts their entries has been queued: a later restart, which no
+	// longer finds them as they were, repeats none.
+	var startedEntries []*leaseEntry
+	var expiredRecords []leaseRecord
 	for _, r := range f.Leases {
 		e, ok := t.restore(r)
 		if !ok {
+			if ranOut(r, t.now()) && !slices.ContainsFunc(expiredRecords, func(x leaseRecord) bool { return x.ID == r.ID }) {
+				expiredRecords = append(expiredRecords, r)
+			}
 			over++
 			if ends, err := time.Parse(time.RFC3339, r.ExpiresAt); err == nil && !t.now().Before(ends) && r.Booted && r.Device != "" {
 				t.mu.Lock()
@@ -400,6 +413,7 @@ func (s *Server) loadLeases() error {
 		} else {
 			started++
 			changed = true
+			startedEntries = append(startedEntries, e)
 			s.Events().Publish(daemon.Event{Type: "lease.granted", Device: e.device, Message: daemon.HolderName(e.holder)})
 		}
 	}
@@ -417,10 +431,38 @@ func (s *Server) loadLeases() error {
 			return err
 		}
 	}
+	for _, e := range startedEntries {
+		s.recordLease(audit.Origin{}, e, e.device, audit.LeaseStart, nil, audit.ResultOK, "")
+	}
+	for _, r := range expiredRecords {
+		s.recordJournalExpiry(r)
+	}
 	// The recorded boots are shut down by the lease sweeper, in a goroutine on
 	// its first tick, once the hub is serving: a start never waits on them, and
 	// a start that fails after this leaves them for the next one.
 	return s.queueLeases(false).wait()
+}
+
+// ranOut reports whether journal record r is a lease or reservation that
+// restore drops because its window ran out while the engine was down: one
+// it would otherwise restore, with a valid id, device and window.
+func ranOut(r leaseRecord, now time.Time) bool {
+	starts, err1 := time.Parse(time.RFC3339, r.StartsAt)
+	expires, err2 := time.Parse(time.RFC3339, r.ExpiresAt)
+	return (r.State == daemon.LeaseActive || r.State == daemon.LeaseScheduled) && err1 == nil && err2 == nil &&
+		r.ID != "" && r.Device != "" && starts.Before(expires) && !now.Before(expires)
+}
+
+// recordJournalExpiry records the lease.expire of journal record r, whose
+// window ran out while the engine was down: it never reaches
+// publishLeaseEnd. Its principal is its holder, its label the lease's.
+func (s *Server) recordJournalExpiry(r leaseRecord) {
+	rec := s.Audit()
+	if !rec.Enabled() {
+		return
+	}
+	rec.Record(audit.Entry{Origin: audit.Origin{Principal: r.Holder, Label: daemon.LeaseLabel(r.Label), LeaseID: r.ID}, Device: r.Device,
+		Kind: audit.KindLease, Name: audit.LeaseExpire, Args: map[string]any{"reason": endExpired}, Result: audit.ResultOK})
 }
 
 // Replay records share the acquisition routes' existing empty-device scope.
@@ -533,33 +575,31 @@ func (s *Server) acquisition(h http.HandlerFunc) http.HandlerFunc {
 
 // Until the optional attach succeeds, no snapshot may include this grant.
 // The replay and the lease become visible to the writer under the same lock.
-func (s *Server) commitAcquisition(w http.ResponseWriter, r *http.Request, e *leaseEntry, result daemon.LeaseResult) bool {
+// A failed commit answers the request with its error and returns it.
+func (s *Server) commitAcquisition(w http.ResponseWriter, r *http.Request, e *leaseEntry, result daemon.LeaseResult) *daemon.Error {
 	if e.cloud {
-		return true
+		return nil
 	}
 	key := r.Header.Get(daemon.HeaderRequestID)
 	t := s.leases
 	t.mu.Lock()
 	if t.byID[e.id] != e || s.ShuttingDown() {
 		t.mu.Unlock()
-		daemon.WriteError(w, leaseExpiredErr(e))
-		return false
+		return writeErr(w, leaseExpiredErr(e))
 	}
 	if key != "" {
 		if err := t.makeJournalRoom(key); err != nil {
 			t.mu.Unlock()
 			// The request answers with its own error.
 			_ = s.endLease(e, endReleased)
-			daemon.WriteError(w, daemon.WrapErr(daemon.CodeBusy, err))
-			return false
+			return writeErr(w, daemon.WrapErr(daemon.CodeBusy, err))
 		}
 		response, err := json.Marshal(result)
 		if err != nil {
 			t.mu.Unlock()
 			// The request answers with its own error.
 			_ = s.endLease(e, endReleased)
-			daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
-			return false
+			return writeErr(w, daemon.WrapErr(daemon.CodeInternal, err))
 		}
 		t.replays[key] = daemon.AcquisitionReplay{RequestID: key, LeaseID: e.id, Device: e.device, CompletedAt: time.Now().UTC(), Status: http.StatusOK, Response: response}
 	}
@@ -576,8 +616,13 @@ func (s *Server) commitAcquisition(w http.ResponseWriter, r *http.Request, e *le
 		t.mu.Unlock()
 		// The request answers with its own error.
 		_ = s.endLease(e, endReleased)
-		daemon.WriteError(w, daemon.WrapErr(daemon.CodeInternal, err))
-		return false
+		return writeErr(w, daemon.WrapErr(daemon.CodeInternal, err))
 	}
-	return true
+	return nil
+}
+
+// writeErr answers a request with e and returns it.
+func writeErr(w http.ResponseWriter, e *daemon.Error) *daemon.Error {
+	daemon.WriteError(w, e)
+	return e
 }
