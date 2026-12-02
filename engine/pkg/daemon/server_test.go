@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -325,6 +326,14 @@ func TestServer_Inspection(t *testing.T) {
 	}
 	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), map[string]any{"D": 4}, &vr); e == nil || e.Code != CodeUsage {
 		t.Fatalf("expected USAGE for non-string var, got %v", e)
+	}
+	// A wrapped map whose values are not strings, and a body that is not
+	// JSON, are USAGE too.
+	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), map[string]any{"vars": map[string]int{"E": 5}}, &vr); e == nil || e.Code != CodeUsage || !strings.Contains(e.Message, "invalid vars") {
+		t.Fatalf("expected USAGE for invalid wrapped vars, got %v", e)
+	}
+	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), json.RawMessage(`["E"]`), &vr); e == nil || e.Code != CodeUsage {
+		t.Fatalf("expected USAGE for a body that is not an object, got %v", e)
 	}
 	if _, err := env.c.Eval(ctx, "mock-1", "throw new Error('boom')"); codeOf(t, err) != CodeCommandFailed {
 		t.Fatalf("expected COMMAND_FAILED, got %v", err)
