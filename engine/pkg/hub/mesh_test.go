@@ -118,6 +118,23 @@ func TestMesh_FanoutListAndCache(t *testing.T) {
 	}
 }
 
+// A merged lease listing takes peers' answers from the fan-out cache, but
+// one asked with Cache-Control: no-cache asks every peer now (the master's
+// rename preview counts live leases so).
+func TestMesh_LeaseListNoCache(t *testing.T) {
+	a, b := twoHubs(t)
+	if code, body := b.do(t, http.MethodGet, "/v1/leases", nil); code != 200 {
+		t.Fatalf("list: %d %s", code, body)
+	}
+	before := a.count("GET /v1/leases")
+	if code, _ := b.do(t, http.MethodGet, "/v1/leases", nil); code != 200 || a.count("GET /v1/leases") != before {
+		t.Fatal("the second list within 2 s asked the peer again")
+	}
+	if code, _ := b.do(t, http.MethodGet, "/v1/leases", nil, "Cache-Control", "no-cache"); code != 200 || a.count("GET /v1/leases") != before+1 {
+		t.Fatalf("a no-cache list asked the peer %d times", a.count("GET /v1/leases")-before)
+	}
+}
+
 func TestMesh_RoutingLeasesAndCommands(t *testing.T) {
 	a, b := twoHubs(t)
 	c := b.client()

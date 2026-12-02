@@ -42,7 +42,12 @@ import {
   type Role,
 } from '../shared/permissions.js'
 import type { KeyPermissions } from '../shared/api/settings.js'
-import { MESH_PATH, type MeshStatus } from '../shared/api/mesh.js'
+import {
+  MESH_PATH,
+  type MeshRenamePreview,
+  type MeshStatus,
+} from '../shared/api/mesh.js'
+import { MeshRefusal } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { Settings, UnknownArea } from './settings.js'
@@ -76,6 +81,13 @@ export interface ApiContext {
   nodes?: () => unknown[]
   /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
   mesh?: () => MeshStatus
+  /** A member's new mesh name: the preview, or with `confirm` the rename (`POST /api/v2/nodes/:fingerprint/mesh-name`). */
+  meshRename?: (
+    actor: Actor,
+    fingerprint: string,
+    meshName: unknown,
+    confirm: boolean,
+  ) => Promise<MeshRenamePreview>
   /** The master's Apple ID session for Xcode downloads. */
   apple?: {
     status(): unknown
@@ -446,6 +458,38 @@ export function masterApi(context: ApiContext): Router {
       json((_req, res) => {
         allow(actorOf(res), 'nodes.read')
         return mesh()
+      }),
+    )
+  const meshRename = context.meshRename
+  if (meshRename != null)
+    router.post(
+      '/api/v2/nodes/:fingerprint/mesh-name',
+      json(async (req, res) => {
+        const actor = actorOf(res)
+        allow(actor, 'nodes.change')
+        // It changes device ids cluster-wide: an administrator's.
+        if (!can(actor, 'hosts.change'))
+          throw new Forbidden(
+            'Renaming a mesh name needs hosts.change (an administrator)',
+          )
+        const body = (req.body ?? {}) as {
+          meshName?: unknown
+          confirm?: unknown
+        }
+        try {
+          return await meshRename(
+            actor,
+            String(req.params.fingerprint),
+            body.meshName,
+            body.confirm === true,
+          )
+        } catch (error) {
+          if (error instanceof MeshRefusal && error.status === 404)
+            throw new NotFound(error.message)
+          if (error instanceof MeshRefusal && error.status === 409)
+            throw new Conflict(error.message)
+          throw error
+        }
       }),
     )
   router.post(

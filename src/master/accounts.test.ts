@@ -1665,6 +1665,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/nodes': 'nodes.change',
       'PUT /api/v2/nodes/:fingerprint': 'nodes.change',
       'DELETE /api/v2/nodes/:fingerprint': 'nodes.change',
+      // It changes device ids cluster-wide: nodes.change and hosts.change.
+      'POST /api/v2/nodes/:fingerprint/mesh-name': 'hosts.change',
       'GET /api/v2/apple/certificates': 'apple.change',
       'POST /api/v2/apple/certificates': 'apple.change',
       'DELETE /api/v2/apple/certificates/:id': 'apple.change',
