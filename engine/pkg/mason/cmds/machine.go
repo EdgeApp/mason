@@ -28,10 +28,11 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [
    mason machine address claim <id> [<name>] [--json]
    mason machine address release <id>
    mason machine snapshot <id> [--name <name>] [--ttl <duration>] [--live | --stop] [--no-wait] [--json]
+   mason machine restore <id> <s> [--no-wait] [--json]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop]"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop] | restore <id> <s>"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -75,6 +76,12 @@ not come back). --name is unique among snapshots being taken or
 available (the default is <id>-<UTC minute>); --ttl (2h, 7d; whole hours,
 rounded up, at most 720) is how long the snapshot lives after its last
 use. mason snapshot lists, shows and deletes snapshots.
+restore puts a machine back on a snapshot of itself, whoever took it: the
+machine keeps its id, its address and its expiry, and its SSH sessions
+end. It prints the restore, then waits until the machine is out of
+restoring and the restore has ended, prints machine <state>, and exits 0
+when the restore is done (the machine answered SSH and is back in the state
+it was in) or 1 with Restore failed: <reason>.
 `+snapshotArg+`
 Over HTTPS only (--target, else MASON_TARGET, else the builds default): a
 control socket is refused.`, func(c *cli.Context, argv []string) error {
@@ -239,6 +246,14 @@ func machine(env Env, argv []string) error {
 		}
 		if len(a.positional) == 1 {
 			return machineSnapshot(env, a)
+		}
+	case "restore":
+		a, err := parseArgs(rest, valued(), []string{"--no-wait", "--json"})
+		if err != nil {
+			return err
+		}
+		if len(a.positional) == 2 {
+			return machineRestore(env, a)
 		}
 	}
 	return machineUsageError()
@@ -434,6 +449,18 @@ type testMachine struct {
 	DestroyedAt  *int64              `json:"destroyedAt"`
 	InitSha256   string              `json:"initSha256"`
 	InitExit     *float64            `json:"initExit"`
+	// Restore is the machine's latest restore, nil when it has none.
+	Restore *machineRestoreState `json:"restore"`
+}
+
+// machineRestoreState is a machine's latest restore (TestMachineRestore).
+type machineRestoreState struct {
+	ID        int64  `json:"id"`
+	Snapshot  string `json:"snapshot"`
+	State     string `json:"state"`
+	Reason    string `json:"reason"`
+	StartedAt int64  `json:"startedAt"`
+	EndedAt   *int64 `json:"endedAt"`
 }
 
 // ended is the state line a machine that will not become ready ends
@@ -747,6 +774,13 @@ func machineShow(env Env, a *args) error {
 	}
 	if m.InitExit != nil {
 		field("init exit", number(*m.InitExit))
+	}
+	if m.Restore != nil {
+		line := m.Restore.Snapshot + " " + m.Restore.State
+		if m.Restore.Reason != "" {
+			line += ": " + m.Restore.Reason
+		}
+		field("restore", line)
 	}
 	return w.Flush()
 }

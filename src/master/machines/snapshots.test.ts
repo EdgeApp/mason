@@ -10,10 +10,11 @@ import { RelayRig, type RigKey } from '../../test/relayRig.js'
 import { run } from '../../test/ssh2ProxyClient.js'
 import { Conflict, NotFound } from '../api.js'
 import { isPendingEvent } from '../cloud/digitalocean.js'
-import type { TestMachinesOptions } from './machines.js'
+import { MachineRefusal, type TestMachinesOptions } from './machines.js'
 import {
   snapshotRequest,
   TestSnapshots,
+  type RestoreRow,
   type SnapshotRow,
 } from './snapshots.js'
 import { CloudSpend, type SpendRow } from './spend.js'
@@ -1467,6 +1468,30 @@ describe('Snapshots of test machines', function () {
   })
 })
 
+/** A machine's latest restore row. */
+const restoreOf = (r: Rig, machineId: string): RestoreRow | undefined =>
+  r.relay.database.db
+    .prepare(
+      'SELECT * FROM test_restores WHERE machine=? ORDER BY id DESC LIMIT 1',
+    )
+    .get(machineId) as RestoreRow | undefined
+
+async function restored(
+  r: Rig,
+  machineId: string,
+  state: string,
+  ms = 20_000,
+): Promise<RestoreRow> {
+  await r.relay.until(
+    () => restoreOf(r, machineId)?.state === state,
+    `${machineId}'s restore ${state}`,
+    ms,
+    () =>
+      `${restoreOf(r, machineId)?.state} ${restoreOf(r, machineId)?.reason}; ${machineState(r, machineId)}; ${r.relay.logs.join('; ')}`,
+  )
+  return restoreOf(r, machineId)!
+}
+
 /** An available snapshot of a machine, taken by `key`. */
 async function snapshotOf(
   r: Rig,
@@ -1478,3 +1503,777 @@ async function snapshotOf(
   await settled(r, taken.id, 'available')
   return taken.id
 }
+
+/** Makes a fake machine refuse SSH until `back`. */
+function silence(r: Rig, machineId: string): () => void {
+  r.relay.fake(machineId).down = true
+  r.relay.fake(machineId).drop()
+  r.relay.onward.close(machineId)
+  return () => {
+    r.relay.fake(machineId).down = false
+  }
+}
+
+describe('Restoring a test machine in place', function () {
+  this.timeout(60_000)
+
+  it('restores from a snapshot another caller took: restoring, its sessions end, then back with the same certificate and done', async () => {
+    const r = rig()
+    const id = await machine(r)
+    const never = r.relay.machines.get(r.lease.actor, id)
+    assert.equal('restore' in never, false)
+    // The manage key takes it; the owner restores from it.
+    const one = await snapshotOf(r, id, 'one', r.manage)
+    const cert = await r.relay.cert(r.lease.actor, id)
+    const client = await r.relay.client(id, cert)
+    assert.equal((await run(client, 'echo up')).stdout, 'up\n')
+    const expires = r.relay.machines.row(id)!.expires_at
+    r.clock.advance(HOUR)
+    r.cloud.holdActions.add('restore')
+    const closed = once(client, 'close')
+    const answer = r.snapshots.restore(r.lease.actor, id, { snapshot: 'one' })
+    assert.equal(answer.state, 'restoring')
+    assert.deepEqual(answer.restore, {
+      id: restoreOf(r, id)!.id,
+      snapshot: one,
+      state: 'running',
+      startedAt: r.clock.now(),
+    })
+    // The relay ends the open session within the turn, and refuses a new one.
+    await closed
+    await assert.rejects(r.relay.client(id, cert))
+    // The action id is on the row before the action completes.
+    await r.relay.until(
+      () => restoreOf(r, id)?.action_id != null,
+      'the action id',
+    )
+    assert.equal(restoreOf(r, id)!.state, 'running')
+    assert.equal(restoreOf(r, id)!.prior_state, 'ready')
+    assert.equal(restoreOf(r, id)!.actor, r.lease.actor.label)
+    assert.equal(machineState(r, id), 'restoring')
+    // The snapshot lives a TTL from this use; the machine's expiry stays.
+    assert.equal(row(r, one).expires_at, r.clock.now() + 168 * HOUR)
+    assert.equal(r.relay.machines.row(id)!.expires_at, expires)
+    r.cloud.release(restoreOf(r, id)!.action_id!)
+    const done = await restored(r, id, 'done')
+    assert.equal(machineState(r, id), 'ready')
+    assert.deepEqual(r.cloud.restoredOf(id), [row(r, one).provider_id])
+    assert.equal(typeof done.ended_at, 'number')
+    const view = r.relay.machines.get(r.lease.actor, id)
+    assert.equal(view.state, 'ready')
+    assert.deepEqual(view.restore, {
+      id: done.id,
+      snapshot: one,
+      state: 'done',
+      startedAt: done.started_at,
+      endedAt: done.ended_at,
+    })
+    assert.equal(view.reason, undefined)
+    // The pinned host key is unchanged: the same certificate connects.
+    const back = await r.relay.client(id, cert)
+    assert.equal((await run(back, 'echo back')).stdout, 'back\n')
+    back.end()
+    // A manage key restores from one the owner took; the answer is the later row.
+    r.cloud.holdActions.clear()
+    const two = await snapshotOf(r, id, 'two')
+    r.snapshots.restore(r.manage.actor, id, { snapshot: two })
+    const second = await restored(r, id, 'done')
+    assert.notEqual(second.id, done.id)
+    assert.equal(r.relay.machines.get(r.lease.actor, id).restore!.id, second.id)
+    assert.equal(
+      r.relay.machines
+        .list(r.lease.actor, false)
+        .find((entry) => entry.id === id)!.restore!.snapshot,
+      two,
+    )
+    // Every machine's list answer carries its own latest restore, or none.
+    const unrestored = await machine(r, r.other)
+    const everyone = r.relay.machines.list(r.manage.actor, true)
+    assert.deepEqual(
+      everyone.find((entry) => entry.id === id)!.restore,
+      r.relay.machines.get(r.lease.actor, id).restore,
+    )
+    assert.equal(
+      everyone.find((entry) => entry.id === unrestored)!.restore,
+      undefined,
+    )
+    assert.deepEqual(
+      r.relay.database.db
+        .prepare(
+          "SELECT action,target,via FROM audit WHERE action='testMachine.restore' ORDER BY id",
+        )
+        .all()
+        .map((entry) => ({ ...entry })),
+      [
+        {
+          action: 'testMachine.restore',
+          target: id,
+          via: r.lease.actor.label,
+        },
+        {
+          action: 'testMachine.restore',
+          target: id,
+          via: r.manage.actor.label,
+        },
+      ],
+    )
+  })
+
+  it('puts an init-failed machine back init-failed with its old reason; one SSH never answers is init-failed and the restore failed', async () => {
+    const r = rig()
+    const id = await machine(r)
+    const one = await snapshotOf(r, id, 'one')
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_machines SET state='init-failed', reason='the init script exited 3' WHERE id=?",
+      )
+      .run(id)
+    r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+    await restored(r, id, 'done')
+    assert.equal(machineState(r, id), 'init-failed')
+    assert.equal(r.relay.machines.row(id)!.reason, 'the init script exited 3')
+    assert.equal(restoreOf(r, id)!.prior_state, 'init-failed')
+
+    // From ready and from init-failed alike, SSH gone for 15 minutes fails it.
+    for (const before of ['ready', 'init-failed'] as const) {
+      const quiet = await machine(r)
+      const snap = await snapshotOf(r, quiet, `quiet-${before}`)
+      if (before === 'init-failed')
+        r.relay.database.db
+          .prepare(
+            "UPDATE test_machines SET state='init-failed', reason='old' WHERE id=?",
+          )
+          .run(quiet)
+      silence(r, quiet)
+      r.snapshots.restore(r.lease.actor, quiet, { snapshot: snap })
+      await r.relay.until(
+        () => r.cloud.restoredOf(quiet).length === 1,
+        'the restore action',
+      )
+      await delay(50)
+      r.clock.advance(15 * 60_000)
+      const failed = await restored(r, quiet, 'failed')
+      const sentence = `Restore from ${snap} left the machine unreachable`
+      assert.equal(failed.reason, sentence)
+      assert.equal(machineState(r, quiet), 'init-failed')
+      assert.equal(r.relay.machines.row(quiet)!.reason, sentence)
+      assert.equal(
+        r.relay.machines.get(r.lease.actor, quiet).restore!.state,
+        'failed',
+      )
+    }
+  })
+
+  it('fails on a provider error and an errored action and still puts the machine back; the answer tells it from a success', async () => {
+    const r = rig()
+    const id = await machine(r)
+    const one = await snapshotOf(r, id, 'one')
+    r.cloud.failStart = 'rate'
+    r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+    const refused = await restored(r, id, 'failed')
+    assert.equal(refused.reason, 'Fake rate')
+    await r.relay.until(() => machineState(r, id) === 'ready', 'back')
+    r.cloud.failStart = undefined
+    r.cloud.errorActions.add('restore')
+    r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+    await r.relay.until(
+      () => restoreOf(r, id)!.id !== refused.id,
+      'the second restore',
+    )
+    const errored = await restored(r, id, 'failed')
+    assert.match(errored.reason!, /^DigitalOcean action \d+ failed$/)
+    await r.relay.until(() => machineState(r, id) === 'ready', 'back again')
+    const view = r.relay.machines.get(r.lease.actor, id)
+    assert.equal(view.state, 'ready')
+    assert.equal(view.restore!.state, 'failed')
+    assert.equal(view.restore!.reason, errored.reason)
+    assert.equal(view.reason, undefined)
+    assert.deepEqual(r.cloud.restoredOf(id), [])
+  })
+
+  it('misses a failed poll of the restore action and still ends the restore done', async () => {
+    const r = rig()
+    const id = await machine(r)
+    const one = await snapshotOf(r, id, 'one')
+    r.cloud.failPolls = 1
+    r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+    await r.relay.until(() => {
+      r.clock.advance(5000)
+      return restoreOf(r, id)?.state !== 'running'
+    }, 'the restore ended')
+    assert.equal(restoreOf(r, id)!.state, 'done', restoreOf(r, id)!.reason!)
+    assert.equal(r.cloud.missedPolls, 1)
+    assert.deepEqual(r.cloud.restoredOf(id), [row(r, one).provider_id])
+    assert.equal(machineState(r, id), 'ready')
+  })
+
+  it('fails a restore whose machine is destroyed during it, and the machine stays destroyed', async () => {
+    const r = rig()
+    for (const end of ['completed', 'errored'] as const) {
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, `one-${end}`)
+      r.cloud.holdActions.add('restore')
+      r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+      await r.relay.until(
+        () => restoreOf(r, id)?.action_id != null,
+        'the action id',
+      )
+      await r.relay.machines.destroy(r.lease.actor, id)
+      r.cloud.release(restoreOf(r, id)!.action_id!, end)
+      const failed = await restored(r, id, 'failed')
+      assert.equal(
+        failed.reason,
+        'The machine was destroyed during the restore',
+      )
+      assert.match(machineState(r, id)!, /^destroy/)
+      r.cloud.holdActions.clear()
+    }
+  })
+
+  it('refuses another machine’s snapshot, one not available, a busy machine both ways, a fixture machine and a caller without the machine', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const b = await machine(r)
+    const one = await snapshotOf(r, a, 'one')
+    const expires = row(r, one).expires_at
+    r.clock.advance(HOUR)
+    const refuses = async (
+      call: () => unknown,
+      type: new (...args: never[]) => Error,
+      message: string | RegExp,
+    ): Promise<void> => await rejects(call, type, message)
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, b, { snapshot: one }),
+      MachineRefusal,
+      `Snapshot ${one} is of test machine ${a}, not ${b}`,
+    )
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, b, { snapshot: 'one' }),
+      MachineRefusal,
+      `Snapshot ${one} is of test machine ${a}, not ${b}`,
+    )
+    // A caller without the machine: 404, whatever snapshot it names.
+    for (const target of [a, 'tm-aaaaaaaaaa'])
+      for (const snapshot of [one, 'ts-aaaaaaaaaa'])
+        await refuses(
+          () => r.snapshots.restore(r.other.actor, target, { snapshot }),
+          NotFound,
+          `No test machine ${target}`,
+        )
+    await refuses(
+      () =>
+        r.snapshots.restore(r.lease.actor, a, { snapshot: 'ts-aaaaaaaaaa' }),
+      NotFound,
+      'No snapshot ts-aaaaaaaaaa',
+    )
+    for (const [body, sentence] of [
+      [{}, 'A restore request names its snapshot: an id or a name'],
+      [
+        { snapshot: 7 },
+        'A restore request names its snapshot: an id or a name',
+      ],
+      [{ snapshot: one, mode: 'x' }, 'A restore request has no field mode'],
+      [[], 'A restore request is a JSON object'],
+    ] as const)
+      await refuses(
+        () => r.snapshots.restore(r.lease.actor, a, body),
+        Error,
+        sentence,
+      )
+    const fixture = await machine(r, r.lease, { provider: 'fixture' })
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, fixture, { snapshot: one }),
+      Conflict,
+      `Test machine ${fixture}'s provider takes no snapshots`,
+    )
+    // A creating snapshot: of this machine it is busy, of another it is 409 too.
+    r.cloud.holdActions.add('snapshot')
+    const creating = await r.snapshots.take(r.lease.actor, a, { name: 'busy' })
+    await r.relay.until(() => row(r, creating.id).action_id != null, 'taking')
+    for (const snapshot of [creating.id, 'busy'])
+      await refuses(
+        () => r.snapshots.restore(r.lease.actor, a, { snapshot }),
+        Conflict,
+        `Test machine ${a} is busy: snapshot ${creating.id} is being taken`,
+      )
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, b, { snapshot: 'busy' }),
+      Conflict,
+      `Snapshot ${creating.id} is creating`,
+    )
+    r.cloud.release(row(r, creating.id).action_id!)
+    await settled(r, creating.id, 'available')
+    // During a stop snapshot (the machine snapshotting): the busy sentence.
+    const stop = await r.snapshots.take(r.lease.actor, a, { mode: 'stop' })
+    await r.relay.until(() => row(r, stop.id).action_id != null, 'stopping')
+    assert.equal(machineState(r, a), 'snapshotting')
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, a, { snapshot: one }),
+      Conflict,
+      `Test machine ${a} is busy: snapshot ${stop.id} is being taken`,
+    )
+    r.cloud.release(row(r, stop.id).action_id!)
+    await settled(r, stop.id, 'available')
+    await r.relay.until(() => machineState(r, a) === 'ready', 'back')
+    r.cloud.holdActions.clear()
+    // A failed or deleted snapshot: 409 by id, 404 by name.
+    r.cloud.errorActions.add('snapshot')
+    const failed = await r.snapshots.take(r.lease.actor, a, { name: 'bad' })
+    await settled(r, failed.id, 'failed')
+    r.cloud.errorActions.clear()
+    const gone = await snapshotOf(r, a, 'gone')
+    r.snapshots.delete(r.lease.actor, gone)
+    await settled(r, gone, 'deleted')
+    for (const [sid, name, state] of [
+      [failed.id, 'bad', 'failed'],
+      [gone, 'gone', 'deleted'],
+    ] as const) {
+      await refuses(
+        () => r.snapshots.restore(r.lease.actor, a, { snapshot: sid }),
+        Conflict,
+        `Snapshot ${sid} is ${state}`,
+      )
+      await refuses(
+        () => r.snapshots.restore(r.lease.actor, a, { snapshot: name }),
+        NotFound,
+        `No snapshot ${name}`,
+      )
+    }
+    // A machine that is not ready or init-failed.
+    r.relay.database.db
+      .prepare("UPDATE test_machines SET state='creating' WHERE id=?")
+      .run(b)
+    const ofB = `ts-${'bbbbbbbbbb'}`
+    r.relay.database.db
+      .prepare(
+        `INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_id,provider_name,os,version,arch,size,region,mode,state,created_at,expires_at)
+         VALUES(?,'of-b',?,'key:x','digitalocean','do-test','snap-b','mason-tm-m0-x','ubuntu','24.04','x64','fake','nyc3','live','available',0,1)`,
+      )
+      .run(ofB, b)
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, b, { snapshot: ofB }),
+      Conflict,
+      `Test machine ${b} is creating`,
+    )
+    // No refusal renewed the snapshot's expiry, and none wrote a restore.
+    assert.equal(row(r, one).expires_at, expires)
+    assert.equal(restoreOf(r, a), undefined)
+    assert.equal(restoreOf(r, b), undefined)
+    // A spent budget does not stop a restore: it costs nothing.
+    r.budget.dollars = 0
+    r.cloud.holdActions.add('restore')
+    const accepted = r.snapshots.restore(r.lease.actor, a, { snapshot: one })
+    assert.equal(accepted.state, 'restoring')
+    // During the restore: a snapshot is busy, and its snapshot is in use to every caller.
+    r.budget.dollars = 200
+    await rejects(
+      r.snapshots.take(r.lease.actor, a, {}),
+      Conflict,
+      `Test machine ${a} is busy: restore from ${one} is running`,
+    )
+    await refuses(
+      () => r.snapshots.restore(r.lease.actor, a, { snapshot: one }),
+      Conflict,
+      `Test machine ${a} is busy: restore from ${one} is running`,
+    )
+    for (const key of [r.lease, r.other, r.manage])
+      await refuses(
+        () => r.snapshots.delete(key.actor, one),
+        Conflict,
+        `Snapshot ${one} is in use by ${a}`,
+      )
+    await r.relay.until(() => restoreOf(r, a)?.action_id != null, 'restoring')
+    r.cloud.release(restoreOf(r, a)!.action_id!)
+    await restored(r, a, 'done')
+  })
+
+  describe('after a master restart', () => {
+    it('resumes a saved restore action; a stop during the action or the SSH wait leaves it running, and the next start finishes it', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      r.cloud.holdActions.add('restore')
+      r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+      await r.relay.until(
+        () => restoreOf(r, id)?.action_id != null,
+        'the action id',
+      )
+      const started = Date.now()
+      await r.snapshots.stop()
+      assert(Date.now() - started < 1000, 'stop waited on the action')
+      const first = restoreOf(r, id)!
+      assert.equal(first.state, 'running')
+      assert.equal(machineState(r, id), 'restoring')
+      const calls = r.cloud.actionCalls.length
+      await delay(20)
+      assert.equal(r.cloud.actionCalls.length, calls)
+      const next = r.restart()
+      void next.recover()
+      await r.relay.until(
+        () =>
+          r.relay.logs.includes(
+            `Resuming restore of ${id} from ${one} (action ${first.action_id})`,
+          ),
+        'the resume line',
+      )
+      // DigitalOcean leaves the droplet off: the master powers it on.
+      r.cloud.machines.get(id)!.status = 'off'
+      r.cloud.release(first.action_id!)
+      await restored(r, id, 'done')
+      assert.equal(machineState(r, id), 'ready')
+      assert(r.cloud.actionCalls.slice(calls).includes(`powerOn ${id}`))
+
+      // A stop during the SSH wait.
+      r.cloud.holdActions.clear()
+      const back = silence(r, id)
+      next.restore(r.lease.actor, id, { snapshot: one })
+      await r.relay.until(
+        () => r.cloud.restoredOf(id).length === 2,
+        'the second action',
+      )
+      await delay(50)
+      const stopping = Date.now()
+      await next.stop()
+      assert(Date.now() - stopping < 1000, 'stop waited on SSH')
+      const second = restoreOf(r, id)!
+      assert.equal(second.state, 'running')
+      assert.equal(machineState(r, id), 'restoring')
+      back()
+      await r.restart().recover()
+      await r.relay.until(
+        () =>
+          r.relay.logs.includes(
+            `Resuming restore of ${id} from ${one} (action ${second.action_id})`,
+          ),
+        'the second resume line',
+      )
+      await restored(r, id, 'done')
+      assert.equal(machineState(r, id), 'ready')
+    })
+
+    it('adopts an unsaved restore action from 60 s before the row on; fails one with none and puts the machine back', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      const insert = (startedAt: number): number => {
+        r.relay.database.db
+          .prepare("UPDATE test_machines SET state='restoring' WHERE id=?")
+          .run(id)
+        return Number(
+          r.relay.database.db
+            .prepare(
+              "INSERT INTO test_restores(machine,snapshot,actor,prior_state,state,started_at) VALUES(?,?,'key:x','ready','running',?)",
+            )
+            .run(id, one, startedAt).lastInsertRowid,
+        )
+      }
+      const now = r.clock.now()
+      for (const [label, startedAt] of [
+        ['after', now],
+        ['half a second before', now - 500],
+      ] as const) {
+        const rid = insert(now + 400)
+        const actionId = r.cloud.addAction(
+          id,
+          'restore',
+          startedAt,
+          'completed',
+        )
+        const next = r.restart()
+        await next.recover()
+        await restored(r, id, 'done')
+        assert.equal(restoreOf(r, id)!.id, rid, label)
+        assert.equal(restoreOf(r, id)!.action_id, actionId, label)
+        assert(
+          r.relay.logs.includes(
+            `Resuming restore of ${id} from ${one} (adopted action ${actionId})`,
+          ),
+          label,
+        )
+        assert.equal(machineState(r, id), 'ready')
+        await next.stop()
+      }
+      // None to adopt (a snapshot action, and a restore 90 s before, are not).
+      r.cloud.addAction(id, 'snapshot', now + 1000, 'completed')
+      r.cloud.addAction(id, 'restore', now - 90_000, 'completed')
+      insert(now + 400)
+      await r.restart().recover()
+      const failed = await restored(r, id, 'failed')
+      assert.equal(
+        failed.reason,
+        'The master restarted before the action was sent',
+      )
+      assert(
+        r.relay.logs.includes(`No action to resume for the restore of ${id}`),
+      )
+      await r.relay.until(() => machineState(r, id) === 'ready', 'resumed')
+    })
+
+    it('asks the droplet’s actions again past a 429 for a restore with no saved action; any other refusal fails it; its machine leaves the hold either way', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      const insert = (): number => {
+        r.relay.database.db
+          .prepare("UPDATE test_machines SET state='restoring' WHERE id=?")
+          .run(id)
+        return Number(
+          r.relay.database.db
+            .prepare(
+              "INSERT INTO test_restores(machine,snapshot,actor,prior_state,state,started_at) VALUES(?,?,'key:x','ready','running',?)",
+            )
+            .run(id, one, r.clock.now()).lastInsertRowid,
+        )
+      }
+      const adopted = insert()
+      const actionId = r.cloud.addAction(
+        id,
+        'restore',
+        r.clock.now(),
+        'completed',
+      )
+      r.cloud.failDropletActions = 3
+      r.cloud.actionsFailure = 'rate'
+      const first = r.restart()
+      await first.recover()
+      await r.relay.until(() => {
+        r.clock.advance(5000)
+        return restoreOf(r, id)?.state === 'done'
+      }, 'done')
+      assert.equal(restoreOf(r, id)!.id, adopted)
+      assert.equal(restoreOf(r, id)!.action_id, actionId)
+      assert.equal(r.cloud.failDropletActions, 0)
+      assert.equal(machineState(r, id), 'ready')
+      await first.stop()
+
+      insert()
+      r.cloud.failDropletActions = 1
+      r.cloud.actionsFailure = 'auth'
+      await r.restart().recover()
+      const failed = await restored(r, id, 'failed')
+      const reason = `The restore of ${id} cannot be resumed: DigitalOcean GET /droplets/${id}/actions: failed (auth)`
+      assert.equal(failed.reason, reason)
+      assert(r.relay.logs.includes(reason))
+      await r.relay.until(() => machineState(r, id) === 'ready', 'resumed')
+      assert(
+        !r.relay.logs.some((line) =>
+          line.startsWith('A test snapshot task failed'),
+        ),
+      )
+    })
+
+    it('fails an errored action and one past its hour from its start, and one whose SSH never answers; each machine is put back', async () => {
+      const r = rig()
+      const errored = await machine(r)
+      const old = await machine(r)
+      const quiet = await machine(r)
+      const snaps = {
+        errored: await snapshotOf(r, errored, 'e'),
+        old: await snapshotOf(r, old, 'o'),
+        quiet: await snapshotOf(r, quiet, 'q'),
+      }
+      r.cloud.holdActions.add('restore')
+      for (const [mid, sid] of [
+        [errored, snaps.errored],
+        [old, snaps.old],
+        [quiet, snaps.quiet],
+      ] as const)
+        r.snapshots.restore(r.lease.actor, mid, { snapshot: sid })
+      await r.relay.until(
+        () =>
+          [errored, old, quiet].every(
+            (mid) => restoreOf(r, mid)?.action_id != null,
+          ),
+        'the actions',
+      )
+      await r.snapshots.stop()
+      r.cloud.release(restoreOf(r, errored)!.action_id!, 'errored')
+      r.cloud.setActionStart(
+        restoreOf(r, old)!.action_id!,
+        r.clock.now() - 50 * 60_000,
+      )
+      silence(r, quiet)
+      r.cloud.release(restoreOf(r, quiet)!.action_id!)
+      void r.restart().recover()
+      const failed = await restored(r, errored, 'failed')
+      assert.match(failed.reason!, /^DigitalOcean action \d+ failed$/)
+      await r.relay.until(() => machineState(r, errored) === 'ready', 'back')
+      await r.relay.until(
+        () =>
+          r.relay.logs.some((line) =>
+            line.startsWith(`Resuming restore of ${old}`),
+          ) &&
+          r.relay.logs.some((line) =>
+            line.startsWith(`Resuming restore of ${quiet}`),
+          ),
+        'resumed',
+      )
+      await delay(50)
+      r.clock.advance(9 * 60_000)
+      await delay(50)
+      assert.equal(restoreOf(r, old)!.state, 'running')
+      r.clock.advance(60_000)
+      const late = await restored(r, old, 'failed')
+      assert.match(late.reason!, /did not finish$/)
+      await r.relay.until(() => machineState(r, old) === 'ready', 'old back')
+      r.clock.advance(5 * 60_000)
+      const unreachable = await restored(r, quiet, 'failed')
+      assert.equal(
+        unreachable.reason,
+        `Restore from ${snaps.quiet} left the machine unreachable`,
+      )
+      assert.equal(machineState(r, quiet), 'init-failed')
+    })
+
+    it('fails a restore whose account has no key, with the log line, and its machine leaves the hold with no power-on', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      r.cloud.holdActions.add('restore')
+      r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+      await r.relay.until(
+        () => restoreOf(r, id)?.action_id != null,
+        'the action id',
+      )
+      await r.snapshots.stop()
+      r.relay.database.db
+        .prepare("UPDATE test_machines SET account='do-gone' WHERE id=?")
+        .run(id)
+      const calls = r.cloud.actionCalls.length
+      void r.restart().recover()
+      const failed = await restored(r, id, 'failed')
+      const reason = `The restore of ${id} cannot be resumed: cloud account do-gone has no key`
+      assert.equal(failed.reason, reason)
+      assert(r.relay.logs.includes(reason))
+      await r.relay.until(
+        () => machineState(r, id) === 'ready',
+        'the machine resumed',
+      )
+      assert.deepEqual(r.cloud.actionCalls.slice(calls), [])
+    })
+
+    it('ends a running restore whose machine was already back: done in its prior state, even with an earlier restore’s reason; failed otherwise', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const quiet = await machine(r)
+      const again = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      const two = await snapshotOf(r, quiet, 'two')
+      const three = await snapshotOf(r, again, 'three')
+      const insert = (
+        machineId: string,
+        snapshot: string,
+        prior = 'ready',
+      ): void => {
+        r.relay.database.db
+          .prepare(
+            `INSERT INTO test_restores(machine,snapshot,actor,prior_state,state,started_at)
+             VALUES(?,?,'key:x',?,'running',?)`,
+          )
+          .run(machineId, snapshot, prior, r.clock.now())
+      }
+      // The master died after `resume` wrote each machine back, before the row.
+      insert(id, one)
+      insert(quiet, two)
+      r.relay.database.db
+        .prepare(
+          "UPDATE test_machines SET state='init-failed', reason=? WHERE id=?",
+        )
+        .run(`Restore from ${two} left the machine unreachable`, quiet)
+      // A first restore from `three` left `again` unreachable (its row
+      // failed in the same write); a second from `three`, from that
+      // init-failed, succeeded and kept the reason.
+      r.relay.database.db
+        .prepare(
+          "UPDATE test_machines SET state='init-failed', reason=? WHERE id=?",
+        )
+        .run(`Restore from ${three} left the machine unreachable`, again)
+      insert(again, three, 'init-failed')
+      await r.restart().recover()
+      assert.equal((await restored(r, id, 'done')).reason, null)
+      assert.equal(
+        (await restored(r, quiet, 'failed')).reason,
+        `Restore from ${two} left the machine unreachable`,
+      )
+      assert.equal((await restored(r, again, 'done')).reason, null)
+      assert.equal(machineState(r, id), 'ready')
+      assert.equal(machineState(r, quiet), 'init-failed')
+      assert.equal(machineState(r, again), 'init-failed')
+    })
+
+    it('brings a held machine back when its droplet went before the action was saved: a restore and a stop snapshot', async () => {
+      const r = rig()
+      const restoring = await machine(r)
+      const stopping = await machine(r)
+      const one = await snapshotOf(r, restoring, 'one')
+      const now = r.clock.now()
+      const db = r.relay.database.db
+      db.prepare("UPDATE test_machines SET state='restoring' WHERE id=?").run(
+        restoring,
+      )
+      db.prepare(
+        "INSERT INTO test_restores(machine,snapshot,actor,prior_state,state,started_at) VALUES(?,?,'key:x','ready','running',?)",
+      ).run(restoring, one, now)
+      db.prepare(
+        "UPDATE test_machines SET state='snapshotting' WHERE id=?",
+      ).run(stopping)
+      db.prepare(
+        `INSERT INTO test_snapshots(id,name,machine,creator,provider,account,provider_name,os,version,arch,size,region,mode,state,prior_state,created_at,expires_at)
+         VALUES('ts-goneaaaaaa','gone',?,'key:x','digitalocean','do-test','mason-tm-m0-ts-goneaaaaaa','ubuntu','24.04','x64','fake','nyc3','stop','creating','ready',?,?)`,
+      ).run(stopping, now, now + HOUR)
+      for (const machineId of [restoring, stopping]) {
+        silence(r, machineId)
+        await r.cloud.destroy(machineId)
+      }
+      await r.restart().recover()
+      assert.equal(
+        (await restored(r, restoring, 'failed')).reason,
+        'The machine was destroyed during the restore',
+      )
+      await settled(r, 'ts-goneaaaaaa', 'failed')
+      // Out of the hold: unreachable once SSH has not answered for 15 minutes.
+      await r.relay.until(() => {
+        r.clock.advance(60_000)
+        return (
+          machineState(r, restoring) === 'init-failed' &&
+          machineState(r, stopping) === 'init-failed'
+        )
+      }, 'both out of the hold')
+      assert.equal(
+        r.relay.machines.row(restoring)!.reason,
+        `Restore from ${one} left the machine unreachable`,
+      )
+      assert.equal(
+        r.relay.machines.row(stopping)!.reason,
+        'The stop snapshot ts-goneaaaaaa left the machine unreachable',
+      )
+      assert.equal(
+        restoreOf(r, restoring)!.reason,
+        'The machine was destroyed during the restore',
+      )
+    })
+
+    it('fails a running restore whose machine was destroyed meanwhile', async () => {
+      const r = rig()
+      const id = await machine(r)
+      const one = await snapshotOf(r, id, 'one')
+      r.cloud.holdActions.add('restore')
+      r.snapshots.restore(r.lease.actor, id, { snapshot: one })
+      await r.relay.until(
+        () => restoreOf(r, id)?.action_id != null,
+        'the action id',
+      )
+      await r.snapshots.stop()
+      r.relay.database.db
+        .prepare("UPDATE test_machines SET state='destroyed' WHERE id=?")
+        .run(id)
+      await r.restart().recover()
+      const failed = await restored(r, id, 'failed')
+      assert.equal(
+        failed.reason,
+        'The machine was destroyed during the restore',
+      )
+      assert.equal(machineState(r, id), 'destroyed')
+    })
+  })
+})

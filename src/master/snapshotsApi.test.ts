@@ -8,7 +8,11 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeMachines } from '../test/relayRig.js'
 import { localOperator } from './roles.js'
-import { asTestSnapshot, asTestSnapshots } from '../shared/api/index.js'
+import {
+  asTestMachine,
+  asTestSnapshot,
+  asTestSnapshots,
+} from '../shared/api/index.js'
 
 // Answers are compared whole and read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -151,6 +155,7 @@ describe('The snapshot routes', function () {
   it('refuses a key without testMachines.lease with 403 before it reads a body or an id', async () => {
     for (const [method, route, body] of [
       ['POST', '/api/v2/test-machines/tm-aaaaaaaaaa/snapshots', { mode: 'x' }],
+      ['POST', '/api/v2/test-machines/tm-aaaaaaaaaa/restore', { snapshot: 7 }],
       ['GET', '/api/v2/snapshots', undefined],
       ['GET', '/api/v2/snapshots/ts-aaaaaaaaaa', undefined],
       ['DELETE', '/api/v2/snapshots/ts-aaaaaaaaaa', undefined],
@@ -348,6 +353,93 @@ describe('The snapshot routes', function () {
       Object.keys(failedName.json),
       Object.keys(recorded.missing!.answer),
     )
+  })
+
+  it('restores a machine in place: 202 with the machine restoring, then done; each refusal with its status', async () => {
+    const id = await machine()
+    const second = await machine()
+    const taken = await api('POST', `/api/v2/test-machines/${id}/snapshots`, {
+      name: 'route-restore',
+    })
+    await until(taken.json.id, 'available')
+    const master = c.master.master!
+    // A spent budget does not stop a restore.
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 0,
+      pools: [],
+    })
+    try {
+      const started = await api('POST', `/api/v2/test-machines/${id}/restore`, {
+        snapshot: 'route-restore',
+      })
+      assert.equal(started.status, 202, started.text)
+      asTestMachine(started.json)
+      assert.equal(started.json.state, 'restoring')
+      assert.equal(started.json.restore.state, 'running')
+      assert.equal(started.json.restore.snapshot, taken.json.id)
+    } finally {
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+    }
+    const end = Date.now() + 20_000
+    let shown: Json
+    for (;;) {
+      shown = (await api('GET', `/api/v2/test-machines/${id}`)).json
+      if (shown.state !== 'restoring' && shown.restore.state !== 'running')
+        break
+      if (Date.now() > end) throw new Error(`never restored: ${shown.state}`)
+      await delay(20)
+    }
+    assert.equal(shown.state, 'ready')
+    assert.equal(shown.restore.state, 'done')
+    for (const [route, body, key, status, sentence] of [
+      [
+        `/api/v2/test-machines/${second}/restore`,
+        { snapshot: taken.json.id },
+        keys.lease,
+        422,
+        `Snapshot ${taken.json.id} is of test machine ${id}, not ${second}`,
+      ],
+      [
+        `/api/v2/test-machines/${id}/restore`,
+        { snapshot: 'ts-aaaaaaaaaa' },
+        keys.lease,
+        404,
+        'No snapshot ts-aaaaaaaaaa',
+      ],
+      [
+        `/api/v2/test-machines/${id}/restore`,
+        { snapshot: taken.json.id },
+        keys.other,
+        404,
+        `No test machine ${id}`,
+      ],
+      [
+        `/api/v2/test-machines/${id}/restore`,
+        {},
+        keys.lease,
+        400,
+        'A restore request names its snapshot: an id or a name',
+      ],
+    ] as const) {
+      const reply = await api('POST', route, body, key)
+      assert.equal(reply.status, status, reply.text)
+      assert.deepEqual(reply.json, { error: sentence })
+    }
+    const fixture = await machine(keys.lease, { fixture: true })
+    const none = await api('POST', `/api/v2/test-machines/${fixture}/restore`, {
+      snapshot: taken.json.id,
+    })
+    assert.equal(none.status, 409)
+    const audit = master.database.db
+      .prepare(
+        "SELECT target FROM audit WHERE action='testMachine.restore' ORDER BY id",
+      )
+      .all()
+      .map((row) => ({ ...row }))
+    assert.deepEqual(audit, [{ target: id }])
   })
 
   it('records every exchange in a shape the routes answer', () => {

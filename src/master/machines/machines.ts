@@ -8,6 +8,7 @@ import type {
   TestMachineCapabilities,
   TestMachineLogs,
   TestMachineProviderFailure,
+  TestMachineRestore,
   TestMachineSpend,
   TestMachineState,
 } from '../../shared/api/testMachines.js'
@@ -144,6 +145,28 @@ const isHeld = (state: TestMachineState): boolean => HELD.includes(state)
 
 /** How `resume` ended: SSH answered, it never did, the machine left the hold, or the master stopped. */
 export type ResumeOutcome = 'resumed' | 'unreachable' | 'gone' | 'stopped'
+
+/** A machine's latest `test_restores` row, as its answer's `restore` reads it. */
+interface LatestRestore {
+  id: number
+  machine: string
+  snapshot: string
+  state: TestMachineRestore['state']
+  reason: string | null
+  started_at: number
+  ended_at: number | null
+}
+const RESTORE_COLUMNS = 'id,machine,snapshot,state,reason,started_at,ended_at'
+
+/** A latest restore, as a machine's answer's `restore`. */
+const restoreView = (restore: LatestRestore): TestMachineRestore => ({
+  id: restore.id,
+  snapshot: restore.snapshot,
+  state: restore.state,
+  ...(restore.reason == null ? {} : { reason: restore.reason }),
+  startedAt: restore.started_at,
+  ...(restore.ended_at == null ? {} : { endedAt: restore.ended_at }),
+})
 
 /** The master's own actors, as its audit rows name them. */
 const masterActor = (label: string): Actor => ({ role: 'admin', label })
@@ -442,8 +465,15 @@ export class TestMachines extends EventEmitter {
       | undefined
   }
 
-  /** The answer for a row: never a key, token or script. */
-  view(row: MachineRow): TestMachine {
+  /**
+   * The answer for a row: never a key, token or script. `restore` is the
+   * machine's latest restore when the caller read it already (`null`: it
+   * has none); otherwise it is read here.
+   */
+  view(
+    row: MachineRow,
+    restore: LatestRestore | null = this.latestRestore(row.id),
+  ): TestMachine {
     return {
       id: row.id,
       platform: { os: row.os, version: row.version, arch: row.arch },
@@ -468,6 +498,7 @@ export class TestMachines extends EventEmitter {
       ...(row.destroyed_at == null ? {} : { destroyedAt: row.destroyed_at }),
       ...(row.init_sha256 == null ? {} : { initSha256: row.init_sha256 }),
       ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
+      ...(restore == null ? {} : { restore: restoreView(restore) }),
     }
   }
 
@@ -475,6 +506,17 @@ export class TestMachines extends EventEmitter {
   private pairView(id: string): Pick<TestMachine, 'addressPair'> {
     const pair = this.options.addresses?.()?.pairOf(id)
     return pair == null ? {} : { addressPair: pair }
+  }
+
+  /** A machine's latest restore; null when it has none. */
+  private latestRestore(id: string): LatestRestore | null {
+    return (
+      (this.db
+        .prepare(
+          `SELECT ${RESTORE_COLUMNS} FROM test_restores WHERE machine=? ORDER BY id DESC LIMIT 1`,
+        )
+        .get(id) as LatestRestore | undefined) ?? null
+    )
   }
 
   /** Whether an actor may reach a machine: its owner, or a `testMachines.manage` holder. */
@@ -505,7 +547,20 @@ export class TestMachines extends EventEmitter {
             'SELECT * FROM test_machines WHERE owner=? ORDER BY created_at DESC, id',
           )
           .all(actor.label)) as unknown as MachineRow[]
-    return rows.map((row) => this.view(row))
+    // Each listed machine's latest restore, in one query.
+    const latest = `SELECT ${RESTORE_COLUMNS} FROM test_restores WHERE id IN (SELECT MAX(id) FROM test_restores`
+    const restores = new Map(
+      (
+        (all
+          ? this.db.prepare(`${latest} GROUP BY machine)`).all()
+          : this.db
+              .prepare(
+                `${latest} WHERE machine IN (SELECT id FROM test_machines WHERE owner=?) GROUP BY machine)`,
+              )
+              .all(actor.label)) as unknown as LatestRestore[]
+      ).map((restore) => [restore.machine, restore]),
+    )
+    return rows.map((row) => this.view(row, restores.get(row.id) ?? null))
   }
 
   /**
@@ -1331,6 +1386,16 @@ export class TestMachines extends EventEmitter {
    * the machine from; any other state is 409.
    */
   hold(id: string, state: 'snapshotting' | 'restoring'): TestMachineState {
+    const prior = this.holdState(id, state)
+    this.held(id)
+    return prior
+  }
+
+  /**
+   * `hold`'s write alone, for a caller that runs it inside a transaction
+   * and calls `held` once that commits.
+   */
+  holdState(id: string, state: 'snapshotting' | 'restoring'): TestMachineState {
     const prior = this.row(id)?.state
     const changed = this.db
       .prepare(
@@ -1341,9 +1406,13 @@ export class TestMachines extends EventEmitter {
       throw new Conflict(
         `Test machine ${id} is ${this.row(id)?.state ?? 'unknown'}`,
       )
+    return prior!
+  }
+
+  /** After a hold: `held` (the relay ends the machine's sessions) and its onward connection closed. */
+  held(id: string): void {
     this.emit('held', id)
     this.options.onward.close(id)
-    return prior!
   }
 
   /** Waits `ms`, waking early when `signal` aborts or the machines stop. */
@@ -1359,30 +1428,40 @@ export class TestMachines extends EventEmitter {
    * meanwhile stays destroyed. SSH never answering writes `init-failed`
    * with `reason`. An abort (or the machines stopping) writes nothing, and
    * the machine stays held for the next start's recovery. A state write
-   * never touches `reason`, except for `unreachable`.
+   * never touches `reason`, except for `unreachable`, whose write commits
+   * in one transaction with `onUnreachable` (the caller's own record of
+   * the outcome), so no crash can leave one without the other.
    */
   async resume(
     id: string,
     prior: TestMachineState,
-    options: { waitSsh: boolean; signal?: AbortSignal; reason?: string },
+    options: {
+      waitSsh: boolean
+      signal?: AbortSignal
+      reason?: string
+      onUnreachable?: () => void
+    },
   ): Promise<ResumeOutcome> {
-    const write = (state: TestMachineState, reason?: string): boolean => {
-      const held = this.row(id)?.state
-      if (held == null || !isHeld(held)) return false
-      const changed =
-        reason == null
-          ? this.db
-              .prepare(
-                'UPDATE test_machines SET state=? WHERE id=? AND state=?',
-              )
-              .run(state, id, held)
-          : this.db
-              .prepare(
-                'UPDATE test_machines SET state=?, reason=? WHERE id=? AND state=?',
-              )
-              .run(state, reason, id, held)
-      return Number(changed.changes) > 0
-    }
+    const write = (state: TestMachineState, reason?: string): boolean =>
+      this.options.database.transaction((): boolean => {
+        const held = this.row(id)?.state
+        if (held == null || !isHeld(held)) return false
+        const changed =
+          reason == null
+            ? this.db
+                .prepare(
+                  'UPDATE test_machines SET state=? WHERE id=? AND state=?',
+                )
+                .run(state, id, held)
+            : this.db
+                .prepare(
+                  'UPDATE test_machines SET state=?, reason=? WHERE id=? AND state=?',
+                )
+                .run(state, reason, id, held)
+        if (Number(changed.changes) === 0) return false
+        if (reason != null) options.onUnreachable?.()
+        return true
+      })
     const stopped = (): boolean =>
       this.stopped || options.signal?.aborted === true
     if (!options.waitSsh) return write(prior) ? 'resumed' : 'gone'

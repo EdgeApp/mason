@@ -3467,6 +3467,7 @@ machine stays `creating` until the agent has connected.
 | `initializing` | The init script runs, as root under a login shell. |
 | `ready` | It answered, and its script (if any) exited 0. |
 | `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
+| `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 20): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
 
 A provider error destroys the machine with reason `create-failed: <error>`;
@@ -4274,7 +4275,7 @@ sent`, and its machine, if a `stop` snapshot held it, is powered on and put
 back. A snapshot not complete an hour after its action started is `failed`.
 A poll of the action that DigitalOcean rate-limits or fails (a 429, a 5xx,
 no answer) is missed, not the end of the wait: the action runs on, and the
-next poll 5 seconds later reads it.
+next poll 5 seconds later reads it. Restores wait the same way.
 
 ### The snapshot answer
 
@@ -4333,6 +4334,76 @@ any id or body is read. Each snapshot taken and deleted writes an audit row,
 `testSnapshot.create` or `testSnapshot.delete`, with the snapshot as target
 and the caller's label as `via`; neither is a settings edit.
 
+### Restoring a machine in place
+
+**`POST /api/v2/test-machines/:id/restore`** (`testMachines.lease`) takes
+`{snapshot}`, an id or the name of an available snapshot, and puts the
+machine back on that snapshot's disk. Any snapshot of the same machine may
+be used, whoever took it, by any caller who may reach the machine (its
+owner, or a `testMachines.manage` holder). It answers 202 with the machine,
+`restoring`, and its `restore` `running`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"snapshot":"before-upgrade"}' \
+  "$MASON/api/v2/test-machines/tm-abcdefghij/restore"
+```
+
+```ts
+import type { TestRestoreRequest } from "@mason/api";
+
+export const request: TestRestoreRequest = { snapshot: "before-upgrade" };
+```
+
+The machine keeps its id, its public address, any address pair assigned to
+it and its expiry. While it is `restoring` its SSH sessions end and no new
+one is admitted. DigitalOcean restores the droplet; Mason powers it on if
+it is off and, once SSH answers against the machine's own host key (the
+disk is its own), puts it back in the state it was in (`ready`, or
+`init-failed` with its old reason). If SSH does not answer within 15
+minutes the machine becomes `init-failed`, `Restore from <ts-id> left the
+machine unreachable`, and stays so until its TTL. A failed restore action
+also puts the machine back, so the machine's `state` alone cannot tell a
+failed restore from a done one. Every machine answer therefore carries its
+latest restore:
+
+```ts
+import type { TestMachineRestore } from "@mason/api";
+
+export const restore: TestMachineRestore = {
+  id: 1,
+  snapshot: "ts-abcdefghij",
+  state: "done",
+  startedAt: 1796030400000,
+  endedAt: 1796030520000,
+};
+```
+
+`state` is `running`, `done` or `failed` (with `reason`: the provider's
+sentence, `Restore from <ts-id> left the machine unreachable`, or `The
+machine was destroyed during the restore`). `done` means the action
+completed and the machine answered SSH and is back in its prior state. A
+caller waits until the machine is out of `restoring` and `restore.state` is
+not `running`. A machine never restored has no `restore`.
+
+- **Refusals:** the provider takes no snapshots (409); an unknown snapshot,
+  or a name no available or creating snapshot has (404 `No snapshot <s>`);
+  a machine busy with a snapshot or another restore (409 `Test machine <id>
+  is busy: …`); a machine that is not `ready` or `init-failed` (409); a
+  snapshot that is not `available` (409 `Snapshot <id> is <state>`); a
+  snapshot of another machine (422 `Snapshot <id> is of test machine
+  <other>, not <id>`). A restore costs nothing: the budget is not checked.
+- **Use.** An accepted restore sets the snapshot's `expiresAt` to now plus
+  its TTL; a refused one does not. While it runs, the snapshot is in use (409
+  to delete) and the machine is busy (409 to snapshot).
+- **A master restart.** The restore's DigitalOcean action id is saved as
+  soon as it is posted; a restarted master resumes waiting for it (or finds
+  it in the droplet's action list) and finishes the restore as it would have.
+  A restore whose action was never posted fails, `The master restarted
+  before the action was sent`, and the machine is put back.
+- **Audit.** Each accepted restore writes `testMachine.restore`, with the
+  machine as target and the caller's label as `via`.
+
 ### mason machine snapshot and mason snapshot
 
 `mason machine snapshot <machine> [--name n] [--ttl <duration>] [--live |
@@ -4356,6 +4427,26 @@ mason machine snapshot tm-abcdefghij --stop --name before-upgrade --ttl 2d
 ts-abcdefghij
 creating
 available
+machine ready
+```
+
+`mason machine restore <machine> <s> [--no-wait] [--json]` prints
+`restoring: restore <n> from <ts-id>`, then waits until the machine is out
+of `restoring` and that restore has ended, prints `machine <state>`, and
+judges by the restore alone: `done` is exit 0 (also for an `init-failed`
+machine put back `init-failed`); `failed` is exit 1, `Restore failed:
+<reason>`. Another restore after it is exit 1, `Another restore replaced
+this one: mason machine show <machine>`; a master lost during the wait is
+exit 1, `Lost the master; the restore goes on: mason machine show
+<machine>`. `mason machine show` prints a `restore` line (`<ts-id>
+<state>`, and the reason when it failed).
+
+```sh
+mason machine restore tm-abcdefghij before-upgrade
+```
+
+```
+restoring: restore 1 from ts-abcdefghij
 machine ready
 ```
 

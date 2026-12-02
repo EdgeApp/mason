@@ -434,3 +434,63 @@ func snapshotResume(env Env, r *remote, out *progress, id string, s testSnapshot
 	}
 	return cli.Exit(fmt.Sprintf("Test machine %s is %s", id, m.State), 1)
 }
+
+// machineRestore is mason machine restore: it restores a machine in place
+// from a snapshot of itself and, unless --no-wait, waits until the machine
+// is out of restoring and the restore has ended, then judges by the
+// restore's state alone: the server writes done only once the machine
+// answered SSH and is back in its prior state.
+func machineRestore(env Env, a *args) error {
+	r, err := machineRemote(env, a)
+	if err != nil {
+		return err
+	}
+	id, s := a.positional[0], a.positional[1]
+	var answer raw
+	if err := machineCall(env, r, "POST", machinePath(id, "/restore"), map[string]string{"snapshot": s}, &answer); err != nil {
+		return err
+	}
+	var m testMachine
+	if err := json.Unmarshal(answer, &m); err != nil {
+		return fmt.Errorf("the restore answer is not the JSON expected: %w", err)
+	}
+	if m.Restore == nil {
+		return errors.New("the restore answer is not the JSON expected: it has no restore")
+	}
+	jsonOut := a.flags["--json"]
+	out := &progress{w: env.Stdout}
+	if jsonOut {
+		out.w = env.Stderr
+	}
+	rid := m.Restore.ID
+	first := fmt.Sprintf("restoring: restore %d from %s", rid, m.Restore.Snapshot)
+	if a.flags["--no-wait"] {
+		if jsonOut {
+			return printCompact(env.Stdout, answer)
+		}
+		out.line(first)
+		return nil
+	}
+	out.line(first)
+	for m.State == "restoring" || m.Restore.State == "running" {
+		time.Sleep(snapshotPoll)
+		answer, m, err = machineGet(env, r, id)
+		if lost(err) {
+			return cli.Exit(fmt.Sprintf("Lost the master; the restore goes on: mason machine show %s", id), 1)
+		}
+		if err != nil {
+			return err
+		}
+		if m.Restore == nil || m.Restore.ID != rid {
+			return cli.Exit(fmt.Sprintf("Another restore replaced this one: mason machine show %s", id), 1)
+		}
+	}
+	if jsonOut {
+		defer func() { _ = printCompact(env.Stdout, answer) }()
+	}
+	out.line("machine " + m.State)
+	if m.Restore.State != "done" {
+		return cli.Exit("Restore failed: "+m.Restore.Reason, 1)
+	}
+	return nil
+}
