@@ -27,8 +27,11 @@ import { cluster } from '../test/cluster.js'
 import {
   FAKE_ENGINE_VERSION,
   fakeEngineBinary,
+  fakeEngineLogLimits,
   fakeEngineStarts,
 } from '../test/fakeEngine.js'
+import { FakeOpenSearch } from '../test/fakeOpenSearch.js'
+import { localOperator } from '../master/roles.js'
 import { parseRoleCommand } from './args.js'
 import { controlSocketPath } from './control.js'
 import {
@@ -1138,11 +1141,21 @@ describe('mason-engine supervision', function () {
       )
       holder.node = node
       await until(() => node.engine!.status().state === 'running')
+      const home = path.join(root, 'master-daemon')
+      // The tail is on: the limit is sent and the trim timer is set.
+      node.localTail!.apply({ system: true, tailMb: 4 })
+      await until(() => fakeEngineLogLimits(home).length === 1)
+      assert(node.localTail!.trimming())
       const pid = node.engine!.status().pid!
       const closing = node.close()
       await until(() => events.length === 1)
       assert.deepEqual(events, [['SIGTERM', false]])
       assert(alive(pid))
+      assert(!node.localTail!.trimming())
+      // Nothing reaches the engine after its SIGTERM.
+      node.localTail!.apply({ system: false, tailMb: 4 })
+      node.localTail!.engineReady()
+      await node.localTail!.settled()
       clock.advance(10_000)
       await closing
       assert.deepEqual(events, [
@@ -1155,6 +1168,122 @@ describe('mason-engine supervision', function () {
       await tick()
       assert.equal(spawned, 1)
       assert.deepEqual(clock.pending(), [])
+      assert.deepEqual(
+        fakeEngineLogLimits(home).map((limit) => limit.body),
+        [{ maxBytes: 2 * 1024 * 1024 }],
+      )
+    })
+
+    it('a node whose tail is on sends the log limit again at each READY, after a kill too, and the mesh and the caller still hear each READY', async () => {
+      const clock = new FakeClock()
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const home = path.join(root, 'tail-daemon')
+      let readies = 0
+      const node = await startNode(
+        {
+          role: 'master',
+          data: path.join(root, 'tail'),
+          port: 0,
+          listen: '127.0.0.1',
+          engine: {
+            binary,
+            clock,
+            random: () => 0.5,
+            home,
+            onReady: (): void => {
+              readies++
+            },
+          },
+        },
+        () => undefined,
+      )
+      try {
+        await until(() => node.engine!.status().state === 'running')
+        assert.equal(readies, 1)
+        // Before apply, a READY sends nothing.
+        assert.deepEqual(fakeEngineLogLimits(home), [])
+        let meshReadies = 0
+        const meshReady = node.mesh.ready.bind(node.mesh)
+        node.mesh.ready = (): void => {
+          meshReadies++
+          meshReady()
+        }
+        node.localTail!.apply({ system: true, tailMb: 2 })
+        await until(() => fakeEngineLogLimits(home).length === 1)
+        const first = node.engine!.status().pid!
+        for (let kill = 1; kill <= 2; kill++) {
+          process.kill(node.engine!.status().pid!, 'SIGKILL')
+          await until(() => node.engine!.status().state === 'restarting')
+          clock.advance(1000 * 2 ** (kill - 1))
+          await until(
+            () => fakeEngineLogLimits(home).length === kill + 1,
+            10_000,
+            `the limit after restart ${kill}`,
+          )
+        }
+        const limits = fakeEngineLogLimits(home)
+        assert.deepEqual(
+          limits.map((limit) => limit.body),
+          [
+            { maxBytes: 1024 * 1024 },
+            { maxBytes: 1024 * 1024 },
+            { maxBytes: 1024 * 1024 },
+          ],
+        )
+        assert.equal(limits[0]!.pid, first)
+        assert.equal(new Set(limits.map((limit) => limit.pid)).size, 3)
+        assert.equal(readies, 3)
+        assert.equal(meshReadies, 2)
+      } finally {
+        await node.close()
+      }
+    })
+
+    it('the master’s own tail follows LogShipping: the limit at the swap to OpenSearch, 0 after the local store', async () => {
+      const fake = new FakeOpenSearch({ password: 'tail-test-opensearch-pw' })
+      await fake.start()
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const home = path.join(root, 'shipping-daemon')
+      const node = await startNode(
+        {
+          role: 'master',
+          data: path.join(root, 'shipping'),
+          port: 0,
+          listen: '127.0.0.1',
+          testEndpoints: true,
+          engine: { binary, clock: new FakeClock(), home },
+        },
+        () => undefined,
+      )
+      try {
+        await until(() => node.engine!.status().state === 'running')
+        const master = node.master!
+        await master.settings.set(localOperator, 'logShipping', {
+          store: 'opensearch',
+          url: fake.url,
+          username: fake.username,
+          password: fake.password,
+          caCertificate: fake.ca,
+        })
+        await until(
+          () => master.logShipping.status().switch?.phase === 'done',
+          10_000,
+          'the switch',
+        )
+        await until(() => fakeEngineLogLimits(home).length === 1)
+        assert.deepEqual(fakeEngineLogLimits(home)[0]!.body, {
+          maxBytes: 2097152,
+        })
+        await master.settings.set(localOperator, 'logShipping', {
+          store: 'local',
+        })
+        await until(() => fakeEngineLogLimits(home).length === 2)
+        assert.deepEqual(fakeEngineLogLimits(home)[1]!.body, { maxBytes: 0 })
+        assert(!node.localTail!.trimming())
+      } finally {
+        await node.close()
+        await fake.close()
+      }
     })
 
     for (const how of ['SIGKILL', 'exit 75'] as const)
