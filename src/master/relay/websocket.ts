@@ -1,6 +1,7 @@
 import { STATUS_CODES, type IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { createWebSocketStream, WebSocketServer, type WebSocket } from 'ws'
+import { streamDuplex, type Stream } from '../../link/link.js'
 import type { MasterKeys } from '../keys.js'
 import type { TestMachines } from '../machines/machines.js'
 import { allow } from '../permissions.js'
@@ -72,6 +73,56 @@ export interface SshWebSocketOptions {
 }
 
 /**
+ * The SSH WebSockets one listener holds: binary frames only (a text frame
+ * closes the socket with 1003), a ping every interval, and a socket that
+ * missed two pings dropped. The master's and the host's upgrades share it.
+ */
+export function sshSockets(pingMs = PING_MS): {
+  upgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    carry: (ws: WebSocket) => void,
+  ): void
+  close(): void
+} {
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false })
+  const sockets = new Map<WebSocket, { missed: number }>()
+  const timer = setInterval(() => {
+    for (const [ws, entry] of sockets) {
+      if (entry.missed >= 2) ws.terminate()
+      else {
+        entry.missed++
+        ws.ping()
+      }
+    }
+  }, pingMs)
+  timer.unref()
+  return {
+    upgrade: (req, socket, head, carry): void => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const entry = { missed: 0 }
+        sockets.set(ws, entry)
+        ws.on('pong', () => {
+          entry.missed = 0
+        })
+        ws.on('message', (_data, binary) => {
+          if (!binary) ws.close(1003)
+        })
+        ws.on('close', () => sockets.delete(ws))
+        ws.on('error', () => undefined)
+        carry(ws)
+      })
+    },
+    close: (): void => {
+      clearInterval(timer)
+      for (const ws of sockets.keys()) ws.terminate()
+      wss.close()
+    },
+  }
+}
+
+/**
  * The master's `/api/v2/ssh/:id` upgrade: a key holding
  * `testMachines.lease` with access to the machine (403, then 404, before
  * the upgrade), then binary frames carrying the client's SSH stream into
@@ -84,8 +135,7 @@ export function serveSsh(
   },
   options: SshWebSocketOptions,
 ): { close(): void } {
-  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false })
-  const sockets = new Map<WebSocket, { missed: number }>()
+  const sockets = sshSockets(options.pingMs)
   const upgrade: UpgradeListener = (req, socket, head) => {
     const pathname = new URL(req.url ?? '/', 'http://node').pathname
     const match = SSH_PATH.exec(pathname)
@@ -107,19 +157,8 @@ export function serveSsh(
       refuseUpgrade(socket, caller.status, caller.message)
       return
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const entry = { missed: 0 }
-      sockets.set(ws, entry)
-      ws.on('pong', () => {
-        entry.missed = 0
-      })
-      ws.on('message', (_data, binary) => {
-        if (!binary) ws.close(1003)
-      })
-      ws.on('close', () => sockets.delete(ws))
-      ws.on('error', () => undefined)
-      const stream = createWebSocketStream(ws)
-      options.relay.accept(stream, {
+    sockets.upgrade(req, socket, head, (ws) => {
+      options.relay.accept(createWebSocketStream(ws), {
         transport: 'websocket',
         address: req.socket.remoteAddress ?? '',
         machine,
@@ -127,24 +166,56 @@ export function serveSsh(
     })
   }
   server.on('upgrade', upgrade)
-  const timer = setInterval(() => {
-    for (const [ws, entry] of sockets) {
-      if (entry.missed >= 2) ws.terminate()
-      else {
-        entry.missed++
-        ws.ping()
-      }
-    }
-  }, options.pingMs ?? PING_MS)
-  timer.unref()
   return {
     close: (): void => {
-      clearInterval(timer)
       server.off('upgrade', upgrade)
-      for (const ws of sockets.keys()) ws.terminate()
-      wss.close()
+      sockets.close()
     },
   }
+}
+
+/** What a host's `ssh.forward` stream names: the machine, the client's bearer and its address. */
+export interface ForwardedSsh {
+  machine: string
+  authorization: string
+  address: string
+}
+
+/**
+ * A host's `ssh.forward` stream: the SSH WebSocket a client opened on the
+ * host, carried over the host's link. The master checks the bearer and the
+ * machine as its own upgrade does, and aborts the stream with the status
+ * and sentence it would have answered (`404 No test machine <id>`), which
+ * the host closes the client's socket with. Otherwise the stream goes to
+ * the relay as the `host` transport; the host saw only ciphertext.
+ */
+export function acceptForwardedSsh(
+  options: Omit<SshWebSocketOptions, 'pingMs'>,
+  params: unknown,
+  stream: Stream,
+): void {
+  const { machine, authorization, address } = (params ?? {}) as Partial<
+    Record<keyof ForwardedSsh, unknown>
+  >
+  if (typeof machine !== 'string' || machine === '') {
+    stream.abort('404 Not found')
+    return
+  }
+  const caller = sshCaller(
+    options.keys,
+    options.machines,
+    typeof authorization === 'string' ? authorization : undefined,
+    machine,
+  )
+  if ('status' in caller) {
+    stream.abort(`${caller.status} ${caller.message}`)
+    return
+  }
+  options.relay.accept(streamDuplex(stream), {
+    transport: 'host',
+    address: typeof address === 'string' ? address.slice(0, 100) : '',
+    machine,
+  })
 }
 
 export type UpgradeListener = (
