@@ -196,7 +196,7 @@ export class FakeOpenSearch {
   url = ''
   readonly ca: string
   readonly username: string
-  readonly password: string
+  password: string
   version: string
   distribution: string | null | undefined
   ism: boolean
