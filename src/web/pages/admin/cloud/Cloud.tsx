@@ -1,7 +1,8 @@
 // Cloud, on the master (screen-11-cloud): one card per provider account
 // with its last check as the master stored it (the page never asks the
 // provider on load), and whether an administrator keyed a DigitalOcean
-// account, which a host needs. Check asks again and shows what it found;
+// account, which a host needs. An AWS account shows its access key id's
+// last four characters, its region and its Device Farm project. Check asks again and shows what it found;
 // managers replace a key or add an account in a form sheet, and remove an
 // account after a confirm (tier 2). A key is write-only once stored.
 import {
@@ -44,7 +45,14 @@ import { Failed, Loading } from '../../projects/project.js'
 export const PROVIDERS: Record<CloudProviderName, string> = {
   digitalocean: 'DigitalOcean',
   nomac: 'NoMac',
+  aws: 'Amazon Web Services',
 }
+
+/** An AWS account's region and Device Farm project when none is entered. */
+const AWS_DEFAULTS = { region: 'us-west-2', project: 'mason' }
+
+/** An access key id as the page shows it: its last four characters. */
+export const lastFour = (id: string): string => `…${id.slice(-4)}`
 
 /** A check that is not ok, in words: its pill's key and the line's start. */
 const FAILURES: Record<
@@ -114,6 +122,31 @@ function CheckState({
           <dd className="m-num">{check.digitalocean.dropletLimit}</dd>
           <dt>Status</dt>
           <dd>{check.digitalocean.status}</dd>
+        </dl>
+      )}
+      {check.aws != null && (
+        <dl className="m-kv">
+          {check.aws.trialMinutes != null && (
+            <>
+              <dt>Trial minutes</dt>
+              <dd className="m-num">
+                {check.aws.trialMinutes.remaining} of{' '}
+                {check.aws.trialMinutes.total} left
+              </dd>
+            </>
+          )}
+          <dt>Unmetered devices</dt>
+          <dd className="m-num">
+            {Object.entries(check.aws.unmeteredDevices)
+              .map(([platform, count]) => `${count} ${platform.toLowerCase()}`)
+              .join(', ') || 'none'}
+          </dd>
+          <dt>Project</dt>
+          <dd>
+            {'missing' in check.aws.project
+              ? `${check.aws.project.name} (made on first use)`
+              : check.aws.project.name}
+          </dd>
         </dl>
       )}
       {check.nomac != null && (
@@ -218,6 +251,20 @@ function AccountCard({
               one replaces it.
             </Banner>
           ))}
+        {account.provider === 'aws' && (
+          <dl className="m-kv">
+            <dt>Access key</dt>
+            <dd className="m-t-mono-sm">
+              {lastFour(account.accessKeyId ?? '')}
+            </dd>
+            <dt>Region</dt>
+            <dd>{account.region ?? AWS_DEFAULTS.region}</dd>
+            <dt>Device Farm project</dt>
+            <dd className="m-cloud__project">
+              {account.deviceFarmProject ?? AWS_DEFAULTS.project}
+            </dd>
+          </dl>
+        )}
         <CheckState check={account.check} now={now} />
         {failed != null && <FormError>{failed}</FormError>}
         {removeError != null && <FormError>{removeError}</FormError>}
@@ -267,9 +314,14 @@ function AccountCard({
   )
 }
 
-/** The help under an API key. */
-const KEY_HELP =
-  'A DigitalOcean personal access token with read and write scope, or a NoMac API key (nmk_…). It is kept in this master’s database and never shown again.'
+/** The help under each provider's key. */
+export const KEY_HELP: Record<CloudProviderName, string> = {
+  digitalocean:
+    'A DigitalOcean personal access token with read and write scope. It is kept in this master’s database and never shown again.',
+  nomac:
+    'A NoMac API key (nmk_…). It is kept in this master’s database and never shown again.',
+  aws: 'The secret access key of an IAM user allowed devicefarm:* on the project, devicefarm:ListDevices and devicefarm:GetAccountSettings. It is kept in this master’s database and never shown again.',
+}
 
 /** Sends a sheet's request, keeping its refusal in the sheet with focus on it. */
 function useSend(): {
@@ -318,12 +370,23 @@ function AddAccountSheet({
   const [provider, setProvider] = useState<CloudProviderName>('digitalocean')
   const [name, setName] = useState('')
   const [key, setKey] = useState('')
-  const [errors, setErrors] = useState<{ name?: string; key?: string }>({})
+  const [accessKeyId, setAccessKeyId] = useState('')
+  const [region, setRegion] = useState('')
+  const [project, setProject] = useState('')
+  const [errors, setErrors] = useState<{
+    name?: string
+    key?: string
+    accessKeyId?: string
+  }>({})
   const sending = useSend()
+  const aws = provider === 'aws'
   const close = (): void => {
     setProvider('digitalocean')
     setName('')
     setKey('')
+    setAccessKeyId('')
+    setRegion('')
+    setProject('')
     setErrors({})
     sending.clear()
     onClose()
@@ -332,13 +395,32 @@ function AddAccountSheet({
     event.preventDefault()
     const wrong = {
       ...(name.trim() === '' ? { name: 'Enter a name.' } : {}),
-      ...(key.trim() === '' ? { key: 'Enter the API key.' } : {}),
+      ...(key.trim() === ''
+        ? { key: aws ? 'Enter the secret access key.' : 'Enter the API key.' }
+        : {}),
+      ...(aws && accessKeyId.trim() === ''
+        ? { accessKeyId: 'Enter the access key ID.' }
+        : {}),
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
     await sending.send(async () => {
       const added = await client.post(CLOUD_ACCOUNTS_PATH, asCloudAccountView, {
-        body: { provider, name: name.trim(), key: key.trim() },
+        body: {
+          provider,
+          name: name.trim(),
+          key: key.trim(),
+          // Only AWS takes these; a blank region or project is the default.
+          ...(aws
+            ? {
+                accessKeyId: accessKeyId.trim(),
+                ...(region.trim() === '' ? {} : { region: region.trim() }),
+                ...(project.trim() === ''
+                  ? {}
+                  : { deviceFarmProject: project.trim() }),
+              }
+            : {}),
+        },
       })
       toast({ text: `${added.name} added`, icon: 'cloud' })
       onAdded(added)
@@ -349,7 +431,14 @@ function AddAccountSheet({
     <Sheet
       open={open}
       onClose={close}
-      dirty={name !== '' || key !== '' || provider !== 'digitalocean'}
+      dirty={
+        name !== '' ||
+        key !== '' ||
+        accessKeyId !== '' ||
+        region !== '' ||
+        project !== '' ||
+        provider !== 'digitalocean'
+      }
       title="Add a cloud account"
       footer={(requestClose) => (
         <>
@@ -382,6 +471,7 @@ function AddAccountSheet({
           options={[
             { value: 'digitalocean', label: 'DigitalOcean' },
             { value: 'nomac', label: 'NoMac' },
+            { value: 'aws', label: 'Amazon Web Services' },
           ]}
         />
         <TextInput
@@ -395,19 +485,60 @@ function AddAccountSheet({
           autoComplete="off"
           required
         />
+        {aws && (
+          <TextInput
+            label="Access key ID"
+            name="accessKeyId"
+            value={accessKeyId}
+            onChange={setAccessKeyId}
+            error={errors.accessKeyId}
+            placeholder="AKIA…"
+            maxLength={20}
+            autoComplete="off"
+            mono
+            verbatim
+            required
+          />
+        )}
         <TextInput
-          label="API key"
+          label={aws ? 'Secret access key' : 'API key'}
           name="key"
           type="password"
           value={key}
           onChange={setKey}
           error={errors.key}
-          help={KEY_HELP}
+          help={KEY_HELP[provider]}
           autoComplete="off"
           mono
           verbatim
           required
         />
+        {aws && (
+          <>
+            <TextInput
+              label="Region"
+              name="region"
+              value={region}
+              onChange={setRegion}
+              placeholder={AWS_DEFAULTS.region}
+              help="Stored for EC2 later; Device Farm runs in us-west-2."
+              maxLength={30}
+              autoComplete="off"
+              verbatim
+            />
+            <TextInput
+              label="Device Farm project"
+              name="deviceFarmProject"
+              value={project}
+              onChange={setProject}
+              placeholder={AWS_DEFAULTS.project}
+              help="A project name, made on first use, or a project ARN."
+              maxLength={256}
+              autoComplete="off"
+              verbatim
+            />
+          </>
+        )}
         {sending.failed != null && (
           <FormError ref={sending.error}>{sending.failed}</FormError>
         )}
@@ -416,7 +547,7 @@ function AddAccountSheet({
   )
 }
 
-/** Replace key: the new key, write-only. */
+/** Replace key: the new key, write-only, and an AWS account's new key id. */
 function ReplaceKeySheet({
   account,
   onClose,
@@ -430,10 +561,13 @@ function ReplaceKeySheet({
   const toast = useToast()
   const formId = useId()
   const [key, setKey] = useState('')
+  const [accessKeyId, setAccessKeyId] = useState('')
   const [wrong, setWrong] = useState<string | undefined>()
   const sending = useSend()
+  const aws = account?.provider === 'aws'
   const close = (): void => {
     setKey('')
+    setAccessKeyId('')
     setWrong(undefined)
     sending.clear()
     onClose()
@@ -450,7 +584,14 @@ function ReplaceKeySheet({
       const replaced = await client.put(
         cloudAccountKeyPath(account.id),
         asCloudAccountView,
-        { body: { key: key.trim() } },
+        {
+          body: {
+            key: key.trim(),
+            ...(aws && accessKeyId.trim() !== ''
+              ? { accessKeyId: accessKeyId.trim() }
+              : {}),
+          },
+        },
       )
       toast({ text: `The key of ${replaced.name} is replaced`, icon: 'key' })
       onReplaced(replaced)
@@ -461,7 +602,7 @@ function ReplaceKeySheet({
     <Sheet
       open={account != null}
       onClose={close}
-      dirty={key !== ''}
+      dirty={key !== '' || accessKeyId !== ''}
       title={`Replace the key of ${account?.name ?? ''}`}
       footer={(requestClose) => (
         <>
@@ -486,8 +627,22 @@ function ReplaceKeySheet({
         noValidate
         onSubmit={(event) => void submit(event)}
       >
+        {aws && (
+          <TextInput
+            label="New access key ID"
+            name="accessKeyId"
+            value={accessKeyId}
+            onChange={setAccessKeyId}
+            help={`AWS gives a new key ID with each new secret. Leave it empty to keep ${account?.accessKeyId == null ? 'the current one' : `the one ending ${lastFour(account.accessKeyId)}`}.`}
+            placeholder="AKIA…"
+            maxLength={20}
+            autoComplete="off"
+            mono
+            verbatim
+          />
+        )}
         <TextInput
-          label="New API key"
+          label={aws ? 'New secret access key' : 'New API key'}
           name="key"
           type="password"
           value={key}
@@ -552,7 +707,7 @@ export function CloudPage(): JSX.Element {
     <Page
       crumbs={[{ label: 'Cloud' }]}
       title="Cloud"
-      description="The provider accounts cloud pools and hosts are made in."
+      description="The provider accounts cloud pools, hosts and Device Farm phones run in."
       actions={
         change ? (
           <Button
@@ -571,7 +726,7 @@ export function CloudPage(): JSX.Element {
           <section className="m-card">
             <EmptyState icon="cloud" title="No cloud accounts yet.">
               {change
-                ? 'Add a DigitalOcean or NoMac account to make pools and a host in.'
+                ? 'Add a DigitalOcean or NoMac account to make pools and a host in, or an AWS account for Device Farm.'
                 : undefined}
             </EmptyState>
           </section>

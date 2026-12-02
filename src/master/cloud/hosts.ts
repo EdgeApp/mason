@@ -422,9 +422,14 @@ export class CloudHosts {
     return `${role === 'host' ? TAG : NODE_TAG}-${this.options.masterId}-${name}`
   }
 
+  /**
+   * A DigitalOcean account's provider. Any other account (AWS, NoMac) has
+   * none here, so its key never goes to DigitalOcean.
+   */
   provider(account: string): CloudProvider | undefined {
-    const key = this.options.account(account)?.key
-    if (key == null) return undefined
+    const stored = this.options.account(account)
+    if (stored?.provider !== 'digitalocean') return undefined
+    const key = stored.key
     let provider = this.providers.get(key)
     if (provider == null) {
       provider = (
