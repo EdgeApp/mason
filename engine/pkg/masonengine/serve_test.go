@@ -527,7 +527,7 @@ func TestServe_Failures(t *testing.T) {
 		t.Fatalf("second engine: %v %q", err, out.String())
 	}
 	// Bad lease flags are usage errors before anything binds.
-	for _, bad := range []Options{{LeaseMax: []string{"=8h"}}, {LeaseMax: []string{"soon"}}, {ReservationLead: "soon"}} {
+	for _, bad := range []Options{{LeaseMax: []string{"=8h"}}, {LeaseMax: []string{"soon"}}, {ReservationLead: "soon"}, {MeshListen: "nowhere"}, {MeshListen: "127.0.0.1:"}} {
 		bad.Home, bad.AdminSocket, bad.FrontSocket, bad.KeyFile, bad.Name = o.Home+"x", o.AdminSocket+"x", o.FrontSocket+"x", e.opts.KeyFile, "n"
 		out.Reset()
 		if err := Serve(context.Background(), bad, strings.NewReader(""), &out, func() daemon.Deps { return daemon.Deps{} }); ExitCode(err) != 1 || !strings.HasPrefix(out.String(), "FAILED code=USAGE") {

@@ -9,6 +9,11 @@ package daemon
 // and names its caller in a signed X-Mason-Principal header that masond
 // adds. The header's format and its verification are the engine's
 // (pkg/masonengine); the daemon only calls the verifier it was given.
+//
+// Mason's engine also serves the requests its cluster mesh's peers forward
+// over mutually authenticated links (pkg/hub's cluster mode): the mesh kind.
+// Each names its caller with the principal the entry node verified
+// (ForwardedPrincipal), which the owning node takes as it is.
 
 import (
 	"context"
@@ -28,6 +33,7 @@ const (
 	listenUnix  listenerKind = iota // the owner-only socket: local, full power
 	listenFront                     // Mason's front socket: remote, caller named by X-Mason-Principal
 	listenTCP                       // a TCP listener (maestro-d serve --http, maestro-d-hub)
+	listenMesh                      // requests cluster peers forward: remote, caller named by the entry node
 )
 
 func (k listenerKind) tcp() bool { return k == listenTCP }
@@ -86,6 +92,80 @@ type principalKey struct{}
 func principalFrom(ctx context.Context) *Principal {
 	p, _ := ctx.Value(principalKey{}).(*Principal)
 	return p
+}
+
+// RequestPrincipal is the verified principal of a request: the one the
+// front socket's frontAuth verified, or the one a cluster peer forwarded
+// (the mesh kind); nil for every other caller. The mesh's router forwards
+// it with each request it sends a peer.
+func RequestPrincipal(ctx context.Context) *Principal { return principalFrom(ctx) }
+
+// ForwardedPrincipal is the caller of a request one cluster node forwards
+// to another: the principal the entry node's engine verified, and the
+// entry node's name. The owning node accepts it only from a frame on a
+// mutually authenticated cluster link.
+type ForwardedPrincipal struct {
+	Sub   string   `json:"sub"`
+	Role  string   `json:"role"`
+	Perms []string `json:"perms"`
+	Entry string   `json:"entry"`
+}
+
+// Forward is p as the entry node entry forwards it.
+func (p *Principal) Forward(entry string) *ForwardedPrincipal {
+	if p == nil {
+		return nil
+	}
+	return &ForwardedPrincipal{Sub: p.Sub, Role: p.Role, Perms: append([]string{}, p.Perms...), Entry: entry}
+}
+
+type forwardedKey struct{}
+
+// WithForwardedPrincipal records the caller a cluster peer's request frame
+// named; the mesh kind's middleware makes the request's caller from it.
+func WithForwardedPrincipal(ctx context.Context, p *ForwardedPrincipal) context.Context {
+	return context.WithValue(ctx, forwardedKey{}, p)
+}
+
+// ForwardedPrincipalFrom is the caller WithForwardedPrincipal recorded, or nil.
+func ForwardedPrincipalFrom(ctx context.Context) *ForwardedPrincipal {
+	p, _ := ctx.Value(forwardedKey{}).(*ForwardedPrincipal)
+	return p
+}
+
+// knownPerms keeps the test-device permission names this engine knows, in
+// Mason's order: a peer one minor release ahead may send a name this one
+// does not have, and it is dropped, as the principal verifier drops it.
+func knownPerms(perms []string) []string {
+	out := []string{}
+	for _, name := range TestDevicePerms {
+		if slices.Contains(perms, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// meshCaller is the caller of a request a cluster peer forwarded, and the
+// request it continues as. With a forwarded principal it is that principal,
+// remote, its node the entry node, with a shell only when it holds
+// testDevices.shell; its X-Maestro-Request-Id is the principal's own
+// (<sub>/<id>), as frontAuth makes it on the entry. Without one (the mesh's
+// own reads, which the router lets through) it is a remote caller with no
+// principal.
+func meshCaller(r *http.Request, clientOutputs bool) *http.Request {
+	fp := ForwardedPrincipalFrom(r.Context())
+	if fp == nil {
+		return r.WithContext(withCaller(r.Context(), Caller{Remote: true, Addr: r.RemoteAddr, ClientOutputs: clientOutputs}))
+	}
+	p := &Principal{Sub: fp.Sub, Role: fp.Role, Perms: knownPerms(fp.Perms), Node: fp.Entry}
+	if id := r.Header.Get(HeaderRequestID); id != "" && !strings.HasPrefix(id, p.Sub+"/") {
+		r.Header.Set(HeaderRequestID, p.Sub+"/"+id)
+	}
+	c := Caller{Remote: true, AllowShell: p.Has(PermTestDevicesShell), Addr: "principal " + p.Sub + " via node " + fp.Entry,
+		Principal: p, ClientOutputs: clientOutputs}
+	ctx := context.WithValue(r.Context(), principalKey{}, p)
+	return r.WithContext(withCaller(ctx, c))
 }
 
 // FrontHandler returns the handler the front socket serves (tests).
