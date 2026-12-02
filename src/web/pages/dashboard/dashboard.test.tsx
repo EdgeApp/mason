@@ -132,11 +132,27 @@ function answer(fields: Partial<DashboardData> = {}): DashboardData {
         branch: 'master',
         at: NOW - DAY,
         size: 84_100_000,
+        run: 'build-run-3',
+      },
+      {
+        id: 6,
+        app: 'Alpha',
+        platform: 'android',
+        buildNumber: '26110700',
+        version: '4.18.1',
+        branch: 'old',
+        at: NOW - 9 * DAY,
+        size: 52_000_000,
       },
     ],
     nodes: [
       { name: 'bern', status: 'idle', detail: 'macos-arm64 · 2 slots' },
-      { name: 'mason-android-1', status: 'busy', detail: 'linux-x64' },
+      {
+        name: 'NoMac: 7f3a9c',
+        status: 'busy',
+        detail: 'macos-arm64',
+        run: 'run-182',
+      },
     ],
     ...fields,
   }
@@ -567,7 +583,7 @@ describe('Projects & apps', () => {
     )
   })
 
-  it('lists the queue with progress, the master’s workers and the latest builds in the aside', async () => {
+  it('lists the queue with progress, the master’s workers and the latest builds in the aside, each opening its run', async () => {
     dashboardFor()
     await loaded()
     const queue = panel('Queue')
@@ -580,10 +596,29 @@ describe('Projects & apps', () => {
     assert.equal(bar.getAttribute('aria-valuenow'), '64')
     within(queue).getByText('Queued')
     assert.equal(within(queue).getAllByRole('progressbar').length, 1)
+    // Each queued stage, anywhere in its row, opens its run.
+    const rows = queue.querySelectorAll('li')
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      const link = row.firstElementChild!
+      assert.equal(link.tagName, 'A')
+      assert.equal(link.getAttribute('href'), '/runs/run-182')
+      assert(link.contains(row.querySelector('.m-queue__name')))
+    }
+    assert(rows[0]!.firstElementChild!.contains(bar))
     const workers = panel('Worker nodes')
     within(workers).getByText('bern')
     within(workers).getByText('Idle')
     within(workers).getByText('Busy')
+    // A busy node opens the run it is on; an idle one opens nothing.
+    assert.equal(
+      within(workers)
+        .getByText('NoMac: 7f3a9c')
+        .closest('a')!
+        .getAttribute('href'),
+      '/runs/run-182',
+    )
+    assert.equal(within(workers).getByText('bern').closest('a'), null)
     assert.equal(
       within(workers).getByRole('link', { name: 'Nodes' }).getAttribute('href'),
       '/nodes',
@@ -591,6 +626,20 @@ describe('Projects & apps', () => {
     const builds = panel('Recent builds')
     assert.match(builds.textContent!, /Alpha 4\.18\.2 \(26110803\)/)
     assert.match(builds.textContent!, /84\.1 MB/)
+    // A build opens the run that published it; one whose run is gone, nothing.
+    assert.equal(
+      within(builds)
+        .getByText(/Alpha 4\.18\.2/)
+        .closest('a')!
+        .getAttribute('href'),
+      '/runs/build-run-3',
+    )
+    assert.equal(
+      within(builds)
+        .getByText(/Alpha 4\.18\.1/)
+        .closest('a'),
+      null,
+    )
   })
 
   it('updates the queue, inserts a new run’s chip and announces it from /live, then reads the dashboard again', async () => {

@@ -35,9 +35,11 @@ export function cluster(master: Master): {
     .filter((node) => node.role === 'worker')
   const nodes = workers.map((node): WorkerNode => {
     const inventory = master.scheduler.inventoryOf(node.fingerprint)
+    const stage = runningStage(master, node.fingerprint)
     return {
       name: master.nodeLabel(node.fingerprint) ?? node.name,
       status: workerStatus(master, node),
+      ...(stage == null ? {} : { run: stage.split(' ')[0]! }),
       detail: [
         node.type,
         inventory == null ? undefined : `${inventory.os} ${inventory.arch}`,

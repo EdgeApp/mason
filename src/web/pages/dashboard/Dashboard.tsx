@@ -422,39 +422,43 @@ export function QueuePanel({
                 ? undefined
                 : Math.round(entry.progress * 100)
             return (
-              <li
-                key={`${entry.job}-${entry.stage}`}
-                className="m-list__row m-queue__entry"
-              >
-                <div className="m-row m-row--between">
-                  <span className="m-t-mono m-queue__name">
-                    {entry.project} · {entry.stage}
-                  </span>
-                  <StatusPill quiet status={entry.status} />
-                </div>
-                <span className="m-t-subhead m-secondary">
-                  Run {entry.number}
-                  {entry.workflow === 'build'
-                    ? ''
-                    : ` · ${entry.workflow}`} ·{' '}
-                  <span className="m-t-mono-sm">{entry.branch}</span>
-                  {entry.elapsed == null ? '' : ` · ${duration(entry.elapsed)}`}
-                </span>
-                {percent != null && (
-                  <div
-                    className="m-progress"
-                    role="progressbar"
-                    aria-valuenow={percent}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={`${entry.stage}, about ${percent}% of its usual time`}
-                  >
-                    <span
-                      className="m-progress__running"
-                      style={{ width: `${percent}%` }}
-                    />
+              <li key={`${entry.job}-${entry.stage}`}>
+                <Link
+                  to={runHref(entry.job)}
+                  className="m-list__row m-queue__entry"
+                >
+                  <div className="m-row m-row--between">
+                    <span className="m-t-mono m-queue__name">
+                      {entry.project} · {entry.stage}
+                    </span>
+                    <StatusPill quiet status={entry.status} />
                   </div>
-                )}
+                  <span className="m-t-subhead m-secondary">
+                    Run {entry.number}
+                    {entry.workflow === 'build'
+                      ? ''
+                      : ` · ${entry.workflow}`} ·{' '}
+                    <span className="m-t-mono-sm">{entry.branch}</span>
+                    {entry.elapsed == null
+                      ? ''
+                      : ` · ${duration(entry.elapsed)}`}
+                  </span>
+                  {percent != null && (
+                    <div
+                      className="m-progress"
+                      role="progressbar"
+                      aria-valuenow={percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={`${entry.stage}, about ${percent}% of its usual time`}
+                    >
+                      <span
+                        className="m-progress__running"
+                        style={{ width: `${percent}%` }}
+                      />
+                    </div>
+                  )}
+                </Link>
               </li>
             )
           })}
@@ -490,15 +494,32 @@ function WorkersPanel({
         <Nothing text="No nodes are linked." />
       ) : (
         <ul className="m-list">
-          {nodes.map((node) => (
-            <li key={node.name} className="m-list__row m-list__row--compact">
-              <span className="m-list__main">
-                <span className="m-t-mono m-queue__name">{node.name}</span>
-                <span className="m-list__sub m-t-mono-sm">{node.detail}</span>
-              </span>
-              <StatusPill quiet status={node.status} />
-            </li>
-          ))}
+          {nodes.map((node) => {
+            const row = (
+              <>
+                <span className="m-list__main">
+                  <span className="m-t-mono m-queue__name">{node.name}</span>
+                  <span className="m-list__sub m-t-mono-sm">{node.detail}</span>
+                </span>
+                <StatusPill quiet status={node.status} />
+              </>
+            )
+            // A busy node opens the run it is working on.
+            return node.run == null ? (
+              <li key={node.name} className="m-list__row m-list__row--compact">
+                {row}
+              </li>
+            ) : (
+              <li key={node.name}>
+                <Link
+                  to={runHref(node.run)}
+                  className="m-list__row m-list__row--compact"
+                >
+                  {row}
+                </Link>
+              </li>
+            )
+          })}
         </ul>
       )}
     </Panel>
@@ -519,8 +540,8 @@ function BuildsPanel({
         <Nothing text="No builds yet." />
       ) : (
         <ul className="m-list">
-          {builds.map((build) => (
-            <li key={build.id} className="m-list__row">
+          {builds.map((build) => {
+            const row = (
               <span className="m-list__main">
                 <span className="m-t-mono m-queue__name">
                   {build.app} {build.version}{' '}
@@ -534,8 +555,20 @@ function BuildsPanel({
                   </span>
                 </span>
               </span>
-            </li>
-          ))}
+            )
+            // A build opens the run that published it, while that run is kept.
+            return build.run == null ? (
+              <li key={build.id} className="m-list__row">
+                {row}
+              </li>
+            ) : (
+              <li key={build.id}>
+                <Link to={runHref(build.run)} className="m-list__row">
+                  {row}
+                </Link>
+              </li>
+            )
+          })}
         </ul>
       )}
     </Panel>

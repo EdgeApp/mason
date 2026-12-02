@@ -521,6 +521,24 @@ describe('Page data', () => {
         ['topic/e', 'run-1', 'succeeded'],
       ],
     )
+    // Each recent build carries the run that published it while that run is
+    // kept: none for a build whose run is gone, or that names none.
+    const runOf = db.prepare(
+      'SELECT j.id AS run FROM builds b LEFT JOIN jobs j ON j.id=b.run WHERE b.id=?',
+    )
+    assert(data.builds.some((entry) => entry.run === 'run-3'))
+    assert(data.builds.some((entry) => entry.branch === 'topic/a'))
+    assert.equal(
+      data.builds.find((entry) => entry.branch === 'topic/a')!.run,
+      undefined,
+      'its run is gone',
+    )
+    for (const entry of data.builds)
+      assert.equal(
+        entry.run,
+        (runOf.get(entry.id) as { run: string | null }).run ?? undefined,
+        String(entry.id),
+      )
     // Without push branches, newest first.
     assert.deepEqual(
       dashboardData({

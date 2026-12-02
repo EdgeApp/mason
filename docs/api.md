@@ -1836,9 +1836,10 @@ app IDs, success rate over the last finished runs, finished runs, storage
 bytes), counts per platform, the filter, each project's card (repository,
 webhook, latest commit, latest runs, and each app ID's latest build per
 branch, push branches first, with how many branches have one), the queue,
-the latest builds and, on the master only, `nodes`: its workers, each
-`idle`, `busy` or `offline`. A cloud machine's name carries its provider:
-`NoMac: <session>` or `DO: <droplet>`.
+the latest builds, each with the `run` that published it while that run is
+kept, and, on the master only, `nodes`: its workers, each `idle`, `busy` or
+`offline`, a busy one with the `run` it is working on. A cloud machine's
+name carries its provider: `NoMac: <session>` or `DO: <droplet>`.
 
 **`GET /api/v2/queue`** answers the queue panel's entries, as the `/live`
 `queue` event carries them.
