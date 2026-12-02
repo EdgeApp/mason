@@ -52,7 +52,7 @@ type RemoteTarget struct {
 }
 
 const (
-	remoteTargetUsage  = "Run on the node of this target (a name from the client's targets) instead of the local daemon"
+	remoteTargetUsage  = "Run on the node of this target (a name from the client's targets) instead of the local daemon; <name>/<node> reaches one node of its cluster mesh"
 	remoteKeyFileUsage = "With --target: send the API key in this file instead of the target's"
 	remotePinUsage     = "With --target: trust this pin (sha256//…) instead of the target's"
 )
