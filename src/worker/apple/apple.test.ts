@@ -43,10 +43,17 @@ import {
   parseKeychains,
   removeFromSearchList,
   removeStageKeychain,
+  runCommand,
+  SHARED_KEYCHAIN_RETRY_MS,
+  SHARED_KEYCHAIN_TIMEOUT_MS,
   stageKeychainPath,
   type Command,
 } from './keychain.js'
-import { appleIntermediates } from './intermediates.js'
+import {
+  appleAuthorities,
+  appleIntermediates,
+  appleRoots,
+} from './intermediates.js'
 import {
   c99,
   exportOptions,
@@ -106,14 +113,18 @@ function signingFixture(
 function fakeSecurity(sha1: () => string): {
   run: Command
   calls: string[][]
+  /** Each call's time limit, beside `calls`. */
+  timeouts: Array<number | undefined>
   list: string[]
 } {
   const state = {
     calls: [] as string[][],
+    timeouts: [] as Array<number | undefined>,
     list: ['/Users/x/Library/Keychains/login.keychain-db'],
   }
-  const run: Command = async (file, args) => {
+  const run: Command = async (file, args, options) => {
     state.calls.push([path.basename(file), ...args])
+    state.timeouts.push(options?.timeoutMs)
     if (path.basename(file) === 'openssl') {
       writeFileSync(args[args.indexOf('-out') + 1]!, 'p12')
       return ''
@@ -124,7 +135,16 @@ function fakeSecurity(sha1: () => string): {
     }
     if (args[0] === 'find-identity')
       return `  1) ${sha1()} "Apple Distribution: Mason Test"\n     1 identities found\n`
+    if (args[0] === 'default-keychain')
+      return '    "/Users/x/Library/Keychains/login.keychain-db"\n'
     if (args[0] === 'create-keychain') writeFileSync(args.at(-1)!, 'keychain')
+    // The login keychain refuses one, as a locked or read-only one would.
+    if (
+      args[0] === 'add-certificates' &&
+      args[2] === '/Users/x/Library/Keychains/login.keychain-db' &&
+      args.at(-1)!.endsWith(`.${appleRoots[0]!.name}.pem`)
+    )
+      throw new Error('security: write permissions error')
     // The .p12 brought the first intermediate along, as Apple's exports do.
     if (
       args[0] === 'add-certificates' &&
@@ -136,6 +156,7 @@ function fakeSecurity(sha1: () => string): {
   return {
     run,
     calls: state.calls,
+    timeouts: state.timeouts,
     get list() {
       return state.list
     },
@@ -281,8 +302,11 @@ describe('Apple signing on a worker', function () {
       const signing = signingFixture()
       const keychain = stageKeychainPath(dir, 'job/ship/1')
       const other = path.join(dir, 'other-program.keychain-db')
+      // Apple's authorities go to a keychain of the test's own, not the login keychain.
+      const shared = path.join(dir, 'shared.keychain-db')
+      security(['create-keychain', '-p', 'shared', shared])
       try {
-        await createStageKeychain(keychain, signing.identity)
+        await createStageKeychain(keychain, signing.identity, undefined, shared)
         const during = parseKeychains(
           security(['list-keychains', '-d', 'user']),
         )
@@ -292,14 +316,25 @@ describe('Apple signing on a worker', function () {
           security(['find-identity', '-p', 'codesigning', keychain]),
           new RegExp(signing.identity.sha1, 'i'),
         )
-        // Apple's intermediates are in the stage keychain itself.
+        // Apple's intermediates and roots are in the stage keychain itself.
         const authorities = security([
           'find-certificate',
           '-a',
           '-Z',
           keychain,
         ]).match(/^SHA-1 hash:/gm)
-        assert.equal(authorities?.length, appleIntermediates.length + 1)
+        assert.equal(authorities?.length, appleAuthorities.length + 1)
+        // And in the shared keychain, without a key.
+        assert.equal(
+          security(['find-certificate', '-a', '-Z', shared]).match(
+            /^SHA-1 hash:/gm,
+          )?.length,
+          appleAuthorities.length,
+        )
+        assert.doesNotMatch(
+          security(['find-identity', '-p', 'codesigning', shared]),
+          new RegExp(signing.identity.sha1, 'i'),
+        )
         // Another program adds its keychain while the stage runs.
         security(['create-keychain', '-p', 'other', other])
         security([
@@ -318,11 +353,12 @@ describe('Apple signing on a worker', function () {
       } finally {
         await removeStageKeychain(keychain).catch(() => undefined)
         await removeFromSearchList(other)
-        try {
-          security(['delete-keychain', other])
-        } catch {
-          // already gone
-        }
+        for (const made of [other, shared])
+          try {
+            security(['delete-keychain', made])
+          } catch {
+            // already gone
+          }
       }
       assert.deepEqual(
         parseKeychains(security(['list-keychains', '-d', 'user'])),
@@ -331,6 +367,51 @@ describe('Apple signing on a worker', function () {
       assert.equal(security(['default-keychain', '-d', 'user']), defaultBefore)
     },
   )
+
+  it('U14.5 the account keychain gets Apple’s authorities until all are in: a failed attempt is tried again after a pause, and stages starting together share one attempt', async () => {
+    const dir = root('keychain-retry-')
+    const shared = '/k/retry-shared.keychain-db'
+    const fake = fakeSecurity(() => 'NOT THE ONE')
+    let failing = true
+    let sharedAdds = 0
+    const run: Command = async (file, args, options) => {
+      if (args[0] === 'add-certificates' && args[2] === shared) {
+        sharedAdds++
+        if (failing) throw new Error('security add-certificates failed: locked')
+        return ''
+      }
+      return await fake.run(file, args, options)
+    }
+    let clock = 1_000_000
+    const stage = async (key: string): Promise<void> => {
+      await assert.rejects(
+        createStageKeychain(
+          stageKeychainPath(dir, key),
+          signingFixture().identity,
+          run,
+          shared,
+          () => clock,
+        ),
+        /did not import/,
+      )
+    }
+    // Locked: the first refusal ends the attempt.
+    await stage('job/a/1')
+    assert.equal(sharedAdds, 1)
+    // Within the pause, a stage leaves it be.
+    clock += SHARED_KEYCHAIN_RETRY_MS - 1
+    await stage('job/a/2')
+    assert.equal(sharedAdds, 1)
+    // After it, unlocked: two stages at once make one attempt that adds them all.
+    clock += 1
+    failing = false
+    await Promise.all([stage('job/a/3'), stage('job/a/4')])
+    assert.equal(sharedAdds, 1 + appleAuthorities.length)
+    // All in: no stage adds them again.
+    clock += 2 * SHARED_KEYCHAIN_RETRY_MS
+    await stage('job/a/5')
+    assert.equal(sharedAdds, 1 + appleAuthorities.length)
+  })
 
   it('U14.5 search-list edits re-read the list and touch only the stage’s own entry; a failed import leaves nothing', async () => {
     const fake = fakeSecurity(() => 'ABC')
@@ -351,13 +432,90 @@ describe('Apple signing on a worker', function () {
       /did not import/,
     )
     assert(wrong.calls.some((call) => call[1] === 'delete-keychain'))
-    // Each intermediate on its own, one already in the keychain from the .p12.
+    // Each intermediate and root on its own, one already in the keychain
+    // from the .p12; then each into the account's default keychain until it
+    // refuses one, which leaves it alone.
+    const refused = appleAuthorities.findIndex(
+      (entry) => entry.name === appleRoots[0]!.name,
+    )
+    assert(refused > 0 && refused < appleAuthorities.length - 1)
     const added = wrong.calls.filter((call) => call[1] === 'add-certificates')
-    assert.equal(added.length, appleIntermediates.length)
+    assert.deepEqual(
+      added.map((call) => call[3]),
+      [
+        ...appleAuthorities.map(() => keychain),
+        ...appleAuthorities
+          .slice(0, refused + 1)
+          .map(() => '/Users/x/Library/Keychains/login.keychain-db'),
+      ],
+    )
     assert(added.every((call) => call.length === 5))
+    // Only the calls on the account's keychain are bounded in time, so a
+    // locked login keychain's prompt cannot hold the stage.
+    const bounded = wrong.calls.filter(
+      (_call, index) => wrong.timeouts[index] === SHARED_KEYCHAIN_TIMEOUT_MS,
+    )
+    assert.deepEqual(
+      bounded.map((call) => call[1]),
+      [
+        'default-keychain',
+        ...appleAuthorities.slice(0, refused + 1).map(() => 'add-certificates'),
+      ],
+    )
+    assert(
+      bounded
+        .slice(1)
+        .every(
+          (call) => call[3] === '/Users/x/Library/Keychains/login.keychain-db',
+        ),
+    )
+    // Once per worker process: the next stage leaves the account's keychain be.
+    const again = fakeSecurity(() => 'NOT THE ONE')
+    await assert.rejects(
+      createStageKeychain(
+        stageKeychainPath(dir, 'job/ship/3'),
+        signingFixture().identity,
+        again.run,
+      ),
+      /did not import/,
+    )
+    assert.equal(
+      again.timeouts.filter((limit) => limit != null).length,
+      0,
+      JSON.stringify(again.calls),
+    )
+    // A command past its time is stopped and fails.
+    const started = Date.now()
+    await assert.rejects(
+      runCommand('/bin/sleep', ['5'], { timeoutMs: 200 }),
+      /sleep 5 failed/,
+    )
+    assert(Date.now() - started < 4000)
     // The authorities' files are gone with the keychain.
     assert(added.every((call) => !existsSync(call[4]!)))
     assert(!wrong.list.includes(keychain))
+  })
+
+  it('U14.5 a stage keychain holds each intermediate with the self-signed root that issued it', () => {
+    const roots = appleRoots.map((entry) => new X509Certificate(entry.pem))
+    for (const root of roots) {
+      assert(root.checkIssued(root), `${root.subject} is self-signed`)
+      assert(root.verify(root.publicKey))
+    }
+    for (const entry of appleIntermediates) {
+      const certificate = new X509Certificate(entry.pem)
+      assert(
+        roots.some(
+          (root) =>
+            certificate.checkIssued(root) && certificate.verify(root.publicKey),
+        ),
+        `${entry.name} chains to a bundled root`,
+      )
+    }
+    assert.deepEqual(
+      appleAuthorities.map((entry) => entry.name),
+      [...appleIntermediates, ...appleRoots].map((entry) => entry.name),
+    )
   })
 
   it('U14.6 profiles by UUID where Xcode reads them, export options per distribution, and per-target build settings', () => {

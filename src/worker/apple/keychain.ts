@@ -2,13 +2,13 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { appleIntermediates } from './intermediates.js'
+import { appleAuthorities } from './intermediates.js'
 
 /** Runs `security` (or `openssl`) with arguments and secrets only in its environment. */
 export type Command = (
   file: string,
   args: string[],
-  options?: { env?: NodeJS.ProcessEnv },
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ) => Promise<string>
 export const runCommand: Command = async (file, args, options = {}) =>
   await new Promise((resolve, reject) => {
@@ -19,6 +19,7 @@ export const runCommand: Command = async (file, args, options = {}) =>
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...options.env },
+        ...(options.timeoutMs == null ? {} : { timeout: options.timeoutMs }),
       },
       (error, stdout, stderr) => {
         if (error != null)
@@ -33,6 +34,24 @@ export const runCommand: Command = async (file, args, options = {}) =>
   })
 
 const SECURITY = '/usr/bin/security'
+/**
+ * How long a `security` call on the account's default keychain may take: a
+ * locked login keychain can ask for its password in the GUI session, which
+ * no one answers on an unattended Mac.
+ */
+export const SHARED_KEYCHAIN_TIMEOUT_MS = 15_000
+/** How long after a failed attempt the account's keychain is tried again. */
+export const SHARED_KEYCHAIN_RETRY_MS = 10 * 60_000
+/**
+ * Apple's authorities in the account's keychain, by its path or `default`:
+ * done once every one is in, for the rest of the worker process; an attempt
+ * under way, which a stage starting meanwhile waits for; or when the last
+ * attempt failed.
+ */
+const sharedKeychains = new Map<
+  string,
+  { done?: boolean; running?: Promise<void>; failedAt?: number }
+>()
 /** macOS's own LibreSSL, whose PKCS#12 files `security import` reads. */
 const OPENSSL = '/usr/bin/openssl'
 
@@ -115,14 +134,26 @@ export function stageKeychainPath(dir: string, key: string): string {
 /**
  * A temporary keychain for one stage: a random password, the signing
  * identity imported for `codesign` and the packaging tools with Apple's
- * intermediate authorities beside it, the partition list set so nothing
- * prompts, and the keychain appended to the search list so `xcodebuild`
- * finds the identity.
+ * intermediate and root authorities beside it, the partition list set so
+ * nothing prompts, and the keychain appended to the search list so
+ * `xcodebuild` finds the identity.
+ *
+ * Apple's authorities also go into `shared`, the account's default keychain
+ * unless named (the login keychain, where Xcode installs them), until all
+ * are in, once per worker process: codesign on
+ * macOS 27 sees a new keychain's certificates only some of the time, and
+ * without the issuer and root fails with "unable to build chain to
+ * self-signed root" and errSecInternalComponent. They are certificates
+ * alone and grant no trust; one already there stays as it is. The first
+ * refusal (locked, read-only) or call past its time limit ends the attempt,
+ * and a stage `SHARED_KEYCHAIN_RETRY_MS` later tries again.
  */
 export async function createStageKeychain(
   keychain: string,
   identity: { certificate: string; privateKey: string; sha1: string },
   run: Command = runCommand,
+  shared?: string,
+  now: () => number = Date.now,
 ): Promise<StageKeychain> {
   const password = randomBytes(24).toString('base64url')
   const env = {
@@ -175,9 +206,9 @@ export async function createStageKeychain(
       rmSync(pem, { force: true })
       rmSync(p12, { force: true })
     }
-    // Apple's intermediates, so the identity's chain builds from this
-    // keychain alone and codesign accepts it.
-    const authorities = appleIntermediates.map((entry) => {
+    // Apple's intermediates and roots, so the identity's chain builds from
+    // this keychain alone and codesign accepts it.
+    const authorities = appleAuthorities.map((entry) => {
       const file = `${keychain}.${entry.name}.pem`
       writeFileSync(file, entry.pem + '\n', { mode: 0o600 })
       return file
@@ -191,6 +222,45 @@ export async function createStageKeychain(
             if (!/already in/.test((error as Error).message)) throw error
           },
         )
+      const key = shared ?? 'default'
+      const entry = sharedKeychains.get(key) ?? {}
+      sharedKeychains.set(key, entry)
+      if (
+        entry.done !== true &&
+        entry.running == null &&
+        (entry.failedAt == null ||
+          now() - entry.failedAt >= SHARED_KEYCHAIN_RETRY_MS)
+      )
+        entry.running = (async (): Promise<boolean> => {
+          const account =
+            shared ??
+            parseKeychains(
+              await run(SECURITY, ['default-keychain', '-d', 'user'], {
+                timeoutMs: SHARED_KEYCHAIN_TIMEOUT_MS,
+              }).catch(() => ''),
+            )[0]
+          if (account == null) return false
+          // One already there is fine; the first refusal or call that does
+          // not answer in time ends the attempt.
+          for (const file of authorities) {
+            const added = await run(
+              SECURITY,
+              ['add-certificates', '-k', account, file],
+              { timeoutMs: SHARED_KEYCHAIN_TIMEOUT_MS },
+            ).then(
+              () => true,
+              (error: unknown) => /already in/.test((error as Error).message),
+            )
+            if (!added) return false
+          }
+          return true
+        })().then((done) => {
+          if (done) entry.done = true
+          else entry.failedAt = now()
+          delete entry.running
+        })
+      // A stage starting while another adds them waits for it.
+      await entry.running
     } finally {
       for (const file of authorities) rmSync(file, { force: true })
     }
