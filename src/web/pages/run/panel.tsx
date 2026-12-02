@@ -74,7 +74,12 @@ function Facts({ stage, now }: { stage: StageView; now: number }): JSX.Element {
       {stage.node != null && (
         <>
           <dt>Node</dt>
-          <dd className="m-t-mono">{stage.node}</dd>
+          <dd className="m-t-mono">
+            {stage.node}
+            {stage.nodeGone === true && (
+              <span className="m-tertiary"> (gone)</span>
+            )}
+          </dd>
         </>
       )}
       {stage.attempt > 1 && (

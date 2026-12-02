@@ -265,6 +265,29 @@ export async function pack(ctx: Stage) {
         ['package', 'succeeded', 'beta'],
       ],
     )
+    // Each assignment records its worker's name beside its key.
+    for (const [name, node] of [
+      ['@setup', 'alpha'],
+      ['compile', 'alpha'],
+      ['package', 'beta'],
+    ] as const) {
+      const row = stageRow(created.json.id, name)
+      assert.equal(row.worker, c.fingerprint(node), name)
+      assert.equal(row.worker_name, node, name)
+    }
+    const views = (c.master.master!.run(created.json.id) as Json).stages
+    assert.deepEqual(
+      views.map((entry: Json) => [
+        entry.name,
+        entry.workerName,
+        entry.workerGone,
+      ]),
+      [
+        ['@setup', 'alpha', undefined],
+        ['compile', 'alpha', undefined],
+        ['package', 'beta', undefined],
+      ],
+    )
   })
 
   async function request(
@@ -288,6 +311,31 @@ export async function pack(ctx: Stage) {
     db()
       .prepare('SELECT * FROM job_stages WHERE job_id=? AND name=?')
       .get(id, name)
+  /** Records each stage sent back to the queue, with its worker's key and name then. */
+  const requeues = (): {
+    rows: (job: string) => unknown[][]
+    drop: () => void
+  } => {
+    const master = db()
+    master.exec(`CREATE TEMP TABLE requeued(job_id TEXT, name TEXT, worker TEXT, worker_name TEXT);
+      CREATE TEMP TRIGGER requeued_seen AFTER UPDATE OF status ON job_stages
+      WHEN NEW.status='queued' AND OLD.status<>'queued'
+      BEGIN INSERT INTO requeued VALUES(NEW.job_id, NEW.name, NEW.worker, NEW.worker_name); END;`)
+    return {
+      rows: (job) =>
+        master
+          .prepare(
+            'SELECT name,worker,worker_name FROM temp.requeued WHERE job_id=? ORDER BY rowid',
+          )
+          .all(job)
+          .map((row) => [row.name, row.worker, row.worker_name]),
+      drop: (): void => {
+        master.exec(
+          'DROP TRIGGER IF EXISTS temp.requeued_seen; DROP TABLE IF EXISTS temp.requeued',
+        )
+      },
+    }
+  }
   async function running(
     id: string,
     name: string,
@@ -1242,6 +1290,12 @@ export async function ship(ctx: Stage) { return 'shipped' }
     assert.notEqual(built.number, firstNumber)
     assert(Number(built.number) > Number(firstNumber))
     assert.equal(stage(second, 'ship').output, 'shipped')
+    // A reused stage keeps its worker's key and name; a rerun one has the new node's.
+    const reusedRow = stageRow(second.id, 'prepare')
+    assert.equal(reusedRow.worker, stageRow(first.id, 'prepare').worker)
+    assert.equal(reusedRow.worker_name, 'alpha')
+    assert.equal(stageRow(second.id, 'build').worker, c.fingerprint('alpha'))
+    assert.equal(stageRow(second.id, 'build').worker_name, 'alpha')
     c.master.master!.stashes.remove(first.id)
     const refused = await c.api('POST', `/api/v2/runs/${first.id}/restart`, {
       stage: 'build',
@@ -2046,10 +2100,23 @@ export async function never(ctx: Stage) { throw new Error('broken for good') }
 export async function wait(ctx: Stage) { await ctx.sh('sleep 30') }
 `,
     })
-    const retried = await finished(c, await request('limits'))
+    // Every re-queue is seen, on the master's own connection only.
+    const seen = requeues()
+    let retried: Json
+    try {
+      retried = await finished(c, await request('limits'))
+      // A retry sends the stage back with neither its worker's key nor its name.
+      assert.deepEqual(seen.rows(retried.id), [
+        ['flaky', null, null],
+        ['flaky', null, null],
+      ])
+    } finally {
+      seen.drop()
+    }
     assert.equal(stage(retried, 'flaky').status, 'succeeded')
     assert.equal(stage(retried, 'flaky').attempt, 3)
     assert.equal(stage(retried, 'flaky').output, 3)
+    assert.equal(stageRow(retried.id, 'flaky').worker_name, 'alpha')
     assert.equal(stage(retried, 'never').status, 'failed')
     assert.equal(stage(retried, 'never').attempt, 1)
     assert.equal(retried.status, 'failed')

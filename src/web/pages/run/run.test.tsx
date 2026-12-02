@@ -239,6 +239,42 @@ describe('Run page', () => {
     screen.getByRole('link', { name: 'The whole log of build/ios' })
   })
 
+  it('names a stage whose node left with a muted (gone), in its facts and the header', async () => {
+    const fixture = runFixture()
+    open('/runs/r1?stage=build%2Fios', {
+      [RUN_PATH]: runFixture({
+        stages: fixture.stages.map((stage) =>
+          stage.name === 'build/ios' ? { ...stage, nodeGone: true } : stage,
+        ),
+      }),
+    })
+    await heading('Build 26110902')
+    const panel = document.querySelector<HTMLElement>('.m-stagepanel')!
+    await until(() => text(panel).includes('Attempt'), 'the facts')
+    const facts = panel.querySelector('.m-kv')!
+    assert.match(text(facts), /Nodemason-android-1771 \(gone\)/)
+    assert.equal(facts.querySelector('.m-tertiary')!.textContent, ' (gone)')
+    const meta = document.querySelector<HTMLElement>('.m-run__meta')!
+    assert.match(text(meta), /on bern, mason-android-1771 \(gone\)/)
+    assert.deepEqual(
+      [...meta.querySelectorAll('.m-tertiary')].map((e) => e.textContent),
+      [' (gone)'],
+    )
+    cleanup()
+    // A node one stage ran on live and another gone is not gone.
+    open('/runs/r1', {
+      [RUN_PATH]: runFixture({
+        stages: fixture.stages.map((stage) =>
+          stage.name === 'checkout' ? { ...stage, nodeGone: true } : stage,
+        ),
+      }),
+    })
+    await heading('Build 26110902')
+    const plain = document.querySelector<HTMLElement>('.m-run__meta')!
+    assert.match(text(plain), /on bern, mason-android-1771/)
+    assert.doesNotMatch(text(plain), /\(gone\)/)
+  })
+
   it('says when a step does not exist, a run has no log, and retries a log that failed', async () => {
     const app = open('/runs/r1?stage=publish&step=9', {
       [RUN_PATH]: runFixture(),

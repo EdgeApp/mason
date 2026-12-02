@@ -185,6 +185,7 @@ export function runPageData(
       started: stage.started ?? null,
       finished: stage.finished ?? null,
       ...(stage.node == null ? {} : { node: stage.node }),
+      ...(stage.nodeGone === true ? { nodeGone: true as const } : {}),
     })),
     artifacts: run.artifacts.map((artifact) => ({
       ...artifact,

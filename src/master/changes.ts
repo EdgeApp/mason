@@ -364,8 +364,16 @@ export function entities(
           children: {
             job_stages: all(
               db,
-              // The host shows the node's name, never its fingerprint.
-              'SELECT job_id,name,position,kind,status,attempt,(SELECT n.name FROM nodes n WHERE n.fingerprint=job_stages.worker) AS worker,started,finished,reason,output,reused,approval FROM job_stages WHERE job_id=?',
+              // The host shows the node's name, never its fingerprint: the
+              // live node's, else the one stored at assignment, a removed
+              // node's, a pool machine's `<pool> #<id>`, or a cloud host's.
+              `SELECT job_id,name,position,kind,status,attempt,COALESCE(
+                (SELECT n.name FROM nodes n WHERE n.fingerprint=job_stages.worker AND n.removed=0),
+                job_stages.worker_name,
+                (SELECT n.name FROM nodes n WHERE n.fingerprint=job_stages.worker),
+                (SELECT m.pool||' #'||m.id FROM cloud_machines m WHERE m.fingerprint=job_stages.worker ORDER BY m.id DESC LIMIT 1),
+                (SELECT h.name FROM cloud_hosts h WHERE h.fingerprint=job_stages.worker ORDER BY h.created_at DESC LIMIT 1)
+              ) AS worker,started,finished,reason,output,reused,approval FROM job_stages WHERE job_id=?`,
               id,
             ),
             job_steps: all(

@@ -1053,12 +1053,41 @@ export async function use(ctx: Stage) {
       run.stages.find((stage: Json) => stage.name === 'use')
 
     it('U8.5/U8.7 installs missing tools while the stage is preparing, then runs with them first on PATH', async () => {
-      const run = await runWith('node')
+      // Each move into preparing or back to the queue, on the master's own connection.
+      const db = c.master.master!.database.db
+      db.exec(`CREATE TEMP TABLE moved(job_id TEXT, name TEXT, status TEXT, worker TEXT, worker_name TEXT);
+        CREATE TEMP TRIGGER moved_seen AFTER UPDATE OF status ON job_stages
+        WHEN NEW.status IN ('queued','preparing') AND OLD.status<>NEW.status
+        BEGIN INSERT INTO moved VALUES(NEW.job_id, NEW.name, NEW.status, NEW.worker, NEW.worker_name); END;`)
+      let run: Json
+      let moved: unknown[][]
+      try {
+        run = await runWith('node')
+        moved = db
+          .prepare(
+            "SELECT status,worker,worker_name FROM temp.moved WHERE job_id=? AND name='use' ORDER BY rowid",
+          )
+          .all(run.id)
+          .map((row) => [row.status, row.worker, row.worker_name])
+      } finally {
+        db.exec(
+          'DROP TRIGGER IF EXISTS temp.moved_seen; DROP TABLE IF EXISTS temp.moved',
+        )
+      }
       assert.equal(
         run.status,
         'succeeded',
         c.master.master!.scheduler.logs(run.id),
       )
+      // Preparing records the worker's key and name; once the tools are
+      // installed the stage goes back to the queue with neither.
+      const preparer = moved.find((row) => row[0] === 'preparing')
+      assert(preparer != null, JSON.stringify(moved))
+      assert.equal(preparer[1], c.fingerprint(String(preparer[2])))
+      assert(['tooled', 'bare'].includes(String(preparer[2])))
+      const requeued = moved.filter((row) => row[0] === 'queued')
+      assert(requeued.length >= 1, JSON.stringify(moved))
+      for (const row of requeued) assert.deepEqual(row, ['queued', null, null])
       assert(run.seen.has('use:preparing'), [...run.seen].join(' '))
       const output = use(run).output
       assert.equal(output.nodeVersion, 'v24.11.1')
@@ -1071,6 +1100,15 @@ export async function use(ctx: Stage) {
       )
       assert.match(log, /Verified sha256/)
       const worker = output.node as string
+      // The finished stage names the node that ran it.
+      assert.equal(
+        db
+          .prepare(
+            "SELECT worker_name FROM job_stages WHERE job_id=? AND name='use'",
+          )
+          .get(run.id)!.worker_name,
+        worker,
+      )
       const inventory = JSON.parse(
         String(
           c.master

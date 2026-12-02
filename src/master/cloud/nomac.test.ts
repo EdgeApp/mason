@@ -640,6 +640,28 @@ export async function build(ctx: Stage) {
       30_000,
       'retired',
     )
+    // The retired Mac's stage keeps its name, with no backfill, marked gone.
+    await c.until(
+      () => c.master.master!.registry.get(machine.fingerprint) == null,
+      30_000,
+      'the Mac out of the registry',
+    )
+    const after = await c.api(
+      'GET',
+      `/api/v2/runs/${encodeURIComponent(id)}?include=details`,
+    )
+    assert.equal(after.status, 200, after.text)
+    assert.deepEqual(
+      (after.json.stages as Json[]).map((stage) => [
+        stage.name,
+        stage.node,
+        stage.nodeGone,
+      ]),
+      [['build', `NoMac: ${session.id}`, true]],
+    )
+    const views = (c.master.master!.run(id) as Json).stages as Json[]
+    const build = views.find((stage) => stage.name === 'build')!
+    assert.deepEqual([build.workerName, build.workerGone], [session.id, true])
     assert.equal(session.cleanup_confirmed, true)
     assert.deepEqual(c.master.master!.pools.view().snapshots, [])
     await assert.rejects(

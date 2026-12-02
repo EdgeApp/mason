@@ -536,6 +536,16 @@ function RunMeta({ run, now }: { run: RunView; now: number }): JSX.Element {
       ),
     ]),
   ]
+  // A node is gone when the stages that name it all say so; a name only the
+  // details list has (a stage since moved to another node) is not.
+  const gone = new Set(
+    nodes.filter((node) => {
+      const naming = run.stages.filter((stage) => stage.node === node)
+      return (
+        naming.length > 0 && naming.every((stage) => stage.nodeGone === true)
+      )
+    }),
+  )
   const trigger = data.details?.trigger
   const requester = data.details?.requestedBy ?? ''
   return (
@@ -562,6 +572,7 @@ function RunMeta({ run, now }: { run: RunView; now: number }): JSX.Element {
           {nodes.map((node, index) => (
             <span key={node}>
               <span className="m-t-mono-sm">{node}</span>
+              {gone.has(node) && <span className="m-tertiary"> (gone)</span>}
               {index < nodes.length - 1 ? ', ' : ''}
             </span>
           ))}

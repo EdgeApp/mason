@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { PoolAnswer } from './cloud/pools.js'
+import type { StageNode } from './stageNode.js'
 import {
   appendFileSync,
   existsSync,
@@ -111,6 +112,8 @@ export interface StageView {
   attempt: number
   worker?: string
   workerName?: string
+  /** The node is no longer in the registry; `workerName` is the name it had. */
+  workerGone?: true
   started?: number
   finished?: number
   reason?: string
@@ -172,6 +175,11 @@ export interface SchedulerOptions {
     /** A setup with no connected worker asks a pool for a machine. */
     setupDemand?(): string | undefined
   }
+  /** Names the node a stage ran on, by its key and the name stored at assignment. */
+  stageNode: (
+    fingerprint: string,
+    stored: string | null,
+  ) => StageNode | undefined
 }
 
 /**
@@ -865,12 +873,13 @@ export class Scheduler {
     const id = String(job.id)
     this.db
       .prepare(
-        "UPDATE job_stages SET status='running',attempt=?,token=?,worker=?,assigned=?,started=?,finished=NULL,deadline=?,disconnected=0,log_seq=0,reason=NULL,cancel=0 WHERE job_id=? AND name=?",
+        "UPDATE job_stages SET status='running',attempt=?,token=?,worker=?,worker_name=?,assigned=?,started=?,finished=NULL,deadline=?,disconnected=0,log_seq=0,reason=NULL,cancel=0 WHERE job_id=? AND name=?",
       )
       .run(
         attempt,
         token,
         worker.node.fingerprint,
+        worker.node.name,
         this.now(),
         this.now(),
         this.now() + timeout * 1000 + (this.options.graceMs ?? GRACE_MS),
@@ -883,6 +892,22 @@ export class Scheduler {
       `── ${name === SETUP ? 'Setup' : `Stage ${name}`}, attempt ${attempt}, on ${worker.node.name} ──\n`,
     )
     this.options.master.change('job', id)
+  }
+
+  /**
+   * Sends a stage back to the queue with no worker; `token` clears its
+   * assignment key and `reason` records why.
+   */
+  private requeue(
+    job: string,
+    name: string,
+    resets: { token?: true; reason?: string } = {},
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE job_stages SET status='queued',worker=NULL,worker_name=NULL${resets.token === true ? ',token=NULL' : ''}${resets.reason == null ? '' : ',reason=?'} WHERE job_id=? AND name=?`,
+      )
+      .run(...(resets.reason == null ? [] : [resets.reason]), job, name)
   }
 
   private send(
@@ -909,11 +934,7 @@ export class Scheduler {
               .run(job, name)
           else
             // The worker refused it: queue it again; the next attempt gets a new key.
-            this.db
-              .prepare(
-                "UPDATE job_stages SET status='queued',worker=NULL,token=NULL WHERE job_id=? AND name=?",
-              )
-              .run(job, name)
+            this.requeue(job, name, { token: true })
         }
         this.appendLog(
           job,
@@ -1604,9 +1625,15 @@ export class Scheduler {
   ): void {
     this.db
       .prepare(
-        "UPDATE job_stages SET status='preparing',worker=?,started=? WHERE job_id=? AND name=?",
+        "UPDATE job_stages SET status='preparing',worker=?,worker_name=?,started=? WHERE job_id=? AND name=?",
       )
-      .run(worker.node.fingerprint, this.now(), job, stage.name)
+      .run(
+        worker.node.fingerprint,
+        worker.node.name,
+        this.now(),
+        job,
+        stage.name,
+      )
     this.appendLog(
       job,
       stage.name,
@@ -1673,11 +1700,7 @@ export class Scheduler {
         }
       }
       if (this.stage(job, stage.name)?.status === 'preparing')
-        this.db
-          .prepare(
-            "UPDATE job_stages SET status='queued',worker=NULL WHERE job_id=? AND name=?",
-          )
-          .run(job, stage.name)
+        this.requeue(job, stage.name)
     })()
       .catch((error: unknown) => {
         // The worker went away mid-install: the stage waits for a worker again.
@@ -1687,11 +1710,7 @@ export class Scheduler {
           `Preparing failed: ${(error as Error).message}\n`,
         )
         if (this.stage(job, stage.name)?.status === 'preparing')
-          this.db
-            .prepare(
-              "UPDATE job_stages SET status='queued',worker=NULL WHERE job_id=? AND name=?",
-            )
-            .run(job, stage.name)
+          this.requeue(job, stage.name)
       })
       .finally(() => {
         for (const entry of asked) {
@@ -2198,11 +2217,10 @@ export class Scheduler {
         name,
         `Attempt ${attempt} ended ${report.status}; retrying.\n`,
       )
-      this.db
-        .prepare(
-          "UPDATE job_stages SET status='queued',worker=NULL,token=NULL,reason=? WHERE job_id=? AND name=?",
-        )
-        .run(report.reason ?? report.status, job, name)
+      this.requeue(job, name, {
+        token: true,
+        reason: report.reason ?? report.status,
+      })
       this.unlock(job, name)
       this.poke()
       return
@@ -2568,7 +2586,7 @@ export class Scheduler {
           isTerminal(old.status as StageState)
         this.db
           .prepare(
-            'INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,started,finished,output,reason,reused) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,worker_name,started,finished,output,reason,reused) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
           )
           .run(
             created.id,
@@ -2578,6 +2596,7 @@ export class Scheduler {
             reuse ? String(old.status) : 'queued',
             reuse ? Number(old.attempt) : 0,
             reuse ? ((old.worker as string | null) ?? null) : null,
+            reuse ? ((old.worker_name as string | null) ?? null) : null,
             reuse ? ((old.started as number | null) ?? null) : null,
             reuse ? ((old.finished as number | null) ?? null) : null,
             reuse ? ((old.output as string | null) ?? null) : null,
@@ -2611,7 +2630,12 @@ export class Scheduler {
       const stage = byName.get(String(row.name))
       const fingerprint = row.worker == null ? undefined : String(row.worker)
       const node =
-        fingerprint == null ? undefined : this.options.registry.get(fingerprint)
+        fingerprint == null
+          ? undefined
+          : this.options.stageNode(
+              fingerprint,
+              (row.worker_name as string | null) ?? null,
+            )
       const status = String(row.status)
       return {
         name: String(row.name),
@@ -2624,6 +2648,7 @@ export class Scheduler {
         attempt: Number(row.attempt),
         ...(fingerprint == null ? {} : { worker: fingerprint }),
         ...(node == null ? {} : { workerName: node.name }),
+        ...(node?.gone === true ? { workerGone: true as const } : {}),
         ...(row.started == null ? {} : { started: Number(row.started) }),
         ...(row.finished == null ? {} : { finished: Number(row.finished) }),
         ...(row.reason == null ? {} : { reason: String(row.reason) }),

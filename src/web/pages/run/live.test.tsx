@@ -194,6 +194,77 @@ describe('Run page, live', () => {
     await screen.findByRole('region', { name: 'Whole run log' })
   })
 
+  it('marks a node a frame names as gone with a muted (gone), and clears it when a later frame does not', async () => {
+    const app = open('/runs/r1?stage=build%2Fios', {
+      [RUN_PATH]: running(),
+      '/api/v2/runs/r1/logs': logOf(10),
+    })
+    await heading('Build 26110902')
+    await act(async () => app.live.socket.accept())
+    const stagesFrame = (
+      node: string,
+      gone: boolean,
+    ): Omit<LiveFrame, 'key'> => ({
+      event: 'stages',
+      data: running().stages.map((stage) => ({
+        name: stage.name,
+        kind: stage.kind,
+        status: stage.status,
+        attempt: stage.attempt,
+        ...(stage.name === 'build/ios'
+          ? { node, ...(gone ? { nodeGone: true as const } : {}) }
+          : stage.node == null
+            ? {}
+            : { node: stage.node }),
+      })),
+    })
+    const facts = (): string =>
+      text(document.querySelector('.m-stagepanel .m-kv')!)
+    const meta = (): string => text(document.querySelector('.m-run__meta')!)
+    await until(() => facts().includes('Node'), 'the facts')
+    await frame(app, stagesFrame('mason-android-1771', true))
+    await until(
+      () => /Nodemason-android-1771 \(gone\)/.test(facts()),
+      'the panel’s (gone)',
+    )
+    assert.match(meta(), /on bern, mason-android-1771 \(gone\)/)
+    await frame(app, stagesFrame('mason-android-1771', false))
+    await until(() => !facts().includes('(gone)'), 'the (gone) cleared')
+    assert.doesNotMatch(meta(), /\(gone\)/)
+    cleanup()
+    // A name only the details list has is never marked gone.
+    const base = running()
+    const moved = open('/runs/r1', {
+      [RUN_PATH]: running({
+        stages: base.stages.map((stage) => ({
+          ...stage,
+          node: stage.name === 'build/ios' ? 'alpha' : undefined,
+        })),
+        details: { ...base.details!, nodes: ['alpha'] },
+      }),
+      '/api/v2/runs/r1/logs': logOf(10),
+    })
+    await heading('Build 26110902')
+    await act(async () => moved.live.socket.accept())
+    await frame(moved, {
+      event: 'stages',
+      data: base.stages.map((stage) => ({
+        name: stage.name,
+        kind: stage.kind,
+        status: stage.status,
+        attempt: stage.attempt,
+        ...(stage.name === 'build/ios'
+          ? { node: 'beta', nodeGone: true as const }
+          : {}),
+      })),
+    })
+    await until(() => /on alpha, beta \(gone\)/.test(meta()), 'the header')
+    assert.equal(
+      [...document.querySelectorAll('.m-run__meta .m-tertiary')].length,
+      1,
+    )
+  })
+
   it('resumes a chosen stage after the last byte it received, takes no log for a step, and says when it reconnects or cannot follow', async () => {
     const app = open('/runs/r1?stage=build%2Fios', {
       [RUN_PATH]: running(),

@@ -179,6 +179,64 @@ describe('Master database, setup and import', function () {
     newer.close()
   })
 
+  it('schema 37 adds worker_name to job_stages and keeps every stage', () => {
+    const db = new DatabaseSync(path.join(root, 's.sqlite'), {
+      enableForeignKeyConstraints: false,
+    })
+    migrateMaster(db)
+    // Stages with no runs: only job_stages is under test.
+    db.exec('PRAGMA foreign_keys=OFF')
+    // Back to schema 36: job_stages as it was, with every column set.
+    db.exec(`ALTER TABLE job_stages DROP COLUMN worker_name;
+      UPDATE meta SET value='36' WHERE key='master_schema';`)
+    const add = db.prepare(
+      `INSERT INTO job_stages(job_id,name,position,kind,status,attempt,worker,assigned,started,finished,deadline,disconnected,log_seq,step_seq,output,reason,reused,token,approval,cancel)
+       VALUES(?,?,?,'stage',?,?,?,1,2,3,4,?,5,6,'{"ok":true}','why',?,'tok','{"by":"paul"}',?)`,
+    )
+    add.run('r1', 'build/ios', 0, 'succeeded', 1, 'mldsa65:one', 0, 0, 0)
+    add.run('r1', 'build/android', 1, 'running', 2, 'mldsa65:two', 1, 1, 1)
+    add.run('r2', 'deploy', 0, 'queued', 0, null, 0, 0, 0)
+    const read = (): unknown[] =>
+      db
+        .prepare('SELECT * FROM job_stages ORDER BY job_id,position')
+        .all()
+        .map((row) => ({ ...row }))
+    const before = read()
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as { value: string }
+      ).value,
+      '37',
+    )
+    assert.deepEqual(
+      read(),
+      before.map((row) => ({ ...(row as object), worker_name: null })),
+    )
+    // Replaying schema 36 keeps the column and its values in place.
+    db.prepare(
+      "UPDATE job_stages SET worker_name='mac-mini-7' WHERE name='build/ios'",
+    ).run()
+    db.prepare("UPDATE meta SET value='36' WHERE key='master_schema'").run()
+    migrateMaster(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT name,worker_name FROM job_stages ORDER BY job_id,position',
+        )
+        .all()
+        .map((row) => [row.name, row.worker_name]),
+      [
+        ['build/ios', 'mac-mini-7'],
+        ['build/android', null],
+        ['deploy', null],
+      ],
+    )
+    db.close()
+  })
+
   it('migration 34 turns every address into a plain email of its person, collisions resolved and audited', () => {
     const db = new DatabaseSync(path.join(root, 'e.sqlite'), {
       enableForeignKeyConstraints: true,

@@ -438,6 +438,22 @@ export async function work(ctx: Stage) {
     ])
       assert(!existsSync(path.join(fake.dir, 'data', name)), `${name} remains`)
     assert.equal(c.master.master!.registry.get(machine.fingerprint), undefined)
+    // Destroyed, the machine still names its provider when asked to, and
+    // a stage it ran is named by its node with that provider, gone.
+    const pools = c.master.master!.pools
+    assert.equal(pools.providerOf(machine.fingerprint), undefined)
+    assert.equal(
+      pools.providerOf(machine.fingerprint, { destroyed: true }),
+      'digitalocean',
+    )
+    const { name } = c.master
+      .master!.database.db.prepare('SELECT name FROM nodes WHERE fingerprint=?')
+      .get(machine.fingerprint) as { name: string }
+    assert.deepEqual(c.master.master!.stageNode(machine.fingerprint, null), {
+      name,
+      label: `DO: ${name}`,
+      gone: true,
+    })
     assert.deepEqual(cloud.deleted, [fake.id])
     const snapshots = c.master.master!.pools.view().snapshots as Json[]
     assert.equal(snapshots.length, 1)

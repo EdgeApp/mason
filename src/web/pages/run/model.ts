@@ -132,8 +132,11 @@ export function runView(
   )
   const stages = data.stages.map((stage): StageView => {
     const update = overlay.get(stage.name)
+    // A /live update that names the node says whether it is gone too.
+    const { nodeGone, ...answered } = stage
+    const gone = update?.node == null ? nodeGone : update.nodeGone
     return {
-      ...stage,
+      ...answered,
       ...(update == null
         ? {}
         : {
@@ -143,6 +146,7 @@ export function runView(
             finished: update.finished ?? stage.finished,
             ...(update.node == null ? {} : { node: update.node }),
           }),
+      ...(gone === true ? { nodeGone: true as const } : {}),
       label: stageLabel(stage.name),
       depth: stage.name.split('/').length - 1,
     }

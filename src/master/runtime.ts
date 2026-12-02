@@ -62,6 +62,7 @@ import {
   storedNodeType,
 } from './nodeTypes.js'
 import { RuntimeStore } from './runtimes.js'
+import { stageNode, type StageNode } from './stageNode.js'
 import {
   cloudArea,
   Pools,
@@ -526,6 +527,9 @@ export class Master {
         draining: (fingerprint): boolean => this.pools.draining(fingerprint),
         setupDemand: (): string | undefined => this.pools.setupDemand(),
       },
+      // The pools are made below; the resolver reads them when it runs.
+      stageNode: (fingerprint, stored): StageNode | undefined =>
+        this.stageNode(fingerprint, stored),
     })
     this.feed = new RunFeed(this.database, this.scheduler.logged)
     this.nodeStates = new NodeStates({
@@ -1379,6 +1383,31 @@ export class Master {
       : (this.pools.providerOf(fingerprint) ??
         this.cloudHosts.providerOf(fingerprint))
     return providerLabel(node.name, provider)
+  }
+
+  /**
+   * The node a stage ran on, by its key and the name stored at assignment:
+   * the live node, else a departed one's name, marked gone (`stageNode`).
+   */
+  stageNode(
+    fingerprint: string,
+    stored: string | null | undefined,
+  ): StageNode | undefined {
+    return stageNode(
+      {
+        db: this.database.db,
+        live: (key) => {
+          const node = this.registry.get(key)
+          return node == null
+            ? undefined
+            : { name: node.name, label: this.nodeLabel(key)! }
+        },
+        machineProvider: (key) =>
+          this.pools.providerOf(key, { destroyed: true }),
+      },
+      fingerprint,
+      stored,
+    )
   }
 
   /** Who removes a node, when not a person: see `NodeView.managedBy`. */

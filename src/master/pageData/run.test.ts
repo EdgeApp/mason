@@ -309,7 +309,7 @@ describe('Run page data', () => {
     ])
     const run = runData(db, 'r1', () => graph, {
       repository: () => 'git@github.com:example/phones.git',
-      nodeName: () => 'buildbox',
+      stageNode: () => ({ name: 'buildbox' }),
     })!
     assert.equal(
       runData(db, 'none', () => undefined),
@@ -357,7 +357,7 @@ describe('Run page data', () => {
     assert.equal(run.buildNumber, null)
     // With the build number it reserved.
     const numbered = runData(db, 'r1', () => graph, {
-      nodeName: () => 'buildbox',
+      stageNode: () => ({ name: 'buildbox' }),
       buildNumber: (id) => (id === 'r1' ? '26110201' : undefined),
     })!
     assert.equal(numbered.buildNumber, '26110201')
@@ -365,15 +365,37 @@ describe('Run page data', () => {
     db.prepare(
       "UPDATE job_stages SET worker='mldsa65:0123456789abcdef' WHERE job_id='r1' AND name='test'",
     ).run()
+    const asked: string[] = []
     const unnamed = runData(db, 'r1', () => graph, {
-      nodeName: (fingerprint) =>
-        fingerprint === 'abc123' ? 'buildbox' : undefined,
+      stageNode: (job, stage, fingerprint) => {
+        asked.push(`${job} ${stage}`)
+        return fingerprint === 'abc123'
+          ? { name: 'NoMac: ses_1', gone: true }
+          : undefined
+      },
     })!
+    assert.deepEqual(asked, ['r1 test', 'r1 build/ios'])
     assert.deepEqual(
-      unnamed.stages.map((entry) => entry.node ?? null),
-      [null, 'buildbox', null],
+      unnamed.stages.map((entry) => [entry.node ?? null, entry.nodeGone]),
+      [
+        [null, undefined],
+        ['NoMac: ses_1', true],
+        [null, undefined],
+      ],
     )
     assert.doesNotMatch(JSON.stringify(unnamed), /mldsa65/)
+    // Without the option (the host), the cached column is the name.
+    assert.deepEqual(
+      runData(db, 'r1', () => graph)!.stages.map((entry) => [
+        entry.node ?? null,
+        entry.nodeGone,
+      ]),
+      [
+        ['mldsa65:0123456789abcdef', undefined],
+        ['abc123', undefined],
+        [null, undefined],
+      ],
+    )
     // A key's requester is shown by the start of its id at most, or as the master names it.
     db.prepare("UPDATE jobs SET actor=? WHERE id='r1'").run(
       'key:830f19b00cf214361f85ac579fa12497',

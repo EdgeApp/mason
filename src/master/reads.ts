@@ -336,7 +336,24 @@ export function masterReader(
             .prepare('SELECT repository FROM projects WHERE id=?')
             .get(project) as { repository: string } | undefined
         )?.repository,
-      nodeName: (fingerprint) => master.nodeLabel(fingerprint),
+      stageNode: (
+        job,
+        stage,
+        fingerprint,
+      ): { name: string; gone?: true } | undefined => {
+        const stored = db
+          .prepare(
+            'SELECT worker_name FROM job_stages WHERE job_id=? AND name=?',
+          )
+          .get(job, stage) as { worker_name: string | null } | undefined
+        const node = master.stageNode(fingerprint, stored?.worker_name)
+        return node == null
+          ? undefined
+          : {
+              name: node.label,
+              ...(node.gone === true ? { gone: true as const } : {}),
+            }
+      },
       requester: (label) => requesterName(db, label),
       buildNumber: (job) => reservedBuildNumber(db, job),
     }),

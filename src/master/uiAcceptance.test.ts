@@ -2742,4 +2742,141 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.close()
     }
   })
+
+  it('E15 the run page names the node a stage ran on after that node is removed, with a muted (gone)', async () => {
+    const master = c.master.master!
+    await c.startWorker({ name: 'mac-mini-7', type: 'departing', setup: false })
+    const fingerprint = c.fingerprint('mac-mini-7')
+    const repo = c.repo('fixtures/departed')
+    repo.commit(
+      {
+        'Masonfile.ts': `import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('build', { triggers: [{ request: true }] }, (w) => {
+    w.stage('archive', { on: 'departing', run: done })
+    w.stage('compile', { on: 'departing', run: done })
+  })
+}
+export async function done(ctx: Stage) {
+  ctx.log.info('done on ' + ctx.run.branch)
+}
+`,
+      },
+      'master',
+      'Departed Masonfile',
+    )
+    master.saveProject(localOperator, 'departed', {
+      name: 'Departed',
+      repository: repo.url,
+      rules: [{ pattern: 'master', mode: 'request' }],
+    })
+    const created = await c.api('POST', '/api/v2/runs', {
+      project: 'departed',
+      branch: 'master',
+      workflow: 'build',
+    })
+    assert.equal(created.status, 202, created.text)
+    const id = String(created.json.id)
+    const finished = await c.until(
+      () => {
+        const run = master.run(id) as Json
+        return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+          run.status,
+        )
+          ? run
+          : undefined
+      },
+      120_000,
+      'the departed run',
+    )
+    assert.equal(finished.status, 'succeeded', master.scheduler.logs(id))
+    // The host's copy is synced while the node is still paired.
+    await c.until(
+      () =>
+        (
+          host
+            .host!.cache.db.prepare(
+              "SELECT count(*) AS n FROM job_stages WHERE job_id=? AND worker='mac-mini-7'",
+            )
+            .get(id) as { n: number }
+        ).n === 2,
+      30_000,
+      'the departed run on the host',
+    )
+    await c.stopWorker('mac-mini-7')
+    const removed = await c.api(
+      'DELETE',
+      `/api/v2/nodes/${encodeURIComponent(fingerprint)}`,
+    )
+    assert.equal(removed.status, 200, removed.text)
+    const listed = await c.api('GET', '/api/v2/nodes')
+    assert.equal(
+      (listed.json as Array<{ fingerprint: string }>).some(
+        (node) => node.fingerprint === fingerprint,
+      ),
+      false,
+    )
+    /** The Node row of the stage panel, and the header's "on …" fact, as text. */
+    const nodeRow =
+      "[...document.querySelectorAll('dl.m-kv dt')].find((e) => e.textContent === 'Node')?.nextElementSibling"
+    const header =
+      "[...document.querySelectorAll('.m-run__fact')].map((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim()).find((t) => t.startsWith('on'))"
+    const b = await browser('mason-e15-paul', c.master, '1280x860')
+    try {
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      await b.open(`/runs/${id}?stage=archive`)
+      await holds(
+        b,
+        "document.querySelector('#stage-title')?.textContent?.includes('archive') === true",
+        'the archive stage panel',
+      )
+      await b.shot('departed-node-run-page.png')
+      await holds(
+        b,
+        `${nodeRow}?.textContent === 'mac-mini-7 (gone)' && ${nodeRow}?.querySelector('.m-tertiary')?.textContent === ' (gone)'`,
+        'the panel names mac-mini-7, gone',
+      )
+      await holds(
+        b,
+        `${header} === 'on mac-mini-7 (gone)' && document.querySelector('.m-run__fact .m-tertiary')?.textContent === ' (gone)'`,
+        'the header names mac-mini-7, gone',
+      )
+    } finally {
+      await b.close()
+    }
+    const page = await c.api('GET', `/api/v2/runs/${id}?include=details`)
+    assert.equal(page.status, 200, page.text)
+    assert.deepEqual(
+      (
+        page.json.stages as Array<{
+          name: string
+          node?: string
+          nodeGone?: true
+        }>
+      ).map(({ name, node, nodeGone }) => ({ name, node, nodeGone })),
+      [
+        { name: 'archive', node: 'mac-mini-7', nodeGone: true },
+        { name: 'compile', node: 'mac-mini-7', nodeGone: true },
+      ],
+    )
+    // The host names it from its copy, with no gone marker.
+    const h = await browser('mason-e15-dev', host, '1280x860')
+    try {
+      await hostSignIn(h, 'dev', PASSWORDS.dev!, `/runs/${id}?stage=archive`)
+      await holds(
+        h,
+        "document.querySelector('#stage-title')?.textContent?.includes('archive') === true",
+        'the archive stage panel on the host',
+      )
+      await holds(
+        h,
+        `${nodeRow}?.textContent === 'mac-mini-7' && ${header} === 'on mac-mini-7'`,
+        'the host names mac-mini-7',
+      )
+    } finally {
+      await h.close()
+    }
+  })
 })

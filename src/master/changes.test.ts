@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import {
+  entities,
   mergePages,
   SYNC_ITEM_BYTES,
   syncPages,
@@ -8,6 +10,7 @@ import {
   type Projected,
   type Sync,
 } from './changes.js'
+import { migrateMaster } from './schema.js'
 
 /** A run's projection with a graph of about `bytes` bytes. */
 const run = (id: string, bytes: number): Projected => ({
@@ -136,5 +139,64 @@ describe('A sync in pages', () => {
       entities: { job: [run('a', 10), run('b', near)] },
     })
     assert.equal(alone.length, 2)
+  })
+})
+
+describe('The host’s copy of a run', () => {
+  it('the job entity names each stage’s node by the same fallback', () => {
+    const db = new DatabaseSync(':memory:', {
+      enableForeignKeyConstraints: false,
+    })
+    migrateMaster(db)
+    // A run with no project: only its stages are under test.
+    db.exec('PRAGMA foreign_keys=OFF')
+    db.prepare(
+      "INSERT INTO jobs(id,project_id,number,branch,trigger,status,created,request) VALUES('r1',1,1,'master','request','succeeded',0,'{}')",
+    ).run()
+    const node = (fingerprint: string, name: string, removed: 0 | 1): void => {
+      db.prepare(
+        "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,removed) VALUES(?,'k','h','worker','10.0.0.1',0,?,0,?)",
+      ).run(fingerprint, name, removed)
+    }
+    node('fp-live', 'alpha', 0)
+    node('fp-renamed', 'renamed-later', 1)
+    node('fp-removed', 'old-mini', 1)
+    db.prepare(
+      "INSERT INTO cloud_machines(id,pool,fingerprint,size,state,created_at) VALUES(7,'linux','fp-pool','s-1','destroyed',0)",
+    ).run()
+    db.prepare(
+      "INSERT INTO cloud_hosts(name,account,provider,region,size,image,fingerprint,state,created_at,updated_at) VALUES('worker-sfo-1','a','digitalocean','sfo3','s-1','i','fp-host','removed',0,0)",
+    ).run()
+    const stage = db.prepare(
+      "INSERT INTO job_stages(job_id,name,position,kind,status,worker,worker_name) VALUES('r1',?,?,'stage','succeeded',?,?)",
+    )
+    const rows: Array<[string, string | null, string | null]> = [
+      ['live', 'fp-live', 'stored-but-live'],
+      ['stored', 'fp-renamed', 'mac-mini-7'],
+      ['removed', 'fp-removed', null],
+      ['pool', 'fp-pool', null],
+      ['host', 'fp-host', null],
+      ['unassigned', null, null],
+      ['unknown', 'fp-nothing', null],
+    ]
+    rows.forEach(([name, worker, stored], position) =>
+      stage.run(name, position, worker, stored),
+    )
+    const projected = entities((_, value) => value).job!.project(db, 'r1')!
+    assert.deepEqual(
+      Object.fromEntries(
+        projected.children!.job_stages!.map((row) => [row.name, row.worker]),
+      ),
+      {
+        live: 'alpha',
+        stored: 'mac-mini-7',
+        removed: 'old-mini',
+        pool: 'linux #7',
+        host: 'worker-sfo-1',
+        unassigned: null,
+        unknown: null,
+      },
+    )
+    db.close()
   })
 })

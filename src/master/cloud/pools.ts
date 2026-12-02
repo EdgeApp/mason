@@ -408,13 +408,23 @@ export class Pools {
           .all(pool)) as unknown as MachineRow[]
   }
 
-  /** The provider a pool machine was made with, by its node's fingerprint. */
-  providerOf(fingerprint: string): string | undefined {
-    const row = this.db
-      .prepare(
-        "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
-      )
-      .get(fingerprint) as MachineRow | undefined
+  /**
+   * The provider a pool machine was made with, by its node's fingerprint;
+   * with `destroyed`, the newest machine with that key, whatever its state.
+   */
+  providerOf(
+    fingerprint: string,
+    options?: { destroyed?: boolean },
+  ): string | undefined {
+    const row = (
+      options?.destroyed === true
+        ? this.db.prepare(
+            'SELECT * FROM cloud_machines WHERE fingerprint=? ORDER BY id DESC LIMIT 1',
+          )
+        : this.db.prepare(
+            "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+          )
+    ).get(fingerprint) as MachineRow | undefined
     if (row == null) return undefined
     const account = this.accountOf(row)
     return (

@@ -84,6 +84,8 @@ export interface LiveStage {
   status: string
   attempt: number
   node?: string
+  /** The node is no longer paired; `node` is the name it had. */
+  nodeGone?: true
   started?: number
   finished?: number
   reason?: string

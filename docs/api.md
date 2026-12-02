@@ -657,6 +657,11 @@ in this shape:
   have `finished`, `reason`, `output` (the value the stage returned),
   `group`, and `approval` with the stage's approval settings and, once
   decided, its `decision`.
+- A stage that was assigned has `worker`, its node's key, and `workerName`,
+  the node's name. A node no longer paired is named by the name it had
+  when the stage was assigned, else its removed record's, a pool machine's
+  `<pool> #<id>` or a cloud host's name, and the stage has
+  `"workerGone": true`. A key nothing names has no `workerName`.
 - `artifacts` lists saved artifacts (`stage`, `name`, `kind`, `size`,
   `digest`, `visibleTo`, `entry`, `created`) and `tests` the test summaries
   stages reported.
@@ -789,7 +794,7 @@ master, which checks every subscription.
   | Event    | Data                                                                                                                                                                                                                                                                           |
   | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
   | `run`    | `{ "id", "number", "workflow", "branch", "status", "created", "started"?, "finished"?, "description"?, "reason"? }`                                                                                                                                                            |
-  | `stages` | `[{ "name", "kind", "status", "attempt", "node"?, "started"?, "finished"?, "reason"?, "disconnected"? }]`, without `@setup`                                                                                                                                                    |
+  | `stages` | `[{ "name", "kind", "status", "attempt", "node"?, "nodeGone"?, "started"?, "finished"?, "reason"?, "disconnected"? }]`, without `@setup`                                                                                                                                       |
   | `steps`  | `{ "stage", "steps": [{ "id", "kind", "title", "status", "ms", "parent" }] }`                                                                                                                                                                                                  |
   | `log`    | `{ "stage", "offset", "first", "text", "partial"? }`: `offset` is the byte the text ends at and `first` the number of its first line. A line longer than 256 KB comes in pieces marked `partial`, the last unmarked. A running stage's unfinished last line waits for its end. |
   | `queue`  | `[{ "job", "project", "workflow", "number", "branch", "stage", "status", "elapsed"?, "progress"? }]`                                                                                                                                                                           |
@@ -1916,9 +1921,10 @@ export const detail: ArtifactRunDetail = {
 **`GET /api/v2/runs/:id?include=`** answers `RunPage`: the run (status,
 times, commit, description, reason, project), its stages (each with the
 node it ran on, by name; a cloud machine's as `NoMac: <session>` or
-`DO: <droplet>`) and saved artifacts (each with the `url` it
-downloads from: the host's origin), and the parts `include` names,
-comma-separated:
+`DO: <droplet>`; a node no longer paired by the name it had, or
+`<pool> #<id>`, with `"nodeGone": true`) and saved artifacts (each with
+the `url` it downloads from: the host's origin), and the parts `include`
+names, comma-separated:
 
 | Part      | Adds                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

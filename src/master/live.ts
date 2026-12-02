@@ -1041,11 +1041,18 @@ export function masterLiveSource(
       const stages = (
         db
           .prepare(
-            "SELECT name,kind,status,attempt,worker,started,finished,reason,disconnected FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
+            "SELECT name,kind,status,attempt,worker,worker_name,started,finished,reason,disconnected FROM job_stages WHERE job_id=? AND name NOT LIKE '@%' ORDER BY position",
           )
           .all(id) as Array<Record<string, string | number | null>>
       ).map((row): LiveStage => {
         const worker = row.worker == null ? undefined : String(row.worker)
+        const node =
+          worker == null
+            ? undefined
+            : master.stageNode(
+                worker,
+                row.worker_name == null ? null : String(row.worker_name),
+              )
         return {
           name: String(row.name),
           kind: String(row.kind),
@@ -1053,9 +1060,8 @@ export function masterLiveSource(
           attempt: Number(row.attempt),
           ...(worker == null
             ? {}
-            : {
-                node: master.nodeLabel(worker) ?? worker.slice(0, 12),
-              }),
+            : { node: node?.label ?? worker.slice(0, 12) }),
+          ...(node?.gone === true ? { nodeGone: true as const } : {}),
           ...optional(
             'started',
             row.started == null ? null : Number(row.started),

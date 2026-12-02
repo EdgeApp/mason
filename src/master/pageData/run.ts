@@ -26,7 +26,14 @@ export interface RunData {
   params: Record<string, unknown>
   project: { id: number; slug: string; name: string; repository?: string }
   stages: Array<
-    StageState & { name: string; kind: string; attempt: number; node?: string }
+    StageState & {
+      name: string
+      kind: string
+      attempt: number
+      node?: string
+      /** The node is no longer paired; `node` is the name it had. */
+      nodeGone?: true
+    }
   >
   steps: RunStep[]
   graph?: RunGraph
@@ -47,7 +54,12 @@ export function runData(
   graphOf: (id: string) => RunGraph | undefined,
   options: {
     repository?: (projectId: number) => string | undefined
-    nodeName?: (fingerprint: string) => string | undefined
+    /** A stage's node as the master names it, gone or not; the host reads its cached name. */
+    stageNode?: (
+      job: string,
+      stage: string,
+      fingerprint: string,
+    ) => { name: string; gone?: true } | undefined
     /** Who an actor label names; the host's cache holds it resolved by the master. */
     requester?: (label: string) => string
     /** The app build number a run reserved; the host's cache holds it with the run. */
@@ -76,12 +88,13 @@ export function runData(
     }>
   ).map((row) => {
     // A node is shown by its name, never its fingerprint: one with none is left out.
-    const node =
+    const named =
       row.worker == null
         ? undefined
-        : options.nodeName != null
-          ? options.nodeName(row.worker)
-          : row.worker
+        : options.stageNode != null
+          ? options.stageNode(id, row.name, row.worker)
+          : { name: row.worker }
+    const node = named?.name
     return {
       name: row.name,
       kind: row.kind,
@@ -91,6 +104,7 @@ export function runData(
       finished: row.finished,
       worker: node ?? null,
       ...(node == null ? {} : { node }),
+      ...(named?.gone === true ? { nodeGone: true as const } : {}),
     }
   })
   const steps = (

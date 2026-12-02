@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 36
+export const MASTER_SCHEMA = 37
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -844,6 +844,13 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       FROM nodes;
     DROP TABLE nodes;
     ALTER TABLE nodes_36 RENAME TO nodes;`),
+  // 37: the name of the node each stage was assigned to, kept after the node leaves.
+  // Replaying an older schema number keeps the column in place.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(job_stages)').all()
+    if (!columns.some((column) => column.name === 'worker_name'))
+      db.exec('ALTER TABLE job_stages ADD COLUMN worker_name TEXT')
+  },
 ]
 
 /** Moves `account_addresses` into `account_emails` (migration 34). */

@@ -36,7 +36,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
-import { LiveSession } from './live.js'
+import { LiveSession, masterLiveSource } from './live.js'
 import { backupNotice } from './reads.js'
 import { masonfileTooLarge } from './scheduler.js'
 import { localOperator } from './roles.js'
@@ -386,6 +386,122 @@ describe('Master web API: the pages’ reads', function () {
       .json
     assert.equal(plain.stages[0].display, 'succeeded')
     assert.equal(plain.layout, undefined)
+  })
+
+  it('a stage whose node left keeps its name: stored, a removed node’s, a pool machine’s, a cloud host’s; none when nothing matches', async () => {
+    const db = master.master!.database.db
+    const id = f.runs.built
+    const original = db
+      .prepare(
+        "SELECT worker,worker_name FROM job_stages WHERE job_id=? AND name='compile'",
+      )
+      .get(id) as { worker: string; worker_name: string | null }
+    const coWorker = master.master!.registry.get(original.worker)!.name
+    const setStage = (worker: string, stored: string | null): void => {
+      db.prepare(
+        "UPDATE job_stages SET worker=?,worker_name=? WHERE job_id=? AND name='compile'",
+      ).run(worker, stored, id)
+    }
+    const removedNode = (
+      fingerprint: string,
+      name: string,
+      host: string,
+    ): void => {
+      db.prepare(
+        "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,removed) VALUES(?,'k','h','worker',?,0,?,0,1)",
+      ).run(fingerprint, host, name)
+    }
+    /** What every reader says of the stage: page, stage view, v1 job, /live. */
+    const read = async (): Promise<unknown> => {
+      const page = shape(
+        asRunPage,
+        (await get(`/api/v2/runs/${id}?include=details`, as('developer'))).json,
+      )
+      const pageStage = page.stages.find((stage) => stage.name === 'compile')!
+      const view = (
+        await get(`/api/v2/runs/${id}`, as('developer'))
+      ).json.stages.find((stage: { name: string }) => stage.name === 'compile')
+      const v1 = (
+        await f.request(master, 'GET', `/api/jobs/${id}`, {
+          key: f.keys.developer,
+        })
+      ).json.stages.find((stage: { name: string }) => stage.name === 'compile')
+      const live = masterLiveSource(master.master!).run(id)!.stages
+      proofLog(`live run ${id}`, JSON.stringify(live))
+      const liveStage = live.find((stage) => stage.name === 'compile')!
+      return {
+        page: [pageStage.node, pageStage.nodeGone, page.details!.nodes],
+        view: [view.worker, view.workerName, view.workerGone],
+        v1: v1.worker,
+        live: [liveStage.node, liveStage.nodeGone],
+      }
+    }
+    const gone = 'mldsa65:departed-stage-node-key'
+    try {
+      // As run: the live co-worker, no gone marker.
+      assert.equal(original.worker_name, coWorker)
+      assert.deepEqual(await read(), {
+        page: [coWorker, undefined, [coWorker]],
+        view: [original.worker, coWorker, undefined],
+        v1: coWorker,
+        live: [coWorker, undefined],
+      })
+      // Removed, with the name stored at assignment (the node row renamed since).
+      removedNode(gone, 'renamed-later', '10.0.0.7')
+      setStage(gone, 'mac-mini-7')
+      assert.deepEqual(await read(), {
+        page: ['mac-mini-7', true, ['mac-mini-7']],
+        view: [gone, 'mac-mini-7', true],
+        v1: 'mac-mini-7',
+        live: ['mac-mini-7', true],
+      })
+      // Nothing stored: the removed node row's name, with its NoMac prefix.
+      db.prepare(
+        "UPDATE nodes SET name='ses_1',host='nomac:ses_1' WHERE fingerprint=?",
+      ).run(gone)
+      setStage(gone, null)
+      assert.deepEqual(await read(), {
+        page: ['NoMac: ses_1', true, ['NoMac: ses_1']],
+        view: [gone, 'ses_1', true],
+        v1: 'ses_1',
+        live: ['NoMac: ses_1', true],
+      })
+      // No node row: a destroyed pool machine, by its pool and id.
+      db.prepare('DELETE FROM nodes WHERE fingerprint=?').run(gone)
+      db.prepare(
+        "INSERT INTO cloud_machines(id,pool,fingerprint,size,state,created_at,destroyed_at) VALUES(3061,'nomac',?,'m4','destroyed',0,1)",
+      ).run(gone)
+      assert.deepEqual(await read(), {
+        page: ['nomac #3061', true, ['nomac #3061']],
+        view: [gone, 'nomac #3061', true],
+        v1: 'nomac #3061',
+        live: ['nomac #3061', true],
+      })
+      // Only a removed cloud host, by its name and provider.
+      db.prepare('DELETE FROM cloud_machines WHERE id=3061').run()
+      db.prepare(
+        "INSERT INTO cloud_hosts(name,account,provider,region,size,image,fingerprint,state,created_at,updated_at) VALUES('worker-sfo-1','a','digitalocean','sfo3','s-1','i',?,'removed',0,0)",
+      ).run(gone)
+      assert.deepEqual(await read(), {
+        page: ['DO: worker-sfo-1', true, ['DO: worker-sfo-1']],
+        view: [gone, 'worker-sfo-1', true],
+        v1: 'worker-sfo-1',
+        live: ['DO: worker-sfo-1', true],
+      })
+      // A key nothing matches: no name and no gone marker; /live shows the key's start.
+      db.prepare('DELETE FROM cloud_hosts WHERE fingerprint=?').run(gone)
+      assert.deepEqual(await read(), {
+        page: [undefined, undefined, []],
+        view: [gone, undefined, undefined],
+        v1: undefined,
+        live: [gone.slice(0, 12), undefined],
+      })
+    } finally {
+      setStage(original.worker, original.worker_name)
+      db.prepare('DELETE FROM nodes WHERE fingerprint=?').run(gone)
+      db.prepare('DELETE FROM cloud_machines WHERE fingerprint=?').run(gone)
+      db.prepare('DELETE FROM cloud_hosts WHERE fingerprint=?').run(gone)
+    }
   })
 
   it('GET /api/v2/projects/:slug/overview: details, sequences and what the person may seed', async () => {
