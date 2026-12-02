@@ -1,0 +1,5 @@
+Space mason-ts-0123456789abcdef in sfo3, until 2026-12-02 10:00Z
+endpoint https://sfo3.digitaloceanspaces.com
+bucket url https://mason-ts-0123456789abcdef.sfo3.digitaloceanspaces.com
+key id DO00TESTKEYID
+Secret written to s.json
