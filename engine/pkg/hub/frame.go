@@ -2,10 +2,12 @@
 // on its own machine and serves the full REST API to clients; the router
 // (router.go) forwards a request for another hub's device to that hub over
 // a peer link (link.go): a WebSocket carrying framed HTTP exchanges. Hubs
-// find each other with mDNS once, at launch (discover.go), dial the
-// addresses named with --peer, and keep the mesh full by passing their
-// peer lists on (mesh.go). Large and streaming exchanges get their own
-// short-lived link (bulk.go).
+// find each other with mDNS once, at launch (discover.go, pkg/hub/mdns),
+// dial the addresses named with --peer, and keep the mesh full by passing
+// their peer lists on (mesh.go). Mason's engine runs the cluster mode
+// instead (cluster.go): its master pushes the peers and the mutual TLS
+// credentials, and every request carries its caller's principal. Large and
+// streaming exchanges get their own short-lived link (bulk.go).
 package hub
 
 import (
@@ -13,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
 // Frame types: JSON text messages on a peer link.
@@ -50,6 +54,9 @@ type Frame struct {
 	Query     string      `json:"query,omitempty"`
 	Headers   http.Header `json:"headers,omitempty"`
 	Principal string      `json:"principal,omitempty"`
+	// Caller is the principal the entry node verified (cluster mode): the
+	// owning node serves the request as it.
+	Caller *daemon.ForwardedPrincipal `json:"caller,omitempty"`
 	// Body is the whole body (base64 in JSON) unless Stream is set, when it
 	// follows as binary data frames ended by an empty one.
 	Body   []byte `json:"body,omitempty"`
@@ -66,6 +73,8 @@ type Frame struct {
 	Machine    string `json:"machine,omitempty"` // hello: the host of an empty or offline pool
 	Version    string `json:"version,omitempty"`
 	APIVersion string `json:"apiVersion,omitempty"`
+	// MasonVersion is a cluster node's Mason version.
+	MasonVersion string `json:"masonVersion,omitempty"`
 	// Instance is a random id per hub process: a hello from a known name
 	// with a new instance is that hub restarted.
 	Instance string `json:"instance,omitempty"`
