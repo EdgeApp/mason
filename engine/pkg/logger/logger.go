@@ -11,11 +11,12 @@ import (
 var (
 	globalLogger *log.Logger
 	logFile      *os.File
+	logPath      string
 	mu           sync.Mutex
 )
 
 // Init initializes the global logger with the specified log file path.
-func Init(logPath string) error {
+func Init(path string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -25,13 +26,18 @@ func Init(logPath string) error {
 	}
 
 	// Create log file
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
+		logFile = nil
 		return fmt.Errorf("failed to create log file: %w", err)
 	}
 
-	logFile = f
-	globalLogger = log.New(f, "", log.Ltime|log.Lmicroseconds)
+	logFile, logPath = f, path
+	size, fresh, midLine = 0, false, false
+	if st, err := f.Stat(); err == nil {
+		size = st.Size()
+	}
+	globalLogger = log.New(fileWriter{}, "", log.Ltime|log.Lmicroseconds)
 
 	return nil
 }
@@ -87,13 +93,14 @@ func Warn(format string, v ...interface{}) {
 	}
 }
 
-// GetWriter returns the underlying writer for use by drivers.
+// GetWriter returns a writer for use by drivers: it writes to the log
+// file under the logger's lock, rotating it as the logger's own lines do.
 func GetWriter() io.Writer {
 	mu.Lock()
 	defer mu.Unlock()
 
 	if logFile != nil {
-		return logFile
+		return lockedWriter{}
 	}
 	return io.Discard
 }
