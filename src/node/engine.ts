@@ -456,7 +456,8 @@ export class EngineSupervisor {
     child.stdout?.on('data', (chunk: string) => (out += chunk))
     child.on('error', () => undefined)
     const timer = this.after(KILL_AFTER_MS, () => child.kill('SIGKILL'))
-    child.on('exit', () => {
+    // 'close', not 'exit': the child may exit before its output is read.
+    child.on('close', () => {
       this.clock.clearTimeout(timer)
       this.timers.delete(timer)
       const line = out.split('\n')[0]?.trim() ?? ''

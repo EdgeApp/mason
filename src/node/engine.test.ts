@@ -118,6 +118,8 @@ class FakeChild extends EventEmitter {
     this.exitCode = code
     this.signalCode = signal
     this.emit('exit', code, signal)
+    // As a process does, 'close' follows once its streams are done.
+    setImmediate(() => this.emit('close', code, signal))
   }
 }
 
@@ -476,6 +478,30 @@ describe('mason-engine supervision', function () {
       assert.equal(
         args[args.indexOf('--principal-key-file') + 1],
         path.join(long, 'engine', 'principal.key'),
+      )
+      void engine.stop()
+    })
+
+    it('reads the version a --version child writes after it has exited', async () => {
+      const spawn: EngineSpawn = (_command, args, options) => {
+        const child = new FakeChild(3000, args, options)
+        if (args[0] === '--version')
+          setImmediate(() => {
+            // The exit comes first; the output and 'close' after it.
+            child.stdout.on('end', () => child.emit('close', 0, null))
+            child.emit('exit', 0, null)
+            child.stdout.end('mason-engine version 4.0.1\n')
+          })
+        return child as unknown as ChildProcess
+      }
+      const { engine } = supervisor('late-version', {
+        binary: '/opt/mason-engine',
+        spawn,
+      })
+      engine.start()
+      assert.equal(
+        await until(() => engine.status().version, 2000, 'version'),
+        '4.0.1',
       )
       void engine.stop()
     })
