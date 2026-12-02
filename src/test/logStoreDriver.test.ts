@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { after, before, beforeEach, describe, it } from 'mocha'
+import { verify } from './fakeEngine.js'
 import { FakeOpenSearch } from './fakeOpenSearch.js'
 import { generate, runDriver, timeArg, USAGE } from './logStoreDriver.js'
 
@@ -752,5 +761,216 @@ describe('logStoreDriver', () => {
     assert.equal(out[8], 'notice: none')
     const temp = await run('bound')
     assert.equal(temp.code, 0, temp.err.join('\n'))
+  })
+
+  /** Writes numbered lines and rotates as the engine's logger does. */
+  function engineLog(file: string): {
+    write: (n: number) => void
+    rotate: () => void
+  } {
+    let next = 1
+    let count = 0
+    writeFileSync(file, '')
+    return {
+      write: (n): void => {
+        for (let i = 0; i < n; i++) appendFileSync(file, `line ${next++}\n`)
+      },
+      rotate: (): void => {
+        renameSync(file, `${file}.1`)
+        writeFileSync(file, `-- log rotation 42 ${++count} --\n`)
+      },
+    }
+  }
+
+  it('LSD13 follow writes every line once across rotations, with a unique position each, and prints the reads that rotated and the gaps', async () => {
+    const file = path.join(dir, 'follow-daemon.log')
+    const lines = path.join(dir, 'follow-lines.txt')
+    const positions = path.join(dir, 'follow-positions.txt')
+    const log = engineLog(file)
+    log.write(5)
+    const running = run(
+      'follow',
+      '--file',
+      file,
+      '--out',
+      lines,
+      '--positions',
+      positions,
+      '--interval-ms',
+      '20',
+      '--for-ms',
+      '600',
+    )
+    for (let i = 0; i < 4; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      log.write(5)
+      log.rotate()
+      log.write(5)
+    }
+    const { code, out } = await running
+    assert.equal(code, 0)
+    const written = readFileSync(lines, 'utf8').trim().split('\n')
+    assert.deepEqual(
+      written,
+      Array.from({ length: 45 }, (_, i) => `line ${i + 1}`),
+    )
+    const spots = readFileSync(positions, 'utf8').trim().split('\n')
+    assert.equal(spots.length, 45)
+    assert.equal(new Set(spots).size, 45)
+    assert.equal(new Set(spots.map((spot) => spot.split(':')[0])).size, 5)
+    assert(
+      out.some((line) =>
+        /^read \d+: \d+ lines, 1 rotations, 0 missed$/.test(line),
+      ),
+      out.join('\n'),
+    )
+    assert.match(
+      out.at(-2)!,
+      /^reads: \d+, lines: 45, most rotations in one read: 1$/,
+    )
+    assert.equal(out.at(-1), 'gaps: 0')
+    // Four rotations between two reads: two files missed, and said so.
+    const gap = path.join(dir, 'gap-daemon.log')
+    const gapLog = engineLog(gap)
+    gapLog.write(1)
+    const missed = run(
+      'follow',
+      '--file',
+      gap,
+      '--out',
+      path.join(dir, 'gap.txt'),
+      '--interval-ms',
+      '400',
+      '--for-ms',
+      '100',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    for (let i = 0; i < 4; i++) {
+      gapLog.write(1)
+      gapLog.rotate()
+    }
+    const result = await missed
+    assert.equal(result.code, 0)
+    assert(
+      result.out.includes(
+        "daemon.log rotated 2 more times than the follower could read; those files' lines were not read",
+      ),
+      result.out.join('\n'),
+    )
+    assert.equal(result.out.at(-1), 'gaps: 2')
+    const bad = await run('follow', '--file', gap)
+    assert.equal(bad.code, 2)
+  })
+
+  it('LSD14 follow stops at SIGTERM with a last read; tail trims a 3 MiB log to 1 MiB from a line boundary', async () => {
+    const file = path.join(dir, 'term-daemon.log')
+    const lines = path.join(dir, 'term-lines.txt')
+    writeFileSync(file, 'one\n')
+    const child = spawn(
+      process.execPath,
+      [
+        driver,
+        'follow',
+        '--file',
+        file,
+        '--out',
+        lines,
+        '--interval-ms',
+        '5000',
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    )
+    let stdout = ''
+    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()))
+    for (
+      let i = 0;
+      i < 500 && readFileSync(lines, { flag: 'a+' }).length === 0;
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    appendFileSync(file, 'two\n')
+    child.kill('SIGTERM')
+    const [code] = (await once(child, 'exit')) as [number]
+    assert.equal(code, 0)
+    assert.equal(readFileSync(lines, 'utf8'), 'one\ntwo\n')
+    assert.match(stdout, /gaps: 0\n$/)
+
+    const role = path.join(dir, 'master.log')
+    const line = (n: number): string =>
+      `service ${String(n).padStart(8, '0')} ${'s'.repeat(50)}\n`
+    writeFileSync(
+      role,
+      Array.from({ length: (3 * 1024 * 1024) / 64 }, (_, n) => line(n)).join(
+        '',
+      ),
+    )
+    const trimmed = await run('tail', '--file', role, '--tail-mb', '1')
+    assert.equal(trimmed.code, 0, trimmed.err.join('\n'))
+    assert.match(
+      trimmed.out[0]!,
+      /^trimmed .*master\.log: 3342336 -> \d+ bytes$/,
+    )
+    const size = statSync(role).size
+    assert(size <= 1024 * 1024 && size > 1024 * 1024 - 64, String(size))
+    assert.match(readFileSync(role, 'utf8'), /^service \d{8} s{50}\n/)
+    const left = await run('tail', '--file', role, '--tail-mb', '1')
+    assert.match(left.out[0]!, /^left .*: \d+ bytes, not over 2 MiB$/)
+    assert.equal((await run('tail', '--file', role, '--tail-mb', '0')).code, 2)
+  })
+
+  it('LSD15 principal writes a 0600 header line the fake engine’s front socket accepts for that node, and prints only its path', async () => {
+    const key = Buffer.alloc(32, 7)
+    const keyFile = path.join(dir, 'principal.key')
+    writeFileSync(keyFile, key, { mode: 0o600 })
+    const header = path.join(dir, 'principal.hdr')
+    const { code, out } = await run(
+      'principal',
+      '--key-file',
+      keyFile,
+      '--node',
+      'e4',
+      '--role',
+      'admin',
+      '--perms',
+      'testDevices.read,testDevices.lease,testDevices.manage',
+      '--out',
+      header,
+    )
+    assert.equal(code, 0)
+    assert.deepEqual(out, [header])
+    assert.equal(statSync(header).mode & 0o777, 0o600)
+    const text = readFileSync(header, 'utf8')
+    const match = /^X-Mason-Principal: (v1\.[\w-]+\.[\w-]+)\n$/.exec(text)
+    assert(match != null, text)
+    const checked = verify(key, 'e4', match[1])
+    assert('principal' in checked, JSON.stringify(checked))
+    assert.equal(checked.principal.role, 'admin')
+    assert.deepEqual(checked.principal.perms, [
+      'testDevices.read',
+      'testDevices.lease',
+      'testDevices.manage',
+    ])
+    assert.deepEqual(verify(key, 'other', match[1]), {
+      refused: 'another node',
+    })
+    writeFileSync(keyFile, 'short')
+    assert.equal(
+      (
+        await run(
+          'principal',
+          '--key-file',
+          keyFile,
+          '--node',
+          'e4',
+          '--role',
+          'admin',
+          '--perms',
+          'x',
+          '--out',
+          header,
+        )
+      ).code,
+      2,
+    )
   })
 })
