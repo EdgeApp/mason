@@ -32,11 +32,15 @@ func remoteTarget() *engine.RemoteTarget {
 }
 
 // resolveTarget is the node a config.json target names, with keyFile's key
-// and pin in place of the target's when given. A name with a node
-// (<target>/<node>) and an unknown target are usage errors.
-func resolveTarget(name, keyFile, pin string) (*common.Target, error) {
-	if strings.Contains(name, "/") {
-		return nil, daemon.Errorf(daemon.CodeUsage, "a node inside a target comes with the cluster mesh (P5); use the node's own target")
+// and pin in place of the target's when given. <target>/<node> is the
+// target's node as the entry, confined to <node> of its cluster mesh
+// (common.Target.Node): the node's devices, its ids qualified with
+// @<node>. An unknown target and a / with no node after it are usage
+// errors.
+func resolveTarget(spelled, keyFile, pin string) (*common.Target, error) {
+	name, node, hasNode := strings.Cut(spelled, "/")
+	if hasNode && node == "" {
+		return nil, daemon.Errorf(daemon.CodeUsage, "--target <name>/<node> needs a node after the /")
 	}
 	getenv := os.Getenv
 	if env := runEnv.Load(); env != nil {
@@ -66,7 +70,8 @@ func resolveTarget(name, keyFile, pin string) (*common.Target, error) {
 	}
 	version := masonVersion()
 	return &common.Target{
-		Name:   name,
+		Name:   spelled,
+		Node:   node,
 		URL:    ep.URL,
 		Prefix: TestDevicesPrefix,
 		Token:  ep.Key,
