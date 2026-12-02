@@ -1,0 +1,98 @@
+{
+  "argv": [
+    "nodes",
+    "mesh-name",
+    "bravo",
+    "alpha",
+    "--yes"
+  ],
+  "exit": 1,
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "nodes.meshName",
+      "args": {
+        "node": "bravo",
+        "meshName": "alpha",
+        "confirm": true
+      }
+    },
+    "error": "The mesh name alpha is taken by mldsa65:aLphAfingerprintBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/mesh",
+      "status": 200,
+      "answer": {
+        "state": "ready",
+        "ca": {
+          "fingerprint": "sha256:abababababababababababababababababababababababababababababababab",
+          "createdAt": 1795994651000,
+          "masterName": "main",
+          "backedUp": true
+        },
+        "members": [
+          {
+            "name": "main",
+            "role": "master",
+            "fingerprint": "mldsa65:mAstErfingerprintAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "addr": "https://192.0.2.10:9330",
+            "version": "1.2.2",
+            "via": "direct",
+            "certificate": {
+              "serial": "5ab1",
+              "notBefore": 1795994351000,
+              "notAfter": 1796253851000
+            },
+            "connected": true,
+            "meshReady": true
+          },
+          {
+            "name": "alpha",
+            "role": "worker",
+            "fingerprint": "mldsa65:aLphAfingerprintBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "addr": "https://192.0.2.11:9330",
+            "version": "1.2.2",
+            "via": "direct",
+            "certificate": {
+              "serial": "6cd2",
+              "notBefore": 1795994351000,
+              "notAfter": 1796253851000
+            },
+            "connected": true,
+            "meshReady": true
+          },
+          {
+            "name": "bravo",
+            "role": "worker",
+            "fingerprint": "mldsa65:bRavOfingerprintCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            "addr": "https://192.0.2.12:9330",
+            "version": "1.2.2",
+            "via": "direct",
+            "certificate": {
+              "serial": "7ef3",
+              "notBefore": 1795994351000,
+              "notAfter": 1796253851000
+            },
+            "connected": true,
+            "meshReady": true
+          }
+        ],
+        "revoked": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v2/nodes/mldsa65:bRavOfingerprintCCCCCCCCCCCCCCCCCCCCCCCCCCC/mesh-name",
+      "body": {
+        "meshName": "alpha",
+        "confirm": true
+      },
+      "status": 409,
+      "answer": {
+        "error": "The mesh name alpha is taken by mldsa65:aLphAfingerprintBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      }
+    }
+  ]
+}

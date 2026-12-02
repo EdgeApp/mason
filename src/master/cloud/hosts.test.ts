@@ -225,7 +225,7 @@ describe('Mason hosts on DigitalOcean', function () {
     cloud.failCreate = undefined
   })
 
-  it('U4.1/U4.6 reconcile makes the droplet, opens its firewall, pairs the host and points the host setting at it', async () => {
+  it('U4.1/U4.6 reconcile makes the droplet, opens its firewall (the web ports and the mesh port to all, SSH and the link port to the master), pairs the host and points the host setting at it', async () => {
     // One reconcile; the host then settles by itself while it is being made.
     await reconcile()
     await c.until(
@@ -253,6 +253,7 @@ describe('Mason hosts on DigitalOcean', function () {
         [443, ['0.0.0.0/0', '::/0']],
         [22, ['203.0.113.7']],
         [9310, ['203.0.113.7']],
+        [9330, ['0.0.0.0/0', '::/0']],
       ],
     )
     const node = c.master.master!.registry.get(ready.fingerprint)!

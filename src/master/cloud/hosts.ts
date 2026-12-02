@@ -127,6 +127,8 @@ export interface CloudHostsOptions {
   /** Whether an origin answers with a certificate this computer trusts. */
   trusted?: (origin: string) => Promise<boolean>
   linkPort?: number
+  /** The mesh port its machines' engines listen on, open to everyone (mutual TLS guards it). */
+  meshPort?: number
   /** The release its hosts follow: the master's own by default. */
   version?: string
   /** How long a host has to come back on the release it was asked for. */
@@ -817,7 +819,9 @@ export class CloudHosts {
   /**
    * A host's firewall opens the web ports to all, and SSH and the link port
    * to the master's address, so the master's network can reach the host
-   * with the operator's keys; a node's opens only the link port.
+   * with the operator's keys; a node's opens only the link port. Both open
+   * the mesh port to everyone, so a node that cannot be dialed can dial
+   * them: it answers nothing without a cluster certificate.
    */
   private async firewall(
     name: string,
@@ -843,6 +847,7 @@ export class CloudHosts {
               ...(role === 'host' ? [{ port: 22, sources: [master] }] : []),
               { port: this.options.linkPort ?? 9310, sources: [master] },
             ]),
+        { port: this.options.meshPort ?? 9330, sources: ['0.0.0.0/0', '::/0'] },
       ],
       this.tag(name, role),
     )

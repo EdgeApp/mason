@@ -1168,7 +1168,9 @@ func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResul
 	out.Unreachable = append(out.Unreachable, m.down()...)
 }
 
-// listLeases merges this hub's leases with every peer's.
+// listLeases merges this hub's leases with every peer's. A request with
+// Cache-Control: no-cache asks every peer now: a lease released through
+// another hub is otherwise still listed for up to CacheFor.
 func (rt *router) listLeases(w http.ResponseWriter, r *http.Request) {
 	rec := rt.localCapture(r)
 	var out daemon.LeasesResult
@@ -1176,7 +1178,11 @@ func (rt *router) listLeases(w http.ResponseWriter, r *http.Request) {
 		rec.copyTo(w)
 		return
 	}
-	for _, res := range rt.m.fanout(r.Context(), "/v1/leases", "scope=local") {
+	maxAge := rt.m.cfg.CacheFor
+	if strings.Contains(r.Header.Get("Cache-Control"), "no-cache") {
+		maxAge = 0
+	}
+	for _, res := range rt.m.fanoutWithLease(r.Context(), "/v1/leases", "scope=local", "", "", maxAge) {
 		var ls daemon.LeasesResult
 		if res.err == nil {
 			if err := json.Unmarshal(res.body, &ls); err != nil {

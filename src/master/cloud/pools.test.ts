@@ -431,18 +431,26 @@ export async function work(ctx: Stage) {
     assert.equal(known.fingerprint, machine.fingerprint)
   })
 
-  it('U11.4 retires an idle machine: scrubbed, powered off, snapshotted, destroyed; the firewall follows the master', async () => {
+  it('U11.4 retires an idle machine: scrubbed, powered off, snapshotted, destroyed; the firewall follows the master and opens the mesh port to all', async () => {
     await wait(() => cloud.firewalls.length > 0, 5_000, 'the firewall')
     const id = idOf(c.master.identity.fingerprint)
-    assert.deepEqual(cloud.firewalls.at(-1), {
-      name: `mason-pools-${id}`,
-      port: 9310,
-      sources: ['203.0.113.7'],
-      tag: `mason-pool-${id}`,
-    })
+    assert.deepEqual(cloud.firewalls.slice(-2), [
+      {
+        name: `mason-pools-${id}`,
+        port: 9310,
+        sources: ['203.0.113.7'],
+        tag: `mason-pool-${id}`,
+      },
+      {
+        name: `mason-pools-${id}`,
+        port: 9330,
+        sources: ['0.0.0.0/0', '::/0'],
+        tag: `mason-pool-${id}`,
+      },
+    ])
     address = '198.51.100.9'
     await wait(
-      () => cloud.firewalls.at(-1)?.sources[0] === '198.51.100.9',
+      () => cloud.firewalls.at(-2)?.sources[0] === '198.51.100.9',
       5_000,
       'the firewall update',
     )
