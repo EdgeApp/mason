@@ -8,6 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/devicefarm v1.54.0
 	github.com/aws/smithy-go v1.28.9
 	github.com/urfave/cli/v2 v2.27.7
+	golang.org/x/crypto v0.24.0
 	golang.org/x/text v0.16.0
 	gopkg.in/yaml.v3 v3.0.1
 	howett.net/plist v0.0.0-20200419221736-3b63eb3a43b5
@@ -62,7 +63,6 @@ require (
 	github.com/ysmood/leakless v0.9.0 // indirect
 	go.mozilla.org/pkcs7 v0.0.0-20210826202110-33d05740a352 // indirect
 	go.uber.org/mock v0.3.0 // indirect
-	golang.org/x/crypto v0.24.0 // indirect
 	golang.org/x/exp v0.0.0-20230725093048-515e97ebf090 // indirect
 	golang.org/x/mod v0.17.0 // indirect
 	golang.org/x/net v0.26.0 // indirect
