@@ -423,6 +423,13 @@ describe('A NoMac pool', function () {
       },
     })
     const master = c.master.master!
+    // The master's NoMac key, made before it needs one, as one ssh2 reads.
+    const pair = sshKeyPair()
+    master.database.db
+      .prepare(
+        "INSERT INTO meta(key,value) VALUES('nomac_ssh_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      )
+      .run(JSON.stringify({ privateKey: pair.private, publicKey: pair.public }))
     await master.settings.set({ role: 'admin', label: 'paul' }, 'host', {
       origin: 'https://builds.example.test',
     })
