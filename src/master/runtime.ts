@@ -859,6 +859,7 @@ export class Master {
       (fingerprint) => this.scheduler.busy(fingerprint),
       Date.now,
       (fingerprint) => this.pools.owns(fingerprint),
+      async (version) => await this.fetchRelease(`v${version}`),
     )
     this.registry.on('retyped', (fingerprint: string) => {
       this.nodeStates.reconcile(fingerprint)
@@ -1151,6 +1152,24 @@ export class Master {
         this.appleSetups.delete(run)
       })
     this.appleSetups.add(run)
+  }
+
+  /**
+   * Downloads a GitHub release of Mason into the store, every platform
+   * (`mason releases fetch`, and a worker the store has no tarball for),
+   * with the GitHub token when one is set.
+   */
+  async fetchRelease(tag: string): Promise<string> {
+    const connection = this.settings.value('github') as
+      | { kind?: string; token?: string }
+      | undefined
+    return await this.releases.fetch(
+      tag,
+      connection?.kind === 'token'
+        ? connection.token
+        : (process.env.GITHUB_TOKEN ?? undefined),
+      this.options.scratch ?? '/tmp',
+    )
   }
 
   /** The teams whose App Store Connect key is stored, by team ID. */
@@ -1513,18 +1532,8 @@ export class Master {
         void this.updates.tick()
         return added
       },
-      'releases.fetch': async (args): Promise<string> => {
-        const connection = this.settings.value('github') as
-          | { kind?: string; token?: string }
-          | undefined
-        return await this.releases.fetch(
-          String(args.tag ?? ''),
-          connection?.kind === 'token'
-            ? connection.token
-            : (process.env.GITHUB_TOKEN ?? undefined),
-          this.options.scratch ?? '/tmp',
-        )
-      },
+      'releases.fetch': async (args): Promise<string> =>
+        await this.fetchRelease(String(args.tag ?? '')),
       'releases.current': (args): { current: string | null } => {
         if (typeof args.version === 'string') {
           this.releases.setCurrent(args.version)

@@ -33,7 +33,7 @@ import {
 } from '../helper/server.js'
 import { MasterDatabase } from '../master/database.js'
 import { Releases } from '../master/releases.js'
-import { Updates } from '../master/updates.js'
+import { FETCH_RETRY_MS, Updates } from '../master/updates.js'
 import { migrateMaster } from '../master/schema.js'
 import { loadIdentity } from '../node/identity.js'
 import { nodeMain, type MainIO } from '../node/main.js'
@@ -1648,6 +1648,7 @@ describe('Releases, install.sh and updates', function () {
       { list: () => [node], link: () => link } as never,
       {
         current: () => '1.99.1',
+        platforms: () => ['linux-x64'],
         signed: async () => ({
           version: '1.99.1',
           platform: 'linux-x64',
@@ -1693,6 +1694,7 @@ describe('Releases, install.sh and updates', function () {
       { list: () => [node], link: () => link } as never,
       {
         current: () => '1.99.1-dev.5',
+        platforms: () => ['linux-x64'],
         signed: async () => ({
           version: '1.99.1-dev.5',
           platform: 'linux-x64',
@@ -1712,6 +1714,80 @@ describe('Releases, install.sh and updates', function () {
     version = '1.99.1-dev.6'
     await updates.tick()
     assert.deepEqual(offered, ['1.99.1-dev.5'])
+  })
+
+  it('U9.13 downloads the release for a worker whose platform the store lacks, once, and again only after a pause when that fails', async () => {
+    const dir = root()
+    const file = path.join(dir, 'mason-1.99.1-darwin-arm64.tar.gz')
+    writeFileSync(file, 'tarball')
+    const node = { fingerprint: 'fp', role: 'worker', name: 'mac-1' }
+    const offered: string[] = []
+    const link = {
+      openStream: (_method: string, params: Json): EventEmitter => {
+        offered.push(params.manifest.platform)
+        const stream = Object.assign(new EventEmitter(), {
+          write: async (): Promise<void> => undefined,
+          end: (): void => {
+            setImmediate(() => stream.emit('abort', 'Link closed'))
+          },
+        })
+        return stream
+      },
+    }
+    // The master updated itself: only its own linux-x64 tarball is stored.
+    const stored = ['linux-x64']
+    let now = 1_000_000
+    let fail = true
+    const fetched: string[] = []
+    const updates = new Updates(
+      { list: () => [node], link: () => link } as never,
+      {
+        current: () => '1.99.1',
+        platforms: () => [...stored],
+        signed: async (_version: string, platform: string) =>
+          stored.includes(platform)
+            ? {
+                version: '1.99.1',
+                platform,
+                sha256: 'x',
+                signature: 's',
+                file,
+              }
+            : undefined,
+      } as never,
+      () => ({ version: '1.99.0', os: 'macos', arch: 'arm64' }) as never,
+      () => false,
+      () => now,
+      () => false,
+      async (version) => {
+        fetched.push(version)
+        if (fail) throw new Error('GitHub answered 503')
+        stored.push('darwin-arm64', 'darwin-x64', 'linux-arm64')
+      },
+    )
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1'])
+    assert.equal(updates.state('fp')?.status, 'failed')
+    assert.equal(
+      updates.state('fp')?.reason,
+      'Release 1.99.1 has no darwin-arm64 tarball, and downloading it failed: GitHub answered 503',
+    )
+    assert.deepEqual(offered, [])
+    // Within the pause, no second download.
+    now += FETCH_RETRY_MS - 1
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1'])
+    // After it (and the minute between a worker's update attempts), the
+    // download works and the worker is offered its platform.
+    now += 60_000
+    fail = false
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1', '1.99.1'])
+    assert.deepEqual(offered, ['darwin-arm64'])
+    // Stored now: a later tick downloads nothing.
+    now += FETCH_RETRY_MS
+    await updates.tick()
+    assert.deepEqual(fetched, ['1.99.1', '1.99.1'])
   })
 
   it('U9.13 pushes the current release to idle workers, signed, and they install and restart into it', async () => {
