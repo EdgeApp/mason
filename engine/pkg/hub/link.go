@@ -11,6 +11,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
 // errLinkDown fails the exchanges of a link that closed.
@@ -33,8 +36,11 @@ var errBodyUnread = errors.New("request answered before its body was read")
 type Request struct {
 	Method, Path, Query string
 	Header              http.Header
-	// Principal names the client the entry hub authenticated.
+	// Principal names the client the entry hub authenticated (log text).
 	Principal string
+	// Caller is the principal the entry node verified, in cluster mode;
+	// the owning node serves the request as that caller.
+	Caller *daemon.ForwardedPrincipal
 	// Body is sent inline; Stream, when set, is streamed instead.
 	Body   []byte
 	Stream io.Reader
@@ -69,10 +75,14 @@ type Link struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// peer, instance and addr describe the other hub (from its hello),
-	// and cloud lists the cloud providers it launches devices on.
+	// peer, instance and addr describe the other hub (from its hello, or
+	// in cluster mode the pushed list), and cloud lists the cloud providers
+	// it launches devices on. addr changes only under addrMu (address).
 	peer, instance, addr, machine string
-	cloud                         []string
+	addrMu                        sync.Mutex
+	// peerCert is a cluster peer's verified mesh certificate.
+	peerCert *x509.Certificate
+	cloud    []string
 	// outbound is true on the side that dialed.
 	outbound bool
 	// bulk links carry one exchange and are never pinged.
@@ -92,6 +102,9 @@ type Link struct {
 	// sending holds the flow-control windows of the bodies this side
 	// streams, by exchange id (flow.go).
 	sending map[string]*credits
+	// expiry closes a cluster link at this node's certificate's notAfter
+	// (armExpiry).
+	expiry *time.Timer
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -110,6 +123,22 @@ func newLink(m *Mesh, conn *websocket.Conn, outbound, bulk bool) *Link {
 	}
 	conn.SetReadLimit(16 << 20)
 	return l
+}
+
+// address is the address the peer's bulk links are dialed at ("" when
+// none).
+func (l *Link) address() string {
+	l.addrMu.Lock()
+	defer l.addrMu.Unlock()
+	return l.addr
+}
+
+// setAddress moves a live cluster link to the address a new peer list
+// gives its peer.
+func (l *Link) setAddress(addr string) {
+	l.addrMu.Lock()
+	l.addr = addr
+	l.addrMu.Unlock()
 }
 
 // RTT is the last measured ping round trip (0 before the first pong).
@@ -346,7 +375,7 @@ func (l *Link) RoundTrip(ctx context.Context, req Request) (*Response, error) {
 	}
 	l.mu.Unlock()
 	f := Frame{T: frameReq, ID: id, Method: req.Method, Path: req.Path, Query: req.Query, Headers: req.Header,
-		Principal: req.Principal, Body: req.Body, Stream: req.Stream != nil}
+		Principal: req.Principal, Caller: req.Caller, Body: req.Body, Stream: req.Stream != nil}
 	if err := l.writeFrame(f); err != nil {
 		l.forget(id)
 		l.dropSend(id)
@@ -436,9 +465,14 @@ func (b *streamBody) Close() error {
 	return b.r.Close()
 }
 
-// onReq serves one exchange the peer sent.
+// onReq serves one exchange the peer sent. On a cluster link the frame's
+// caller goes into the request's context; outside cluster mode it is
+// ignored.
 func (l *Link) onReq(f Frame) {
 	ctx, cancel := context.WithCancel(l.ctx)
+	if l.m.cfg.Cluster && f.Caller != nil {
+		ctx = daemon.WithForwardedPrincipal(ctx, f.Caller)
+	}
 	var body io.ReadCloser = io.NopCloser(bytes.NewReader(f.Body))
 	s := &served{cancel: cancel}
 	if f.Stream {

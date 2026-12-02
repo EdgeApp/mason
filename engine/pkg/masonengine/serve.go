@@ -8,12 +8,18 @@ package masonengine
 // socket (owner-only, local, full power) and a front socket (every caller
 // remote, named by a verified X-Mason-Principal), in the foreground until
 // SIGTERM, SIGINT or, with --exit-with-stdin, the end of its stdin.
+//
+// Its mesh runs in cluster mode (cluster.go): masond pushes the cluster's
+// CA, this node's mesh certificate and the peer list to PUT
+// /v1/hub/cluster on the admin socket, and the engine then listens on
+// --mesh-listen for its peers' mutually authenticated links.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +51,11 @@ type Options struct {
 	LeaseMax        []string
 	ReservationLead string
 	PassEnv         []string
+	// MeshListen is the cluster mesh listener's address, bound at the
+	// first cluster push; MasonVersion is masond's version, which peers
+	// compare.
+	MeshListen   string
+	MasonVersion string
 }
 
 // ExitError carries serve's exit status to main.
@@ -77,7 +88,9 @@ func Command(full, plain func() daemon.Deps) *cli.Command {
 admin socket is owner-only and full power. On the front socket every
 caller is remote, named by an X-Mason-Principal header signed with the
 key in --principal-key-file; a request without a valid one is refused.
-Nothing listens on TCP.
+Nothing listens on TCP until masond pushes this node's cluster mesh to
+PUT /v1/hub/cluster on the admin socket: then the engine listens on
+--mesh-listen for the links of the cluster's other nodes, over mutual TLS.
 
 MASON_ENGINE_DISCOVERY=mock lists only the MAESTRO_D_MOCK_DEVICES mocks;
 MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
@@ -92,6 +105,8 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 			&cli.StringSliceFlag{Name: "lease-max", Usage: "The longest lease window, DURATION or DEVICE=DURATION; repeatable (default 8h)"},
 			&cli.StringFlag{Name: "reservation-lead", Usage: "How far ahead a reservation may start, DURATION (default 24h)"},
 			&cli.StringSliceFlag{Name: "pass-env", Usage: "A variable of this process's environment that sessions may import; repeatable"},
+			&cli.StringFlag{Name: "mesh-listen", Usage: "HOST:PORT of the cluster mesh listener, bound at the first cluster push"},
+			&cli.StringFlag{Name: "mason-version", Usage: "masond's Mason version, which cluster peers compare"},
 		},
 		Action: func(c *cli.Context) error {
 			if c.NArg() > 0 {
@@ -102,6 +117,7 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 				KeyFile: c.String("principal-key-file"), Name: c.String("name"), ShareLocal: c.Bool("share-local"),
 				ExitWithStdin: c.Bool("exit-with-stdin"), LeaseMax: c.StringSlice("lease-max"),
 				ReservationLead: c.String("reservation-lead"), PassEnv: c.StringSlice("pass-env"),
+				MeshListen: c.String("mesh-listen"), MasonVersion: c.String("mason-version"),
 			}
 			return Serve(c.Context, o, os.Stdin, os.Stdout, func() daemon.Deps {
 				return discoveryDeps(os.Getenv(EnvDiscovery), full, plain)
@@ -125,6 +141,11 @@ func Serve(ctx context.Context, o Options, stdin io.Reader, stdout io.Writer, de
 	// name that is not a valid hub name never matches itself.
 	if !hub.ValidName(o.Name) {
 		return fail(daemon.Errorf(daemon.CodeUsage, "--name %q: a node name is 1-32 of a-z, 0-9 and -", o.Name))
+	}
+	if o.MeshListen != "" {
+		if _, port, err := net.SplitHostPort(o.MeshListen); err != nil || port == "" {
+			return fail(daemon.Errorf(daemon.CodeUsage, "--mesh-listen %q: want HOST:PORT", o.MeshListen))
+		}
 	}
 	if o.Home != "" {
 		home, err := filepath.Abs(o.Home)
@@ -171,8 +192,8 @@ func Serve(ctx context.Context, o Options, stdin io.Reader, stdout io.Writer, de
 	return nil
 }
 
-// newServer is the engine's daemon: a hub with its policy and a mesh of
-// one, on the two sockets.
+// newServer is the engine's daemon: a hub with its policy and a cluster
+// mesh, on the two sockets.
 func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemon.Server, error) {
 	lead, err := parseReservationLead(o.ReservationLead)
 	if err != nil {
@@ -186,9 +207,11 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 	deps.Providers = nil
 	policy := &hubd.Server{}
 	mesh := hub.New(hub.Config{
-		SelectorJournal: policy, Name: o.Name, NoMDNS: true, Version: version.Version, ReservationLead: lead,
+		Cluster: true, SelectorJournal: policy, Name: o.Name, Version: version.Version, MasonVersion: o.MasonVersion,
+		MeshListen: o.MeshListen, ReservationLead: lead,
 		Logf: func(format string, args ...any) { logger.Info(format, args...) },
 	})
+	mesh.RegisterTransport(hub.ViaDirect, hub.Direct{})
 	return daemon.New(daemon.Config{
 		HubProcess: true,
 		// The hub daemon's name, as maestro-d-hub's: its journal is
@@ -208,6 +231,8 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 		PrincipalKey:    key,
 		VerifyPrincipal: VerifyPrincipal,
 		ShareLocal:      o.ShareLocal,
+		MeshForwarding:  true,
+		HubCluster:      ClusterHandler(mesh, o.Name),
 	}, deps), nil
 }
 

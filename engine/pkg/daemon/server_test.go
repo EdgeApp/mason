@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -326,6 +327,14 @@ func TestServer_Inspection(t *testing.T) {
 	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), map[string]any{"D": 4}, &vr); e == nil || e.Code != CodeUsage {
 		t.Fatalf("expected USAGE for non-string var, got %v", e)
 	}
+	// A wrapped map whose values are not strings, and a body that is not
+	// JSON, are USAGE too.
+	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), map[string]any{"vars": map[string]int{"E": 5}}, &vr); e == nil || e.Code != CodeUsage || !strings.Contains(e.Message, "invalid vars") {
+		t.Fatalf("expected USAGE for invalid wrapped vars, got %v", e)
+	}
+	if e := env.c.call(ctx, http.MethodPut, devPath("mock-1", "/vars"), json.RawMessage(`["E"]`), &vr); e == nil || e.Code != CodeUsage {
+		t.Fatalf("expected USAGE for a body that is not an object, got %v", e)
+	}
 	if _, err := env.c.Eval(ctx, "mock-1", "throw new Error('boom')"); codeOf(t, err) != CodeCommandFailed {
 		t.Fatalf("expected COMMAND_FAILED, got %v", err)
 	}
@@ -592,5 +601,48 @@ func TestCodes_Table(t *testing.T) {
 	}
 	if e := errorFromResponse(403, nil, []byte("<html>forbidden</html>")); e.Code != CodeForbidden || e.ExitCode() != 2 {
 		t.Errorf("a bare 403: %+v", e)
+	}
+}
+
+// A request body that is not JSON is refused with USAGE by every route that
+// reads one, before it reaches the device: the attach is not made, the
+// attached session runs nothing and the device is not stopped.
+func TestServer_MalformedBodiesRefused(t *testing.T) {
+	env := newTestEnv(t, 0)
+	ctx := context.Background()
+	env.attach("mock-1")
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/devices/mock-2/attach"},
+		{http.MethodPost, "/v1/devices/mock-1/commands/tapOn"},
+		{http.MethodPost, "/v1/devices/mock-1/steps"},
+		{http.MethodPost, "/v1/devices/mock-1/flows"},
+		{http.MethodPost, "/v1/devices/mock-1/eval"},
+		{http.MethodDelete, "/v1/devices/mock-1"},
+	} {
+		req, _ := http.NewRequestWithContext(ctx, route.method, env.c.base+route.path, strings.NewReader(`{"steps": [`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.Header.Get(HeaderErrorCode) != string(CodeUsage) || !strings.Contains(body.Error.Message, "invalid JSON body") {
+			t.Errorf("%s %s: %d %s %q", route.method, route.path, resp.StatusCode, resp.Header.Get(HeaderErrorCode), body.Error.Message)
+		}
+	}
+	if d, err := env.c.Device(ctx, "mock-1"); err != nil || !d.Attached {
+		t.Fatalf("mock-1 after the refusals: %+v %v", d, err)
+	}
+	if atomic.LoadInt32(&env.cleanups) != 0 {
+		t.Fatalf("a refused request detached the device: cleanups=%d", env.cleanups)
+	}
+	// A flow whose YAML does not parse is refused the same way.
+	if _, err := env.c.Flow(ctx, "mock-1", FlowRequest{YAML: "appId: [x\n---\n- tapOn: A\n"}, true); codeOf(t, err) != CodeUsage {
+		t.Fatalf("unparsable flow: %v", err)
 	}
 }

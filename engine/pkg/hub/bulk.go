@@ -95,14 +95,14 @@ func notDialableForStreams(l *Link, why string) *daemon.Error {
 // its own when bulk is set and the peer can be dialed. A screen stream to
 // a peer without a bulk link is refused (notDialableForStreams).
 func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*Response, error) {
-	if bulk && isScreenStream(req) && (l.addr == "" || !l.dialable.Load()) {
+	if bulk && isScreenStream(req) && (l.address() == "" || !l.dialable.Load()) {
 		why := "its address has not answered a bulk dial"
-		if l.addr == "" {
+		if l.address() == "" {
 			why = "it has no address this hub can dial"
 		}
 		return nil, notDialableForStreams(l, why)
 	}
-	if !bulk || l.addr == "" || !l.dialable.Load() {
+	if !bulk || l.address() == "" || !l.dialable.Load() {
 		return l.RoundTrip(ctx, req)
 	}
 	// An event stream or a screen stream would hold its slot for as long
@@ -118,7 +118,7 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		}
 		release = func() { <-sem }
 	}
-	bl, err := m.dial(l.addr, l.peer, true)
+	bl, err := m.dial(l.address(), l.peer, true)
 	if err != nil {
 		release()
 		if l.dialable.CompareAndSwap(true, false) {
@@ -132,7 +132,9 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		return l.RoundTrip(ctx, req)
 	}
 	m.logf("bulk link to %s for %s %s", l.peer, req.Method, req.Path)
-	go tieToControl(bl, l.closed)
+	// A control link that closed meanwhile closes bl unread: its round
+	// trip then fails like any on a closed link.
+	startBulk(bl, l.closed)
 	res, err := bl.RoundTrip(ctx, req)
 	if err != nil {
 		bl.close(websocket.StatusNormalClosure, "done")
@@ -144,6 +146,26 @@ func (m *Mesh) exchange(ctx context.Context, l *Link, req Request, bulk bool) (*
 		release()
 	}}
 	return res, nil
+}
+
+// startBulk ties bulk link bl to its peer's control link (ctl, that
+// link's closed channel) and only then starts bl's read loop. A bulk link
+// serves the peer's requests as a control link does but is never
+// registered, so closing its control link (a revoked serial, a peer that
+// left the list, an expired certificate) is the only thing that closes it:
+// no frame of it is read before it is tied. A control link already closed
+// closes bl at once, unread, and startBulk returns false. A nil ctl ties
+// bl to nothing; only the token mesh, which revokes no peer, passes one.
+func startBulk(bl *Link, ctl <-chan struct{}) bool {
+	select {
+	case <-ctl:
+		bl.close(websocket.StatusNormalClosure, "control link to "+bl.peer+" closed")
+		return false
+	default:
+	}
+	go tieToControl(bl, ctl)
+	go bl.readLoop()
+	return true
 }
 
 // tieToControl closes bulk link bl when its peer's control link closes
@@ -181,15 +203,15 @@ func (m *Mesh) probeBulk(l *Link) {
 	}
 	defer l.probing.Store(false)
 	for l.alive() && m.ctx.Err() == nil {
-		bl, err := m.dial(l.addr, l.peer, true)
+		bl, err := m.dial(l.address(), l.peer, true)
 		if err == nil {
 			bl.close(websocket.StatusNormalClosure, "probe")
 			l.dialable.Store(true)
-			m.logf("bulk links to %s at %s work", l.peer, l.addr)
+			m.logf("bulk links to %s at %s work", l.peer, l.address())
 			go m.broadcastPeers()
 			return
 		}
-		m.logf("bulk links to %s at %s fail (%v); using the control link, testing again in %v", l.peer, l.addr, err, m.cfg.BulkRetry)
+		m.logf("bulk links to %s at %s fail (%v); using the control link, testing again in %v", l.peer, l.address(), err, m.cfg.BulkRetry)
 		t := time.NewTimer(m.cfg.BulkRetry)
 		select {
 		case <-t.C:

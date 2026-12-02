@@ -73,3 +73,29 @@ func TestHubLeaseDurations(t *testing.T) {
 		t.Fatal("a bad --lease-max starts a hub")
 	}
 }
+
+// Each --pass-env names one variable sessions may import; the detached hub
+// is started with every one of them.
+func TestHubStart_PassEnv(t *testing.T) {
+	o := hubFlags(t, "--token", "t", "--peer-token", "p", "--pass-env", "ANDROID_HOME", "--pass-env", "JAVA_HOME")
+	if len(o.PassEnv) != 2 || o.PassEnv[0] != "ANDROID_HOME" || o.PassEnv[1] != "JAVA_HOME" {
+		t.Fatalf("--pass-env: %v", o.PassEnv)
+	}
+	if args := strings.Join(hubChildArgs(o), " "); !strings.Contains(args, "--pass-env ANDROID_HOME --pass-env JAVA_HOME") {
+		t.Fatalf("child args: %s", args)
+	}
+}
+
+// A home where the hub lock cannot be made stops hub start with
+// DAEMON_UNAVAILABLE before any flag is checked.
+func TestHubStart_HomeUnusable(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.WriteFile(home, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(daemon.EnvHome, home)
+	o := hubFlags(t, "--token", "t", "--peer-token", "p")
+	if err := runHubStart(context.Background(), o, nil); !isCode(err, daemon.CodeDaemonUnavailable) {
+		t.Fatalf("home is a file: %v", err)
+	}
+}

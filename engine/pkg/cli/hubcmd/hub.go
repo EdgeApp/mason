@@ -24,6 +24,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm"
 	"github.com/devicelab-dev/maestro-runner/pkg/fsage"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
+	"github.com/devicelab-dev/maestro-runner/pkg/hub/mdns"
 	"github.com/devicelab-dev/maestro-runner/pkg/hubd"
 	"github.com/devicelab-dev/maestro-runner/pkg/hubweb"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -444,6 +445,17 @@ func peerCAPool(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// meshConfig is the hub's mesh: its tokens, peers and TLS trust, and LAN
+// discovery with mDNS (pkg/hub/mdns), which maestro-d-hub alone links.
+func meshConfig(o *daemonOpts, token, peerToken string, pool *x509.CertPool, cloud []string, lead time.Duration, journal hub.SelectorJournal) hub.Config {
+	return hub.Config{
+		SelectorJournal: journal,
+		Name:            o.hub.name, Token: token, PeerToken: peerToken, Peers: o.hub.peers, Advertise: o.hub.advertise,
+		NoMDNS: o.hub.noMDNS, Discoverer: mdns.Zeroconf{}, PeerCA: pool, Version: version.Version, Cloud: cloud, ReservationLead: lead,
+		Logf: func(format string, args ...any) { logger.Info(format, args...) },
+	}
+}
+
 // newMesh is the hub's mesh (tests replace the discoverer through it).
 var newMesh = func(cfg hub.Config) *hub.Mesh { return hub.New(cfg) }
 
@@ -477,12 +489,7 @@ func serveHub(o *daemonOpts, token, peerToken string) error {
 		return err
 	}
 	policy := &hubd.Server{}
-	mesh := newMesh(hub.Config{
-		SelectorJournal: policy,
-		Name:            o.hub.name, Token: token, PeerToken: peerToken, Peers: o.hub.peers, Advertise: o.hub.advertise,
-		NoMDNS: o.hub.noMDNS, PeerCA: pool, Version: version.Version, Cloud: providerNames(deps), ReservationLead: lead,
-		Logf: func(format string, args ...any) { logger.Info(format, args...) },
-	})
+	mesh := newMesh(meshConfig(o, token, peerToken, pool, providerNames(deps), lead, policy))
 	leaseMax, leaseMaxDevices, err := parseLeaseMax(o.hub.leaseMax)
 	if err != nil {
 		return err

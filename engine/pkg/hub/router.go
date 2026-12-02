@@ -18,6 +18,12 @@ package hub
 //
 // A request a peer forwarded is never forwarded again: the owner serves
 // only its own devices.
+//
+// In cluster mode every request this hub sends a peer carries its caller's
+// principal (Request.Caller), and the requests peers forward are served by
+// the forwarded router (ForwardedHandler): a remote router like the TCP
+// one, which keeps every refusal it makes of a forwarded request and drops
+// only the bearer check, since the link is mutually authenticated.
 
 import (
 	"bufio"
@@ -59,10 +65,23 @@ func (m *Mesh) Handler(local http.Handler, tcp bool) http.Handler {
 	return rt
 }
 
+// ForwardedHandler puts the forwarded router in front of local, the
+// daemon's handler for the requests cluster peers forward (its mesh kind).
+// It implements daemon.ForwardingMesh; the daemon calls it once.
+func (m *Mesh) ForwardedHandler(local http.Handler) http.Handler {
+	rt := &router{m: m, local: local, forwarded: true, localSeen: map[string]time.Time{}}
+	m.fwdRouter.Store(rt)
+	return rt
+}
+
 // serveForwarded serves a request a peer sent over a link, as a remote
-// caller on the TCP listener.
+// caller on the TCP listener, or in cluster mode through the forwarded
+// router.
 func (m *Mesh) serveForwarded(w http.ResponseWriter, req *http.Request, peer string) {
 	rt := m.tcpRouter.Load()
+	if m.cfg.Cluster {
+		rt = m.fwdRouter.Load()
+	}
 	if rt == nil {
 		writeError(w, 0, daemon.Errorf(daemon.CodeDaemonUnavailable, "hub %s has no TCP listener", m.cfg.Name))
 		return
@@ -77,6 +96,9 @@ type router struct {
 	m     *Mesh
 	local http.Handler
 	tcp   bool
+	// forwarded: the router of the requests cluster peers forward. It is
+	// remote, as tcp is, without the bearer check.
+	forwarded bool
 
 	// localSeen remembers, for LocalCacheFor, the ids the daemon's own
 	// handler listed, so a client naming a device without its hub does not
@@ -107,6 +129,36 @@ func (m *Mesh) clientAuthorized(r *http.Request) bool {
 	return daemon.BearerAuthorized(r.Header.Get("Authorization"), m.cfg.Token)
 }
 
+// remote reports whether this router's callers are remote: the TCP
+// listener's and the forwarded router's.
+func (rt *router) remote() bool { return rt.tcp || rt.forwarded }
+
+// callerlessRead reports whether a forwarded request with no caller is
+// served: a cluster node's own polls of its peers, GET /v1/hub and the
+// scope=local reads of devices, leases and events.
+func callerlessRead(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/hub":
+		return true
+	case "/v1/devices", "/v1/leases", "/v1/events":
+		return r.URL.Query().Get("scope") == "local"
+	}
+	return false
+}
+
+// callerOf is the caller a request this hub sends a peer carries: in
+// cluster mode the principal the request's listener verified, with this
+// node as the entry; nil otherwise.
+func (m *Mesh) callerOf(ctx context.Context) *daemon.ForwardedPrincipal {
+	if !m.cfg.Cluster {
+		return nil
+	}
+	return daemon.RequestPrincipal(ctx).Forward(m.cfg.Name)
+}
+
 func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m := rt.m
 	fwd := forwardedFrom(r.Context())
@@ -114,7 +166,7 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Configuration belongs to this machine. Refuse remote and forwarded
 	// requests before authentication or any mesh device-ID routing.
 	if path == "/v1/config" || strings.HasPrefix(path, "/v1/config/") {
-		if rt.tcp {
+		if rt.remote() {
 			writeError(w, http.StatusForbidden, daemon.Forbidden(daemon.ConfigLocalOnlyMessage))
 		} else {
 			rt.local.ServeHTTP(w, r)
@@ -129,10 +181,23 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.acceptLink(w, r)
 		return
 	}
+	// The cluster mesh is configured over the admin socket alone.
+	if path == "/v1/hub/cluster" {
+		if rt.remote() || fwd != "" {
+			writeError(w, http.StatusForbidden, daemon.Forbidden("%s", daemon.HubClusterAdminOnly))
+			return
+		}
+		rt.local.ServeHTTP(w, r)
+		return
+	}
 	// The viewer page carries no device data and takes its token from its
 	// URL fragment: served here without one, path-exactly.
 	if daemon.IsViewerRequest(r) && fwd == "" {
 		rt.serveLocal(w, r)
+		return
+	}
+	if rt.forwarded && daemon.ForwardedPrincipalFrom(r.Context()) == nil && !callerlessRead(r) {
+		writeError(w, http.StatusUnauthorized, daemon.Errorf(daemon.CodeUsage, "a forwarded request needs a principal"))
 		return
 	}
 	if rt.tcp && !m.clientAuthorized(r) {
@@ -839,6 +904,13 @@ func (c *fanoutCache) put(key string, res fanoutResult) {
 	c.entries[key] = fanoutEntry{at: time.Now(), res: res}
 }
 
+// dropAll forgets every cached answer.
+func (c *fanoutCache) dropAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
 // drop forgets a hub's cached answers (after a request that changed it).
 func (c *fanoutCache) drop(hub string) {
 	c.mu.Lock()
@@ -860,9 +932,15 @@ func (m *Mesh) fanout(ctx context.Context, path, query string) []fanoutResult {
 func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner string, maxAge time.Duration) []fanoutResult {
 	links := m.linked()
 	out := make([]fanoutResult, len(links))
+	caller := m.callerOf(ctx)
+	sub := ""
+	if caller != nil {
+		sub = caller.Sub
+	}
 	var wg sync.WaitGroup
 	for i, l := range links {
-		key := l.peer + " " + path + "?" + query
+		// A cluster peer answers each principal for itself.
+		key := l.peer + " " + sub + " " + path + "?" + query
 		private := lease != "" && owner == l.peer
 		if !private && maxAge > 0 {
 			if res, ok := m.cache.get(key, maxAge); ok {
@@ -881,7 +959,7 @@ func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner st
 				headers.Set(daemon.HeaderLease, lease)
 			}
 			resp, err := l.RoundTrip(cctx, Request{Method: http.MethodGet, Path: path, Query: query, Header: headers,
-				Principal: "hub " + m.cfg.Name})
+				Principal: "hub " + m.cfg.Name, Caller: caller})
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {
 					err = fmt.Errorf("no answer within %v", m.cfg.FanoutTimeout)
@@ -907,7 +985,10 @@ func (m *Mesh) fanoutWithLease(ctx context.Context, path, query, lease, owner st
 }
 
 // peerHeaders are the headers of a request this hub sends a peer: the
-// client's, less hop-by-hop ones, with the mesh's client token.
+// client's, less hop-by-hop ones, with the mesh's client token. A cluster
+// node sends no credential and no API version: the link is mutually
+// authenticated, the frame names the caller, and peers one minor release
+// apart may speak different API versions.
 func (m *Mesh) peerHeaders(h http.Header) http.Header {
 	out := http.Header{}
 	for k, v := range h {
@@ -916,6 +997,12 @@ func (m *Mesh) peerHeaders(h http.Header) http.Header {
 			continue
 		}
 		out[k] = append([]string(nil), v...)
+	}
+	if m.cfg.Cluster {
+		out.Del("Authorization")
+		out.Del(daemon.HeaderPrincipal)
+		out.Del("X-Maestro-Api-Version")
+		return out
 	}
 	out.Set("Authorization", "Bearer "+m.cfg.Token)
 	out.Set("X-Maestro-Api-Version", daemon.APIVersion)
@@ -1037,7 +1124,7 @@ func (rt *router) listDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	q.Set("scope", "local")
 	rt.m.mergePeerDevices(&out, rt.m.fanoutWithLease(r.Context(), "/v1/devices", q.Encode(), lease, owner, rt.m.cfg.CacheFor))
-	daemon.SetLocations(out.Devices, daemon.CallerMachine(r, !rt.tcp, daemon.MachineName()))
+	daemon.SetLocations(out.Devices, daemon.CallerMachine(r, !rt.remote(), daemon.MachineName()))
 	out.Devices = dq.Filter(out.Devices)
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1297,7 +1384,7 @@ func (rt *router) peerEvents(ctx context.Context, r *http.Request, l *Link, bloc
 	q := r.URL.Query()
 	q.Set("scope", "local")
 	res, err := rt.m.exchange(ctx, l, Request{Method: http.MethodGet, Path: "/v1/events", Query: q.Encode(),
-		Header: rt.m.peerHeaders(r.Header), Principal: principal(r, rt.m.cfg.Name)}, true)
+		Header: rt.m.peerHeaders(r.Header), Principal: principal(r, rt.m.cfg.Name), Caller: rt.m.callerOf(r.Context())}, true)
 	if err != nil {
 		return false
 	}
@@ -1377,7 +1464,7 @@ func (rt *router) forward(w http.ResponseWriter, r *http.Request, h string) {
 func (rt *router) forwardOn(w http.ResponseWriter, r *http.Request, h string, l *Link) {
 	m := rt.m
 	req := Request{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Header: m.peerHeaders(r.Header),
-		Principal: principal(r, m.cfg.Name)}
+		Principal: principal(r, m.cfg.Name), Caller: m.callerOf(r.Context())}
 	bulk := needsBulk(r)
 	if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		head, err := io.ReadAll(io.LimitReader(r.Body, maxInlineBody+1))
