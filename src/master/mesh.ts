@@ -1,16 +1,36 @@
-import { createPublicKey, type KeyObject } from 'node:crypto'
+import { createPublicKey, X509Certificate, type KeyObject } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { newEcKey, issueMeshLeaf, meshKey, spkiBase64 } from '../node/x509.js'
+import { asNumber, asObject, asOptional, asString } from 'cleaners'
+import { LinkError, type Link } from '../link/link.js'
+import {
+  newEcKey,
+  issueMeshLeaf,
+  meshKey,
+  serialText,
+  spkiBase64,
+  verifyMeshLeaf,
+} from '../node/x509.js'
 import { semverCore } from '../shared/cliVersion.js'
 import type {
   MeshCertificateView,
   MeshMemberView,
+  MeshPeer,
+  MeshRenamePreview,
   MeshStatus,
+  MeshUpdate,
 } from '../shared/api/mesh.js'
 import { version as masonVersion } from '../version.js'
 import type { MasterDatabase } from './database.js'
+import type { Actor } from './roles.js'
 import type { MeshCa, MeshCaRow } from './meshCa.js'
-import { IN_PROCESS, type NodeRegistry } from './nodes.js'
+import {
+  IN_PROCESS,
+  isMeshName,
+  MASTER_MESH,
+  meshNameTaken,
+  type NodeRecord,
+  type NodeRegistry,
+} from './nodes.js'
 
 /** How often the master checks every connected member's certificate, and its own. */
 export const RENEW_CHECK_MINUTES = 15
@@ -18,6 +38,37 @@ export const RENEW_CHECK_MINUTES = 15
 export const BACKDATE_MS = 5 * 60_000
 /** How long an expired certificate's row is kept. */
 export const PRUNE_AFTER_MS = 24 * 60 * 60_000
+/** The wait before the peer list is pushed, so a burst of changes is pushed once. */
+export const PUSH_DEBOUNCE_MS = 200
+
+/** The master's own member of the mesh, run in process beside its engine. */
+export interface LocalMember {
+  /** Applies the master's own update: saves it and pushes it to the engine. */
+  apply(update: MeshUpdate): void
+  /** The certificate the master's engine last got (PEM), kept across restarts. */
+  certificate(): string | undefined
+  /**
+   * The device ids and the devices of live leases the master's engine
+   * lists now; undefined when it is not running.
+   */
+  listing(): Promise<{ devices: string[]; leases: string[] } | undefined>
+}
+
+const asKeyAnswer = asObject({
+  publicKey: asString,
+  port: asNumber,
+  certificate: asOptional(asString),
+})
+
+/** A request a client may correct: a 400, or 404 or 409 by `status`. */
+export class MeshRefusal extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 404 | 409 = 400,
+  ) {
+    super(message)
+  }
+}
 
 /**
  * Whether a member of Mason `peer` interoperates with this master's Mason
@@ -81,9 +132,65 @@ export class ClusterMesh {
       graceHours: () => number
       /** The master's data directory, which holds its mesh key; a key in memory without one. */
       dataDir?: string
+      /** The master's `origin` (its `master` settings area), whose host is its mesh address. */
+      origin?: () => string | undefined
+      /** The master's own mesh port (`--mesh-port`); none without an engine. */
+      meshPort?: number
       log: (line: string) => void
     },
   ) {}
+  /** Members that answered `mesh.key` on their current link. */
+  private readonly answered = new Set<string>()
+  /** Members that answered `not_allowed`: a Mason without the mesh, left out of every list. */
+  private readonly withoutMesh = new Set<string>()
+  /** Links whose `not_allowed` was logged. */
+  private readonly loggedOld = new WeakSet<Link>()
+  private local: LocalMember | undefined
+  private pushTimer: NodeJS.Timeout | undefined
+  /** The peer list and revoked serials last pushed. */
+  private pushed: string | undefined
+  /** The master's own update last applied. */
+  private ownPushed: string | undefined
+  private listening = false
+
+  /** The master's own member; its saved certificate is taken back, so a restart issues no new one. */
+  attachLocal(local: LocalMember): void {
+    this.local = local
+    const ca = this.options.ca.row()
+    const certificate = local.certificate()
+    if (ca != null && certificate != null)
+      this.adopt(
+        this.options.fingerprint,
+        ca.masterName,
+        spkiBase64(this.masterKey()),
+        certificate,
+      )
+  }
+
+  /**
+   * Follows the registry: a member's link up asks its mesh key and sends
+   * it its update; pairing, removal, a rename, a new host, port or
+   * version push the list again.
+   */
+  listen(): void {
+    if (this.listening) return
+    this.listening = true
+    const registry = this.options.registry
+    registry.on('connected', (fingerprint: string, link: Link) => {
+      void this.linkUp(fingerprint, link)
+    })
+    registry.on('disconnected', (fingerprint: string) => {
+      this.answered.delete(fingerprint)
+    })
+    registry.on('removed', (fingerprint: string) => {
+      this.answered.delete(fingerprint)
+      this.withoutMesh.delete(fingerprint)
+      this.schedulePush()
+    })
+    registry.on('edited', () => {
+      this.schedulePush()
+    })
+  }
   private get db(): DatabaseSync {
     return this.options.master.db
   }
@@ -112,6 +219,8 @@ export class ClusterMesh {
   stop(): void {
     clearInterval(this.timer)
     this.timer = undefined
+    clearTimeout(this.pushTimer)
+    this.pushTimer = undefined
   }
 
   /**
@@ -120,18 +229,379 @@ export class ClusterMesh {
    */
   check(): void {
     try {
-      this.issueOwn()
+      this.pushOwn()
       for (const node of this.options.registry.list()) {
         if (!node.connected || node.meshName == null) continue
+        const link = this.options.registry.link(node.fingerprint)
+        // A member linked before the CA existed is asked for its key now.
+        if (!this.answered.has(node.fingerprint) && link != null) {
+          void this.linkUp(node.fingerprint, link)
+          continue
+        }
         const last = this.latest(node.fingerprint)
         if (last == null) continue
-        this.certify(node.fingerprint, node.meshName, last.public_key)
+        const before = this.issued.has(last.serial) ? last.serial : undefined
+        const issued = this.certify(
+          node.fingerprint,
+          node.meshName,
+          last.public_key,
+        )
+        // A renewed certificate goes to its holder; the others need nothing.
+        if (issued != null && issued.serial !== before && link != null)
+          link.event('mesh.update', this.updateFor(node.meshName, issued))
       }
     } catch (error) {
       this.options.log(
         `mesh: the certificate check failed: ${(error as Error)?.message ?? String(error)}`,
       )
     }
+  }
+
+  /**
+   * A member's link up: asks its mesh key and port, records the port,
+   * issues its certificate when it needs one, and sends it its update. A
+   * Mason without the mesh (`not_allowed`) is logged once per link and
+   * left out of every list until it answers.
+   */
+  async linkUp(fingerprint: string, link: Link): Promise<void> {
+    const node = this.options.registry.get(fingerprint)
+    if (node == null || node.host === IN_PROCESS || node.meshName == null)
+      return
+    if (this.options.ca.row() == null) return
+    let answer: ReturnType<typeof asKeyAnswer>
+    try {
+      answer = asKeyAnswer(await link.request('mesh.key', {}))
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'not_allowed') {
+        if (!this.loggedOld.has(link)) {
+          this.loggedOld.add(link)
+          this.options.log(
+            `node ${node.meshName} runs Mason ${node.version} without the cluster mesh`,
+          )
+        }
+        if (!this.withoutMesh.has(fingerprint)) {
+          this.withoutMesh.add(fingerprint)
+          this.schedulePush()
+        }
+        return
+      }
+      if (!link.closed)
+        this.options.log(
+          `mesh: node ${node.meshName} did not give its mesh key: ${(error as Error)?.message ?? String(error)}`,
+        )
+      return
+    }
+    try {
+      if (this.registryLink(fingerprint) !== link) return
+      const current = this.options.registry.get(fingerprint)
+      if (current?.meshName == null) return
+      if (
+        Number.isInteger(answer.port) &&
+        answer.port > 0 &&
+        answer.port < 65536 &&
+        answer.port !== current.meshPort
+      ) {
+        this.db
+          .prepare('UPDATE nodes SET mesh_port=? WHERE fingerprint=?')
+          .run(answer.port, fingerprint)
+        this.options.master.edited()
+      }
+      this.withoutMesh.delete(fingerprint)
+      this.answered.add(fingerprint)
+      if (answer.certificate != null)
+        this.adopt(
+          fingerprint,
+          current.meshName,
+          answer.publicKey,
+          answer.certificate,
+        )
+      const issued = this.certify(
+        fingerprint,
+        current.meshName,
+        answer.publicKey,
+      )
+      if (issued == null) return
+      link.event('mesh.update', this.updateFor(current.meshName, issued))
+      this.schedulePush()
+    } catch (error) {
+      this.options.log(
+        `mesh: could not certify ${node.meshName}: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
+  }
+
+  private registryLink(fingerprint: string): Link | undefined {
+    return this.options.registry.link(fingerprint)
+  }
+
+  /**
+   * Takes back a certificate a member already holds, issued before the
+   * master restarted (issued certificates are kept only in memory): when
+   * it is the member's newest row, from this CA, for its name and key.
+   */
+  private adopt(
+    fingerprint: string,
+    meshName: string,
+    publicKey: string,
+    certificate: string,
+  ): void {
+    const ca = this.options.ca.row()
+    const last = this.latest(fingerprint)
+    if (ca == null || last == null || this.issued.has(last.serial)) return
+    try {
+      const key = createPublicKey({
+        key: Buffer.from(publicKey, 'base64'),
+        format: 'der',
+        type: 'spki',
+      })
+      if (verifyMeshLeaf(ca.certificate, certificate, meshName, key) != null)
+        return
+      const serial = serialText(new X509Certificate(certificate).serialNumber)
+      if (serial === last.serial) this.issued.set(serial, certificate)
+    } catch {
+      // Not a certificate: a new one is issued.
+    }
+  }
+
+  /** Where a node's mesh listener is dialed; empty for a NoMac Mac or before it gave its port. */
+  private nodeAddr(node: NodeRecord): string {
+    if (node.meshPort == null || node.host.startsWith('nomac:')) return ''
+    const host = node.host.includes(':') ? `[${node.host}]` : node.host
+    return `https://${host}:${node.meshPort}`
+  }
+
+  /** The master's: its origin's host and its mesh port; empty without an origin. */
+  private masterAddr(): string {
+    const origin = this.options.origin?.()
+    const port = this.options.meshPort
+    if (origin == null || origin === '' || port == null) return ''
+    try {
+      return `https://${new URL(origin).hostname}:${port}`
+    } catch {
+      return ''
+    }
+  }
+
+  /** The nodes in the mesh: named, not the in-process worker, not one without the mesh. */
+  private memberNodes(): Array<NodeRecord & { meshName: string }> {
+    return this.options.registry
+      .list()
+      .filter(
+        (node): node is NodeRecord & { meshName: string } =>
+          node.host !== IN_PROCESS &&
+          node.meshName != null &&
+          !this.withoutMesh.has(node.fingerprint),
+      )
+  }
+
+  /** Every member, the master first, as peers. */
+  peers(): MeshPeer[] {
+    const ca = this.options.ca.row()
+    return [
+      ...(ca == null
+        ? []
+        : [
+            {
+              name: ca.masterName,
+              addr: this.masterAddr(),
+              version: masonVersion,
+              via: 'direct',
+            },
+          ]),
+      ...this.memberNodes().map((node) => ({
+        name: node.meshName,
+        addr: this.nodeAddr(node),
+        version: node.version,
+        via: 'direct',
+      })),
+    ]
+  }
+
+  /** The canonical texts of the revoked serials whose certificates have not expired. */
+  revokedSerials(): string[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT serial FROM mesh_certificates WHERE revoked_at IS NOT NULL AND not_after > ? ORDER BY serial',
+        )
+        .all(this.now()) as Array<{ serial: string }>
+    ).map((row) => row.serial)
+  }
+
+  /** A member's `mesh.update`: its name, the CA, its certificate, every other member and the revoked serials. */
+  updateFor(meshName: string, issued: IssuedCertificate): MeshUpdate {
+    return {
+      name: meshName,
+      ca: this.options.ca.row()!.certificate,
+      certificate: issued.certificate,
+      peers: this.peers().filter((peer) => peer.name !== meshName),
+      revoked: this.revokedSerials(),
+    }
+  }
+
+  /** Pushes the whole list within the debounce. */
+  schedulePush(): void {
+    if (this.pushTimer != null) return
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = undefined
+      try {
+        this.pushAll()
+      } catch (error) {
+        this.options.log(
+          `mesh: the push failed: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
+    }, PUSH_DEBOUNCE_MS)
+    this.pushTimer.unref()
+  }
+
+  /**
+   * Sends every connected member, and the master's own engine, its update
+   * when the list or the revoked serials changed since the last push.
+   */
+  pushAll(): void {
+    if (this.options.ca.row() == null) return
+    const signature = JSON.stringify([this.peers(), this.revokedSerials()])
+    if (signature === this.pushed) {
+      this.pushOwn()
+      return
+    }
+    this.pushed = signature
+    this.pushOwn()
+    for (const node of this.memberNodes()) {
+      if (!this.answered.has(node.fingerprint)) continue
+      const link = this.registryLink(node.fingerprint)
+      const last = this.latest(node.fingerprint)
+      if (link == null || last == null) continue
+      const issued = this.certify(
+        node.fingerprint,
+        node.meshName,
+        last.public_key,
+      )
+      if (issued != null)
+        link.event('mesh.update', this.updateFor(node.meshName, issued))
+    }
+  }
+
+  /** The master's own update to its in-process member, when it changed. */
+  private pushOwn(): void {
+    const issued = this.issueOwn()
+    const ca = this.options.ca.row()
+    if (issued == null || ca == null || this.local == null) return
+    const update = this.updateFor(ca.masterName, issued)
+    const text = JSON.stringify(update)
+    if (text === this.ownPushed) return
+    this.ownPushed = text
+    this.local.apply(update)
+  }
+
+  /** A member by the fingerprint a rename names: the master's own, or a named node's. */
+  private renamed(fingerprint: string): {
+    from: string
+    master: boolean
+    linked: boolean
+  } {
+    if (fingerprint === this.options.fingerprint) {
+      const ca = this.options.ca.row()
+      if (ca == null) throw new MeshRefusal('The mesh CA is not made yet', 409)
+      return { from: ca.masterName, master: true, linked: true }
+    }
+    const node = this.options.registry.get(fingerprint)
+    if (node == null || node.host === IN_PROCESS)
+      throw new MeshRefusal('No such node', 404)
+    if (node.meshName == null)
+      throw new MeshRefusal(
+        `${node.name} has no mesh name yet: it gets one at its next link up`,
+        409,
+      )
+    return {
+      from: node.meshName,
+      master: false,
+      linked: this.registryLink(fingerprint) != null,
+    }
+  }
+
+  /**
+   * Renames a member's mesh name. Without `confirm` it answers what the
+   * rename changes and changes nothing. With it, in one transaction, the
+   * name changes, the member's unexpired certificates are revoked and the
+   * audit row `node.meshName` is written; the member is then issued a
+   * certificate for its new name and the whole list is pushed.
+   */
+  async rename(
+    actor: Actor,
+    fingerprint: string,
+    meshName: unknown,
+    confirm: boolean,
+  ): Promise<MeshRenamePreview> {
+    const member = this.renamed(fingerprint)
+    if (typeof meshName !== 'string' || !isMeshName(meshName))
+      throw new MeshRefusal('A mesh name is 1–32 of a-z, 0-9 and -')
+    const to = meshName
+    if (to === member.from)
+      throw new MeshRefusal(`${member.from} is already named ${to}`)
+    const except = member.master ? MASTER_MESH : fingerprint
+    if (meshNameTaken(this.db, to, except))
+      throw new MeshRefusal(
+        `The mesh name ${to} is taken by ${this.holder(to)}`,
+        409,
+      )
+    const listing = member.linked
+      ? await this.local?.listing().catch(() => undefined)
+      : undefined
+    const suffix = `@${member.from}`
+    const devices = (listing?.devices ?? [])
+      .filter((id) => id.endsWith(suffix))
+      .map((id) => ({ from: id, to: `${id.slice(0, -suffix.length)}@${to}` }))
+    const preview: MeshRenamePreview = {
+      fingerprint,
+      from: member.from,
+      to,
+      devices,
+      devicesListed: listing != null,
+      leases: (listing?.leases ?? []).filter((id) => id.endsWith(suffix))
+        .length,
+    }
+    if (!confirm) return preview
+    // Checked again: the name may have been taken while the engine listed.
+    if (meshNameTaken(this.db, to, except))
+      throw new MeshRefusal(
+        `The mesh name ${to} is taken by ${this.holder(to)}`,
+        409,
+      )
+    this.options.master.transaction(() => {
+      if (member.master)
+        this.db.prepare('UPDATE mesh_ca SET master_name=? WHERE id=1').run(to)
+      else this.options.registry.setMeshName(fingerprint, to)
+      this.db
+        .prepare(
+          'UPDATE mesh_certificates SET revoked_at=? WHERE node_fingerprint=? AND revoked_at IS NULL AND not_after > ?',
+        )
+        .run(this.now(), fingerprint, this.now())
+      this.options.master.audit(
+        actor,
+        'node.meshName',
+        `${fingerprint} ${member.from} → ${to}`,
+      )
+    })
+    this.options.log(`mesh: renamed ${member.from} to ${to}`)
+    const link = member.master ? undefined : this.registryLink(fingerprint)
+    if (link != null) {
+      this.answered.delete(fingerprint)
+      await this.linkUp(fingerprint, link)
+    }
+    this.schedulePush()
+    return { ...preview, renamed: true }
+  }
+
+  /** Who holds a mesh name: a node's fingerprint, or the master's. */
+  private holder(meshName: string): string {
+    const node = this.db
+      .prepare(
+        'SELECT fingerprint FROM nodes WHERE mesh_name=? AND removed=0 AND host<>?',
+      )
+      .get(meshName, IN_PROCESS) as { fingerprint: string } | undefined
+    return node?.fingerprint ?? this.options.fingerprint
   }
 
   /** The master's own certificate, from its mesh key; none until the CA exists. */
@@ -269,7 +739,7 @@ export class ClusterMesh {
         name: ca.masterName,
         role: 'master',
         fingerprint: this.options.fingerprint,
-        addr: '',
+        addr: this.masterAddr(),
         version: masonVersion,
         via: 'direct',
         ...(certificate == null ? {} : { certificate }),
@@ -285,7 +755,7 @@ export class ClusterMesh {
         name: node.meshName,
         role: node.role,
         fingerprint: node.fingerprint,
-        addr: '',
+        addr: this.nodeAddr(node),
         version: node.version,
         via: 'direct',
         ...(certificate == null ? {} : { certificate }),
