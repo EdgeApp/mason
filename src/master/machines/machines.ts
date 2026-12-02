@@ -13,6 +13,7 @@ import type {
 } from '../../shared/api/testMachines.js'
 import { Conflict, NotFound } from '../api.js'
 import type { MasterDatabase } from '../database.js'
+import { pause } from '../pause.js'
 import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
 import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
@@ -112,6 +113,12 @@ const LIVE: TestMachineState[] = [
   'init-failed',
 ]
 const isLive = (state: TestMachineState): boolean => LIVE.includes(state)
+/** The states a snapshot or restore holds a machine in; it is alive, and no session is admitted. */
+export const HELD: TestMachineState[] = ['snapshotting', 'restoring']
+const isHeld = (state: TestMachineState): boolean => HELD.includes(state)
+
+/** How `resume` ended: SSH answered, it never did, the machine left the hold, or the master stopped. */
+export type ResumeOutcome = 'resumed' | 'unreachable' | 'gone' | 'stopped'
 
 /** The master's own actors, as its audit rows name them. */
 const masterActor = (label: string): Actor => ({ role: 'admin', label })
@@ -277,6 +284,12 @@ export interface TestMachinesOptions {
   initTimeoutMs?: number
   /** Waits; the tests' fake clock advances instead. */
   sleep?: (ms: number) => Promise<void>
+  /** How long `sync` before a snapshot may run before it is killed: 60 s. */
+  syncTimeoutMs?: number
+  /** When `sync` stops waiting, whatever the channel does: 80 s. */
+  syncGiveUpMs?: number
+  /** How long `resume` waits for SSH: 15 minutes. */
+  resumeMs?: number
   /** How an outbound machine's agent dials the master (the resolved offer's entry). */
   outbound?: (offer: PlatformOffer) => { origin: string; pin: string }
   /** An outbound machine's agent stream, while its link is up. */
@@ -285,7 +298,8 @@ export interface TestMachinesOptions {
 
 /**
  * Test machines: records, states, create, destroy, access, and the init
- * runner. Emits `destroying` with a machine's id when its teardown starts.
+ * runner. Emits `destroying` with a machine's id when its teardown starts,
+ * and `held` when a snapshot or restore holds it.
  */
 export class TestMachines extends EventEmitter {
   private stopped = false
@@ -878,7 +892,7 @@ export class TestMachines extends EventEmitter {
     const started = this.db
       .prepare(
         `UPDATE test_machines SET state='destroying', reason=COALESCE(?,reason)
-         WHERE id=? AND state IN ('creating','initializing','ready','init-failed')`,
+         WHERE id=? AND state IN ('creating','initializing','ready','init-failed','snapshotting','restoring')`,
       )
       .run(reason ?? null, id)
     if (Number(started.changes) > 0) {
@@ -1120,7 +1134,8 @@ export class TestMachines extends EventEmitter {
         for (const provider of providers) {
           for (const machine of await provider.list(tag)) {
             const row = this.row(machine.name)
-            if (row != null && isLive(row.state)) continue
+            if (row != null && (isLive(row.state) || isHeld(row.state)))
+              continue
             if (row != null && row.state === 'destroying') continue
             found.set(`${provider.account} ${machine.id}`, {
               provider,
@@ -1148,6 +1163,155 @@ export class TestMachines extends EventEmitter {
       },
     }
     return [...sources, orphans] as unknown as Array<ReapSource<never>>
+  }
+
+  /**
+   * Holds a `ready` or `init-failed` machine in `snapshotting` or
+   * `restoring`: one conditional write, then `held` (the relay ends its
+   * sessions) and its onward connection closed. Answers the state it held
+   * the machine from; any other state is 409.
+   */
+  hold(id: string, state: 'snapshotting' | 'restoring'): TestMachineState {
+    const prior = this.row(id)?.state
+    const changed = this.db
+      .prepare(
+        "UPDATE test_machines SET state=? WHERE id=? AND state IN ('ready','init-failed')",
+      )
+      .run(state, id)
+    if (Number(changed.changes) === 0)
+      throw new Conflict(
+        `Test machine ${id} is ${this.row(id)?.state ?? 'unknown'}`,
+      )
+    this.emit('held', id)
+    this.options.onward.close(id)
+    return prior!
+  }
+
+  /** Waits `ms`, waking early when `signal` aborts or the machines stop. */
+  private async pause(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.stopped) return
+    await pause(ms, { signal, sleep: async (wait) => await this.sleep(wait) })
+  }
+
+  /**
+   * Ends a hold: with `waitSsh`, once the machine answers SSH against its
+   * pinned host key (every `retryMs`, for up to 15 minutes), `prior` is
+   * written back, only while the machine is still held, so one destroyed
+   * meanwhile stays destroyed. SSH never answering writes `init-failed`
+   * with `reason`. An abort (or the machines stopping) writes nothing, and
+   * the machine stays held for the next start's recovery. A state write
+   * never touches `reason`, except for `unreachable`.
+   */
+  async resume(
+    id: string,
+    prior: TestMachineState,
+    options: { waitSsh: boolean; signal?: AbortSignal; reason?: string },
+  ): Promise<ResumeOutcome> {
+    const write = (state: TestMachineState, reason?: string): boolean => {
+      const held = this.row(id)?.state
+      if (held == null || !isHeld(held)) return false
+      const changed =
+        reason == null
+          ? this.db
+              .prepare(
+                'UPDATE test_machines SET state=? WHERE id=? AND state=?',
+              )
+              .run(state, id, held)
+          : this.db
+              .prepare(
+                'UPDATE test_machines SET state=?, reason=? WHERE id=? AND state=?',
+              )
+              .run(state, reason, id, held)
+      return Number(changed.changes) > 0
+    }
+    const stopped = (): boolean =>
+      this.stopped || options.signal?.aborted === true
+    if (!options.waitSsh) return write(prior) ? 'resumed' : 'gone'
+    const retryMs = this.options.retryMs ?? 5000
+    const deadline = this.now() + (this.options.resumeMs ?? 15 * 60_000)
+    for (;;) {
+      if (stopped()) return 'stopped'
+      const row = this.row(id)
+      if (row == null || !isHeld(row.state)) return 'gone'
+      try {
+        await this.options.onward.use(this.target(row), async () => {})
+        if (stopped()) return 'stopped'
+        return write(prior) ? 'resumed' : 'gone'
+      } catch (error) {
+        if (stopped()) return 'stopped'
+        this.lastFailure.set(id, (error as Error).message)
+      }
+      if (this.now() >= deadline)
+        return write(
+          'init-failed',
+          options.reason ?? 'The machine did not answer SSH',
+        )
+          ? 'unreachable'
+          : 'gone'
+      await this.pause(retryMs, options.signal)
+    }
+  }
+
+  /**
+   * Runs `sync` as root on a live machine before a snapshot. A failing
+   * `sync` is logged and answers false. It is killed after 60 s, and its
+   * wait ends at 80 s (the onward handshake's 20 s and the 60 s) or when
+   * `signal` aborts, whatever the channel or the peer does then; giving up
+   * closes nothing, so the shared onward connection and its relay sessions
+   * stay.
+   */
+  async sync(
+    id: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<boolean> {
+    const timeoutMs = this.options.syncTimeoutMs ?? 60_000
+    const { signal } = options
+    let gaveUp = false
+    let giveUp!: () => void
+    const ended = new Promise<'gave-up'>((resolve) => {
+      giveUp = (): void => {
+        gaveUp = true
+        resolve('gave-up')
+      }
+    })
+    const timer = setTimeout(giveUp, this.options.syncGiveUpMs ?? 80_000)
+    if (signal?.aborted === true) giveUp()
+    signal?.addEventListener('abort', giveUp, { once: true })
+    try {
+      const ran = this.connect(id, async (client) => {
+        if (gaveUp) return 'gave-up' as const
+        return await Promise.race([
+          this.exec(client, 'sync', undefined, undefined, timeoutMs),
+          ended,
+        ])
+      })
+      ran.catch(() => undefined)
+      const outcome = await Promise.race([ran, ended])
+      if (outcome === 'gave-up') {
+        if (signal?.aborted !== true)
+          this.log(
+            `sync on ${id} gave up after ${(this.options.syncGiveUpMs ?? 80_000) / 1000} s`,
+          )
+        return false
+      }
+      if (outcome.timedOut) {
+        this.log(`sync on ${id} timed out after ${timeoutMs / 1000} s`)
+        return false
+      }
+      if (outcome.exit !== 0) {
+        this.log(
+          `sync on ${id} failed: ${outcome.exit == null ? 'no exit status' : `exit ${outcome.exit}`}`,
+        )
+        return false
+      }
+      return true
+    } catch (error) {
+      this.log(`sync on ${id} failed: ${(error as Error).message}`)
+      return false
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', giveUp)
+    }
   }
 
   /**

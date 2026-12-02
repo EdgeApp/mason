@@ -137,7 +137,10 @@ export const TEST_MACHINES_PATH = '/api/v2/test-machines'
 /** `GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`. */
 export const TEST_MACHINE_SPEND_PATH = '/api/v2/test-machines/spend'
 
-/** A test machine's state. */
+/**
+ * A test machine's state. `snapshotting` and `restoring` hold a machine
+ * while a stop snapshot or a restore runs: no SSH session is admitted.
+ */
 export type TestMachineState =
   | 'creating'
   | 'initializing'
@@ -145,6 +148,8 @@ export type TestMachineState =
   | 'init-failed'
   | 'destroying'
   | 'destroyed'
+  | 'snapshotting'
+  | 'restoring'
 
 /** What `POST /api/v2/test-machines` takes. */
 export interface TestMachineRequest {
@@ -232,6 +237,8 @@ export const asTestMachineState = asValue(
   'init-failed',
   'destroying',
   'destroyed',
+  'snapshotting',
+  'restoring',
 )
 
 export const asTestMachine = asObject<TestMachine>({

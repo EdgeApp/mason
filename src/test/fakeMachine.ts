@@ -50,6 +50,15 @@ export class FakeMachine {
   readonly forwards: string[] = []
   /** How many SSH connections were made. */
   connections = 0
+  /**
+   * Commands that do not run as given: `fail` exits 1; `hang` never ends
+   * until its channel is closed; `deaf` never ends and never answers its
+   * channel's signal or close, as a dead peer or a `sync` in
+   * uninterruptible sleep under OpenSSH does.
+   */
+  readonly overrides = new Map<string, 'fail' | 'hang' | 'deaf'>()
+  /** Refuses every new connection, as a machine that is off does. */
+  down = false
   port = 0
   private listener: NetServer | undefined
   private readonly image = sshKeyPair()
@@ -67,6 +76,10 @@ export class FakeMachine {
 
   async start(): Promise<void> {
     this.listener = createServer((socket) => {
+      if (this.down) {
+        socket.destroy()
+        return
+      }
       this.sockets.add(socket)
       socket.on('close', () => this.sockets.delete(socket))
       socket.on('error', () => undefined)
@@ -157,6 +170,19 @@ export class FakeMachine {
         })
         session.on('exec', (acceptExec, _reject, info) => {
           this.commands.push(info.command)
+          const override = this.overrides.get(info.command)
+          if (override != null) {
+            const stream = acceptExec()
+            if (override === 'fail') {
+              stream.exit(1)
+              stream.end()
+            } else if (override === 'deaf') {
+              // Answers nothing more on this channel: no exit, no close.
+              stream.close = (): typeof stream => stream
+              stream.end = (): typeof stream => stream
+            }
+            return
+          }
           child = this.run(
             acceptExec(),
             'bash',

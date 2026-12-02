@@ -302,6 +302,22 @@ describe('The test-machine platforms route', function () {
         { maxTtlMinutes: 60.5 },
         'testMachines.maxTtlMinutes is a whole number of minutes from 5 to 43200',
       ],
+      [
+        { snapshotTtlHours: 0 },
+        'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
+      ],
+      [
+        { snapshotTtlHours: 721 },
+        'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
+      ],
+      [
+        { snapshotTtlHours: 1.5 },
+        'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
+      ],
+      [
+        { snapshotTtlHours: '24' },
+        'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
+      ],
     ] as const) {
       const reply = await put(body)
       assert.equal(reply.status, 400, JSON.stringify(body))
@@ -320,8 +336,16 @@ describe('The test-machine platforms route', function () {
       regions: ['nyc3', 'ams3'],
       maxTtlMinutes: 43200,
     })
+    for (const hours of [1, 720]) {
+      assert.equal((await put({ snapshotTtlHours: hours })).status, 200)
+      assert.deepEqual(master.settings.value('testMachines'), {
+        snapshotTtlHours: hours,
+      })
+    }
+    // A write without it leaves it absent: 168 applies at each use.
     assert.equal((await put({})).status, 200)
     assert.deepEqual(master.settings.value('testMachines'), {})
+    assert.equal(master.testSnapshots.ttlHours({ ttl_hours: null }), 168)
     await holding([])
   })
 })

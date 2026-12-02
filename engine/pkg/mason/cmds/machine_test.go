@@ -269,7 +269,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "snapshot <id> [--name <name>]"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}

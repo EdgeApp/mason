@@ -3113,11 +3113,15 @@ master's notices whether or not it has a pool.
 ### The testMachines setting
 
 `PUT /api/v2/settings/testMachines` (`settings.change` and
-`testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?}`:
-`accounts`, the DigitalOcean cloud accounts test machines use, in order
-(an unknown or NoMac account is refused); `regions`, the regions that win a
-price tie, first first; `maxTtlMinutes`, the longest TTL a machine may ask
-for, 5 to 43200 (default 10080, seven days).
+`testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?,
+snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts test
+machines use, in order (an unknown or NoMac account is refused); `regions`,
+the regions that win a price tie, first first; `maxTtlMinutes`, the longest
+TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
+`snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
+(default 168, seven days), read at each use of the snapshot (see
+[section 20](#20-snapshots-of-test-machines)). A write stores the area whole:
+a field left out is absent, and its default applies.
 
 ### mason machine
 
@@ -3374,3 +3378,185 @@ which stderr says too: there, write `ssh <id>@<id>` and `scp <file>
 A Node `ssh2` client reaches a machine the same way: run `mason ssh
 --ensure-cert` for the certificate, spawn `mason ssh --proxy` as the
 socket, and authenticate with the store's key offering that certificate.
+
+## 20. Snapshots of test machines
+
+A test machine whose record carries the `snapshot` capability, made in a
+DigitalOcean cloud account that has a key, can be snapshotted. DigitalOcean's
+catalog offers `snapshot` in every region. A fixture-provider machine never
+can, whatever its fixture entry says: the provider decides, and its answer is
+409 `Test machine <id>'s provider takes no snapshots`.
+
+Snapshots belong to the Mason instance, not to the key that took them. Any
+caller with `testMachines.lease` lists, shows and deletes every snapshot;
+`creator` is kept for display only, and each audit row names its caller.
+Taking a snapshot of a machine needs that machine: its owner, or a
+`testMachines.manage` holder (as `GET /api/v2/test-machines/:id`). A
+snapshot outlives its machine: destroying a machine leaves its snapshots.
+
+### Taking a snapshot
+
+**`POST /api/v2/test-machines/:id/snapshots`** (`testMachines.lease`)
+takes `{name?, ttlHours?, mode?}` and answers 202 with the snapshot,
+`creating`. The permission is checked before the body is read; a machine
+the caller may not reach is 404 `No test machine <id>`, as an unknown id is.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"before-upgrade","ttlHours":48,"mode":"stop"}' \
+  "$MASON/api/v2/test-machines/tm-abcdefghij/snapshots"
+```
+
+```ts
+import type { TestSnapshotRequest } from "@mason/api";
+
+export const request: TestSnapshotRequest = {
+  name: "before-upgrade",
+  ttlHours: 48,
+  mode: "stop",
+};
+```
+
+- **`name`** is 1 to 60 characters of `a-z`, `0-9`, `.`, `_` and `-`,
+  starting with a letter or digit and not with `ts-`; otherwise 400
+  `Snapshot name <n> is invalid`. Names are unique among snapshots that are
+  `creating` or `available`: a taken name is 409 `Snapshot name <n> is taken
+  by ts-…`. A `failed`, `deleting` or `deleted` snapshot holds no name. The
+  default name is `<machine id>-<UTC YYYYMMDDHHmm>`, with `-2`, `-3`, …
+  appended while that is taken.
+- **`ttlHours`** is 1 to 720. Without it the snapshot follows
+  `testMachines.snapshotTtlHours` (default 168), read at each use. Taking a
+  snapshot sets its `expiresAt` to now plus its TTL; later uses of it renew
+  that, so the TTL measures the time since its last use.
+- **`mode`** is `live` (the default) or `stop`. Both first run `sync` as
+  root on the machine (a `sync` that fails, or runs past 60 seconds, is
+  logged and the snapshot goes on). `live` snapshots the running droplet:
+  the machine stays `ready` and its SSH sessions stay open. `stop` holds the
+  machine `snapshotting` (its sessions end, and no new one is admitted),
+  shuts it down gracefully (DigitalOcean's `shutdown`), snapshots it,
+  powers it on, and puts it back in the state it was in (`ready` or
+  `init-failed`) once SSH answers; if SSH does not answer within 15
+  minutes the machine becomes `init-failed`, `The stop snapshot <ts-id>
+  left the machine unreachable`. A shutdown that fails, or is not done
+  within 2 minutes, is logged and replaced by a power-off (a power cut);
+  while DigitalOcean still runs that shutdown it refuses the power-off,
+  which is asked again every 5 seconds for up to an hour, and is dropped
+  if the shutdown completes meanwhile. The snapshot's own state depends
+  on its action alone.
+- **Consistency.** A `live` snapshot is crash-consistent: it holds what had
+  reached the disk when DigitalOcean took it, as after a power cut;
+  `sync` first narrows what is lost, but anything written after it, and
+  whatever the running services hold in memory, may be missing or
+  half-written. A `stop` snapshot whose shutdown completed is consistent:
+  the services stopped and the disks were flushed and unmounted before the
+  image was taken. One that fell back to a power-off is crash-consistent,
+  like `live`.
+- **Refusals**, in this order: the provider (409, above); the budget, when
+  this month's cloud spend is at or over `cloud.monthlyBudget` (409 `The
+  monthly cloud budget of $<n> is spent`); a machine busy with another
+  snapshot or a restore (409 `Test machine <id> is busy: snapshot ts-… is
+  being taken`); a machine that is not `ready` or `init-failed` (409 `Test
+  machine <id> is <state>`); a taken name (409). Any other body field is 400.
+
+DigitalOcean runs a snapshot as a droplet action. Mason saves the action's
+id as soon as it is posted, so a master that restarts resumes waiting for
+it: the snapshot ends `available` or `failed` as it would have without the
+restart, never `failed` for the restart itself. An action Mason posted but
+had not saved is found in the droplet's action list. Only a snapshot whose
+action was never posted fails, `The master restarted before the action was
+sent`, and its machine, if a `stop` snapshot held it, is powered on and put
+back. A snapshot not complete an hour after its action started is `failed`.
+A poll of the action that DigitalOcean rate-limits or fails (a 429, a 5xx,
+no answer) is missed, not the end of the wait: the action runs on, and the
+next poll 5 seconds later reads it.
+
+### The snapshot answer
+
+Every route answers a snapshot as `TestSnapshot`: never a provider id, an
+action id or a key.
+
+```ts
+import type { TestSnapshot } from "@mason/api";
+
+export const snapshot: TestSnapshot = {
+  id: "ts-abcdefghij",
+  name: "before-upgrade",
+  machine: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  provider: "digitalocean do-test",
+  region: "nyc3",
+  regions: ["nyc3"],
+  size: "s-2vcpu-4gb",
+  sizeGb: 2.31,
+  minDiskGb: 80,
+  mode: "stop",
+  priorState: "ready",
+  ttlHours: 48,
+  state: "available",
+  creator: "key:4aff6171ef1ce866d8b45d2421a36880",
+  createdAt: 1796029800000,
+  completedAt: 1796029980000,
+  expiresAt: 1796202600000,
+};
+```
+
+`state` is `creating`, `available`, `failed` (with `reason`), `deleting` or
+`deleted` (with `deletedVia`, `request`). `regions`, `sizeGb` and
+`minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
+machine state before the hold; `ttlHours` is the TTL in force.
+
+### Reading and deleting
+
+- **`GET /api/v2/snapshots`** (`testMachines.lease`) lists every snapshot
+  that is not `deleted`, whoever took it, newest first. `?machine=<id>`
+  narrows it to one machine and `?deleted=1` includes deleted ones; any
+  other query field is ignored.
+- **`GET /api/v2/snapshots/:id`** reads a snapshot by id (any state), or the
+  live (`creating` or `available`) one with that name. A name that only
+  `failed`, `deleting` or `deleted` snapshots carry is 404 `No snapshot <s>`:
+  read those by id.
+- **`DELETE /api/v2/snapshots/:id`** (id or live name) answers 202 with the
+  snapshot `deleting`, then deletes it at DigitalOcean and makes it
+  `deleted`; its name is free at once. A `failed` snapshot with no disk is
+  `deleted` at once. A `creating` snapshot is 409 `Snapshot <id> is
+  creating`, and one in use 409 `Snapshot <id> is in use by <machine>`. A
+  provider failure leaves it `deleting`; deleting it again retries.
+
+A key without `testMachines.lease` is 403 on every snapshot route before
+any id or body is read. Each snapshot taken and deleted writes an audit row,
+`testSnapshot.create` or `testSnapshot.delete`, with the snapshot as target
+and the caller's label as `via`; neither is a settings edit.
+
+### mason machine snapshot and mason snapshot
+
+`mason machine snapshot <machine> [--name n] [--ttl <duration>] [--live |
+--stop] [--no-wait] [--json]` prints the snapshot's id, then each state
+until it is `available` (exit 0) or `failed` (exit 1). `--ttl` is a
+duration (`90m`, `2h`) or whole days (`7d`), rounded up to whole hours.
+With `--stop` it then waits until the machine is out of `snapshotting` and
+prints `machine <state>`: exit 0 when the machine is back in its prior state,
+1 with `Snapshot failed: <reason>`, `The machine did not come back:
+<reason>` or `Test machine <id> is <state>` otherwise. `--no-wait` prints
+the id alone. A master lost during the wait is exit 1, `Lost the master; the
+snapshot goes on: mason snapshot show <id>` (or, waiting for a `stop`
+snapshot's machine, `…; the machine is resuming: mason machine show
+<machine>`).
+
+```sh
+mason machine snapshot tm-abcdefghij --stop --name before-upgrade --ttl 2d
+```
+
+```
+ts-abcdefghij
+creating
+available
+machine ready
+```
+
+`mason snapshot list [--machine id] [--deleted] [--json]` prints every
+snapshot (id, name, machine, platform, region, size in GB, state, expiry,
+creator); `mason snapshot show <s> [--json]` one; `mason snapshot delete
+<s> [--no-wait]` deletes one and waits until it is `deleted`. `<s>` is a
+snapshot id (`ts-…`), or the name of a snapshot being taken or available;
+use the id for a failed or deleting one. All of them run over HTTPS only; a
+control socket is exit 2.

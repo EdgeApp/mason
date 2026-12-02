@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 38
+export const MASTER_SCHEMA = 39
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -871,7 +871,83 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
       valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
     ) STRICT;`),
+  // 39: snapshots of test machines. A machine is held `snapshotting` or
+  // `restoring` and records the snapshot it was made from; SQLite cannot
+  // widen a CHECK, so `test_machines` is rebuilt with its rows (and
+  // `test_machine_output` with it, to move its reference). Snapshots and
+  // restores keep the provider's action id, so a restarted master resumes
+  // the action. Rows are never deleted, so ids are never reused.
+  (db): void => migrateTestSnapshots(db),
 ]
+
+/**
+ * Migration 39, in the migration's transaction with foreign keys on.
+ * Replaying it on a database that already has `from_snapshot` rebuilds
+ * nothing.
+ */
+function migrateTestSnapshots(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+  if (!columns.some((column) => column.name === 'from_snapshot'))
+    db.exec(`
+    ALTER TABLE test_machines RENAME TO test_machines_38;
+    CREATE TABLE test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','snapshotting','restoring','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER, from_snapshot TEXT
+    ) STRICT;
+    INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at)
+      SELECT id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at FROM test_machines_38;
+    CREATE TABLE test_machine_output_39 (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    INSERT INTO test_machine_output_39(machine,seq,at,data)
+      SELECT machine,seq,at,data FROM test_machine_output;
+    DROP TABLE test_machine_output;
+    DROP TABLE test_machines_38;
+    ALTER TABLE test_machine_output_39 RENAME TO test_machine_output;`)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_snapshots (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, machine TEXT NOT NULL,
+      creator TEXT NOT NULL, creator_account INTEGER,
+      provider TEXT NOT NULL, account TEXT,
+      provider_id TEXT, provider_name TEXT NOT NULL, action_id TEXT,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      size TEXT NOT NULL, region TEXT NOT NULL, regions TEXT,
+      size_gb REAL, min_disk_gb REAL,
+      mode TEXT NOT NULL CHECK(mode IN ('live','stop')),
+      prior_state TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','available','failed','deleting','deleted')),
+      reason TEXT, ttl_hours INTEGER,
+      created_at INTEGER NOT NULL, completed_at INTEGER, expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      deleted_via TEXT CHECK(deleted_via IN ('request','ttl')),
+      delete_attempts INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS test_snapshots_live_name
+      ON test_snapshots(name) WHERE state IN ('creating','available');
+    CREATE INDEX IF NOT EXISTS test_snapshots_machine ON test_snapshots(machine);
+    CREATE INDEX IF NOT EXISTS test_snapshots_state ON test_snapshots(state);
+    CREATE TABLE IF NOT EXISTS test_restores (
+      id INTEGER PRIMARY KEY, machine TEXT NOT NULL, snapshot TEXT NOT NULL,
+      actor TEXT NOT NULL, prior_state TEXT NOT NULL, action_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('running','done','failed')),
+      reason TEXT, started_at INTEGER NOT NULL, ended_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_restores_machine ON test_restores(machine);`)
+}
 
 /**
  * Migration 37: `api_keys.permissions` (NULL: no list), and the `host`
