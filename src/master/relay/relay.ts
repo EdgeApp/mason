@@ -37,6 +37,8 @@ export interface AcceptInfo {
   address: string
   /** The machine the transport named (the WebSocket's `:id`): the username must equal it. */
   machine?: string
+  /** Why that machine cannot be reached now: every login is refused. */
+  away?: string
 }
 
 /** One authenticated client connection. */
@@ -59,6 +61,12 @@ export interface SshRelayOptions {
   machines: TestMachines
   ca: SshCa
   records: RelayRecords
+  /**
+   * Why a machine cannot be reached now (an outbound machine whose agent
+   * is away), or undefined. A client of such a machine meets the sentence
+   * in the banner and is refused.
+   */
+  away?: (machine: string) => string | undefined
   log?: (line: string) => void
 }
 
@@ -100,10 +108,16 @@ export class SshRelay {
       stream.destroy()
       return
     }
+    const away =
+      info.machine == null ? undefined : this.options.away?.(info.machine)
     const server = new Server(
-      { hostKeys: [ca.hostPrivateKey], ident: 'mason-relay' },
+      {
+        hostKeys: [ca.hostPrivateKey],
+        ident: 'mason-relay',
+        ...(away == null ? {} : { banner: `${away}\r\n` }),
+      },
       (client) => {
-        this.serve(client, stream, info, ca)
+        this.serve(client, stream, { ...info, away }, ca)
       },
     )
     server.injectSocket(stream as Socket)
@@ -185,7 +199,11 @@ export class SshRelay {
     info: AcceptInfo,
     ca: SshCaSetting,
   ): { principal: string; keyId: string; machine: string } | undefined {
-    if (ctx.method !== 'publickey' || ctx.key.algo !== CERT_ALGO)
+    if (
+      info.away != null ||
+      ctx.method !== 'publickey' ||
+      ctx.key.algo !== CERT_ALGO
+    )
       return undefined
     const machine = ctx.username
     if (info.machine != null && machine !== info.machine) return undefined

@@ -565,7 +565,10 @@ export class TestMachines extends EventEmitter {
             kind: 'outbound',
             stream: async (): Promise<Duplex> => {
               if (this.options.outboundStream == null)
-                throw new Error(`machine ${row.id} is not connected`)
+                throw new OnwardError(
+                  `machine ${row.id} is not connected`,
+                  'unreachable',
+                )
               return await this.options.outboundStream(row.id)
             },
           }
@@ -888,6 +891,28 @@ export class TestMachines extends EventEmitter {
       })
     }
     return this.view(this.row(id)!)
+  }
+
+  /**
+   * An outbound machine's agent connected: a machine being made is tried
+   * at once, and a live one's reason no longer says it is away.
+   */
+  outboundConnected(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE test_machines SET reason=NULL WHERE id=? AND reason=? AND state='ready'",
+      )
+      .run(id, `machine ${id} is not connected`)
+    for (const wake of [...this.sleepers]) wake()
+  }
+
+  /** An outbound machine's agent went away: a ready machine's reason says so. */
+  outboundLost(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE test_machines SET reason=? WHERE id=? AND state='ready' AND reach='outbound'",
+      )
+      .run(`machine ${id} is not connected`, id)
   }
 
   /** Waits for a machine's teardown, when one runs. */

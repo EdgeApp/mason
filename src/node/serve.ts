@@ -13,6 +13,7 @@ import { recordIdentity } from '../master/identity.js'
 import { masterApp } from '../master/web.js'
 import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
 import { isSshPath, serveSsh } from '../master/relay/websocket.js'
+import { isReachPath, serveReach } from '../master/relay/outbound.js'
 import {
   applyPendingRestore,
   PENDING_RESTORE,
@@ -530,10 +531,25 @@ export async function startNode(
               ...(hostRuntime == null ? {} : { host: hostRuntime }),
             })
       cleanup.push(() => ssh.close())
+      // An outbound machine's agent opens its link on the master's listener.
+      if (master != null) {
+        const reach = serveReach(server, {
+          machines: master.testMachines,
+          reaches: master.reaches,
+        })
+        cleanup.push(() => reach.close())
+      }
       if (accept != null) {
-        const live = serveLive(server, accept, { others: isSshPath })
+        const live = serveLive(server, accept, {
+          others: (pathname) => isSshPath(pathname) || isReachPath(pathname),
+        })
         cleanup.push(() => live.close())
       }
+      if (master != null && web != null)
+        master.web = {
+          url: web.url,
+          ...(certificate == null ? {} : { pin: certificate.pin }),
+        }
       if (hostRuntime != null && web != null)
         hostRuntime.web = {
           url: web.url,
