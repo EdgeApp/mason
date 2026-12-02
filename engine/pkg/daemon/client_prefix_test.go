@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -373,5 +374,156 @@ func TestClient_NoPrefixUnchanged(t *testing.T) {
 		if got := p.logical(in); got != want {
 			t.Errorf("logical(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A client confined to one node of the entry's mesh (HTTPOptions.Node):
+// a listing asks GET /v1/hub first and keeps the node's ids; a node the
+// entry does not name is DEVICE_NOT_FOUND with no listing sent; device
+// paths, blob uploads and lease and reservation bodies carry id@<node>,
+// and an id with its own @ is left as is.
+func TestClientWith_Node(t *testing.T) {
+	type sent struct {
+		method, path string
+		body         string
+		lease        string
+	}
+	var mu sync.Mutex
+	var seen []sent
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, sent{r.Method, r.URL.Path, string(body), r.Header.Get(HeaderLease)})
+		mu.Unlock()
+		path := strings.TrimPrefix(r.URL.Path, testPrefix)
+		switch {
+		case path == "/hub":
+			fmt.Fprint(w, `{"ok":true,"hub":{"name":"scratch","mdns":false,"peers":[{"name":"alpha","state":"linked"},{"name":"bravo","state":"down"}]}}`)
+		case path == "/devices":
+			fmt.Fprint(w, `{"ok":true,"devices":[{"id":"mock-1@scratch"},{"id":"mock-1@alpha"},{"id":"mock-2@alpha"},{"id":"mock-1@bravo"},{"id":"x@alphabet"}],`+
+				`"unreachable":[{"hub":"bravo","error":"down"},{"hub":"alpha","error":"slow"}]}`)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPut:
+			fmt.Fprint(w, `{"ok":true,"complete":true}`)
+		case path == "/leases" || path == "/reservations":
+			fmt.Fprint(w, `{"ok":true,"lease":{"id":"L1","device":"mock-1@alpha"}}`)
+		default:
+			fmt.Fprint(w, `{"ok":true}`)
+		}
+	}))
+	defer hs.Close()
+	confined := func(node string) *Client {
+		c, err := NewHTTPClientWith(hs.URL, HTTPOptions{Token: "k1", Prefix: testPrefix, Pin: pinOf(hs), Node: node})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.sleep = func(context.Context, time.Duration) error { return nil }
+		return c
+	}
+	take := func() []sent {
+		mu.Lock()
+		defer mu.Unlock()
+		out := seen
+		seen = nil
+		return out
+	}
+	ctx := context.Background()
+
+	c := confined("alpha")
+	if c.Node() != "alpha" {
+		t.Errorf("Node() = %q", c.Node())
+	}
+	res, err := c.DeviceList(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, d := range res.Devices {
+		ids = append(ids, d.ID)
+	}
+	if strings.Join(ids, ",") != "mock-1@alpha,mock-2@alpha" || len(res.Unreachable) != 1 || res.Unreachable[0].Hub != "alpha" {
+		t.Errorf("listing %v, unreachable %v", ids, res.Unreachable)
+	}
+	if got := take(); len(got) != 2 || got[0].path != testPrefix+"/hub" || got[1].path != testPrefix+"/devices" {
+		t.Errorf("listing sent %v", got)
+	}
+	// The entry itself and a peer that is down are both in the mesh.
+	for _, node := range []string{"scratch", "bravo"} {
+		if list, err := confined(node).Devices(ctx, ""); err != nil || len(list) != 1 || list[0].ID != "mock-1@"+node {
+			t.Errorf("%s: %v %v", node, list, err)
+		}
+		take()
+	}
+	_, err = confined("nowhere").Devices(ctx, "")
+	if codeOf(t, err) != CodeDeviceNotFound || err.(*Error).Message != "no hub named nowhere in the mesh" || err.(*Error).ExitCode() != 4 {
+		t.Errorf("nowhere: %v", err)
+	}
+	if got := take(); len(got) != 1 || got[0].path != testPrefix+"/hub" {
+		t.Errorf("nowhere sent %v", got)
+	}
+
+	c.SetLease("mock-1@alpha", "L1")
+	if _, err := c.Command(ctx, "mock-1", "tapOn", "OK", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Command(ctx, "mock-1@bravo", "tapOn", "OK", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Device(ctx, "mock-2"); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "app.apk")
+	if err := os.WriteFile(file, []byte("apk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("apk"))
+	blob := hex.EncodeToString(sum[:])
+	if _, err := c.UploadBlob(ctx, "mock-1", blob, file, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AcquireLease(ctx, LeaseRequest{Device: "mock-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AcquireLease(ctx, LeaseRequest{Device: "mock-1@bravo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Reserve(ctx, ReservationRequest{Device: "mock-2", StartAt: "2030-01-01T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AcquireLease(ctx, LeaseRequest{Select: &LeaseSelector{Platform: "android"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := take()
+	want := []sent{
+		{"POST", testPrefix + "/devices/mock-1@alpha/commands/tapOn", "", "L1"},
+		{"POST", testPrefix + "/devices/mock-1@bravo/commands/tapOn", "", ""},
+		{"GET", testPrefix + "/devices/mock-2@alpha", "", ""},
+		{"HEAD", testPrefix + "/devices/mock-1@alpha/blobs/" + blob, "", "L1"},
+		{"PUT", testPrefix + "/devices/mock-1@alpha/blobs/" + blob, "", "L1"},
+	}
+	if len(got) != len(want)+4 {
+		t.Fatalf("sent %v", got)
+	}
+	for i, w := range want {
+		if got[i].method != w.method || got[i].path != w.path || got[i].lease != w.lease {
+			t.Errorf("request %d: %+v, want %+v", i, got[i], w)
+		}
+	}
+	bodies := []string{`"device":"mock-1@alpha"`, `"device":"mock-1@bravo"`, `"device":"mock-2@alpha"`, `"select":{"platform":"android"}`}
+	for i, b := range bodies {
+		if r := got[len(want)+i]; !strings.Contains(r.body, b) {
+			t.Errorf("%s %s body %s, want %s", r.method, r.path, r.body, b)
+		}
+	}
+	// Unconfined: nothing is qualified and no GET /v1/hub is asked.
+	if _, err := confined("").Devices(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confined("").Command(ctx, "mock-1", "tapOn", "OK", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := take(); len(got) != 2 || got[0].path != testPrefix+"/devices" || got[1].path != testPrefix+"/devices/mock-1/commands/tapOn" {
+		t.Errorf("unconfined sent %v", got)
 	}
 }

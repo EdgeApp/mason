@@ -97,6 +97,11 @@ func runReserve(ctx context.Context, o *daemonOpts, args []string) error {
 	if o.Device == "" && (sel == daemon.LeaseSelector{}) {
 		return daemon.Errorf(daemon.CodeUsage, "reserve: give --device ID, or a selector: --platform, --kind, --name, --os, --hub")
 	}
+	if o.Device == "" {
+		if err := nodeSelector(o, &sel); err != nil {
+			return err
+		}
+	}
 	if o.lease.startAt == "" {
 		return daemon.Errorf(daemon.CodeUsage, "reserve: --start-at is required (an RFC 3339 time, or a duration from now)")
 	}

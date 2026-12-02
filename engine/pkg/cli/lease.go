@@ -542,6 +542,11 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 	if o.Device == "" && (o.lease.sel == daemon.LeaseSelector{}) {
 		return daemon.Errorf(daemon.CodeUsage, "lease: give --device ID, or a selector: --platform, --kind, --name, --os, --hub")
 	}
+	if o.Device == "" {
+		if err := nodeSelector(o, &o.lease.sel); err != nil {
+			return err
+		}
+	}
 	c, err := connectDaemon(ctx, o, false)
 	if err != nil {
 		return err
@@ -624,6 +629,21 @@ func runLease(ctx context.Context, o *daemonOpts, args []string) error {
 		rememberAttach(key, l.ID, o.Attach)
 	}
 	return printLease(o, l, info)
+}
+
+// nodeSelector confines a lease's or reservation's selector to the node
+// of --target <name>/<node>: sel.Hub becomes the node, so the entry's
+// router picks only there. A --hub naming the same node is accepted; one
+// naming another is a usage error, before any request.
+func nodeSelector(o *daemonOpts, sel *daemon.LeaseSelector) error {
+	if o.Remote == nil || o.Remote.Node == "" {
+		return nil
+	}
+	if sel.Hub != "" && sel.Hub != o.Remote.Node {
+		return daemon.Errorf(daemon.CodeUsage, "--hub %s and --target %s name different nodes", sel.Hub, o.Remote.Name)
+	}
+	sel.Hub = o.Remote.Node
+	return nil
 }
 
 // leaseCloudSpec is a cloud lease's launch settings from the flags.

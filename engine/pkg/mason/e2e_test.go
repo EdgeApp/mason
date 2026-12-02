@@ -420,6 +420,25 @@ func TestE2E_MasonTarget(t *testing.T) {
 		t.Errorf("the flow's screenshot was not fetched back: %v", err)
 	}
 	e.ok("release", "--target", "t", "--device", "mock-1")
+	// One node of the target's mesh: t/<node>, here the engine's own mesh
+	// name. Its listing keeps that node's ids, and a bare id is qualified
+	// with it.
+	nodeTarget := "t/" + node
+	if r := e.ok("devices", "--target", nodeTarget); !strings.Contains(r.stdout, "mock-2@"+node) {
+		t.Errorf("devices --target %s: %s", nodeTarget, r.stdout)
+	}
+	e.ok("lease", "--target", nodeTarget, "--device", "mock-2", "--holder", "e2e node")
+	if leases := proxyLeases(t, url, "e2e-key"); len(leases) != 1 || leases[0].Device != "mock-2@"+node || leases[0].Label != "e2e node" {
+		t.Errorf("leases through %s: %+v", nodeTarget, leases)
+	}
+	if r := e.ok("device", "mock-2", "tapOn", "Login", "--target", nodeTarget); !strings.Contains(r.stdout, "✓ tapOn") {
+		t.Errorf("one-shot through %s: %s%s", nodeTarget, r.stdout, r.stderr)
+	}
+	e.ok("release", "--target", nodeTarget, "--device", "mock-2")
+	// A node the engine's mesh does not hold: refused, never an empty list.
+	if r := e.run(nil, "", "devices", "--target", "t/nowhere"); r.code != 4 || !strings.Contains(r.stderr, "no hub named nowhere in the mesh") {
+		t.Errorf("devices --target t/nowhere: exit %d %s%s", r.code, r.stdout, r.stderr)
+	}
 	// The local daemon was never started.
 	if r := e.run(nil, "", "daemon", "status"); r.code != 3 {
 		t.Errorf("a local daemon runs: exit %d", r.code)
