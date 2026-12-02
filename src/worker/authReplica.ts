@@ -168,6 +168,24 @@ export class AuthReplica {
     return row == null ? undefined : (JSON.parse(row.value) as Row)
   }
 
+  /** An account's current role and state, as the master last sent it; none when unknown. */
+  account(
+    id: number,
+  ): { role: string; disabled: boolean; removed: boolean } | undefined {
+    const row = this.db
+      .prepare('SELECT role,disabled,removed_at FROM auth_accounts WHERE id=?')
+      .get(id) as
+      | { role: string; disabled: number; removed_at: number | null }
+      | undefined
+    return row == null
+      ? undefined
+      : {
+          role: row.role,
+          disabled: Number(row.disabled) !== 0,
+          removed: row.removed_at != null,
+        }
+  }
+
   /** The cluster's offline grace, in hours: the replicated `cluster` setting, else its default. */
   graceHours(): number {
     const hours = this.setting('cluster')?.offlineGraceHours

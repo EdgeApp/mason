@@ -29,6 +29,7 @@ import { MASTER_SESSION_COOKIE } from './auth.js'
 import { cliLoginRoutes } from './cliLogin.js'
 import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
 import { testDevicesRoutes } from '../node/testDevices.js'
+import { deviceTicketRoutes } from './deviceTickets.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -85,6 +86,8 @@ export function masterApp(context: MasterWebContext): express.Express {
       authenticate: authenticate(master),
     }),
   )
+  // Device tickets for worker pages, outside the engine's API above.
+  app.use(deviceTicketRoutes(master))
   // The pages' reads, which the host answers the same from its cache.
   app.use(readApi(masterReader(master, context)))
   app.use(adminApi(master))
