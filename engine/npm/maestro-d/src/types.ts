@@ -489,6 +489,22 @@ export interface HubStatus {
   cloud?: CloudStatus[]
   /** How far ahead this hub's reservations may start, in seconds (--reservation-lead). */
   reservationLeadSec?: number
+  /** Mason's engine: its cluster mesh's credentials. */
+  cluster?: HubCluster
+}
+
+/** A Mason engine's cluster mesh (`GET /v1/hub`'s `cluster`). */
+export interface HubCluster {
+  /** The bound mesh listener ("" before the first push). */
+  listen: string
+  /** sha256:<hex> of the cluster CA. */
+  caFingerprint?: string
+  /** This node's mesh certificate: its serial (lowercase hex) and end. */
+  certificate?: { serial: string; notAfter: string }
+  /** The revoked serials. */
+  revoked: string[]
+  /** Why the cluster does not run (a mesh listener it could not bind, an expired certificate). */
+  error?: string
 }
 
 /** One peer of a hub. */
@@ -506,6 +522,10 @@ export interface HubPeer {
   error?: string
   /** The cloud providers a linked peer launches devices on. */
   cloud?: string[]
+  /** A cluster peer's transport, its Mason version and its certificate's end on the live link. */
+  via?: string
+  version?: string
+  certificateNotAfter?: string
 }
 
 /** The lease state a hub's device listings carry. */

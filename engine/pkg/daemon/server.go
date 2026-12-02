@@ -104,6 +104,15 @@ type Config struct {
 	// computer, except the computer device, with remote callers
 	// (mason-engine serve --share-local).
 	ShareLocal bool
+	// MeshForwarding has the daemon give its Mesh, which must be a
+	// ForwardingMesh, the handler of the mesh kind: the requests cluster
+	// peers forward are served there, each with the caller its frame names
+	// (Mason's engine).
+	MeshForwarding bool
+	// HubCluster, when set, serves PUT /v1/hub/cluster on the unix socket
+	// only (Mason's engine: masond pushes the cluster mesh's credentials
+	// and peers there). Every other listener answers it FORBIDDEN.
+	HubCluster http.Handler
 }
 
 // WebListener is a bound hub dashboard, served when the mesh is ready.
@@ -204,6 +213,11 @@ func (s *Server) Registry() *Registry { return s.registry }
 
 // Handler returns the HTTP handler (for tests and the unix socket).
 func (s *Server) Handler() http.Handler { return s.listenerHandler(listenUnix) }
+
+// MeshHandler is what the requests cluster peers forward reach behind the
+// mesh's forwarded router: the daemon's routes, each request's caller made
+// from the principal its frame named.
+func (s *Server) MeshHandler() http.Handler { return stripPrincipal(s.routes(listenMesh)) }
 
 // TCPHandler returns the handler the TCP listener serves: bearer-token
 // checked, and with remote callers told apart from local ones.
@@ -343,6 +357,14 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	s.listeners = append(s.listeners, unixLn)
 	s.servers = append(s.servers, &http.Server{Handler: s.listenerHandler(listenUnix)})
+	if s.cfg.MeshForwarding {
+		fm, ok := s.cfg.Mesh.(ForwardingMesh)
+		if !ok {
+			_ = unixLn.Close()
+			return Errorf(CodeUsage, "mesh forwarding needs a mesh that serves forwarded requests")
+		}
+		fm.ForwardedHandler(s.MeshHandler())
+	}
 	if s.cfg.FrontSocket != "" {
 		frontLn, err := listenUnixSocket(s.cfg.FrontSocket, true)
 		if err != nil {
@@ -647,6 +669,15 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 	mux.HandleFunc("DELETE /v1/devices/{id}/apps/{appId}", leased(s.handleUninstallApp))
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts", leased(s.handleListArtifacts))
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts/{path...}", leased(s.handleGetArtifact))
+	if kind == listenUnix {
+		if s.cfg.HubCluster != nil {
+			mux.Handle("PUT /v1/hub/cluster", s.cfg.HubCluster)
+		}
+	} else {
+		mux.HandleFunc("/v1/hub/cluster", func(w http.ResponseWriter, r *http.Request) {
+			writeErrorStatus(w, http.StatusForbidden, Forbidden("%s", HubClusterAdminOnly))
+		})
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, Errorf(CodeUsage, "%s", NoRouteMessage(r.Method, r.URL.Path)))
 	})
@@ -693,6 +724,8 @@ func (s *Server) middleware(next http.Handler, kind listenerKind) http.Handler {
 			// frontAuth runs first on the front socket; never local here.
 			writeErrorStatus(w, http.StatusUnauthorized, Errorf(CodeUsage, "missing %s", HeaderPrincipal))
 			return
+		case kind == listenMesh:
+			r = meshCaller(r, clientOutputs)
 		case clientOutputs:
 			r = r.WithContext(withCaller(r.Context(), Caller{ClientOutputs: true}))
 		}
