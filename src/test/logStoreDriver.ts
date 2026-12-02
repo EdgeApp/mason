@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
+import {
+  appendFileSync,
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,6 +30,10 @@ import type {
   DeviceCommandRecord,
   SshSessionRecord,
 } from '../shared/api/logs.js'
+import { LogFollower } from '../node/followLog.js'
+import { trimToTail } from '../node/localTail.js'
+import { signPrincipal } from '../node/principal.js'
+import type { Permission, Role } from '../shared/permissions.js'
 import {
   FakeLocalLogStore,
   fakeLogHost,
@@ -61,7 +73,21 @@ switch  switches a fake local store to OpenSearch, or back, through
         [--tail-mb <n>] (4)  [--page-size <n>] (1000)
 bound   the master queue's bound: fills a fake outbox to it, then shows
         what is dropped, refused and held, and that a drain accepts again
-        [--db <logs.sqlite>]  [--queue-mb <n>] (1)`
+        [--db <logs.sqlite>]  [--queue-mb <n>] (1)
+
+The short local tail (no connection):
+follow  follows a log the engine rotates with LogFollower until SIGTERM,
+        SIGINT or --for-ms, writing each line to --out; prints each read
+        that went past a rotation or missed a file, then the gaps
+        --file <daemon.log>  --out <file>  [--interval-ms <n>] (1000)
+        [--positions <file>] (<file>:<offset> per line)  [--for-ms <n>]
+tail    trims a service log to its last --tail-mb MiB, as LocalTail does,
+        when it is over twice that
+        --file <role.log>  --tail-mb <n>
+principal  writes an X-Mason-Principal header line for an engine's front
+        socket to --out (mode 0600), signed for 60 s; prints only the path
+        --key-file <32-byte key>  --node <name>  --role <role>
+        --perms <p,p,…>  --out <file>  [--sub <subject>] (key:e2e)`
 
 const DAY_MS = 86_400_000
 
@@ -812,6 +838,115 @@ async function bound(
   }
 }
 
+/** `follow`: LogFollower over a rotating log, until stopped. */
+async function follow(
+  options: Options,
+  out: (line: string) => void,
+): Promise<number> {
+  const file = required(options, 'file')
+  const output = required(options, 'out')
+  const positions = text(options, 'positions')
+  const interval = Math.max(1, count(options, 'interval-ms', 1000))
+  const forMs =
+    text(options, 'for-ms') == null ? undefined : count(options, 'for-ms', 0)
+  writeFileSync(output, '')
+  if (positions != null) writeFileSync(positions, '')
+  const follower = new LogFollower(file)
+  let stop = false
+  let wake: (() => void) | undefined
+  const halt = (): void => {
+    stop = true
+    wake?.()
+  }
+  process.once('SIGTERM', halt)
+  process.once('SIGINT', halt)
+  const end = forMs == null ? undefined : Date.now() + forMs
+  let reads = 0
+  let lines = 0
+  let most = 0
+  let gaps = 0
+  try {
+    for (;;) {
+      const last = stop || (end != null && Date.now() >= end)
+      const read = follower.read()
+      reads++
+      lines += read.lines.length
+      most = Math.max(most, read.rotations)
+      gaps = read.state.gaps
+      if (read.lines.length > 0) {
+        appendFileSync(output, read.lines.map((l) => l.text + '\n').join(''))
+        if (positions != null)
+          appendFileSync(
+            positions,
+            read.lines.map((l) => `${l.file}:${l.offset}\n`).join(''),
+          )
+      }
+      if (read.rotations > 0 || read.missedFiles > 0)
+        out(
+          `read ${reads}: ${read.lines.length} lines, ${read.rotations} rotations, ${read.missedFiles} missed`,
+        )
+      if (read.missedFiles > 0)
+        out(
+          `daemon.log rotated ${read.missedFiles} more times than the follower could read; those files' lines were not read`,
+        )
+      if (last) break
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, interval)
+        wake = (): void => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+    }
+  } finally {
+    process.off('SIGTERM', halt)
+    process.off('SIGINT', halt)
+    follower.close()
+  }
+  out(`reads: ${reads}, lines: ${lines}, most rotations in one read: ${most}`)
+  out(`gaps: ${gaps}`)
+  return 0
+}
+
+/** `tail`: the service-log trim, once. */
+function tail(options: Options, out: (line: string) => void): number {
+  const file = required(options, 'file')
+  const tailMb = count(options, 'tail-mb', 0)
+  if (tailMb < 1) throw new UsageError('--tail-mb must be 1 or more')
+  const before = statSync(file).size
+  const trimmed = trimToTail(file, tailMb * 1024 * 1024)
+  const after = statSync(file).size
+  out(
+    trimmed
+      ? `trimmed ${file}: ${before} -> ${after} bytes`
+      : `left ${file}: ${before} bytes, not over ${2 * tailMb} MiB`,
+  )
+  return 0
+}
+
+/** `principal`: a signed front-socket header, in a 0600 file. */
+function principal(options: Options, out: (line: string) => void): number {
+  const key = readFileSync(required(options, 'key-file'))
+  if (key.length !== 32)
+    throw new UsageError('--key-file must hold the 32-byte principal key')
+  const output = required(options, 'out')
+  const now = Math.floor(Date.now() / 1000)
+  const header = signPrincipal(key, {
+    sub: text(options, 'sub') ?? 'key:e2e',
+    role: required(options, 'role') as Role,
+    perms: required(options, 'perms')
+      .split(',')
+      .filter((perm) => perm !== '') as Permission[],
+    node: required(options, 'node'),
+    iat: now,
+    exp: now + 60,
+  })
+  writeFileSync(output, `X-Mason-Principal: ${header}\n`, { mode: 0o600 })
+  chmodSync(output, 0o600)
+  out(output)
+  return 0
+}
+
 /** Runs the driver; returns the exit code. */
 export async function runDriver(
   argv: string[],
@@ -826,6 +961,9 @@ export async function runDriver(
     if (command === 'seed-local') return await seedLocal(options, out)
     if (command === 'switch') return await switchStore(options, out)
     if (command === 'bound') return await bound(options, out)
+    if (command === 'follow') return await follow(options, out)
+    if (command === 'tail') return tail(options, out)
+    if (command === 'principal') return principal(options, out)
     throw new UsageError(`Unknown subcommand ${command}`)
   } catch (error) {
     if (error instanceof UsageError) {

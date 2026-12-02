@@ -120,8 +120,8 @@ export function fakeEngineRequests(home: string): FakeEngineRequest[] {
     .map((line) => JSON.parse(line) as FakeEngineRequest)
 }
 
-/** The header's payload when it verifies with `key` for `node`, else why not. */
-function verify(
+/** The header's payload when it verifies with `key` for `node`, else why not: the front socket's check. */
+export function verify(
   key: Buffer | undefined,
   node: string | undefined,
   header: string | undefined,
@@ -315,6 +315,50 @@ function clusterPush(
   })
 }
 
+/** One `PUT /v1/logs/limit` the fake engine's admin socket got. */
+export interface FakeLogLimit {
+  /** The engine's `--name` when it got it. */
+  engine: string
+  /** The engine process that got it. */
+  pid: number
+  body: Record<string, unknown>
+}
+
+/** The log limits a fake engine was sent, in a home. */
+export function fakeEngineLogLimits(home: string): FakeLogLimit[] {
+  const file = path.join(home, 'fake-engine-log-limits.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as FakeLogLimit)
+}
+
+/** The admin socket's `PUT /v1/logs/limit`: recorded, then 204. */
+function logLimit(
+  home: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  const chunks: Buffer[] = []
+  req.on('data', (chunk: Buffer) => chunks.push(chunk))
+  req.on('end', () => {
+    const limit: FakeLogLimit = {
+      engine: flag(process.argv.slice(2), '--name') ?? '',
+      pid: process.pid,
+      body: JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<
+        string,
+        unknown
+      >,
+    }
+    appendFileSync(
+      path.join(home, 'fake-engine-log-limits.jsonl'),
+      JSON.stringify(limit) + '\n',
+    )
+    res.writeHead(204).end()
+  })
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')
@@ -411,6 +455,10 @@ async function serve(argv: string[]): Promise<void> {
     await listen(admin, (req, res) => {
       if (req.method === 'PUT' && req.url === '/v1/hub/cluster') {
         clusterPush(home, req, res)
+        return
+      }
+      if (req.method === 'PUT' && req.url === '/v1/logs/limit') {
+        logLimit(home, req, res)
         return
       }
       // The admin listing a rename's preview reads: its devices, as the
