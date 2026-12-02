@@ -27,10 +27,11 @@ const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [
    mason machine spend [--by key|project] [--month YYYY-MM] [--json]
    mason machine address claim <id> [<name>] [--json]
    mason machine address release <id>
+   mason machine snapshot <id> [--name <name>] [--ttl <duration>] [--live | --stop] [--no-wait] [--json]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id>"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id> | snapshot <id> [--live | --stop]"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -65,6 +66,16 @@ MASON_ADDRESS_IP. address claim assigns a free pair (the one named, else
 the first in the machine's region) to a live machine, and address release
 takes it off; destroying a machine releases its pair. list shows each
 machine's capability flags and pair, and show its pair.
+snapshot takes a snapshot of a machine whose provider takes them and
+prints its id, then each state until it is available (exit 0) or failed
+(exit 1). --live (the default) snapshots the running machine; --stop holds
+it, powers it off, snapshots it and powers it on, and waits until the
+machine is back in the state it was in (machine <state>; exit 1 if it did
+not come back). --name is unique among snapshots being taken or
+available (the default is <id>-<UTC minute>); --ttl (2h, 7d; whole hours,
+rounded up, at most 720) is how long the snapshot lives after its last
+use. mason snapshot lists, shows and deletes snapshots.
+`+snapshotArg+`
 Over HTTPS only (--target, else MASON_TARGET, else the builds default): a
 control socket is refused.`, func(c *cli.Context, argv []string) error {
 		return machine(envOf(c, version), argv)
@@ -220,6 +231,14 @@ func machine(env Env, argv []string) error {
 			if len(a.positional) == 1 {
 				return machineAddressRelease(env, a)
 			}
+		}
+	case "snapshot":
+		a, err := parseArgs(rest, valued("--name", "--ttl"), []string{"--live", "--stop", "--no-wait", "--json"})
+		if err != nil {
+			return err
+		}
+		if len(a.positional) == 1 {
+			return machineSnapshot(env, a)
 		}
 	}
 	return machineUsageError()

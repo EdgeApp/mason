@@ -415,6 +415,35 @@ describe('The SSH relay', function () {
     stays.end()
   })
 
+  it('ends a held machine’s sessions and refuses new ones until it is resumed; other machines’ sessions stay', async () => {
+    const r = rig()
+    const lease = r.key('manager', ['testMachines.lease'])
+    const id = await r.machine(lease.actor)
+    const second = await r.machine(lease.actor)
+    const client = await r.client(id, await r.cert(lease.actor, id))
+    const kept = await r.client(second, await r.cert(lease.actor, second))
+    assert.equal((await run(client, 'echo up')).stdout, 'up\n')
+    const closed = once(client, 'close')
+    r.machines.hold(id, 'restoring')
+    await closed
+    assert.equal(
+      await refused(r.client(id, await r.cert(lease.actor, id))),
+      'client-authentication',
+    )
+    assert.equal((await run(kept, 'echo other')).stdout, 'other\n')
+    assert.equal(
+      await r.machines.resume(id, 'ready', { waitSsh: true }),
+      'resumed',
+    )
+    const back = await r.client(id, await r.cert(lease.actor, id))
+    assert.equal((await run(back, 'echo back')).stdout, 'back\n')
+    back.end()
+    kept.end()
+    // A stopped relay no longer listens for holds.
+    r.relay.stop()
+    assert.equal(r.machines.listenerCount('held'), 0)
+  })
+
   it('forwards to a port on a machine for the mesh, and refuses a destroyed machine', async () => {
     const r = rig()
     const lease = r.key('manager', ['testMachines.lease'])

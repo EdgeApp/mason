@@ -836,3 +836,171 @@ func TestE2E_MasonMachineAgent(t *testing.T) {
 		t.Errorf("stderr %q", stderr.String())
 	}
 }
+
+// snapshotStandIn is a master's snapshot routes for the built binary: each
+// method and request URI answers its exchanges from cmds/testdata in
+// order, the last one from then on; once dropAfter requests have been
+// answered, every connection is dropped, as a master that went away.
+type snapshotStandIn struct {
+	*httptest.Server
+	pin       string
+	mu        sync.Mutex
+	answers   map[string][]json.RawMessage
+	statuses  map[string][]int
+	served    int
+	dropAfter int
+}
+
+func newSnapshotStandIn(t *testing.T, apiKey string) *snapshotStandIn {
+	t.Helper()
+	s := &snapshotStandIn{answers: map[string][]json.RawMessage{}, statuses: map[string][]int{}}
+	s.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		s.mu.Lock()
+		s.served++
+		drop := s.dropAfter > 0 && s.served > s.dropAfter
+		key := req.Method + " " + req.URL.RequestURI()
+		answers, statuses := s.answers[key], s.statuses[key]
+		if len(answers) > 1 {
+			s.answers[key], s.statuses[key] = answers[1:], statuses[1:]
+		}
+		s.mu.Unlock()
+		if drop {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		if req.Header.Get("Authorization") != "Bearer "+apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if len(answers) == 0 {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintf(w, `{"error":"No route %s"}`, req.URL.RequestURI())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statuses[0])
+		_, _ = w.Write(answers[0])
+	}))
+	t.Cleanup(s.Close)
+	sum := sha256.Sum256(s.Certificate().RawSubjectPublicKeyInfo)
+	s.pin = "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
+	return s
+}
+
+// answer queues exchanges from a contract file by name, in order.
+func (s *snapshotStandIn) answer(t *testing.T, file string, names ...string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("cmds", "testdata", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded map[string]json.RawMessage
+	if err := json.Unmarshal(data, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.answers, s.statuses, s.served, s.dropAfter = map[string][]json.RawMessage{}, map[string][]int{}, 0, 0
+	for _, name := range names {
+		var e struct {
+			Method string          `json:"method"`
+			Path   string          `json:"path"`
+			Status int             `json:"status"`
+			Answer json.RawMessage `json:"answer"`
+		}
+		if err := json.Unmarshal(recorded[name], &e); err != nil || e.Path == "" {
+			t.Fatalf("%s %s: %v", file, name, err)
+		}
+		key := e.Method + " " + e.Path
+		s.answers[key] = append(s.answers[key], e.Answer)
+		s.statuses[key] = append(s.statuses[key], e.Status)
+	}
+}
+
+// TestE2E_MasonSnapshot runs the built mason machine snapshot and mason
+// snapshot list, show and delete against a stand-in master answering the
+// recorded exchanges: the waits, the exit statuses, --json and the lost
+// master's sentence.
+func TestE2E_MasonSnapshot(t *testing.T) {
+	e := newBinE2E(t)
+	s := newSnapshotStandIn(t, "e2e-key")
+	home := filepath.Join(e.dir, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".mason"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf(`{"version":1,"defaults":{},"targets":{"t":{"url":%q,"pin":%q,"key":"e2e-key","node":"master"}}}`, s.URL, s.pin)
+	if err := os.WriteFile(filepath.Join(home, ".mason", "config.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"HOME=" + home}
+	run := func(args ...string) binResult {
+		t.Helper()
+		return e.run(env, "", append(args, "--target", "t")...)
+	}
+
+	// A live snapshot: its id, then each state until available.
+	s.answer(t, "snapshot.api.json", "take", "available")
+	if r := run("machine", "snapshot", "tm-abcdefghij", "--name", "e1-live", "--ttl", "2d"); r.code != 0 ||
+		r.stdout != "ts-abcdefghij\ncreating\navailable\n" {
+		t.Errorf("live: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	// A stop snapshot waits for the machine to come back.
+	s.answer(t, "snapshot.api.json", "takeStop", "availableStop")
+	s.mu.Lock()
+	ready := `{"id":"tm-abcdefghij","state":"ready"}`
+	s.answers["GET /api/v2/test-machines/tm-abcdefghij"] = []json.RawMessage{json.RawMessage(`{"id":"tm-abcdefghij","state":"snapshotting"}`), json.RawMessage(ready)}
+	s.statuses["GET /api/v2/test-machines/tm-abcdefghij"] = []int{200, 200}
+	s.mu.Unlock()
+	if r := run("machine", "snapshot", "tm-abcdefghij", "--stop"); r.code != 0 ||
+		r.stdout != "ts-bcdefghijk\ncreating\navailable\nmachine ready\n" {
+		t.Errorf("stop: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	// A taken name is the master's sentence, exit 1; --live --stop is exit 2.
+	s.answer(t, "snapshot.api.json", "taken")
+	if r := run("machine", "snapshot", "tm-abcdefghij", "--name", "e1-live"); r.code != 1 ||
+		!strings.Contains(r.stderr, "Snapshot name e1-live is taken by ts-abcdefghij") {
+		t.Errorf("taken: %q exit %d", r.stderr, r.code)
+	}
+	if r := run("machine", "snapshot", "tm-abcdefghij", "--live", "--stop"); r.code != 2 {
+		t.Errorf("--live --stop: exit %d", r.code)
+	}
+	// The master lost while it waits.
+	s.answer(t, "snapshot.api.json", "take", "creating")
+	s.mu.Lock()
+	s.dropAfter = 1
+	s.mu.Unlock()
+	if r := run("machine", "snapshot", "tm-abcdefghij"); r.code != 1 ||
+		!strings.Contains(r.stderr, "Lost the master; the snapshot goes on: mason snapshot show ts-abcdefghij") {
+		t.Errorf("lost: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+
+	// list, show, delete.
+	s.answer(t, "snapshot.api.json", "list", "showByName", "missing", "delete", "deleting", "deleted")
+	if r := run("snapshot", "list"); r.code != 0 || !strings.Contains(r.stdout, "CREATOR") ||
+		!strings.Contains(r.stdout, "e1-live") || !strings.Contains(r.stdout, "key:k1") {
+		t.Errorf("list: %q exit %d", r.stdout, r.code)
+	}
+	if r := run("snapshot", "list", "--all"); r.code != 2 {
+		t.Errorf("list --all: exit %d", r.code)
+	}
+	if r := run("snapshot", "show", "e1-live", "--json"); r.code != 0 || !strings.Contains(r.stdout, `"name":"e1-live"`) ||
+		strings.Contains(r.stdout, "providerId") || strings.Contains(r.stdout, "actionId") {
+		t.Errorf("show: %q exit %d", r.stdout, r.code)
+	}
+	if r := run("snapshot", "show", "e1-failed"); r.code != 1 || !strings.Contains(r.stderr, "No snapshot e1-failed") {
+		t.Errorf("show a failed name: %q exit %d", r.stderr, r.code)
+	}
+	if r := run("snapshot", "delete", "e1-live"); r.code != 0 || r.stdout != "ts-abcdefghij deleted\n" {
+		t.Errorf("delete: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	s.answer(t, "snapshot.api.json", "delete")
+	if r := run("snapshot", "delete", "e1-live", "--no-wait"); r.code != 0 || r.stdout != "ts-abcdefghij deleting\n" {
+		t.Errorf("delete --no-wait: %q exit %d", r.stdout, r.code)
+	}
+	// A control socket is refused.
+	if r := e.run(env, "", "snapshot", "list", "--data", e.dir); r.code != 2 {
+		t.Errorf("--data: exit %d", r.code)
+	}
+}
