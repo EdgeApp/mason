@@ -24,6 +24,13 @@ export const testSnapshotPath = (snapshot: string): string =>
 export const testMachineSnapshotsPath = (machine: string): string =>
   `/api/v2/test-machines/${encodeURIComponent(machine)}/snapshots`
 
+/**
+ * `POST /api/v2/test-machines/:id/restore`: restores the machine in place
+ * from a snapshot of itself (202, the machine `restoring`).
+ */
+export const testMachineRestorePath = (machine: string): string =>
+  `/api/v2/test-machines/${encodeURIComponent(machine)}/restore`
+
 /** A snapshot's state. `failed`, `deleting` and `deleted` hold no name. */
 export type TestSnapshotState =
   | 'creating'
@@ -51,6 +58,15 @@ export interface TestSnapshotRequest {
   ttlHours?: number
   /** `live` when absent. */
   mode?: TestSnapshotMode
+}
+
+/** What `POST /api/v2/test-machines/:id/restore` takes. */
+export interface TestRestoreRequest {
+  /**
+   * A snapshot of this machine, whoever took it: its id, or the name of an
+   * available one.
+   */
+  snapshot: string
 }
 
 /**
