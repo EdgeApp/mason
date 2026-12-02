@@ -23,6 +23,8 @@ type hookLog struct {
 	progress  []string
 	created   []string
 	abandoned []string
+	// minutes are the minutes each abandoned session was reported with.
+	minutes   []*cloudprov.DeviceMinutes
 	createErr error
 	onCreated func(arn string)
 	onState   func(state string)
@@ -49,10 +51,11 @@ func (l *hookLog) hooks(id string) cloudprov.AllocateHooks {
 			}
 			return l.createErr
 		},
-		Abandoned: func(arn string) {
+		Abandoned: func(arn string, m *cloudprov.DeviceMinutes) {
 			l.f.Mark("abandoned")
 			l.mu.Lock()
 			l.abandoned = append(l.abandoned, arn)
+			l.minutes = append(l.minutes, m)
 			l.mu.Unlock()
 		},
 	}
@@ -840,5 +843,76 @@ func TestProviderAppiumVersion(t *testing.T) {
 		if _, err := p.Release(ctx, a); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Options.SessionLimit sets a launch's Expires; 0, or more than Device
+// Farm's limit, keeps SessionLimit.
+func TestProviderSessionLimit(t *testing.T) {
+	_, f, log := newTestProvider(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		limit, want time.Duration
+	}{{5 * time.Minute, 5 * time.Minute}, {0, SessionLimit}, {4 * time.Hour, SessionLimit}} {
+		p, err := NewProvider(ctx, Options{Endpoint: f.URL(), SessionLimit: tc.limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := p.Allocate(ctx, cloudprov.CloudSpec{Platform: "android"}, log.hooks("df-limit"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := a.Expires.Sub(a.Started); got != tc.want {
+			t.Fatalf("SessionLimit %v: expires after %v, want %v", tc.limit, got, tc.want)
+		}
+		if _, err := p.Release(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A session Allocate gives up reaches Abandoned with the minutes it used:
+// Device Farm's, or estimated from its creation when the stop names none.
+func TestProviderAbandonedMinutes(t *testing.T) {
+	p, f, log := newTestProvider(t)
+	// The first candidate stays PENDING_DEVICE and is given up.
+	f.HoldDevice(dftest.ARNPixel8, "PENDING_DEVICE")
+	if _, err := p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "android", OSVersionMin: "13"}, log.hooks("df-1")); err != nil {
+		t.Fatal(err)
+	}
+	log.mu.Lock()
+	if len(log.minutes) != 1 || log.minutes[0] == nil || !log.minutes[0].Estimated {
+		t.Fatalf("minutes of the candidate given up: %+v", log.minutes)
+	}
+	log.mu.Unlock()
+	// A cancelled launch, with the fake's stop naming no minutes.
+	f.OmitStopMinutes(true)
+	f.Hold("PENDING_CONCURRENCY")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	log2 := &hookLog{f: f, onState: func(s string) {
+		if s == "PENDING_CONCURRENCY" {
+			cancel()
+		}
+	}}
+	if _, err := p.Allocate(ctx, cloudprov.CloudSpec{Platform: "ios"}, log2.hooks("df-2")); err == nil {
+		t.Fatal("a cancelled launch allocated")
+	}
+	log2.mu.Lock()
+	defer log2.mu.Unlock()
+	if len(log2.abandoned) != 1 || len(log2.minutes) != 1 || log2.minutes[0] == nil || !log2.minutes[0].Estimated {
+		t.Fatalf("cancelled: abandoned %v minutes %+v", log2.abandoned, log2.minutes)
+	}
+	// A session that had run reports Device Farm's own minutes.
+	f.Hold("")
+	f.OmitStopMinutes(false)
+	log3 := &hookLog{f: f}
+	log3.onCreated = func(arn string) { f.SetSessionState(arn, "RUNNING") }
+	log3.createErr = errors.New("ledger locked")
+	_, _ = p.Allocate(context.Background(), cloudprov.CloudSpec{Platform: "ios"}, log3.hooks("df-3"))
+	log3.mu.Lock()
+	defer log3.mu.Unlock()
+	if len(log3.minutes) != 1 || log3.minutes[0] == nil || log3.minutes[0].Estimated || log3.minutes[0].Total < 1 {
+		t.Fatalf("a session that ran: %+v", log3.minutes)
 	}
 }

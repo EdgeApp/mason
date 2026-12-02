@@ -12,7 +12,9 @@ package masonengine
 // Its mesh runs in cluster mode (cluster.go): masond pushes the cluster's
 // CA, this node's mesh certificate and the peer list to PUT
 // /v1/hub/cluster on the admin socket, and the engine then listens on
-// --mesh-listen for its peers' mutually authenticated links.
+// --mesh-listen for its peers' mutually authenticated links. On the
+// master, masond also pushes Device Farm to PUT /v1/cloud/devicefarm
+// (devicefarm.go).
 
 import (
 	"context"
@@ -203,7 +205,8 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 	if err != nil {
 		return nil, err
 	}
-	// No Device Farm until P9.
+	// Device Farm comes only from the master's push (devicefarm.go), never
+	// from this process's AWS credentials.
 	deps.Providers = nil
 	policy := &hubd.Server{}
 	mesh := hub.New(hub.Config{
@@ -212,7 +215,8 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 		Logf: func(format string, args ...any) { logger.Info(format, args...) },
 	})
 	mesh.RegisterTransport(hub.ViaDirect, hub.Direct{})
-	return daemon.New(daemon.Config{
+	df := newDeviceFarm(mesh)
+	srv := daemon.New(daemon.Config{
 		HubProcess: true,
 		// The hub daemon's name, as maestro-d-hub's: its journal is
 		// <home>/hub/leases.json.
@@ -233,7 +237,11 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 		ShareLocal:      o.ShareLocal,
 		MeshForwarding:  true,
 		HubCluster:      ClusterHandler(mesh, o.Name),
-	}, deps), nil
+		CloudAdmin:      df,
+		CloudWording:    &daemon.CloudWording{Unconfigured: DeviceFarmUnconfigured},
+	}, deps)
+	df.srv = srv
+	return srv, nil
 }
 
 // readKey reads the principal key file: exactly KeySize bytes.

@@ -616,3 +616,41 @@ func TestScreenshotIsPNG(t *testing.T) {
 		t.Fatal("screenshot is not a PNG")
 	}
 }
+
+// RequireAccessKey refuses every other key id as AWS refuses an unknown
+// one; AccessKeys lists the key ids seen, and SetLog sees each operation.
+func TestFake_RequireAccessKey(t *testing.T) {
+	f := New(t)
+	var logged []Request
+	f.SetLog(func(r Request) { logged = append(logged, r) })
+	signed := func(key string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPost, f.URL()+"/", strings.NewReader(`{}`))
+		req.Header.Set("X-Amz-Target", Target+"GetAccountSettings")
+		if key != "" {
+			req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+key+"/20261202/us-west-2/devicefarm/aws4_request, SignedHeaders=host, Signature=00")
+		}
+		return do(t, req)
+	}
+	if code, _ := signed("AKIDOTHER"); code != 200 {
+		t.Fatalf("no key required: %d", code)
+	}
+	f.RequireAccessKey("AKIDEXAMPLEP9TEST001")
+	code, out := signed("AKIDOTHER")
+	wantCode(t, code, out, "UnrecognizedClientException")
+	if code, _ := signed(""); code != 400 {
+		t.Fatalf("an unsigned request: %d", code)
+	}
+	if code, out := signed("AKIDEXAMPLEP9TEST001"); code != 200 || out["accountSettings"] == nil {
+		t.Fatalf("the required key: %d %v", code, out)
+	}
+	if keys := f.AccessKeys(); strings.Join(keys, ",") != "AKIDOTHER,AKIDEXAMPLEP9TEST001" {
+		t.Fatalf("keys %v", keys)
+	}
+	if len(logged) != 4 || logged[0].KeyID != "AKIDOTHER" || logged[2].KeyID != "" || logged[0].Op != "GetAccountSettings" {
+		t.Fatalf("logged %+v", logged)
+	}
+	f.RequireAccessKey("")
+	if code, _ := signed("AKIDOTHER"); code != 200 {
+		t.Fatalf("after clearing: %d", code)
+	}
+}

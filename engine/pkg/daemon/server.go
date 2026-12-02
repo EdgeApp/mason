@@ -113,6 +113,14 @@ type Config struct {
 	// only (Mason's engine: masond pushes the cluster mesh's credentials
 	// and peers there). Every other listener answers it FORBIDDEN.
 	HubCluster http.Handler
+	// CloudAdmin, when set, serves /v1/cloud/… on the unix socket only
+	// (Mason's engine: masond pushes the master's Device Farm credentials,
+	// limits and budget there). Every other listener answers /v1/cloud and
+	// /v1/cloud/… FORBIDDEN.
+	CloudAdmin http.Handler
+	// CloudWording, when set, words the daemon's cloud answers for its
+	// embedder (Mason's engine); nil keeps maestro-d's.
+	CloudWording *CloudWording
 }
 
 // WebListener is a bound hub dashboard, served when the mesh is ready.
@@ -126,8 +134,9 @@ type WebListener interface {
 type Server struct {
 	cfg  Config
 	deps Deps
-	// cloud holds the cloud providers constructed so far (cloud.go), and
-	// remotes the cloud devices this daemon holds (remote.go).
+	// cloud holds the cloud providers, the limits and the budget gate
+	// (cloud.go), and remotes the cloud devices this daemon holds
+	// (remote.go).
 	cloud    providerSet
 	remoteMu sync.Mutex
 	remotes  map[string]*remoteDevice
@@ -188,6 +197,10 @@ func New(cfg Config, deps Deps) *Server {
 		attaching:      map[string]chan struct{}{},
 		done:           make(chan struct{}),
 	}
+	// The providers start as Deps.Providers (the same map, which tests
+	// change in place) and the cap as --cloud-max-devices; SetCloud
+	// replaces both. Nothing writes s.cfg after New.
+	s.cloud.factories, s.cloud.maxDevices, s.cloud.budget = deps.Providers, cfg.CloudMaxDevices, CloudBudget{Open: true}
 	s.registry.runDir = cfg.RunDir()
 	s.registry.deps = deps
 	if deps.BootDevice != nil {
@@ -673,10 +686,18 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 		if s.cfg.HubCluster != nil {
 			mux.Handle("PUT /v1/hub/cluster", s.cfg.HubCluster)
 		}
+		if s.cfg.CloudAdmin != nil {
+			mux.Handle("/v1/cloud/", s.cfg.CloudAdmin)
+		}
 	} else {
 		mux.HandleFunc("/v1/hub/cluster", func(w http.ResponseWriter, r *http.Request) {
 			writeErrorStatus(w, http.StatusForbidden, Forbidden("%s", HubClusterAdminOnly))
 		})
+		cloudAdminOnly := func(w http.ResponseWriter, r *http.Request) {
+			writeErrorStatus(w, http.StatusForbidden, Forbidden("%s", CloudAdminOnly))
+		}
+		mux.HandleFunc("/v1/cloud", cloudAdminOnly)
+		mux.HandleFunc("/v1/cloud/", cloudAdminOnly)
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, Errorf(CodeUsage, "%s", NoRouteMessage(r.Method, r.URL.Path)))

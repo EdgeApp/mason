@@ -72,8 +72,11 @@ type AllocateHooks struct {
 	// status poll. An error makes Allocate stop that session and fail.
 	Created func(ref string) error
 	// Abandoned is called after Allocate stops a session it created: a
-	// candidate given up, a failure or a cancellation.
-	Abandoned func(ref string)
+	// candidate given up, a failure or a cancellation. minutes is the
+	// device time the stopped session used (the provider bills it as it
+	// bills a leased one), estimated when the provider has not settled it;
+	// nil when it is not known.
+	Abandoned func(ref string, minutes *DeviceMinutes)
 }
 
 // CloudSpec is what a launch asks for, from `device create` or a cloud lease.

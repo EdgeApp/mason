@@ -365,3 +365,85 @@ func TestCloudLease_ModelMaximumBeforeTheLaunch(t *testing.T) {
 		t.Fatalf("within it: %v", err)
 	}
 }
+
+// The limits Mason's master pushes (SetCloud): the cap names its setting,
+// the idle release is the default and the longest a lease asks, and the
+// session limit caps the window. The budget gate refuses a launch before
+// the provider is called, and leaves held devices alone.
+func TestCloudLease_PushedLimitsAndBudget(t *testing.T) {
+	h := newCloudHub(t, daemon.Config{})
+	ctx := context.Background()
+	mk := func() (cloudprov.RemoteProvider, error) { return h.f, nil }
+	h.s.SetCloud(daemon.CloudConfig{Providers: map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": mk},
+		MaxDevices: 1, IdleRelease: 120 * time.Second, SessionLimit: 5 * time.Minute,
+		CapSetting: "cloud.deviceFarm.limits.df.maxDevices", Budget: daemon.CloudBudget{Open: true}})
+	events, _, unsub := h.s.Events().Subscribe("", 0)
+	defer unsub()
+	// The window is at most the session.
+	if _, err := h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), TTLSec: 600}); codeOf(t, err) != daemon.CodeUsage {
+		t.Fatalf("a window over the session: %v", err)
+	}
+	res, err := h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), TTLSec: 300, Cloud: &cloudprov.CloudSpec{IdleReleaseSec: 600}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Lease.MaxSec != 300 {
+		t.Fatalf("max %d", res.Lease.MaxSec)
+	}
+	d, _ := h.s.Registry().Lookup(res.Lease.Device)
+	if d.IdleReleaseSec != 120 {
+		t.Fatalf("idle release %d, want the pushed 120", d.IdleReleaseSec)
+	}
+	// device.created names the session and the lease holder.
+	var created *daemon.Event
+	for created == nil {
+		select {
+		case ev := <-events:
+			if ev.Type == "device.created" {
+				created = &ev
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no device.created")
+		}
+	}
+	if c := created.Cloud; c == nil || c.Holder != res.Lease.Holder || c.Holder == "" || c.Ref != d.ProviderRef || c.Model != "Google Pixel 8" {
+		t.Fatalf("device.created cloud %+v (holder %q)", created.Cloud, res.Lease.Holder)
+	}
+	// The cap's BUSY names the pushed setting.
+	_, err = h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), TTLSec: 60})
+	var de *daemon.Error
+	if !errors.As(err, &de) || de.Code != daemon.CodeBusy || !strings.Contains(de.Message, "its limit (cloud.deviceFarm.limits.df.maxDevices 1)") ||
+		de.Details["limit"] != float64(1) {
+		t.Fatalf("over the cap: %+v", err)
+	}
+	// A closed budget refuses before the provider, and the held device stays.
+	h.s.SetCloudBudget(daemon.CloudBudget{Reason: "The monthly cloud budget of $200 is spent"})
+	h.f.Mu.Lock()
+	calls := len(h.f.Calls)
+	h.f.Mu.Unlock()
+	_, err = h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), TTLSec: 60})
+	if !errors.As(err, &de) || de.Code != daemon.CodeBusy || de.Message != "The monthly cloud budget of $200 is spent" || de.Details["budget"] != "spent" {
+		t.Fatalf("budget: %+v", err)
+	}
+	h.f.Mu.Lock()
+	if len(h.f.Calls) != calls {
+		t.Fatalf("the provider was called: %v", h.f.Calls[calls:])
+	}
+	h.f.Mu.Unlock()
+	if _, ok := h.s.Registry().Lookup(res.Lease.Device); !ok {
+		t.Fatal("the budget released a held device")
+	}
+	// The budget opens: the next lease goes through once the cap allows.
+	h.s.SetCloudBudget(daemon.CloudBudget{Open: true})
+	if _, err := h.remote.ReleaseLease(ctx, res.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	if res2, err := h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), TTLSec: 60}); err != nil {
+		t.Fatalf("after the budget opened: %v", err)
+	} else {
+		_, _ = h.remote.ReleaseLease(ctx, res2.Lease.ID)
+	}
+	if got := h.s.leaseMaxInfo(daemon.DeviceInfo{ID: "df-00000001", Provider: "devicefarm"}); got != 5*time.Minute {
+		t.Fatalf("leaseMaxInfo %v", got)
+	}
+}

@@ -28,6 +28,9 @@ const (
 	frameCancel = "cancel"
 	// frameCredit acknowledges N bytes of a streamed body read (flow.go).
 	frameCredit = "credit"
+	// frameCloud carries the sender's new cloud provider list (SetCloud);
+	// a peer that predates it ignores it.
+	frameCloud = "cloud"
 )
 
 // maxInlineBody is the largest body a req or res frame carries inline
@@ -86,7 +89,8 @@ type Frame struct {
 
 	// hello and peers: the sender's linked peers.
 	Peers []PeerRef `json:"peers,omitempty"`
-	// hello: the cloud providers the sender launches devices on.
+	// hello and cloud: the cloud providers the sender launches devices
+	// on (a cloud frame without one clears the list).
 	Cloud []string `json:"cloud,omitempty"`
 }
 
