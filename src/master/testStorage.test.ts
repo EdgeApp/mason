@@ -12,6 +12,7 @@ import { ProviderError } from './cloud/digitalocean.js'
 import { SpaceClient, SpaceError } from './cloud/spaces.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
+import { People } from './people.js'
 import { Forbidden, localOperator, type Actor, type Role } from './roles.js'
 import { Settings } from './settings.js'
 import {
@@ -46,8 +47,13 @@ describe('Test storage', function () {
   let events: TestStorageEvent[]
   let waits: number
   let logs: string[]
-  /** While set, a check object's write waits for it. */
+  /** While set, a request `holdWhen` matches (a check object's write by default) waits for it. */
   let hold: Promise<void> | undefined
+  let holdWhen: (url: string, init?: RequestInit) => boolean
+  /** Set once a held request is waiting. */
+  let holding: boolean
+  /** What the cloud budget answers a create. */
+  let budget: string | undefined
   let storage: TestStorage
   let mona: Actor
   let max: Actor
@@ -76,18 +82,24 @@ describe('Test storage', function () {
       fetch: (async (url: string | URL, init?: RequestInit) =>
         await spaces.fetch(url, init)) as typeof fetch,
     },
+    tickMs?: number,
   ): TestStorage =>
     new TestStorage({
+      ...(tickMs == null ? {} : { tickMs }),
       master: database,
       masterId: 'm1',
       setting: () => setting,
       accounts: () => accounts,
       provider: (id) =>
         accounts.some((entry) => entry.id === id) ? cloud : undefined,
+      budgetRefusal: () => budget,
       spaces: {
         endpoint: route.endpoint,
         fetch: (async (url: string | URL, init?: RequestInit) => {
-          if (hold != null && /\/mason-check\//.test(String(url))) await hold
+          if (hold != null && holdWhen(String(url), init)) {
+            holding = true
+            await hold
+          }
           return await route.fetch(url, init)
         }) as typeof fetch,
         wait: async (): Promise<void> => {
@@ -152,6 +164,9 @@ describe('Test storage', function () {
     waits = 0
     logs = []
     hold = undefined
+    holdWhen = (url): boolean => /\/mason-check\//.test(url)
+    holding = false
+    budget = undefined
     storage = make()
     mona = person('Mona', 'manager')
     max = person('Max', 'manager')
@@ -891,6 +906,8 @@ describe('Test storage', function () {
       // The closing write rolled back: still deleting, for the next pass.
       assert.equal(row('unwritten').state, 'deleting')
       assert(!spaces.buckets.has('unwritten'))
+      await storage.pass()
+      assert.equal(row('unwritten').state, 'deleted')
     })
 
     it('TS17 one teardown per name runs at a time, and a missing key and bucket count as done', async () => {
@@ -1055,6 +1072,712 @@ describe('Test storage', function () {
       storage.delete(mona, 'pinned')
       await storage.idle()
       await settings.set(localOperator, 'cloudAccounts', { accounts: [] })
+    })
+  })
+
+  describe('the reaper', () => {
+    const MINUTE = 60_000
+    const HOUR = 60 * MINUTE
+    let release: () => void
+    const held = (
+      when?: (url: string, init?: RequestInit) => boolean,
+    ): void => {
+      if (when != null) holdWhen = when
+      holding = false
+      hold = new Promise((resolve) => {
+        release = (): void => {
+          hold = undefined
+          resolve()
+        }
+      })
+    }
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let tries = 0; !check(); tries++) {
+        if (tries > 1000) throw new Error('timed out')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+    const set = (
+      name: string,
+      fields: Record<string, number | string | null>,
+    ): void => {
+      const columns = Object.keys(fields)
+      database.db
+        .prepare(
+          `UPDATE test_storage SET ${columns.map((column) => `${column}=?`).join(',')} WHERE name=?`,
+        )
+        .run(...Object.values(fields), name)
+    }
+    const reaps = (): Array<{ actor: unknown; target: string; via: string }> =>
+      database.db
+        .prepare(
+          "SELECT actor,target,via FROM audit WHERE action='testStorage.reap' ORDER BY id",
+        )
+        .all()
+        .map(
+          (entry) =>
+            ({ ...entry }) as { actor: unknown; target: string; via: string },
+        )
+    const putBytes = async (
+      created: TestSpaceCreated,
+      sizes: number[],
+    ): Promise<void> => {
+      for (const [index, size] of sizes.entries())
+        await client(created).put(
+          created.name,
+          `o${size}-${index}`,
+          Buffer.alloc(size, 1),
+        )
+    }
+    const setupKeys = (prefix: string): string[] =>
+      cloud.spacesCalls.filter((call) => call.startsWith(prefix))
+
+    it('TS21 tears down a Space whose TTL has passed, as the reaper, and leaves one that has not', async () => {
+      await create(mona, { name: 'old', ttlHours: 1 })
+      await create(mona, { name: 'young', ttlHours: 1 })
+      set('old', { expires_at: clock - 1 })
+      set('young', { expires_at: clock + 1 })
+      events.length = 0
+      await storage.pass()
+      assert.equal(row('old').state, 'deleted')
+      assert.equal(row('old').delete_reason, 'expired')
+      assert.equal(row('old').deleted_at, clock)
+      assert.equal(row('young').state, 'ready')
+      assert(!spaces.buckets.has('old'))
+      assert.deepEqual(keyNames(), ['mason-ts-m1-young'])
+      assert.deepEqual(reaps(), [
+        { actor: null, target: 'old expired', via: 'reaper' },
+      ])
+      assert.deepEqual(audit().slice(-2), [
+        'testStorage.reap old expired',
+        'testStorage.deleted old expired',
+      ])
+      assert.deepEqual(
+        events.map(({ at: _at, ...event }) => event),
+        [
+          {
+            action: 'reap',
+            name: 'old',
+            region: 'sfo3',
+            owner: mona.label,
+            principal: 'reaper',
+            reason: 'expired',
+          },
+          {
+            action: 'delete',
+            name: 'old',
+            region: 'sfo3',
+            owner: mona.label,
+            principal: 'reaper',
+            reason: 'expired',
+          },
+        ],
+      )
+      // A minute on, the young one goes too.
+      clock += 1
+      await storage.pass()
+      assert.equal(row('young').delete_reason, 'expired')
+    })
+
+    it('TS22 tears down the Spaces whose owner is gone, and leaves live owners’ and a creatorless key’s', async () => {
+      const people = new People(database)
+      const gone: string[] = []
+      // An account removed, and one disabled.
+      const ann = person('Ann', 'manager')
+      await create(ann, { name: 'ann-removed' })
+      const dee = person('Dee', 'manager')
+      await create(dee, { name: 'dee-disabled' })
+      // Keys revoked, expired and deleted.
+      const revoked = keyOf(mona, { role: 'manager', name: 'revoked' })
+      await create(revoked, { name: 'key-revoked' })
+      const expiring = keyOf(mona, {
+        role: 'manager',
+        name: 'expiring',
+        expiresAt: clock + 10_000,
+      })
+      await create(expiring, { name: 'key-expired' })
+      const dropped = keyOf(mona, { role: 'manager', name: 'dropped' })
+      await create(dropped, { name: 'key-deleted' })
+      // The keys of a person removed, a person disabled, and a person whose row is gone.
+      const rae = person('Rae', 'manager')
+      const raeKey = keyOf(rae, { role: 'manager', name: 'rae-ci' })
+      await create(raeKey, { name: 'key-of-removed' })
+      const kit = person('Kit', 'manager')
+      const kitKey = keyOf(kit, { role: 'manager', name: 'kit-ci' })
+      await create(kitKey, { name: 'key-of-disabled' })
+      const zed = person('Zed', 'manager')
+      const zedKey = keyOf(zed, { role: 'manager', name: 'zed-ci' })
+      await create(zedKey, { name: 'key-of-missing' })
+      gone.push(
+        'ann-removed',
+        'dee-disabled',
+        'key-revoked',
+        'key-expired',
+        'key-deleted',
+        'key-of-removed',
+        'key-of-disabled',
+        'key-of-missing',
+      )
+      // Live: a person, a key with a live creator, and a key with no creator.
+      await create(mona, { name: 'live-account' })
+      const live = keyOf(mona, { role: 'manager', name: 'live' })
+      await create(live, { name: 'live-key' })
+      const operatorKey = keyOf(localOperator, {
+        role: 'manager',
+        name: 'no-creator',
+      })
+      await create(operatorKey, { name: 'live-creatorless' })
+
+      people.remove(boss, ann.accountId!)
+      await people.update(boss, dee.accountId!, { disabled: true })
+      keys.revoke(mona, revoked.keyId!)
+      clock += 20_000
+      database.db.prepare('DELETE FROM api_keys WHERE id=?').run(dropped.keyId!)
+      people.remove(boss, rae.accountId!)
+      await people.update(boss, kit.accountId!, { disabled: true })
+      // Disabling a person leaves their keys unrevoked.
+      assert.equal(
+        database.db
+          .prepare('SELECT revoked FROM api_keys WHERE id=?')
+          .get(kitKey.keyId!)!.revoked,
+        0,
+      )
+      database.db.exec('PRAGMA foreign_keys=OFF')
+      database.db.prepare('DELETE FROM accounts WHERE id=?').run(zed.accountId!)
+      database.db.exec('PRAGMA foreign_keys=ON')
+
+      await storage.pass()
+      for (const name of gone) {
+        assert.equal(row(name).state, 'deleted', name)
+        assert.equal(row(name).delete_reason, 'ownerGone', name)
+        assert(!spaces.buckets.has(name), name)
+      }
+      for (const name of ['live-account', 'live-key', 'live-creatorless'])
+        assert.equal(row(name).state, 'ready', name)
+      assert.deepEqual(
+        reaps().map((entry) => entry.target),
+        gone.map((name) => `${name} ownerGone`).sort(),
+      )
+      assert.deepEqual(keyNames(), [
+        'mason-ts-m1-live-account',
+        'mason-ts-m1-live-creatorless',
+        'mason-ts-m1-live-key',
+      ])
+    })
+
+    it('TS23 tears down a create a stopped master abandoned after 15 minutes, never a running one, and never a bucket its create did not make', async () => {
+      const insert = (name: string, age: number): void => {
+        database.db
+          .prepare(
+            "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at) VALUES(?,'e2e','sfo3','https://sfo3.digitaloceanspaces.com',?,'Mona','creating',?,?)",
+          )
+          .run(name, mona.label, clock - age, clock + HOUR)
+      }
+      held()
+      const running = create(mona, { name: 'running' })
+      await until(() => holding)
+      clock += 16 * MINUTE
+      insert('stale', 16 * MINUTE)
+      insert('fresh', 14 * MINUTE)
+      // Its create had found the name free and sent the PUT.
+      set('stale', { made: 1 })
+      spaces.buckets.set('stale', new Map([['left', Buffer.from('x')]]))
+      // Its create stopped before it found the name free: the bucket of that
+      // name (the host's builds Space, say) is not Mason's.
+      insert('host-builds', 16 * MINUTE)
+      spaces.buckets.set(
+        'host-builds',
+        new Map([['build.ipa', Buffer.from('ipa')]]),
+      )
+      await storage.pass()
+      assert.equal(row('stale').state, 'deleted')
+      assert.equal(row('stale').delete_reason, 'abandoned')
+      assert(!spaces.buckets.has('stale'))
+      assert.equal(row('host-builds').state, 'deleted')
+      assert.equal(row('host-builds').delete_reason, 'abandoned')
+      assert.equal(
+        spaces.buckets.get('host-builds')!.get('build.ipa')!.toString(),
+        'ipa',
+      )
+      assert(!spaces.calls.includes('DeleteBucket host-builds'))
+      assert.equal(row('fresh').state, 'creating')
+      assert.equal(row('running').state, 'creating')
+      release()
+      await running
+      assert.equal(row('running').state, 'ready')
+      assert.deepEqual(
+        reaps().map((entry) => entry.target),
+        ['host-builds abandoned', 'stale abandoned'],
+      )
+      // The owner's delete of such a row leaves the bucket too.
+      insert('owner-builds', 0)
+      spaces.buckets.set('owner-builds', new Map([['a', Buffer.from('a')]]))
+      storage.delete(mona, 'owner-builds')
+      await storage.idle()
+      assert.equal(row('owner-builds').state, 'deleted')
+      assert(spaces.buckets.get('owner-builds')!.has('a'))
+    })
+
+    it('TS24 an abandoned create’s keys are found by name when the row never recorded them', async () => {
+      await create(mona, { name: 'halted' })
+      set('halted', {
+        state: 'creating',
+        key_id: null,
+        created_at: clock - 16 * MINUTE,
+      })
+      await cloud.createSpacesKey('mason-tss-m1-halted-setup', [
+        { bucket: '', permission: 'fullaccess' },
+      ])
+      assert.deepEqual(keyNames(), [
+        'mason-ts-m1-halted',
+        'mason-tss-m1-halted-setup',
+      ])
+      await storage.pass()
+      assert.deepEqual(keyNames(), [])
+      assert(!spaces.buckets.has('halted'))
+      assert.equal(row('halted').state, 'deleted')
+      assert.equal(row('halted').delete_reason, 'abandoned')
+    })
+
+    it('TS25 retries a failed teardown when due, backing off to an hour, and names it in the notices from the 10th failure', async () => {
+      await create(mona, { name: 'sticky' })
+      spaces.failNext.set('DeleteBucket', 1)
+      storage.delete(mona, 'sticky')
+      await storage.idle()
+      assert.equal(row('sticky').attempts, 1)
+      // Not due yet: skipped.
+      clock += 59_000
+      await storage.pass()
+      assert.equal(row('sticky').state, 'deleting')
+      assert.equal(row('sticky').attempts, 1)
+      const delays: number[] = []
+      while (row('sticky').attempts < 10) {
+        assert.deepEqual(storage.notices(), [])
+        clock = row('sticky').next_attempt_at!
+        spaces.failNext.set('DeleteBucket', 1)
+        await storage.pass()
+        delays.push((row('sticky').next_attempt_at! - clock) / MINUTE)
+      }
+      assert.deepEqual(delays, [2, 4, 8, 16, 32, 60, 60, 60, 60])
+      assert.deepEqual(storage.notices(), [
+        `Test Space sticky could not be deleted: ${row('sticky').error!}`,
+      ])
+      assert.match(storage.notices()[0]!, /DeleteBucket|Deleting Space sticky/)
+      // A success clears it.
+      clock = row('sticky').next_attempt_at!
+      await storage.pass()
+      assert.equal(row('sticky').state, 'deleted')
+      assert.equal(row('sticky').delete_reason, 'deleted')
+      assert.deepEqual(storage.notices(), [])
+      // A failed create rollback, or a master stopped mid-teardown, leaves
+      // next_attempt_at NULL: due at once.
+      await create(mona, { name: 'null-due' })
+      set('null-due', {
+        state: 'deleting',
+        delete_reason: 'failedCreate',
+        next_attempt_at: null,
+        attempts: 0,
+      })
+      await storage.pass()
+      assert.equal(row('null-due').state, 'deleted')
+      assert.equal(row('null-due').delete_reason, 'failedCreate')
+      // A retry is no new reap.
+      assert.deepEqual(reaps(), [])
+    })
+
+    it('TS26 passes never overlap, and a delete of a Space the pass is tearing down starts no second teardown', async () => {
+      await create(mona, { name: 'overlap' })
+      set('overlap', { expires_at: clock })
+      held((url, init) => init?.method === 'DELETE' && url.endsWith('/overlap'))
+      spaces.calls.length = 0
+      const first = storage.pass()
+      assert.equal(storage.pass(), first)
+      await until(() => holding)
+      assert.equal(row('overlap').state, 'deleting')
+      assert.equal(storage.delete(mona, 'overlap').state, 'deleting')
+      assert.equal(storage.pass(), first)
+      release()
+      await first
+      assert.equal(row('overlap').state, 'deleted')
+      assert.equal(row('overlap').delete_reason, 'expired')
+      assert.deepEqual(spaces.calls, [
+        'DeleteKey mason-tsu-m1-e2e-setup',
+        'DeleteKey mason-ts-m1-overlap',
+        'DeleteBucket overlap',
+        'DeleteKey mason-tss-m1-overlap-setup',
+      ])
+      assert.notEqual(storage.pass(), first)
+    })
+
+    it('TS27 start runs a pass at once and on a timer; stop waits for it and leaves no timer; a failed pass logs one line', async () => {
+      await create(mona, { name: 'at-start' })
+      set('at-start', { expires_at: clock })
+      held(
+        (url, init) => init?.method === 'DELETE' && url.endsWith('/at-start'),
+      )
+      storage = make(undefined, 20)
+      storage.start()
+      await until(() => holding)
+      let stopped = false
+      const stopping = storage.stop().then(() => {
+        stopped = true
+      })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(stopped, false)
+      release()
+      await stopping
+      assert.equal(row('at-start').state, 'deleted')
+      assert.equal((storage as unknown as { timer?: unknown }).timer, undefined)
+      // On the timer (a new master, as a stopped one stays stopped): a Space
+      // that expires after the first pass is reaped without a call.
+      storage = make(undefined, 20)
+      storage.start()
+      await storage.pass()
+      await create(mona, { name: 'on-timer' })
+      set('on-timer', { expires_at: clock })
+      await until(() => row('on-timer').state === 'deleted')
+      await storage.stop()
+      // A pass that fails logs one line; the next create still works.
+      storage = make()
+      database.db.exec('ALTER TABLE test_storage RENAME TO test_storage_away')
+      logs.length = 0
+      await storage.pass()
+      database.db.exec('ALTER TABLE test_storage_away RENAME TO test_storage')
+      assert.equal(logs.length, 1)
+      assert.match(logs[0]!, /^Test storage pass failed: no such table/)
+      await create(mona, { name: 'after-failure' })
+      assert.equal(row('after-failure').state, 'ready')
+    })
+
+    it('TS27b stop waits for a running create and refuses a new one, and stops a teardown between pages for the next pass', async () => {
+      held()
+      const running = create(mona, { name: 'mid-create' })
+      await until(() => holding)
+      let stopped = false
+      const stopping = storage.stop().then(() => {
+        stopped = true
+      })
+      await assert.rejects(create(mona, { name: 'too-late' }), {
+        message: 'The master is stopping; make the Space once it is back',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(stopped, false)
+      release()
+      assert.equal((await running).name, 'mid-create')
+      await stopping
+      assert.equal(row('mid-create').state, 'ready')
+      // Stopped stays stopped: the rest of the master's shutdown, and the web
+      // listener that closes after it, still get the refusal, and a delete
+      // leaves its row due for the next master's first pass.
+      await assert.rejects(create(mona, { name: 'after-stop' }), {
+        message: 'The master is stopping; make the Space once it is back',
+      })
+      assert.equal(row('after-stop').state, undefined)
+      const calls = spaces.calls.length
+      assert.equal(storage.delete(mona, 'mid-create').state, 'deleting')
+      await storage.idle()
+      assert.equal(spaces.calls.length, calls)
+      assert.equal(row('mid-create').state, 'deleting')
+      assert.equal(row('mid-create').next_attempt_at, null)
+      storage = make()
+      await storage.pass()
+      assert.equal(row('mid-create').state, 'deleted')
+      assert.equal(row('mid-create').delete_reason, 'deleted')
+      // A Space of five objects, two a page: stopped after its first page.
+      const big = await create(mona, { name: 'big' })
+      await putBytes(big, [1, 2, 3, 4, 5])
+      spaces.pageSize = 2
+      held(
+        (url, init) => init?.method === 'POST' && url.includes('/big?delete'),
+      )
+      storage.delete(mona, 'big')
+      await until(() => holding)
+      const halted = storage.stop()
+      release()
+      await halted
+      storage = make()
+      assert.equal(spaces.buckets.get('big')!.size, 3)
+      assert.equal(row('big').state, 'deleting')
+      assert.equal(row('big').attempts, 0)
+      assert.equal(row('big').error, null)
+      assert(
+        logs.includes(
+          'Test Space big was not emptied before the master stopped; the next pass goes on',
+        ),
+      )
+      await storage.pass()
+      assert.equal(row('big').state, 'deleted')
+      assert(!spaces.buckets.has('big'))
+      spaces.pageSize = 1000
+    })
+
+    it('TS28 measures every ready Space hourly with one setup key per account, and keeps the old figures when a measurement fails', async () => {
+      const one = await create(mona, { name: 'measured' })
+      await create(mona, { name: 'zero' })
+      await putBytes(one, [1, 10, 100])
+      // A usage key a stopped master left.
+      const leftover = await cloud.createSpacesKey('mason-tsu-m1-e2e-setup', [
+        { bucket: '', permission: 'fullaccess' },
+      ])
+      cloud.spacesCalls.length = 0
+      await storage.pass()
+      assert.equal(row('measured').bytes, 111)
+      assert.equal(row('measured').measured_at, clock)
+      assert.equal(row('zero').bytes, 0)
+      assert.equal(row('zero').measured_at, clock)
+      assert.deepEqual(cloud.spacesCalls, [
+        'delete mason-tsu-m1-e2e-setup',
+        'create mason-tsu-m1-e2e-setup',
+        'delete mason-tsu-m1-e2e-setup',
+      ])
+      assert(!spaces.keys.has(leftover.id))
+      assert.deepEqual(keyNames(), ['mason-ts-m1-measured', 'mason-ts-m1-zero'])
+      // Within the hour, nothing is measured.
+      const measuredAt = clock
+      clock += 30 * MINUTE
+      await putBytes(one, [1000])
+      await storage.pass()
+      assert.equal(row('measured').bytes, 111)
+      assert.equal(setupKeys('create mason-tsu-').length, 1)
+      // An hour on, it is.
+      clock = measuredAt + HOUR
+      await storage.pass()
+      assert.equal(row('measured').bytes, 1111)
+      assert.equal(row('measured').measured_at, clock)
+      assert.equal(setupKeys('create mason-tsu-').length, 2)
+      // A failed measurement keeps the old figures and logs one line.
+      clock += HOUR
+      spaces.failNext.set('ListObjectsV2', 1)
+      await putBytes(one, [5])
+      logs.length = 0
+      await storage.pass()
+      assert.equal(row('measured').bytes, 1111)
+      assert.equal(row('measured').measured_at, clock - HOUR)
+      assert.equal(row('measured').state, 'ready')
+      assert.equal(row('zero').measured_at, clock)
+      assert.equal(logs.length, 1)
+      assert.match(logs[0]!, /^Test Space measured could not be measured: /)
+      // An account that cannot be reached logs one line too.
+      clock += HOUR
+      accounts = []
+      logs.length = 0
+      await storage.pass()
+      assert.deepEqual(logs, [
+        'Test storage in account e2e could not be measured: Account e2e cannot reach its Spaces',
+      ])
+    })
+
+    it('TS28b a stop ends the usage pass after the Space it is measuring', async () => {
+      const first = await create(mona, { name: 'first-m' })
+      await create(mona, { name: 'second-m' })
+      await putBytes(first, [3])
+      held((url) => url.includes('/first-m?list-type=2'))
+      const passing = storage.pass()
+      await until(() => holding)
+      const stopping = storage.stop()
+      release()
+      await stopping
+      await passing
+      assert.equal(row('first-m').bytes, 3)
+      assert.equal(row('first-m').measured_at, clock)
+      assert.equal(row('second-m').measured_at, null)
+      // The usage key was still deleted.
+      assert.deepEqual(keyNames(), [
+        'mason-ts-m1-first-m',
+        'mason-ts-m1-second-m',
+      ])
+    })
+
+    it('TS29 a new usage key’s refusals are waited out, and a Space that is gone is torn down as missing', async () => {
+      const kept = await create(mona, { name: 'waited' })
+      await putBytes(kept, [7])
+      await create(mona, { name: 'vanished' })
+      spaces.buckets.delete('vanished')
+      const original = cloud.createSpacesKey.bind(cloud)
+      cloud.createSpacesKey = async (
+        name,
+        grants,
+      ): Promise<{ id: string; secret: string }> => {
+        spaces.newKeyRefusals = name.startsWith('mason-tsu-') ? 2 : 0
+        try {
+          return await original(name, grants)
+        } finally {
+          spaces.newKeyRefusals = 0
+        }
+      }
+      waits = 0
+      await storage.pass()
+      assert.equal(waits, 2)
+      assert.equal(row('waited').bytes, 7)
+      assert.equal(row('waited').measured_at, clock)
+      assert.equal(row('waited').state, 'ready')
+      assert.equal(row('vanished').state, 'deleted')
+      assert.equal(row('vanished').delete_reason, 'missing')
+      assert(audit().includes('testStorage.reap vanished missing'))
+      assert(audit().includes('testStorage.deleted vanished missing'))
+      assert.deepEqual(keyNames(), ['mason-ts-m1-waited'])
+    })
+
+    it('TS30 the usage pass leaves a running create’s setup key, other Spaces’ keys and another master’s usage key alone', async () => {
+      await create(mona, { name: 'usage-e2e' })
+      held(
+        (url, init) => init?.method === 'HEAD' && url.endsWith('/usage-e2e-x'),
+      )
+      const creating = create(mona, { name: 'usage-e2e-x' })
+      await until(() => holding)
+      assert(keyNames().includes('mason-tss-m1-usage-e2e-x-setup'))
+      // Another master's usage key on the same account, its account id the same.
+      await cloud.createSpacesKey('mason-tsu-m2-e2e-setup', [
+        { bucket: '', permission: 'fullaccess' },
+      ])
+      cloud.spacesCalls.length = 0
+      await storage.pass()
+      assert.deepEqual(
+        cloud.spacesCalls.filter((call) => call.startsWith('delete')),
+        ['delete mason-tsu-m1-e2e-setup'],
+      )
+      assert.deepEqual(keyNames(), [
+        'mason-ts-m1-usage-e2e',
+        'mason-tss-m1-usage-e2e-x-setup',
+        'mason-tsu-m2-e2e-setup',
+      ])
+      release()
+      assert.equal((await creating).name, 'usage-e2e-x')
+      assert.equal(row('usage-e2e-x').state, 'ready')
+    })
+
+    it('TS31 measures a Space in each of two regions at its own region, with one setup key', async () => {
+      const nyc3 = new FakeSpaces('nyc3', spaces.keys)
+      await nyc3.start()
+      try {
+        cloud.otherSpaces = [nyc3]
+        const route = FakeSpaces.route([spaces, nyc3])
+        const listings: string[] = []
+        storage = make({
+          endpoint: route.endpoint,
+          fetch: (async (url: string | URL, init?: RequestInit) => {
+            const href = String(url)
+            if (/[?&]list-type=2/.test(href))
+              listings.push(
+                `${href.startsWith(`${nyc3.endpoint}/`) ? 'nyc3' : 'sfo3'} ${new URL(href).pathname}`,
+              )
+            return await route.fetch(url, init)
+          }) as typeof fetch,
+          regions: ['sfo3', 'nyc3'],
+        })
+        const west = await create(mona, { name: 'west', region: 'sfo3' })
+        const east = await create(mona, { name: 'east', region: 'nyc3' })
+        await putBytes(west, [111])
+        await new SpaceClient(
+          { endpoint: nyc3.endpoint, region: 'nyc3' },
+          {
+            accessKeyId: east.accessKeyId,
+            secretAccessKey: east.secretAccessKey,
+          },
+          nyc3.fetch,
+        ).put('east', 'o', Buffer.alloc(2048, 1))
+        cloud.spacesCalls.length = 0
+        listings.length = 0
+        await storage.pass()
+        assert.deepEqual(cloud.spacesCalls, [
+          'create mason-tsu-m1-e2e-setup',
+          'delete mason-tsu-m1-e2e-setup',
+        ])
+        assert.equal(row('west').bytes, 111)
+        assert.equal(row('east').bytes, 2048)
+        assert.equal(row('west').measured_at, clock)
+        assert.equal(row('east').measured_at, clock)
+        assert.equal(row('west').state, 'ready')
+        assert.equal(row('east').state, 'ready')
+        assert.deepEqual(reaps(), [])
+        assert(spaces.buckets.has('west') && nyc3.buckets.has('east'))
+        assert.deepEqual(keyNames(), ['mason-ts-m1-east', 'mason-ts-m1-west'])
+        assert.deepEqual(listings.sort(), ['nyc3 /east', 'sfo3 /west'])
+      } finally {
+        await storage.stop()
+        await nyc3.close()
+      }
+    })
+
+    it('TS32 measures before it reaps, so an expiring Space’s last size is kept', async () => {
+      const last = await create(mona, { name: 'last-size' })
+      await putBytes(last, [5])
+      set('last-size', { expires_at: clock })
+      await storage.pass()
+      assert.equal(row('last-size').state, 'deleted')
+      assert.equal(row('last-size').delete_reason, 'expired')
+      assert.equal(row('last-size').bytes, 5)
+    })
+  })
+
+  describe('spend and the budget', () => {
+    const GIB = 2 ** 30
+    const DAY = 24 * 3_600_000
+    const insert = (
+      name: string,
+      bytes: number,
+      createdAt: number,
+      deletedAt: number | null,
+    ): void => {
+      database.db
+        .prepare(
+          "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,deleted_at,bytes) VALUES(?,'e2e','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona',?,?,?,?,?)",
+        )
+        .run(
+          name,
+          deletedAt == null ? 'ready' : 'deleted',
+          createdAt,
+          createdAt + 30 * DAY,
+          deletedAt,
+          bytes,
+        )
+    }
+
+    it('TS33 prices stored bytes at $0.02 per GiB-month for the share of the month each Space was alive', () => {
+      // November 2026 has 30 days.
+      const start = Date.UTC(2026, 10, 1)
+      const end = Date.UTC(2026, 11, 1)
+      insert('half', 10 * GIB, start, start + 15 * DAY)
+      assert(Math.abs(storage.spendBetween(start, end) - 0.1) < 1e-9)
+      // Deleted before the month: nothing.
+      insert('before', 100 * GIB, start - 20 * DAY, start - DAY)
+      assert(Math.abs(storage.spendBetween(start, end) - 0.1) < 1e-9)
+      // Made mid-month and still alive: prorated to the month's end, or to now.
+      insert('late', 10 * GIB, start + 15 * DAY, null)
+      assert(Math.abs(storage.spendBetween(start, end) - 0.2) < 1e-9)
+      assert(
+        Math.abs(storage.spendBetween(start, start + 18 * DAY) - 0.12) < 1e-9,
+      )
+      // Not measured yet: nothing.
+      insert('unmeasured', 0, start, null)
+      assert(Math.abs(storage.spendBetween(start, end) - 0.2) < 1e-9)
+      // Alive all of December: its whole month.
+      assert(
+        Math.abs(storage.spendBetween(end, Date.UTC(2027, 0, 1)) - 0.2) < 1e-9,
+      )
+    })
+
+    it('TS34 a create is refused, writing no row, while the budget is spent', async () => {
+      budget = 'The monthly cloud budget of $0 is spent'
+      await assert.rejects(create(mona, { name: 'over-budget' }), (error) => {
+        assert(error instanceof Conflict)
+        assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+        return true
+      })
+      assert.equal(
+        database.db
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='over-budget'",
+          )
+          .get()!.n,
+        0,
+      )
+      assert.deepEqual(keyNames(), [])
+      budget = undefined
+      assert.equal(
+        (await create(mona, { name: 'over-budget' })).name,
+        'over-budget',
+      )
     })
   })
 })
