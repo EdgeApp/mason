@@ -1262,12 +1262,13 @@ for a key with no scheme, a missing branch, or a `last` in another format.
 
 Workers and the host paired with the master.
 
-| Method and path                     | What it does                                                                                                                                                                                    | Permission                                 |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                               |
-| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change` |
-| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                             |
-| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change` |
+| Method and path                             | What it does                                                                                                                                                                                    | Permission                                 |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `GET /api/v2/nodes`                         | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                               |
+| `POST /api/v2/nodes`                        | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change` |
+| `PUT /api/v2/nodes/:fingerprint`            | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                             |
+| `DELETE /api/v2/nodes/:fingerprint`         | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change` |
+| `POST /api/v2/nodes/:fingerprint/mesh-name` | Renames a node's mesh name: the preview, or with `confirm` the rename (The cluster mesh, section 18).                                                                                           | `nodes.change` and `hosts.change`          |
 
 A node:
 
@@ -1284,6 +1285,8 @@ A node:
   "slots": 2,
   "workspaceRoots": [],
   "version": "0.4.0",
+  "meshName": "mac-mini-2",
+  "meshPort": 9330,
   "addedAt": 1793450000000,
   "lastSeen": 1793453600000,
   "connected": true,
@@ -1299,6 +1302,11 @@ A node:
   }
 }
 ```
+
+`meshName` is the node's name in the cluster mesh (section 18), which its
+device ids carry, and `meshPort` its engine's mesh port; both are `null`
+until the node's first link up. `mason nodes list` shows the mesh name in
+its `MESH` column.
 
 `checklist` lists manual steps that block the node; `reconcile` (the
 progress of its software) and `update` appear when there is something to
@@ -1334,6 +1342,43 @@ fields, and `mason nodes set` on the master's computer does too.
 
 **`DELETE /api/v2/nodes/:fingerprint`** answers `null`; 404 for an unknown
 node.
+
+**`POST /api/v2/nodes/:fingerprint/mesh-name`** takes `{ "meshName":
+"bravo-two", "confirm": true }`. The fingerprint is a paired worker's or
+host's, or the master's own, which renames the master. A mesh name is 1–32
+of `a-z`, `0-9` and `-`. Without `confirm` it changes nothing and answers
+what the rename would change: each device id the master's engine lists now
+that ends `@<old name>`, with its new id, and how many live leases are on
+them (`devicesListed` is false when the node is not linked, so its ids
+could not be listed). With `confirm: true` it renames: in one transaction
+the name changes, the node's mesh certificates are revoked and the audit
+log records `node.meshName` with both names; the node is then issued a
+certificate for its new name, its engine restarts under it, and every
+member gets the new peer list. It answers the same, with `renamed: true`.
+Its devices' ids become `<device>@<new name>`, so a lease taken by the old
+id must be used by the new one. Only an administrator renames (403
+`Renaming a mesh name needs hosts.change (an administrator)`); 400 for a bad
+name or the node's own name; 404 for an unknown node; 409 for a name another
+member holds (`The mesh name <name> is taken by <fingerprint>`) or a node
+that has no mesh name yet.
+
+```json
+{
+  "fingerprint": "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+  "from": "bravo",
+  "to": "bravo-two",
+  "devices": [
+    { "from": "mock-1@bravo", "to": "mock-1@bravo-two" },
+    { "from": "mock-2@bravo", "to": "mock-2@bravo-two" }
+  ],
+  "devicesListed": true,
+  "leases": 1
+}
+```
+
+`mason nodes mesh-name <mesh name|fingerprint|master> <new name>` prints the
+same preview and asks before it renames; without a terminal it renames only
+with `--yes`.
 
 ## 9. Cloud accounts, pools, hosts and nodes
 
@@ -2686,8 +2731,8 @@ as, only for a caller with `testDevices.shell`; for any other it fails as
 `FORBIDDEN`. `testDevices.cloud` has no check yet: cloud devices are not
 served.
 
-**Not served.** `shutdown`, `config` and everything under it, `hub/link`
-and `viewer` answer 404 `Not found` without reaching the engine, as does a
+**Not served.** `shutdown`, `config` and everything under it, `hub/link`,
+`hub/cluster` and `viewer` answer 404 `Not found` without reaching the engine, as does a
 path with an empty, `.` or `..` segment or an encoded `/`.
 
 **When the engine is not there.**
@@ -2878,6 +2923,160 @@ session.
   `node` and the path it asked for as `next`; to the master's when the
   `host` setting has no origin. With neither origin set it is 401
   `Sign in on the master: no address is set`.
+
+### The cluster mesh
+
+Every node of a cluster (the master, its workers and its host) runs a
+device engine, and the engines link to each other directly, node to node,
+in one mesh. A request for a device at any node's
+`/api/v2/test-devices` reaches the engine of the node the device is on
+without passing through the master, and a listing at any node lists every
+node's devices.
+
+- **Members and names.** Each member has a mesh name, which its device ids
+  and lease ids carry: `mock-1@bravo` is `mock-1` on the member named
+  `bravo`. A node gets its name from its host name when it is paired (or
+  at its first link up, for a node paired before the mesh), made unique
+  with `-2`, `-3` …; the master's comes from its own host name. Names are
+  1–32 of `a-z`, `0-9` and `-`. `mason nodes list` shows them, and an
+  administrator renames one (Renaming, below).
+- **The mesh port.** Each engine listens for the other members on its
+  mesh port, `masond <role> --mesh-port` (9330 by default); a member is
+  dialed at its node's address on that port, the master at its `master`
+  setting's origin. Two nodes on one computer need a mesh port each. The
+  firewalls Mason makes for cloud hosts and pool workers let the mesh port
+  in from anywhere: it answers nothing without a cluster certificate.
+- **Peers come from the master.** The master sends each member the list of
+  the others over its link, and sends it again whenever a node is paired,
+  removed or renamed, or changes address or version. A member keeps its
+  last list across restarts, so the mesh carries on while the master is
+  away.
+- **Either side dials, one link per pair.** A member that can dial out but
+  cannot be dialed still joins: the other side's link to it carries its
+  requests both ways. A screen stream from such a member, which needs a
+  link of its own, is `PEER_UNAVAILABLE` with `reason` `peer-not-dialable`.
+
+**Certificates.** The master holds the cluster's mesh CA and issues each
+member a mesh certificate for its mesh name. Links use mutual TLS 1.3
+against the CA: a member without a certificate from it, with an expired
+or revoked one, or with one for a name that is not in the list, is
+refused. A certificate lasts the `cluster` setting's `offlineGraceHours`
+(default 72) and is renewed while the member is connected, once less than
+half of it is left. A member's mesh key never leaves its computer, and the
+CA's key never leaves the master.
+
+**The CA and backups.** With backups configured, the master makes the CA
+and saves it only after a backup holding it has been pushed; until then
+`GET /api/v2/mesh` says `pending`, with the notice
+`The cluster mesh is waiting for a backup: …`, and the master tries again
+after the next backup that succeeds. Without backups it makes the CA at
+once and warns, in `masond status` and `GET /api/v2/mesh` (`unbacked`),
+`The mesh CA is not backed up: configure backups. …`, until a backup holds
+it. A master restored without its CA makes a new one and reissues every
+certificate.
+
+**Revocation.** Removing a node revokes its certificates in the same push,
+and every other member drops its links to it at once. A node removed while
+the master is down keeps its links until its certificate expires.
+
+**Version skew.** A member running Mason of another major version, or more
+than one minor version away, is refused: `GET /api/v2/mesh` shows it with
+`refused` (`another major version`, or `more than one minor version
+apart`), and no member links with it. Minor versions one release apart
+work together in both directions, so a cluster is upgraded one node at a
+time.
+
+**The caller across the mesh.** The node a request enters forwards the
+caller (its `sub`, role and `testDevices.*` permissions) with the request,
+and the node the device is on accepts it only over a mutually
+authenticated mesh link. Lease holders, the rules on another principal's
+lease and `testDevices.shell` work the same wherever the device is.
+
+**Renaming.** `POST /api/v2/nodes/:fingerprint/mesh-name` (section 8), or
+`mason nodes mesh-name bravo bravo-two`, renames a member: it shows the
+device ids it changes before it is confirmed, revokes the member's
+certificate and issues one for the new name, and is recorded in the audit
+log. The member's devices are then `<device>@<new name>`.
+
+**One node through a target.** `mason --target <name>/<node>` enters the
+mesh at the node `<name>` names and works on `<node>`'s devices only:
+`mason devices` lists only ids ending `@<node>`, a device id given without
+an `@` is taken as `<id>@<node>`, and a lease or reservation by selector
+picks only on `<node>` (`--hub`, if given, must name it too). A node the
+entry's mesh does not hold is `DEVICE_NOT_FOUND`
+`no hub named <node> in the mesh`.
+
+```sh
+mason devices --target lab/bravo
+mason lease --target lab/bravo --device mock-1 --holder "ci run 42"
+mason screenshot screen.png --target lab/bravo --device mock-1
+mason release --target lab/bravo --device mock-1
+```
+
+**`GET /api/v2/mesh`**, on the master, with `nodes.read`, answers the
+mesh: the CA (never its key), each member with its address, version,
+certificate and whether it is connected, and the revoked certificates that
+have not expired. `mason cluster mesh` prints it.
+
+```ts
+import type { MeshStatus } from "@mason/api";
+
+export const mesh: MeshStatus = {
+  state: "ready",
+  ca: {
+    fingerprint:
+      "sha256:3f1c0d7a9b2e4c6f8a1d3b5e7c9f0a2b4d6e8f0a1c3e5b7d9f1a3c5e7b9d0f2a",
+    createdAt: 1793450000000,
+    masterName: "main",
+    backedUp: true,
+  },
+  members: [
+    {
+      name: "main",
+      role: "master",
+      fingerprint: "mldsa65:TWFzdGVyZmluZ2VycHJpbnRzYW1wbGUwMDAwMDAwMDA",
+      addr: "https://192.168.1.10:9330",
+      version: "2.0.0",
+      via: "direct",
+      certificate: {
+        serial: "1f2e3d4c5b6a79880011223344556677",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+    {
+      name: "bravo",
+      role: "worker",
+      fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+      addr: "https://192.168.1.20:9330",
+      version: "2.1.0",
+      via: "direct",
+      certificate: {
+        serial: "7766554433221100887766554433221f",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+  ],
+  revoked: [
+    {
+      serial: "0a0b0c0d0e0f10111213141516171819",
+      name: "hostb",
+      revokedAt: 1793451000000,
+      notAfter: 1793709200000,
+    },
+  ],
+};
+```
+
+`state` is `ready`, `unbacked` or `pending` (The CA and backups, above),
+with `reason` when it is not `ready`. A member's `meshReady` is false until
+it has answered for its mesh key, and `certificate` is absent until it has
+one. `addr` is empty for a member no other member can dial.
 
 ## 19. Test storage
 

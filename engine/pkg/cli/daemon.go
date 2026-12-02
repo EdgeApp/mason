@@ -560,6 +560,12 @@ func resolveRemote(hook *RemoteTarget, o *daemonOpts) error {
 		return daemon.WrapErr(daemon.CodeCommandFailed, err)
 	}
 	o.Remote = t
+	// A node of the entry's mesh: --device names a device there, so the
+	// lease file, the emulator grants and the messages see the id the
+	// node's devices carry (the client qualifies every other id itself).
+	if t.Node != "" && o.Device != "" && !strings.Contains(o.Device, "@") {
+		o.Device += "@" + t.Node
+	}
 	return nil
 }
 

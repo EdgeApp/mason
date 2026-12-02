@@ -59,7 +59,8 @@ this same release on them.
 - Words after the role go to `masond <role> --install`: `master --worker` (the
   master also runs stages), `master --port 9400`, `host --port 8443 --link-port 9420`.
   The defaults are 9300 for the master, 9200 for the host's web, 9320 for a
-  worker's web (`masond worker --port`) and 9310 for links.
+  worker's web (`masond worker --port`), 9310 for links and 9330 for the
+  device engines' cluster mesh (`--mesh-port`).
 - `--version <x.y.z>` installs another release; without a role it installs only
   the programs, and `sudo masond <role> --install` starts it later.
 - `… | bash -s -- uninstall worker` stops the service and removes the programs
@@ -84,11 +85,12 @@ programs in place, then
 
 ```sh
 sudo useradd --system --create-home --home-dir /home/mason-node --shell /usr/sbin/nologin mason-node
-sudo masond worker --install --user mason-node --listen 127.0.0.1 --link-port 9310
+sudo masond worker --install --user mason-node --listen 127.0.0.1 --link-port 9310 --mesh-port 9331
 ```
 
 installs the worker as that account, with its data in `/home/mason-node/.mason`,
-listening on loopback so only the master on that computer reaches it. Pair it
+listening on loopback so only the master on that computer reaches it, with a
+mesh port of its own, since the master's engine already holds 9330. Pair it
 with the address `127.0.0.1:9310` and the pairing key the install prints (it is
 also in the worker's first log lines). Without `--user`, `sudo masond worker
 --install` installs for the account that ran `sudo`, and reuses that account's
@@ -103,7 +105,13 @@ with. Otherwise the second node's engine fails at every start, its test
 devices answer 503, and `masond status` shows `failed (… last exit
 code=HUB_RUNNING a hub is already running in <home>: give each masond node
 on this computer its own MASON_DAEMON_HOME …)`. Nodes under accounts of
-their own, as above, have homes of their own.
+their own, as above, have homes of their own. Each node on one computer also
+needs its own `--mesh-port` (a host beside the master: `--mesh-port 9331`),
+since two engines cannot share one; otherwise the second's `masond status`
+shows `Mesh: not joined: mesh listener …:9330: address already in use;
+give each masond node on this computer its own --mesh-port`. A service
+installed by a release without the mesh carries no `--mesh-port`: install the
+second node's service again with one.
 
 A host on a public server can leave TLS to a terminator on the same machine,
 such as Caddy with `builds.example.test { reverse_proxy 127.0.0.1:9200 }`:
