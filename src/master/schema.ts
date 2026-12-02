@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 37
+export const MASTER_SCHEMA = 38
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -839,6 +839,30 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // 37: a key may carry a permission list, and the offline grace moves
   // from the host setting to the cluster's.
   (db): void => migrateClusterSetting(db),
+  // 38: the cluster mesh: its CA (one row, saved after its backup is
+  // pushed, or unbacked without backups), the mesh certificates it issues,
+  // and each node's mesh name and port. Existing nodes keep a NULL name
+  // until their first link up names them from the handshake's host name.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS mesh_ca (
+      id INTEGER PRIMARY KEY CHECK(id=1), master_name TEXT NOT NULL,
+      certificate TEXT NOT NULL, private_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS mesh_certificates (
+      serial TEXT PRIMARY KEY, node_fingerprint TEXT NOT NULL,
+      mesh_name TEXT NOT NULL, public_key TEXT NOT NULL,
+      not_before INTEGER NOT NULL, not_after INTEGER NOT NULL,
+      issued_at INTEGER NOT NULL, revoked_at INTEGER
+    ) STRICT;`)
+    const columns = db.prepare('PRAGMA table_info(nodes)').all()
+    // Replaying an older schema number keeps the columns in place.
+    if (!columns.some((column) => column.name === 'mesh_name'))
+      db.exec('ALTER TABLE nodes ADD COLUMN mesh_name TEXT')
+    if (!columns.some((column) => column.name === 'mesh_port'))
+      db.exec('ALTER TABLE nodes ADD COLUMN mesh_port INTEGER')
+  },
 ]
 
 /**

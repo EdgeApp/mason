@@ -1840,6 +1840,54 @@ describe('Backups after settings edits, and retries of failed backups', function
     assert(t.live()[0]!.ms > before, 'the next wait in the sequence')
   })
 
+  it('U13.20 onSucceeded listeners run after a backup that succeeded or found nothing changed, not after a failed one or once stopping', async () => {
+    const t = await setup()
+    const calls: string[] = []
+    const first = t.backups.onSucceeded(() => calls.push('first'))
+    t.backups.onSucceeded(() => {
+      throw new Error('boom')
+    })
+    t.backups.onSucceeded(() => calls.push('last'))
+    // The save's own backup is scheduled: a push.
+    await t.fire(t.live()[0]!)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.deepEqual(calls, ['first', 'last'])
+    assert(
+      t.logged.includes('A backup listener failed: boom'),
+      String(t.logged),
+    )
+    // Nothing changed: unchanged, and the listeners run again.
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'unchanged')
+    assert.deepEqual(calls, ['first', 'last', 'first', 'last'])
+    // A failed backup calls none, and its retry and due time are as always.
+    t.failing.push = true
+    t.edit()
+    await t.backups.backup()
+    assert.equal(t.runs().at(-1)!.status, 'failed')
+    assert.equal(calls.length, 4)
+    assert.equal(t.live().length, 1)
+    assert.equal(t.live()[0]!.ms, 60_000)
+    assert.equal(dueAt(t.database), t.clock.now + 60_000)
+    // The retry succeeds: listeners run once the retry is cleared.
+    t.failing.push = false
+    await t.advance(60_000)
+    assert.equal(t.runs().at(-1)!.status, 'succeeded')
+    assert.equal(t.live().length, 0)
+    assert.equal(dueAt(t.database), undefined)
+    assert.deepEqual(calls.slice(4), ['first', 'last'])
+    // A change that pushes counts too; an unsubscribed listener is not called.
+    first()
+    await t.backups.change(async (push) => {
+      await push(() => undefined)
+    })
+    assert.deepEqual(calls.slice(6), ['last'])
+    // Stopping: refused, and no listener runs.
+    await t.backups.stop()
+    await assert.rejects(t.backups.backup(), BackupFailed)
+    assert.deepEqual(calls.slice(6), ['last'])
+  })
+
   it('U13.19 a save that makes a deploy key holds edits back, across a restart, until a backup succeeds with it', async () => {
     const t = await setup({ asMaster: true })
     const untried = (): string | undefined =>

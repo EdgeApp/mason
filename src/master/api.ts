@@ -41,6 +41,7 @@ import {
   type Role,
 } from '../shared/permissions.js'
 import type { KeyPermissions } from '../shared/api/settings.js'
+import { MESH_PATH, type MeshStatus } from '../shared/api/mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { Settings, UnknownArea } from './settings.js'
@@ -63,6 +64,8 @@ export interface ApiContext {
   nodeDetails?: (fingerprint: string) => Record<string, unknown>
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
   nodes?: () => unknown[]
+  /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
+  mesh?: () => MeshStatus
   /** The master's Apple ID session for Xcode downloads. */
   apple?: {
     status(): unknown
@@ -426,6 +429,15 @@ export function masterApi(context: ApiContext): Router {
       )
     }),
   )
+  const mesh = context.mesh
+  if (mesh != null)
+    router.get(
+      MESH_PATH,
+      json((_req, res) => {
+        allow(actorOf(res), 'nodes.read')
+        return mesh()
+      }),
+    )
   router.post(
     '/api/v2/nodes',
     json(async (req, res) => {

@@ -105,6 +105,9 @@ import { StorageLocations } from './storageLocations.js'
 import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
+import { MeshCa } from './meshCa.js'
+import { ClusterMesh } from './mesh.js'
+import type { MeshStatus } from '../shared/api/mesh.js'
 
 const sshUtils = ssh2.utils
 
@@ -288,6 +291,10 @@ export class Master {
   readonly backups: Backups
   /** Project secrets: variants, their audit, and changes gated on a pushed backup. */
   readonly secrets: Secrets
+  /** The cluster mesh's CA, saved after its backup is pushed, or unbacked with a warning. */
+  readonly meshCa: MeshCa
+  /** Mesh names' certificates, their renewal, and `GET /api/v2/mesh`. */
+  readonly mesh: ClusterMesh
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -638,6 +645,29 @@ export class Master {
       this.database.edited()
     })
     this.secrets = new Secrets(this.database, this.backups)
+    const meshLog = (line: string): void => {
+      ;(options.log ?? console.log)(line)
+    }
+    this.meshCa = new MeshCa({
+      master: this.database,
+      backups: this.backups,
+      fingerprint: identity.fingerprint,
+      log: meshLog,
+      ...(options.backupTimers == null ? {} : { timers: options.backupTimers }),
+      onSaved: (): void => {
+        if (!this.stopped) this.mesh.check()
+      },
+    })
+    this.mesh = new ClusterMesh({
+      master: this.database,
+      registry: this.registry,
+      ca: this.meshCa,
+      fingerprint: identity.fingerprint,
+      graceHours: (): number =>
+        Number(this.settings.value('cluster')?.offlineGraceHours ?? 72),
+      ...(options.dir == null ? {} : { dataDir: options.dir }),
+      log: meshLog,
+    })
     this.settings.register('backup', this.backups.area())
     this.releases = new Releases(
       this.database,
@@ -953,6 +983,9 @@ export class Master {
     this.backupTimer.unref()
     this.provisioning.start()
     this.apple.start()
+    // The mesh CA, then the master's own mesh certificate and its renewal.
+    this.mesh.start()
+    void this.meshCa.ensure()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
     void this.apple.check().catch(() => undefined)
@@ -1199,6 +1232,8 @@ export class Master {
     await this.cloudHosts.stop()
     clearInterval(this.compaction)
     clearInterval(this.backupTimer)
+    this.mesh.stop()
+    this.meshCa.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()
@@ -1253,8 +1288,10 @@ export class Master {
     const apple = this.apple.status()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
+    const mesh = this.configured() ? this.meshCa.notice() : undefined
     return [
       ...(backup == null ? [] : [backup]),
+      ...(mesh == null ? [] : [mesh]),
       ...this.appleSigning.notices(),
       ...(apple.notice == null ? [] : [apple.notice]),
       ...(cloud == null ? [] : [cloud]),
@@ -1264,6 +1301,7 @@ export class Master {
   /** The hourly backup, and the weekly reminder while there is none. */
   async backupTick(): Promise<void> {
     this.auth.prune()
+    this.mesh.prune()
     if (!this.configured()) return
     if (this.backups.status().configured)
       await this.backups.backup().catch(() => undefined)
@@ -1477,6 +1515,7 @@ export class Master {
         ),
       'nodes.list': () => this.registry.list(),
       'cluster.check': async () => await clusterCheck(this),
+      'mesh.status': (): MeshStatus => this.mesh.status(),
       'nodes.set': async (args): Promise<unknown> => {
         const node = this.registry
           .list()

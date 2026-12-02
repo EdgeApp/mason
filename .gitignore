@@ -6,6 +6,9 @@ masonConfig.json
 *.local.json
 *.sqlite*
 *.pem
+# Public certificates only: the mesh golden Go checks (no key is written)
+!/engine/pkg/hub/testdata/mesh-ca.pem
+!/engine/pkg/hub/testdata/mesh-leaf.pem
 *.key
 .env
 .DS_Store
