@@ -133,6 +133,8 @@ const HOURLY = [
   'test_machines',
   'test_machine_output',
   'address_assignments',
+  'test_snapshots',
+  'test_restores',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']
@@ -1753,6 +1755,75 @@ describe('Backup coverage of the 1.x master schema', function () {
         snapshot.close()
       }
       await c.stopWorker('w9')
+    })
+
+    it('U13.22u testSnapshot.* rows do not mark an edit, and a real edit still does', async () => {
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      master.database.audit(
+        localOperator,
+        'testSnapshot.create',
+        'ts-aaaaaaaaaa',
+      )
+      master.database.audit(
+        localOperator,
+        'testSnapshot.delete',
+        'ts-aaaaaaaaaa',
+      )
+      master.database.audit(localOperator, 'testSnapshot.use', 'ts-aaaaaaaaaa')
+      assert.equal(live().length, 0, 'a snapshot row scheduled a backup')
+      await master.settings.set(localOperator, 'testMachines', {
+        snapshotTtlHours: 72,
+      })
+      assert.equal(live().length, 1, 'a settings edit scheduled no backup')
+      await fire(live()[0]!)
+    })
+
+    it('U13.22v a restore keeps snapshot rows, restore rows and testMachines.snapshotTtlHours', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      db.prepare(
+        `INSERT INTO test_snapshots(id,name,machine,creator,creator_account,provider,account,provider_id,provider_name,action_id,os,version,arch,size,region,regions,size_gb,min_disk_gb,mode,prior_state,state,ttl_hours,created_at,completed_at,expires_at)
+         VALUES('ts-aaaaaaaaaa','backup-one','tm-aaaaaaaaaa','key:k1',NULL,'digitalocean','do-test','1234','mason-tm-m0-ts-aaaaaaaaaa','2701','ubuntu','24.04','x64','s-1vcpu-1gb','nyc3','["nyc3"]',2.5,25,'stop','ready','available',48,?,?,?)`,
+      ).run(clock - 7_200_000, clock - 7_000_000, clock + 3_600_000)
+      db.prepare(
+        `INSERT INTO test_restores(machine,snapshot,actor,prior_state,action_id,state,started_at,ended_at)
+         VALUES('tm-aaaaaaaaaa','ts-aaaaaaaaaa','key:k1','ready','2702','done',?,?)`,
+      ).run(clock - 3_600_000, clock - 3_500_000)
+      await master.settings.set(localOperator, 'testMachines', {
+        snapshotTtlHours: 240,
+      })
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, 'restored-snapshots.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-snapshots-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        for (const table of ['test_snapshots', 'test_restores']) {
+          assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
+          assert(rowsOf(restored.db, table).length > 0, table)
+        }
+        assert.deepEqual(
+          JSON.parse(
+            (
+              restored.db
+                .prepare("SELECT value FROM settings WHERE area='testMachines'")
+                .get() as { value: string }
+            ).value,
+          ),
+          { snapshotTtlHours: 240 },
+        )
+      } finally {
+        restored.db.close()
+      }
     })
   })
 })

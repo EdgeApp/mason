@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 41
+export const MASTER_SCHEMA = 42
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -889,19 +889,7 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // 39 has address_assignments there and no test_storage.
   (db): void => {
     createTestStorage(db)
-    db.exec(`CREATE TABLE IF NOT EXISTS address_assignments (
-      id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL,
-      account TEXT NOT NULL, machine TEXT, droplet TEXT,
-      state TEXT NOT NULL CHECK(state IN ('pending','assigned','outside','gone','released')),
-      claimed_by TEXT NOT NULL,
-      via TEXT NOT NULL CHECK(via IN ('request','create','reconcile')),
-      created_at INTEGER NOT NULL, assigned_at INTEGER, released_at INTEGER,
-      release_via TEXT CHECK(release_via IN ('request','destroy','ttl','stuck','create-failed','host-key-mismatch','outside','missed','failed','reconcile','removed'))
-    ) STRICT;
-    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_pair
-      ON address_assignments(name) WHERE state IN ('pending','assigned','outside','gone');
-    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_machine
-      ON address_assignments(machine) WHERE state IN ('pending','assigned');`)
+    createAddressAssignments(db)
   },
   // 41: the cluster mesh: its CA (one row, saved after its backup is
   // pushed, or unbacked without backups), the mesh certificates it issues,
@@ -927,9 +915,39 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     if (!columns.some((column) => column.name === 'mesh_port'))
       db.exec('ALTER TABLE nodes ADD COLUMN mesh_port INTEGER')
   },
+  // 42: snapshots of test machines. A machine is held `snapshotting` or
+  // `restoring` and records the snapshot it was made from; SQLite cannot
+  // widen a CHECK, so `test_machines` is rebuilt with its rows (and
+  // `test_machine_output` with it, to move its reference). Snapshots and
+  // restores keep the provider's action id, so a restarted master resumes
+  // the action. Rows are never deleted, so ids are never reused. It also
+  // makes 38's test_storage and 40's address_assignments: a database a
+  // Snapshots-lane build took to 39 has neither (40 makes them too).
+  (db): void => {
+    createTestStorage(db)
+    createAddressAssignments(db)
+    migrateTestSnapshots(db)
+  },
 ]
 
-/** Migration 38's test Spaces table and index, which 39 and 40 replay. */
+/** Migration 40's address pair assignments and their indexes, which 42 replays. */
+function createAddressAssignments(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS address_assignments (
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL,
+      account TEXT NOT NULL, machine TEXT, droplet TEXT,
+      state TEXT NOT NULL CHECK(state IN ('pending','assigned','outside','gone','released')),
+      claimed_by TEXT NOT NULL,
+      via TEXT NOT NULL CHECK(via IN ('request','create','reconcile')),
+      created_at INTEGER NOT NULL, assigned_at INTEGER, released_at INTEGER,
+      release_via TEXT CHECK(release_via IN ('request','destroy','ttl','stuck','create-failed','host-key-mismatch','outside','missed','failed','reconcile','removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_pair
+      ON address_assignments(name) WHERE state IN ('pending','assigned','outside','gone');
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_machine
+      ON address_assignments(machine) WHERE state IN ('pending','assigned');`)
+}
+
+/** Migration 38's test Spaces table and index, which 39, 40 and 42 replay. */
 function createTestStorage(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS test_storage (
@@ -953,6 +971,75 @@ function createTestStorage(db: DatabaseSync): void {
       made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
     ) STRICT;
     CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`)
+}
+
+/**
+ * Migration 39, in the migration's transaction with foreign keys on.
+ * Replaying it on a database that already has `from_snapshot` rebuilds
+ * nothing.
+ */
+function migrateTestSnapshots(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+  if (!columns.some((column) => column.name === 'from_snapshot'))
+    db.exec(`
+    ALTER TABLE test_machines RENAME TO test_machines_38;
+    CREATE TABLE test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','snapshotting','restoring','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER, from_snapshot TEXT
+    ) STRICT;
+    INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at)
+      SELECT id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at FROM test_machines_38;
+    CREATE TABLE test_machine_output_39 (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    INSERT INTO test_machine_output_39(machine,seq,at,data)
+      SELECT machine,seq,at,data FROM test_machine_output;
+    DROP TABLE test_machine_output;
+    DROP TABLE test_machines_38;
+    ALTER TABLE test_machine_output_39 RENAME TO test_machine_output;`)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_snapshots (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, machine TEXT NOT NULL,
+      creator TEXT NOT NULL, creator_account INTEGER,
+      provider TEXT NOT NULL, account TEXT,
+      provider_id TEXT, provider_name TEXT NOT NULL, action_id TEXT,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      size TEXT NOT NULL, region TEXT NOT NULL, regions TEXT,
+      size_gb REAL, min_disk_gb REAL,
+      mode TEXT NOT NULL CHECK(mode IN ('live','stop')),
+      prior_state TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','available','failed','deleting','deleted')),
+      reason TEXT, ttl_hours INTEGER,
+      created_at INTEGER NOT NULL, completed_at INTEGER, expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      deleted_via TEXT CHECK(deleted_via IN ('request','ttl')),
+      delete_attempts INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS test_snapshots_live_name
+      ON test_snapshots(name) WHERE state IN ('creating','available');
+    CREATE INDEX IF NOT EXISTS test_snapshots_machine ON test_snapshots(machine);
+    CREATE INDEX IF NOT EXISTS test_snapshots_state ON test_snapshots(state);
+    CREATE TABLE IF NOT EXISTS test_restores (
+      id INTEGER PRIMARY KEY, machine TEXT NOT NULL, snapshot TEXT NOT NULL,
+      actor TEXT NOT NULL, prior_state TEXT NOT NULL, action_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('running','done','failed')),
+      reason TEXT, started_at INTEGER NOT NULL, ended_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_restores_machine ON test_restores(machine);`)
 }
 
 /**
