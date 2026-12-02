@@ -40,6 +40,8 @@ type recordedMachines struct {
 	SpendProject exchange `json:"spendProject"`
 	Restore      exchange `json:"restore"`
 	ShowRestored exchange `json:"showRestored"`
+	// ShowFromSnapshot is a machine made from a snapshot.
+	ShowFromSnapshot exchange `json:"showFromSnapshot"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -271,7 +273,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
@@ -704,5 +706,68 @@ func TestMachineSpend(t *testing.T) {
 	}
 	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "spend", "--data", t.TempDir()); exitCode(err) != 2 {
 		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineCreateFromSnapshot(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	made := exchange{Method: "POST", Path: "/api/v2/test-machines", Status: 201, Answer: json.RawMessage(
+		`{"id":"tm-cdefghijkl","state":"creating","fromSnapshot":"ts-abcdefghij"}`)}
+	logs := exchange{Method: "GET", Path: "/api/v2/test-machines/tm-cdefghijkl/logs?after=0", Status: 200,
+		Answer: json.RawMessage(`{"state":"ready","chunks":[],"done":true}`)}
+	// No platform argument: the body names the snapshot alone, and the wait
+	// ends at ready with no output.
+	m := newMachinesAPI(t, made, logs)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "--from-snapshot", "s1", "--ttl", "30m"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "tm-cdefghijkl\ncreating\nready\n" {
+		t.Errorf("create --from-snapshot = %q, %q, %v", out, errOut, err)
+	}
+	if want := `{"ttlMinutes":30,"purpose":"mason machine create devbox","fromSnapshot":"s1"}`; len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+	// With a platform argument it sends both.
+	m = newMachinesAPI(t, made)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--from-snapshot", "ts-abcdefghij",
+		"--lts", "--arch", "x64", "--ttl", "30m", "--no-wait"}, m.args()...)...); err != nil || len(m.bodies) != 1 ||
+		!jsonEqual(t, []byte(m.bodies[0]), []byte(`{"platform":{"os":"ubuntu","version":"24.04","arch":"x64","lts":true},"ttlMinutes":30,"purpose":"mason machine create devbox","fromSnapshot":"ts-abcdefghij"}`)) {
+		t.Errorf("with a platform: %v %v", err, m.bodies)
+	}
+	// Neither a platform nor a snapshot, an empty snapshot, or --arch or
+	// --lts with no platform to hold them: exit 2, the master not asked.
+	m = newMachinesAPI(t)
+	for _, argv := range [][]string{
+		{"machine", "create", "--ttl", "30m"},
+		{"machine", "create", "--from-snapshot", "", "--ttl", "30m"},
+		{"machine", "create", "--from-snapshot", "s1", "--ttl", "30m", "--lts"},
+		{"machine", "create", "--from-snapshot", "s1", "--ttl", "30m", "--arch", "x64"},
+		{"machine", "create", "--from-snapshot", "s1"},
+		{"machine", "create", "--from-snapshot", "s1", "--from-snapshot", "s2", "--ttl", "30m"},
+		{"machine", "create", "--from-snapshot"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+	if len(m.seen()) != 0 {
+		t.Errorf("a usage error asked the master: %v", m.seen())
+	}
+	// The master's refusal is its sentence, exit 1.
+	missing := exchange{Method: "POST", Path: "/api/v2/test-machines", Status: 404, Answer: json.RawMessage(`{"error":"No snapshot ts-aaaaaaaaaa"}`)}
+	m = newMachinesAPI(t, missing)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "--from-snapshot", "ts-aaaaaaaaaa", "--ttl", "30m"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 404: No snapshot ts-aaaaaaaaaa" {
+		t.Errorf("unknown snapshot: %v", err)
+	}
+	// show prints the snapshot a machine was made from.
+	m = newMachinesAPI(t, rec.ShowFromSnapshot)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-cdefghijkl"}, m.args()...)...)
+	if err != nil || !strings.HasSuffix(out, "expires:       2026-11-30T10:00:00Z\nfrom snapshot: ts-abcdefghij\n") ||
+		strings.Contains(out, "init") {
+		t.Errorf("show = %q, %v", out, err)
+	}
+	m = newMachinesAPI(t, rec.Show)
+	if out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...); err != nil || strings.Contains(out, "from snapshot") {
+		t.Errorf("show from an image = %q, %v", out, err)
 	}
 }

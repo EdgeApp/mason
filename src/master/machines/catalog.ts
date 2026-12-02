@@ -286,3 +286,45 @@ export function noneAnswered(failed: ProviderFailure[]): string {
   const first = failed[0]!
   return `No test-machine provider answered: ${providerLabel({ name: first.provider, ...(first.account == null ? {} : { account: first.account }) })}: ${first.reason}`
 }
+
+/** What `snapshotOffers` reads of a snapshot: its platform, regions and provider id. */
+export interface SnapshotPlatform {
+  os: string
+  version: string
+  arch: string
+  /** The regions DigitalOcean keeps the snapshot in. */
+  regions: string[]
+  /** The provider's id for the snapshot, the image a machine is made from. */
+  image: string
+}
+
+/**
+ * A snapshot's platform offered in each of its regions the account's
+ * catalog lists, in the snapshot's region order: that region's sizes,
+ * capabilities and reach (from the catalog's first offer there), the
+ * snapshot's provider id as the image, and `lts` as the catalog sets it.
+ * It needs no base image of the platform in the catalog. A region the
+ * catalog lacks is left out.
+ */
+export function snapshotOffers(
+  catalog: PlatformCatalog,
+  snapshot: SnapshotPlatform,
+): PlatformOffer[] {
+  return snapshot.regions.flatMap((region) => {
+    const here = catalog.offers.find((offer) => offer.region === region)
+    if (here == null) return []
+    return [
+      {
+        os: snapshot.os,
+        version: snapshot.version,
+        arch: snapshot.arch,
+        ...(isLts(snapshot.os, snapshot.version) ? { lts: true } : {}),
+        image: snapshot.image,
+        region,
+        sizes: here.sizes.map((size) => ({ ...size })),
+        capabilities: { ...here.capabilities },
+        reach: here.reach,
+      },
+    ]
+  })
+}

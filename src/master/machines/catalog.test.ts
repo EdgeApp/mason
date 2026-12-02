@@ -8,6 +8,7 @@ import {
   NoPlatform,
   platformOfSlug,
   resolve,
+  snapshotOffers,
   type DigitalOceanPages,
   type PlatformRequest,
   type Resolved,
@@ -455,6 +456,72 @@ describe('The DigitalOcean platform catalog and resolution', () => {
     assert.equal(
       noneAnswered([{ provider: 'fixture', kind: 'other', reason: 'gone' }]),
       'No test-machine provider answered: fixture: gone',
+    )
+  })
+
+  it('offers a snapshot’s platform in each of its regions the catalog lists, with that region’s sizes and capabilities, and its id as image', () => {
+    const marked: PlatformCatalog = {
+      offers: doCatalog.offers.map(
+        (offer): PlatformOffer =>
+          offer.region === 'ams3'
+            ? { ...offer, capabilities: { ...all, addressPair: false } }
+            : offer,
+      ),
+      skipped: 0,
+    }
+    const snapshot = {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      regions: ['ams3', 'sfo1', 'lon1', 'nyc1'],
+      image: '7123456',
+    }
+    const offers = snapshotOffers(marked, snapshot)
+    // sfo1 is unavailable and lon1 unknown: left out; the snapshot's order kept.
+    assert.deepEqual(
+      offers.map((offer) => offer.region),
+      ['ams3', 'nyc1'],
+    )
+    const nyc1 = doCatalog.offers.find((offer) => offer.region === 'nyc1')!
+    assert.deepEqual(offers[1], {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      lts: true,
+      image: '7123456',
+      region: 'nyc1',
+      sizes: nyc1.sizes,
+      capabilities: all,
+      reach: 'inbound',
+    })
+    assert.equal(offers[0]!.capabilities.addressPair, false)
+    // Copies: changing an offer leaves the catalog alone.
+    offers[1]!.sizes[0]!.priceHourly = 99
+    assert.notEqual(nyc1.sizes[0]!.priceHourly, 99)
+    // No base image of the platform is needed, and lts is isLts's.
+    const old = snapshotOffers(marked, {
+      ...snapshot,
+      version: '25.04',
+      regions: ['nyc1'],
+    })
+    assert.equal(old.length, 1)
+    assert.equal('lts' in old[0]!, false)
+    assert.deepEqual(
+      snapshotOffers(marked, { ...snapshot, regions: ['lon1'] }),
+      [],
+    )
+    // resolve reads them as any offers: the disk floor, the capabilities.
+    const from = answered([digitalocean(marked), { offers, skipped: 0 }])
+    const resolved = ask(
+      { os: 'ubuntu', version: '24.04', minDiskGb: 100 },
+      from,
+    )
+    assert.equal(resolved.offer.image, '7123456')
+    assert.equal(resolved.size.slug, 's-4vcpu-8gb')
+    assert.equal(
+      ask({ os: 'ubuntu', version: '24.04', addressPair: true }, from).offer
+        .region,
+      'nyc1',
     )
   })
 })

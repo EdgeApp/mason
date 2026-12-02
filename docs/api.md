@@ -2986,8 +2986,9 @@ export const request: TestMachineRequest = {
   `addressPair` and `snapshot`; `ttlMinutes`, 5 to `testMachines.maxTtlMinutes`
   (default 10080); `purpose`, 1 to 200 characters; `labels`, up to 10, each 1
   to 60 letters, digits, `:`, `-` or `_` (they become the machine's tags);
-  `initScript`, a script starting with `#!`. Any other field, and each bad
-  value, is 400 with a sentence naming it.
+  `initScript`, a script starting with `#!`; `fromSnapshot`, a snapshot to
+  make the machine from (section 20), with which `platform` is optional.
+  Any other field, and each bad value, is 400 with a sentence naming it.
 - **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
   that the answer is 413 `The init script is over 1 MiB`. The route reads
   bodies up to 8 MB, so a script at the bound always reaches it, however
@@ -3389,7 +3390,7 @@ can, whatever its fixture entry says: the provider decides, and its answer is
 409 `Test machine <id>'s provider takes no snapshots`.
 
 Snapshots belong to the Mason instance, not to the key that took them. Any
-caller with `testMachines.lease` lists, shows and deletes every snapshot;
+caller with `testMachines.lease` lists, shows, uses and deletes every snapshot;
 `creator` is kept for display only, and each audit row names its caller.
 Taking a snapshot of a machine needs that machine: its owner, or a
 `testMachines.manage` holder (as `GET /api/v2/test-machines/:id`). A
@@ -3598,6 +3599,60 @@ not `running`. A machine never restored has no `restore`.
 - **Audit.** Each accepted restore writes `testMachine.restore`, with the
   machine as target and the caller's label as `via`.
 
+### Making a machine from a snapshot
+
+**`POST /api/v2/test-machines`** with `fromSnapshot` (an id, or the name of
+an available snapshot) makes a new test machine on that snapshot's disk.
+Any caller with `testMachines.lease` may use any snapshot, whoever took it.
+`platform` may then be left out: the machine's platform is the snapshot's.
+Given, its `os` and `arch` must be the snapshot's and its range must hold
+the snapshot's version, else 422 `Snapshot <id> is ubuntu 24.04 x64, which
+does not satisfy debian@>=12`. The other fields keep their rules.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"fromSnapshot":"before-upgrade","ttlMinutes":60,"purpose":"bisect"}' \
+  "$MASON/api/v2/test-machines"
+```
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  fromSnapshot: "before-upgrade",
+  ttlMinutes: 60,
+  purpose: "bisect",
+};
+```
+
+- **Resolution.** The machine is made in the snapshot's cloud account, in
+  one of the snapshot's regions that the account's catalog offers now, with
+  the request's minimums and flags and a disk at least the snapshot's
+  minimum (`minDiskGb`). It does not need the platform's base image to be
+  in the catalog any more; `lts` holds for an LTS snapshot only. No region
+  offered is 422 `No region of snapshot <id> is offered now`; no size or
+  capability that fits is the usual 422 sentence. The account without a key
+  is 409 `Snapshot <id>'s cloud account <a> has no key`, and one that
+  `testMachines.accounts` no longer names 409 `Snapshot <id>'s cloud account
+  <a> is not in testMachines.accounts`.
+- **Refusals,** after the request and budget checks: an unknown snapshot,
+  a deleted one, or a name no live snapshot has is 404 `No snapshot <s>`;
+  one that is not `available` is 409 `Snapshot <id> is <state>`. The
+  snapshot is checked again as the machine is written, so a delete that
+  lands while the create resolves makes it 409 with nothing written.
+- **The machine** is an ordinary test machine, answered 201: its own id,
+  machine key and host key (the first-boot script replaces the snapshot's),
+  its own TTL, spend and owner, and no address pair unless it asks for
+  one. It runs no init script unless the request carries one, so without
+  one it goes from `creating` to `ready`. Its answer carries `fromSnapshot`,
+  the snapshot's id; a machine made from a base image has none.
+- **Use.** An accepted create sets the snapshot's `expiresAt` to now plus
+  its TTL; a refused one does not. While the machine is `creating`, the
+  snapshot is in use (409 to delete).
+- **Audit.** `testMachine.create` with the machine as target, and
+  `testSnapshot.use` with the snapshot as target, each with the caller's
+  label as `via`.
+
 ### mason machine snapshot and mason snapshot
 
 `mason machine snapshot <machine> [--name n] [--ttl <duration>] [--live |
@@ -3642,6 +3697,22 @@ mason machine restore tm-abcdefghij before-upgrade
 ```
 restoring: restore 1 from ts-abcdefghij
 machine ready
+```
+
+`mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>]
+[…]` makes a machine from a snapshot; the platform argument is optional
+with the flag (and `--arch` and `--lts` need it). With no `--init` it
+prints the id, `creating` and `ready`. `mason machine show` prints a `from
+snapshot` line when the machine has one.
+
+```sh
+mason machine create --from-snapshot before-upgrade --ttl 1h
+```
+
+```
+tm-cdefghijkl
+creating
+ready
 ```
 
 `mason snapshot list [--machine id] [--deleted] [--json]` prints every

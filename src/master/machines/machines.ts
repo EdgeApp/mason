@@ -100,6 +100,8 @@ export interface MachineRow {
   init_script: string | null
   init_sha256: string | null
   init_exit: number | null
+  /** The snapshot (`ts-…`) the machine was made from, if any. */
+  from_snapshot: string | null
   created_at: number
   ready_at: number | null
   expires_at: number
@@ -120,6 +122,29 @@ const isHeld = (state: TestMachineState): boolean => HELD.includes(state)
 
 /** How `resume` ended: SSH answered, it never did, the machine left the hold, or the master stopped. */
 export type ResumeOutcome = 'resumed' | 'unreachable' | 'gone' | 'stopped'
+
+/**
+ * What create uses of snapshots (`TestSnapshots`, which registers itself
+ * with `useSnapshots`) to make a machine from one.
+ */
+export interface SnapshotUse {
+  /**
+   * Before the insert: 404 or 409 for a snapshot that cannot be used, a
+   * platform the snapshot does not satisfy (422), then the resolution over
+   * the snapshot's own account and regions (409, 422 or 502). Answers the
+   * snapshot's id with it.
+   */
+  resolveFrom(
+    key: string,
+    request: MachineRequest,
+  ): Promise<{ snapshot: string; resolved: Resolved }>
+  /**
+   * In create's insert transaction: the snapshot re-read (409 when it is
+   * no longer available, 404 when deleted), its expiry renewed, and the
+   * `testSnapshot.use` audit row.
+   */
+  use(actor: Actor, snapshot: string): void
+}
 
 /** A machine's latest `test_restores` row, as its answer's `restore` reads it. */
 interface LatestRestore {
@@ -146,10 +171,14 @@ const restoreView = (restore: LatestRestore): TestMachineRestore => ({
 /** The master's own actors, as its audit rows name them. */
 const masterActor = (label: string): Actor => ({ role: 'admin', label })
 
-/** A request body, checked: what create resolves and stores. */
+/**
+ * A request body, checked: what create resolves and stores. `os` and
+ * `version` are absent only with `fromSnapshot`, whose platform is the
+ * snapshot's.
+ */
 export interface MachineRequest {
-  os: string
-  version: string
+  os?: string
+  version?: string
   arch?: string
   lts?: boolean
   minCores?: number
@@ -162,6 +191,8 @@ export interface MachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /** The snapshot to make the machine from: an id, or a live snapshot's name. */
+  fromSnapshot?: string
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/
@@ -177,6 +208,7 @@ const FIELDS = [
   'publicIp',
   'addressPair',
   'snapshot',
+  'fromSnapshot',
 ]
 
 /** Checks a create body; every refusal is a 400 sentence, an oversized script a 413. */
@@ -192,33 +224,41 @@ export function machineRequest(
       throw new Error(
         `A test machine request has no field ${field.slice(0, 40)}`,
       )
-  const platform = body.platform as Record<string, unknown> | undefined
-  if (platform == null || typeof platform !== 'object')
-    throw new Error('platform is {os, version?, arch?, lts?}')
-  for (const field of Object.keys(platform))
-    if (!['os', 'version', 'arch', 'lts'].includes(field))
-      throw new Error(`platform has no field ${field.slice(0, 40)}`)
-  if (typeof platform.os !== 'string' || !NAME.test(platform.os))
-    throw new Error('platform.os is a platform name, as ubuntu or debian')
-  const version = platform.version ?? '*'
-  if (typeof version !== 'string')
-    throw new Error('platform.version is a version range')
-  parseRange(version)
-  if (
-    platform.arch != null &&
-    (typeof platform.arch !== 'string' || !NAME.test(platform.arch))
-  )
-    throw new Error('platform.arch is an architecture, as x64')
-  const out: MachineRequest = {
-    os: platform.os,
-    version,
-    ttlMinutes: 0,
-    purpose: '',
-    labels: [],
+  const out: MachineRequest = { ttlMinutes: 0, purpose: '', labels: [] }
+  if (body.fromSnapshot != null) {
+    if (
+      typeof body.fromSnapshot !== 'string' ||
+      body.fromSnapshot === '' ||
+      body.fromSnapshot.length > 100
+    )
+      throw new Error('fromSnapshot is a snapshot id or name')
+    out.fromSnapshot = body.fromSnapshot
   }
-  if (platform.arch != null) out.arch = platform.arch as string
+  // With fromSnapshot the platform is the snapshot's; one given must match it.
+  const platform = body.platform as Record<string, unknown> | undefined
+  if (platform != null || out.fromSnapshot == null) {
+    if (platform == null || typeof platform !== 'object')
+      throw new Error('platform is {os, version?, arch?, lts?}')
+    for (const field of Object.keys(platform))
+      if (!['os', 'version', 'arch', 'lts'].includes(field))
+        throw new Error(`platform has no field ${field.slice(0, 40)}`)
+    if (typeof platform.os !== 'string' || !NAME.test(platform.os))
+      throw new Error('platform.os is a platform name, as ubuntu or debian')
+    const version = platform.version ?? '*'
+    if (typeof version !== 'string')
+      throw new Error('platform.version is a version range')
+    parseRange(version)
+    if (
+      platform.arch != null &&
+      (typeof platform.arch !== 'string' || !NAME.test(platform.arch))
+    )
+      throw new Error('platform.arch is an architecture, as x64')
+    out.os = platform.os
+    out.version = version
+    if (platform.arch != null) out.arch = platform.arch as string
+  }
   for (const [name, value] of [
-    ['platform.lts', platform.lts],
+    ['platform.lts', platform?.lts],
     ['publicIp', body.publicIp],
     ['addressPair', body.addressPair],
     ['snapshot', body.snapshot],
@@ -337,9 +377,15 @@ export class TestMachines extends EventEmitter {
   /** Orphans the previous listing found, by `<account> <provider id>`. */
   private previousOrphans = new Set<string>()
   private readonly sleepers = new Set<() => void>()
+  private snapshots: SnapshotUse | undefined
 
   constructor(private readonly options: TestMachinesOptions) {
     super()
+  }
+
+  /** Lets create make machines from snapshots. */
+  useSnapshots(snapshots: SnapshotUse): void {
+    this.snapshots = snapshots
   }
 
   private get db(): MasterDatabase['db'] {
@@ -416,6 +462,7 @@ export class TestMachines extends EventEmitter {
       ...(row.init_sha256 == null ? {} : { initSha256: row.init_sha256 }),
       ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
       ...(restore == null ? {} : { restore: restoreView(restore) }),
+      ...(row.from_snapshot == null ? {} : { fromSnapshot: row.from_snapshot }),
     }
   }
 
@@ -493,9 +540,11 @@ export class TestMachines extends EventEmitter {
   }
 
   /**
-   * Makes a machine: checks the request, the budget and the resolution,
-   * writes the row `creating` and answers it; the provider, the onward
-   * connection and the init script run in the background.
+   * Makes a machine: checks the request, the budget and the resolution
+   * (over every provider, or with `fromSnapshot` over the snapshot's own
+   * account and regions), writes the row `creating` and answers it; the
+   * provider, the onward connection and the init script run in the
+   * background.
    */
   async create(actor: Actor, input: unknown): Promise<TestMachine> {
     const setting = this.options.setting()
@@ -506,6 +555,22 @@ export class TestMachines extends EventEmitter {
     const budget = this.options.budget()
     if ((await this.options.spend.total()) >= budget)
       throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    let resolved: Resolved
+    let snapshot: string | undefined
+    if (request.fromSnapshot != null) {
+      if (this.snapshots == null)
+        throw new NotFound(`No snapshot ${request.fromSnapshot}`)
+      ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
+        request.fromSnapshot,
+        request,
+      ))
+    } else resolved = await this.resolveRequest(request)
+    return this.insert(actor, request, resolved, snapshot)
+  }
+
+  /** P10's resolution of a request over every provider's offers. */
+  private async resolveRequest(request: MachineRequest): Promise<Resolved> {
+    const setting = this.options.setting()
     const gathered = await this.options.providers.gather()
     if (gathered.asked > 0 && gathered.answered.length === 0)
       throw new MachineRefusal(
@@ -513,12 +578,11 @@ export class TestMachines extends EventEmitter {
         noneAnswered(gathered.failed),
         gathered.failed,
       )
-    let resolved: Resolved
     try {
-      resolved = resolve(
+      return resolve(
         {
-          os: request.os,
-          version: request.version,
+          os: request.os!,
+          version: request.version!,
           ...(request.arch == null ? {} : { arch: request.arch }),
           ...(request.lts == null ? {} : { lts: request.lts }),
           ...Object.fromEntries(
@@ -537,6 +601,19 @@ export class TestMachines extends EventEmitter {
         throw new MachineRefusal(422, error.message, gathered.failed)
       throw error
     }
+  }
+
+  /**
+   * Writes the row `creating` (with `from_snapshot`, the snapshot used in
+   * the same transaction) and answers it; the provider, the onward
+   * connection and the init script run in the background.
+   */
+  private insert(
+    actor: Actor,
+    request: MachineRequest,
+    resolved: Resolved,
+    snapshot: string | undefined,
+  ): TestMachine {
     let id = machineId()
     while (this.row(id) != null) id = machineId()
     const machineKey = sshKeyPair(`mason ${id}`)
@@ -550,8 +627,8 @@ export class TestMachines extends EventEmitter {
     this.options.database.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at)
-           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?)`,
+          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at,from_snapshot)
+           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?,?)`,
         )
         .run(
           id,
@@ -559,7 +636,11 @@ export class TestMachines extends EventEmitter {
           actor.accountId ?? actor.creator ?? null,
           request.purpose,
           JSON.stringify(request.labels),
-          JSON.stringify({ ...request, initScript: undefined }),
+          JSON.stringify({
+            ...request,
+            initScript: undefined,
+            ...(snapshot == null ? {} : { fromSnapshot: snapshot }),
+          }),
           offer.os,
           offer.version,
           offer.arch,
@@ -580,8 +661,11 @@ export class TestMachines extends EventEmitter {
           request.initScript == null ? null : sha256(request.initScript),
           now,
           now + request.ttlMinutes * 60_000,
+          snapshot ?? null,
         )
       this.options.database.audit(actor, 'testMachine.create', id)
+      // Re-checked after the last await: a snapshot deleted meanwhile rolls this back.
+      if (snapshot != null) this.snapshots!.use(actor, snapshot)
     })
     const userData = bootstrapScript({
       id,
