@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type {
+  TestMachine,
   TestMachineState,
   TestSnapshot,
   TestSnapshotMode,
@@ -17,7 +18,13 @@ import {
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import type { Actor } from '../roles.js'
-import { HELD, type MachineRow, type TestMachines } from './machines.js'
+import {
+  HELD,
+  MachineRefusal,
+  type MachineRow,
+  type ResumeOutcome,
+  type TestMachines,
+} from './machines.js'
 import { providerLabel } from './providers.js'
 import {
   DEFAULT_SNAPSHOT_TTL_HOURS,
@@ -58,6 +65,26 @@ export interface SnapshotRow {
   deleted_via: 'request' | 'ttl' | null
   delete_attempts: number
 }
+
+/** One `test_restores` row. */
+export interface RestoreRow {
+  id: number
+  machine: string
+  snapshot: string
+  actor: string
+  prior_state: TestMachineState
+  action_id: string | null
+  state: 'running' | 'done' | 'failed'
+  reason: string | null
+  started_at: number
+  ended_at: number | null
+}
+
+/** Why a restore failed when its machine went away during it. */
+const DESTROYED_DURING_RESTORE = 'The machine was destroyed during the restore'
+/** Why a restore failed when its machine never answered SSH after it. */
+const unreachableAfter = (snapshot: string): string =>
+  `Restore from ${snapshot} left the machine unreachable`
 
 /** A snapshot request, checked. */
 export interface SnapshotRequest {
@@ -108,6 +135,23 @@ export function snapshotRequest(input: unknown): SnapshotRequest {
   return out
 }
 
+/** Checks a restore body, `{snapshot}`: an id or a name; every refusal is a 400 sentence. */
+export function restoreRequest(input: unknown): { snapshot: string } {
+  const body = (input ?? {}) as Record<string, unknown>
+  if (typeof body !== 'object' || Array.isArray(body))
+    throw new Error('A restore request is a JSON object')
+  for (const field of Object.keys(body))
+    if (field !== 'snapshot')
+      throw new Error(`A restore request has no field ${field.slice(0, 40)}`)
+  if (
+    typeof body.snapshot !== 'string' ||
+    body.snapshot === '' ||
+    body.snapshot.length > 100
+  )
+    throw new Error('A restore request names its snapshot: an id or a name')
+  return { snapshot: body.snapshot }
+}
+
 /** `ts-` and ten lowercase base32 characters. */
 export function snapshotId(): string {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
@@ -147,7 +191,8 @@ const OFF_SETTLE_MS = 60_000
 /**
  * Snapshots of test machines, a shared resource of the Mason instance:
  * records, unique names, the sliding expiry, taking and deleting them,
- * start-up recovery of the provider's actions, and a graceful stop.
+ * restoring a machine in place from one, start-up recovery of the
+ * provider's actions, and a graceful stop.
  */
 export class TestSnapshots {
   private stopped = false
@@ -279,6 +324,7 @@ export class TestSnapshots {
         : undefined
     if (
       cloud?.startSnapshot == null ||
+      cloud.startRestore == null ||
       cloud.waitAction == null ||
       cloud.dropletActions == null
     )
@@ -676,26 +722,197 @@ export class TestSnapshots {
     )
   }
 
-  /** Ends a hold: power-on by the rule, then `resume` once SSH answers. */
+  /**
+   * Ends a hold: power-on by the rule, then `resume` once SSH answers;
+   * `onUnreachable` commits with an `init-failed` write.
+   */
   private async bringBack(
     id: string,
     prior: TestMachineState,
     reason: string,
-  ): Promise<void> {
+    onUnreachable?: () => void,
+  ): Promise<ResumeOutcome> {
     this.live()
     const machine = this.options.machines.row(id)
-    if (machine == null || !HELD.includes(machine.state)) return
+    if (machine == null || !HELD.includes(machine.state)) return 'gone'
     const cloud =
       machine.account == null
         ? undefined
         : this.options.cloudOf(machine.account)
     if (cloud?.powerOn != null) await this.powerOn(machine, cloud)
     this.live()
-    await this.options.machines.resume(id, prior, {
+    return await this.options.machines.resume(id, prior, {
       waitSsh: true,
       signal: this.signal,
       reason,
+      ...(onUnreachable == null ? {} : { onUnreachable }),
     })
+  }
+
+  restoreRow(id: number): RestoreRow | undefined {
+    return this.db.prepare('SELECT * FROM test_restores WHERE id=?').get(id) as
+      | RestoreRow
+      | undefined
+  }
+
+  /**
+   * `POST /api/v2/test-machines/:id/restore`: restores a machine in place
+   * from any snapshot of itself, whoever took it. Busy, the machine's
+   * state, the snapshot's state and machine, the hold and the
+   * `test_restores` row are one synchronous transaction; the hold's `held`
+   * event follows the commit. A restore costs nothing: no budget check. It
+   * answers the machine, `restoring`, with the new restore `running`; the
+   * restore runs in the background.
+   */
+  restore(actor: Actor, id: string, input: unknown): TestMachine {
+    const machines = this.options.machines
+    const machine = machines.access(actor, id)
+    const request = restoreRequest(input)
+    this.providerFor(machine)
+    const found = this.find(request.snapshot)
+    if (found == null) throw new NotFound(`No snapshot ${request.snapshot}`)
+    const restore = this.options.database.transaction((): number => {
+      const current = machines.row(id)!
+      const busy = this.busy(id)
+      if (busy != null)
+        throw new Conflict(`Test machine ${id} is busy: ${busy}`)
+      if (current.state !== 'ready' && current.state !== 'init-failed')
+        throw new Conflict(`Test machine ${id} is ${current.state}`)
+      const snapshot = this.row(found.id)!
+      if (snapshot.state !== 'available')
+        throw new Conflict(`Snapshot ${snapshot.id} is ${snapshot.state}`)
+      if (snapshot.machine !== id)
+        throw new MachineRefusal(
+          422,
+          `Snapshot ${snapshot.id} is of test machine ${snapshot.machine}, not ${id}`,
+        )
+      const prior = machines.holdState(id, 'restoring')
+      const now = this.now()
+      const inserted = this.db
+        .prepare(
+          "INSERT INTO test_restores(machine,snapshot,actor,prior_state,state,started_at) VALUES(?,?,?,?,'running',?)",
+        )
+        .run(id, snapshot.id, actor.label, prior, now)
+      // A restore is a use: the snapshot lives a TTL from now.
+      this.db
+        .prepare('UPDATE test_snapshots SET expires_at=? WHERE id=?')
+        .run(now + this.ttlHours(snapshot) * 3_600_000, snapshot.id)
+      this.options.database.audit(actor, 'testMachine.restore', id)
+      return Number(inserted.lastInsertRowid)
+    })
+    machines.held(id)
+    this.track(this.runRestore(restore))
+    return machines.view(machines.row(id)!)
+  }
+
+  /** A restore that is still `running` fails with a reason. */
+  private failRestore(id: number, reason: string): void {
+    this.live()
+    this.failedRestore(id, reason)
+  }
+
+  /** `failRestore`'s write alone, for `resume`'s transaction. */
+  private failedRestore(id: number, reason: string): void {
+    this.db
+      .prepare(
+        "UPDATE test_restores SET state='failed', reason=?, ended_at=? WHERE id=? AND state='running'",
+      )
+      .run(reason, this.now(), id)
+  }
+
+  /** Why a restore's action failed: its machine gone, or the provider's sentence. */
+  private restoreFailure(machine: string, error: unknown): string {
+    const row = this.options.machines.row(machine)
+    if (
+      row == null ||
+      row.state !== 'restoring' ||
+      (error instanceof ProviderError && error.kind === 'missing')
+    )
+      return DESTROYED_DURING_RESTORE
+    return (error as Error).message
+  }
+
+  /** Restores a machine: the action, its id saved at once, then the machine back. */
+  private async runRestore(id: number): Promise<void> {
+    const restore = this.restoreRow(id)!
+    const snapshot = this.row(restore.snapshot)!
+    const machine = this.options.machines.row(restore.machine)!
+    try {
+      try {
+        const cloud = this.providerFor(machine)
+        const action = await cloud.startRestore!(
+          machine.provider_id!,
+          snapshot.provider_id!,
+        )
+        // Saved even while the master stops, so the next start resumes it.
+        this.db
+          .prepare('UPDATE test_restores SET action_id=? WHERE id=?')
+          .run(action.actionId, id)
+        this.live()
+        await cloud.waitAction!(action.actionId, this.signal)
+        this.live()
+      } catch (error) {
+        this.live()
+        this.failRestore(id, this.restoreFailure(restore.machine, error))
+      }
+      await this.endRestore(id)
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+    }
+  }
+
+  /**
+   * Ends a restore once its action has: the machine powered on if off and
+   * resumed once SSH answers, then the row by `resume`'s outcome. `done`
+   * only when the machine answered and is back in its prior state; a row
+   * already `failed` keeps its reason. An unreachable machine's
+   * `init-failed` and the row's `failed` commit together, so a row left
+   * `running` never belongs to an unreachable outcome.
+   */
+  private async endRestore(id: number): Promise<void> {
+    const restore = this.restoreRow(id)!
+    const unreachable = unreachableAfter(restore.snapshot)
+    const outcome = await this.bringBack(
+      restore.machine,
+      restore.prior_state,
+      unreachable,
+      () => this.failedRestore(id, unreachable),
+    )
+    this.live()
+    if (outcome === 'resumed') this.doneRestore(id)
+    else if (outcome === 'unreachable') this.failRestore(id, unreachable)
+    else if (outcome === 'gone') this.failRestore(id, DESTROYED_DURING_RESTORE)
+  }
+
+  /** A restore that is still `running` is `done`. */
+  private doneRestore(id: number): void {
+    this.db
+      .prepare(
+        "UPDATE test_restores SET state='done', ended_at=? WHERE id=? AND state='running'",
+      )
+      .run(this.now(), id)
+  }
+
+  /**
+   * A `running` restore whose machine had left the hold before the master
+   * restarted: `endRestore` had brought it back, or it was destroyed. An
+   * unreachable outcome fails the row in the machine's own write, so a row
+   * still `running` was resumed: `done` when its machine is back in its
+   * prior state (whatever `reason` an earlier restore left), failed when
+   * it was destroyed (or is gone), and failed as unreachable otherwise.
+   */
+  private settleRestore(
+    row: RestoreRow,
+    machine: MachineRow | undefined,
+  ): void {
+    if (
+      machine == null ||
+      machine.state === 'destroying' ||
+      machine.state === 'destroyed'
+    )
+      this.failRestore(row.id, DESTROYED_DURING_RESTORE)
+    else if (machine.state === row.prior_state) this.doneRestore(row.id)
+    else this.failRestore(row.id, unreachableAfter(row.snapshot))
   }
 
   /**
@@ -800,8 +1017,9 @@ export class TestSnapshots {
 
   /**
    * At master start, in the background: each snapshot still `creating`
-   * resumes its action (saved, or adopted from the machine's action list),
-   * and a machine held with no open row is resumed.
+   * and each restore still `running` resumes its action (saved, or adopted
+   * from the machine's action list), and a machine held with no open row
+   * is resumed.
    */
   recover(): Promise<void> {
     return this.track(this.recovering())
@@ -821,6 +1039,10 @@ export class TestSnapshots {
       .prepare("SELECT * FROM test_snapshots WHERE state='creating'")
       .all() as unknown as SnapshotRow[]
     for (const row of open) void this.track(this.resumeSnapshot(row))
+    const restores = this.db
+      .prepare("SELECT * FROM test_restores WHERE state='running'")
+      .all() as unknown as RestoreRow[]
+    for (const row of restores) void this.track(this.resumeRestore(row))
     for (const machine of held) {
       const latest = this.db
         .prepare(
@@ -836,12 +1058,15 @@ export class TestSnapshots {
       const prior = latest?.prior_state ?? 'ready'
       const reason =
         latest?.kind === 'restore'
-          ? `Restore from ${latest.id} left the machine unreachable`
+          ? unreachableAfter(latest.id)
           : `The stop snapshot ${latest?.id ?? ''} left the machine unreachable`
       void this.track(
-        this.bringBack(machine.id, prior, reason).catch((error: unknown) => {
-          if (!(error instanceof Stopped)) throw error
-        }),
+        this.bringBack(machine.id, prior, reason).then(
+          () => undefined,
+          (error: unknown) => {
+            if (!(error instanceof Stopped)) throw error
+          },
+        ),
       )
     }
   }
@@ -977,6 +1202,85 @@ export class TestSnapshots {
     const reason = `Snapshot ${id} cannot be resumed: ${(error as Error).message}`
     this.log(reason)
     this.fail(id, reason)
+  }
+
+  /** Finishes a restore a restart left `running`, as the master would have. */
+  private async resumeRestore(row: RestoreRow): Promise<void> {
+    const machine = this.options.machines.row(row.machine)
+    try {
+      if (machine == null || !HELD.includes(machine.state)) {
+        this.settleRestore(row, machine)
+        return
+      }
+      const cloud =
+        machine.account == null
+          ? undefined
+          : this.options.cloudOf(machine.account)
+      if (cloud?.waitAction == null) {
+        // Nothing can finish the action: the row fails, and the machine
+        // leaves the hold (no power-on without a key).
+        const reason = `The restore of ${row.machine} cannot be resumed: cloud account ${machine.account ?? '-'} has no key`
+        this.log(reason)
+        this.failRestore(row.id, reason)
+        await this.endRestore(row.id)
+        return
+      }
+      let actionId = row.action_id
+      let adopted = false
+      if (actionId == null) {
+        try {
+          actionId =
+            (await this.adopt(
+              'restore',
+              row.started_at,
+              cloud,
+              machine.provider_id!,
+            )) ?? null
+          this.live()
+        } catch (error) {
+          this.live()
+          // The row fails (the droplet gone, or its list refused), and the
+          // machine leaves the hold (a gone one unreachable, so P10's passes
+          // can end it).
+          if (error instanceof ProviderError && error.kind === 'missing')
+            this.failRestore(row.id, DESTROYED_DURING_RESTORE)
+          else {
+            const reason = `The restore of ${row.machine} cannot be resumed: ${(error as Error).message}`
+            this.log(reason)
+            this.failRestore(row.id, reason)
+          }
+          await this.endRestore(row.id)
+          return
+        }
+        if (actionId != null) {
+          adopted = true
+          this.db
+            .prepare('UPDATE test_restores SET action_id=? WHERE id=?')
+            .run(actionId, row.id)
+        }
+      }
+      if (actionId == null) {
+        this.log(`No action to resume for the restore of ${row.machine}`)
+        this.failRestore(
+          row.id,
+          'The master restarted before the action was sent',
+        )
+      } else {
+        this.log(
+          `Resuming restore of ${row.machine} from ${row.snapshot} (${adopted ? 'adopted action' : 'action'} ${actionId})`,
+        )
+        try {
+          await cloud.waitAction(actionId, this.signal)
+          this.live()
+        } catch (error) {
+          this.live()
+          this.failRestore(row.id, this.restoreFailure(row.machine, error))
+        }
+      }
+      await this.endRestore(row.id)
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+    }
   }
 
   /**

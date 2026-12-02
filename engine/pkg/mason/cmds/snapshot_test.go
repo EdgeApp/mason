@@ -425,3 +425,132 @@ func TestSnapshotHelp(t *testing.T) {
 		t.Errorf("machine help = %q, %v", out, err)
 	}
 }
+
+func TestMachineRestore(t *testing.T) {
+	fastSnapshots(t)
+	machines := loadMachines(t)
+	restore := func(fields map[string]any) map[string]any {
+		out := map[string]any{"id": 1, "snapshot": "ts-abcdefghij", "state": "done", "startedAt": 1796030400000, "endedAt": 1796030520000}
+		for k, v := range fields {
+			if v == nil {
+				delete(out, k)
+			} else {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	shown := func(state string, reason any, r map[string]any) exchange {
+		return with(t, machines.ShowRestored, map[string]any{"state": state, "reason": reason, "restore": r})
+	}
+	running := restore(map[string]any{"state": "running", "endedAt": nil})
+	run := func(exchanges ...exchange) (string, error, *machinesAPI) {
+		m := newMachinesAPI(t, exchanges...)
+		out, _, err := runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one"}, m.args()...)...)
+		return out, err, m
+	}
+	first := "restoring: restore 1 from ts-abcdefghij\n"
+	// It waits until the machine is out of restoring and the restore is done.
+	out, err, m := run(machines.Restore, shown("restoring", nil, running), shown("restoring", nil, running), machines.ShowRestored)
+	if err != nil || out != first+"machine ready\n" {
+		t.Errorf("restore = %q, %v", out, err)
+	}
+	if len(m.bodies) != 1 || m.bodies[0] != `{"snapshot":"e2-one"}` {
+		t.Errorf("body = %v", m.bodies)
+	}
+	// The machine out of restoring with the restore still running: it keeps polling.
+	out, err, m = run(machines.Restore, shown("ready", nil, running), machines.ShowRestored)
+	if err != nil || out != first+"machine ready\n" || len(m.seen()) != 3 {
+		t.Errorf("still running = %q, %v %v", out, err, m.seen())
+	}
+	// A done restore of an init-failed machine exits 0 and does not judge its old reason.
+	out, err, _ = run(machines.Restore, shown("init-failed", "the init script exited 3", restore(nil)))
+	if err != nil || out != first+"machine init-failed\n" {
+		t.Errorf("init-failed done = %q, %v", out, err)
+	}
+	// A failed restore exits 1 with its reason, whatever the machine's state.
+	failed := restore(map[string]any{"state": "failed", "reason": "DigitalOcean action 2703 failed"})
+	out, err, _ = run(machines.Restore, shown("ready", nil, failed))
+	if exitCode(err) != 1 || err.Error() != "Restore failed: DigitalOcean action 2703 failed" || out != first+"machine ready\n" {
+		t.Errorf("failed = %q, %v", out, err)
+	}
+	unreachable := "Restore from ts-abcdefghij left the machine unreachable"
+	out, err, _ = run(machines.Restore, shown("init-failed", unreachable, restore(map[string]any{"state": "failed", "reason": unreachable})))
+	if exitCode(err) != 1 || err.Error() != "Restore failed: "+unreachable || out != first+"machine init-failed\n" {
+		t.Errorf("unreachable = %q, %v", out, err)
+	}
+	// Another restore after this one.
+	_, err, _ = run(machines.Restore, shown("ready", nil, restore(map[string]any{"id": 2})))
+	if exitCode(err) != 1 || err.Error() != "Another restore replaced this one: mason machine show tm-abcdefghij" {
+		t.Errorf("replaced = %v", err)
+	}
+	_, err, _ = run(machines.Restore, shown("ready", nil, nil))
+	if exitCode(err) != 1 || !strings.Contains(err.Error(), "Another restore replaced this one") {
+		t.Errorf("no restore = %v", err)
+	}
+	// --no-wait prints the restore alone; --json the answer.
+	m = newMachinesAPI(t, machines.Restore)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one", "--no-wait"}, m.args()...)...)
+	if err != nil || out != first || len(m.seen()) != 1 {
+		t.Errorf("--no-wait = %q, %v %v", out, err, m.seen())
+	}
+	m = newMachinesAPI(t, machines.Restore)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one", "--no-wait", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, machines.Restore.Answer) {
+		t.Errorf("--no-wait --json = %q, %v", out, err)
+	}
+	m = newMachinesAPI(t, machines.Restore, machines.ShowRestored)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, machines.ShowRestored.Answer) || errOut != first+"machine ready\n" {
+		t.Errorf("--json = %q %q, %v", out, errOut, err)
+	}
+	// The master lost while it waits.
+	lostM := lostAfter(t, 1, machines.Restore)
+	_, _, err = runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one"}, lostM.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "Lost the master; the restore goes on: mason machine show tm-abcdefghij" {
+		t.Errorf("lost = %v", err)
+	}
+	// A refusal, and one while it waits.
+	other := exchange{Method: "POST", Path: machines.Restore.Path, Status: 422,
+		Answer: json.RawMessage(`{"error":"Snapshot ts-abcdefghij is of test machine tm-bcdefghijk, not tm-abcdefghij"}`)}
+	m = newMachinesAPI(t, other)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 422: Snapshot ts-abcdefghij is of test machine tm-bcdefghijk, not tm-abcdefghij" {
+		t.Errorf("422: %v", err)
+	}
+	m = newMachinesAPI(t, machines.Restore)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one"}, m.args()...)...); exitCode(err) != 1 ||
+		!strings.Contains(err.Error(), "HTTP 404") {
+		t.Errorf("404 while waiting: %v", err)
+	}
+	for _, answer := range []string{`[]`, `{"id":"tm-abcdefghij","state":"restoring"}`} {
+		m = newMachinesAPI(t, exchange{Method: "POST", Path: machines.Restore.Path, Status: 202, Answer: json.RawMessage(answer)})
+		if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "restore", "tm-abcdefghij", "e2-one"}, m.args()...)...); err == nil ||
+			!strings.Contains(err.Error(), "not the JSON expected") {
+			t.Errorf("%s: %v", answer, err)
+		}
+	}
+	for _, argv := range [][]string{{"machine", "restore", "tm-abcdefghij"}, {"machine", "restore", "a", "b", "c"}, {"machine", "restore", "a", "b", "--stop"}} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "restore", "a", "b", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+	// show prints the restore line, with the reason when it failed.
+	m = newMachinesAPI(t, machines.ShowRestored)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || !strings.HasSuffix(out, "restore:      ts-abcdefghij done\n") {
+		t.Errorf("show = %q, %v", out, err)
+	}
+	m = newMachinesAPI(t, shown("ready", nil, failed))
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || !strings.Contains(out, "restore:      ts-abcdefghij failed: DigitalOcean action 2703 failed\n") {
+		t.Errorf("show failed = %q, %v", out, err)
+	}
+	m = newMachinesAPI(t, machines.Show)
+	if out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...); err != nil || strings.Contains(out, "restore:") {
+		t.Errorf("show never restored = %q, %v", out, err)
+	}
+}
