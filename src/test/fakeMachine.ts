@@ -1,11 +1,23 @@
-import { spawn } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { createServer, type Server as NetServer, type Socket } from 'node:net'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import {
+  connect,
+  createServer,
+  type Server as NetServer,
+  type Socket,
+} from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import ssh2 from 'ssh2'
+import ssh2, { type PseudoTtyInfo, type ServerChannel } from 'ssh2'
 
 const { Server, utils } = ssh2
+
+/** OpenSSH's sftp-server, where macOS and Debian put it. */
+const SFTP_SERVER = [
+  '/usr/libexec/sftp-server',
+  '/usr/lib/openssh/sftp-server',
+  '/usr/lib/sftp-server',
+].find((file) => existsSync(file))
 
 /** The lines of a heredoc `cat > <target> <<'MARKER'` in a bootstrap script. */
 export function bootstrapFile(script: string, target: string): string {
@@ -21,12 +33,22 @@ export function bootstrapFile(script: string, target: string): string {
  * an image's own host key, as a droplet's sshd does, and takes the master's
  * host key and authorized key from the bootstrap script (`bootstrap`, or
  * later with `hold`). Root's commands run with bash in a temporary
- * directory that stands for `/root`.
+ * directory that stands for `/root`; a shell is bash reading the channel,
+ * sftp is OpenSSH's sftp-server in that directory, and `direct-tcpip`
+ * connects on 127.0.0.1.
  */
 export class FakeMachine {
   readonly dir: string
   /** Every command run, as given. */
   readonly commands: string[] = []
+  /** Every pty asked for, and every window change after it. */
+  readonly ptys: Array<Pick<PseudoTtyInfo, 'term' | 'rows' | 'cols'>> = []
+  /** The environment each session asked to pass. */
+  readonly envs: Array<Record<string, string>> = []
+  /** Every `direct-tcpip` opened: `host:port`. */
+  readonly forwards: string[] = []
+  /** How many SSH connections were made. */
+  connections = 0
   port = 0
   private listener: NetServer | undefined
   private readonly image = utils.generateKeyPairSync('ed25519')
@@ -113,43 +135,101 @@ export class FakeMachine {
           ctx.accept()
         else ctx.reject(['publickey'])
       })
+      client.on('ready', () => {
+        this.connections++
+      })
       client.on('session', (accept) => {
         const session = accept()
+        const env: Record<string, string> = {}
+        this.envs.push(env)
+        let child: ChildProcessWithoutNullStreams | undefined
+        session.on('pty', (acceptPty, _reject, info) => {
+          this.ptys.push({ term: info.term, rows: info.rows, cols: info.cols })
+          acceptPty?.()
+        })
+        session.on('window-change', (acceptChange, _reject, info) => {
+          this.ptys.push({ term: '', rows: info.rows, cols: info.cols })
+          acceptChange?.()
+        })
+        session.on('env', (acceptEnv, _reject, info) => {
+          env[info.key] = info.val
+          acceptEnv?.()
+        })
         session.on('exec', (acceptExec, _reject, info) => {
-          const stream = acceptExec()
           this.commands.push(info.command)
-          const child = spawn(
+          child = this.run(
+            acceptExec(),
             'bash',
             ['-c', info.command.replaceAll('/root/', `${this.dir}/`)],
-            {
-              cwd: this.dir,
-              env: { PATH: process.env.PATH, HOME: this.dir },
-              detached: true,
-            },
+            env,
           )
-          child.stdout.pipe(stream, { end: false })
-          child.stderr.pipe(stream.stderr, { end: false })
-          stream.pipe(child.stdin)
-          child.stdin.on('error', () => undefined)
-          stream.on('close', () => {
-            if (child.exitCode == null && child.pid != null)
-              try {
-                process.kill(-child.pid, 'SIGKILL')
-              } catch {
-                // Already gone.
-              }
-          })
-          child.on('close', (code, signal) => {
-            if (code != null) stream.exit(code)
-            else stream.exit(signal ?? 'KILL', false, '')
-            stream.end()
-          })
         })
-        session.on('signal', (acceptSignal) => acceptSignal?.())
+        session.on('shell', (acceptShell) => {
+          child = this.run(acceptShell(), 'bash', ['-s'], env)
+        })
+        session.on('subsystem', (acceptSubsystem, reject, info) => {
+          if (info.name !== 'sftp' || SFTP_SERVER == null) {
+            reject?.()
+            return
+          }
+          child = this.run(acceptSubsystem(), SFTP_SERVER, ['-e'], env)
+        })
+        session.on('signal', (acceptSignal, _reject, info) => {
+          acceptSignal?.()
+          if (child?.pid != null)
+            try {
+              process.kill(-child.pid, `SIG${info.name}` as NodeJS.Signals)
+            } catch {
+              // Already gone.
+            }
+        })
+      })
+      client.on('tcpip', (acceptTcp, reject, info) => {
+        this.forwards.push(`${info.destIP}:${info.destPort}`)
+        const socket = connect(info.destPort, info.destIP)
+        socket.once('error', () => reject?.())
+        socket.once('connect', () => {
+          const stream = acceptTcp()
+          socket.pipe(stream).pipe(socket)
+          socket.on('error', () => stream.close())
+          stream.on('close', () => socket.destroy())
+        })
       })
     })
     this.servers.set(hostKey, server)
     return server
+  }
+
+  /** Runs a program for a channel in the machine's directory, piping both ways. */
+  private run(
+    stream: ServerChannel,
+    command: string,
+    argv: string[],
+    env: Record<string, string>,
+  ): ChildProcessWithoutNullStreams {
+    const child = spawn(command, argv, {
+      cwd: this.dir,
+      env: { PATH: process.env.PATH, HOME: this.dir, ...env },
+      detached: true,
+    })
+    child.stdout.pipe(stream, { end: false })
+    child.stderr.pipe(stream.stderr, { end: false })
+    stream.pipe(child.stdin)
+    child.stdin.on('error', () => undefined)
+    stream.on('close', () => {
+      if (child.exitCode == null && child.pid != null)
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          // Already gone.
+        }
+    })
+    child.on('close', (code, signal) => {
+      if (code != null) stream.exit(code)
+      else stream.exit(signal?.replace(/^SIG/, '') ?? 'KILL', false, '')
+      stream.end()
+    })
+    return child
   }
 
   async close(): Promise<void> {

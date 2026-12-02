@@ -9,6 +9,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -26,9 +28,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/masonengine"
@@ -415,5 +421,283 @@ func TestE2E_MasonTarget(t *testing.T) {
 	// The local daemon was never started.
 	if r := e.run(nil, "", "daemon", "status"); r.code != 3 {
 		t.Errorf("a local daemon runs: exit %d", r.code)
+	}
+}
+
+// sshRelay is a master's SSH side for the built mason: the certificate
+// trade, signed by its own CA, and /api/v2/ssh/<id>: an echo for tm-echo,
+// a 503 for tm-busy, else an SSH server with the relay's host key that
+// accepts the CA's certificate for that machine and answers each exec with
+// "ran: <command>" (exit 7 for `exit 7`).
+type sshRelay struct {
+	*httptest.Server
+	pin      string
+	ca, host ssh.Signer
+	mu       sync.Mutex
+	trades   int
+	validFor time.Duration
+	ran      []string
+}
+
+func newSSHRelay(t *testing.T, apiKey string) *sshRelay {
+	t.Helper()
+	signer := func() ssh.Signer {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	r := &sshRelay{ca: signer(), host: signer(), validFor: 24 * time.Hour}
+	r.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer "+apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, "An API key is required\n")
+			return
+		}
+		if id, ok := strings.CutPrefix(req.URL.Path, "/api/v2/ssh/"); ok {
+			r.socket(w, req, id)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v2/test-machines/"), "/ssh-certificate")
+		var body struct {
+			PublicKey string `json:"publicKey"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(body.PublicKey))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":"Not an ssh-ed25519 key"}`)
+			return
+		}
+		r.mu.Lock()
+		r.trades++
+		serial, validFor := r.trades, r.validFor
+		r.mu.Unlock()
+		cert := &ssh.Certificate{Key: pub, Serial: uint64(serial), CertType: ssh.UserCert, KeyId: "key:k1/" + id, ValidPrincipals: []string{id},
+			ValidAfter: uint64(time.Now().Add(-time.Minute).Unix()), ValidBefore: uint64(time.Now().Add(validFor).Unix()),
+			Permissions: ssh.Permissions{Extensions: map[string]string{"permit-pty": ""}}}
+		if err := cert.SignCert(rand.Reader, r.ca); err != nil {
+			t.Error(err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"certificate": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert))), "serial": serial,
+			"user": id, "relayHostKey": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(r.host.PublicKey()))),
+			"validAfter": time.Now().UnixMilli(), "validBefore": time.Now().Add(validFor).UnixMilli()})
+	}))
+	t.Cleanup(r.Close)
+	sum := sha256.Sum256(r.Certificate().RawSubjectPublicKeyInfo)
+	r.pin = "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
+	return r
+}
+
+func (r *sshRelay) tradeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.trades
+}
+
+func (r *sshRelay) socket(w http.ResponseWriter, req *http.Request, id string) {
+	if id == "tm-busy" {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, "This Mason host is waiting for its master.\n")
+		return
+	}
+	c, err := websocket.Accept(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	conn := websocket.NetConn(req.Context(), c, websocket.MessageBinary)
+	if id == "tm-echo" {
+		_, _ = io.Copy(conn, conn)
+		return
+	}
+	checker := &ssh.CertChecker{IsUserAuthority: func(auth ssh.PublicKey) bool { return bytes.Equal(auth.Marshal(), r.ca.PublicKey().Marshal()) }}
+	config := &ssh.ServerConfig{PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if meta.User() != id {
+			return nil, fmt.Errorf("user %s on %s", meta.User(), id)
+		}
+		return checker.Authenticate(meta, key)
+	}}
+	config.AddHostKey(r.host)
+	sc, chans, reqs, err := ssh.NewServerConn(conn, config)
+	if err != nil {
+		return
+	}
+	defer sc.Close()
+	go ssh.DiscardRequests(reqs)
+	for nc := range chans {
+		if nc.ChannelType() != "session" {
+			_ = nc.Reject(ssh.Prohibited, "sessions only")
+			continue
+		}
+		ch, chReqs, err := nc.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer ch.Close()
+			for rq := range chReqs {
+				if rq.Type != "exec" {
+					_ = rq.Reply(false, nil)
+					continue
+				}
+				var exec struct{ Command string }
+				_ = ssh.Unmarshal(rq.Payload, &exec)
+				_ = rq.Reply(true, nil)
+				r.mu.Lock()
+				r.ran = append(r.ran, sc.User()+" "+exec.Command)
+				r.mu.Unlock()
+				fmt.Fprintf(ch, "ran: %s\n", exec.Command)
+				status := uint32(0)
+				if exec.Command == "exit 7" {
+					status = 7
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+				return
+			}
+		}()
+	}
+}
+
+// The built mason ssh against a relay stand-in: --ensure-cert stores and
+// renews the certificate, --proxy carries bytes both ways over the pinned
+// WebSocket and reports a refusal, and, with OpenSSH on this computer,
+// mason ssh and an ssh-config block reach the stand-in's SSH server with
+// the certificate.
+func TestE2E_MasonSsh(t *testing.T) {
+	e := newBinE2E(t)
+	r := newSSHRelay(t, "e2e-key")
+	home := filepath.Join(e.dir, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".mason"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf(`{"version":1,"defaults":{},"targets":{"t":{"url":%q,"pin":%q,"key":"e2e-key","node":"master"}}}`, r.URL, r.pin)
+	if err := os.WriteFile(filepath.Join(home, ".mason", "config.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".mason", "ssh")
+	sum := sha256.Sum256([]byte("e2e-key"))
+	tag := fmt.Sprintf("%x", sum[:8])
+
+	// The certificate: traded once, stored, reused.
+	res := e.ok("ssh", "--ensure-cert", "--target", "t", "tm-echo")
+	certPath := filepath.Join(dir, "certs", "t", tag, "tm-echo-cert.pub")
+	if res.stdout != certPath+"\n" {
+		t.Errorf("--ensure-cert printed %q, want %s", res.stdout, certPath)
+	}
+	data, err := os.ReadFile(certPath)
+	if err != nil || !strings.HasPrefix(string(data), "ssh-ed25519-cert-v01@openssh.com ") {
+		t.Fatalf("certificate: %v %q", err, data)
+	}
+	for _, p := range []string{filepath.Join(dir, "id_ed25519"), certPath} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: %v %v", p, fi, err)
+		}
+	}
+	e.ok("ssh", "--ensure-cert", "--target", "t", "tm-echo")
+	if n := r.tradeCount(); n != 1 {
+		t.Errorf("trades %d, want 1", n)
+	}
+	// Less than an hour left: traded again on the next use.
+	r.mu.Lock()
+	r.validFor = 30 * time.Minute
+	r.mu.Unlock()
+	e.ok("ssh", "--ensure-cert", "--target", "t", "tm-renew")
+	e.ok("ssh", "--ensure-cert", "--target", "t", "tm-renew")
+	if n := r.tradeCount(); n != 3 {
+		t.Errorf("trades %d, want 3", n)
+	}
+	r.mu.Lock()
+	r.validFor = 24 * time.Hour
+	r.mu.Unlock()
+
+	// --proxy: bytes both ways, nothing else on stdout; it ends when ssh
+	// closes its stdin.
+	cmd := exec.Command(e.bin, "ssh", "--proxy", "--target", "t", "tm-echo")
+	cmd.Env = e.env
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	msg := "SSH-2.0-OpenSSH_10.3\r\n" + strings.Repeat("0123456789", 20000)
+	go func() { _, _ = io.WriteString(stdin, msg) }()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(stdout, got); err != nil || string(got) != msg {
+		t.Errorf("echo: %v (%d bytes)", err, len(got))
+	}
+	stdin.Close()
+	rest, _ := io.ReadAll(stdout)
+	if err := cmd.Wait(); err != nil || len(rest) != 0 || stderr.Len() != 0 {
+		t.Errorf("--proxy: %v, then %q, stderr %q", err, rest, stderr.String())
+	}
+
+	// A refused upgrade: one line on stderr, nothing on stdout, exit 1.
+	res = e.run(nil, "", "ssh", "--proxy", "--target", "t", "tm-busy")
+	if res.code != 1 || res.stdout != "" || res.stderr != "mason: t refused the SSH connection: 503 This Mason host is waiting for its master.\n" {
+		t.Errorf("tm-busy: %+v", res)
+	}
+	// A wrong pin: the WebSocket is refused before any byte of SSH.
+	res = e.run(nil, "", "ssh", "--proxy", "--target", "t", "--pin", "sha256//"+strings.Repeat("A", 43)+"=", "tm-echo")
+	if res.code != 1 || res.stdout != "" || !strings.Contains(res.stderr, "does not match the pin") {
+		t.Errorf("wrong pin: %+v", res)
+	}
+	// The key changed since the block was printed.
+	res = e.run(nil, "", "ssh", "--ensure-cert", "--target", "t", "--key-tag", "0000000000000000", "tm-echo")
+	if res.code != 0 || res.stdout != "" || !strings.Contains(res.stderr, "print it again") {
+		t.Errorf("--key-tag: %+v", res)
+	}
+
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Log("no OpenSSH here: mason ssh and the ssh-config block are not run")
+		return
+	}
+	// mason ssh runs OpenSSH through mason ssh --proxy, as the machine's
+	// user, with the certificate, and exits with its status.
+	if res = e.ok("ssh", "--target", "t", "tm-real", "--", "echo", "hi"); res.stdout != "ran: echo hi\n" {
+		t.Errorf("mason ssh: %+v", res)
+	}
+	if res = e.run(nil, "", "ssh", "--target", "t", "tm-real", "--", "exit", "7"); res.code != 7 {
+		t.Errorf("exit 7: %+v", res)
+	}
+	// The ssh-config block, with OpenSSH itself.
+	res = e.ok("ssh-config", "--target", "t")
+	block := filepath.Join(e.dir, "ssh_config")
+	if err := os.WriteFile(block, []byte(res.stdout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user := []string{}
+	if strings.HasPrefix(res.stdout, "#") {
+		user = []string{"-l", "tm-block"} // OpenSSH before 10.2
+	}
+	sshCmd := exec.Command("ssh", append(append([]string{"-F", block, "-o", "BatchMode=yes"}, user...), "tm-block", "uname")...)
+	sshCmd.Env = e.env
+	var sshErr bytes.Buffer
+	sshCmd.Stderr = &sshErr
+	// stderr may hold OpenSSH's warnings (the stand-in offers no
+	// post-quantum key exchange).
+	out, err := sshCmd.Output()
+	if err != nil || string(out) != "ran: uname\n" {
+		t.Errorf("ssh -F block: %v\n%s%s\n%s", err, out, sshErr.String(), res.stdout)
+	}
+	r.mu.Lock()
+	ran := slices.Clone(r.ran)
+	r.mu.Unlock()
+	if !slices.Equal(ran, []string{"tm-real echo hi", "tm-real exit 7", "tm-block uname"}) {
+		t.Errorf("ran %v", ran)
 	}
 }

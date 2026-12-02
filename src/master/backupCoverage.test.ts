@@ -30,6 +30,7 @@ import {
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { localOperator } from './roles.js'
+import ssh2 from 'ssh2'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -61,6 +62,7 @@ const CONFIGURATION = [
   'projects',
   'settings',
   'storage_locations',
+  'ssh_certificates',
 ]
 /**
  * History and state no settings edit writes, backed up by the hourly tick.
@@ -133,6 +135,7 @@ const SETTINGS_AREAS = [
   'signIn',
   'storage',
   'testMachines',
+  'sshCa',
 ]
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
@@ -526,6 +529,19 @@ describe('Backup coverage of the 1.x master schema', function () {
         regions: ['nyc3'],
         maxTtlMinutes: 600,
       })
+      // The SSH CA, made on the push-then-save path (backups are configured),
+      // and a certificate it issued.
+      await master.sshCa.ensure()
+      db.prepare(
+        'INSERT INTO ssh_certificates(serial,machine,principal,key_fingerprint,valid_after,valid_before,issued_at,revoked_at) VALUES(1,?,?,?,?,?,?,NULL)',
+      ).run(
+        'tm-aaaaaaaaaa',
+        `key:${listed.id}`,
+        'SHA256:coverage',
+        clock - 300_000,
+        clock + 86_400_000,
+        clock,
+      )
       for (const table of [...CONFIGURATION, ...CLEARED_ON_RESTORE])
         assert(
           db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() != null,
@@ -1096,6 +1112,145 @@ describe('Backup coverage of the 1.x master schema', function () {
           assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
           assert(rowsOf(restored.db, table).length > 0, table)
         }
+      } finally {
+        restored.db.close()
+      }
+    })
+
+    it('U13.22o the SSH CA is saved only once the backup holding it is pushed, and nothing is saved when the push fails', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      // Start from no CA, as a master that never issued a certificate.
+      db.prepare("DELETE FROM settings WHERE area='sshCa'").run()
+      const pushes = commits()
+      renameSync(bare, `${bare}.away`)
+      try {
+        await assert.rejects(master.sshCa.ensure(), (error: Error) => {
+          assert.equal(error.constructor.name, 'BackupFailed')
+          return true
+        })
+      } finally {
+        renameSync(`${bare}.away`, bare)
+      }
+      assert.equal(master.sshCa.stored(), undefined, 'saved without its push')
+      assert.equal(commits(), pushes)
+      await quiet()
+      const before = commits()
+      const ca = await master.sshCa.ensure()
+      assert.equal(commits(), before + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        const pushed = JSON.parse(
+          (
+            snapshot
+              .prepare("SELECT value FROM settings WHERE area='sshCa'")
+              .get() as { value: string }
+          ).value,
+        )
+        assert.deepEqual(pushed, ca)
+        assert(
+          snapshot
+            .prepare("SELECT 1 FROM audit WHERE action='sshCa.create'")
+            .get() != null,
+          'the push holds its audit row',
+        )
+      } finally {
+        snapshot.close()
+      }
+      assert.deepEqual(master.sshCa.stored(), ca)
+      assert.equal(
+        master.notices().some((notice) => notice.includes('SSH CA')),
+        false,
+      )
+    })
+
+    it('U13.22p a certificate issue backs up within the debounce; ssh.session and testMachine.* rows do not mark an edit', async () => {
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      master.database.audit(localOperator, 'ssh.session', 'tm-aaaaaaaaaa')
+      master.database.audit(
+        localOperator,
+        'testMachine.create',
+        'tm-aaaaaaaaaa',
+      )
+      master.database.audit(
+        localOperator,
+        'testMachine.destroy',
+        'tm-aaaaaaaaaa',
+      )
+      assert.equal(live().length, 0, 'an hourly-state row scheduled a backup')
+      const pushes = commits()
+      const pair = ssh2.utils.generateKeyPairSync('ed25519')
+      const issued = await master.sshCa.issue({
+        actor: localOperator,
+        machine: 'tm-bbbbbbbbbb',
+        publicKey: pair.public,
+        hours: 24,
+      })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.equal(
+          (
+            snapshot
+              .prepare('SELECT machine FROM ssh_certificates WHERE serial=?')
+              .get(issued.serial) as { machine: string }
+          ).machine,
+          'tm-bbbbbbbbbb',
+        )
+      } finally {
+        snapshot.close()
+      }
+    })
+
+    it('U13.22q a restore keeps the certificates, the testMachines, sshCa and cluster settings with sshCertHours', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      await master.settings.set(localOperator, 'cluster', {
+        offlineGraceHours: 36,
+        sshCertHours: 48,
+      })
+      await master.settings.set(localOperator, 'testMachines', {
+        maxTtlMinutes: 900,
+      })
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, 'restored-ssh.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-ssh-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        assert.deepEqual(
+          rowsOf(restored.db, 'ssh_certificates'),
+          rowsOf(db, 'ssh_certificates'),
+        )
+        assert(rowsOf(restored.db, 'ssh_certificates').length >= 2)
+        const value = (area: string): unknown =>
+          JSON.parse(
+            (
+              restored.db
+                .prepare('SELECT value FROM settings WHERE area=?')
+                .get(area) as { value: string }
+            ).value,
+          )
+        assert.deepEqual(value('cluster'), {
+          offlineGraceHours: 36,
+          sshCertHours: 48,
+        })
+        assert.deepEqual(value('testMachines'), { maxTtlMinutes: 900 })
+        assert.deepEqual(value('sshCa'), master.sshCa.stored())
       } finally {
         restored.db.close()
       }

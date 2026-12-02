@@ -1,5 +1,5 @@
 import express, { Router, type Request } from 'express'
-import { actorOf, apiErrors, authenticate, json } from './api.js'
+import { actorOf, apiErrors, authenticate, Conflict, json } from './api.js'
 import {
   listPlatforms,
   noneAnswered,
@@ -11,6 +11,10 @@ import type { TestMachinesSetting } from './machines/settings.js'
 import { parseRange } from './machines/versions.js'
 import { allow } from './permissions.js'
 import { MachineRefusal } from './machines/machines.js'
+import { BackupFailed } from './backup.js'
+import { sshCertHoursOf } from './hostSettings.js'
+import { Forbidden } from './roles.js'
+import { UNBACKED_CA } from './relay/sshCa.js'
 import type { Master } from './runtime.js'
 import type {
   TestMachine,
@@ -18,6 +22,7 @@ import type {
   TestMachinePlatforms,
   TestMachinePlatformsRefusal,
   TestMachineSpend,
+  TestMachineSshCertificate,
 } from '../shared/api/index.js'
 
 /** An answer with a status the error mapping has no class for. */
@@ -226,6 +231,62 @@ export function testMachinesApi(master: Master): Router {
       const machine = await master.testMachines.destroy(actor, id)
       res.status(202)
       return machine
+    }),
+  )
+  router.post(
+    '/api/v2/test-machines/:id/ssh-certificate',
+    // The permission is checked before the body is read or the id looked up.
+    (_req, res, next) => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      if (actor.keyId == null)
+        throw new Forbidden('SSH certificates are for API keys')
+      next()
+    },
+    express.json({ limit: '64kb' }),
+    json(async (req, res): Promise<TestMachineSshCertificate | undefined> => {
+      const actor = actorOf(res)
+      const id = String(req.params.id)
+      const row = master.testMachines.access(actor, id)
+      if (row.state !== 'ready' && row.state !== 'init-failed')
+        throw new Conflict(
+          `Test machine ${id} is ${row.state}; SSH certificates are for ready machines`,
+        )
+      const publicKey = (req.body as { publicKey?: unknown } | undefined)
+        ?.publicKey
+      if (
+        typeof publicKey !== 'string' ||
+        publicKey.length > 1000 ||
+        !/^ssh-ed25519 [A-Za-z0-9+/=]+( [^\r\n]*)?\s*$/.test(publicKey)
+      )
+        throw new Error('publicKey is an ssh-ed25519 public key line')
+      let issued
+      try {
+        issued = await master.sshCa.issue({
+          actor,
+          machine: id,
+          publicKey: publicKey.trim(),
+          hours: sshCertHoursOf(master.settings.value('cluster')),
+        })
+      } catch (error) {
+        if (!(error instanceof BackupFailed)) throw error
+        res.status(502).json({
+          error: `The SSH CA could not be backed up, so it was not made: ${error.message}`,
+        })
+        return undefined
+      }
+      master.relay.certificateIssued(issued)
+      const ca = master.sshCa.stored()!
+      const warning = master.sshCa.notice()
+      return {
+        certificate: issued.certificate,
+        serial: issued.serial,
+        validAfter: issued.validAfter,
+        validBefore: issued.validBefore,
+        user: id,
+        relayHostKey: ca.hostPublicKey,
+        ...(warning == null ? {} : { warning: UNBACKED_CA }),
+      }
     }),
   )
   router.use('/api/v2/test-machines', apiErrors)
