@@ -98,3 +98,36 @@ func TestDriverOutputDirFallsBackToReportDir(t *testing.T) {
 		t.Errorf("attachToRunConfig OutputDir = %q, want /r", got)
 	}
 }
+
+// A team the daemon's configuration names (Mason's engine: config.json's
+// engine.wda) wins over the caller's team, as the CLI sends its own
+// MAESTRO_TEAM_ID, and over the daemon's environment; its bundle id goes
+// with it, so the build is cached under both.
+func TestAttachToRunConfigConfiguredWDA(t *testing.T) {
+	t.Setenv("MAESTRO_TEAM_ID", "TEAMENV001")
+	configured := &daemon.ConfiguredWDA{TeamID: "TEAMCFG001", BundleID: "com.example.mason.wda"}
+	for _, attach := range []daemon.AttachConfig{
+		{Platform: "ios", ConfiguredWDA: configured},
+		{Platform: "ios", TeamID: "TEAMCLI001", ConfiguredWDA: configured},
+		{Platform: "ios", TeamID: "TEAMCLI001", WDABundleID: "com.caller.wda", ConfiguredWDA: configured},
+	} {
+		rc := attachToRunConfig("00000000-0000000000000000", attach)
+		if rc.TeamID != "TEAMCFG001" || rc.WDABundleID != "com.example.mason.wda" {
+			t.Errorf("%+v: team %q bundle %q, want the configured ones", attach, rc.TeamID, rc.WDABundleID)
+		}
+	}
+	// A configured team without a bundle id clears the caller's.
+	rc := attachToRunConfig("00000000-0000000000000000", daemon.AttachConfig{Platform: "ios", WDABundleID: "com.caller.wda",
+		ConfiguredWDA: &daemon.ConfiguredWDA{TeamID: "TEAMCFG001"}})
+	if rc.TeamID != "TEAMCFG001" || rc.WDABundleID != "" {
+		t.Errorf("team %q bundle %q", rc.TeamID, rc.WDABundleID)
+	}
+	// Without one (maestro-d-hub, the local daemons): the caller's team,
+	// then the environment, as before.
+	if rc := attachToRunConfig("00000000-0000000000000000", daemon.AttachConfig{Platform: "ios", TeamID: "TEAMCLI001", WDABundleID: "com.caller.wda"}); rc.TeamID != "TEAMCLI001" || rc.WDABundleID != "com.caller.wda" {
+		t.Errorf("caller's team: %q %q", rc.TeamID, rc.WDABundleID)
+	}
+	if rc := attachToRunConfig("00000000-0000000000000000", daemon.AttachConfig{Platform: "ios"}); rc.TeamID != "TEAMENV001" {
+		t.Errorf("environment's team: %q", rc.TeamID)
+	}
+}

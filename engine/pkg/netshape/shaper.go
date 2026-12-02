@@ -66,6 +66,13 @@ func (e *FetchError) Unwrap() error { return e.Err }
 // ErrNotConfigured when neither has them, a *ConfigError when the file cannot be
 // used.
 func (s *Shaper) Device() (Device, error) {
+	d, _, err := s.lookup()
+	return d, err
+}
+
+// lookup is Device with the config it came from, whose secretsFile the
+// call's secrets come from.
+func (s *Shaper) lookup() (Device, *Config, error) {
 	var cfg *Config
 	if s.Config != nil {
 		cfg = s.Config()
@@ -73,7 +80,7 @@ func (s *Shaper) Device() (Device, error) {
 		var err error
 		cfg, err = LoadConfig(s.ConfigPath)
 		if err != nil {
-			return Device{}, err
+			return Device{}, nil, err
 		}
 	}
 	d, ok := cfg.Lookup(s.DeviceID)
@@ -83,9 +90,9 @@ func (s *Shaper) Device() (Device, error) {
 		}
 	}
 	if !ok || !d.Shapeable() {
-		return Device{}, fmt.Errorf("%w for %s on this host", ErrNotConfigured, s.DeviceID)
+		return Device{}, nil, fmt.Errorf("%w for %s on this host", ErrNotConfigured, s.DeviceID)
 	}
-	return d, nil
+	return d, cfg, nil
 }
 
 // Set sends the device's setTrafficShape call with every value filled.
@@ -93,24 +100,31 @@ func (s *Shaper) Set(ctx context.Context, v Values) (Result, error) {
 	if err := v.Validate(); err != nil {
 		return Result{}, err
 	}
-	d, err := s.Device()
+	d, cfg, err := s.lookup()
 	if err != nil {
 		return Result{}, err
 	}
-	return s.send(ctx, CommandSet, d.Set, v)
+	return s.send(ctx, CommandSet, d.Set, v, cfg)
 }
 
 // Reset sends the device's resetTrafficShape call.
 func (s *Shaper) Reset(ctx context.Context) (Result, error) {
-	d, err := s.Device()
+	d, cfg, err := s.lookup()
 	if err != nil {
 		return Result{}, err
 	}
-	return s.send(ctx, CommandReset, d.Reset, Values{})
+	return s.send(ctx, CommandReset, d.Reset, Values{}, cfg)
 }
 
-func (s *Shaper) send(ctx context.Context, command string, c *Call, v Values) (Result, error) {
-	req, err := Fill(c, v, s.DeviceID)
+func (s *Shaper) send(ctx context.Context, command string, c *Call, v Values, cfg *Config) (Result, error) {
+	var secrets map[string]string
+	if usesSecrets(c) {
+		var err error
+		if secrets, err = ReadSecrets(cfg.SecretsFile); err != nil {
+			return Result{}, err
+		}
+	}
+	req, err := FillSecrets(c, v, s.DeviceID, secrets)
 	if err != nil {
 		return Result{}, err
 	}
@@ -125,7 +139,9 @@ func (s *Shaper) send(ctx context.Context, command string, c *Call, v Values) (R
 	if req.Body != nil {
 		body = bytes.NewReader(req.Body)
 	}
-	shown := redactURL(req.URL)
+	// The path escapes the brackets of a secret's stand-in; show it as
+	// written.
+	shown := strings.ReplaceAll(redactURL(req.ShownURL), "%5Bsecret%5D", "[secret]")
 	hreq, err := http.NewRequestWithContext(ctx, req.Method, req.URL, body)
 	if err != nil {
 		// The parse error repeats the filled URL; keep only its cause.

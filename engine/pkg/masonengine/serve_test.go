@@ -232,7 +232,8 @@ func TestServe_SocketsAndPrincipals(t *testing.T) {
 	if a := e.call(e.opts.AdminSocket, "GET", "/v1/status", e.header("key:7", "developer"), nil); a.status != 200 {
 		t.Fatalf("admin status: %+v", a)
 	}
-	if a := e.admin("GET", "/v1/config/devices", nil); a.status != 200 {
+	// No config API, even with --share-local: masond owns config.json.
+	if a := e.admin("GET", "/v1/config/devices", nil); a.status != 404 || !strings.Contains(a.message(), "no config API") {
 		t.Fatalf("admin config: %+v", a)
 	}
 	// The front socket refuses a request without a valid principal, the
@@ -278,11 +279,11 @@ func TestServe_SocketsAndPrincipals(t *testing.T) {
 			}
 		}
 	}
-	// Remote refusals: shutdown, config, peer links.
+	// Remote refusals: shutdown, peer links; no config API.
 	if a := e.front("POST", "/v1/shutdown", nil); a.status != 403 {
 		t.Fatalf("front shutdown: %+v", a)
 	}
-	if a := e.front("GET", "/v1/config/devices", nil); a.status != 403 {
+	if a := e.front("GET", "/v1/config/devices", nil); a.status != 404 {
 		t.Fatalf("front config: %+v", a)
 	}
 	if a := e.front("GET", "/v1/hub/link", nil); a.status < 400 || !strings.Contains(a.message(), "peer links") {
@@ -364,6 +365,78 @@ func TestServe_WithoutShareLocalSharesNothing(t *testing.T) {
 	}
 	if a := e.front("POST", "/v1/devices", map[string]any{"name": "x", "platform": "android", "create": map[string]any{"name": "x"}}); a.status != 403 || !strings.Contains(a.message(), "shares only nothing") {
 		t.Fatalf("create: %+v", a)
+	}
+}
+
+// Without --share-local the engine shares what config.json lists, live:
+// names, the computer when listed, the per-device and engine maximums, the
+// reservation lead in leases and in GET /v1/hub; no config API on either
+// socket.
+func TestServe_ConfiguredSharing(t *testing.T) {
+	e := startEngine(t, nil, "")
+	e.ready()
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(e.opts.Home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hubLead := func() float64 {
+		a := e.front("GET", "/v1/hub", nil)
+		h, _ := a.body["hub"].(map[string]any)
+		lead, _ := h["reservationLeadSec"].(float64)
+		return lead
+	}
+	if lead := hubLead(); lead != 86400 {
+		t.Fatalf("default lead %v", lead)
+	}
+	write(`{"hubDevices": [{"id": "mock-1", "name": "Bench A", "leaseMax": "2m"}, {"id": "mac", "name": "Screen"}],
+		"engine": {"leaseMax": "5m", "reservationLead": "2h", "wda": {"teamId": "TEAMCFG001"}}}`)
+	var names map[string]string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		a := e.front("GET", "/v1/devices", nil)
+		names = map[string]string{}
+		devs, _ := a.body["devices"].([]any)
+		for _, d := range devs {
+			m := d.(map[string]any)
+			names[m["id"].(string)], _ = m["name"].(string)
+		}
+		if len(names) == 2 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if names["mock-1@scratch"] != "Bench A" || names["mac@scratch"] != "Screen" || len(names) != 2 {
+		t.Fatalf("front list %v", names)
+	}
+	if a := e.admin("GET", "/v1/devices", nil); len(a.ids()) != 3 {
+		t.Fatalf("admin list: %v", a.ids())
+	}
+	if a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-1", "ttlSec": 600}); a.status != 400 || !strings.Contains(a.message(), "maximum of 2m0s") {
+		t.Fatalf("over the device's maximum: %+v", a)
+	}
+	if a := e.front("POST", "/v1/leases", map[string]any{"device": "mock-2"}); a.code() != "DEVICE_NOT_FOUND" {
+		t.Fatalf("unlisted: %+v", a)
+	}
+	if lead := hubLead(); lead != 7200 {
+		t.Fatalf("configured lead %v", lead)
+	}
+	now := time.Now().UTC()
+	reserve := func(after time.Duration) answer {
+		return e.front("POST", "/v1/reservations", map[string]any{"device": "mac", "ttlSec": 60,
+			"startAt": now.Add(after).Format(time.RFC3339), "clientTime": now.Format(time.RFC3339)})
+	}
+	if a := reserve(3 * time.Hour); a.code() != "USAGE" || !strings.Contains(a.message(), "ahead") {
+		t.Fatalf("past the lead: %+v", a)
+	}
+	if a := reserve(time.Hour); a.status != 200 {
+		t.Fatalf("within the lead: %+v", a)
+	}
+	for _, sock := range []string{e.opts.AdminSocket, e.opts.FrontSocket} {
+		if a := e.call(sock, "PUT", "/v1/config/devices/mock-2", e.header("key:7", "developer"), map[string]any{}); a.status != 404 {
+			t.Fatalf("config API on %s: %+v", sock, a)
+		}
 	}
 }
 

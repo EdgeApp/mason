@@ -1,8 +1,10 @@
 // Package netshape reads a host's device config and shapes a device's
 // network through the HTTP calls it holds. <home>/config.json lists the
-// hub's devices: each one's id, optional description, and optional pair of
-// traffic-shaping calls, one that sets the shape and one that resets it.
-// maestro-d fills in the shape's values and makes the configured HTTP request.
+// hub's devices: each one's id, optional name, description, lease maximum
+// and pair of traffic-shaping calls, one that sets the shape and one that
+// resets it. maestro-d fills in the shape's values (and the secrets the
+// calls name, from secretsFile) and makes the configured HTTP request.
+// Mason's engine also reads its engine block (engine.go).
 package netshape
 
 import (
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -75,9 +78,13 @@ type Call struct {
 }
 
 // Device holds one device's entry: its description, which device listings
-// report, and its two traffic-shaping calls, all optional.
+// report, and its two traffic-shaping calls, all optional. Name and
+// LeaseMax are read by Mason's engine only (configured sharing): the name
+// its listings show remote callers, and the longest lease on the device.
 type Device struct {
-	Description string `json:"-"`
+	Name        string        `json:"-"`
+	Description string        `json:"-"`
+	LeaseMax    time.Duration `json:"-"`
 	// Capabilities is config.json's capabilities for the device: any JSON
 	// value, kept as written. maestro-d gives it no meaning.
 	Capabilities json.RawMessage `json:"-"`
@@ -99,6 +106,13 @@ type Config struct {
 	AI *AI
 	// InstallApp is config.json's installApp block, nil without one.
 	InstallApp *InstallApp
+	// Engine is config.json's engine block, nil without one: the
+	// cluster-wide settings Mason's engine reads (engine.go).
+	Engine *Engine
+	// SecretsFile is the absolute path of the JSON file that holds the
+	// values of {{secret:NAME}} in shaping calls (secrets.go); "" without
+	// one.
+	SecretsFile string
 }
 
 // LoadConfig reads config.json. A missing file starts with an empty device list.
@@ -131,6 +145,16 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.AI != nil {
 		cfg.AI.resolve(filepath.Dir(path))
 	}
+	if cfg.SecretsFile != "" {
+		if !filepath.IsAbs(cfg.SecretsFile) {
+			cfg.SecretsFile = filepath.Join(filepath.Dir(path), cfg.SecretsFile)
+		}
+		// Refused at load, as config.json itself is: it holds credentials.
+		// A file that does not exist yet is read (and missed) at send time.
+		if err := checkSecretsMode(cfg.SecretsFile); err != nil {
+			return nil, &ConfigError{Path: path, Err: err}
+		}
+	}
 	return cfg, nil
 }
 
@@ -154,7 +178,9 @@ func decode(data []byte, v any) error {
 // hubDevice is one entry of config.json's hubDevices.
 type hubDevice struct {
 	ID             string          `json:"id"`
+	Name           string          `json:"name,omitempty"`
 	Description    string          `json:"description,omitempty"`
+	LeaseMax       string          `json:"leaseMax,omitempty"`
 	Capabilities   json.RawMessage `json:"capabilities,omitempty"`
 	TrafficShaping *struct {
 		Set   *Call `json:"setTrafficShape"`
@@ -163,19 +189,23 @@ type hubDevice struct {
 }
 
 // ParseConfig decodes and validates a config.json: {"hubDevices": [{"id",
-// "description", "capabilities", "trafficShaping": {"setTrafficShape",
-// "resetTrafficShape"}}]}. Each id must be given once; description,
-// capabilities (any JSON value, a null one as if absent) and trafficShaping are optional,
-// and trafficShaping needs both calls. The optional ai and installApp
-// blocks are validated too (ai.go, installapp.go).
+// "name", "description", "capabilities", "leaseMax", "trafficShaping":
+// {"setTrafficShape", "resetTrafficShape"}}]}. Each id must be given once;
+// name, description, capabilities (any JSON value, a null one as if
+// absent), leaseMax (a duration of at least a minute) and trafficShaping
+// are optional, and trafficShaping needs both calls. The optional ai,
+// installApp and engine blocks and secretsFile are validated too (ai.go,
+// installapp.go, engine.go, secrets.go).
 func ParseConfig(data []byte) (*Config, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("device config must be valid UTF-8")
 	}
 	var file *struct {
-		HubDevices []hubDevice `json:"hubDevices"`
-		AI         *AI         `json:"ai"`
-		InstallApp *InstallApp `json:"installApp"`
+		HubDevices  []hubDevice  `json:"hubDevices"`
+		AI          *AI          `json:"ai"`
+		InstallApp  *InstallApp  `json:"installApp"`
+		Engine      *engineBlock `json:"engine"`
+		SecretsFile string       `json:"secretsFile"`
 	}
 	if err := decode(data, &file); err != nil {
 		return nil, err
@@ -193,7 +223,14 @@ func ParseConfig(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("installApp: %w", err)
 		}
 	}
-	cfg := &Config{Devices: map[string]Device{}, AI: file.AI, InstallApp: file.InstallApp}
+	cfg := &Config{Devices: map[string]Device{}, AI: file.AI, InstallApp: file.InstallApp, SecretsFile: strings.TrimSpace(file.SecretsFile)}
+	if file.Engine != nil {
+		engine, err := file.Engine.parse()
+		if err != nil {
+			return nil, fmt.Errorf("engine: %w", err)
+		}
+		cfg.Engine = engine
+	}
 	for i, e := range file.HubDevices {
 		id := strings.TrimSpace(e.ID)
 		if id == "" {
@@ -202,7 +239,14 @@ func ParseConfig(data []byte) (*Config, error) {
 		if _, dup := cfg.Devices[id]; dup {
 			return nil, &ConfigError{Device: id, Err: errors.New("is listed twice in hubDevices")}
 		}
-		d := Device{Description: strings.TrimSpace(e.Description)}
+		d := Device{Name: strings.TrimSpace(e.Name), Description: strings.TrimSpace(e.Description)}
+		if e.LeaseMax != "" {
+			max, err := parseMinutes(e.LeaseMax)
+			if err != nil {
+				return nil, &ConfigError{Device: id, Err: fmt.Errorf("leaseMax: %w", err)}
+			}
+			d.LeaseMax = max
+		}
 		if c := bytes.TrimSpace(e.Capabilities); len(c) > 0 && !bytes.Equal(c, []byte("null")) {
 			d.Capabilities = c
 		}
@@ -262,13 +306,13 @@ func validateCall(c *Call, isSet bool) error {
 		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 			host = rest[:i]
 		}
-		if strings.Contains(host, "${") {
+		if strings.Contains(host, "${") || strings.Contains(host, secretOpen) {
 			return fmt.Errorf("url %s: placeholders belong in the path or the query string, not the host", redactURL(c.URL))
 		}
 	}
 	// Placeholders are filled before the request, so check the URL's shape
 	// with them standing in as plain values.
-	u, err := url.Parse(placeholder.ReplaceAllString(c.URL, "0"))
+	u, err := url.Parse(anyPlaceholder.ReplaceAllString(c.URL, "0"))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		// Quoted redacted: the message reaches callers and the log.
 		return fmt.Errorf("url %s is not an absolute http or https URL", redactURL(c.URL))

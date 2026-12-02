@@ -193,14 +193,15 @@ func (s *Server) publishConfigChange(old, current *netshape.Config, devices []da
 }
 
 func (s *Server) publishConfigTransition(d daemon.DeviceInfo, old, current *netshape.Config) {
-	was, now := publiclyShared(old, d, s.cfg.ShareLocal), publiclyShared(current, d, s.cfg.ShareLocal)
+	was, now := s.publiclyShared(old, d), s.publiclyShared(current, d)
 	ev := daemon.Event{Device: d.ID}
 	switch {
 	case was && !now:
 		ev.Type, ev.PreviouslyShared = "device.unshared", true
 	case !was && now:
 		ev.Type = "device.shared"
-	case now && daemon.ConfigDescription(old, d) != daemon.ConfigDescription(current, d):
+	case now && (daemon.ConfigDescription(old, d) != daemon.ConfigDescription(current, d) ||
+		s.configuredName(old, d) != s.configuredName(current, d)):
 		ev.Type = "device.updated"
 	default:
 		return
@@ -208,9 +209,58 @@ func (s *Server) publishConfigTransition(d daemon.DeviceInfo, old, current *nets
 	s.Events().Publish(ev)
 }
 
+// publiclyShared is the package's publiclyShared with this hub's mode.
+func (s *Server) publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo) bool {
+	return publiclyShared(cfg, d, s.cfg.ShareLocal, s.cfg.ConfiguredSharing)
+}
+
 // publiclyShared reports whether remote callers see d: a cloud device, one
 // config.json shares, or, with shareLocal (mason-engine serve
-// --share-local), any device; never the computer device.
-func publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo, shareLocal bool) bool {
-	return !daemon.IsComputer(d) && (d.Provider != "" || shareLocal || slices.ContainsFunc(cfg.Shared, func(id string) bool { return daemon.ConfigNames(id, d) }))
+// --share-local), any device. The computer device only under configured
+// sharing (Mason's engine), and only when config.json lists it.
+func publiclyShared(cfg *netshape.Config, d daemon.DeviceInfo, shareLocal, configured bool) bool {
+	listed := slices.ContainsFunc(cfg.Shared, func(id string) bool { return daemon.ConfigNames(id, d) })
+	if daemon.IsComputer(d) {
+		return configured && listed
+	}
+	return d.Provider != "" || shareLocal || listed
+}
+
+// configuredEntry is the config.json entry that shares d, under configured
+// sharing; false otherwise.
+func (s *Server) configuredEntry(cfg *netshape.Config, d daemon.DeviceInfo) (netshape.Device, bool) {
+	if !s.cfg.ConfiguredSharing || cfg == nil {
+		return netshape.Device{}, false
+	}
+	for _, id := range cfg.Shared {
+		if daemon.ConfigNames(id, d) {
+			return cfg.Devices[id], true
+		}
+	}
+	return netshape.Device{}, false
+}
+
+// configuredName is the name config.json gives d under configured
+// sharing; "" when it gives none.
+func (s *Server) configuredName(cfg *netshape.Config, d daemon.DeviceInfo) string {
+	e, _ := s.configuredEntry(cfg, d)
+	return e.Name
+}
+
+// engineConfig is config.json's engine block under configured sharing; nil
+// without one, and on any other hub.
+func (s *Server) engineConfig() *netshape.Engine {
+	if !s.cfg.ConfiguredSharing || s.config == nil {
+		return nil
+	}
+	return s.DeviceConfig().Engine
+}
+
+// WDATeam is daemon.Config.WDAFromConfig for Mason's engine: the team and
+// bundle id of config.json's engine.wda, read live.
+func (s *Server) WDATeam() (teamID, bundleID string, ok bool) {
+	if e := s.engineConfig(); e != nil && e.WDA != nil {
+		return e.WDA.TeamID, e.WDA.BundleID, true
+	}
+	return "", "", false
 }

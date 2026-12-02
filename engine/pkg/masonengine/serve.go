@@ -4,7 +4,11 @@ package masonengine
 //
 // It wires pkg/daemon, pkg/hubd and pkg/hub as maestro-d-hub's serveHub
 // does, without the TCP parts: no client listener, no dashboard page, no
-// client or peer token, no mDNS and no static peer. It serves an admin
+// client or peer token, no mDNS and no static peer. It shares only what
+// <home>/config.json lists (masond writes it from the master's node
+// configuration), under each entry's name and limits, the computer device
+// included when listed, and serves no /v1/config/devices: --share-local
+// (tests) shares every local device but the computer instead. It serves an admin
 // socket (owner-only, local, full power) and a front socket (every caller
 // remote, named by a verified X-Mason-Principal), in the foreground until
 // SIGTERM, SIGINT or, with --exit-with-stdin, the end of its stdin.
@@ -100,7 +104,7 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 			&cli.StringFlag{Name: "front-socket", Usage: "The front socket's path", Required: true},
 			&cli.StringFlag{Name: "principal-key-file", Usage: "A file holding the 32-byte principal key, read once at start", Required: true},
 			&cli.StringFlag{Name: "name", Usage: "This node's name: principals must be signed for it", Required: true},
-			&cli.BoolFlag{Name: "share-local", Usage: "Share every local device but the computer with front-socket callers"},
+			&cli.BoolFlag{Name: "share-local", Usage: "Share every local device but the computer with front-socket callers, in place of config.json's list"},
 			&cli.BoolFlag{Name: "exit-with-stdin", Usage: "Shut down, as on SIGTERM, when stdin ends"},
 			&cli.StringSliceFlag{Name: "lease-max", Usage: "The longest lease window, DURATION or DEVICE=DURATION; repeatable (default 8h)"},
 			&cli.StringFlag{Name: "reservation-lead", Usage: "How far ahead a reservation may start, DURATION (default 24h)"},
@@ -206,9 +210,17 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 	// No Device Farm until P9.
 	deps.Providers = nil
 	policy := &hubd.Server{}
+	// Without --share-local the engine shares what masond's config.json
+	// lists, with its names, limits and WebDriverAgent team, read live.
+	configured := !o.ShareLocal
+	meshLead := func() time.Duration { return lead }
+	var wda func() (string, string, bool)
+	if configured {
+		meshLead, wda = policy.ReservationLead, policy.WDATeam
+	}
 	mesh := hub.New(hub.Config{
 		Cluster: true, SelectorJournal: policy, Name: o.Name, Version: version.Version, MasonVersion: o.MasonVersion,
-		MeshListen: o.MeshListen, ReservationLead: lead,
+		MeshListen: o.MeshListen, ReservationLead: meshLead,
 		Logf: func(format string, args ...any) { logger.Info(format, args...) },
 	})
 	mesh.RegisterTransport(hub.ViaDirect, hub.Direct{})
@@ -231,8 +243,12 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 		PrincipalKey:    key,
 		VerifyPrincipal: VerifyPrincipal,
 		ShareLocal:      o.ShareLocal,
-		MeshForwarding:  true,
-		HubCluster:      ClusterHandler(mesh, o.Name),
+		// masond owns config.json: the engine serves no config API.
+		ConfiguredSharing: configured,
+		NoConfigAPI:       true,
+		WDAFromConfig:     wda,
+		MeshForwarding:    true,
+		HubCluster:        ClusterHandler(mesh, o.Name),
 	}, deps), nil
 }
 
