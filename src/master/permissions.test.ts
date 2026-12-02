@@ -26,6 +26,8 @@ const NEW = [
   'testDevices.shell',
   'testMachines.lease',
   'testMachines.manage',
+  'testStorage.use',
+  'testStorage.admin',
 ]
 const key = (fields: Partial<Actor> = {}): Actor => ({
   role: 'developer',
@@ -36,7 +38,7 @@ const key = (fields: Partial<Actor> = {}): Actor => ({
 })
 
 describe('The cluster permissions and per-key permission lists', () => {
-  it('P1 gives the seven test-device and test-machine permissions their default roles', () => {
+  it('P1 gives the test-device, test-machine and test-storage permissions their default roles', () => {
     const newOf = (role: (typeof roles)[number]): string[] =>
       permissionsOf(role).filter((name) => NEW.includes(name))
     assert.deepEqual(newOf('tester'), ['testDevices.read'])
@@ -50,6 +52,7 @@ describe('The cluster permissions and per-key permission lists', () => {
       'testDevices.manage',
       'testDevices.cloud',
       'testMachines.lease',
+      'testStorage.use',
     ])
     assert.deepEqual(newOf('admin'), NEW)
   })
@@ -59,6 +62,8 @@ describe('The cluster permissions and per-key permission lists', () => {
     for (const name of clusterPermissions)
       assert((permissions as readonly string[]).includes(name), name)
     assert(isClusterPermission('testDevices.lease'))
+    assert(isClusterPermission('testStorage.use'))
+    assert(isClusterPermission('testStorage.admin'))
     assert(!isClusterPermission('runs.request'))
   })
 
@@ -74,16 +79,23 @@ describe('The cluster permissions and per-key permission lists', () => {
       (area) => area.area === 'testMachines',
     )!
     assert.equal(machines.label, 'Test machines')
-    // A later phase appends testStorage.*: it shows under its prefix until labelled.
+    const storage = permissionAreas.find((area) => area.area === 'testStorage')!
+    assert.equal(storage.label, 'Test storage')
+    assert.deepEqual(storage.names, ['testStorage.use', 'testStorage.admin'])
+    assert.equal(
+      permissionAreas.indexOf(storage),
+      permissionAreas.indexOf(machines) + 1,
+    )
+    // A later phase appends later.*: it shows under its prefix until labelled.
     const later = permissionAreasOf([
       ...permissions,
-      'testStorage.read',
-      'testStorage.read',
+      'later.read',
+      'later.read',
     ])
     assert.deepEqual(later.at(-1), {
-      area: 'testStorage',
-      label: 'testStorage',
-      names: ['testStorage.read'],
+      area: 'later',
+      label: 'later',
+      names: ['later.read'],
     })
   })
 

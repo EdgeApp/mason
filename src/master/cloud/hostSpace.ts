@@ -115,6 +115,9 @@ export class HostSpace implements CloudHostSpace {
    * the key works. A given key that the provider still has is reused. A new
    * key replaces every other key of the same name unless `deleteOld` is
    * false, for a caller that deletes the old key itself after switching.
+   * A bucket a live test Space holds (`mason storage`) is refused, never
+   * adopted: its key holder could write the host's builds, and its expiry
+   * would empty and delete them.
    */
   async makeSpace(
     provider: CloudProvider,
@@ -129,6 +132,17 @@ export class HostSpace implements CloudHostSpace {
     },
   ): Promise<MadeSpace> {
     const { bucket, region, keyName } = options
+    const test = this.options.master.db
+      .prepare(
+        "SELECT 1 FROM test_storage WHERE name=? AND state IN ('creating','ready','deleting')",
+      )
+      .get(bucket)
+    if (test != null)
+      throw new SpaceError(
+        0,
+        'TestSpace',
+        `The Space name ${bucket} is a test Space’s (mason storage); choose another`,
+      )
     if (provider.spacesKeys == null)
       throw new SpaceError(
         0,

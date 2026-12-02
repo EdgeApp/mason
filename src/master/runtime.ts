@@ -76,6 +76,7 @@ import {
   type CloudAccount,
   type CloudAccountsOptions,
 } from './cloud/accounts.js'
+import type { CloudProvider } from './cloud/digitalocean.js'
 import { HostDns } from './cloud/dns.js'
 import { HostSpace, type SpaceStorage } from './cloud/hostSpace.js'
 import { CloudHosts, type CloudHostsOptions } from './cloud/hosts.js'
@@ -102,6 +103,7 @@ import {
   type StorageSetting,
 } from './hostSettings.js'
 import { StorageLocations } from './storageLocations.js'
+import { TestStorage, testStorageArea } from './testStorage.js'
 import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
@@ -188,6 +190,8 @@ export interface MasterOptions {
     endpoint?: (region: string) => string
     fetch?: typeof fetch
     wait?: (ms: number) => Promise<void>
+    /** The regions test storage looks a new Space's name up in; every Spaces region by default. */
+    regions?: string[]
   }
   /** How the master checks cloud accounts: a fake provider API in tests. */
   cloudAccounts?: Pick<
@@ -282,6 +286,8 @@ export class Master {
   readonly hostSpace: HostSpace
   /** This master's short id, in the names of its cloud resources. */
   readonly masterId: string
+  /** Test Spaces, each with a key scoped to it (`/api/v2/test-storage`). */
+  readonly testStorage: TestStorage
   readonly appleSetup: AppleSetup
   readonly artifacts: Artifacts
   readonly storageLocations: StorageLocations
@@ -590,6 +596,7 @@ export class Master {
             .filter((pool) => pool.account === id)
             .map((pool) => `pool ${pool.name}`),
           ...this.cloudHosts.usedBy(id),
+          ...this.testStorage.usedBy(id),
         ],
         (id) => this.cloudHosts.list().some((row) => row.account === id),
       ),
@@ -597,6 +604,10 @@ export class Master {
     this.settings.register(
       'cloud',
       cloudArea(() => this.cloudAccounts.all()),
+    )
+    this.settings.register(
+      'testStorage',
+      testStorageArea(() => this.cloudAccounts.all()),
     )
     this.storageLocations = new StorageLocations(this.database, this.settings)
     // Every Space new builds go to becomes a storage location that stays.
@@ -880,6 +891,17 @@ export class Master {
       })),
       log: (line): void => console.log(line),
       ...options.cloudHosts,
+    })
+    this.testStorage = new TestStorage({
+      master: this.database,
+      masterId,
+      setting: (): SettingValue | undefined =>
+        this.settings.value('testStorage'),
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      provider: (account): CloudProvider | undefined =>
+        this.cloudHosts.provider(account),
+      spaces: this.spacesOptions,
+      log: options.log ?? ((line): void => console.log(line)),
     })
     this.updates = new Updates(
       this.registry,
@@ -1197,6 +1219,7 @@ export class Master {
     clearInterval(this.expiry)
     await this.pools.stop()
     await this.cloudHosts.stop()
+    await this.testStorage.stop()
     clearInterval(this.compaction)
     clearInterval(this.backupTimer)
     // A change waiting on its backup is applied before the database closes.

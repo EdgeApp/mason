@@ -874,6 +874,43 @@ describe('Settings → API keys', () => {
     )
   })
 
+  it('offers a Test storage group holding the role’s testStorage permissions', async () => {
+    openSettings()
+    const keys = await card(/API keys/)
+    await within(keys).findByText('ci-uploads')
+    fireEvent.click(within(keys).getByRole('button', { name: 'Create key' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    fireEvent.click(
+      within(sheet).getByRole('switch', { name: 'Limit permissions' }),
+    )
+    await within(sheet).findByRole('group', { name: 'Test devices' })
+    const storage = (): string[] | null => {
+      const group = within(sheet).queryByRole('group', {
+        name: 'Test storage',
+      })
+      return group == null
+        ? null
+        : within(group)
+            .getAllByRole('checkbox')
+            .map((box) => box.getAttribute('name') ?? '')
+    }
+    // The default role is developer, which has no test storage.
+    assert.equal(storage(), null)
+    const role = (value: string): void => {
+      fireEvent.change(within(sheet).getByLabelText('Role'), {
+        target: { value },
+      })
+    }
+    role('manager')
+    assert.deepEqual(storage(), ['testStorage.use'])
+    role('admin')
+    assert.deepEqual(storage(), ['testStorage.use', 'testStorage.admin'])
+    role('developer')
+    assert.equal(storage(), null)
+  })
+
   it('shows the permissions loading, and Retry when they could not be read', async () => {
     const offer = held(200, keyPermissionsFor('admin'))
     const create = recorder(() => ({ status: 201, body: apiKey() }))

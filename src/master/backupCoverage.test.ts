@@ -20,6 +20,7 @@ import {
 import { cluster, type Cluster } from '../test/cluster.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
+import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
   contentDigest,
   DIGEST_LEAVES_OUT,
@@ -29,7 +30,8 @@ import {
 } from './backup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
-import { localOperator } from './roles.js'
+import { localOperator, type Actor } from './roles.js'
+import type { TestStorageRow } from './testStorage.js'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -61,6 +63,7 @@ const CONFIGURATION = [
   'projects',
   'settings',
   'storage_locations',
+  'test_storage',
 ]
 /**
  * History and state no settings edit writes, backed up by the hourly tick.
@@ -130,6 +133,7 @@ const SETTINGS_AREAS = [
   'nodeTypes',
   'signIn',
   'storage',
+  'testStorage',
 ]
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
@@ -256,6 +260,7 @@ describe('Backup coverage of the 1.x master schema', function () {
   describe('on a running master', function () {
     let c: Cluster
     let cloud: FakeCloud
+    const spaces = new FakeSpaces()
     let bare: string
     let clock = Date.now()
     const TEAM = 'ABCDE12345'
@@ -272,7 +277,9 @@ describe('Backup coverage of the 1.x master schema', function () {
       const dir = root('coverage-cluster-')
       bare = path.join(dir, 'backup.git')
       execFileSync('git', ['init', '-q', '--bare', bare])
+      await spaces.start()
       cloud = new FakeCloud(dir)
+      cloud.spaces = spaces
       c = await cluster(path.join(dir, 'cluster'), {
         workers: [
           {
@@ -307,12 +314,19 @@ describe('Backup coverage of the 1.x master schema', function () {
             tickMs: 3_600_000,
             settleMs: 50,
           },
+          spaces: {
+            endpoint: () => spaces.endpoint,
+            fetch: spaces.fetch,
+            wait: async () => undefined,
+            regions: ['sfo3'],
+          },
         },
       })
     })
     after(async () => {
       await c?.close()
       await cloud?.close()
+      await spaces.close()
     })
     const digest = (): string => {
       const master = c.master.master!
@@ -468,6 +482,15 @@ describe('Backup coverage of the 1.x master schema', function () {
       await master.settings.set(localOperator, 'cluster', {
         offlineGraceHours: 24,
       })
+      await master.settings.set(localOperator, 'testStorage', {
+        account: 'do',
+        maxSpaces: 20,
+      })
+      // A test Space, made as Ann.
+      await master.testStorage.create(
+        { role: 'admin', accountId: ann.id, label: `account:${ann.id}` },
+        { region: 'sfo3', name: 'coverage-space' },
+      )
       // Stored as the settings API stores a checked connection and a checked Space.
       const storage = {
         driver: 's3',
@@ -558,6 +581,22 @@ describe('Backup coverage of the 1.x master schema', function () {
         for (const area of SETTINGS_AREAS)
           assert.deepEqual(values[area], master.settings.value(area), area)
         assert.deepEqual(values.cluster, { offlineGraceHours: 24 })
+        assert.deepEqual(values.testStorage, {
+          defaultTtlHours: 168,
+          maxTtlHours: 720,
+          maxSpaces: 20,
+          account: 'do',
+        })
+        assert.deepEqual(
+          {
+            ...restored.db
+              .prepare(
+                "SELECT state,key_id IS NOT NULL keyed FROM test_storage WHERE name='coverage-space'",
+              )
+              .get(),
+          },
+          { state: 'ready', keyed: 1 },
+        )
         assert.deepEqual(new MasterKeys(restored).get(listed.id)!.permissions, [
           'testDevices.read',
           'testDevices.lease',
@@ -1051,6 +1090,86 @@ describe('Backup coverage of the 1.x master schema', function () {
           ).permissions,
           '["testDevices.read"]',
         )
+      } finally {
+        snapshot.close()
+      }
+    })
+
+    /** A manager made for test storage's backup cases, and their actor. */
+    const storageOwner = async (name: string): Promise<Actor> => {
+      const person = await c.master.master!.people.create(localOperator, {
+        name,
+        role: 'manager',
+        emails: [`${name.toLowerCase()}@example.test`],
+      })
+      return {
+        role: 'manager',
+        accountId: person.id,
+        label: `account:${person.id}`,
+      }
+    }
+    const storageRow = (
+      from: DatabaseSync,
+      name: string,
+    ): TestStorageRow | undefined => {
+      const row = from
+        .prepare('SELECT * FROM test_storage WHERE name=?')
+        .get(name)
+      return row == null ? undefined : ({ ...row } as unknown as TestStorageRow)
+    }
+    const lastEdit = (): string => {
+      const row = c.master
+        .master!.database.db.prepare(
+          "SELECT action FROM audit WHERE action LIKE 'testStorage.%' ORDER BY id DESC LIMIT 1",
+        )
+        .get() as { action: string }
+      return row.action
+    }
+
+    it('U13.22n a test Space’s create and its delete each back up within the debounce, the snapshot after each holding its end state', async () => {
+      const owner = await storageOwner('Tia')
+      await quiet()
+      const master = c.master.master!
+      const pushes = commits()
+      clock += 120_000
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-backed',
+      })
+      assert.equal(lastEdit(), 'testStorage.ready')
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      let snapshot = pushedSnapshot()
+      try {
+        const row = storageRow(snapshot, 'coverage-backed')!
+        assert.equal(row.state, 'ready')
+        assert.equal(
+          row.key_id,
+          storageRow(master.database.db, 'coverage-backed')!.key_id,
+        )
+        assert.notEqual(row.key_id, null)
+      } finally {
+        snapshot.close()
+      }
+      await quiet()
+      clock += 120_000
+      master.testStorage.delete(owner, 'coverage-backed')
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await master.testStorage.idle()
+      assert.equal(lastEdit(), 'testStorage.deleted')
+      assert.equal(live().length, 1, 'the teardown’s edit joins it')
+      await fire(live()[0]!)
+      assert.equal(commits(), pushes + 2)
+      snapshot = pushedSnapshot()
+      try {
+        const row = storageRow(snapshot, 'coverage-backed')!
+        assert.equal(row.state, 'deleted')
+        assert.equal(row.delete_reason, 'deleted')
+        assert.equal(row.deleted_at, clock)
       } finally {
         snapshot.close()
       }
