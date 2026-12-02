@@ -26,6 +26,7 @@ import { masterApp } from './web.js'
 import { seedSecret } from '../test/secrets.js'
 import { assertShell } from '../test/webShell.js'
 import { NO_HOST_ERROR } from '../shared/api/index.js'
+import { ProviderError, type CloudProvider } from './cloud/digitalocean.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -117,13 +118,34 @@ const sessionCookie = (reply: Reply): string => {
   return `__Host-mason-master=${match[1]}`
 }
 
+/**
+ * The suite's DigitalOcean: every call is refused as the real API refuses
+ * the fake key the cloud-budget test stores, so no request leaves the
+ * machine. It records each call.
+ */
+const refusedCalls: string[] = []
+const refusingDigitalOcean = new Proxy({} as CloudProvider, {
+  get: (_target, name): unknown =>
+    name === 'then' || name === 'supportsSnapshots'
+      ? undefined
+      : async (): Promise<never> => {
+          refusedCalls.push(String(name))
+          throw new ProviderError(
+            'DigitalOcean GET /v2/account: 401 Unable to authenticate you',
+            'auth',
+          )
+        },
+})
+
 describe('Master sign-in, setup, people and permissions', function () {
   this.timeout(180_000)
   let c: Cluster
   let host: RunningNode
   const admin = localOperator
   before(async () => {
-    c = await cluster(root('accounts-'))
+    c = await cluster(root('accounts-'), {
+      masterOptions: { cloud: { provider: () => refusingDigitalOcean } },
+    })
     host = await c.startHost('host')
   })
   after(async () => {
@@ -1599,6 +1621,9 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/apple/signing': 'settings.read',
       'GET /api/v2/cloud/accounts/:id/domains': 'nodes.read',
       'GET /api/v2/cloud/budget': 'settings.read',
+      // Test machines: a manager reaches the route (the refusing stub
+      // answers 502 for the platforms), a developer is refused first.
+      'GET /api/v2/test-machines/platforms': 'testMachines.lease',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',
       'GET /api/v2/catalog/apps/:id': 'builds.read',
@@ -1664,6 +1689,8 @@ describe('Master sign-in, setup, people and permissions', function () {
           failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
       }
     }
+    // The platforms route asked the suite's DigitalOcean, which refused.
+    assert(refusedCalls.includes('platforms'), refusedCalls.join(' '))
     for (const route of personal) {
       const [method, pathname] = route.split(' ') as [string, string]
       for (const role of roles) {
