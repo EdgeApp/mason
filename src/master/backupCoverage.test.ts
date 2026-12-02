@@ -31,7 +31,8 @@ import {
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { localOperator, type Actor } from './roles.js'
-import type { TestStorageRow } from './testStorage.js'
+import { TestStorage, type TestStorageRow } from './testStorage.js'
+import type { CloudAccount } from './cloud/accounts.js'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -1172,6 +1173,78 @@ describe('Backup coverage of the 1.x master schema', function () {
         assert.equal(row.deleted_at, clock)
       } finally {
         snapshot.close()
+      }
+    })
+
+    it('U13.22o a row restored from before its Space was deleted reads ready, and the restored master’s first pass finds the Space missing and marks it deleted', async () => {
+      const owner = await storageOwner('Rex')
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-restored',
+      })
+      await fire(live()[0]!)
+      // Deleted after the snapshot, which is not pushed again.
+      master.testStorage.delete(owner, 'coverage-restored')
+      await master.testStorage.idle()
+      assert(!spaces.buckets.has('coverage-restored'))
+      const target = path.join(c.root, 'restored-storage.sqlite')
+      rmSync(target, { force: true })
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-storage-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target), () => clock)
+      try {
+        const row = storageRow(restored.db, 'coverage-restored')!
+        assert.equal(row.state, 'ready')
+        assert(row.expires_at > clock)
+        assert.deepEqual(
+          {
+            ...restored.db
+              .prepare('SELECT disabled,removed_at FROM accounts WHERE id=?')
+              .get(owner.accountId!),
+          },
+          { disabled: 0, removed_at: null },
+        )
+        const storage = new TestStorage({
+          master: restored,
+          masterId: 'm1',
+          setting: (): undefined => undefined,
+          accounts: (): CloudAccount[] => [],
+          provider: (): FakeCloud => cloud,
+          spaces: {
+            endpoint: (): string => spaces.endpoint,
+            fetch: spaces.fetch,
+            wait: async (): Promise<void> => undefined,
+            regions: ['sfo3'],
+          },
+          log: (): void => undefined,
+        })
+        // The first pass measures, finds NoSuchBucket, and tears the row
+        // down; the key and the bucket already gone count as done.
+        await storage.pass()
+        const gone = storageRow(restored.db, 'coverage-restored')!
+        assert.equal(gone.state, 'deleted')
+        assert.equal(gone.delete_reason, 'missing')
+        assert.equal(gone.error, null)
+        assert.deepEqual(
+          {
+            ...restored.db
+              .prepare(
+                "SELECT actor,target,via FROM audit WHERE action='testStorage.reap' ORDER BY id DESC LIMIT 1",
+              )
+              .get(),
+          },
+          { actor: null, target: 'coverage-restored missing', via: 'reaper' },
+        )
+      } finally {
+        restored.db.close()
       }
     })
   })

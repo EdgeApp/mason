@@ -132,6 +132,12 @@ export interface FirewallRule {
 /** Snapshot storage, dollars per GB per month. */
 export const SNAPSHOT_GB_MONTH = 0.06
 
+/**
+ * Spaces storage, dollars per GiB per month: DigitalOcean's price beyond the
+ * subscription's included 250 GiB. The subscription itself is not counted.
+ */
+export const SPACES_GB_MONTH = 0.02
+
 interface Droplet {
   id: number
   name: string
