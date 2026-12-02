@@ -51,6 +51,10 @@ export interface NodeView {
   checklist: unknown[]
   /** What it reported of itself. */
   inventory?: unknown
+  /** Its name in the cluster mesh; null until it has one, and for the in-process worker. */
+  meshName?: string | null
+  /** Its engine's mesh port, as it reported it; null until it does. */
+  meshPort?: number | null
   /**
    * Who removes it, when not a person: the master's own worker (`master`),
    * a cloud pool that retires its machine (`pool`), or Cloud, which made it
@@ -153,6 +157,8 @@ export const asNodeView = asObject<NodeView>({
   stage: asOptional(asString),
   checklist: asArray(asUnknown),
   inventory: asUnknown,
+  meshName: asOptional(asString),
+  meshPort: asOptional(asNumber),
   managedBy: asOptional(asValue('master', 'pool', 'cloud')),
 })
 export const asNodeViews = asArray(asNodeView)

@@ -222,8 +222,10 @@ func DefaultHubName() string {
 }
 
 // HubNameOf is host's hub name: its first label, lowercased, with every
-// other character but a-z, 0-9 and - as -, trimmed of -, at most 32
-// bytes; "hub" when nothing is left.
+// other character but a-z, 0-9 and - as -, trimmed of leading -, cut to at
+// most 32 bytes and then trimmed of trailing - (a cut may leave one, and a
+// name never ends in -); "hub" when nothing is left. masond's nodeName
+// derives the same name, and both check testdata/nodenames.json.
 func HubNameOf(host string) string {
 	h, _, _ := strings.Cut(strings.ToLower(host), ".")
 	var b strings.Builder
@@ -235,10 +237,11 @@ func HubNameOf(host string) string {
 			b.WriteRune('-')
 		}
 	}
-	name := strings.Trim(b.String(), "-")
+	name := strings.TrimLeft(b.String(), "-")
 	if len(name) > 32 {
 		name = name[:32]
 	}
+	name = strings.TrimRight(name, "-")
 	if name == "" {
 		return "hub"
 	}

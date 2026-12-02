@@ -62,6 +62,8 @@ testdata/
 !e2e/testdata/
 # Mason's engine: the X-Mason-Principal golden is tracked
 !/pkg/masonengine/testdata/
+# Mason's mesh: the certificates src/node/x509.ts makes, checked in Go
+!/pkg/hub/testdata/
 docs_local/
 research/
 examples/
