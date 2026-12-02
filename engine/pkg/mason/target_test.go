@@ -197,6 +197,8 @@ func TestMasonTargetRefusals(t *testing.T) {
 	}{
 		{[]string{"devices", "--target", "t/"}, 2, "--target <name>/<node> needs a node after the /"},
 		{[]string{"devices", "--target", "nope/alpha"}, 2, "the targets are bare, old, plain, t"},
+		{[]string{"devices", "--target", "t", "--key-file", "/no/such/key"}, 2, "--key-file: "},
+		{[]string{"devices", "--target", "t", "--pin", "not-a-pin"}, 2, "--pin: "},
 		{[]string{"devices", "--target", "nope"}, 2, "the targets are bare, old, plain, t"},
 		{[]string{"lease", "--target-hub", "localhost:7433", "--device", "x"}, 2, "unknown flag --target-hub"},
 		{[]string{"lease", "--ca", "f", "--device", "x"}, 2, "unknown flag --ca"},
