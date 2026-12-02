@@ -6,10 +6,22 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { DigitalOcean } from './cloud/digitalocean.js'
+import {
+  DigitalOcean,
+  type MachineSpec,
+  type ProviderMachine,
+} from './cloud/digitalocean.js'
 import type { DigitalOceanPages } from './machines/catalog.js'
+import type { MachineProvider, PlatformCatalog } from './machines/providers.js'
 import { localOperator } from './roles.js'
-import { asTestMachinePlatforms } from '../shared/api/index.js'
+import { FakeMachine } from '../test/fakeMachine.js'
+import {
+  asTestMachine,
+  asTestMachineLogs,
+  asTestMachinePlatforms,
+  asTestMachines,
+  asTestMachineSpend,
+} from '../shared/api/index.js'
 
 // Answers are compared whole and read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -303,5 +315,371 @@ describe('The test-machine platforms route', function () {
     assert.equal((await put({})).status, 200)
     assert.deepEqual(master.settings.value('testMachines'), {})
     await holding([])
+  })
+})
+
+/** A provider over one in-process machine, as the fixture provider is over a VM. */
+class InProcessProvider implements MachineProvider {
+  name = 'fixture'
+  destroyed: string[] = []
+  constructor(readonly machine: FakeMachine) {}
+  platforms = async (): Promise<PlatformCatalog> =>
+    await Promise.resolve({
+      skipped: 0,
+      offers: [
+        {
+          os: 'ubuntu',
+          version: '24.04',
+          arch: 'x64',
+          lts: true,
+          image: 'vm',
+          region: 'fixture',
+          sizes: [
+            { slug: 'vm', cores: 2, memoryGb: 4, diskGb: 20, priceHourly: 0.5 },
+          ],
+          capabilities: {
+            publicIp: false,
+            addressPair: false,
+            snapshot: false,
+          },
+          reach: 'inbound' as const,
+          entry: 'vm',
+        },
+      ],
+    })
+  create = async (spec: MachineSpec): Promise<ProviderMachine> => {
+    this.machine.bootstrap(spec.userData)
+    return await Promise.resolve({
+      id: 'vm',
+      name: spec.name,
+      status: 'active' as const,
+      tags: spec.tags,
+      address: '127.0.0.1',
+      port: this.machine.port,
+    })
+  }
+  get = async (): Promise<undefined> => await Promise.resolve(undefined)
+  destroy = async (id: string): Promise<void> => {
+    this.destroyed.push(id)
+    await Promise.resolve()
+  }
+  priceHourly = async (): Promise<number> => await Promise.resolve(0.5)
+  list = async (): Promise<ProviderMachine[]> => await Promise.resolve([])
+}
+
+describe('The test-machine routes', function () {
+  this.timeout(120_000)
+  const machine = new FakeMachine()
+  let provider: InProcessProvider
+  let c: Cluster
+  const keys: Record<string, string> = {}
+  before(async () => {
+    await machine.start()
+    provider = new InProcessProvider(machine)
+    c = await cluster(root('test-machine-routes-'), {
+      masterOptions: { testMachines: { fixture: provider } },
+    })
+    const master = c.master.master!
+    const make = (name: string, body: Json): void => {
+      keys[name] = master.keys.create(localOperator, { name, ...body }).token
+    }
+    make('lease', { role: 'manager', permissions: ['testMachines.lease'] })
+    make('other', { role: 'manager', permissions: ['testMachines.lease'] })
+    make('developer', { role: 'developer' })
+    make('admin', { role: 'admin' })
+  })
+  after(async () => {
+    await c?.close()
+    await machine.close()
+  })
+
+  const api = async (
+    method: string,
+    route: string,
+    body?: unknown,
+    key = keys.lease,
+  ): Promise<{ status: number; json: Json; text: string }> =>
+    await c.api(method, route, body, key)
+  const create = {
+    platform: { os: 'ubuntu', version: '>=24.04' },
+    ttlMinutes: 30,
+    purpose: 'routes',
+  }
+  const until = async (id: string, want: string): Promise<Json> => {
+    const end = Date.now() + 20_000
+    for (;;) {
+      const reply = await api('GET', `/api/v2/test-machines/${id}`)
+      if (reply.json?.state === want) return reply.json
+      if (Date.now() > end)
+        throw new Error(`${id} is ${reply.json?.state}, not ${want}`)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+
+  it('needs testMachines.lease on every route before the body or the id', async () => {
+    const developer = keys.developer
+    for (const [method, route, body] of [
+      ['POST', '/api/v2/test-machines', { bad: true }],
+      ['GET', '/api/v2/test-machines', undefined],
+      ['GET', '/api/v2/test-machines/spend', undefined],
+      ['GET', '/api/v2/test-machines/tm-aaaaaaaaaa', undefined],
+      ['GET', '/api/v2/test-machines/tm-aaaaaaaaaa/logs', undefined],
+      ['DELETE', '/api/v2/test-machines/tm-aaaaaaaaaa', undefined],
+    ] as const) {
+      const reply = await api(method, route, body, developer)
+      assert.equal(reply.status, 403, `${method} ${route}: ${reply.text}`)
+      assert.doesNotMatch(reply.text, /No test machine/)
+    }
+    assert.equal((await api('GET', '/api/v2/test-machines?all=1')).status, 403)
+  })
+
+  it('answers the literal routes before /:id', async () => {
+    const spend = await api('GET', '/api/v2/test-machines/spend')
+    assert.equal(spend.status, 200, spend.text)
+    asTestMachineSpend(spend.json)
+    const platforms = await api('GET', '/api/v2/test-machines/platforms')
+    assert.equal(platforms.status, 200, platforms.text)
+  })
+
+  it('refuses a bad body with its sentence; reads 1 MiB of script past masterApi’s limit, and refuses one byte more with the route’s 413', async () => {
+    const ttl = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      ttlMinutes: 1,
+    })
+    assert.equal(ttl.status, 400)
+    assert.equal(
+      ttl.json.error,
+      'ttlMinutes is a whole number of minutes from 5 to 10080',
+    )
+    const bang = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      initScript: 'echo hi',
+    })
+    assert.equal(bang.status, 400)
+    assert.match(bang.json.error, /starts with #!/)
+    const script = ('#!/bin/bash\ntrue\n' + '#\n'.repeat(600_000)).slice(
+      0,
+      1_048_576,
+    )
+    assert(JSON.stringify(script).length > 1_048_576 + 500_000)
+    const over = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      initScript: script + '#',
+    })
+    assert.equal(over.status, 413)
+    assert.equal(over.json.error, 'The init script is over 1 MiB')
+    const fits = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      initScript: script,
+    })
+    assert.equal(fits.status, 201, fits.text)
+    assert.equal(fits.json.state, 'creating')
+    await until(fits.json.id, 'ready')
+    assert.equal(
+      (await api('DELETE', `/api/v2/test-machines/${fits.json.id}`)).status,
+      202,
+    )
+    await until(fits.json.id, 'destroyed')
+  })
+
+  it('creates, follows, shows only to the owner and manage, and destroys', async () => {
+    const made = await api('POST', '/api/v2/test-machines', {
+      ...create,
+      labels: ['ci'],
+      initScript: '#!/bin/bash\necho one\necho two\necho three\n',
+    })
+    assert.equal(made.status, 201, made.text)
+    const id = asTestMachine(made.json).id
+    assert.doesNotMatch(made.text, /PRIVATE|echo one/)
+    const ready = asTestMachine(await until(id, 'ready'))
+    assert.deepEqual(ready.platform, {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+    })
+    assert.equal(ready.provider, 'fixture')
+    assert.match(ready.owner, /^key:/)
+    const logs = asTestMachineLogs(
+      (await api('GET', `/api/v2/test-machines/${id}/logs?after=0`)).json,
+    )
+    assert.equal(
+      logs.chunks.map((chunk) => chunk.data).join(''),
+      'one\ntwo\nthree\n',
+    )
+    assert.equal(logs.done, true)
+    assert.equal(
+      (await api('GET', `/api/v2/test-machines/${id}/logs?after=x`)).status,
+      400,
+    )
+    assert.deepEqual(
+      asTestMachines((await api('GET', '/api/v2/test-machines')).json)
+        .map((entry) => entry.id)
+        .includes(id),
+      true,
+    )
+    for (const route of [
+      `/api/v2/test-machines/${id}`,
+      '/api/v2/test-machines/tm-aaaaaaaaaa',
+    ]) {
+      const hidden = await api('GET', route, undefined, keys.other)
+      assert.equal(hidden.status, 404)
+      assert.equal(
+        hidden.json.error,
+        `No test machine ${route.split('/').pop()}`,
+      )
+    }
+    assert.equal(
+      (
+        await api(
+          'DELETE',
+          `/api/v2/test-machines/${id}`,
+          undefined,
+          keys.other,
+        )
+      ).status,
+      404,
+    )
+    assert.deepEqual(
+      asTestMachines(
+        (await api('GET', '/api/v2/test-machines', undefined, keys.other)).json,
+      ),
+      [],
+    )
+    const all = asTestMachines(
+      (await api('GET', '/api/v2/test-machines?all=1', undefined, keys.admin))
+        .json,
+    )
+    assert(all.some((entry) => entry.id === id))
+    assert.equal(
+      (await api('GET', `/api/v2/test-machines/${id}`, undefined, keys.admin))
+        .status,
+      200,
+    )
+    const byKey = asTestMachineSpend(
+      (
+        await api(
+          'GET',
+          '/api/v2/test-machines/spend?by=key',
+          undefined,
+          keys.admin,
+        )
+      ).json,
+    )
+    assert(
+      byKey.rows.some((row) => row.key === ready.owner && row.machines >= 1),
+    )
+    const own = asTestMachineSpend(
+      (
+        await api(
+          'GET',
+          '/api/v2/test-machines/spend?by=project',
+          undefined,
+          keys.other,
+        )
+      ).json,
+    )
+    assert.deepEqual(own.rows, [])
+    assert.equal(
+      (await api('GET', '/api/v2/test-machines/spend?by=team')).status,
+      400,
+    )
+    const gone = await api('DELETE', `/api/v2/test-machines/${id}`)
+    assert.equal(gone.status, 202)
+    assert.equal(gone.json.state, 'destroying')
+    const destroyed = await until(id, 'destroyed')
+    assert.match(destroyed.initSha256, /^[0-9a-f]{64}$/)
+    const audit = c.master
+      .master!.database.db.prepare(
+        'SELECT action,via FROM audit WHERE target=? ORDER BY id',
+      )
+      .all(id)
+    assert.deepEqual(
+      audit.map((row) => row.action),
+      ['testMachine.create', 'testMachine.destroy'],
+    )
+  })
+
+  it('refuses a create while the monthly budget is spent', async () => {
+    const master = c.master.master!
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 0,
+      pools: [],
+    })
+    try {
+      const refused = await api('POST', '/api/v2/test-machines', create)
+      assert.equal(refused.status, 409)
+      assert.equal(
+        refused.json.error,
+        'The monthly cloud budget of $0 is spent',
+      )
+    } finally {
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+    }
+  })
+
+  it('answers in the shapes machine.api.json records for the Go CLI', async () => {
+    const made = await api('POST', '/api/v2/test-machines', create)
+    const live = {
+      machine: made.json,
+      list: (await api('GET', '/api/v2/test-machines')).json,
+      logs: (
+        await api('GET', `/api/v2/test-machines/${made.json.id}/logs?after=0`)
+      ).json,
+      spend: (await api('GET', '/api/v2/test-machines/spend?by=key')).json,
+    }
+    const fixture = recorded as unknown as Record<string, Exchange> & {
+      logsSequence: Record<string, Exchange[]>
+    }
+    const required = (value: Json): string[] =>
+      Object.keys(value)
+        .filter(
+          (key) =>
+            ![
+              'reason',
+              'readyAt',
+              'destroyedAt',
+              'initSha256',
+              'initExit',
+            ].includes(key),
+        )
+        .sort()
+    for (const name of [
+      'create',
+      'createFailed',
+      'show',
+      'showFailed',
+      'destroy',
+      'destroyed',
+    ]) {
+      asTestMachine(fixture[name]!.answer)
+      assert.deepEqual(
+        required(fixture[name]!.answer),
+        required(live.machine),
+        name,
+      )
+    }
+    for (const name of ['list', 'listAll'])
+      asTestMachines(fixture[name]!.answer)
+    asTestMachineLogs(fixture.logs!.answer)
+    assert.deepEqual(
+      Object.keys(fixture.logs!.answer).sort(),
+      Object.keys(live.logs).sort(),
+    )
+    for (const sequence of Object.values(fixture.logsSequence))
+      for (const exchange of sequence) asTestMachineLogs(exchange.answer)
+    for (const name of ['spend', 'spendProject']) {
+      asTestMachineSpend(fixture[name]!.answer)
+      assert.deepEqual(
+        Object.keys(fixture[name]!.answer).sort(),
+        Object.keys(live.spend).sort(),
+      )
+    }
+    assert.equal(fixture.create!.status, 201)
+    assert.equal(fixture.destroy!.status, 202)
+    await api('DELETE', `/api/v2/test-machines/${made.json.id}`)
+    await until(made.json.id, 'destroyed')
   })
 })

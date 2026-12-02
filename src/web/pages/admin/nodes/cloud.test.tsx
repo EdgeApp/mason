@@ -369,6 +369,25 @@ describe('Cloud pools', () => {
     )
   })
 
+  it('reads this month’s spend and the test machines’ share when the master answers them', async () => {
+    openNodes({
+      [PATHS.budget]: { monthly: 200, spent: 12.5, testMachines: 2.25 },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$12\.50 of \$200, test machines \$2\.25\./,
+    )
+    assert.equal(within(card).queryByText(/Monthly budget: /), null)
+    within(card).getByText('Budget $200 / month')
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Add a pool on DigitalOcean' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    within(sheet).getByText('Monthly budget across all pools: $200.')
+  })
+
   it('adds a DigitalOcean pool from the large sheet', async () => {
     const add = held()
     const app = openNodes({ [`POST ${PATHS.pools}`]: add.reply })

@@ -2955,6 +2955,158 @@ matched:
 The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
 memory`, `GB of disk`) and `No region offers addressPair for ubuntu 24.04`.
 
+### Machines
+
+**`POST /api/v2/test-machines`** (`testMachines.lease`) makes a machine.
+The permission is checked before the body is read, so a caller without it
+is 403 whatever it sends.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"platform":{"os":"ubuntu","version":">=24.04 <26","lts":true},"minCores":2,"ttlMinutes":120,"purpose":"nightly e2e","labels":["ci"],"initScript":"#!/bin/bash\napt-get update\n"}' \
+  "$MASON/api/v2/test-machines"
+```
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  platform: { os: "ubuntu", version: ">=24.04 <26", lts: true },
+  minCores: 2,
+  ttlMinutes: 120,
+  purpose: "nightly e2e",
+  labels: ["ci"],
+  initScript: "#!/bin/bash\napt-get update\n",
+};
+```
+
+- **The fields.** `platform.os` and `platform.version` (a range, default
+  `*`), `arch` (default `x64`) and `lts`, as the platforms route reads them;
+  `minCores`, `minMemoryGb`, `minDiskGb`; the capability flags `publicIp`,
+  `addressPair` and `snapshot`; `ttlMinutes`, 5 to `testMachines.maxTtlMinutes`
+  (default 10080); `purpose`, 1 to 200 characters; `labels`, up to 10, each 1
+  to 60 letters, digits, `:`, `-` or `_` (they become the machine's tags);
+  `initScript`, a script starting with `#!`. Any other field, and each bad
+  value, is 400 with a sentence naming it.
+- **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
+  that the answer is 413 `The init script is over 1 MiB`. The route reads
+  bodies up to 8 MB, so a script at the bound always reaches it, however
+  its JSON escapes it. A host forwards at most 512 KB of body: through a
+  host, a larger create gets the host's 413 `The request is over the 512 KB
+  a host forwards; send it to the master directly`. Send a large script to
+  the master's own target.
+- **The budget.** Test machines and cloud pools share the one
+  `cloud.monthlyBudget`. When this month's spend is at or over it, the
+  answer is 409 `The monthly cloud budget of $<n> is spent`.
+- **Resolution** is the platforms route's: 422 with the reason and
+  `failed`, or 502 when no provider answered. Nothing is written then.
+
+The answer is 201 with the machine, `creating`; the rest runs in the
+background. No answer ever holds a key, a token or the script.
+
+```ts
+import type { TestMachine } from "@mason/api";
+
+export const machine: TestMachine = {
+  id: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  cores: 2,
+  memoryGb: 4,
+  diskGb: 80,
+  region: "nyc1",
+  provider: "digitalocean do-test",
+  capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  state: "ready",
+  purpose: "nightly e2e",
+  labels: ["ci"],
+  owner: "key:3f2a9c1d",
+  createdAt: 1764633600000,
+  readyAt: 1764633712000,
+  expiresAt: 1764640800000,
+  initSha256: "9b74c9897bac770ffc029102a200c5de2b8e0c5f3f6c5ad8e1b44a7d7d4b6d1a",
+  initExit: 0,
+};
+```
+
+**What the master does.** It writes the row with a fresh ed25519 key of its
+own for the machine and a fresh host key, and has the provider make the
+machine with a first-boot script (a droplet's user data) that writes the
+master's key as root's only authorized key, installs the host key, writes
+the id to `/etc/mason-machine`, and writes
+`/etc/ssh/sshd_config.d/00-mason.conf` with `PasswordAuthentication no`,
+`KbdInteractiveAuthentication no` and `PermitRootLogin prohibit-password`.
+The machine is named by its id and tagged `mason-tm`, `mason-tm-<master>`
+and its labels. Then the master reaches it over SSH as root, checking the
+host key against the one it made.
+
+**States.**
+
+| State | Meaning |
+| --- | --- |
+| `creating` | The provider is making it, or it does not answer SSH with the pinned host key yet. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
+| `initializing` | The init script runs, as root under a login shell. |
+| `ready` | It answered, and its script (if any) exited 0. |
+| `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
+| `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
+
+A provider error destroys the machine with reason `create-failed: <error>`;
+no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
+key never matched the pinned key` when only the key was wrong). Once a
+machine has answered, a connection that meets another host key destroys it
+with reason `host-key-mismatch`.
+
+**Reading.** `GET /api/v2/test-machines` lists the caller's machines,
+newest first; with `?all=1` and `testMachines.manage`, every machine.
+`GET /api/v2/test-machines/:id` answers one. A machine is its owner's (the
+key, or the signed-in person, that made it) and any `testMachines.manage`
+holder's. Any other caller is 404 `No test machine <id>`, whether or not it
+exists.
+
+**`GET /api/v2/test-machines/:id/logs?after=<seq>`** answers the init
+script's combined output after a chunk: `{state, chunks: [{seq, at,
+data}], done}`. `done` is true once no more output can come. The master
+keeps 4 MiB per machine; past that one line says so and the rest is
+dropped.
+
+**`DELETE /api/v2/test-machines/:id`** answers 202 with the machine,
+`destroying`. The provider destroys it, and the row becomes `destroyed`.
+The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
+never deleted, so an id is never reused. Each create and destroy is in the
+audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
+`reaper ttl`, `reaper stuck`, `reaper orphan` or `master create-failed`).
+
+### The reaper and spend
+
+Every 30 s the master's reaper destroys machines past their TTL (reason
+`ttl`) and machines `creating` for 15 minutes (`stuck`). It also destroys
+orphans: droplets tagged `mason-tm-<master>` that no live machine names, in
+the accounts machines were made in, once two listings a tick apart both
+show them.
+
+**`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
+(`testMachines.lease`; default `by=key` and this month, UTC) answers each
+machine's hours alive in the month times its hourly price, summed by the
+key (owner) or project (`none` until a run names one). A
+`testMachines.manage` holder sees every machine; anyone else only their
+own. Nothing is refused on these totals.
+
+```ts
+import type { TestMachineSpend } from "@mason/api";
+
+export const spend: TestMachineSpend = {
+  month: "2026-12",
+  by: "key",
+  rows: [{ key: "key:3f2a9c1d", machines: 3, hours: 5.5, dollars: 0.196 }],
+  total: 0.196,
+};
+```
+
+`GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
+across pools and test machines) and `testMachines` (their share). The
+Nodes page's Cloud pools card reads `This month: $<spent> of $<monthly>,
+test machines $<x>.` The budget warnings (80% and spent) show in the
+master's notices whether or not it has a pool.
+
 ### The testMachines setting
 
 `PUT /api/v2/settings/testMachines` (`settings.change` and
@@ -2984,3 +3136,31 @@ ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
   2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
   capabilities: publicIp addressPair snapshot
 ```
+
+`mason machine create <os>@<range> --ttl <duration> [--arch a] [--lts]
+[--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
+[--label l]… [--init file] [--public-ip] [--address-pair] [--snapshot]
+[--no-wait] [--json]` makes a machine. `--ttl` is required (`30m`, `2h`);
+`--purpose` defaults to `mason machine create <host name>`. It prints the
+id, then follows the machine every second: each state as it changes and
+the init script's output as it comes. It exits 0 at `ready`, and 1 at
+`init-failed` or `destroyed` with the reason. `--no-wait` prints the id
+only. With `--json`, stdout holds only the final machine and the rest goes
+to stderr. Through a host, `--init` is bounded by the host's 512 KB.
+
+```sh
+mason machine create ubuntu@'>=24.04' --min-cores 4 --ttl 2h --init setup.sh
+```
+
+```
+tm-abcdefghij
+creating
+initializing
+Reading package lists...
+ready
+```
+
+`mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
+`mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
+for `destroyed`) and `mason machine spend [--by key|project] [--month
+YYYY-MM] [--json]` read and end machines as the routes above do.

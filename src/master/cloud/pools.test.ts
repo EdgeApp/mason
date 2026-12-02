@@ -20,7 +20,15 @@ import {
   ProviderError,
   type CloudProvider,
 } from './digitalocean.js'
-import { Pools, refusalBackoff, type PoolsOptions } from './pools.js'
+import {
+  Pools,
+  refusalBackoff,
+  type CloudSetting,
+  type PoolsOptions,
+} from './pools.js'
+import { DatabaseSync } from 'node:sqlite'
+import { MasterDatabase } from '../database.js'
+import { CloudSpend } from '../machines/spend.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -62,6 +70,7 @@ describe('Cloud node pools', function () {
   ): Record<string, unknown> => ({
     name: 'linux-cloud',
     type: 'linux-cloud',
+    provider: 'digitalocean' as const,
     account: 'do',
     region: 'nyc3',
     size: 's-1vcpu-1gb',
@@ -1295,5 +1304,82 @@ describe('Pools.providerOf', () => {
     await pools.catalog('a')
     assert.equal(made, 1)
     assert.equal(catalogs, 1)
+  })
+})
+
+describe('Pools and test machines share one budget', () => {
+  const pool = {
+    name: 'linux-cloud',
+    type: 'linux-cloud',
+    provider: 'digitalocean' as const,
+    account: 'do',
+    region: 'nyc3',
+    size: 's-1vcpu-1gb',
+    image: 'ubuntu-24-04-x64',
+    labels: [],
+    maxNodes: 2,
+    slots: 1,
+    ttlMinutes: 10,
+    maxHoursPerNode: 4,
+  }
+  const make = (
+    setting: CloudSetting,
+    machines: number,
+    other: boolean,
+  ): { pools: Pools; asked: () => number } => {
+    const now = Date.UTC(2026, 11, 2)
+    let asked = 0
+    const spend = new CloudSpend({ now: (): number => now })
+    const pools = new Pools({
+      master: new MasterDatabase(new DatabaseSync(':memory:'), () => now),
+      registry: {},
+      setting: () => setting,
+      // No key: no provider is ever asked.
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+      spend,
+      otherSpend: () => other,
+    } as unknown as PoolsOptions)
+    spend.register(pools.spendSource())
+    spend.register({
+      kind: 'testMachines',
+      rows: async () => {
+        asked++
+        await Promise.resolve()
+        return [{ kind: 'testMachines', owner: 'key:k1', dollars: machines }]
+      },
+    })
+    return { pools, asked: () => asked }
+  }
+
+  it('warns at 80% and refuses at the cap with test machines and no pool', async () => {
+    const warned = make({ monthlyBudget: 100, pools: [] }, 85, true)
+    await warned.pools.tick()
+    assert.equal(
+      warned.pools.notice(),
+      'Cloud spend this month is $85.00 of the $100 budget',
+    )
+    const spent = make({ monthlyBudget: 100, pools: [] }, 100, true)
+    await spent.pools.tick()
+    assert.equal(
+      spent.pools.notice(),
+      'The monthly cloud budget of $100 is spent',
+    )
+    // Nothing spent besides pools, and no pool: nothing is read.
+    const idle = make({ monthlyBudget: 0, pools: [] }, 0, false)
+    await idle.pools.tick()
+    assert.equal(idle.asked(), 0)
+    assert.equal(idle.pools.notice(), undefined)
+  })
+
+  it('refuses to grow a pool when test machines alone spent the budget', async () => {
+    const { pools } = make({ monthlyBudget: 50, pools: [pool] }, 50, true)
+    await pools.tick()
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: 'The monthly cloud budget of $50 is spent',
+      serving: false,
+    })
+    assert.equal(await pools.spend(), 0)
   })
 })
