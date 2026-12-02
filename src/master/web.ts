@@ -128,6 +128,7 @@ export function masterApp(context: MasterWebContext): express.Express {
       registry: master.registry,
       nodeDetails: (fingerprint) => master.nodeDetails(fingerprint),
       nodes: () => nodeViews(master),
+      mesh: () => master.mesh.status(),
       apple: {
         status: () => master.apple.status(),
         signIn: async (actor, appleId, password) =>

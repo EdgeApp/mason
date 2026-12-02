@@ -1,0 +1,55 @@
+{
+  "state": "ready",
+  "ca": {
+    "fingerprint": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    "createdAt": 1796000000000,
+    "masterName": "mason-master",
+    "backedUp": true
+  },
+  "members": [
+    {
+      "name": "mason-master",
+      "role": "master",
+      "fingerprint": "mldsa65:goldenMasterFingerprint000000000000000",
+      "addr": "",
+      "version": "1.2.2",
+      "via": "direct",
+      "certificate": {
+        "serial": "5ab0c2d1e4f60718293a4b5c6d7e8f9",
+        "notBefore": 1796000300000,
+        "notAfter": 1796259800000
+      },
+      "connected": true,
+      "meshReady": true
+    },
+    {
+      "name": "mason-host",
+      "role": "host",
+      "fingerprint": "mldsa65:goldenHostFingerprint00000000000000000000",
+      "addr": "",
+      "version": "1.2.2",
+      "via": "direct",
+      "connected": true,
+      "meshReady": false
+    },
+    {
+      "name": "mason-old",
+      "role": "worker",
+      "fingerprint": "mldsa65:goldenWorkerFingerprint0000000000000000000",
+      "addr": "",
+      "version": "0.9.4",
+      "via": "direct",
+      "connected": false,
+      "meshReady": false,
+      "refused": "another major version"
+    }
+  ],
+  "revoked": [
+    {
+      "serial": "7c41d2e3f405162738495a6b7c8d9eaf",
+      "name": "mason-gone",
+      "revokedAt": 1796001000000,
+      "notAfter": 1796259000000
+    }
+  ]
+}

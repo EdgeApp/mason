@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -21,15 +22,20 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import {
+  Backups,
   contentDigest,
   DIGEST_LEAVES_OUT,
   open,
   parseBackupKey,
   restoreBackup,
+  type BackupSetting,
 } from './backup.js'
+import { MeshCa } from './meshCa.js'
+import { Settings } from './settings.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { localOperator } from './roles.js'
+import { verifyMeshLeaf, newEcKey, spkiBase64 } from '../node/x509.js'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -37,7 +43,7 @@ import { localOperator } from './roles.js'
  * change to it is backed up. A table that a settings write path writes is
  * Configuration.
  */
-/** Backed up within the debounce of the settings edit that writes them (project secrets: before they save). */
+/** Backed up within the debounce of the settings edit that writes them (project secrets and the mesh CA: before they save). */
 const CONFIGURATION = [
   'accounts',
   'account_emails',
@@ -54,6 +60,7 @@ const CONFIGURATION = [
   'group_members',
   'identities',
   'invitations',
+  'mesh_ca',
   'nodes',
   'person_invitations',
   'project_apps',
@@ -66,6 +73,10 @@ const CONFIGURATION = [
  * History and state no settings edit writes, backed up by the hourly tick.
  * `build_numbers` and `build_number_last` are mostly the numbers runs
  * issue; a seed writes them too, and its audit row backs it up.
+ * `mesh_certificates` are the certificates the master issues and renews,
+ * with no audit row; a revocation is written in the transaction of a node
+ * removal (a `nodes` edit) or a rename (its audit row), whose backup
+ * carries it.
  */
 const HOURLY = [
   'account_devices',
@@ -97,6 +108,7 @@ const HOURLY = [
   'job_steps',
   'jobs',
   'masonfiles',
+  'mesh_certificates',
   'meta',
   'oauth_transactions',
   'push_triggers',
@@ -527,6 +539,18 @@ describe('Backup coverage of the 1.x master schema', function () {
       for (const area of SETTINGS_AREAS)
         assert(master.settings.value(area) != null, `${area} is set`)
 
+      // A mesh certificate issued before the backup.
+      const leaf = master.mesh.certify(
+        'mldsa65:coverage-node',
+        'coverage-node',
+        spkiBase64(newEcKey().privateKey),
+      )!
+      assert(
+        db
+          .prepare('SELECT 1 FROM mesh_certificates WHERE serial=?')
+          .get(leaf.serial) != null,
+      )
+
       const status = await master.backups.backup()
       assert.equal(status.backedUp, true, JSON.stringify(status))
       const target = path.join(c.root, 'restored.sqlite')
@@ -564,6 +588,19 @@ describe('Backup coverage of the 1.x master schema', function () {
         ])
         for (const table of CLEARED_ON_RESTORE)
           assert.deepEqual(rowsOf(restored.db, table), [], table)
+        // The restored CA still verifies the certificate issued before it.
+        const ca = restored.db
+          .prepare('SELECT certificate FROM mesh_ca')
+          .get() as { certificate: string }
+        assert.equal(
+          verifyMeshLeaf(ca.certificate, leaf.certificate, 'coverage-node'),
+          undefined,
+        )
+        assert(
+          restored.db
+            .prepare('SELECT 1 FROM mesh_certificates WHERE serial=?')
+            .get(leaf.serial) != null,
+        )
         // The 1.x stand-in for §11's node_devices check.
         const nodes = (from: DatabaseSync): unknown[] =>
           from
@@ -847,6 +884,137 @@ describe('Backup coverage of the 1.x master schema', function () {
       await advance(60_000)
       assert.equal(runs().at(-1)!.status, 'succeeded')
       assert.equal(live().length, 0)
+    })
+
+    it('U13.22n a mesh CA creation pushes before it saves, and saves nothing when the push fails', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      const caRow = (from: DatabaseSync): string | undefined =>
+        (
+          from.prepare('SELECT certificate FROM mesh_ca').get() as
+            | { certificate: string }
+            | undefined
+        )?.certificate
+      // A master restored from a backup without its CA makes a new one.
+      db.prepare('DELETE FROM mesh_ca').run()
+      // The repository is gone: nothing is saved, and the CA waits.
+      renameSync(bare, `${bare}.away`)
+      try {
+        assert.equal(await master.meshCa.ensure(), undefined)
+      } finally {
+        renameSync(`${bare}.away`, bare)
+      }
+      assert.equal(caRow(db), undefined)
+      assert.equal(master.meshCa.state().state, 'pending')
+      assert.match(
+        master.notices().join('\n'),
+        /The cluster mesh is waiting for a backup: Not saved: the backup could not be pushed \(/,
+      )
+      // The repository is back: the next backup succeeds and the CA follows
+      // at once, pushed before it is saved.
+      const pushes = commits()
+      await master.backups.backup()
+      const made = await master.meshCa.ensure()
+      assert(made != null)
+      assert.equal(caRow(db), made.certificate)
+      assert(commits() >= pushes + 1)
+      const pushed = pushedSnapshot()
+      try {
+        assert.equal(caRow(pushed), made.certificate, 'the push carried it')
+      } finally {
+        pushed.close()
+      }
+      assert.equal(master.meshCa.state().state, 'ready')
+      assert(!master.notices().some((notice) => /mesh/i.test(notice)))
+      // Its retry timer is gone with the backup's.
+      for (const timer of live()) await fire(timer)
+      assert.equal(live().length, 0)
+    })
+
+    it('U13.22o an unbacked mesh CA is in the first backup after backups are configured', async () => {
+      // The cluster's master made its CA at start, before backups were
+      // configured: the backups since carry it, and it reads as backed up.
+      await quiet()
+      const master = c.master.master!
+      const pushed = pushedSnapshot()
+      try {
+        assert.equal(
+          (
+            pushed.prepare('SELECT certificate FROM mesh_ca').get() as {
+              certificate: string
+            }
+          ).certificate,
+          master.meshCa.row()!.certificate,
+        )
+      } finally {
+        pushed.close()
+      }
+      assert.equal(master.meshCa.view()!.backedUp, true)
+      // On a fresh master, unbacked until its first backup.
+      const fresh = new MasterDatabase(
+        new DatabaseSync(path.join(c.root, `unbacked-${Date.now()}.sqlite`)),
+      )
+      const freshBare = path.join(c.root, `unbacked-${Date.now()}.git`)
+      execFileSync('git', ['init', '-q', '--bare', freshBare])
+      const settings = new Settings(fresh)
+      const freshDir = path.join(c.root, `unbacked-dir-${Date.now()}`)
+      mkdirSync(freshDir, { mode: 0o700 })
+      const backups = new Backups({
+        master: fresh,
+        dir: freshDir,
+        scratch: path.join(c.root, `unbacked-scratch-${Date.now()}`),
+        setting: (): BackupSetting | undefined =>
+          settings.value('backup') as BackupSetting | undefined,
+        fingerprint: 'mldsa65:unbacked',
+      })
+      settings.register('backup', backups.area())
+      const lines: string[] = []
+      const ca = new MeshCa({
+        master: fresh,
+        backups,
+        fingerprint: 'mldsa65:unbacked',
+        log: (line): void => {
+          lines.push(line)
+        },
+      })
+      const row = (await ca.ensure())!
+      assert.equal(ca.state().state, 'unbacked')
+      await settings.set(localOperator, 'backup', {
+        repository: freshBare,
+        branch: 'backups',
+      })
+      await backups.backup()
+      const file = path.join(c.root, `unbacked-pushed-${Date.now()}.sqlite`)
+      writeFileSync(
+        file,
+        open(
+          parseBackupKey(backups.keyText()),
+          execFileSync('git', [
+            '--git-dir',
+            freshBare,
+            'show',
+            'backups:latest.enc',
+          ]),
+        ),
+      )
+      const snapshot = new DatabaseSync(file)
+      try {
+        assert.equal(
+          (
+            snapshot.prepare('SELECT certificate FROM mesh_ca').get() as {
+              certificate: string
+            }
+          ).certificate,
+          row.certificate,
+        )
+      } finally {
+        snapshot.close()
+      }
+      assert.equal(ca.state().state, 'ready')
+      assert.equal(lines.at(-1), 'mesh CA: backed up')
+      ca.stop()
+      fresh.db.close()
     })
 
     it('U13.22h a settings change backs up at once when the previous backup is two minutes old or more', async () => {
