@@ -11,7 +11,7 @@ import {
 import { open } from 'node:fs/promises'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { signV4 } from '../../host/storage.js'
+import { signV4 } from '../../shared/aws/sigv4.js'
 import { packageIdentity } from '../../upload/metadata.js'
 import type { Exec } from './archive.js'
 

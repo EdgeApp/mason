@@ -1,6 +1,7 @@
 import type { MasterDatabase } from '../database.js'
 import type { CloudProvider } from './digitalocean.js'
 import type { CloudHostRow, CloudHostSpace } from './hosts.js'
+import { settled, withSetupKey } from './spaceKeys.js'
 import { SpaceClient, SpaceError, type SpaceCredentials } from './spaces.js'
 
 /** The `storage` area's S3 settings, as the Space step reads and writes them. */
@@ -72,49 +73,24 @@ export class HostSpace implements CloudHostSpace {
       this.options.fetch,
     )
   }
-  /**
-   * Runs a request with a key DigitalOcean just made, which refuses it for a
-   * few seconds; a refusal that lasts is the request's own.
-   */
+  /** Runs a request with a key DigitalOcean just made, as `settled` does. */
   private async settled<T>(request: () => Promise<T>): Promise<T> {
-    const wait =
-      this.options.wait ??
-      ((ms: number): Promise<void> =>
-        new Promise((resolve) => setTimeout(resolve, ms)))
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await request()
-      } catch (error) {
-        if (
-          !(error instanceof SpaceError && error.status === 403) ||
-          attempt >= 12
-        )
-          throw error
-        await wait(5_000)
-      }
-    }
+    return await settled(request, this.options.wait)
   }
 
-  /** Runs with a full-access key made for it, then deleted. */
+  /** Runs with a full-access key made for it, then deleted, at `region`. */
   private async withSetupKey<T>(
     provider: CloudProvider,
     keyName: string,
     region: string,
     use: (client: SpaceClient) => Promise<T>,
   ): Promise<T> {
-    const setup = await provider.createSpacesKey!(`${keyName}-setup`, [
-      { bucket: '', permission: 'fullaccess' },
-    ])
-    try {
-      return await use(
-        this.client(region, {
-          accessKeyId: setup.id,
-          secretAccessKey: setup.secret,
-        }),
-      )
-    } finally {
-      await provider.deleteSpacesKey!(setup.id)
-    }
+    return await withSetupKey(
+      provider,
+      keyName,
+      (at, credentials) => this.client(at, credentials),
+      async (at) => await use(at(region)),
+    )
   }
 
   private update(name: string, fields: Partial<CloudHostRow>): void {
