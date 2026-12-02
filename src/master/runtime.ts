@@ -100,6 +100,7 @@ import {
   CloudAccounts,
   type CloudAccount,
   type CloudAccountsOptions,
+  type CloudProviderName,
 } from './cloud/accounts.js'
 import type { CloudProvider } from './cloud/digitalocean.js'
 import { HostDns } from './cloud/dns.js'
@@ -667,6 +668,13 @@ export class Master {
       settings: this.settings,
       now: this.database.now,
       ...options.cloudAccounts,
+      // Device Farm's fake in end-to-end runs, as the engine's.
+      endpoints: {
+        ...(process.env.MAESTRO_D_DEVICEFARM_ENDPOINT == null
+          ? {}
+          : { aws: process.env.MAESTRO_D_DEVICEFARM_ENDPOINT }),
+        ...options.cloudAccounts?.endpoints,
+      },
     })
     this.settings.register(
       'cloudAccounts',
@@ -948,7 +956,7 @@ export class Master {
         this.settings.value('cloud') as CloudSetting | undefined,
       accountKey: (account): string | undefined =>
         this.cloudAccounts.get(account)?.key,
-      accountProvider: (account): 'digitalocean' | 'nomac' | undefined =>
+      accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
       busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
       github: (): { repository: string; version: string } | undefined =>

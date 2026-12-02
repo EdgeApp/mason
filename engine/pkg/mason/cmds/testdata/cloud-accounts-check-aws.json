@@ -1,0 +1,84 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "check",
+    "df"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.accounts.check",
+      "args": {
+        "id": "df"
+      }
+    },
+    "result": {
+      "id": "df",
+      "name": "Device Farm",
+      "provider": "aws",
+      "key": {
+        "set": true
+      },
+      "adminKeyed": true,
+      "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+      "region": "us-west-2",
+      "deviceFarmProject": "mason-e2e",
+      "check": {
+        "state": "ok",
+        "checkedAt": 1796000000000,
+        "aws": {
+          "trialMinutes": {
+            "total": 1000,
+            "remaining": 600
+          },
+          "unmeteredDevices": {
+            "ANDROID": 0,
+            "IOS": 0
+          },
+          "project": {
+            "name": "mason-e2e",
+            "missing": true
+          }
+        }
+      }
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/cloud/accounts/df/check",
+      "status": 200,
+      "answer": {
+        "id": "df",
+        "name": "Device Farm",
+        "provider": "aws",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "region": "us-west-2",
+        "deviceFarmProject": "mason-e2e",
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "aws": {
+            "trialMinutes": {
+              "total": 1000,
+              "remaining": 600
+            },
+            "unmeteredDevices": {
+              "ANDROID": 0,
+              "IOS": 0
+            },
+            "project": {
+              "name": "mason-e2e",
+              "missing": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

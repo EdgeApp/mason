@@ -7,6 +7,7 @@ import { controlRequest } from '../../node/control.js'
 import { nodeMain, type MainIO } from '../../node/main.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
+import { FakeDeviceFarm, fakeProjectArn } from '../../test/fakeDeviceFarm.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { assertShell, type ShellReply } from '../../test/webShell.js'
 import { localOperator } from '../roles.js'
@@ -24,6 +25,10 @@ const root = (): string =>
 const DO_KEY = 'dop_v1_' + 'a'.repeat(64)
 const MAC_KEY = 'nmk_' + 'b'.repeat(40)
 const WRONG = 'dop_v1_' + 'e'.repeat(64)
+// AWS's documented example key, never a real one.
+const AWS_ID = 'AKIAIOSFODNN7EXAMPLE'
+const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+const AWS_WRONG = 'x'.repeat(40)
 
 describe('Cloud accounts', function () {
   this.timeout(120_000)
@@ -32,10 +37,19 @@ describe('Cloud accounts', function () {
   let mode: 'ok' | 'timeout' | 'down' | 'odd' = 'ok'
   const calls: string[] = []
   const people: Record<string, number> = {}
+  const deviceFarm = new FakeDeviceFarm({
+    accessKeyId: AWS_ID,
+    secretAccessKey: AWS_SECRET,
+    projects: ['other', 'mason'],
+    trialMinutes: { total: 1000, remaining: 600 },
+    pageSize: 1,
+  })
 
   /** DigitalOcean and NoMac as the master's checks see them. */
   const providers = (async (url: string | URL, init?: RequestInit) => {
     const target = String(url)
+    // Device Farm's fake verifies each signature itself.
+    if (target.startsWith(deviceFarm.endpoint)) return await fetch(url, init)
     calls.push(target)
     const auth = new Headers(init?.headers).get('authorization') ?? ''
     if (mode === 'timeout') {
@@ -147,6 +161,7 @@ describe('Cloud accounts', function () {
   }
 
   before(async () => {
+    await deviceFarm.start()
     c = await cluster(path.join(root(), 'cluster'), {
       workers: [],
       masterOptions: {
@@ -156,6 +171,7 @@ describe('Cloud accounts', function () {
           endpoints: {
             digitalocean: 'https://do.example.test/v2',
             nomac: 'https://nomac.example.test/api/v1',
+            aws: deviceFarm.endpoint,
           },
         },
       },
@@ -171,6 +187,7 @@ describe('Cloud accounts', function () {
   })
   after(async () => {
     await c?.close()
+    await deviceFarm.close()
   })
 
   it('U1.1 validates provider, id, name and key, and keeps keys write-only', async () => {
@@ -196,8 +213,8 @@ describe('Cloud accounts', function () {
     await refuses('none', /accounts is a list/)
     await refuses([account({ id: 'Not A Slug' })], /account.id is a slug/)
     await refuses(
-      [account({ provider: 'aws' })],
-      /provider is digitalocean or nomac/,
+      [account({ provider: 'gcp' })],
+      /provider is digitalocean, nomac or aws/,
     )
     await refuses([account({ name: '' })], /name is up to 80 characters/)
     await refuses([account({ name: 'x'.repeat(81) })], /name is up to 80/)
@@ -733,5 +750,414 @@ describe('Cloud accounts', function () {
     assert.deepEqual(moved.lines, [
       '`cloud` is a mason command now: run `mason cloud …`',
     ])
+  })
+
+  it('U1.7 an aws account takes a key id, a write-only secret, a region and a project, each checked', async () => {
+    const settings = c.master.master!.settings
+    const aws = (extra: Record<string, unknown>): Record<string, unknown> => ({
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      key: AWS_SECRET,
+      accessKeyId: AWS_ID,
+      ...extra,
+    })
+    const mac = {
+      id: 'mac',
+      name: 'NoMac',
+      provider: 'nomac',
+      key: { keep: true },
+    }
+    const refuses = async (entry: unknown, pattern: RegExp): Promise<void> => {
+      await assert.rejects(
+        settings.set(localOperator, 'cloudAccounts', {
+          accounts: [mac, entry],
+        }),
+        pattern,
+      )
+    }
+    await refuses(aws({ key: 'short' }), /key is an AWS secret access key/)
+    await refuses(aws({ key: DO_KEY }), /key is an AWS secret access key/)
+    await refuses(
+      aws({ accessKeyId: undefined }),
+      /accessKeyId is an AWS access key id/,
+    )
+    await refuses(
+      aws({ accessKeyId: 'AKIDEXAMPLE' }),
+      /accessKeyId is an AWS access key id/,
+    )
+    await refuses(
+      aws({ accessKeyId: 'akiaiosfodnn7example' }),
+      /df: accessKeyId/,
+    )
+    // A temporary key id needs a session token the account does not keep.
+    await refuses(
+      aws({ accessKeyId: 'ASIAIOSFODNN7EXAMPLE' }),
+      /df: accessKeyId ASIA… is a temporary key id; temporary credentials are not supported, so use a long-lived access key \(AKIA…\)/,
+    )
+    await refuses(aws({ region: 'Mars' }), /df: region is an AWS region/)
+    await refuses(aws({ region: 7 }), /df: region is an AWS region/)
+    await refuses(
+      aws({ deviceFarmProject: '' }),
+      /deviceFarmProject is a project name/,
+    )
+    await refuses(
+      aws({ deviceFarmProject: 'x'.repeat(257) }),
+      /deviceFarmProject/,
+    )
+    await refuses(aws({ deviceFarmProject: 'tab\there' }), /deviceFarmProject/)
+    await refuses(
+      aws({ deviceFarmProject: 'arn:aws:devicefarm:nope' }),
+      /deviceFarmProject/,
+    )
+    // A DigitalOcean or NoMac account takes none of the AWS fields.
+    await refuses(
+      {
+        id: 'do2',
+        name: 'DO',
+        provider: 'digitalocean',
+        key: DO_KEY,
+        accessKeyId: AWS_ID,
+      },
+      /do2: accessKeyId is for AWS accounts only/,
+    )
+    await refuses(
+      {
+        id: 'm2',
+        name: 'M',
+        provider: 'nomac',
+        key: MAC_KEY,
+        region: 'us-west-2',
+      },
+      /m2: region is for AWS accounts only/,
+    )
+    // The defaults: us-west-2 and the project `mason`.
+    await settings.set(localOperator, 'cloudAccounts', {
+      accounts: [mac, aws({})],
+    })
+    assert.deepEqual(c.master.master!.cloudAccounts.get('df'), {
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      key: AWS_SECRET,
+      adminKeyed: true,
+      accessKeyId: AWS_ID,
+      region: 'us-west-2',
+      deviceFarmProject: 'mason',
+    })
+    const shown = settings.get(localOperator, 'cloudAccounts') as Json
+    assert.deepEqual(shown.accounts[1].key, { set: true })
+    assert(!JSON.stringify(shown).includes(AWS_SECRET))
+    // Keep reuses the secret; an ARN is a project too.
+    const arn = fakeProjectArn(2)
+    await settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        mac,
+        aws({
+          key: { keep: true },
+          region: 'eu-central-1',
+          deviceFarmProject: arn,
+        }),
+      ],
+    })
+    const kept = c.master.master!.cloudAccounts.get('df')!
+    assert.equal(kept.key, AWS_SECRET)
+    assert.equal(kept.region, 'eu-central-1')
+    assert.equal(kept.deviceFarmProject, arn)
+    // Every read shows the secret only as set, with the readable fields.
+    const listed = await c.api(
+      'GET',
+      '/api/v2/cloud/accounts',
+      undefined,
+      c.admin,
+    )
+    assert.equal(listed.status, 200, listed.text)
+    assert.deepEqual(
+      (listed.json as Json[]).find((entry) => entry.id === 'df'),
+      {
+        id: 'df',
+        name: 'Device Farm',
+        provider: 'aws',
+        key: { set: true },
+        adminKeyed: true,
+        accessKeyId: AWS_ID,
+        region: 'eu-central-1',
+        deviceFarmProject: arn,
+      },
+    )
+    assert(!listed.text.includes(AWS_SECRET))
+    const control = (await controlRequest(
+      c.master.dir,
+      'cloud.accounts.list',
+    )) as Json[]
+    assert(!JSON.stringify(control).includes(AWS_SECRET))
+    await settings.set(localOperator, 'cloudAccounts', { accounts: [mac] })
+  })
+
+  it('U1.8 an aws account keeps its key id, region and project through every other write', async () => {
+    const admin = c.admin
+    const added = await c.api(
+      'POST',
+      '/api/v2/cloud/accounts',
+      {
+        id: 'df',
+        name: 'Device Farm',
+        provider: 'aws',
+        key: ` ${AWS_SECRET}\n`,
+        accessKeyId: ` ${AWS_ID} `,
+        region: '',
+        deviceFarmProject: 'mason-e2e',
+      },
+      admin,
+    )
+    assert.equal(added.status, 201, added.text)
+    assert.deepEqual(added.json, {
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      key: { set: true },
+      adminKeyed: true,
+      accessKeyId: AWS_ID,
+      region: 'us-west-2',
+      deviceFarmProject: 'mason-e2e',
+    })
+    const fields = (): Json => {
+      const { accessKeyId, region, deviceFarmProject, key } =
+        c.master.master!.cloudAccounts.get('df')!
+      return { accessKeyId, region, deviceFarmProject, key }
+    }
+    const before = fields()
+    const other = await c.api(
+      'POST',
+      '/api/v2/cloud/accounts',
+      { id: 'other', name: 'Other', provider: 'digitalocean', key: DO_KEY },
+      admin,
+    )
+    assert.equal(other.status, 201, other.text)
+    assert.deepEqual(fields(), before)
+    assert.equal(
+      (await c.api('DELETE', '/api/v2/cloud/accounts/other', undefined, admin))
+        .status,
+      200,
+    )
+    assert.deepEqual(fields(), before)
+    // Its own key replaced: the three fields stay.
+    const replaced = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_WRONG },
+      admin,
+    )
+    assert.equal(replaced.status, 200, replaced.text)
+    assert.equal(replaced.json.accessKeyId, AWS_ID)
+    assert.deepEqual(fields(), { ...before, key: AWS_WRONG })
+    const back = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_SECRET },
+      admin,
+    )
+    assert.equal(back.status, 200, back.text)
+    assert.deepEqual(fields(), before)
+    // A rotation replaces the key id with the secret; a bad id is refused.
+    const NEW_ID = 'AKIAI44QH8DHBEXAMPLE'
+    const rotated = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_WRONG, accessKeyId: ` ${NEW_ID} ` },
+      admin,
+    )
+    assert.equal(rotated.status, 200, rotated.text)
+    assert.equal(rotated.json.accessKeyId, NEW_ID)
+    assert.deepEqual(fields(), {
+      ...before,
+      accessKeyId: NEW_ID,
+      key: AWS_WRONG,
+    })
+    const badId = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_SECRET, accessKeyId: 'AKIDEXAMPLE' },
+      admin,
+    )
+    assert.equal(badId.status, 400, badId.text)
+    assert.match(badId.text, /accessKeyId is an AWS access key id/)
+    assert.deepEqual(fields(), {
+      ...before,
+      accessKeyId: NEW_ID,
+      key: AWS_WRONG,
+    })
+    const rotatedBack = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_SECRET, accessKeyId: AWS_ID },
+      admin,
+    )
+    assert.equal(rotatedBack.status, 200, rotatedBack.text)
+    assert.deepEqual(fields(), before)
+    // The control command takes the same fields.
+    const made = (await controlRequest(c.master.dir, 'cloud.accounts.add', {
+      provider: 'aws',
+      name: 'Second',
+      key: AWS_SECRET,
+      accessKeyId: 'AKIAI44QH8DHBEXAMPLE',
+    })) as Json
+    assert.equal(made.id, 'second')
+    assert.equal(made.region, 'us-west-2')
+    assert.equal(made.deviceFarmProject, 'mason')
+    assert.deepEqual(made.key, { set: true })
+    await controlRequest(c.master.dir, 'cloud.accounts.remove', {
+      id: 'second',
+    })
+    assert.deepEqual(fields(), before)
+  })
+
+  it('U1.9 an aws account check reports Device Farm: trial minutes, the project by name or ARN, a refused key', async () => {
+    const admin = c.admin
+    const accounts = c.master.master!.cloudAccounts
+    const check = async (id = 'df'): Promise<Json> => {
+      const reply = await c.api(
+        'POST',
+        `/api/v2/cloud/accounts/${id}/check`,
+        {},
+        admin,
+      )
+      assert.equal(reply.status, 200, reply.text)
+      return reply.json.check
+    }
+    // A name the fake does not have: made on first use, not a failure.
+    deviceFarm.calls.length = 0
+    const missing = await check()
+    assert.equal(missing.state, 'ok', JSON.stringify(missing))
+    assert.deepEqual(missing.aws, {
+      trialMinutes: { total: 1000, remaining: 600 },
+      unmeteredDevices: { ANDROID: 0, IOS: 0 },
+      project: { name: 'mason-e2e', missing: true },
+    })
+    // Signed with the account's key, in us-west-2, paging through projects.
+    assert.deepEqual(
+      deviceFarm.calls.map((call) => [call.target, call.accessKeyId]),
+      [
+        ['GetAccountSettings', AWS_ID],
+        ['ListProjects', AWS_ID],
+        ['ListProjects', AWS_ID],
+      ],
+    )
+    // Found by name.
+    const arn = deviceFarm.addProject('mason-e2e')
+    assert.deepEqual((await check()).aws.project, { name: 'mason-e2e', arn })
+    // Found by ARN, and an unknown ARN is an error.
+    const settings = c.master.master!.settings
+    const withProject = async (project: string): Promise<void> => {
+      await settings.set(localOperator, 'cloudAccounts', {
+        accounts: accounts.all().map((entry) => ({
+          ...entry,
+          key: { keep: true },
+          ...(entry.id === 'df' ? { deviceFarmProject: project } : {}),
+        })),
+      })
+    }
+    await withProject(fakeProjectArn(2))
+    const byArn = await check()
+    assert.equal(byArn.state, 'ok')
+    assert.deepEqual(byArn.aws.project, {
+      name: 'mason',
+      arn: fakeProjectArn(2),
+    })
+    await withProject(fakeProjectArn(99))
+    const unknown = await check()
+    assert.equal(unknown.state, 'error')
+    assert.match(
+      unknown.message,
+      /Device Farm has no project arn:aws:devicefarm:us-west-2:111122223333:project:/,
+    )
+    await withProject('mason-e2e')
+    // A bad secret is refused, and no error names the key id.
+    await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_WRONG },
+      admin,
+    )
+    const refused = await check()
+    assert.equal(refused.state, 'refused')
+    assert.equal(refused.message, 'Device Farm refused the key')
+    await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/df/key',
+      { key: AWS_SECRET },
+      admin,
+    )
+    // Throttled or failing, Device Farm is unavailable; another refusal is an error.
+    deviceFarm.failNext('GetAccountSettings', 400, 'ThrottlingException')
+    const throttled = await check()
+    assert.equal(throttled.state, 'unavailable')
+    assert.match(throttled.message, /ThrottlingException; try again later/)
+    deviceFarm.failNext(
+      'GetAccountSettings',
+      500,
+      'ServiceUnavailableException',
+    )
+    assert.equal((await check()).state, 'unavailable')
+    deviceFarm.failNext(
+      'ListProjects',
+      400,
+      'ArgumentException',
+      `bad key ${AWS_ID}`,
+    )
+    const argument = await check()
+    assert.equal(argument.state, 'error')
+    assert.match(argument.message, /ArgumentException: bad key \[redacted\]/)
+    assert(!JSON.stringify(argument).includes(AWS_ID))
+    // An unreachable or slow Device Farm.
+    const options = {
+      settings,
+      now: Date.now,
+      endpoints: { aws: deviceFarm.endpoint },
+    }
+    const Accounts =
+      accounts.constructor as typeof import('./accounts.js').CloudAccounts
+    const down = new Accounts({
+      ...options,
+      fetch: (async () => {
+        throw new TypeError('fetch failed')
+      }) as typeof fetch,
+    })
+    const unreachable = (await down.check(localOperator, 'df')).check!
+    assert.equal(unreachable.state, 'unavailable')
+    assert.match(
+      unreachable.message!,
+      /Amazon Web Services is unreachable: fetch failed/,
+    )
+    const slow = new Accounts({
+      ...options,
+      fetch: (async () => {
+        const error = new Error('The operation was aborted due to timeout')
+        error.name = 'TimeoutError'
+        throw error
+      }) as typeof fetch,
+    })
+    assert.equal(
+      (await slow.check(localOperator, 'df')).check!.state,
+      'timeout',
+    )
+    // A blank answer has no trial and no unmetered devices.
+    const blank = new Accounts({
+      ...options,
+      fetch: (async () => Response.json({})) as typeof fetch,
+    })
+    assert.deepEqual((await blank.check(localOperator, 'df')).check!.aws, {
+      unmeteredDevices: {},
+      project: { name: 'mason-e2e', missing: true },
+    })
+    // Checks are cached for a minute.
+    await check()
+    deviceFarm.calls.length = 0
+    await accounts.check(localOperator, 'df', false)
+    assert.equal(deviceFarm.calls.length, 0, 'cached')
+    offset += 61_000
+    await accounts.check(localOperator, 'df', false)
+    assert.equal(deviceFarm.calls[0]?.target, 'GetAccountSettings')
+    await c.api('DELETE', '/api/v2/cloud/accounts/df', undefined, admin)
   })
 })
