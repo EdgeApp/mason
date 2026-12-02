@@ -1005,7 +1005,7 @@ describe('Master database, setup and import', function () {
       ).value,
       '40',
     )
-    assert.equal(MASTER_SCHEMA, 40)
+    assert(MASTER_SCHEMA >= 40)
     // A Pairs-lane database at 39 had no test_storage: 40 makes it.
     assert.notEqual(
       db
@@ -1052,6 +1052,56 @@ describe('Master database, setup and import', function () {
       (db.prepare('SELECT COUNT(*) n FROM address_assignments').get() as Json)
         .n,
       4,
+    )
+    db.close()
+  })
+
+  it('migration 41 adds the mesh CA and certificates, and leaves existing nodes without a mesh name', () => {
+    const file = path.join(root, 'migration-41.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db
+      .prepare(
+        "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('mldsa65:old','','','worker','192.0.2.9',9310,'Renamed label',1)",
+      )
+      .run()
+    // Back to schema 40: no mesh tables, no mesh columns.
+    made.db.exec(`
+      DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
+      ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
+      UPDATE meta SET value='40' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert.equal(MASTER_SCHEMA, 41)
+    assert.deepEqual(
+      {
+        ...(db.prepare('SELECT mesh_name,mesh_port FROM nodes').get() as Json),
+      },
+      { mesh_name: null, mesh_port: null },
+    )
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM mesh_ca').get() as Json).n,
+      0,
+    )
+    assert.throws(
+      () =>
+        db
+          .prepare(
+            "INSERT INTO mesh_ca(id,master_name,certificate,private_key,created_at) VALUES(2,'m','c','k',1)",
+          )
+          .run(),
+      /CHECK constraint/,
+    )
+    db.prepare(
+      "INSERT INTO mesh_certificates(serial,node_fingerprint,mesh_name,public_key,not_before,not_after,issued_at) VALUES('5ab','mldsa65:old','old','pk',1,2,1)",
+    ).run()
+    // Replaying 41 keeps what is there.
+    db.exec("UPDATE meta SET value='40' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
+        .n,
+      1,
     )
     db.close()
   })

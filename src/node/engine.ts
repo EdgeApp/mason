@@ -236,19 +236,34 @@ export function enginePaths(dir: string): {
   }
 }
 
+/** The longest mesh name (`hub.ValidName`). */
+export const MESH_NAME_MAX = 32
+
+/**
+ * `name` cut to at most `max` characters, and then trimmed of the `-` a
+ * cut can leave at its end: a mesh name never ends in `-`, and a `-N`
+ * suffix put after the cut never doubles one. The one cut for every mesh
+ * name: a node's own (`nodeName`), the master's, and the base of a
+ * `freeMeshName` suffix.
+ */
+export function cutMeshName(name: string, max = MESH_NAME_MAX): string {
+  return name.slice(0, max).replace(/-+$/, '')
+}
+
 /**
  * The name a node gives its engine and signs its principals for, from its
  * host name as maestro-d's `DefaultHubName` makes a hub name: the first
  * label, lowercased, every character but a-z, 0-9 and - as -, trimmed of
- * -, at most 32; `hub` when nothing is left. The engine's router reads
- * every id suffix a client sends back lowercase, so a name kept as the
- * host spells it (`Lab-MacBook-Pro`) would never match itself.
+ * leading -, cut to at most 32 and trimmed of trailing - (`cutMeshName`);
+ * `hub` when nothing is left. The engine's router reads every id suffix a
+ * client sends back lowercase, so a name kept as the host spells it
+ * (`Lab-MacBook-Pro`) would never match itself.
  */
 export function nodeName(host: string = hostname()): string {
   const label = host.toLowerCase().split('.')[0]!
   let name = ''
   for (const c of label) name += /^[a-z0-9-]$/.test(c) ? c : '-'
-  name = name.replace(/^-+|-+$/g, '').slice(0, 32)
+  name = cutMeshName(name.replace(/^-+/, ''))
   return name === '' ? 'hub' : name
 }
 

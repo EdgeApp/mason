@@ -343,6 +343,35 @@ describe('Node identity and data directory', function () {
     }
   })
 
+  it('holds the owner-only umask only while the control socket binds', async () => {
+    // process.umask(mask) returns the mask it replaces: read and put back.
+    const currentUmask = (): number => {
+      const mask = process.umask(0o022)
+      process.umask(mask)
+      return mask
+    }
+    const short = mkdtempSync(path.join(realpathSync('/tmp'), 'mason-'))
+    const previous = process.umask(0o022)
+    let server: Awaited<ReturnType<typeof serveControl>> | undefined
+    try {
+      const dir = prepareDataDir(path.join(short, 'd'))
+      const starting = serveControl(dir, {})
+      // The socket is bound; 'listening' is still to come. What the process
+      // makes meanwhile (a backup's scratch directory) keeps its own umask.
+      const during = currentUmask()
+      mkdirSync(path.join(short, 'meanwhile'))
+      server = await starting
+      assert.equal(during, 0o022)
+      assert.equal(currentUmask(), 0o022)
+      assert.equal(statSync(path.join(short, 'meanwhile')).mode & 0o777, 0o755)
+      assert.equal(lstatSync(server.path).mode & 0o777, 0o600)
+    } finally {
+      await server?.close()
+      process.umask(previous)
+      rmSync(short, { recursive: true, force: true })
+    }
+  })
+
   it('moves the control socket out of long data directory paths', async () => {
     const dir = prepareDataDir(path.join(root, 'a'.repeat(60), 'data'))
     const socketPath = controlSocketPath(dir)
