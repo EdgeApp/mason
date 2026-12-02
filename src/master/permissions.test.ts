@@ -12,6 +12,7 @@ import {
   allow,
   allowRole,
   can,
+  listRefusal,
   permissionsOf,
   roleCan,
 } from './permissions.js'
@@ -145,5 +146,22 @@ describe('The cluster permissions and per-key permission lists', () => {
         ),
       /Not allowed for the tester role/,
     )
+    // A worker session's list is its ticket's, not a key's.
+    const session: Actor = {
+      role: 'developer',
+      accountId: 2,
+      label: 'account:2',
+      permissions: ['testDevices.read'],
+    }
+    assert.throws(
+      () => allowRole(session, 'testDevices.lease'),
+      /^Error: This needs the testDevices\.lease permission$/,
+    )
+    assert.equal(
+      listRefusal(listed, 'testDevices.lease'),
+      "This key's permission list does not include testDevices.lease",
+    )
+    assert.equal(listRefusal(listed, 'testDevices.read'), undefined)
+    assert.equal(listRefusal(key(), 'testDevices.lease'), undefined)
   })
 })
