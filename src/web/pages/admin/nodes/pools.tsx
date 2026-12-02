@@ -446,6 +446,12 @@ function PoolRow({
 }
 
 /** The Cloud pools card: the budget, every pool, and Add a pool per account. */
+/** The budget sentence: this month's spend and the test machines' share, when the master answers them. */
+function budgetLine(money: CloudBudget): string {
+  if (money.spent == null) return ` Monthly budget: $${money.monthly}.`
+  return ` This month: $${money.spent.toFixed(2)} of $${money.monthly}, test machines $${(money.testMachines ?? 0).toFixed(2)}.`
+}
+
 export function PoolsCard({
   read,
   budget,
@@ -495,7 +501,7 @@ export function PoolsCard({
         <p className="m-t-subhead m-secondary m-nodes__flush">
           Machines made on demand for a node type, reused like your own
           computers and retired when idle.
-          {money != null && ` Monthly budget: $${money.monthly}.`}
+          {money != null && budgetLine(money)}
         </p>
         {money?.notice != null && (
           <Banner

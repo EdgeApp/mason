@@ -1,0 +1,1172 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import type { Duplex } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
+import ssh2, { type Client as SshClient } from 'ssh2'
+import type {
+  TestMachine,
+  TestMachineCapabilities,
+  TestMachineLogs,
+  TestMachineProviderFailure,
+  TestMachineSpend,
+  TestMachineState,
+} from '../../shared/api/testMachines.js'
+import { Conflict, NotFound } from '../api.js'
+import type { MasterDatabase } from '../database.js'
+import { can } from '../permissions.js'
+import type { Actor } from '../roles.js'
+import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
+import { noneAnswered, NoPlatform, resolve, type Resolved } from './catalog.js'
+import {
+  CAPABILITIES,
+  providerLabel,
+  type MachineProvider,
+  type MachineProviders,
+  type PlatformOffer,
+} from './providers.js'
+import {
+  DEFAULT_MAX_TTL_MINUTES,
+  type TestMachinesSetting,
+} from './settings.js'
+import type { ReapSource } from './reaper.js'
+import {
+  hoursWithin,
+  monthEnd,
+  monthOf,
+  type CloudSpend,
+  type SpendRow,
+  type SpendSource,
+} from './spend.js'
+import { parseRange } from './versions.js'
+import {
+  OnwardError,
+  type MachineReach,
+  type OnwardConnections,
+  type OnwardTarget,
+} from '../relay/onward.js'
+
+const { utils } = ssh2
+
+/** The most an init script may be: 1 MiB of UTF-8. */
+export const INIT_SCRIPT_BYTES = 1_048_576
+/** The most of one machine's init output kept: 4 MiB. */
+export const OUTPUT_BYTES = 4 * 1_048_576
+/** What replaces the output past the cap. */
+export const OUTPUT_CUT =
+  '\n[mason] The init output passed 4 MiB; the rest is dropped.\n'
+
+/** A request the route answers with its own status: 413, 422 or 502. */
+export class MachineRefusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly failed?: TestMachineProviderFailure[],
+  ) {
+    super(message)
+  }
+}
+
+/** One `test_machines` row. */
+export interface MachineRow {
+  id: string
+  owner: string
+  creator_account: number | null
+  project: string | null
+  purpose: string
+  labels: string
+  request: string
+  os: string
+  version: string
+  arch: string
+  provider: string
+  account: string | null
+  region: string
+  size: string
+  cores: number
+  memory_gb: number
+  disk_gb: number
+  price_hourly: number
+  capabilities: string
+  reach: 'inbound' | 'outbound'
+  provider_id: string | null
+  address: string | null
+  port: number | null
+  host_key: string
+  machine_key: string
+  reach_token_hash: string | null
+  state: TestMachineState
+  reason: string | null
+  init_script: string | null
+  init_sha256: string | null
+  init_exit: number | null
+  created_at: number
+  ready_at: number | null
+  expires_at: number
+  destroyed_at: number | null
+}
+
+/** The states a machine is alive in. */
+const LIVE: TestMachineState[] = [
+  'creating',
+  'initializing',
+  'ready',
+  'init-failed',
+]
+const isLive = (state: TestMachineState): boolean => LIVE.includes(state)
+
+/** The master's own actors, as its audit rows name them. */
+const masterActor = (label: string): Actor => ({ role: 'admin', label })
+
+/** A request body, checked: what create resolves and stores. */
+export interface MachineRequest {
+  os: string
+  version: string
+  arch?: string
+  lts?: boolean
+  minCores?: number
+  minMemoryGb?: number
+  minDiskGb?: number
+  ttlMinutes: number
+  purpose: string
+  labels: string[]
+  initScript?: string
+  publicIp?: boolean
+  addressPair?: boolean
+  snapshot?: boolean
+}
+
+const NAME = /^[a-z][a-z0-9-]{0,39}$/
+const FIELDS = [
+  'platform',
+  'minCores',
+  'minMemoryGb',
+  'minDiskGb',
+  'ttlMinutes',
+  'purpose',
+  'labels',
+  'initScript',
+  'publicIp',
+  'addressPair',
+  'snapshot',
+]
+
+/** Checks a create body; every refusal is a 400 sentence, an oversized script a 413. */
+export function machineRequest(
+  input: unknown,
+  maxTtlMinutes: number,
+): MachineRequest {
+  if (input == null || typeof input !== 'object' || Array.isArray(input))
+    throw new Error('A test machine request is a JSON object')
+  const body = input as Record<string, unknown>
+  for (const field of Object.keys(body))
+    if (!FIELDS.includes(field))
+      throw new Error(
+        `A test machine request has no field ${field.slice(0, 40)}`,
+      )
+  const platform = body.platform as Record<string, unknown> | undefined
+  if (platform == null || typeof platform !== 'object')
+    throw new Error('platform is {os, version?, arch?, lts?}')
+  for (const field of Object.keys(platform))
+    if (!['os', 'version', 'arch', 'lts'].includes(field))
+      throw new Error(`platform has no field ${field.slice(0, 40)}`)
+  if (typeof platform.os !== 'string' || !NAME.test(platform.os))
+    throw new Error('platform.os is a platform name, as ubuntu or debian')
+  const version = platform.version ?? '*'
+  if (typeof version !== 'string')
+    throw new Error('platform.version is a version range')
+  parseRange(version)
+  if (
+    platform.arch != null &&
+    (typeof platform.arch !== 'string' || !NAME.test(platform.arch))
+  )
+    throw new Error('platform.arch is an architecture, as x64')
+  const out: MachineRequest = {
+    os: platform.os,
+    version,
+    ttlMinutes: 0,
+    purpose: '',
+    labels: [],
+  }
+  if (platform.arch != null) out.arch = platform.arch as string
+  for (const [name, value] of [
+    ['platform.lts', platform.lts],
+    ['publicIp', body.publicIp],
+    ['addressPair', body.addressPair],
+    ['snapshot', body.snapshot],
+  ] as const) {
+    if (value == null) continue
+    if (typeof value !== 'boolean') throw new Error(`${name} is true or false`)
+    if (name === 'platform.lts') out.lts = value
+    else out[name] = value
+  }
+  for (const name of ['minCores', 'minMemoryGb', 'minDiskGb'] as const) {
+    const value = body[name]
+    if (value == null) continue
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+      throw new Error(`${name} is a positive whole number`)
+    out[name] = value
+  }
+  const ttl = body.ttlMinutes
+  if (
+    typeof ttl !== 'number' ||
+    !Number.isInteger(ttl) ||
+    ttl < 5 ||
+    ttl > maxTtlMinutes
+  )
+    throw new Error(
+      `ttlMinutes is a whole number of minutes from 5 to ${maxTtlMinutes}`,
+    )
+  out.ttlMinutes = ttl
+  if (
+    typeof body.purpose !== 'string' ||
+    body.purpose.trim() === '' ||
+    body.purpose.length > 200
+  )
+    throw new Error('purpose is 1 to 200 characters')
+  out.purpose = body.purpose
+  if (body.labels != null) {
+    if (
+      !Array.isArray(body.labels) ||
+      body.labels.length > 10 ||
+      body.labels.some(
+        (label) => typeof label !== 'string' || !LABEL.test(label),
+      )
+    )
+      throw new Error(
+        'labels are at most 10, each 1 to 60 letters, digits, colons, hyphens or underscores',
+      )
+    out.labels = [...new Set(body.labels as string[])]
+  }
+  if (body.initScript != null) {
+    if (typeof body.initScript !== 'string')
+      throw new Error('initScript is the script, as text')
+    if (Buffer.byteLength(body.initScript, 'utf8') > INIT_SCRIPT_BYTES)
+      throw new MachineRefusal(413, 'The init script is over 1 MiB')
+    if (!body.initScript.startsWith('#!'))
+      throw new Error('The init script starts with #!, as #!/bin/bash')
+    out.initScript = body.initScript
+  }
+  return out
+}
+
+/** `tm-` and ten lowercase base32 characters. */
+export function machineId(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
+  const bytes = randomBytes(10)
+  return `tm-${[...bytes].map((byte) => alphabet[byte & 31]).join('')}`
+}
+
+const sha256 = (text: string): string =>
+  createHash('sha256').update(text).digest('hex')
+
+export interface TestMachinesOptions {
+  database: MasterDatabase
+  providers: MachineProviders
+  setting: () => TestMachinesSetting | undefined
+  /** The `cloud.monthlyBudget`. */
+  budget: () => number
+  spend: CloudSpend
+  onward: OnwardConnections
+  /** Names this master's machines: their `mason-tm-<id>` tag. */
+  masterId: string
+  log?: (line: string) => void
+  /** How long between attempts to reach a machine being made: 5 s. */
+  retryMs?: number
+  /** How long a machine may stay creating: 15 minutes. */
+  stuckMs?: number
+  /** How long an init script may run: 60 minutes. */
+  initTimeoutMs?: number
+  /** Waits; the tests' fake clock advances instead. */
+  sleep?: (ms: number) => Promise<void>
+  /** How an outbound machine's agent dials the master (the resolved offer's entry). */
+  outbound?: (offer: PlatformOffer) => { origin: string; pin: string }
+  /** An outbound machine's agent stream, while its link is up. */
+  outboundStream?: (id: string) => Promise<Duplex>
+}
+
+/**
+ * Test machines: records, states, create, destroy, access, and the init
+ * runner. Emits `destroying` with a machine's id when its teardown starts.
+ */
+export class TestMachines extends EventEmitter {
+  private stopped = false
+  private readonly tasks = new Set<Promise<void>>()
+  private readonly destroys = new Map<string, Promise<void>>()
+  /** Machines the provider is making, until its answer is recorded. */
+  private readonly making = new Map<string, Promise<void>>()
+  /** Why the latest attempt to reach a creating machine failed. */
+  private readonly lastFailure = new Map<string, string>()
+  /** Output bytes kept, by machine. */
+  private readonly outputBytes = new Map<string, number>()
+  /** Orphans the previous listing found, by `<account> <provider id>`. */
+  private previousOrphans = new Set<string>()
+  private readonly sleepers = new Set<() => void>()
+
+  constructor(private readonly options: TestMachinesOptions) {
+    super()
+  }
+
+  private get db(): MasterDatabase['db'] {
+    return this.options.database.db
+  }
+  private now(): number {
+    return this.options.database.now()
+  }
+  private log(line: string): void {
+    this.options.log?.(line)
+  }
+
+  private async sleep(ms: number): Promise<void> {
+    if (this.stopped) return
+    if (this.options.sleep != null) {
+      await this.options.sleep(ms)
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer)
+        this.sleepers.delete(wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, ms)
+      this.sleepers.add(wake)
+    })
+  }
+
+  private track(task: Promise<void>): void {
+    const tracked = task.catch((error: unknown) =>
+      this.log(`A test machine task failed: ${(error as Error).message}`),
+    )
+    this.tasks.add(tracked)
+    void tracked.finally(() => this.tasks.delete(tracked))
+  }
+
+  row(id: string): MachineRow | undefined {
+    return this.db.prepare('SELECT * FROM test_machines WHERE id=?').get(id) as
+      | MachineRow
+      | undefined
+  }
+
+  /** The answer for a row: never a key, token or script. */
+  view(row: MachineRow): TestMachine {
+    return {
+      id: row.id,
+      platform: { os: row.os, version: row.version, arch: row.arch },
+      cores: row.cores,
+      memoryGb: row.memory_gb,
+      diskGb: row.disk_gb,
+      region: row.region,
+      provider: providerLabel({
+        name: row.provider,
+        ...(row.account == null ? {} : { account: row.account }),
+      }),
+      capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
+      state: row.state,
+      ...(row.reason == null ? {} : { reason: row.reason }),
+      purpose: row.purpose,
+      labels: JSON.parse(row.labels) as string[],
+      owner: row.owner,
+      createdAt: row.created_at,
+      ...(row.ready_at == null ? {} : { readyAt: row.ready_at }),
+      expiresAt: row.expires_at,
+      ...(row.destroyed_at == null ? {} : { destroyedAt: row.destroyed_at }),
+      ...(row.init_sha256 == null ? {} : { initSha256: row.init_sha256 }),
+      ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
+    }
+  }
+
+  /** Whether an actor may reach a machine: its owner, or a `testMachines.manage` holder. */
+  mayReach(actor: Actor, row: MachineRow): boolean {
+    return row.owner === actor.label || can(actor, 'testMachines.manage')
+  }
+
+  /** A machine the actor may reach; 404 for any other id, whether or not it exists. */
+  access(actor: Actor, id: string): MachineRow {
+    const row = this.row(id)
+    if (row == null || !this.mayReach(actor, row))
+      throw new NotFound(`No test machine ${id}`)
+    return row
+  }
+
+  get(actor: Actor, id: string): TestMachine {
+    return this.view(this.access(actor, id))
+  }
+
+  /** The actor's own machines, newest first; every machine with `all`. */
+  list(actor: Actor, all: boolean): TestMachine[] {
+    const rows = (all
+      ? this.db
+          .prepare('SELECT * FROM test_machines ORDER BY created_at DESC, id')
+          .all()
+      : this.db
+          .prepare(
+            'SELECT * FROM test_machines WHERE owner=? ORDER BY created_at DESC, id',
+          )
+          .all(actor.label)) as unknown as MachineRow[]
+    return rows.map((row) => this.view(row))
+  }
+
+  /** The init output after `after`, at most 1000 chunks. */
+  logs(actor: Actor, id: string, after: number): TestMachineLogs {
+    const row = this.access(actor, id)
+    const chunks = this.db
+      .prepare(
+        'SELECT seq,at,data FROM test_machine_output WHERE machine=? AND seq>? ORDER BY seq LIMIT 1000',
+      )
+      .all(id, after) as Array<{ seq: number; at: number; data: string }>
+    return {
+      state: row.state,
+      chunks: chunks.map(({ seq, at, data }) => ({ seq, at, data })),
+      done:
+        row.state !== 'creating' &&
+        row.state !== 'initializing' &&
+        chunks.length < 1000,
+    }
+  }
+
+  /**
+   * Makes a machine: checks the request, the budget and the resolution,
+   * writes the row `creating` and answers it; the provider, the onward
+   * connection and the init script run in the background.
+   */
+  async create(actor: Actor, input: unknown): Promise<TestMachine> {
+    const setting = this.options.setting()
+    const request = machineRequest(
+      input,
+      setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
+    )
+    const budget = this.options.budget()
+    if ((await this.options.spend.total()) >= budget)
+      throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    const gathered = await this.options.providers.gather()
+    if (gathered.asked > 0 && gathered.answered.length === 0)
+      throw new MachineRefusal(
+        502,
+        noneAnswered(gathered.failed),
+        gathered.failed,
+      )
+    let resolved: Resolved
+    try {
+      resolved = resolve(
+        {
+          os: request.os,
+          version: request.version,
+          ...(request.arch == null ? {} : { arch: request.arch }),
+          ...(request.lts == null ? {} : { lts: request.lts }),
+          ...Object.fromEntries(
+            (
+              ['minCores', 'minMemoryGb', 'minDiskGb', ...CAPABILITIES] as const
+            ).flatMap((name) =>
+              request[name] == null ? [] : [[name, request[name]]],
+            ),
+          ),
+        },
+        gathered,
+        setting?.regions ?? [],
+      )
+    } catch (error) {
+      if (error instanceof NoPlatform)
+        throw new MachineRefusal(422, error.message, gathered.failed)
+      throw error
+    }
+    let id = machineId()
+    while (this.row(id) != null) id = machineId()
+    const machineKey = utils.generateKeyPairSync('ed25519', {
+      comment: `mason ${id}`,
+    })
+    const hostKey = utils.generateKeyPairSync('ed25519', { comment: id })
+    const { offer, size, provider } = resolved
+    const token =
+      offer.reach === 'outbound'
+        ? randomBytes(32).toString('base64url')
+        : undefined
+    const now = this.now()
+    this.options.database.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at)
+           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?)`,
+        )
+        .run(
+          id,
+          actor.label,
+          actor.accountId ?? actor.creator ?? null,
+          request.purpose,
+          JSON.stringify(request.labels),
+          JSON.stringify({ ...request, initScript: undefined }),
+          offer.os,
+          offer.version,
+          offer.arch,
+          provider.name,
+          provider.account ?? null,
+          offer.region,
+          size.slug,
+          size.cores,
+          size.memoryGb,
+          size.diskGb,
+          size.priceHourly,
+          JSON.stringify(offer.capabilities),
+          offer.reach,
+          hostKey.public,
+          machineKey.private,
+          token == null ? null : sha256(token),
+          request.initScript ?? null,
+          request.initScript == null ? null : sha256(request.initScript),
+          now,
+          now + request.ttlMinutes * 60_000,
+        )
+      this.options.database.audit(actor, 'testMachine.create', id)
+    })
+    const userData = bootstrapScript({
+      id,
+      machinePublicKey: machineKey.public,
+      hostPrivateKey: hostKey.private,
+      hostPublicKey: hostKey.public,
+      ...(offer.reach === 'outbound'
+        ? {
+            outbound: {
+              ...(this.options.outbound?.(offer) ?? { origin: '', pin: '' }),
+              token: token!,
+            },
+          }
+        : {}),
+    })
+    this.track(
+      this.bringUp(id, provider, async () => {
+        return await provider.create(
+          {
+            name: id,
+            region: offer.region,
+            size: size.slug,
+            image: offer.image,
+            tags: machineTags(this.options.masterId, request.labels),
+            userData,
+          },
+          offer,
+        )
+      }),
+    )
+    return this.view(this.row(id)!)
+  }
+
+  /** The provider a row names, among the current providers. */
+  private providerOf(row: MachineRow): MachineProvider | undefined {
+    return this.options.providers
+      .list()
+      .find(
+        (provider) =>
+          provider.name === row.provider &&
+          (provider.account ?? null) === row.account,
+      )
+  }
+
+  /** How the onward connection reaches a row's machine. */
+  private target(row: MachineRow): OnwardTarget {
+    const reach: MachineReach =
+      row.reach === 'outbound'
+        ? {
+            kind: 'outbound',
+            stream: async (): Promise<Duplex> => {
+              if (this.options.outboundStream == null)
+                throw new Error(`machine ${row.id} is not connected`)
+              return await this.options.outboundStream(row.id)
+            },
+          }
+        : { kind: 'inbound', host: row.address!, port: row.port ?? 22 }
+    return {
+      id: row.id,
+      reach,
+      hostKey: row.host_key,
+      machineKey: row.machine_key,
+    }
+  }
+
+  /** A row, re-read; undefined once it is no longer `creating` or the master stopped. */
+  private creating(id: string): MachineRow | undefined {
+    if (this.stopped) return undefined
+    const row = this.row(id)
+    return row?.state === 'creating' ? row : undefined
+  }
+
+  /**
+   * Has the provider make the machine (unless `make` is none: a restarted
+   * master's machine the provider already made), waits for its address,
+   * then reaches it over the onward connection every `retryMs` until it
+   * authenticates against the pinned host key, then runs its init script.
+   */
+  private async bringUp(
+    id: string,
+    provider: MachineProvider,
+    make?: () => Promise<{
+      id: string
+      address?: string
+      port?: number
+      status: string
+    }>,
+  ): Promise<void> {
+    const retryMs = this.options.retryMs ?? 5000
+    const stuckMs = this.options.stuckMs ?? 15 * 60_000
+    if (make != null) {
+      // A teardown meanwhile waits until the provider's answer is recorded.
+      let recorded!: () => void
+      this.making.set(id, new Promise<void>((resolve) => (recorded = resolve)))
+      let made
+      try {
+        made = await make()
+      } catch (error) {
+        recorded()
+        this.making.delete(id)
+        await this.destroy(
+          masterActor('master create-failed'),
+          id,
+          `create-failed: ${(error as Error).message}`,
+        )
+        return
+      }
+      // Recorded even while the master stops, so a restart finds the machine.
+      this.db
+        .prepare(
+          'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
+        )
+        .run(made.id, made.address ?? null, made.port ?? null, id)
+      recorded()
+      this.making.delete(id)
+    }
+    for (;;) {
+      const row = this.creating(id)
+      if (row == null) return
+      if (this.now() - row.created_at >= stuckMs) {
+        await this.destroy(
+          masterActor('reaper stuck'),
+          id,
+          `stuck: ${this.lastFailure.get(id) ?? 'the machine never answered over SSH'}`,
+        )
+        return
+      }
+      if (row.reach === 'inbound' && row.address == null) {
+        const machine = await provider
+          .get(row.provider_id!)
+          .catch((error: unknown) => {
+            this.lastFailure.set(id, (error as Error).message)
+            return undefined
+          })
+        if (machine?.status === 'active' && machine.address != null)
+          this.db
+            .prepare('UPDATE test_machines SET address=?, port=? WHERE id=?')
+            .run(machine.address, machine.port ?? null, id)
+        else {
+          if (machine != null)
+            this.lastFailure.set(id, 'the provider has not started it')
+          await this.sleep(retryMs)
+          continue
+        }
+      }
+      try {
+        await this.options.onward.use(
+          this.target(this.row(id)!),
+          async (client) => {
+            await this.authenticated(id, client)
+          },
+        )
+        this.lastFailure.delete(id)
+        return
+      } catch (error) {
+        if (!(error instanceof OnwardError)) throw error
+        this.lastFailure.set(id, error.message)
+        await this.sleep(retryMs)
+      }
+    }
+  }
+
+  /** The onward connection authenticated: run the script, or the machine is ready. */
+  private async authenticated(id: string, client: SshClient): Promise<void> {
+    const row = this.creating(id)
+    if (row == null) return
+    const now = this.now()
+    if (row.init_script == null) {
+      this.db
+        .prepare(
+          "UPDATE test_machines SET state='ready', ready_at=?, reason=NULL WHERE id=? AND state='creating'",
+        )
+        .run(now, id)
+      return
+    }
+    this.db
+      .prepare(
+        "UPDATE test_machines SET state='initializing', reason=NULL WHERE id=? AND state='creating'",
+      )
+      .run(id)
+    const outcome = await this.runInit(id, client, row.init_script)
+    if (this.stopped) return
+    const current = this.row(id)
+    if (current?.state !== 'initializing') return
+    if (outcome.exit === 0)
+      this.db
+        .prepare(
+          "UPDATE test_machines SET state='ready', ready_at=?, init_exit=0 WHERE id=? AND state='initializing'",
+        )
+        .run(this.now(), id)
+    else
+      this.db
+        .prepare(
+          "UPDATE test_machines SET state='init-failed', init_exit=?, reason=? WHERE id=? AND state='initializing'",
+        )
+        .run(outcome.exit ?? null, outcome.reason, id)
+  }
+
+  /** Appends output, up to the cap; past it one line says so. */
+  private append(id: string, data: string): void {
+    if (data === '' || this.stopped) return
+    let kept = this.outputBytes.get(id)
+    if (kept == null) {
+      const row = this.db
+        .prepare(
+          'SELECT COALESCE(SUM(length(CAST(data AS BLOB))),0) AS bytes FROM test_machine_output WHERE machine=?',
+        )
+        .get(id) as { bytes: number }
+      kept = row.bytes
+    }
+    // Past the cap, the line saying so is written once.
+    if (kept > OUTPUT_BYTES) return
+    const bytes = Buffer.byteLength(data, 'utf8')
+    const text = kept + bytes > OUTPUT_BYTES ? OUTPUT_CUT : data
+    this.outputBytes.set(id, text === OUTPUT_CUT ? Infinity : kept + bytes)
+    this.db
+      .prepare(
+        'INSERT INTO test_machine_output(machine,seq,at,data) VALUES(?,(SELECT COALESCE(MAX(seq),0)+1 FROM test_machine_output WHERE machine=?),?,?)',
+      )
+      .run(id, id, this.now(), text)
+  }
+
+  /**
+   * Runs one command on the machine: its stdin, its combined output to
+   * `onData`, its exit status (undefined when it ended without one).
+   */
+  private async exec(
+    client: SshClient,
+    command: string,
+    input: string | undefined,
+    onData?: (text: string) => void,
+    timeoutMs?: number,
+  ): Promise<{ exit?: number; timedOut: boolean; signal?: string }> {
+    return await new Promise((resolve, reject) => {
+      client.exec(command, (error, stream) => {
+        if (error != null) {
+          reject(error)
+          return
+        }
+        const out = new StringDecoder('utf8')
+        const err = new StringDecoder('utf8')
+        let exit: number | undefined
+        let signal: string | undefined
+        let timedOut = false
+        const timer =
+          timeoutMs == null
+            ? undefined
+            : setTimeout(() => {
+                timedOut = true
+                stream.signal('KILL')
+                stream.close()
+              }, timeoutMs)
+        stream.on('data', (chunk: Buffer) => onData?.(out.write(chunk)))
+        stream.stderr.on('data', (chunk: Buffer) => onData?.(err.write(chunk)))
+        stream.on('exit', (code: number | null, name?: string) => {
+          if (code != null) exit = code
+          if (name != null) signal = name
+        })
+        stream.on('close', () => {
+          clearTimeout(timer)
+          onData?.(out.end() + err.end())
+          resolve({
+            ...(exit == null ? {} : { exit }),
+            ...(signal == null ? {} : { signal }),
+            timedOut,
+          })
+        })
+        if (input != null) stream.end(input)
+        else stream.end()
+      })
+    })
+  }
+
+  /** Writes the script, runs it as root under a login shell, keeps its output, then deletes it. */
+  private async runInit(
+    id: string,
+    client: SshClient,
+    script: string,
+  ): Promise<{ exit?: number; reason: string }> {
+    const timeoutMs = this.options.initTimeoutMs ?? 60 * 60_000
+    try {
+      const upload = await this.exec(
+        client,
+        'umask 077 && cat > /root/.mason-init && chmod 700 /root/.mason-init',
+        script,
+      )
+      if (upload.exit !== 0)
+        return {
+          ...(upload.exit == null ? {} : { exit: upload.exit }),
+          reason: 'the init script could not be written to the machine',
+        }
+      const ran = await this.exec(
+        client,
+        "bash -l -c '/root/.mason-init'",
+        undefined,
+        (text) => this.append(id, text),
+        timeoutMs,
+      )
+      await this.exec(client, 'rm -f /root/.mason-init', undefined).catch(
+        () => undefined,
+      )
+      if (ran.timedOut)
+        return {
+          reason: `the init script ran past ${Math.round(timeoutMs / 60_000)} minutes`,
+        }
+      if (ran.exit == null)
+        return {
+          reason:
+            ran.signal == null
+              ? 'the connection to the machine was lost while the init script ran'
+              : `the init script was killed by ${ran.signal}`,
+        }
+      return {
+        exit: ran.exit,
+        reason: ran.exit === 0 ? '' : `the init script exited ${ran.exit}`,
+      }
+    } catch (error) {
+      return {
+        reason: `the connection to the machine was lost while the init script ran: ${(error as Error).message}`,
+      }
+    }
+  }
+
+  /**
+   * Runs `body` on a live machine's onward connection (the relay's
+   * sessions). Once a machine has authenticated, meeting another host key
+   * is fatal: the machine is destroyed as `host-key-mismatch`.
+   */
+  async connect<T>(
+    id: string,
+    body: (client: SshClient) => Promise<T>,
+  ): Promise<T> {
+    const row = this.row(id)
+    if (row == null || !isLive(row.state) || row.state === 'creating')
+      throw new Error(`machine ${id} is not ready`)
+    try {
+      return await this.options.onward.use(this.target(row), body)
+    } catch (error) {
+      if (error instanceof OnwardError && error.kind === 'host-key')
+        await this.destroy(
+          masterActor('master host-key-mismatch'),
+          id,
+          'host-key-mismatch',
+        )
+      throw error
+    }
+  }
+
+  /**
+   * Ends a machine: `destroying`, its connection closed, the provider's
+   * machine destroyed (the fixture reset), then `destroyed` with the
+   * script deleted. Racing calls share one teardown; the provider is asked
+   * once.
+   */
+  async destroy(
+    actor: Actor,
+    id: string,
+    reason?: string,
+  ): Promise<TestMachine> {
+    const started = this.db
+      .prepare(
+        `UPDATE test_machines SET state='destroying', reason=COALESCE(?,reason)
+         WHERE id=? AND state IN ('creating','initializing','ready','init-failed')`,
+      )
+      .run(reason ?? null, id)
+    if (Number(started.changes) > 0) {
+      this.options.database.audit(actor, 'testMachine.destroy', id)
+      const teardown = this.teardown(id)
+      this.destroys.set(id, teardown)
+      this.track(teardown)
+      void teardown.finally(() => {
+        if (this.destroys.get(id) === teardown) this.destroys.delete(id)
+      })
+    }
+    return this.view(this.row(id)!)
+  }
+
+  /** Waits for a machine's teardown, when one runs. */
+  async settled(id: string): Promise<void> {
+    await this.destroys.get(id)?.catch(() => undefined)
+  }
+
+  private async teardown(id: string): Promise<void> {
+    this.emit('destroying', id)
+    this.options.onward.close(id)
+    for (const wake of [...this.sleepers]) wake()
+    // A machine the provider is still making is destroyed once it answers.
+    await this.making.get(id)
+    const row = this.row(id)!
+    if (row.provider_id != null) {
+      const provider = this.providerOf(row)
+      if (provider == null)
+        throw new Error(
+          `${id}'s provider ${providerLabel({ name: row.provider, ...(row.account == null ? {} : { account: row.account }) })} is gone; destroy ${row.provider_id} by hand`,
+        )
+      await provider.destroy(row.provider_id)
+    }
+    if (this.stopped) return
+    this.db
+      .prepare(
+        "UPDATE test_machines SET state='destroyed', destroyed_at=?, init_script=NULL WHERE id=? AND state='destroying'",
+      )
+      .run(this.now(), id)
+    this.lastFailure.delete(id)
+    this.outputBytes.delete(id)
+  }
+
+  /** The machines' spend: hours alive in the span × the stored hourly price. */
+  spendSource(): SpendSource {
+    return {
+      kind: 'testMachines',
+      rows: (start, end): Promise<SpendRow[]> =>
+        Promise.resolve(
+          (
+            this.db
+              .prepare(
+                'SELECT id,owner,project,price_hourly,created_at,destroyed_at FROM test_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
+              )
+              .all(end, start) as Array<{
+              id: string
+              owner: string
+              project: string | null
+              price_hourly: number
+              created_at: number
+              destroyed_at: number | null
+            }>
+          ).map((row) => {
+            const hours = hoursWithin(
+              row.created_at,
+              row.destroyed_at ?? end,
+              start,
+              end,
+            )
+            return {
+              kind: 'testMachines',
+              owner: row.owner,
+              ...(row.project == null ? {} : { project: row.project }),
+              hours,
+              dollars: hours * row.price_hourly,
+              item: row.id,
+            }
+          }),
+        ),
+    }
+  }
+
+  /** `GET /api/v2/test-machines/spend`: a month's machines by key or project. */
+  async spend(
+    actor: Actor,
+    by: 'key' | 'project',
+    month: string | undefined,
+  ): Promise<TestMachineSpend> {
+    const now = this.now()
+    const name = month ?? monthOf(now)
+    const match = /^(\d{4})-(\d{2})$/.exec(name)
+    const monthIndex = match == null ? NaN : Number(match[2]) - 1
+    if (match == null || monthIndex < 0 || monthIndex > 11)
+      throw new Error('month is YYYY-MM')
+    const start = Date.UTC(Number(match[1]), monthIndex)
+    const end = Math.min(monthEnd(start), Math.max(now, start))
+    const all = can(actor, 'testMachines.manage')
+    const rows = (await this.spendSource().rows(start, end)).filter(
+      (row) => all || row.owner === actor.label,
+    )
+    const groups = new Map<
+      string,
+      { machines: number; hours: number; dollars: number }
+    >()
+    for (const row of rows) {
+      const key = by === 'key' ? row.owner : (row.project ?? 'none')
+      const group = groups.get(key) ?? { machines: 0, hours: 0, dollars: 0 }
+      group.machines++
+      group.hours += row.hours ?? 0
+      group.dollars += row.dollars
+      groups.set(key, group)
+    }
+    const round = (value: number): number => Math.round(value * 1e6) / 1e6
+    return {
+      month: name,
+      by,
+      rows: [...groups.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, group]) => ({
+          [by]: key,
+          machines: group.machines,
+          hours: round(group.hours),
+          dollars: round(group.dollars),
+        })),
+      total: round(rows.reduce((sum, row) => sum + row.dollars, 0)),
+    }
+  }
+
+  /**
+   * The reaper's sources: machines past their TTL, machines stuck
+   * creating, teardowns a failure left `destroying`, and orphans: this
+   * master's tagged machines with no live row, in the accounts its rows
+   * name, once two listings a tick apart both show them.
+   */
+  reapSources(): Array<ReapSource<never>> {
+    const stuckMs = this.options.stuckMs ?? 15 * 60_000
+    const sources: Array<ReapSource<string>> = [
+      {
+        kind: 'testMachines ttl',
+        due: (now): string[] =>
+          (
+            this.db
+              .prepare(
+                "SELECT id FROM test_machines WHERE expires_at<=? AND state IN ('creating','initializing','ready','init-failed')",
+              )
+              .all(now) as Array<{ id: string }>
+          ).map((row) => row.id),
+        reap: async (id): Promise<void> => {
+          await this.destroy(masterActor('reaper ttl'), id, 'ttl')
+        },
+      },
+      {
+        kind: 'testMachines stuck',
+        due: (now): string[] =>
+          (
+            this.db
+              .prepare(
+                "SELECT id FROM test_machines WHERE state='creating' AND created_at<=?",
+              )
+              .all(now - stuckMs) as Array<{ id: string }>
+          ).map((row) => row.id),
+        reap: async (id): Promise<void> => {
+          await this.destroy(
+            masterActor('reaper stuck'),
+            id,
+            `stuck: ${this.lastFailure.get(id) ?? 'the machine never answered over SSH'}`,
+          )
+        },
+      },
+      {
+        kind: 'testMachines teardown',
+        due: (): string[] =>
+          (
+            this.db
+              .prepare("SELECT id FROM test_machines WHERE state='destroying'")
+              .all() as Array<{ id: string }>
+          )
+            .map((row) => row.id)
+            .filter((id) => !this.destroys.has(id)),
+        reap: async (id): Promise<void> => {
+          const teardown = this.teardown(id)
+          this.destroys.set(id, teardown)
+          try {
+            await teardown
+          } finally {
+            this.destroys.delete(id)
+          }
+        },
+      },
+    ]
+    const orphans: ReapSource<{
+      provider: MachineProvider
+      id: string
+      name: string
+    }> = {
+      kind: 'testMachines orphan',
+      due: async () => {
+        const named = (
+          this.db
+            .prepare(
+              'SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL',
+            )
+            .all() as Array<{ account: string }>
+        ).map((row) => row.account)
+        const providers = this.options.providers
+          .list()
+          .filter(
+            (provider) =>
+              provider.account != null && named.includes(provider.account),
+          )
+        const tag = `mason-tm-${this.options.masterId}`
+        const found = new Map<
+          string,
+          { provider: MachineProvider; id: string; name: string }
+        >()
+        for (const provider of providers) {
+          for (const machine of await provider.list(tag)) {
+            const row = this.row(machine.name)
+            if (row != null && isLive(row.state)) continue
+            if (row != null && row.state === 'destroying') continue
+            found.set(`${provider.account} ${machine.id}`, {
+              provider,
+              id: machine.id,
+              name: machine.name,
+            })
+          }
+        }
+        const due = [...found.entries()]
+          .filter(([key]) => this.previousOrphans.has(key))
+          .map(([, item]) => item)
+        this.previousOrphans = new Set(found.keys())
+        return due
+      },
+      reap: async (item): Promise<void> => {
+        await item.provider.destroy(item.id)
+        this.options.database.audit(
+          masterActor('reaper orphan'),
+          'testMachine.destroy',
+          item.name,
+        )
+        this.log(
+          `Destroyed orphan test machine ${item.name} (${providerLabel(item.provider)} ${item.id})`,
+        )
+      },
+    }
+    return [...sources, orphans] as unknown as Array<ReapSource<never>>
+  }
+
+  /**
+   * After a restart: a machine the provider was already making goes on
+   * being brought up; one it never got is destroyed; a script that was
+   * running is lost, so its machine is init-failed.
+   */
+  start(): void {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM test_machines WHERE state IN ('creating','initializing')",
+      )
+      .all() as unknown as MachineRow[]
+    for (const row of rows) {
+      if (row.state === 'initializing') {
+        this.db
+          .prepare(
+            "UPDATE test_machines SET state='init-failed', reason=? WHERE id=? AND state='initializing'",
+          )
+          .run('the master restarted while the init script ran', row.id)
+        continue
+      }
+      const provider = this.providerOf(row)
+      if (row.provider_id == null || provider == null) {
+        this.track(
+          this.destroy(
+            masterActor('master create-failed'),
+            row.id,
+            'create-failed: the master restarted before the provider made the machine',
+          ).then(() => undefined),
+        )
+        continue
+      }
+      this.track(this.bringUp(row.id, provider))
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    for (const wake of [...this.sleepers]) wake()
+    this.options.onward.closeAll()
+    await Promise.all([...this.tasks])
+  }
+}

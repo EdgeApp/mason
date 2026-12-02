@@ -1,0 +1,170 @@
+import type { Duplex } from 'node:stream'
+import ssh2, { type Client as SshClient } from 'ssh2'
+
+const { Client, utils } = ssh2
+
+/**
+ * How the master reaches a machine's sshd: `inbound` dials its address;
+ * `outbound` takes the stream the machine's agent opened to the master.
+ */
+export type MachineReach =
+  | { kind: 'inbound'; host: string; port: number }
+  | { kind: 'outbound'; stream: () => Promise<Duplex> }
+
+/** One machine as the onward connection reaches it. */
+export interface OnwardTarget {
+  id: string
+  reach: MachineReach
+  /** The pinned host key, an OpenSSH public line. */
+  hostKey: string
+  /** The master's per-machine key, OpenSSH private form; it logs in as root. */
+  machineKey: string
+}
+
+/** Why an onward connection did not authenticate. */
+export class OnwardError extends Error {
+  constructor(
+    message: string,
+    /** `host-key`: the machine showed another host key; `auth`: root refused the key; `unreachable`: anything else. */
+    readonly kind: 'host-key' | 'auth' | 'unreachable',
+  ) {
+    super(message)
+  }
+}
+
+interface Shared {
+  client: SshClient
+  users: number
+  /** Kept open with no user (an outbound reach's link). */
+  keep: boolean
+  closed: Promise<void>
+}
+
+export interface OnwardOptions {
+  /** How long a handshake may take. */
+  readyTimeoutMs?: number
+}
+
+/**
+ * The master's onward SSH connections: at most one per machine, opened on
+ * first use and shared by every user of it (the init runner here; the
+ * relay's client sessions from M3). Over an inbound reach it closes when
+ * its last user is done, or when the machine goes.
+ */
+export class OnwardConnections {
+  private readonly open = new Map<string, Promise<Shared>>()
+  constructor(private readonly options: OnwardOptions = {}) {}
+
+  /** Connects as root, checking the host key against the pin. */
+  private async connect(target: OnwardTarget): Promise<Shared> {
+    const pinned = utils.parseKey(target.hostKey)
+    if (pinned instanceof Error)
+      throw new Error(`The pinned host key of ${target.id} does not parse`)
+    const want = pinned.getPublicSSH()
+    const client = new Client()
+    let mismatch = false
+    const sock =
+      target.reach.kind === 'outbound' ? await target.reach.stream() : undefined
+    return await new Promise<Shared>((resolve, reject) => {
+      let ready = false
+      const closed = new Promise<void>((done) => client.once('close', done))
+      client.once('ready', () => {
+        ready = true
+        resolve({
+          client,
+          users: 0,
+          keep: target.reach.kind === 'outbound',
+          closed,
+        })
+      })
+      client.once('error', (error: Error & { level?: string }) => {
+        if (ready) return
+        client.end()
+        reject(
+          mismatch
+            ? new OnwardError(
+                'the host key never matched the pinned key',
+                'host-key',
+              )
+            : error.level === 'client-authentication'
+              ? new OnwardError('the machine refused the master’s key', 'auth')
+              : new OnwardError(error.message, 'unreachable'),
+        )
+      })
+      client.on('error', () => undefined)
+      client.connect({
+        ...(target.reach.kind === 'inbound'
+          ? { host: target.reach.host, port: target.reach.port }
+          : { sock: sock! }),
+        username: 'root',
+        privateKey: target.machineKey,
+        readyTimeout: this.options.readyTimeoutMs ?? 20_000,
+        ...(target.reach.kind === 'outbound'
+          ? { keepaliveInterval: 30_000 }
+          : {}),
+        hostVerifier: (key: Buffer): boolean => {
+          mismatch = !key.equals(want)
+          return !mismatch
+        },
+      })
+    })
+  }
+
+  /**
+   * Runs `body` on the machine's shared connection, opening it first when
+   * none is open. The connection is released when `body` settles.
+   */
+  async use<T>(
+    target: OnwardTarget,
+    body: (client: SshClient) => Promise<T>,
+  ): Promise<T> {
+    let pending = this.open.get(target.id)
+    if (pending == null) {
+      pending = this.connect(target)
+      this.open.set(target.id, pending)
+      pending.then(
+        (shared) => {
+          void shared.closed.then(() => {
+            if (this.open.get(target.id) === pending)
+              this.open.delete(target.id)
+          })
+        },
+        () => {
+          if (this.open.get(target.id) === pending) this.open.delete(target.id)
+        },
+      )
+    }
+    const shared = await pending
+    shared.users++
+    try {
+      return await body(shared.client)
+    } finally {
+      shared.users--
+      if (shared.users === 0 && !shared.keep) {
+        if (this.open.get(target.id) === pending) this.open.delete(target.id)
+        shared.client.end()
+      }
+    }
+  }
+
+  /** Whether a machine has an open (or opening) connection. */
+  has(id: string): boolean {
+    return this.open.has(id)
+  }
+
+  /** Ends a machine's connection, for its teardown. */
+  close(id: string): void {
+    const pending = this.open.get(id)
+    if (pending == null) return
+    this.open.delete(id)
+    void pending.then(
+      (shared) => shared.client.end(),
+      () => undefined,
+    )
+  }
+
+  /** Ends every connection. */
+  closeAll(): void {
+    for (const id of [...this.open.keys()]) this.close(id)
+  }
+}

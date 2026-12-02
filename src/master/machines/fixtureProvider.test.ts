@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { describe, it } from 'mocha'
+import { MasterDatabase } from '../database.js'
+import { OnwardConnections } from '../relay/onward.js'
+import { localOperator } from '../roles.js'
+import { bootstrapFile } from '../../test/fakeMachine.js'
+import {
+  FixtureProvider,
+  fixtureProviderFrom,
+  readFixtureFile,
+  type FixtureEntry,
+} from './fixtureProvider.js'
+import { TestMachines } from './machines.js'
+import { MachineProviders } from './providers.js'
+import { CloudSpend } from './spend.js'
+
+const dir = (): string =>
+  mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'fixture-'))
+
+/** A command that copies its stdin to a file, and one that touches a file. */
+const copyTo = (file: string): string[] => [
+  process.execPath,
+  '-e',
+  `require('fs').writeFileSync(${JSON.stringify(file)}, require('fs').readFileSync(0))`,
+]
+const touch = (file: string): string[] => [
+  process.execPath,
+  '-e',
+  `require('fs').writeFileSync(${JSON.stringify(file)}, 'reset')`,
+]
+
+function entries(root: string): FixtureEntry[] {
+  return [
+    {
+      name: 'vm-a',
+      platform: { os: 'ubuntu', version: '24.04' },
+      cores: 4,
+      memoryGb: 8,
+      diskGb: 40,
+      reach: 'inbound',
+      address: '127.0.0.1',
+      port: 2222,
+      bootstrap: copyTo(path.join(root, 'a.userdata')),
+      reset: touch(path.join(root, 'a.reset')),
+    },
+    {
+      name: 'vm-b',
+      platform: 'debian@12',
+      cores: 2,
+      memoryGb: 4,
+      diskGb: 20,
+      capabilities: { snapshot: true },
+      reach: 'outbound',
+      masterOrigin: 'https://10.0.0.1:19401',
+      bootstrap: copyTo(path.join(root, 'b.userdata')),
+    },
+  ]
+}
+
+describe('The fixture provider', () => {
+  it('runs only on a --test-endpoints master given the file', () => {
+    const root = dir()
+    const file = path.join(root, 'fixture.json')
+    writeFileSync(file, JSON.stringify({ machines: entries(root) }))
+    assert.equal(
+      fixtureProviderFrom(false, { MASON_TEST_MACHINES: file }, () => []),
+      undefined,
+    )
+    assert.equal(
+      fixtureProviderFrom(true, {}, () => []),
+      undefined,
+    )
+    assert(
+      fixtureProviderFrom(
+        true,
+        { MASON_TEST_MACHINES: file },
+        () => [],
+      ) instanceof FixtureProvider,
+    )
+  })
+
+  it('refuses a file that is not a list of machines', () => {
+    const root = dir()
+    const cases: Array<[unknown, RegExp]> = [
+      [{}, /is not a list of fixture machines/],
+      [[{ name: '' }], /every fixture machine has a name/],
+      [[entries(root)[0], entries(root)[0]], /vm-a is listed twice/],
+      [
+        [{ ...entries(root)[0], platform: 'ubuntu' }],
+        /platform is <os>@<version>/,
+      ],
+      [
+        [{ ...entries(root)[0], reach: 'sideways' }],
+        /reach is inbound or outbound/,
+      ],
+      [
+        [{ ...entries(root)[0], address: undefined }],
+        /is inbound and has no address/,
+      ],
+      [[{ ...entries(root)[0], bootstrap: [] }], /has no bootstrap command/],
+    ]
+    for (const [value, sentence] of cases) {
+      const file = path.join(root, 'bad.json')
+      writeFileSync(file, JSON.stringify(value))
+      assert.throws(() => readFixtureFile(file), sentence)
+    }
+  })
+
+  it('offers each free entry with its reach, creates by running bootstrap with the user data, and resets on destroy', async () => {
+    const root = dir()
+    const inUse: string[] = []
+    const provider = new FixtureProvider(entries(root), {
+      inUse: (): string[] => inUse,
+    })
+    const { offers } = await provider.platforms()
+    assert.deepEqual(
+      offers.map((offer) => [
+        offer.entry,
+        offer.os,
+        offer.version,
+        offer.reach,
+        offer.lts,
+        offer.capabilities.snapshot,
+        offer.sizes[0]!.cores,
+      ]),
+      [
+        ['vm-a', 'ubuntu', '24.04', 'inbound', true, false, 4],
+        ['vm-b', 'debian', '12', 'outbound', undefined, true, 2],
+      ],
+    )
+    assert.equal(await provider.priceHourly(), 0)
+    assert.deepEqual(await provider.list(), [])
+    assert.equal(provider.masterOrigin('vm-b'), 'https://10.0.0.1:19401')
+    const spec = {
+      name: 'tm-aaaaaaaaaa',
+      region: 'fixture',
+      size: 'vm-a',
+      image: 'vm-a',
+      tags: ['mason-tm'],
+      userData: '#!/bin/bash\necho hi\n',
+    }
+    const made = await provider.create(spec, offers[0]!)
+    assert.deepEqual(made, {
+      id: 'vm-a',
+      name: 'tm-aaaaaaaaaa',
+      status: 'active',
+      tags: ['mason-tm'],
+      address: '127.0.0.1',
+      port: 2222,
+    })
+    assert.equal(
+      readFileSync(path.join(root, 'a.userdata'), 'utf8'),
+      spec.userData,
+    )
+    assert.deepEqual(
+      (await provider.platforms()).offers.map((offer) => offer.entry),
+      ['vm-b'],
+    )
+    assert.equal((await provider.get('vm-a'))?.status, 'active')
+    await assert.rejects(
+      provider.create(spec, offers[0]!),
+      (error: Error & { kind?: string }) =>
+        error.kind === 'capacity' &&
+        /was taken since the request resolved/.test(error.message),
+    )
+    await provider.destroy('vm-a')
+    assert.equal(readFileSync(path.join(root, 'a.reset'), 'utf8'), 'reset')
+    assert.equal(await provider.get('vm-a'), undefined)
+    inUse.push('vm-b')
+    assert.deepEqual(
+      (await provider.platforms()).offers.map((offer) => offer.entry),
+      ['vm-a'],
+    )
+    await assert.rejects(
+      provider.create(spec, { ...offers[0]!, entry: 'vm-z' }),
+      /No fixture machine vm-z/,
+    )
+    await provider.destroy('vm-z')
+  })
+
+  it('frees the entry when its bootstrap fails', async () => {
+    const root = dir()
+    const [entry] = entries(root)
+    const provider = new FixtureProvider([
+      {
+        ...entry!,
+        bootstrap: [
+          process.execPath,
+          '-e',
+          'console.error("no route"); process.exit(4)',
+        ],
+      },
+    ])
+    const [offer] = (await provider.platforms()).offers
+    await assert.rejects(
+      provider.create(
+        {
+          name: 'tm-aaaaaaaaaa',
+          region: 'fixture',
+          size: 'vm-a',
+          image: 'vm-a',
+          tags: [],
+          userData: '',
+        },
+        offer!,
+      ),
+      (error: Error & { kind?: string }) =>
+        error.kind === 'setup' &&
+        /bootstrap failed: .* exited 4: no route/.test(error.message),
+    )
+    assert.equal((await provider.platforms()).offers.length, 1)
+  })
+
+  it('gives a request resolved to the outbound offer the outbound user data', async () => {
+    const root = dir()
+    const provider = new FixtureProvider(entries(root))
+    const database = new MasterDatabase(new DatabaseSync(':memory:'))
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        fixture: (): FixtureProvider => provider,
+        accounts: (): [] => [],
+        setting: (): undefined => undefined,
+        providerOf: (): undefined => undefined,
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: Date.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+      outbound: (offer): { origin: string; pin: string } => ({
+        origin: provider.masterOrigin(offer.entry!)!,
+        pin: 'sha256/pin',
+      }),
+      retryMs: 60_000,
+    })
+    const inbound = await machines.create(localOperator, {
+      platform: { os: 'ubuntu' },
+      ttlMinutes: 10,
+      purpose: 'in',
+    })
+    const outbound = await machines.create(localOperator, {
+      platform: { os: 'debian', version: '12' },
+      ttlMinutes: 10,
+      purpose: 'out',
+    })
+    const file = path.join(root, 'b.userdata')
+    for (
+      let i = 0;
+      i < 200 &&
+      !(existsSync(file) && existsSync(path.join(root, 'a.userdata')));
+      i++
+    )
+      await delay(20)
+    const reach = JSON.parse(
+      bootstrapFile(readFileSync(file, 'utf8'), '/etc/mason/reach.json'),
+    ) as Record<string, string>
+    assert.equal(reach.origin, 'https://10.0.0.1:19401')
+    assert.equal(reach.pin, 'sha256/pin')
+    assert.equal(reach.id, outbound.id)
+    assert.match(machines.row(outbound.id)!.reach_token_hash!, /^[0-9a-f]{64}$/)
+    assert.equal(machines.row(outbound.id)!.reach, 'outbound')
+    assert(
+      !readFileSync(path.join(root, 'a.userdata'), 'utf8').includes(
+        '/etc/mason/',
+      ),
+    )
+    assert.equal(machines.row(inbound.id)!.reach, 'inbound')
+    await machines.destroy(localOperator, inbound.id)
+    await machines.destroy(localOperator, outbound.id)
+    await machines.stop()
+  })
+})
