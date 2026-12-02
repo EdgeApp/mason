@@ -91,6 +91,8 @@ export class SshRelay {
   constructor(private readonly options: SshRelayOptions) {
     options.database.listeners.add(this.listener)
     options.machines.on('destroying', this.destroying)
+    // A snapshot or restore that holds a machine ends its sessions too.
+    options.machines.on('held', this.destroying)
   }
 
   private now(): number {
@@ -540,6 +542,7 @@ export class SshRelay {
   stop(): void {
     this.options.database.listeners.delete(this.listener)
     this.options.machines.off('destroying', this.destroying)
+    this.options.machines.off('held', this.destroying)
     for (const live of [...this.live]) this.end(live)
   }
 }

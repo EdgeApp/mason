@@ -9,16 +9,24 @@ export interface TestMachinesSetting {
   regions?: string[]
   /** The longest TTL a request may ask for; 10080 (7 days) when absent. */
   maxTtlMinutes?: number
+  /** A snapshot's TTL when it names none, read at each use; 168 (7 days) when absent. */
+  snapshotTtlHours?: number
 }
 
 /** A test machine's longest TTL when the setting names none: seven days. */
 export const DEFAULT_MAX_TTL_MINUTES = 10080
 
+/** A snapshot's TTL when neither it nor the setting names one: seven days. */
+export const DEFAULT_SNAPSHOT_TTL_HOURS = 168
+/** The longest TTL a snapshot may have: 30 days. */
+export const MAX_SNAPSHOT_TTL_HOURS = 720
+
 const REGION = /^[a-z0-9-]{2,20}$/
 
 /**
  * The `testMachines` settings area: which cloud accounts and regions test
- * machines use, and their longest TTL (5 minutes to 30 days). An account
+ * machines use, their longest TTL (5 minutes to 30 days), and a
+ * snapshot's default TTL (1 to 720 hours). An account
  * must be a stored DigitalOcean account. Changing it needs
  * `testMachines.manage` besides `settings.change`.
  */
@@ -72,6 +80,19 @@ export function testMachinesArea(accounts: () => CloudAccount[]): SettingsArea {
             'testMachines.maxTtlMinutes is a whole number of minutes from 5 to 43200',
           )
         out.maxTtlMinutes = ttl
+      }
+      if (value.snapshotTtlHours != null) {
+        const hours = value.snapshotTtlHours
+        if (
+          typeof hours !== 'number' ||
+          !Number.isInteger(hours) ||
+          hours < 1 ||
+          hours > MAX_SNAPSHOT_TTL_HOURS
+        )
+          throw new Error(
+            'testMachines.snapshotTtlHours is a whole number of hours from 1 to 720',
+          )
+        out.snapshotTtlHours = hours
       }
       return out as SettingValue
     },

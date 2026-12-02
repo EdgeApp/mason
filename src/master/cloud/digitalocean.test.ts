@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { after, before, describe, it } from 'mocha'
-import { DigitalOcean, ProviderError } from './digitalocean.js'
+import { DigitalOcean, isPendingEvent, ProviderError } from './digitalocean.js'
 
 // Request bodies are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -24,7 +24,21 @@ class FakeApi {
   records: Json[] = []
   spacesKeys: Json[] = []
   tags = new Set<string>()
-  actions = new Map<number, { polls: number; error?: boolean }>()
+  actions = new Map<
+    number,
+    {
+      polls: number
+      error?: boolean
+      hold?: boolean
+      type?: string
+      droplet?: number
+      startedAt?: string
+    }
+  >()
+  /** Actions of these types stay in-progress. */
+  holdTypes = new Set<string>()
+  /** The next actions' `started_at`; now when unset. */
+  actionStart: string | undefined
   /** The next response's status and message, once. */
   fail: { status: number; message: string } | undefined
   private next = 100
@@ -102,8 +116,13 @@ class FakeApi {
           (match = /^POST \/v2\/droplets\/(\d+)\/actions$/.exec(route)) != null
         ) {
           const id = this.next++
+          const startedAt = this.actionStart ?? new Date().toISOString()
           this.actions.set(id, {
             polls: 0,
+            type: body.type,
+            droplet: Number(match[1]),
+            startedAt,
+            ...(this.holdTypes.has(body.type) ? { hold: true } : {}),
             ...(body.type === 'power_off' && Number(match[1]) === 999
               ? { error: true }
               : {}),
@@ -115,22 +134,54 @@ class FakeApi {
               name: body.name,
               size_gigabytes: 12.5,
               created_at: '2026-10-20T12:00:00Z',
+              regions: ['nyc3', 'sfo3'],
+              min_disk_size: 25,
               droplet: Number(match[1]),
             }
             this.snapshots.set(snapshot.id, snapshot)
           }
-          send(201, { action: { id, status: 'in-progress' } })
+          send(201, {
+            action: {
+              id,
+              status: 'in-progress',
+              type: body.type,
+              started_at: startedAt,
+            },
+          })
         } else if ((match = /^GET \/v2\/actions\/(\d+)$/.exec(route)) != null) {
           const action = this.actions.get(Number(match[1]))!
           action.polls++
           send(200, {
             action: {
+              id: Number(match[1]),
               status: action.error
                 ? 'errored'
-                : action.polls >= 2
+                : action.polls >= 2 && action.hold !== true
                   ? 'completed'
                   : 'in-progress',
+              ...(action.type === 'power_off' ||
+              action.type === 'snapshot' ||
+              action.startedAt == null
+                ? {}
+                : { started_at: action.startedAt }),
             },
+          })
+        } else if (
+          (match = /^GET \/v2\/droplets\/(\d+)\/actions$/.exec(route)) != null
+        ) {
+          // One action a page, as DigitalOcean pages long lists.
+          const page = Number(url.searchParams.get('page'))
+          const all = [...this.actions.entries()].filter(
+            ([, action]) => action.droplet === Number(match![1]),
+          )
+          send(200, {
+            actions: all.slice(page - 1, page).map(([id, action]) => ({
+              id,
+              type: action.type,
+              status: action.hold === true ? 'in-progress' : 'completed',
+              started_at: action.startedAt,
+            })),
+            links: page < all.length ? { pages: { next: 'more' } } : {},
           })
         } else if (
           (match = /^GET \/v2\/droplets\/(\d+)\/snapshots$/.exec(route)) != null
@@ -388,6 +439,196 @@ describe('DigitalOcean provider', () => {
     await assert.rejects(provider.powerOff('999'), /failed/)
   })
 
+  it('carries a snapshot’s regions and minimum disk; posts actions without waiting, waits by id, lists a droplet’s actions and powers on', async () => {
+    const machine = await provider.create({
+      name: 'actions',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'x',
+      tags: ['mason-tm-m0'],
+      userData: '',
+    })
+    const taken = await provider.snapshot(machine.id, 'mason-tm-m0-ts-a')
+    assert.deepEqual(taken.regions, ['nyc3', 'sfo3'])
+    assert.equal(taken.minDiskGb, 25)
+    const listed = (await provider.snapshots()).find(
+      (entry) => entry.name === 'mason-tm-m0-ts-a',
+    )!
+    assert.deepEqual(listed.regions, ['nyc3', 'sfo3'])
+    assert.equal(listed.minDiskGb, 25)
+    api.actionStart = '2026-12-02T12:00:00Z'
+    const before = api.requests.length
+    const snapshot = await provider.startSnapshot(
+      machine.id,
+      'mason-tm-m0-ts-b',
+    )
+    assert.deepEqual(snapshot.startedAt, Date.parse('2026-12-02T12:00:00Z'))
+    const restore = await provider.startRestore(machine.id, '4242')
+    // Each posted once, never polled.
+    assert.deepEqual(
+      api.requests
+        .slice(before)
+        .map((request) => [request.method, request.path, request.body]),
+      [
+        [
+          'POST',
+          `/v2/droplets/${machine.id}/actions`,
+          { type: 'snapshot', name: 'mason-tm-m0-ts-b' },
+        ],
+        [
+          'POST',
+          `/v2/droplets/${machine.id}/actions`,
+          { type: 'restore', image: 4242 },
+        ],
+      ],
+    )
+    await provider.waitAction(snapshot.actionId)
+    const actions = await provider.dropletActions(machine.id)
+    assert.deepEqual(
+      actions.map((action) => [action.type, action.status]),
+      [
+        ['snapshot', 'completed'],
+        ['snapshot', 'completed'],
+        ['restore', 'completed'],
+      ],
+    )
+    assert.equal(actions[2]!.actionId, restore.actionId)
+    assert.equal(actions[2]!.startedAt, Date.parse('2026-12-02T12:00:00Z'))
+    assert(
+      api.requests.some((request) =>
+        request.path.startsWith(
+          `/v2/droplets/${machine.id}/actions?per_page=200&page=3`,
+        ),
+      ),
+    )
+    api.actionStart = undefined
+    const powered = api.requests.length
+    await provider.powerOn(machine.id)
+    assert.deepEqual(api.requests[powered]!.body, { type: 'power_on' })
+  })
+
+  it('fails an errored action, ends a wait an hour after the action’s own start, and stops at once on an abort', async () => {
+    let now = Date.parse('2026-12-02T12:59:00Z')
+    const waits: number[] = []
+    const timed = new DigitalOcean(
+      't',
+      api.base,
+      async (ms) => {
+        waits.push(ms)
+        now += ms
+        await Promise.resolve()
+      },
+      () => now,
+    )
+    const machine = await timed.create({
+      name: 'timed',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'x',
+      tags: [],
+      userData: '',
+    })
+    api.holdTypes.add('restore')
+    api.actionStart = '2026-12-02T12:00:00Z'
+    // Started 59 minutes ago: one more minute of polls, not an hour.
+    const old = await timed.startRestore(machine.id, '1')
+    await assert.rejects(timed.waitAction(old.actionId), (error: Error) => {
+      assert(error instanceof ProviderError)
+      assert.equal(
+        error.message,
+        `DigitalOcean action ${old.actionId} did not finish`,
+      )
+      return true
+    })
+    assert.equal(waits.length, 12)
+    api.actionStart = undefined
+    api.actions.set(4040, { polls: 0, error: true })
+    await assert.rejects(timed.waitAction('4040'), {
+      message: 'DigitalOcean action 4040 failed',
+    })
+    // An aborted signal: the waits end within the turn, with no request after it.
+    const controller = new AbortController()
+    const held = await timed.startRestore(machine.id, '2')
+    const slow = new DigitalOcean(
+      't',
+      api.base,
+      async () => await new Promise<void>(() => undefined),
+    )
+    const waiting = slow.waitAction(held.actionId, controller.signal)
+    api.holdTypes.add('power_on')
+    api.holdTypes.add('power_off')
+    const on = slow.powerOn(machine.id, controller.signal)
+    const off = slow.powerOff(machine.id, controller.signal)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const count = api.requests.length
+    controller.abort(new Error('stopping'))
+    for (const promise of [waiting, on, off])
+      await assert.rejects(promise, { message: 'stopping' })
+    await assert.rejects(slow.waitAction(held.actionId, controller.signal), {
+      message: 'stopping',
+    })
+    assert.equal(api.requests.length, count)
+    api.holdTypes.clear()
+  })
+
+  it('misses a poll the provider rate-limits or fails and goes on waiting; a missing action still ends the wait', async () => {
+    const machine = await provider.create({
+      name: 'missed',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'x',
+      tags: [],
+      userData: '',
+    })
+    for (const status of [429, 503]) {
+      const action = await provider.startRestore(machine.id, '1')
+      api.fail = { status, message: 'try again' }
+      await provider.waitAction(action.actionId)
+      // The failed poll, then in-progress, then completed.
+      assert.equal(api.actions.get(Number(action.actionId))!.polls, 2)
+    }
+    const gone = await provider.startRestore(machine.id, '1')
+    api.fail = { status: 404, message: 'not found' }
+    await assert.rejects(provider.waitAction(gone.actionId), {
+      kind: 'missing',
+    })
+  })
+
+  it('shuts a droplet down gracefully, giving the shutdown two minutes', async () => {
+    let now = Date.parse('2026-12-02T12:00:00Z')
+    const waits: number[] = []
+    const timed = new DigitalOcean(
+      't',
+      api.base,
+      async (ms) => {
+        waits.push(ms)
+        now += ms
+        await Promise.resolve()
+      },
+      () => now,
+    )
+    const machine = await timed.create({
+      name: 'shutdown',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'x',
+      tags: [],
+      userData: '',
+    })
+    const before = api.requests.length
+    await timed.shutdown(machine.id)
+    assert.deepEqual(api.requests[before]!.body, { type: 'shutdown' })
+    waits.length = 0
+    api.holdTypes.add('shutdown')
+    api.actionStart = '2026-12-02T12:00:05Z'
+    await assert.rejects(timed.shutdown(machine.id), {
+      message: 'DigitalOcean action {"type":"shutdown"} did not finish',
+    })
+    assert.equal(waits.length, 23)
+    api.actionStart = undefined
+    api.holdTypes.clear()
+  })
+
   it('U11.7 prices sizes and keeps one firewall for the link port', async () => {
     assert.equal(await provider.priceHourly('s-1vcpu-1gb'), 0.00893)
     await assert.rejects(provider.priceHourly('huge'), /no size huge/)
@@ -424,6 +665,7 @@ describe('DigitalOcean provider', () => {
       [422, 'You have reached the droplet limit', 'quota'],
       [503, 'Region nyc3 is unavailable', 'unavailable'],
       [422, 'Name is invalid', 'other'],
+      [422, 'Droplet already has a pending event.', 'other'],
     ] as const) {
       api.fail = { status, message }
       await assert.rejects(
@@ -439,6 +681,7 @@ describe('DigitalOcean provider', () => {
           assert(error instanceof ProviderError)
           assert.equal(error.kind, kind)
           assert.match(error.message, new RegExp(message))
+          assert.equal(isPendingEvent(error), /pending event/.test(message))
           return true
         },
       )

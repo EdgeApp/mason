@@ -879,4 +879,166 @@ describe('Test machines', function () {
       )
     })
   })
+
+  describe('holding a machine for a snapshot or a restore', () => {
+    it('holds a ready or init-failed machine, emits held and closes its connection; any other state is 409', async () => {
+      const r = await rig()
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      await r.machines.connect(id, async () => {})
+      const onward = (r.machines as unknown as { options: TestMachinesOptions })
+        .options.onward
+      const held: string[] = []
+      r.machines.on('held', (machine: string) => held.push(machine))
+      assert.equal(r.machines.hold(id, 'snapshotting'), 'ready')
+      assert.deepEqual(held, [id])
+      assert.equal(onward.has(id), false)
+      assert.equal(state(r, id).state, 'snapshotting')
+      // A held machine takes no connection, and no other hold.
+      await assert.rejects(
+        r.machines.connect(id, async () => {}),
+        {
+          message: `machine ${id} is not ready`,
+        },
+      )
+      assert.throws(() => r.machines.hold(id, 'restoring'), {
+        message: `Test machine ${id} is snapshotting`,
+      })
+      assert.equal(
+        await r.machines.resume(id, 'ready', { waitSsh: false }),
+        'resumed',
+      )
+      assert.equal(state(r, id).state, 'ready')
+      r.database.db
+        .prepare(
+          "UPDATE test_machines SET state='init-failed', reason='old' WHERE id=?",
+        )
+        .run(id)
+      assert.equal(r.machines.hold(id, 'restoring'), 'init-failed')
+      assert.equal(
+        await r.machines.resume(id, 'init-failed', { waitSsh: true }),
+        'resumed',
+      )
+      assert.equal(state(r, id).state, 'init-failed')
+      assert.equal(state(r, id).reason, 'old')
+      for (const other of [
+        'creating',
+        'initializing',
+        'destroying',
+        'destroyed',
+      ]) {
+        r.database.db
+          .prepare('UPDATE test_machines SET state=? WHERE id=?')
+          .run(other, id)
+        assert.throws(() => r.machines.hold(id, 'snapshotting'), {
+          message: `Test machine ${id} is ${other}`,
+        })
+      }
+      assert.throws(() => r.machines.hold('tm-aaaaaaaaaa', 'snapshotting'), {
+        message: 'Test machine tm-aaaaaaaaaa is unknown',
+      })
+    })
+
+    it('resumes once SSH answers; writes init-failed with the reason after 15 minutes without it; leaves a destroyed machine destroyed', async () => {
+      const r = await rig()
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      r.machines.hold(id, 'snapshotting')
+      r.machine.down = true
+      r.machine.drop()
+      assert.equal(
+        await r.machines.resume(id, 'ready', {
+          waitSsh: true,
+          reason: 'never came back',
+        }),
+        'unreachable',
+      )
+      assert.equal(state(r, id).state, 'init-failed')
+      assert.equal(state(r, id).reason, 'never came back')
+      r.machine.down = false
+      r.machines.hold(id, 'restoring')
+      const resumed = r.machines.resume(id, 'init-failed', { waitSsh: true })
+      void r.machines.destroy(lease, id)
+      assert.equal(await resumed, 'gone')
+      await r.machines.settled(id)
+      assert.equal(state(r, id).state, 'destroyed')
+      assert.equal(
+        await r.machines.resume(id, 'ready', { waitSsh: false }),
+        'gone',
+      )
+    })
+
+    it('stops waiting for SSH when aborted, writing nothing', async () => {
+      const r = await rig({
+        sleep: async (ms): Promise<void> => await delay(Math.min(ms, 5)),
+      })
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      r.machines.hold(id, 'snapshotting')
+      r.machine.down = true
+      r.machine.drop()
+      const controller = new AbortController()
+      const resumed = r.machines.resume(id, 'ready', {
+        waitSsh: true,
+        signal: controller.signal,
+      })
+      await delay(30)
+      controller.abort()
+      assert.equal(await resumed, 'stopped')
+      assert.equal(state(r, id).state, 'snapshotting')
+      assert.equal(
+        await r.machines.resume(id, 'ready', {
+          waitSsh: true,
+          signal: controller.signal,
+        }),
+        'stopped',
+      )
+    })
+
+    it('destroys from either hold, and the orphan pass keeps a held machine', async () => {
+      const r = await rig()
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      r.provider.account = 'do'
+      r.database.db
+        .prepare("UPDATE test_machines SET account='do' WHERE id=?")
+        .run(id)
+      r.provider.list = async (): Promise<[]> =>
+        (await Promise.resolve([
+          { id: 'p-1', name: id, status: 'active', tags: [] },
+        ])) as unknown as []
+      const orphan = r.machines
+        .reapSources()
+        .find((source) => source.kind === 'testMachines orphan')!
+      for (const held of ['snapshotting', 'restoring'] as const) {
+        r.database.db
+          .prepare('UPDATE test_machines SET state=? WHERE id=?')
+          .run(held, id)
+        assert.deepEqual(await orphan.due(r.clock.now), [])
+        assert.deepEqual(await orphan.due(r.clock.now), [])
+      }
+      await r.machines.destroy(lease, id)
+      await r.machines.settled(id)
+      assert.equal(state(r, id).state, 'destroyed')
+      const { id: second } = await r.machines.create(lease, body())
+      await until(() => state(r, second).state === 'ready', 'ready')
+      r.machines.hold(second, 'snapshotting')
+      await r.machines.destroy(lease, second)
+      await r.machines.settled(second)
+      assert.equal(state(r, second).state, 'destroyed')
+    })
+
+    it('runs sync before a snapshot: true on success, false on a failure', async () => {
+      const r = await rig()
+      const { id } = await r.machines.create(lease, body())
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(await r.machines.sync(id), true)
+      r.machine.overrides.set('sync', 'fail')
+      assert.equal(await r.machines.sync(id), false)
+      const aborted = new AbortController()
+      aborted.abort()
+      assert.equal(await r.machines.sync(id, { signal: aborted.signal }), false)
+      assert.equal(await r.machines.sync('tm-aaaaaaaaaa'), false)
+    })
+  })
 })

@@ -1,0 +1,565 @@
+{
+  "comment": "mason snapshot and mason machine snapshot: the snapshot routes' answers, written by hand in the TestSnapshot shape (src/shared/api/snapshots.ts), checked against the routes by src/master/snapshotsApi.test.ts and read by snapshot_test.go. take is a live snapshot's 202, takeStop a stop snapshot's; creating, available, failed, availableStop and the deleting and deleted exchanges are GET /api/v2/snapshots/:id answers as the snapshot goes on. taken, noSnapshots, busy and missing are refusals.",
+  "take": {
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/snapshots",
+    "status": 202,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "creating",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000
+    }
+  },
+  "takeStop": {
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/snapshots",
+    "status": 202,
+    "answer": {
+      "id": "ts-bcdefghijk",
+      "name": "e1-stop",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [],
+      "size": "s-2vcpu-4gb",
+      "mode": "stop",
+      "ttlHours": 168,
+      "state": "creating",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796634600000
+    }
+  },
+  "creating": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "creating",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000
+    }
+  },
+  "available": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "available",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "sizeGb": 2.31,
+      "minDiskGb": 80,
+      "completedAt": 1796029980000
+    }
+  },
+  "failed": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-cdefghijkl",
+    "status": 200,
+    "answer": {
+      "id": "ts-cdefghijkl",
+      "name": "e1-failed",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "failed",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "reason": "DigitalOcean action 2701 failed"
+    }
+  },
+  "creatingStop": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-bcdefghijk",
+    "status": 200,
+    "answer": {
+      "id": "ts-bcdefghijk",
+      "name": "e1-stop",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [],
+      "size": "s-2vcpu-4gb",
+      "mode": "stop",
+      "ttlHours": 168,
+      "state": "creating",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796634600000,
+      "priorState": "ready"
+    }
+  },
+  "availableStop": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-bcdefghijk",
+    "status": 200,
+    "answer": {
+      "id": "ts-bcdefghijk",
+      "name": "e1-stop",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "stop",
+      "ttlHours": 168,
+      "state": "available",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796634600000,
+      "priorState": "ready",
+      "sizeGb": 2.4,
+      "minDiskGb": 80,
+      "completedAt": 1796030100000
+    }
+  },
+  "showByName": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/e1-live",
+    "status": 200,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "available",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "sizeGb": 2.31,
+      "minDiskGb": 80,
+      "completedAt": 1796029980000
+    }
+  },
+  "list": {
+    "method": "GET",
+    "path": "/api/v2/snapshots",
+    "status": 200,
+    "answer": [
+      {
+        "id": "ts-bcdefghijk",
+        "name": "e1-stop",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "stop",
+        "ttlHours": 168,
+        "state": "available",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796634600000,
+        "priorState": "ready",
+        "sizeGb": 2.4,
+        "minDiskGb": 80,
+        "completedAt": 1796030100000
+      },
+      {
+        "id": "ts-abcdefghij",
+        "name": "e1-live",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "live",
+        "ttlHours": 48,
+        "state": "available",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796202600000,
+        "sizeGb": 2.31,
+        "minDiskGb": 80,
+        "completedAt": 1796029980000
+      },
+      {
+        "id": "ts-cdefghijkl",
+        "name": "e1-failed",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [],
+        "size": "s-2vcpu-4gb",
+        "mode": "live",
+        "ttlHours": 48,
+        "state": "failed",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796202600000,
+        "reason": "DigitalOcean action 2701 failed"
+      }
+    ]
+  },
+  "listMachine": {
+    "method": "GET",
+    "path": "/api/v2/snapshots?machine=tm-abcdefghij",
+    "status": 200,
+    "answer": [
+      {
+        "id": "ts-bcdefghijk",
+        "name": "e1-stop",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "stop",
+        "ttlHours": 168,
+        "state": "available",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796634600000,
+        "priorState": "ready",
+        "sizeGb": 2.4,
+        "minDiskGb": 80,
+        "completedAt": 1796030100000
+      },
+      {
+        "id": "ts-abcdefghij",
+        "name": "e1-live",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "live",
+        "ttlHours": 48,
+        "state": "available",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796202600000,
+        "sizeGb": 2.31,
+        "minDiskGb": 80,
+        "completedAt": 1796029980000
+      }
+    ]
+  },
+  "listDeleted": {
+    "method": "GET",
+    "path": "/api/v2/snapshots?deleted=1",
+    "status": 200,
+    "answer": [
+      {
+        "id": "ts-bcdefghijk",
+        "name": "e1-stop",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "stop",
+        "ttlHours": 168,
+        "state": "available",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796634600000,
+        "priorState": "ready",
+        "sizeGb": 2.4,
+        "minDiskGb": 80,
+        "completedAt": 1796030100000
+      },
+      {
+        "id": "ts-abcdefghij",
+        "name": "e1-live",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [
+          "nyc3"
+        ],
+        "size": "s-2vcpu-4gb",
+        "mode": "live",
+        "ttlHours": 48,
+        "state": "deleted",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796202600000,
+        "sizeGb": 2.31,
+        "minDiskGb": 80,
+        "completedAt": 1796029980000,
+        "deletedVia": "request",
+        "deletedAt": 1796030400000
+      },
+      {
+        "id": "ts-cdefghijkl",
+        "name": "e1-failed",
+        "machine": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "provider": "digitalocean do-test",
+        "region": "nyc3",
+        "regions": [],
+        "size": "s-2vcpu-4gb",
+        "mode": "live",
+        "ttlHours": 48,
+        "state": "failed",
+        "creator": "key:k1",
+        "createdAt": 1796029800000,
+        "expiresAt": 1796202600000,
+        "reason": "DigitalOcean action 2701 failed"
+      }
+    ]
+  },
+  "delete": {
+    "method": "DELETE",
+    "path": "/api/v2/snapshots/e1-live",
+    "status": 202,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "deleting",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "sizeGb": 2.31,
+      "minDiskGb": 80,
+      "completedAt": 1796029980000,
+      "deletedVia": "request"
+    }
+  },
+  "deleting": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "deleting",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "sizeGb": 2.31,
+      "minDiskGb": 80,
+      "completedAt": 1796029980000,
+      "deletedVia": "request"
+    }
+  },
+  "deleted": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/ts-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "ts-abcdefghij",
+      "name": "e1-live",
+      "machine": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "provider": "digitalocean do-test",
+      "region": "nyc3",
+      "regions": [
+        "nyc3"
+      ],
+      "size": "s-2vcpu-4gb",
+      "mode": "live",
+      "ttlHours": 48,
+      "state": "deleted",
+      "creator": "key:k1",
+      "createdAt": 1796029800000,
+      "expiresAt": 1796202600000,
+      "sizeGb": 2.31,
+      "minDiskGb": 80,
+      "completedAt": 1796029980000,
+      "deletedVia": "request",
+      "deletedAt": 1796030400000
+    }
+  },
+  "taken": {
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/snapshots",
+    "status": 409,
+    "answer": {
+      "error": "Snapshot name e1-live is taken by ts-abcdefghij"
+    }
+  },
+  "noSnapshots": {
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-fixtureaaa/snapshots",
+    "status": 409,
+    "answer": {
+      "error": "Test machine tm-fixtureaaa's provider takes no snapshots"
+    }
+  },
+  "busy": {
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/snapshots",
+    "status": 409,
+    "answer": {
+      "error": "Test machine tm-abcdefghij is busy: snapshot ts-abcdefghij is being taken"
+    }
+  },
+  "missing": {
+    "method": "GET",
+    "path": "/api/v2/snapshots/e1-failed",
+    "status": 404,
+    "answer": {
+      "error": "No snapshot e1-failed"
+    }
+  }
+}
