@@ -1,5 +1,5 @@
 {
-  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none).",
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image.",
   "digitalocean": {
     "regions": [
       {
@@ -1542,6 +1542,40 @@
         "startedAt": 1796030400000,
         "endedAt": 1796030520000
       }
+    }
+  },
+  "showFromSnapshot": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-cdefghijkl",
+    "status": 200,
+    "answer": {
+      "id": "tm-cdefghijkl",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "ready",
+      "purpose": "e3",
+      "labels": [
+        "masonhub-masonHubSnapshots"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796031000000,
+      "readyAt": 1796031090000,
+      "expiresAt": 1796032800000,
+      "fromSnapshot": "ts-abcdefghij"
     }
   },
   "logsSequence": {

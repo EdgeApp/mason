@@ -752,6 +752,7 @@ describe('The test-machine routes', function () {
               'initSha256',
               'initExit',
               'restore',
+              'fromSnapshot',
             ].includes(key),
         )
         .sort()
@@ -784,6 +785,19 @@ describe('The test-machine routes', function () {
     assert.equal(fixture.restore!.answer.restore.state, 'running')
     assert.equal(fixture.showRestored!.answer.restore.state, 'done')
     assert.equal('restore' in live.machine, false)
+    // A machine made from a snapshot: show's keys, and fromSnapshot.
+    const fromSnapshot = asTestMachine(fixture.showFromSnapshot!.answer)
+    assert.match(fromSnapshot.fromSnapshot ?? '', /^ts-[a-z2-7]{10}$/)
+    assert.deepEqual(
+      required(fixture.showFromSnapshot!.answer),
+      required(fixture.show!.answer),
+    )
+    assert.ok(
+      Object.keys(fixture.showFromSnapshot!.answer).every(
+        (key) => key === 'fromSnapshot' || key in fixture.show!.answer,
+      ),
+    )
+    assert.equal('fromSnapshot' in live.machine, false)
     for (const name of ['list', 'listAll'])
       asTestMachines(fixture[name]!.answer)
     asTestMachineLogs(fixture.logs!.answer)
