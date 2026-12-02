@@ -10,12 +10,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
+	"github.com/devicelab-dev/maestro-runner/pkg/tlspin"
 )
 
 func TestLeaseFile_RecordFindDropPrune(t *testing.T) {
@@ -419,5 +423,241 @@ func TestE2E_StopOrphansAfterHubCrash(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "devices.json"))
 	if err != nil || !strings.Contains(string(data), "mock-leased") || strings.Contains(string(data), "mock-free") {
 		t.Fatalf("hub registry: %v %s", err, data)
+	}
+}
+
+// meshEntry is a fake entry node of a cluster mesh behind a node's front
+// door: its GET /v1/hub names it scratch with the peers alpha and bravo,
+// it lists a device on each, and it answers a lease or a reservation as
+// the entry's router does, refusing a device or a selector on a node the
+// mesh does not hold. It records every request with its body.
+type meshEntry struct {
+	url, pin string
+	mu       sync.Mutex
+	seen     []nodeRequest
+}
+
+func newMeshEntry(t *testing.T) *meshEntry {
+	t.Helper()
+	e := &meshEntry{}
+	members := []string{"scratch", "alpha", "bravo"}
+	known := func(id string) bool {
+		_, node, _ := strings.Cut(id, "@")
+		return slices.Contains(members, node)
+	}
+	reply := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		e.mu.Lock()
+		e.seen = append(e.seen, nodeRequest{r.Method, r.URL.Path, r.Header.Clone(), body})
+		e.mu.Unlock()
+		path := strings.TrimPrefix(r.URL.Path, nodePrefix)
+		ok := daemon.Envelope{OK: true}
+		switch {
+		case r.Method == http.MethodGet && path == "/status":
+			reply(w, daemon.StatusResult{Envelope: ok, Daemon: daemon.Info{Name: "scratch", Hub: "scratch"}})
+		case r.Method == http.MethodGet && path == "/hub":
+			reply(w, daemon.HubStatusResult{Envelope: ok, Hub: daemon.HubStatus{Name: "scratch",
+				Peers: []daemon.HubPeer{{Name: "alpha", State: "linked"}, {Name: "bravo", State: "down"}}}})
+		case r.Method == http.MethodGet && path == "/devices":
+			var list []daemon.DeviceInfo
+			for _, m := range members {
+				list = append(list, daemon.DeviceInfo{ID: "mock-1@" + m, Platform: "android", Kind: "device", Ready: true})
+			}
+			reply(w, daemon.DevicesResult{Envelope: ok, Devices: list})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/devices/"):
+			id := strings.TrimPrefix(path, "/devices/")
+			if _, node, _ := strings.Cut(id, "@"); !known(id) {
+				daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "no hub named %s in the mesh", node))
+				return
+			}
+			reply(w, daemon.DeviceResult{Envelope: ok, Device: daemon.DeviceInfo{ID: id, Platform: "android", Kind: "device", Ready: true}})
+		case r.Method == http.MethodPost && (path == "/leases" || path == "/reservations"):
+			var req daemon.LeaseRequest
+			_ = json.Unmarshal(body, &req)
+			device := req.Device
+			if req.Select != nil {
+				if req.Select.Hub != "" && !slices.Contains(members, req.Select.Hub) {
+					daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "no device in the mesh matches the selector %s", req.Select.String()))
+					return
+				}
+				hub := req.Select.Hub
+				if hub == "" {
+					hub = "scratch"
+				}
+				device = "mock-1@" + hub
+			} else if _, node, _ := strings.Cut(device, "@"); !known(device) {
+				daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "no hub named %s in the mesh", node))
+				return
+			}
+			reply(w, daemon.LeaseResult{Envelope: ok, Lease: daemon.Lease{ID: "L-" + device, Device: device, Holder: "key:1",
+				ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+				Device: &daemon.DeviceInfo{ID: device, Platform: "android", Kind: "device", Ready: true, Attached: true}})
+		default:
+			daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "unexpected %s %s", r.Method, r.URL.Path))
+		}
+	}))
+	t.Cleanup(hs.Close)
+	e.url = hs.URL
+	e.pin = tlspin.Of(hs.Certificate().RawSubjectPublicKeyInfo)
+	return e
+}
+
+func (e *meshEntry) requests() []nodeRequest {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.seen)
+}
+
+func (e *meshEntry) reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seen = nil
+}
+
+// sent is the body of the last request with that method and path, and
+// whether there was one.
+func (e *meshEntry) sent(method, path string) ([]byte, bool) {
+	reqs := e.requests()
+	for i := len(reqs) - 1; i >= 0; i-- {
+		if reqs[i].method == method && reqs[i].path == nodePrefix+path {
+			return reqs[i].body, true
+		}
+	}
+	return nil, false
+}
+
+// meshBrand is masonBrand with a --target hook whose target "scratch" is
+// e, and "scratch/<node>" e confined to <node>, as mason's resolver
+// spells it.
+func meshBrand(e *meshEntry) Brand {
+	b := masonBrand
+	b.Remote = &RemoteTarget{Resolve: func(spelled, keyFile, pin string) (*common.Target, error) {
+		name, node, _ := strings.Cut(spelled, "/")
+		if name != "scratch" {
+			return nil, daemon.Errorf(daemon.CodeUsage, "no target %q; the targets are scratch", name)
+		}
+		return &common.Target{Name: spelled, Node: node, URL: e.url, Prefix: nodePrefix, Token: "entry-key", Pin: e.pin}, nil
+	}}
+	return b
+}
+
+// selectorOf is the select object of a lease or reservation body.
+func selectorOf(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var req map[string]any
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	sel, _ := req["select"].(map[string]any)
+	return sel
+}
+
+// --target <name>/<node> confines a lease or reservation by selector to
+// the node (select.hub), accepts a --hub naming the same node, and refuses
+// one naming another before any request.
+func TestTargetNode_SelectorHub(t *testing.T) {
+	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
+	e := newMeshEntry(t)
+	app := NewApp(meshBrand(e))
+	for _, c := range []struct {
+		args []string
+		path string
+	}{
+		{[]string{"lease", "--target", "scratch/alpha", "--platform", "android"}, "/leases"},
+		{[]string{"lease", "--target", "scratch/alpha", "--platform", "android", "--hub", "alpha"}, "/leases"},
+		{[]string{"reserve", "--target", "scratch/alpha", "--platform", "android", "--start-at", "2h"}, "/reservations"},
+		{[]string{"reserve", "--target", "scratch/alpha", "--platform", "android", "--start-at", "2h", "--hub", "alpha"}, "/reservations"},
+	} {
+		e.reset()
+		if _, _, code := runApp(t, app, c.args...); code != 0 {
+			t.Fatalf("%v: exit %d", c.args, code)
+		}
+		body, ok := e.sent(http.MethodPost, c.path)
+		if sel := selectorOf(t, body); !ok || sel["hub"] != "alpha" || sel["platform"] != "android" {
+			t.Errorf("%v: select %v", c.args, sel)
+		}
+	}
+	for _, args := range [][]string{
+		{"lease", "--target", "scratch/alpha", "--platform", "android", "--hub", "bravo"},
+		{"reserve", "--target", "scratch/alpha", "--platform", "android", "--start-at", "2h", "--hub", "bravo"},
+	} {
+		e.reset()
+		_, errOut, code := runApp(t, app, args...)
+		if code != 2 || !strings.Contains(errOut, "--hub bravo and --target scratch/alpha name different nodes") || len(e.requests()) != 0 {
+			t.Errorf("%v: exit %d %q, %d requests", args, code, errOut, len(e.requests()))
+		}
+	}
+	// The whole mesh: no select.hub.
+	e.reset()
+	if _, _, code := runApp(t, app, "lease", "--target", "scratch", "--platform", "android"); code != 0 {
+		t.Fatalf("lease --target scratch: exit %d", code)
+	}
+	body, _ := e.sent(http.MethodPost, "/leases")
+	if sel := selectorOf(t, body); sel == nil || sel["hub"] != nil {
+		t.Errorf("--target scratch: select %v", sel)
+	}
+	// By device: the id is qualified with the node, and one with its own
+	// @ is left as is.
+	for _, c := range []struct{ device, want string }{{"mock-1", "mock-1@alpha"}, {"mock-1@bravo", "mock-1@bravo"}} {
+		t.Setenv("MASON_DAEMON_HOME", t.TempDir())
+		e.reset()
+		if _, _, code := runApp(t, app, "lease", "--target", "scratch/alpha", "--device", c.device); code != 0 {
+			t.Fatalf("lease --device %s: exit %d", c.device, code)
+		}
+		body, _ := e.sent(http.MethodPost, "/leases")
+		var req daemon.LeaseRequest
+		if err := json.Unmarshal(body, &req); err != nil || req.Device != c.want || req.Select != nil {
+			t.Errorf("lease --device %s sent %s", c.device, body)
+		}
+	}
+}
+
+// A node the entry's mesh does not hold is DEVICE_NOT_FOUND on every
+// command: a listing asks GET /v1/hub and lists nothing, a lease by device
+// or by selector carries the node, and the entry's refusal is printed.
+func TestTargetNode_UnknownNode(t *testing.T) {
+	t.Setenv("MASON_DAEMON_HOME", t.TempDir())
+	e := newMeshEntry(t)
+	app := NewApp(meshBrand(e))
+	for _, args := range [][]string{{"devices", "--target", "scratch/nowhere"}, {"devices", "--target", "scratch/nowhere", "--json"}} {
+		e.reset()
+		out, errOut, code := runApp(t, app, args...)
+		if code != 4 || !strings.Contains(out+errOut, "no hub named nowhere in the mesh") || !strings.Contains(out+errOut, "DEVICE_NOT_FOUND") && slices.Contains(args, "--json") {
+			t.Errorf("%v: exit %d %q %q", args, code, out, errOut)
+		}
+		if _, asked := e.sent(http.MethodGet, "/hub"); !asked {
+			t.Errorf("%v: GET /v1/hub was not asked", args)
+		}
+		if _, listed := e.sent(http.MethodGet, "/devices"); listed {
+			t.Errorf("%v: the devices were listed", args)
+		}
+	}
+	for _, c := range []struct{ node, want, not string }{
+		{"bravo", "mock-1@bravo", "mock-1@alpha"},
+		{"scratch", "mock-1@scratch", "mock-1@bravo"},
+	} {
+		e.reset()
+		out, _, code := runApp(t, app, "devices", "--target", "scratch/"+c.node)
+		if code != 0 || !strings.Contains(out, c.want) || strings.Contains(out, c.not) {
+			t.Errorf("devices --target scratch/%s: exit %d %q", c.node, code, out)
+		}
+	}
+	e.reset()
+	_, errOut, code := runApp(t, app, "lease", "--target", "scratch/nowhere", "--device", "mock-1")
+	body, _ := e.sent(http.MethodPost, "/leases")
+	var req daemon.LeaseRequest
+	_ = json.Unmarshal(body, &req)
+	if code != 4 || !strings.Contains(errOut, "no hub named nowhere in the mesh") || req.Device != "mock-1@nowhere" {
+		t.Errorf("lease --device: exit %d %q, sent %s", code, errOut, body)
+	}
+	e.reset()
+	_, errOut, code = runApp(t, app, "lease", "--target", "scratch/nowhere", "--platform", "android")
+	body, _ = e.sent(http.MethodPost, "/leases")
+	if sel := selectorOf(t, body); code != 4 || !strings.Contains(errOut, "no device in the mesh matches the selector") || sel["hub"] != "nowhere" {
+		t.Errorf("lease --platform: exit %d %q, select %v", code, errOut, sel)
 	}
 }

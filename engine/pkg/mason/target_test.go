@@ -171,7 +171,7 @@ func TestMasonTarget(t *testing.T) {
 	}
 }
 
-// The refusals: a node inside a target, an unknown target, --target-hub,
+// The refusals: a / with no node after it, an unknown target, --target-hub,
 // a 426, and MASON_TARGET alone running locally.
 func TestMasonTargetRefusals(t *testing.T) {
 	n := newNode(t, "node-key")
@@ -195,8 +195,8 @@ func TestMasonTargetRefusals(t *testing.T) {
 		code int
 		want string
 	}{
-		{[]string{"devices", "--target", "t/other"}, 2, "a node inside a target comes with the cluster mesh (P5); use the node's own target"},
-		{[]string{"lease", "--target", "t/other", "--device", "mock-1"}, 2, "cluster mesh (P5)"},
+		{[]string{"devices", "--target", "t/"}, 2, "--target <name>/<node> needs a node after the /"},
+		{[]string{"devices", "--target", "nope/alpha"}, 2, "the targets are bare, old, plain, t"},
 		{[]string{"devices", "--target", "nope"}, 2, "the targets are bare, old, plain, t"},
 		{[]string{"lease", "--target-hub", "localhost:7433", "--device", "x"}, 2, "unknown flag --target-hub"},
 		{[]string{"lease", "--ca", "f", "--device", "x"}, 2, "unknown flag --ca"},

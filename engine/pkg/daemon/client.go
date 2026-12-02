@@ -68,6 +68,8 @@ type Client struct {
 	// /api/v2/test-devices); headers go on every request.
 	prefix  string
 	headers http.Header
+	// node confines the client to one node of a cluster mesh (HTTPOptions.Node).
+	node string
 }
 
 // NewUnixClient connects over a unix socket.
@@ -117,6 +119,13 @@ type HTTPOptions struct {
 	Pin string
 	// Headers are set on every request.
 	Headers map[string]string
+	// Node confines the client to one node of the entry's cluster mesh
+	// (mason --target <name>/<node>): device listings keep only ids ending
+	// @<node>, after the entry's GET /v1/hub names the node (a node it does
+	// not name is DEVICE_NOT_FOUND), and an unqualified device id gets
+	// @<node> in device paths and in lease and reservation bodies. An id
+	// that already has an @ is left as is.
+	Node string
 }
 
 // NewHTTPClientWith is NewHTTPClient with a path prefix, a pin and extra
@@ -140,6 +149,7 @@ func NewHTTPClientWith(baseURL string, o HTTPOptions) (*Client, error) {
 	}
 	c.http.CheckRedirect = httporigin.SameOnly(origin)
 	c.prefix = strings.TrimRight(o.Prefix, "/")
+	c.node = o.Node
 	if len(o.Headers) > 0 {
 		c.headers = http.Header{}
 		for k, v := range o.Headers {
@@ -159,6 +169,36 @@ func (c *Client) wire(path string) string {
 		return c.prefix + rest
 	}
 	return path
+}
+
+// Node is the mesh node the client is confined to ("" for none).
+func (c *Client) Node() string { return c.node }
+
+// qualify is device id on the client's node: id@<node> when the client is
+// confined to one and id has no @ of its own, else id.
+func (c *Client) qualify(id string) string {
+	if c.node == "" || id == "" || strings.Contains(id, "@") {
+		return id
+	}
+	return id + "@" + c.node
+}
+
+// onNode is path with its device qualified (qualify), for a
+// /v1/devices/{id}… path; any other path is returned as is.
+func (c *Client) onNode(path string) string {
+	if c.node == "" {
+		return path
+	}
+	id := pathDevice(path)
+	if id == "" || strings.Contains(id, "@") {
+		return path
+	}
+	rest := strings.TrimPrefix(path, "/v1/devices/")
+	i := strings.IndexAny(rest, "/?")
+	if i < 0 {
+		i = len(rest)
+	}
+	return devPath(c.qualify(id), rest[i:])
 }
 
 // logical is a sent request's URL path as the client's own /v1 path.
@@ -397,6 +437,7 @@ func Dial(name string) (*Client, error) {
 // Transport
 
 func (c *Client) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
+	path = c.onNode(path)
 	var rd io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -1224,6 +1265,7 @@ func (c *Client) UploadBlob(ctx context.Context, device, hex, path string, size 
 }
 
 func (c *Client) putBlob(ctx context.Context, device, hex, path string, off, size int64) error {
+	device = c.qualify(device)
 	f, err := os.Open(path)
 	if err != nil {
 		return WrapErr(CodeUsage, err)
@@ -1471,6 +1513,7 @@ func boxSize(b []byte) (int, bool) {
 
 // AcquireLease takes a lease (POST /v1/leases).
 func (c *Client) AcquireLease(ctx context.Context, req LeaseRequest) (*LeaseResult, error) {
+	req.Device = c.qualify(req.Device)
 	var out LeaseResult
 	if e := c.call(ctx, http.MethodPost, "/v1/leases", req, &out); e != nil {
 		return nil, e
@@ -1487,6 +1530,7 @@ func (c *Client) Reserve(ctx context.Context, req ReservationRequest) (*LeaseRes
 	if req.ClientTime == "" {
 		req.ClientTime = time.Now().UTC().Format(time.RFC3339)
 	}
+	req.Device = c.qualify(req.Device)
 	var out LeaseResult
 	if e := c.call(ctx, http.MethodPost, "/v1/reservations", req, &out); e != nil {
 		if e.Code == CodeUsage && strings.HasPrefix(e.Message, NoRouteMessage(http.MethodPost, "/v1/reservations")) {

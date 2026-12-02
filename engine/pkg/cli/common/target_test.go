@@ -71,3 +71,17 @@ func TestTargetHub_TLSTrustRoot(t *testing.T) {
 	}
 	daemon.RetryLog = nil
 }
+
+// ConnectTo passes a target's node to the client, which it confines to
+// that node; without one the client is not confined.
+func TestConnectTo_Node(t *testing.T) {
+	for _, node := range []string{"alpha", ""} {
+		c, err := common.ConnectTo(common.Target{Name: "t/" + node, URL: "https://h:9", Prefix: "/api/v2/test-devices", Node: node})
+		if err != nil || c.Node() != node || !c.ClientOutputs {
+			t.Fatalf("node %q: %v, client node %q", node, err, c.Node())
+		}
+	}
+	if _, err := common.ConnectTo(common.Target{URL: "http://h:9", Pin: "sha256//x", Node: "alpha"}); err == nil {
+		t.Fatal("a pin on http:// is refused")
+	}
+}
