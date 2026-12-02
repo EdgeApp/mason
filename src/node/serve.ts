@@ -62,6 +62,7 @@ import {
   type EngineOptions,
   type EngineStatus,
 } from './engine.js'
+import { MeshMember, savedMeshName } from './mesh.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -69,6 +70,8 @@ export const defaultPorts = {
   host: 9200,
   link: 9310,
   worker: 9320,
+  /** The engine's cluster mesh listener, on every role. */
+  mesh: 9330,
 }
 
 /**
@@ -86,6 +89,8 @@ export interface NodeOptions {
   data: string
   port?: number
   linkPort?: number
+  /** The port of the engine's cluster mesh listener; `defaultPorts.mesh` by default. */
+  meshPort?: number
   listen?: string
   /** The link listener's address when it differs from `listen` (a host whose web port is behind a local TLS terminator). */
   linkListen?: string
@@ -190,6 +195,8 @@ export interface NodeStatus {
   sync?: { online: boolean; revision: number; syncedAt?: number }
   /** The node's device engine, when it runs one. */
   engine?: EngineStatus
+  /** Why the engine is not in the cluster mesh: it refused the last push. */
+  mesh?: string
 }
 
 export interface RunningNode {
@@ -214,6 +221,8 @@ export interface RunningNode {
   host?: HostRuntime
   /** The node's `mason-engine`, when it runs one. */
   engine?: EngineSupervisor
+  /** Its member of the cluster mesh. */
+  mesh: MeshMember
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -363,8 +372,32 @@ export async function startNode(
     // The device engine starts before the web listener and, as cleanup runs
     // in reverse, stops after it.
     let engine: EngineSupervisor | undefined
+    // The engine joins the cluster mesh on its mesh port, at the link
+    // listener's address (a master's web address), under its saved name.
+    const meshPort = options.meshPort ?? defaultPorts.mesh
+    const meshHost = options.linkListen ?? options.listen ?? ''
+    const meshMember = new MeshMember({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      port: meshPort,
+      log,
+    })
     if (options.engine != null) {
-      const supervisor = new EngineSupervisor(dir, options.engine, log)
+      const saved = savedMeshName(dir)
+      const supervisor = new EngineSupervisor(
+        dir,
+        {
+          ...(saved == null ? {} : { name: saved }),
+          meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
+          masonVersion: version,
+          ...options.engine,
+          onReady: (): void => {
+            options.engine?.onReady?.()
+            meshMember.ready()
+          },
+        },
+        log,
+      )
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
       supervisor.start()
@@ -423,6 +456,8 @@ export async function startNode(
             ...options.masterOptions,
             scratch: privateScratch(dir),
             dir,
+            // Its engine's mesh listener; a master without an engine has none.
+            ...(engine == null ? {} : { meshPort }),
           })
     // The identity is kept in the database, so a restored master is the same
     // master; a database holding another master's identity is refused.
@@ -636,10 +671,12 @@ export async function startNode(
     const workerMethods = (): MethodTable => ({
       requests: {
         ...worker?.methods().requests,
+        ...meshMember.methods().requests,
         ...options.nodeMethods?.requests,
       },
       events: {
         ...replicaLink?.methods().events,
+        ...meshMember.methods().events,
         ...options.nodeMethods?.events,
       },
       streams: {
@@ -659,10 +696,12 @@ export async function startNode(
             : {
                 requests: {
                   ...hostRuntime?.methods().requests,
+                  ...meshMember.methods().requests,
                   ...options.nodeMethods?.requests,
                 },
                 events: {
                   ...hostRuntime?.methods().events,
+                  ...meshMember.methods().events,
                   ...options.nodeMethods?.events,
                 },
                 streams: {
@@ -687,8 +726,11 @@ export async function startNode(
           worker?.trustMaster()
         },
         log,
-        onRemoved: () =>
-          log('Removed by its master; start with --new-key to pair it again.'),
+        onRemoved: () => {
+          log('Removed by its master; start with --new-key to pair it again.')
+          // Its mesh key and state go, and its engine leaves the mesh.
+          meshMember.clear()
+        },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
             ...(options.updaterExists == null
@@ -713,6 +755,14 @@ export async function startNode(
       registry = nodes
       const running = master
       cleanup.push(async () => await running.stop())
+      // The master's own engine is a member too, fed in process.
+      running.mesh.attachLocal({
+        apply: (update): void => {
+          meshMember.apply(update)
+        },
+        certificate: (): string | undefined => meshMember.saved()?.certificate,
+        listing: async () => await engineListing(engine),
+      })
       if (options.coWorker) {
         const [masterWire, workerWire] = memoryPair()
         const methods = workerMethods()
@@ -772,6 +822,7 @@ export async function startNode(
           }),
       ...backupLine(master),
       ...(engine == null ? {} : { engine: engine.status() }),
+      ...(meshMember.status() == null ? {} : { mesh: meshMember.status()! }),
       ...noticesOf([
         ...(webNotice == null ? [] : [webNotice]),
         ...(master?.notices() ?? []),
@@ -861,6 +912,7 @@ export async function startNode(
       ...(master == null ? {} : { master }),
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
       ...(engine == null ? {} : { engine }),
+      mesh: meshMember,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),
@@ -871,6 +923,35 @@ export async function startNode(
   } catch (error) {
     await close()
     throw error
+  }
+}
+
+/**
+ * The device ids and the devices of live leases the engine lists on its
+ * admin socket; undefined when it is not running or does not answer.
+ */
+export async function engineListing(
+  engine: EngineSupervisor | undefined,
+): Promise<{ devices: string[]; leases: string[] } | undefined> {
+  if (engine == null || engine.status().state !== 'running') return undefined
+  try {
+    const devices = await engine.admin('GET', '/v1/devices')
+    const leases = await engine.admin('GET', '/v1/leases')
+    if (devices.status !== 200 || leases.status !== 200) return undefined
+    return {
+      devices: (
+        (JSON.parse(devices.body) as { devices?: Array<{ id?: unknown }> })
+          .devices ?? []
+      ).flatMap((device) => (typeof device.id === 'string' ? [device.id] : [])),
+      leases: (
+        (JSON.parse(leases.body) as { leases?: Array<{ device?: unknown }> })
+          .leases ?? []
+      ).flatMap((lease) =>
+        typeof lease.device === 'string' ? [lease.device] : [],
+      ),
+    }
+  } catch {
+    return undefined
   }
 }
 

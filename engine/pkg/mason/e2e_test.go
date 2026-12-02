@@ -135,6 +135,14 @@ func TestE2E_MasonBinary(t *testing.T) {
 	if r = e.ok("version"); r.stdout != "2.0.0-e2e\n" {
 		t.Errorf("version: %q", r.stdout)
 	}
+	// The cluster mesh's commands: the mesh's state and a member's rename.
+	if r = e.ok("cluster", "--help"); !strings.Contains(r.stdout, "mason cluster mesh [--json]") {
+		t.Errorf("cluster --help:\n%s", r.stdout)
+	}
+	if r = e.ok("nodes", "--help"); !strings.Contains(r.stdout, "mason nodes mesh-name <mesh name|fingerprint|master> <new name> [--yes] [--json]") ||
+		!strings.Contains(r.stdout, "without a terminal it renames only with --yes") {
+		t.Errorf("nodes --help:\n%s", r.stdout)
+	}
 
 	// The daemon: started, running, stopped, all under MASON_DAEMON_HOME.
 	if r = e.run(nil, "", "daemon", "status"); r.code != 3 {
