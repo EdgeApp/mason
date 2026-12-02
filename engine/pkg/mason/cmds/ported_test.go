@@ -34,6 +34,8 @@ type goldenCase struct {
 	Control  struct {
 		Request json.RawMessage `json:"request"`
 		Result  json.RawMessage `json:"result"`
+		// Error is the control socket's refusal, in place of a result.
+		Error string `json:"error"`
 	} `json:"control"`
 	API []exchange `json:"api"`
 }
@@ -220,7 +222,8 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 		"releases-list", "releases-list-json", "releases-list-stored", "releases-list-stored-json", "releases-add", "releases-fetch",
 		"releases-current", "releases-current-set", "apple-status", "apple-status-json", "apple-status-signed-in",
 		"apple-status-signed-in-json", "apple-sign-out", "cluster-check", "cluster-check-json", "cluster-check-updating",
-		"cluster-check-green", "cluster-check-none", "cluster-mesh", "cluster-mesh-json", "cluster-mesh-unbacked", "recover", "host-trust-root",
+		"cluster-check-green", "cluster-check-none", "cluster-mesh", "cluster-mesh-json", "cluster-mesh-unbacked",
+		"nodes-mesh-name-preview", "nodes-mesh-name-yes", "nodes-mesh-name-json", "nodes-mesh-name-taken", "recover", "host-trust-root",
 		"backup", "backup-unchanged", "backup-failed", "backup-failed-unknown"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("no recorded case %s", want)
@@ -252,7 +255,12 @@ func TestPortedCommandsMatchLibCli(t *testing.T) {
 			if len(result) == 0 {
 				result = json.RawMessage("null")
 			}
-			ctl := newFakeControl(t, fmt.Sprintf(`{"ok":true,"result":%s}`, result))
+			reply := fmt.Sprintf(`{"ok":true,"result":%s}`, result)
+			if c.Control.Error != "" {
+				message, _ := json.Marshal(c.Control.Error)
+				reply = fmt.Sprintf(`{"ok":false,"error":%s}`, message)
+			}
+			ctl := newFakeControl(t, reply)
 			inDir(t, c.Files, func(dir string) {
 				out, err := runCmdIn(env, c.Stdin, append(slices.Clone(c.Argv), "--data", ctl.dir)...)
 				if exitCode(err) != c.Exit || out != string(golden) {

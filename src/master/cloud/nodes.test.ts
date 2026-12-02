@@ -104,7 +104,7 @@ describe('Permanent cloud nodes on DigitalOcean', function () {
       }
     ).options
 
-  it('U3.2 a node is a worker droplet: worker first boot, node tags, and a firewall with only the link port from the master', async () => {
+  it('U3.2 a node is a worker droplet: worker first boot, node tags, and a firewall with the link port from the master and the mesh port from anywhere', async () => {
     assert.match(
       (await c.api('POST', '/api/v2/cloud/nodes', { ...node, account: 'mac' }))
         .json.error,
@@ -143,7 +143,10 @@ describe('Permanent cloud nodes on DigitalOcean', function () {
       cloud.firewalls
         .filter((rule) => rule.name === tag)
         .map((rule) => [rule.port, rule.sources]),
-      [[9310, ['203.0.113.7']]],
+      [
+        [9310, ['203.0.113.7']],
+        [9330, ['0.0.0.0/0', '::/0']],
+      ],
     )
     // Unlike a host's, a node's firewall keeps SSH closed, even to the master.
     assert(
