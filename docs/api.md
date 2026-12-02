@@ -2720,7 +2720,7 @@ as, only for a caller with `testDevices.shell`; for any other it fails as
 served.
 
 **Not served.** `shutdown`, `config` and everything under it, `hub/link`,
-`hub/cluster` and `viewer` answer 404 `Not found` without reaching the engine, as does a
+`hub/cluster`, `logs/limit` and `viewer` answer 404 `Not found` without reaching the engine, as does a
 path with an empty, `.` or `..` segment or an encoded `/`.
 
 **When the engine is not there.**

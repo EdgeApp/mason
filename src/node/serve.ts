@@ -63,6 +63,7 @@ import {
   type EngineStatus,
 } from './engine.js'
 import { MeshMember, savedMeshName } from './mesh.js'
+import { LocalTail } from './localTail.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -223,6 +224,8 @@ export interface RunningNode {
   engine?: EngineSupervisor
   /** Its member of the cluster mesh. */
   mesh: MeshMember
+  /** With an engine: the short local tail kept while logs are shipped. */
+  localTail?: LocalTail
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -382,8 +385,21 @@ export async function startNode(
       port: meshPort,
       log,
     })
+    // The short local tail while logs are shipped: the engine's log limit
+    // and the service log's trim (set by the master's LogShipping).
+    let localTail: LocalTail | undefined
     if (options.engine != null) {
       const saved = savedMeshName(dir)
+      const tail = new LocalTail({
+        dir,
+        role: options.role,
+        engine: (): EngineSupervisor | undefined => engine,
+        log,
+        ...(options.engine.clock == null
+          ? {}
+          : { clock: options.engine.clock }),
+      })
+      localTail = tail
       const supervisor = new EngineSupervisor(
         dir,
         {
@@ -394,12 +410,16 @@ export async function startNode(
           onReady: (): void => {
             options.engine?.onReady?.()
             meshMember.ready()
+            tail.engineReady()
           },
         },
         log,
       )
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
+      // Cleanup runs in reverse: the tail stops just before the engine, so
+      // nothing reaches it after its SIGTERM.
+      cleanup.push(() => tail.stop())
       supervisor.start()
     }
     const engineStatus = (): EngineStatus | undefined => engine?.status()
@@ -458,6 +478,8 @@ export async function startNode(
             dir,
             // Its engine's mesh listener; a master without an engine has none.
             ...(engine == null ? {} : { meshPort }),
+            // The master's own process follows LogShipping's flags.
+            onLogConfigure: (flags): void => localTail?.apply(flags),
           })
     // The identity is kept in the database, so a restored master is the same
     // master; a database holding another master's identity is refused.
@@ -913,6 +935,7 @@ export async function startNode(
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
       ...(engine == null ? {} : { engine }),
       mesh: meshMember,
+      ...(localTail == null ? {} : { localTail }),
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),

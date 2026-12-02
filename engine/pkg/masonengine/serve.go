@@ -233,6 +233,9 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer) (*daemo
 		ShareLocal:      o.ShareLocal,
 		MeshForwarding:  true,
 		HubCluster:      ClusterHandler(mesh, o.Name),
+		// masond limits daemon.log over the admin socket while its logs
+		// are shipped; maestro-d's own daemon has no such route.
+		LogLimit: logger.SizeLimit{},
 	}, deps), nil
 }
 
