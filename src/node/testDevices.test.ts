@@ -203,6 +203,7 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
       '/config',
       '/config/devices/x',
       '/hub/link',
+      '/hub/cluster',
       '/viewer',
       '/viewer/app.js',
       '/shutdown',
@@ -786,9 +787,10 @@ describe('/api/v2/test-devices on master and host', function () {
         '/config',
         '/config/devices/x',
         '/hub/link',
+        '/hub/cluster',
         '/viewer',
       ]) {
-        for (const method of ['GET', 'POST']) {
+        for (const method of ['GET', 'POST', 'PUT']) {
           const reply = await send(
             node(),
             method,
