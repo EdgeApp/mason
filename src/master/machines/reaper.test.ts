@@ -169,4 +169,72 @@ describe('The reaper', () => {
     )
     await machines.stop()
   })
+
+  it('skips a machine a restore holds past its TTL, and reaps it on the tick after the resume', async () => {
+    const clock = { now: Date.UTC(2026, 11, 2) }
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const destroyed: string[] = []
+    const cloud = {
+      list: async () => await Promise.resolve([]),
+      destroy: async (id: string) => {
+        destroyed.push(id)
+        await Promise.resolve()
+      },
+      get: async () => await Promise.resolve(undefined),
+    } as unknown as CloudProvider
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        accounts: (): CloudAccount[] =>
+          [
+            { id: 'a', name: 'a', provider: 'digitalocean', key: 'k' },
+          ] as unknown as CloudAccount[],
+        setting: (): undefined => undefined,
+        providerOf: (): CloudProvider => cloud,
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: (): number => clock.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+    })
+    const reaper = new Reaper({ now: (): number => clock.now })
+    for (const source of machines.reapSources()) reaper.register(source)
+    database.db
+      .prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,created_at,expires_at)
+         VALUES('tm-heldaaaaaa','key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean','a','nyc3','s',1,1,1,0,'{}','inbound','k','k','restoring','12',?,?)`,
+      )
+      .run(clock.now - 7_200_000, clock.now - 3_600_000)
+    const state = (): string =>
+      (
+        database.db
+          .prepare("SELECT state FROM test_machines WHERE id='tm-heldaaaaaa'")
+          .get() as { state: string }
+      ).state
+    await reaper.tick()
+    await reaper.tick()
+    assert.equal(state(), 'restoring')
+    assert.deepEqual(destroyed, [])
+    // The restore puts it back, as resume writes it.
+    assert.equal(
+      await machines.resume('tm-heldaaaaaa', 'ready', { waitSsh: false }),
+      'resumed',
+    )
+    await reaper.tick()
+    assert.match(state(), /^destroy/)
+    const audit = database.db
+      .prepare(
+        "SELECT target,via FROM audit WHERE action='testMachine.destroy'",
+      )
+      .all()
+    assert.deepEqual(
+      audit.map((row) => ({ ...row })),
+      [{ target: 'tm-heldaaaaaa', via: 'reaper ttl' }],
+    )
+    await machines.stop()
+  })
 })

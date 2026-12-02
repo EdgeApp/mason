@@ -890,10 +890,10 @@ func (s *snapshotStandIn) answer(t *testing.T, file string, names ...string) {
 	}
 }
 
-// TestE2E_MasonSnapshot runs the built mason machine snapshot and mason
-// snapshot list, show and delete against a stand-in master answering the
-// recorded exchanges: the waits, the exit statuses, --json and the lost
-// master's sentence.
+// TestE2E_MasonSnapshot runs the built mason machine snapshot, mason
+// machine restore and mason snapshot list, show and delete against a
+// stand-in master answering the recorded exchanges: the waits, the exit
+// statuses, --json and the lost master's sentence.
 func TestE2E_MasonSnapshot(t *testing.T) {
 	e := newBinE2E(t)
 	s := newSnapshotStandIn(t, "e2e-key")
@@ -945,6 +945,35 @@ func TestE2E_MasonSnapshot(t *testing.T) {
 	if r := run("machine", "snapshot", "tm-abcdefghij"); r.code != 1 ||
 		!strings.Contains(r.stderr, "Lost the master; the snapshot goes on: mason snapshot show ts-abcdefghij") {
 		t.Errorf("lost: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+
+	// A restore in place: it waits for the machine and the restore, and
+	// judges by the restore; show prints it.
+	s.answer(t, "machine.api.json", "restore", "showRestored")
+	if r := run("machine", "restore", "tm-abcdefghij", "e1-live"); r.code != 0 ||
+		r.stdout != "restoring: restore 1 from ts-abcdefghij\nmachine ready\n" {
+		t.Errorf("restore: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	if r := run("machine", "show", "tm-abcdefghij"); r.code != 0 || !strings.Contains(r.stdout, "restore:      ts-abcdefghij done\n") {
+		t.Errorf("show restored: %q exit %d", r.stdout, r.code)
+	}
+	s.answer(t, "machine.api.json", "restore")
+	s.mu.Lock()
+	s.answers["GET /api/v2/test-machines/tm-abcdefghij"] = []json.RawMessage{json.RawMessage(
+		`{"id":"tm-abcdefghij","state":"ready","restore":{"id":1,"snapshot":"ts-abcdefghij","state":"failed","reason":"DigitalOcean action 2703 failed","startedAt":1796030400000}}`)}
+	s.statuses["GET /api/v2/test-machines/tm-abcdefghij"] = []int{200}
+	s.mu.Unlock()
+	if r := run("machine", "restore", "tm-abcdefghij", "e1-live"); r.code != 1 ||
+		!strings.Contains(r.stderr, "Restore failed: DigitalOcean action 2703 failed") {
+		t.Errorf("restore failed: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	s.answer(t, "machine.api.json", "restore")
+	s.mu.Lock()
+	s.dropAfter = 1
+	s.mu.Unlock()
+	if r := run("machine", "restore", "tm-abcdefghij", "e1-live"); r.code != 1 ||
+		!strings.Contains(r.stderr, "Lost the master; the restore goes on: mason machine show tm-abcdefghij") {
+		t.Errorf("restore lost: %q %q exit %d", r.stdout, r.stderr, r.code)
 	}
 
 	// list, show, delete.
