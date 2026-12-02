@@ -751,6 +751,7 @@ describe('The test-machine routes', function () {
               'destroyedAt',
               'initSha256',
               'initExit',
+              'restore',
             ].includes(key),
         )
         .sort()
@@ -769,6 +770,20 @@ describe('The test-machine routes', function () {
         name,
       )
     }
+    // A restored machine's answers: show's keys, and restore.
+    for (const name of ['restore', 'showRestored']) {
+      const answer = asTestMachine(fixture[name]!.answer)
+      assert.notEqual(answer.restore, undefined, name)
+      assert.deepEqual(
+        Object.keys(fixture[name]!.answer).sort(),
+        [...Object.keys(fixture.show!.answer), 'restore'].sort(),
+        name,
+      )
+    }
+    assert.equal(fixture.restore!.status, 202)
+    assert.equal(fixture.restore!.answer.restore.state, 'running')
+    assert.equal(fixture.showRestored!.answer.restore.state, 'done')
+    assert.equal('restore' in live.machine, false)
     for (const name of ['list', 'listAll'])
       asTestMachines(fixture[name]!.answer)
     asTestMachineLogs(fixture.logs!.answer)

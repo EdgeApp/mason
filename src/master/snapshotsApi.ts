@@ -1,8 +1,9 @@
 import express, { Router, type RequestHandler } from 'express'
 import { actorOf, apiErrors, authenticate, json } from './api.js'
+import { MachineRefusal } from './machines/machines.js'
 import { allow } from './permissions.js'
 import type { Master } from './runtime.js'
-import type { TestSnapshot } from '../shared/api/index.js'
+import type { TestMachine, TestSnapshot } from '../shared/api/index.js'
 
 /** A query field given once, as text, or undefined. */
 function field(value: unknown, name: string): string | undefined {
@@ -12,12 +13,13 @@ function field(value: unknown, name: string): string | undefined {
 }
 
 /**
- * Snapshots of test machines: `POST /api/v2/test-machines/:id/snapshots`
- * and `/api/v2/snapshots`. Snapshots are the Mason instance's, so every
- * route needs `testMachines.lease` alone, checked before a body is read or
- * an id looked up; taking one also needs the machine (its owner, or a
- * `testMachines.manage` holder). Mounted beside `testMachinesApi`, before
- * `masterApi`.
+ * Snapshots of test machines: `POST /api/v2/test-machines/:id/snapshots`,
+ * `POST /api/v2/test-machines/:id/restore` and `/api/v2/snapshots`.
+ * Snapshots are the Mason instance's, so every route needs
+ * `testMachines.lease` alone, checked before a body is read or an id
+ * looked up; taking one, and restoring a machine from one of its own, also
+ * needs the machine (its owner, or a `testMachines.manage` holder).
+ * Mounted beside `testMachinesApi`, before `masterApi`.
  */
 export function snapshotsApi(master: Master): Router {
   const router = Router()
@@ -45,6 +47,31 @@ export function snapshotsApi(master: Master): Router {
       )
       res.status(202)
       return snapshot
+    }),
+  )
+  router.post(
+    '/api/v2/test-machines/:id/restore',
+    signedIn,
+    // The permission is checked before the body is read or the id looked up.
+    (_req, res, next) => {
+      allow(actorOf(res), 'testMachines.lease')
+      next()
+    },
+    express.json({ limit: '64kb' }),
+    json((req, res): TestMachine | undefined => {
+      try {
+        const machine = master.testSnapshots.restore(
+          actorOf(res),
+          String(req.params.id),
+          req.body as unknown,
+        )
+        res.status(202)
+        return machine
+      } catch (error) {
+        if (!(error instanceof MachineRefusal)) throw error
+        res.status(error.status).json({ error: error.message })
+        return undefined
+      }
     }),
   )
   router.get(
