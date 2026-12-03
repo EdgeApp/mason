@@ -344,7 +344,8 @@ function unavailable(
   res.status(503).type('text/plain').send(text)
 }
 
-const WAITING = 'This Mason host is waiting for its master.'
+/** Why a host with no master yet answers 503. */
+export const WAITING = 'This Mason host is waiting for its master.'
 
 /**
  * The caller of the host's test devices: a key from the host's replica or a

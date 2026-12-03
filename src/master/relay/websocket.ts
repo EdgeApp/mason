@@ -1,6 +1,7 @@
 import { STATUS_CODES, type IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { createWebSocketStream, WebSocketServer, type WebSocket } from 'ws'
+import { streamDuplex, type Stream } from '../../link/link.js'
 import type { MasterKeys } from '../keys.js'
 import type { TestMachines } from '../machines/machines.js'
 import { allow } from '../permissions.js'
@@ -74,7 +75,7 @@ export interface SshWebSocketOptions {
 /**
  * The SSH WebSockets one listener holds: binary frames only (a text frame
  * closes the socket with 1003), a ping every interval, and a socket that
- * missed two pings dropped.
+ * missed two pings dropped. The master's and the host's upgrades share it.
  */
 export function sshSockets(pingMs = PING_MS): {
   upgrade(
@@ -171,6 +172,50 @@ export function serveSsh(
       sockets.close()
     },
   }
+}
+
+/** What a host's `ssh.forward` stream names: the machine, the client's bearer and its address. */
+export interface ForwardedSsh {
+  machine: string
+  authorization: string
+  address: string
+}
+
+/**
+ * A host's `ssh.forward` stream: the SSH WebSocket a client opened on the
+ * host, carried over the host's link. The master checks the bearer and the
+ * machine as its own upgrade does, and aborts the stream with the status
+ * and sentence it would have answered (`404 No test machine <id>`), which
+ * the host closes the client's socket with. Otherwise the stream goes to
+ * the relay as the `host` transport; the host saw only ciphertext.
+ */
+export function acceptForwardedSsh(
+  options: Omit<SshWebSocketOptions, 'pingMs'>,
+  params: unknown,
+  stream: Stream,
+): void {
+  const { machine, authorization, address } = (params ?? {}) as Partial<
+    Record<keyof ForwardedSsh, unknown>
+  >
+  if (typeof machine !== 'string' || machine === '') {
+    stream.abort('404 Not found')
+    return
+  }
+  const caller = sshCaller(
+    options.keys,
+    options.machines,
+    typeof authorization === 'string' ? authorization : undefined,
+    machine,
+  )
+  if ('status' in caller) {
+    stream.abort(`${caller.status} ${caller.message}`)
+    return
+  }
+  options.relay.accept(streamDuplex(stream), {
+    transport: 'host',
+    address: typeof address === 'string' ? address.slice(0, 100) : '',
+    machine,
+  })
 }
 
 export type UpgradeListener = (

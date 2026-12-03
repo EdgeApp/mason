@@ -103,6 +103,9 @@ async function relay(
   res.end()
 }
 
+/** Why the host answers 503 while its master is away. */
+export const UNREACHABLE = 'The Mason master is unreachable; retry later'
+
 /**
  * Forwards `/api/jobs`, `/api/queue` and `/api/v2/…` to the master over its
  * link (`api.forward`). An API-key request carries its bearer token and the
@@ -122,9 +125,7 @@ export function forwardRoutes(host: HostRuntime): Router {
       void (async (): Promise<void> => {
         const link = host.options.link()
         if (link == null || link.closed || !host.online()) {
-          res
-            .status(503)
-            .json({ error: 'The Mason master is unreachable; retry later' })
+          res.status(503).json({ error: UNREACHABLE })
           return
         }
         const authorization = req.get('authorization')

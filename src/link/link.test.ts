@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createTlsServer } from 'node:tls'
 import type { AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { createCertificate } from '../node/certificate.js'
@@ -32,6 +34,7 @@ import {
   MAX_MESSAGE,
   PROTOCOL_MAJOR,
   STREAM_WINDOW,
+  streamDuplex,
   type MethodTable,
 } from './link.js'
 import {
@@ -817,6 +820,92 @@ describe('Master-dialed links', function () {
     await writing
     await until(() => received === STREAM_WINDOW * 3)
     m.close()
+  })
+
+  it('carries a stream as a duplex: 20 MB both ways byte-identical, a slow reader pacing the writer, and either side closing the other', async () => {
+    let served: Duplex | undefined
+    let paced: { written: boolean } | undefined
+    const aborts: string[] = []
+    const [m] = linkPair(
+      {},
+      {
+        streams: {
+          echo: (stream): void => {
+            const duplex = streamDuplex(stream)
+            duplex.on('error', () => undefined)
+            duplex.pipe(duplex)
+          },
+          pour: (stream): void => {
+            const state = { written: false }
+            paced = state
+            const duplex = streamDuplex(stream)
+            duplex.on('error', () => undefined)
+            duplex.write(
+              Buffer.alloc(STREAM_WINDOW * 3, 2),
+              () => (state.written = true),
+            )
+          },
+          hold: (stream): void => {
+            stream.once('abort', (reason: string) => aborts.push(reason))
+            served = streamDuplex(stream)
+            served.on('error', () => undefined)
+          },
+        },
+      },
+    )
+    // 20 MB through and back, in order and whole.
+    const size = 20 * 1024 * 1024
+    const payload = randomBytes(size)
+    const echo = streamDuplex(m.openStream('echo'))
+    const back = createHash('sha256')
+    let length = 0
+    const done = new Promise<void>((resolve, reject) => {
+      echo.on('data', (chunk: Buffer) => {
+        back.update(chunk)
+        length += chunk.length
+      })
+      echo.once('end', resolve)
+      echo.once('error', reject)
+    })
+    for (let at = 0; at < size; at += 300_000)
+      if (!echo.write(payload.subarray(at, at + 300_000)))
+        await once(echo, 'drain')
+    echo.end()
+    await done
+    assert.equal(length, size)
+    assert.equal(
+      back.digest('hex'),
+      createHash('sha256').update(payload).digest('hex'),
+    )
+
+    // A reader that takes nothing holds the writer to one window.
+    const slow = streamDuplex(m.openStream('pour'))
+    await until(() => slow.readableLength >= STREAM_WINDOW)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(paced!.written, false)
+    assert(slow.readableLength <= STREAM_WINDOW)
+    let taken = 0
+    slow.on('data', (chunk: Buffer) => (taken += chunk.length))
+    await until(() => taken === STREAM_WINDOW * 3)
+    assert.equal(paced!.written, true)
+
+    // Destroying one end aborts the stream, which destroys the other.
+    const near = streamDuplex(m.openStream('hold'))
+    await until(() => served != null)
+    const closed = new Promise((resolve) => served!.once('close', resolve))
+    near.destroy()
+    await closed
+    assert.deepEqual(aborts, ['Stream closed'])
+    served = undefined
+    const far = streamDuplex(m.openStream('hold'))
+    const failed = new Promise<Error>((resolve) => far.once('error', resolve))
+    await until(() => served != null)
+    served!.destroy(new Error('gone'))
+    assert.match((await failed).message, /^gone$/)
+    // Closing the link aborts what is still open.
+    const dropped = new Promise<Error>((resolve) => slow.once('error', resolve))
+    m.close()
+    assert.match((await dropped).message, /^Link closed$/)
   })
 
   it('caps collected streams and closes a link whose heartbeat goes unanswered', async () => {
