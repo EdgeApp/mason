@@ -1369,6 +1369,54 @@ describe('The logShipping settings area', function () {
     )
   })
 
+  it('keeps the stored password only for its URL and username, in a write and in the check', async () => {
+    await settings.set(admin, 'logShipping', connect())
+    const elsewhere = 'https://localhost:1'
+    for (const input of [
+      { url: elsewhere },
+      { url: elsewhere, password: { keep: true } },
+    ])
+      await assert.rejects(
+        settings.set(admin, 'logShipping', input),
+        /Enter the password for the new URL/,
+      )
+    await assert.rejects(
+      settings.set(admin, 'logShipping', { username: 'someone-else' }),
+      /Enter the password for the new username/,
+    )
+    await assert.rejects(
+      shipping.check(admin, {
+        url: elsewhere,
+        username: fake.username,
+        password: { keep: true },
+      }),
+      /Enter the password for the new URL/,
+    )
+    await assert.rejects(
+      shipping.check(admin, {
+        url: fake.url,
+        username: 'someone-else',
+        password: { keep: true },
+      }),
+      /Enter the password for the new username/,
+    )
+    const leaked = `Basic ${Buffer.from(`someone-else:${fake.password}`).toString('base64')}`
+    assert(!fake.requests.some((r) => r.authorization === leaked))
+    const kept = await shipping.check(admin, {
+      url: `${fake.url}/`,
+      username: fake.username,
+      password: { keep: true },
+      caCertificate: fake.ca,
+    })
+    assert.equal(kept.ok, true)
+    // Clearing the URL keeps the password.
+    await settings.set(admin, 'logShipping', {
+      store: 'local',
+      url: null,
+    })
+    assert.equal(settings.value('logShipping')!.password, fake.password)
+  })
+
   it('the check: version, health and ISM, or the reason', async () => {
     const result = await checkConnection({
       url: fake.url,

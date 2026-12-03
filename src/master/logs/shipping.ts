@@ -153,6 +153,21 @@ export function connectionMessage(error: unknown): string {
   return (error as Error).message
 }
 
+/**
+ * Refuses to reuse the stored password with another URL or username: it is
+ * write-only, and would otherwise reach whatever host a caller names.
+ */
+function keptFor(
+  url: string | undefined,
+  username: string | undefined,
+  stored: StoredShipping,
+): void {
+  if (url != null && url !== stored.url)
+    throw new Error('Enter the password for the new URL')
+  if (username != null && username !== stored.username)
+    throw new Error('Enter the password for the new username')
+}
+
 /** Tries a connection: its version, health and ISM. */
 export async function checkConnection(
   connection: OpenSearchConnection,
@@ -268,6 +283,13 @@ export async function validateShipping(
     if (prev.password == null) throw new Error('No stored password to keep')
     password = prev.password
   } else password = asPassword(passwordInput)
+  // The stored password goes only to the cluster and user it was given for.
+  if (
+    password != null &&
+    password === prev.password &&
+    (passwordInput === undefined || typeof passwordInput === 'object')
+  )
+    keptFor(url, username, prev)
   const caInput = given('caCertificate')
   const caCertificate =
     caInput === '' ? undefined : keep('caCertificate', asCaCertificate)
@@ -1248,9 +1270,16 @@ export class LogShipping {
       input.password != null &&
       (input.password as { keep?: unknown }).keep === true
     ) {
-      const stored = this.value().password
-      if (stored == null) throw new Error('No stored password to keep')
-      password = stored
+      const stored = this.value()
+      if (stored.password == null) throw new Error('No stored password to keep')
+      let origin: string | undefined
+      try {
+        origin = new URL(input.url).origin
+      } catch {
+        origin = input.url
+      }
+      keptFor(origin, username, stored)
+      password = stored.password
     } else password = asPassword(input.password)
     const caCertificate =
       input.caCertificate == null || input.caCertificate === ''
