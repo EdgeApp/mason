@@ -206,3 +206,32 @@ func TestPrincipal_AddrAndLabel(t *testing.T) {
 		t.Fatalf("without them: %+v %v", got, err)
 	}
 }
+
+// The testdata/clientlabels.json pairs, which masond's TypeScript
+// clientLabel checks too: a label signed into a principal verifies as
+// daemon.LeaseLabel cleans it.
+func TestPrincipal_ClientLabelTable(t *testing.T) {
+	raw, err := os.ReadFile("testdata/clientlabels.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Labels []struct{ In, Out string } `json:"labels"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Labels) == 0 {
+		t.Fatalf("clientlabels.json: %v", err)
+	}
+	g, key := readGolden(t)
+	now := time.Unix(g.Now, 0)
+	p := g.Payload
+	for _, pair := range doc.Labels {
+		if got := daemon.LeaseLabel(pair.In); got != pair.Out {
+			t.Errorf("LeaseLabel(%q) = %q, want %q", pair.In, got, pair.Out)
+		}
+		p.Label = pair.In
+		got, err := VerifyPrincipal(key, p.Node, SignPrincipal(key, p), now)
+		if err != nil || got.Label != pair.Out {
+			t.Errorf("label %q: %q %v", pair.In, got.Label, err)
+		}
+	}
+}

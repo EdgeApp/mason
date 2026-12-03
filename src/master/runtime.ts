@@ -107,7 +107,14 @@ import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
 import { ClusterMesh, MeshRefusal } from './mesh.js'
-import type { MeshRenamePreview, MeshStatus } from '../shared/api/mesh.js'
+import type {
+  MeshMemberView,
+  MeshRenamePreview,
+  MeshStatus,
+} from '../shared/api/mesh.js'
+import { memoryLogsDb } from '../node/logsDb.js'
+import { LogOutbox } from '../node/logOutbox.js'
+import { LogService } from './logs/ingest.js'
 
 const sshUtils = ssh2.utils
 
@@ -138,6 +145,8 @@ export interface MasterOptions {
   backupTimers?: BackupTimers
   /** Where the master's own messages go; the console by default. */
   log?: (line: string) => void
+  /** The outbox in the master's `logs.sqlite`; one in memory when none is given (tests). */
+  logOutbox?: LogOutbox
   /** Where the master logs its links' closes; `log` by default. */
   linkLog?: (line: string) => void
   /** How mirrors reach a repository; the GitHub connection otherwise. */
@@ -297,6 +306,8 @@ export class Master {
   readonly meshCa: MeshCa
   /** Mesh names' certificates, their renewal, and `GET /api/v2/mesh`. */
   readonly mesh: ClusterMesh
+  /** The audit log: the outbox, the nodes' deliveries, the store and its 30 days. */
+  readonly logs: LogService
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -347,7 +358,7 @@ export class Master {
                 this.workerAuth.methods(),
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
-          options.methods?.(role) ?? {},
+          mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
         ),
       ...(options.heartbeatMs == null
         ? {}
@@ -358,6 +369,15 @@ export class Master {
       log: (line): void =>
         (this.options.linkLog ?? this.options.log ?? console.log)(line),
     })
+    this.logs = new LogService(
+      options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
+      {
+        registry: this.registry,
+        log: (line): void => (this.options.log ?? console.log)(line),
+        members: (): MeshMemberView[] => this.mesh.status().members,
+        now: this.database.now,
+      },
+    )
     this.projects = new Projects(this.database)
     this.jobs = new Jobs(this.database, this.projects)
     this.buildNumbers = new BuildNumbers(this.database, () =>
@@ -1007,6 +1027,8 @@ export class Master {
     this.mesh.listen()
     this.mesh.start()
     void this.meshCa.ensure()
+    // Records drain into the store, and what is 30 days old goes, now and hourly.
+    this.logs.start()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
     void this.apple.check().catch(() => undefined)
@@ -1255,6 +1277,7 @@ export class Master {
     clearInterval(this.backupTimer)
     this.mesh.stop()
     this.meshCa.stop()
+    await this.logs.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()
