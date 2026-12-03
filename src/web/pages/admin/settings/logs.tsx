@@ -272,6 +272,15 @@ function StoreStatus({ status }: { status: OpenSearchStatus }): JSX.Element {
   )
 }
 
+/** Whether two URLs name the same origin; an unreadable one names none. */
+function sameOrigin(a: string, b: string | undefined): boolean {
+  try {
+    return b != null && new URL(a.trim()).origin === new URL(b).origin
+  } catch {
+    return false
+  }
+}
+
 /** An administrator's connection form: test it, connect, or save the retention. */
 function ConnectionForm({
   setting,
@@ -309,6 +318,11 @@ function ConnectionForm({
     if (!isHttps(url)) found.url = 'Enter the cluster’s https address.'
     if (username.trim() === '') found.username = 'Enter the username.'
     if (password === '' && !stored) found.password = 'Enter the password.'
+    // The master keeps its stored password only for its URL and username.
+    else if (password === '' && !sameOrigin(url, setting.url))
+      found.password = 'Enter the password for the new URL.'
+    else if (password === '' && username.trim() !== setting.username)
+      found.password = 'Enter the password for the new username.'
     const retention = retentionDays(days)
     if (retention == null)
       found.days = `Enter whole days from ${RETENTION_MIN} to ${RETENTION_MAX}.`

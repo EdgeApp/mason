@@ -527,6 +527,17 @@ describe('Settings → Logs', () => {
       retentionDays: 30,
       caCertificate: '',
     })
+    // The stored password is not sent toward another URL or username.
+    type(form2, 'URL', 'https://elsewhere.example.com:9200')
+    fireEvent.click(within(form2).getByRole('button', { name: 'Save' }))
+    await within(form2).findByText('Enter the password for the new URL.')
+    type(form2, 'URL', 'https://logs.example.com:9200')
+    type(form2, 'Username', 'someone-else')
+    fireEvent.click(
+      within(form2).getByRole('button', { name: 'Test connection' }),
+    )
+    await within(form2).findByText('Enter the password for the new username.')
+    assert.equal(again.bodies.length, 1)
   })
 
   it('after Connect it reads the status every 2 s for a while, and the form takes what is then stored', async () => {
@@ -544,6 +555,8 @@ describe('Settings → Logs', () => {
         0,
       )
       type(form, 'URL', 'https://127.0.0.1:19690')
+      // A new URL takes its password: the stored one stays with its URL.
+      type(form, 'Password', 'pw')
       type(form, 'Retention days', '45')
       // The master has switched: the status and the setting say so.
       app.node.set(LOGS_STATUS, connected)
