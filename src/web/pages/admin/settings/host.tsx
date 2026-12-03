@@ -3,7 +3,7 @@
 // decides where invitation links open, so only an administrator changes it
 // (signIn.change); managers read it as a sentence. How long it serves
 // without the master is the Cluster card's. The budget caps what cloud
-// pools spend in a month.
+// pools, test machines and test storage spend together in a month.
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
@@ -211,7 +211,7 @@ function BudgetForm({
           value={text}
           onChange={setText}
           error={error}
-          help="Cloud pools stop making machines when this month’s spend would pass it."
+          help="One budget for cloud pools, test machines and test storage: once this month’s spend reaches it, pools stop making machines and test machine and test Space creates are refused."
           inputMode="decimal"
           autoComplete="off"
           mono
