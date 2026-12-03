@@ -5,6 +5,7 @@ import {
   randomBytes,
   type KeyObject,
 } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
@@ -215,7 +216,29 @@ describe('a worker’s own listener', function () {
       keys.set(name, { token: made.token, id: made.id })
     }
     worker = await c.startWorker({ name: 'w1' })
-    await c.until(() => worker.engine?.status().state === 'running')
+    // Running under its mesh name: an engine that started before the
+    // node's mesh update is restarted under that name. The supervisor
+    // takes the new name at once and still reads running until the old
+    // engine exits, so the running process itself must carry the name.
+    await c.until(
+      () => {
+        const name = worker.mesh.saved()?.name
+        const status = worker.engine?.status()
+        if (name == null || status?.state !== 'running' || status.pid == null)
+          return false
+        let args: string
+        try {
+          args = execFileSync('ps', ['-o', 'args=', '-p', String(status.pid)], {
+            encoding: 'utf8',
+          })
+        } catch {
+          return false
+        }
+        return args.split(/\s+/).join(' ').includes(` --name ${name} `)
+      },
+      30_000,
+      'the engine under its mesh name',
+    )
     // The version comes from a separate `mason-engine --version`.
     await c.until(() => worker.engine?.status().version != null)
     // Its copy of the master's keys arrives with its first sync.
