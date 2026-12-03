@@ -1,0 +1,1372 @@
+import express, { Router } from 'express'
+import { LinkError, type Link } from '../link/link.js'
+import {
+  asArray,
+  asMaybe,
+  asObject,
+  asOptional,
+  asValue,
+  asEither,
+  asNull,
+} from 'cleaners'
+import {
+  asDiscoveredDevice,
+  COMPUTER_DEVICE,
+  type DeviceShaping,
+  type DiscoveredDevice,
+  type NodeDevice,
+  type NodeDeviceInput,
+  type NodeDevicesApplied,
+  type NodeDevicesView,
+  type PushedDevice,
+  type PushedSecrets,
+  type SeedDevice,
+  type ShapingCall,
+  type TestDevicesConfig,
+  type TestDevicesSeed,
+  type TestDevicesSetting,
+} from '../shared/api/testDevices.js'
+import { version as masonVersion } from '../version.js'
+import {
+  apiErrors,
+  authenticate,
+  Conflict,
+  json,
+  NotFound,
+  actorOf,
+  type Credentials,
+} from './api.js'
+import type { MasterDatabase } from './database.js'
+import { IN_PROCESS, type NodeRegistry } from './nodes.js'
+import { allowRole } from './permissions.js'
+import type { Actor } from './roles.js'
+import type { Settings } from './settings.js'
+import {
+  installAppHost,
+  SECRET_NAME,
+  storedTestSecrets,
+  TEST_DEVICES_DEFAULTS,
+} from './testDevicesSettings.js'
+
+/** The wait before a node's configuration is pushed, so a burst of changes is pushed once. */
+export const PUSH_DEBOUNCE_MS = 200
+/** The wait before a node whose seed could not be read is asked again. */
+export const SEED_RETRY_MS = 10_000
+
+/** The master's own engine, configured in process (P5's `IN_PROCESS` rule). */
+export interface LocalTestDevices {
+  apply(config: TestDevicesConfig): Promise<unknown>
+  seed(): Promise<unknown>
+  endLeases(devices: string[]): Promise<unknown>
+}
+
+/** A request a manager may correct: 400, or 404 / 409 by `status`. */
+export class NodeDevicesRefusal extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 404 | 409 = 400,
+  ) {
+    super(message)
+  }
+}
+
+interface Row {
+  node: string
+  device: string
+  name: string | null
+  description: string
+  capabilities: string | null
+  shaping: string | null
+  lease_max_seconds: number | null
+  unshare_after_lease: number
+  created_at: number
+  updated_at: number
+}
+
+/** `node_engines.settings`. */
+interface EngineSettings {
+  adbPath?: string
+  /** The master asked the node for its first-boot seed. */
+  seedAsked?: boolean
+}
+
+const CONTROL = /[\u0000-\u001f\u007f]/
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+const DIRECTIONS = ['download', 'upload', 'both']
+const VALUE_PLACEHOLDERS = [
+  'mbit',
+  'lossPct',
+  'latencyMs',
+  'jitterMs',
+  'direction',
+  'deviceId',
+]
+const ANY_PLACEHOLDER = /\$\{([^}]*)\}|\{\{secret:([^}]*)\}\}/g
+
+/** A device's local id: 1–128 characters, no `@` and no control character. */
+export function deviceId(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    value === '' ||
+    value.length > 128 ||
+    value.includes('@') ||
+    CONTROL.test(value)
+  )
+    throw new NodeDevicesRefusal(
+      "A device's id is 1–128 characters, without @ or control characters",
+    )
+  return value
+}
+
+/** The secrets a call names, `{{secret:NAME}}`. */
+export function secretsNamed(call: unknown): string[] {
+  const names = new Set<string>()
+  const walk = (value: unknown): void => {
+    if (typeof value === 'string')
+      for (const match of value.matchAll(/\{\{secret:([^}]*)\}\}/g))
+        names.add(match[1]!)
+    else if (Array.isArray(value)) value.forEach(walk)
+    else if (value != null && typeof value === 'object')
+      Object.values(value).forEach(walk)
+  }
+  walk(call)
+  return [...names]
+}
+
+/** A placeholder check, as the engine's `checkPlaceholders`. */
+function checkPlaceholders(text: string, where: string): void {
+  for (const match of text.matchAll(/\$\{([^}]*)\}/g))
+    if (!VALUE_PLACEHOLDERS.includes(match[1]!))
+      throw new NodeDevicesRefusal(
+        `${where}: unknown placeholder \${${match[1]}}; maestro-d fills \${mbit}, \${lossPct}, \${latencyMs}, \${jitterMs}, \${direction} and \${deviceId}`,
+      )
+  const secrets = [...text.matchAll(/\{\{secret:([^}]*)\}\}/g)]
+  for (const match of secrets)
+    if (!SECRET_NAME.test(match[1]!))
+      throw new NodeDevicesRefusal(
+        `${where}: secret name ${JSON.stringify(match[1])} in {{secret:…}} is not A-Z, 0-9 and _ starting with a letter`,
+      )
+  if (text.split('{{secret:').length - 1 !== secrets.length)
+    throw new NodeDevicesRefusal(`${where}: a {{secret: has no closing }}`)
+}
+
+function checkBody(value: unknown, where: string): void {
+  if (typeof value === 'string') checkPlaceholders(value, where)
+  else if (Array.isArray(value)) for (const v of value) checkBody(v, where)
+  else if (value != null && typeof value === 'object')
+    for (const v of Object.values(value)) checkBody(v, where)
+}
+
+/** One shaping call, as the engine's `validateCall` checks it. */
+function shapingCall(raw: unknown, name: string, isSet: boolean): ShapingCall {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
+    throw new NodeDevicesRefusal(`${name} is a call object`)
+  const call = raw as Record<string, unknown>
+  for (const field of Object.keys(call))
+    if (
+      ![
+        'method',
+        'url',
+        'headers',
+        'body',
+        'directionValues',
+        'insecureSkipVerify',
+      ].includes(field)
+    )
+      throw new NodeDevicesRefusal(`${name} has no field ${field.slice(0, 40)}`)
+  const method = call.method
+  if (typeof method !== 'string' || !HTTP_METHODS.includes(method))
+    throw new NodeDevicesRefusal(
+      `${name}: method ${JSON.stringify(method)} is not one of GET, POST, PUT, PATCH, DELETE`,
+    )
+  if (call.body !== undefined && (method === 'GET' || method === 'DELETE'))
+    throw new NodeDevicesRefusal(`${name}: a ${method} call has no body`)
+  if (typeof call.url !== 'string')
+    throw new NodeDevicesRefusal(`${name}: url is a string`)
+  const url = call.url
+  checkPlaceholders(url, `${name}: url`)
+  const rest = url.includes('://') ? url.slice(url.indexOf('://') + 3) : ''
+  const host = rest.split(/[/?#]/)[0] ?? ''
+  if (host.includes('${') || host.includes('{{secret:'))
+    throw new NodeDevicesRefusal(
+      `${name}: placeholders belong in the url's path or query string, not the host`,
+    )
+  let parsed: URL | undefined
+  try {
+    parsed = new URL(url.replace(ANY_PLACEHOLDER, '0'))
+  } catch {
+    parsed = undefined
+  }
+  if (
+    parsed == null ||
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.host === ''
+  )
+    throw new NodeDevicesRefusal(
+      `${name}: url is not an absolute http or https URL`,
+    )
+  const out: ShapingCall = { method, url }
+  if (call.headers != null) {
+    if (typeof call.headers !== 'object' || Array.isArray(call.headers))
+      throw new NodeDevicesRefusal(`${name}: headers map names to values`)
+    const headers: Record<string, string> = {}
+    for (const [header, value] of Object.entries(call.headers)) {
+      if (typeof value !== 'string')
+        throw new NodeDevicesRefusal(`${name}: header ${header} is a string`)
+      checkPlaceholders(value, `${name}: header ${header}`)
+      headers[header] = value
+    }
+    out.headers = headers
+  }
+  if (call.body !== undefined) {
+    checkBody(call.body, `${name}: body`)
+    out.body = call.body
+  }
+  if (call.directionValues != null) {
+    if (!isSet)
+      throw new NodeDevicesRefusal(
+        'directionValues belongs on setTrafficShape only',
+      )
+    if (
+      typeof call.directionValues !== 'object' ||
+      Array.isArray(call.directionValues)
+    )
+      throw new NodeDevicesRefusal(
+        `${name}: directionValues maps directions to values`,
+      )
+    const values: Record<string, string> = {}
+    for (const [direction, value] of Object.entries(call.directionValues)) {
+      if (!DIRECTIONS.includes(direction))
+        throw new NodeDevicesRefusal(
+          `${name}: directionValues key ${JSON.stringify(direction)} is not one of download, upload, both`,
+        )
+      if (typeof value !== 'string')
+        throw new NodeDevicesRefusal(
+          `${name}: directionValues.${direction} is a string`,
+        )
+      values[direction] = value
+    }
+    out.directionValues = values
+  }
+  if (call.insecureSkipVerify != null) {
+    if (typeof call.insecureSkipVerify !== 'boolean')
+      throw new NodeDevicesRefusal(
+        `${name}: insecureSkipVerify is true or false`,
+      )
+    if (call.insecureSkipVerify) out.insecureSkipVerify = true
+  }
+  return out
+}
+
+/**
+ * A device's traffic shaping: both calls, each as the engine's rules check
+ * it, and every `{{secret:NAME}}` naming a secret `known` holds.
+ */
+export function deviceShaping(
+  raw: unknown,
+  known: (name: string) => boolean,
+): DeviceShaping {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
+    throw new NodeDevicesRefusal(
+      'shaping is {setTrafficShape, resetTrafficShape}',
+    )
+  const value = raw as Record<string, unknown>
+  for (const field of Object.keys(value))
+    if (field !== 'setTrafficShape' && field !== 'resetTrafficShape')
+      throw new NodeDevicesRefusal(`shaping has no field ${field.slice(0, 40)}`)
+  if (value.setTrafficShape == null)
+    throw new NodeDevicesRefusal(
+      'shaping has resetTrafficShape but no setTrafficShape',
+    )
+  if (value.resetTrafficShape == null)
+    throw new NodeDevicesRefusal(
+      'shaping has setTrafficShape but no resetTrafficShape',
+    )
+  const shaping: DeviceShaping = {
+    setTrafficShape: shapingCall(
+      value.setTrafficShape,
+      'setTrafficShape',
+      true,
+    ),
+    resetTrafficShape: shapingCall(
+      value.resetTrafficShape,
+      'resetTrafficShape',
+      false,
+    ),
+  }
+  for (const name of secretsNamed(shaping))
+    if (!known(name))
+      throw new NodeDevicesRefusal(
+        `Secret ${name} is not in Test secrets; add it there first`,
+      )
+  return shaping
+}
+
+/** A query string part decoded, or as it stands when it does not decode. */
+function decodeLoosely(text: string): string {
+  try {
+    return decodeURIComponent(text.replace(/\+/g, ' '))
+  } catch {
+    return text
+  }
+}
+
+const CREDENTIAL_NAME =
+  /authorization|cookie|token|secret|password|passwd|api[-_]?key|^key$/i
+
+/**
+ * Whether a shaping call carries a credential as written (a seeded call
+ * from a maestro-d configuration): a credential-like header or query
+ * parameter whose value is more than placeholders.
+ */
+export function literalCredential(shaping: DeviceShaping | undefined): boolean {
+  if (shaping == null) return false
+  const literal = (value: string): boolean =>
+    value
+      .replace(ANY_PLACEHOLDER, '')
+      .replace(/^(Bearer|Basic|Token)\s*/i, '')
+      .trim() !== ''
+  for (const call of [shaping.setTrafficShape, shaping.resetTrafficShape]) {
+    for (const [header, value] of Object.entries(call.headers ?? {}))
+      if (CREDENTIAL_NAME.test(header) && literal(value)) return true
+    // The query as written, placeholders kept; a part that does not
+    // decode (a literal `%`) is read as it stands.
+    const query = call.url.split('#')[0]!.split('?').slice(1).join('?')
+    for (const part of query === '' ? [] : query.split('&')) {
+      const at = part.indexOf('=')
+      const name = decodeLoosely(at < 0 ? part : part.slice(0, at))
+      const value = at < 0 ? '' : decodeLoosely(part.slice(at + 1))
+      if (CREDENTIAL_NAME.test(name) && literal(value)) return true
+    }
+  }
+  return false
+}
+
+const asSeedAnswer = asObject({
+  seed: asEither(
+    asNull,
+    asObject({
+      source: asValue('maestro-d', 'mason', 'none'),
+      shareLocal: asOptional((v: unknown) => v === true, false),
+      devices: asOptional(
+        asArray((v: unknown) => v as SeedDevice),
+        [],
+      ),
+      installAppHosts: asOptional(
+        asArray((v: unknown) => String(v)),
+        [],
+      ),
+      skipped: asOptional(
+        asArray((v: unknown) => String(v)),
+        [],
+      ),
+    }),
+  ),
+  devices: asOptional(asArray((v: unknown) => v as SeedDevice)),
+})
+
+/** A link's answer as the applied state. */
+const asAppliedAnswer = asObject({
+  revision: (v: unknown): number => Number(v),
+  appliedAt: (v: unknown): number => Number(v),
+  /** What the node left alone, such as a `computer.json` changed locally. */
+  warning: asOptional((v: unknown): string => String(v)),
+})
+
+/**
+ * Every node's device configuration on the master: the `node_devices` and
+ * `node_engines` rows, the API that edits them, each node's last discovery
+ * report, the push of a node's whole configuration over its link (at
+ * connect and within the debounce of every change) and its applied state,
+ * and the first-boot seed a node shared through its maestro-d hub. The
+ * master's own engine is configured under the master's fingerprint, in
+ * process.
+ */
+export class NodeDevices {
+  private local: LocalTestDevices | undefined
+  private readonly revisions = new Map<string, number>()
+  private readonly applied = new Map<string, NodeDevicesApplied>()
+  private readonly notices = new Map<string, string>()
+  private readonly timers = new Map<string, NodeJS.Timeout>()
+  private readonly retries = new Map<string, NodeJS.Timeout>()
+  private readonly inFlight = new Map<string, Promise<void>>()
+  private readonly reports = new Map<string, DiscoveredDevice[]>()
+  /** Nodes whose seed was settled on their current link: pushes may go. */
+  private readonly ready = new Set<string>()
+  private listening = false
+  private stopped = false
+  constructor(
+    private readonly options: {
+      master: MasterDatabase
+      registry: NodeRegistry
+      settings: Settings
+      /** The master's own fingerprint, which configures its own engine. */
+      fingerprint: string
+      /** The master's own name and mesh name, for its view. */
+      own: () => { name: string; meshName?: string }
+      /** WebDriverAgent's team and bundle id for a node (a later milestone). */
+      wda?: (
+        fingerprint: string,
+      ) => { teamId: string; bundleId?: string } | undefined
+      log: (line: string) => void
+    },
+  ) {}
+
+  private get db(): MasterDatabase['db'] {
+    return this.options.master.db
+  }
+  private now(): number {
+    return this.options.master.now()
+  }
+
+  /** Follows the registry: a link up asks the seed and pushes; a removal forgets the node. */
+  listen(): void {
+    if (this.listening) return
+    this.listening = true
+    const registry = this.options.registry
+    registry.on('connected', (fingerprint: string, link: Link) => {
+      void this.linkUp(fingerprint, link)
+    })
+    registry.on('disconnected', (fingerprint: string) => {
+      if (fingerprint !== this.options.fingerprint)
+        this.ready.delete(fingerprint)
+    })
+    registry.on('removed', (fingerprint: string) => {
+      if (fingerprint === this.options.fingerprint) return
+      this.forget(fingerprint)
+    })
+  }
+
+  stop(): void {
+    this.stopped = true
+    for (const timer of [...this.timers.values(), ...this.retries.values()])
+      clearTimeout(timer)
+    this.timers.clear()
+    this.retries.clear()
+  }
+
+  private forget(fingerprint: string): void {
+    clearTimeout(this.timers.get(fingerprint))
+    clearTimeout(this.retries.get(fingerprint))
+    this.timers.delete(fingerprint)
+    this.retries.delete(fingerprint)
+    this.revisions.delete(fingerprint)
+    this.applied.delete(fingerprint)
+    this.notices.delete(fingerprint)
+    this.reports.delete(fingerprint)
+    this.ready.delete(fingerprint)
+  }
+
+  /** The master's own engine: its seed is adopted, then it gets its configuration. */
+  async attachLocal(local: LocalTestDevices): Promise<void> {
+    this.local = local
+    const own = this.options.fingerprint
+    this.ready.delete(own)
+    if (!(await this.adoptSeed(own, async () => await local.seed()))) {
+      this.retry(
+        own,
+        () => this.local === local,
+        async () => {
+          await this.attachLocal(local)
+        },
+      )
+      return
+    }
+    if (this.local !== local) return
+    this.ready.add(own)
+    await this.push(own)
+  }
+
+  /**
+   * A node's link up (after `node.configure`): its seed is asked once, then
+   * its whole configuration is pushed. The in-process co-worker is the
+   * master's own engine, configured in process instead.
+   */
+  async linkUp(fingerprint: string, link: Link): Promise<void> {
+    if (this.stopped || fingerprint === this.options.fingerprint) return
+    const node = this.options.registry.get(fingerprint)
+    if (node == null || node.host === IN_PROCESS) return
+    this.ready.delete(fingerprint)
+    const current = (): boolean =>
+      !this.stopped && this.options.registry.link(fingerprint) === link
+    const settled = await this.adoptSeed(fingerprint, async () => {
+      try {
+        return await link.request('testDevices.seed', {})
+      } catch (error) {
+        if (error instanceof LinkError && error.code === 'not_allowed')
+          return { seed: null }
+        throw error
+      }
+    })
+    if (!current()) return
+    if (!settled) {
+      this.retry(fingerprint, current, async () => {
+        await this.linkUp(fingerprint, link)
+      })
+      return
+    }
+    this.ready.add(fingerprint)
+    await this.push(fingerprint)
+  }
+
+  private retry(
+    fingerprint: string,
+    current: () => boolean,
+    run: () => Promise<void>,
+  ): void {
+    clearTimeout(this.retries.get(fingerprint))
+    const timer = setTimeout(() => {
+      this.retries.delete(fingerprint)
+      if (current()) void run()
+    }, SEED_RETRY_MS)
+    timer.unref()
+    this.retries.set(fingerprint, timer)
+  }
+
+  private rows(fingerprint: string): Row[] {
+    return this.db
+      .prepare('SELECT * FROM node_devices WHERE node=? ORDER BY device')
+      .all(fingerprint) as unknown as Row[]
+  }
+
+  private engineSettings(fingerprint: string): EngineSettings {
+    const row = this.db
+      .prepare('SELECT settings FROM node_engines WHERE node=?')
+      .get(fingerprint) as { settings: string } | undefined
+    if (row == null) return {}
+    try {
+      return JSON.parse(row.settings) as EngineSettings
+    } catch {
+      return {}
+    }
+  }
+
+  private saveEngine(fingerprint: string, settings: EngineSettings): void {
+    this.db
+      .prepare(
+        'INSERT INTO node_engines(node,settings,updated_at) VALUES(?,?,?) ON CONFLICT(node) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at',
+      )
+      .run(fingerprint, JSON.stringify(settings), this.now())
+  }
+
+  /** The `testDevices` area as stored, with its defaults. */
+  private setting(): TestDevicesSetting {
+    return {
+      ...TEST_DEVICES_DEFAULTS,
+      ...(this.options.settings.value('testDevices') as
+        | Partial<TestDevicesSetting>
+        | undefined),
+    }
+  }
+
+  private secrets(): ReturnType<typeof storedTestSecrets> {
+    return storedTestSecrets(this.options.settings.value('testSecrets'))
+  }
+
+  /**
+   * Asks a node for its first-boot seed, once: only while it has no rows
+   * and its `node_engines` row has no `seedAsked`. A seed's devices become
+   * its rows, with one `testDevices.seed` audit row, and its install hosts
+   * join the cluster's. Answers false when the node could not answer, so
+   * nothing is pushed over what it shares.
+   */
+  async adoptSeed(
+    fingerprint: string,
+    ask: () => Promise<unknown>,
+  ): Promise<boolean> {
+    if (this.rows(fingerprint).length > 0) return true
+    if (this.engineSettings(fingerprint).seedAsked === true) return true
+    let answer: ReturnType<typeof asSeedAnswer>
+    try {
+      answer = asSeedAnswer(await ask())
+    } catch (error) {
+      this.options.log(
+        `testDevices: could not read the seed of ${fingerprint}: ${(error as Error)?.message ?? String(error)}`,
+      )
+      return false
+    }
+    const seed = answer.seed as TestDevicesSeed | null
+    const devices = this.seedDevices(answer.devices ?? seed?.devices ?? [])
+    let hostsJoined = false
+    this.options.master.transaction(() => {
+      // Rows a manager added meanwhile win; a seed that shares nothing
+      // changes nothing but the marker.
+      if (
+        this.rows(fingerprint).length > 0 ||
+        seed == null ||
+        (devices.length === 0 && seed.installAppHosts.length === 0)
+      ) {
+        this.saveEngine(fingerprint, {
+          ...this.engineSettings(fingerprint),
+          seedAsked: true,
+        })
+        return
+      }
+      const now = this.now()
+      const insert = this.db.prepare(
+        'INSERT OR IGNORE INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at,updated_at) VALUES(?,?,NULL,?,?,?,?,0,?,?)',
+      )
+      for (const device of devices)
+        insert.run(
+          fingerprint,
+          device.id,
+          device.description ?? '',
+          device.capabilities == null
+            ? null
+            : JSON.stringify(device.capabilities),
+          device.shaping == null ? null : JSON.stringify(device.shaping),
+          device.leaseMaxSeconds ?? null,
+          now,
+          now,
+        )
+      const hosts = seed.installAppHosts.flatMap((host, i) => {
+        try {
+          return [installAppHost(host, i)]
+        } catch {
+          return []
+        }
+      })
+      if (hosts.length > 0) {
+        const setting = this.setting()
+        const union = [...new Set([...setting.installAppHosts, ...hosts])]
+        if (union.length !== setting.installAppHosts.length) {
+          this.db
+            .prepare(
+              'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by',
+            )
+            .run(
+              'testDevices',
+              JSON.stringify({ ...setting, installAppHosts: union }),
+              now,
+              `node:${fingerprint}`,
+            )
+          hostsJoined = true
+        }
+      }
+      this.saveEngine(fingerprint, {
+        ...this.engineSettings(fingerprint),
+        seedAsked: true,
+      })
+      this.options.master.audit(
+        { role: 'admin', label: `node:${fingerprint}` },
+        'testDevices.seed',
+        fingerprint,
+      )
+    })
+    // The cluster's install hosts changed, as the area's `changed` hook
+    // would push them: every other node gets them too (this one is pushed
+    // by its caller once it is ready).
+    if (hostsJoined) this.pushAll()
+    if (seed != null && (devices.length > 0 || seed.skipped.length > 0)) {
+      this.options.log(
+        `testDevices: ${fingerprint} shares ${devices.length} device(s) from its ${seed.source === 'mason' ? 'earlier Mason' : 'maestro-d hub'}${seed.skipped.length === 0 ? '' : `; skipped ${seed.skipped.join(', ')}`}`,
+      )
+    }
+    return true
+  }
+
+  /** A seed's devices as rows may hold them: each field checked, one that fails dropped. */
+  private seedDevices(raw: SeedDevice[]): SeedDevice[] {
+    const out: SeedDevice[] = []
+    for (const entry of raw.slice(0, 500)) {
+      let id: string
+      try {
+        id = deviceId(entry?.id)
+      } catch {
+        continue
+      }
+      const device: SeedDevice = { id }
+      if (typeof entry.description === 'string')
+        device.description = entry.description.slice(0, 500)
+      if (
+        entry.capabilities != null &&
+        typeof entry.capabilities === 'object' &&
+        !Array.isArray(entry.capabilities)
+      )
+        device.capabilities = entry.capabilities
+      if (entry.shaping != null)
+        try {
+          // A seeded call keeps a literal credential as written.
+          device.shaping = deviceShaping(entry.shaping, () => true)
+        } catch (error) {
+          this.options.log(
+            `testDevices: the seeded shaping of ${id} was dropped: ${(error as Error).message}`,
+          )
+        }
+      if (
+        typeof entry.leaseMaxSeconds === 'number' &&
+        Number.isInteger(entry.leaseMaxSeconds) &&
+        entry.leaseMaxSeconds >= 60
+      )
+        device.leaseMaxSeconds = entry.leaseMaxSeconds
+      out.push(device)
+    }
+    return out
+  }
+
+  /** A node's whole configuration as it is pushed, `revision` included. */
+  configFor(fingerprint: string, revision: number): TestDevicesConfig {
+    const rows = this.rows(fingerprint)
+    const setting = this.setting()
+    const leaseMaxSeconds = setting.leaseMaxMinutes * 60
+    const devices: PushedDevice[] = rows.map((row) => ({
+      id: row.device,
+      ...(row.name == null ? {} : { name: row.name }),
+      ...(row.description === '' ? {} : { description: row.description }),
+      ...(row.capabilities == null
+        ? {}
+        : {
+            capabilities: JSON.parse(row.capabilities) as Record<
+              string,
+              unknown
+            >,
+          }),
+      ...(row.shaping == null
+        ? {}
+        : { shaping: JSON.parse(row.shaping) as DeviceShaping }),
+      ...(row.lease_max_seconds == null
+        ? {}
+        : {
+            leaseMaxSeconds: Math.min(row.lease_max_seconds, leaseMaxSeconds),
+          }),
+      offered: row.unshare_after_lease === 0,
+    }))
+    const wda = this.options.wda?.(fingerprint)
+    const engine = this.engineSettings(fingerprint)
+    const stored = this.secrets()
+    const secrets: PushedSecrets = {}
+    const screen = stored.screens[fingerprint]
+    if (screen != null && rows.some((row) => row.device === COMPUTER_DEVICE))
+      secrets.screen = screen
+    const named = new Set(
+      rows.flatMap((row) =>
+        row.shaping == null ? [] : secretsNamed(JSON.parse(row.shaping)),
+      ),
+    )
+    const shaping = Object.fromEntries(
+      [...named]
+        .sort()
+        .filter((name) => stored.shaping[name] != null)
+        .map((name) => [name, stored.shaping[name]!]),
+    )
+    if (Object.keys(shaping).length > 0) secrets.shaping = shaping
+    if (
+      setting.aiChecks &&
+      (stored.ai.jev != null || stored.ai.anthropic != null)
+    )
+      secrets.ai = { ...stored.ai }
+    return {
+      revision,
+      devices,
+      engine: {
+        leaseMaxSeconds,
+        reservationLeadSeconds: setting.reservationLeadHours * 3600,
+        ...(wda == null ? {} : { wda }),
+        installAppHosts: [...setting.installAppHosts],
+        ...(setting.aiMaxBudgetUsdPerCall == null
+          ? {}
+          : { aiMaxBudgetUsdPerCall: setting.aiMaxBudgetUsdPerCall }),
+      },
+      ...(engine.adbPath == null ? {} : { adbPath: engine.adbPath }),
+      ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
+    }
+  }
+
+  /** Pushes a node's configuration within the debounce, once for a burst. */
+  schedulePush(fingerprint: string): void {
+    if (this.stopped || this.timers.has(fingerprint)) return
+    const timer = setTimeout(() => {
+      this.timers.delete(fingerprint)
+      void this.push(fingerprint)
+    }, PUSH_DEBOUNCE_MS)
+    timer.unref()
+    this.timers.set(fingerprint, timer)
+  }
+
+  /** Pushes every node that may be pushed (a cluster-wide setting changed). */
+  pushAll(): void {
+    for (const fingerprint of this.ready) this.schedulePush(fingerprint)
+  }
+
+  /** Pushes now, one push at a time per node; a node that is away waits for its link. */
+  async push(fingerprint: string): Promise<void> {
+    const previous = this.inFlight.get(fingerprint) ?? Promise.resolve()
+    const next = previous.then(async () => {
+      await this.pushNow(fingerprint)
+    })
+    this.inFlight.set(fingerprint, next)
+    try {
+      await next
+    } finally {
+      if (this.inFlight.get(fingerprint) === next)
+        this.inFlight.delete(fingerprint)
+    }
+  }
+
+  private async pushNow(fingerprint: string): Promise<void> {
+    if (this.stopped || !this.ready.has(fingerprint)) return
+    const own = fingerprint === this.options.fingerprint
+    const link = own ? undefined : this.options.registry.link(fingerprint)
+    if (!own && link == null) return
+    if (own && this.local == null) return
+    const revision = (this.revisions.get(fingerprint) ?? 0) + 1
+    this.revisions.set(fingerprint, revision)
+    const body = this.configFor(fingerprint, revision)
+    try {
+      const answer = asAppliedAnswer(
+        own
+          ? await this.local!.apply(body)
+          : await link!.request('testDevices.config', body),
+      )
+      this.notices.delete(fingerprint)
+      this.applied.set(fingerprint, {
+        revision: answer.revision,
+        at: answer.appliedAt,
+        ...(answer.warning == null ? {} : { error: answer.warning }),
+      })
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'not_allowed') {
+        const version = this.options.registry.get(fingerprint)?.version ?? '?'
+        this.notices.set(
+          fingerprint,
+          `This node runs Mason ${version}; its configuration applies after it is upgraded`,
+        )
+        return
+      }
+      if (error instanceof LinkError && error.code === 'closed') return
+      this.applied.set(fingerprint, {
+        revision,
+        at: this.now(),
+        error: (error as Error)?.message ?? String(error),
+      })
+    }
+  }
+
+  /**
+   * A node's discovery report: kept as its last, and a device waiting to
+   * be unshared goes once the report shows it with neither a lease nor a
+   * reservation.
+   */
+  discovered(fingerprint: string, params: unknown): void {
+    const devices = (
+      asMaybe(asObject({ devices: asArray(asUnknownDevice) }))(params)
+        ?.devices ?? []
+    )
+      .filter((device): device is DiscoveredDevice => device != null)
+      .slice(0, 1000)
+    this.reports.set(fingerprint, devices)
+    const waiting = this.rows(fingerprint).filter(
+      (row) => row.unshare_after_lease === 1,
+    )
+    const free = waiting.filter((row) => {
+      const found = devices.find((device) => device.id === row.device)
+      return found != null && !held(found)
+    })
+    if (free.length === 0) return
+    this.options.master.transaction(() => {
+      const remove = this.db.prepare(
+        'DELETE FROM node_devices WHERE node=? AND device=? AND unshare_after_lease=1',
+      )
+      for (const row of free) remove.run(fingerprint, row.device)
+    })
+    this.options.master.edited()
+    this.schedulePush(fingerprint)
+  }
+
+  /** The master's link methods from workers and hosts: their discovery reports. */
+  methods(): {
+    events: Record<string, (params: unknown, link: Link) => void>
+  } {
+    return {
+      events: {
+        'testDevices.discovered': (params, link): void => {
+          const fingerprint = link.peer?.fingerprint
+          if (fingerprint == null) return
+          const node = this.options.registry.get(fingerprint)
+          if (node == null || this.options.registry.link(fingerprint) !== link)
+            return
+          this.discovered(fingerprint, params)
+        },
+      },
+    }
+  }
+
+  /** The number of devices a node shares, for `NodeView.sharedDevices`. */
+  sharedCount(fingerprint: string): number {
+    return (
+      this.db
+        .prepare(
+          'SELECT count(*) AS n FROM node_devices WHERE node=? AND unshare_after_lease=0',
+        )
+        .get(fingerprint) as { n: number }
+    ).n
+  }
+
+  /** The first `<node>/<device>` whose shaping names a secret, if any. */
+  usedBy(name: string): string | undefined {
+    const rows = this.db
+      .prepare(
+        'SELECT node,device,shaping FROM node_devices WHERE shaping IS NOT NULL ORDER BY node,device',
+      )
+      .all() as Array<{ node: string; device: string; shaping: string }>
+    const row = rows.find((entry) =>
+      secretsNamed(JSON.parse(entry.shaping)).includes(name),
+    )
+    return row == null ? undefined : `${row.node}/${row.device}`
+  }
+
+  /** The node a route names: the master's own, or a paired node; 404 otherwise. */
+  private target(fingerprint: string): NodeDevicesView['node'] {
+    if (fingerprint === this.options.fingerprint) {
+      const own = this.options.own()
+      return {
+        fingerprint,
+        name: own.name,
+        ...(own.meshName == null ? {} : { meshName: own.meshName }),
+        role: 'master',
+        connected: this.local != null,
+        version: masonVersion,
+      }
+    }
+    const node = this.options.registry.get(fingerprint)
+    if (node == null || node.host === IN_PROCESS)
+      throw new NodeDevicesRefusal('No node has that fingerprint', 404)
+    return {
+      fingerprint,
+      name: node.name,
+      ...(node.meshName == null ? {} : { meshName: node.meshName }),
+      role: node.role,
+      connected: node.connected,
+      version: node.version,
+    }
+  }
+
+  private deviceView(row: Row): NodeDevice {
+    const shaping =
+      row.shaping == null
+        ? undefined
+        : (JSON.parse(row.shaping) as DeviceShaping)
+    return {
+      id: row.device,
+      ...(row.name == null ? {} : { name: row.name }),
+      description: row.description,
+      ...(row.capabilities == null
+        ? {}
+        : {
+            capabilities: JSON.parse(row.capabilities) as Record<
+              string,
+              unknown
+            >,
+          }),
+      ...(shaping == null ? {} : { shaping }),
+      ...(row.lease_max_seconds == null
+        ? {}
+        : { leaseMaxSeconds: row.lease_max_seconds }),
+      unshareAfterLease: row.unshare_after_lease === 1,
+      ...(literalCredential(shaping) ? { literalCredential: true } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  /** `GET /api/v2/nodes/:fingerprint/devices`. */
+  view(fingerprint: string): NodeDevicesView {
+    const node = this.target(fingerprint)
+    const rows = this.rows(fingerprint)
+    const shared = new Set(
+      rows.filter((row) => row.unshare_after_lease === 0).map((r) => r.device),
+    )
+    const engine = this.engineSettings(fingerprint)
+    const notice = this.notices.get(fingerprint)
+    const applied = this.applied.get(fingerprint) ?? null
+    return {
+      node,
+      shared: rows.map((row) => this.deviceView(row)),
+      discovered: (this.reports.get(fingerprint) ?? []).map((device) => ({
+        ...device,
+        shared: shared.has(device.id),
+      })),
+      engine: engine.adbPath == null ? {} : { adbPath: engine.adbPath },
+      applied,
+      pending:
+        !node.connected ||
+        this.timers.has(fingerprint) ||
+        this.inFlight.has(fingerprint) ||
+        !this.ready.has(fingerprint) ||
+        (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0),
+      ...(notice == null ? {} : { notice }),
+    }
+  }
+
+  /** Each shared device's stored `lease_max_seconds`, by device id. */
+  private storedLeaseMax(fingerprint: string): Map<string, number | null> {
+    return new Map(
+      this.rows(fingerprint).map((row) => [row.device, row.lease_max_seconds]),
+    )
+  }
+
+  /**
+   * One device's fields, each checked; `mac` takes only a name and a
+   * description. A lease maximum above the cluster's is refused unless it
+   * is the one the device's row already holds (seeded, or set before the
+   * cluster's maximum was lowered): the push caps it, and a save of the
+   * whole node keeps it.
+   */
+  private checked(
+    input: unknown,
+    id?: string,
+    stored?: Map<string, number | null>,
+  ): NodeDeviceInput {
+    if (input == null || typeof input !== 'object' || Array.isArray(input))
+      throw new NodeDevicesRefusal('Expected a device object')
+    const value = input as Record<string, unknown>
+    for (const field of Object.keys(value))
+      if (
+        ![
+          'id',
+          'name',
+          'description',
+          'capabilities',
+          'shaping',
+          'leaseMaxSeconds',
+        ].includes(field)
+      )
+        throw new NodeDevicesRefusal(
+          `A device has no field ${field.slice(0, 40)}`,
+        )
+    const device = deviceId(id ?? value.id)
+    if (id != null && value.id != null && value.id !== id)
+      throw new NodeDevicesRefusal("The body's id is not the path's")
+    const out: NodeDeviceInput = { id: device }
+    if (value.name != null) {
+      if (
+        typeof value.name !== 'string' ||
+        value.name.trim() === '' ||
+        value.name.length > 64 ||
+        CONTROL.test(value.name)
+      )
+        throw new NodeDevicesRefusal(
+          "A device's name is 1–64 characters, without control characters",
+        )
+      out.name = value.name
+    }
+    if (value.description != null) {
+      if (
+        typeof value.description !== 'string' ||
+        value.description.length > 500 ||
+        /[\u0000-\u0009\u000b-\u001f\u007f]/.test(value.description)
+      )
+        throw new NodeDevicesRefusal(
+          "A device's description is up to 500 characters, without control characters",
+        )
+      out.description = value.description
+    }
+    const computer = device === COMPUTER_DEVICE
+    if (
+      computer &&
+      (value.capabilities != null ||
+        value.shaping != null ||
+        value.leaseMaxSeconds != null)
+    )
+      throw new NodeDevicesRefusal(
+        "The node's own screen (mac) takes only a name and a description",
+      )
+    if (value.capabilities != null) {
+      if (
+        typeof value.capabilities !== 'object' ||
+        Array.isArray(value.capabilities)
+      )
+        throw new NodeDevicesRefusal(
+          "A device's capabilities are a JSON object",
+        )
+      if (JSON.stringify(value.capabilities).length > 16 * 1024)
+        throw new NodeDevicesRefusal(
+          "A device's capabilities are at most 16 KB of JSON",
+        )
+      out.capabilities = value.capabilities as Record<string, unknown>
+    }
+    if (value.shaping != null) {
+      const known = this.secrets().shaping
+      out.shaping = deviceShaping(value.shaping, (name) => known[name] != null)
+    }
+    if (value.leaseMaxSeconds != null) {
+      const max = this.setting().leaseMaxMinutes * 60
+      const seconds = value.leaseMaxSeconds
+      if (
+        typeof seconds !== 'number' ||
+        !Number.isInteger(seconds) ||
+        seconds < 60 ||
+        (seconds > max && stored?.get(device) !== seconds)
+      )
+        throw new NodeDevicesRefusal(
+          `A device's leaseMaxSeconds is a whole number from 60 to the cluster's maximum, ${max}`,
+        )
+      out.leaseMaxSeconds = seconds
+    }
+    return out
+  }
+
+  private adbPath(value: unknown): string | undefined {
+    if (value == null || value === '') return undefined
+    if (
+      typeof value !== 'string' ||
+      !value.startsWith('/') ||
+      value.length > 1024 ||
+      CONTROL.test(value) ||
+      value.split('/').includes('..')
+    )
+      throw new NodeDevicesRefusal(
+        'adbPath is an absolute path to adb or its directory',
+      )
+    return value
+  }
+
+  /** Whether the node's last report shows a device leased or reserved. */
+  private held(fingerprint: string, device: string): boolean {
+    const found = this.reports
+      .get(fingerprint)
+      ?.find((entry) => entry.id === device)
+    return found != null && held(found)
+  }
+
+  private upsert(fingerprint: string, device: NodeDeviceInput): void {
+    const now = this.now()
+    this.db
+      .prepare(
+        `INSERT INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,0,?,?)
+         ON CONFLICT(node,device) DO UPDATE SET name=excluded.name,description=excluded.description,
+           capabilities=excluded.capabilities,shaping=excluded.shaping,lease_max_seconds=excluded.lease_max_seconds,
+           unshare_after_lease=0,updated_at=excluded.updated_at`,
+      )
+      .run(
+        fingerprint,
+        device.id,
+        device.name ?? null,
+        device.description ?? '',
+        device.capabilities == null
+          ? null
+          : JSON.stringify(device.capabilities),
+        device.shaping == null ? null : JSON.stringify(device.shaping),
+        device.leaseMaxSeconds ?? null,
+        now,
+        now,
+      )
+  }
+
+  /** Unshares a device: its row goes, or waits for its lease to end. */
+  private unshare(
+    fingerprint: string,
+    device: string,
+    endLeases: boolean,
+  ): void {
+    if (!endLeases && this.held(fingerprint, device))
+      this.db
+        .prepare(
+          'UPDATE node_devices SET unshare_after_lease=1,updated_at=? WHERE node=? AND device=?',
+        )
+        .run(this.now(), fingerprint, device)
+    else
+      this.db
+        .prepare('DELETE FROM node_devices WHERE node=? AND device=?')
+        .run(fingerprint, device)
+  }
+
+  /** `PUT /api/v2/nodes/:fingerprint/devices`: replaces the whole configuration. */
+  replace(actor: Actor, fingerprint: string, body: unknown): NodeDevicesView {
+    this.target(fingerprint)
+    if (body == null || typeof body !== 'object' || Array.isArray(body))
+      throw new NodeDevicesRefusal('Expected {devices, engine?}')
+    const value = body as Record<string, unknown>
+    for (const field of Object.keys(value))
+      if (field !== 'devices' && field !== 'engine')
+        throw new NodeDevicesRefusal(
+          `The configuration has no field ${field.slice(0, 40)}`,
+        )
+    if (!Array.isArray(value.devices))
+      throw new NodeDevicesRefusal('devices lists the shared devices')
+    if (value.devices.length > 500)
+      throw new NodeDevicesRefusal('A node shares at most 500 devices')
+    const stored = this.storedLeaseMax(fingerprint)
+    const devices = value.devices.map((entry) =>
+      this.checked(entry, undefined, stored),
+    )
+    const ids = new Set<string>()
+    for (const device of devices) {
+      if (ids.has(device.id))
+        throw new NodeDevicesRefusal(`${device.id} is listed twice`)
+      ids.add(device.id)
+    }
+    let adbPath: string | undefined
+    if (value.engine != null) {
+      if (typeof value.engine !== 'object' || Array.isArray(value.engine))
+        throw new NodeDevicesRefusal('engine is {adbPath?}')
+      for (const field of Object.keys(value.engine))
+        if (field !== 'adbPath')
+          throw new NodeDevicesRefusal(
+            `engine has no field ${field.slice(0, 40)}`,
+          )
+      adbPath = this.adbPath((value.engine as { adbPath?: unknown }).adbPath)
+    }
+    this.options.master.transaction(() => {
+      for (const row of this.rows(fingerprint))
+        if (!ids.has(row.device)) this.unshare(fingerprint, row.device, false)
+      for (const device of devices) this.upsert(fingerprint, device)
+      if (value.engine !== undefined) {
+        const rest = { ...this.engineSettings(fingerprint) }
+        delete rest.adbPath
+        this.saveEngine(fingerprint, {
+          ...rest,
+          ...(adbPath == null ? {} : { adbPath }),
+        })
+      }
+      this.options.master.audit(actor, 'testDevices.config', fingerprint)
+    })
+    this.schedulePush(fingerprint)
+    return this.view(fingerprint)
+  }
+
+  /** `PUT /api/v2/nodes/:fingerprint/devices/:id`: adds or changes one device. */
+  put(
+    actor: Actor,
+    fingerprint: string,
+    id: string,
+    body: unknown,
+  ): NodeDevicesView {
+    this.target(fingerprint)
+    const device = this.checked(
+      body,
+      deviceId(id),
+      this.storedLeaseMax(fingerprint),
+    )
+    this.options.master.transaction(() => {
+      this.upsert(fingerprint, device)
+      this.options.master.audit(
+        actor,
+        'testDevices.config',
+        `${fingerprint}/${device.id}`,
+      )
+    })
+    this.schedulePush(fingerprint)
+    return this.view(fingerprint)
+  }
+
+  /**
+   * `DELETE /api/v2/nodes/:fingerprint/devices/:id[?endLeases=true]`.
+   * Without `endLeases` a leased or reserved device keeps its row,
+   * waiting for the lease to end; with it the node ends the device's
+   * leases first.
+   */
+  async remove(
+    actor: Actor,
+    fingerprint: string,
+    id: string,
+    endLeases: boolean,
+  ): Promise<NodeDevicesView> {
+    const node = this.target(fingerprint)
+    const device = deviceId(id)
+    if (!this.rows(fingerprint).some((row) => row.device === device))
+      throw new NodeDevicesRefusal(`${device} is not shared on this node`, 404)
+    if (endLeases && this.held(fingerprint, device)) {
+      if (!node.connected)
+        throw new NodeDevicesRefusal(
+          `${node.name} is not connected, so its leases cannot be ended now`,
+          409,
+        )
+      const own = fingerprint === this.options.fingerprint
+      const params = { devices: [device] }
+      if (own) await this.local!.endLeases(params.devices)
+      else
+        await this.options.registry
+          .link(fingerprint)!
+          .request('testDevices.endLeases', params)
+    }
+    this.options.master.transaction(() => {
+      this.unshare(fingerprint, device, endLeases)
+      this.options.master.audit(
+        actor,
+        'testDevices.config',
+        `${fingerprint}/${device}`,
+      )
+    })
+    this.schedulePush(fingerprint)
+    return this.view(fingerprint)
+  }
+
+  /** The routes, mounted before `masterApi`: every one needs `testDevices.manage`. */
+  routes(credentials: Credentials): Router {
+    const router = Router()
+    const base = '/api/v2/nodes/:fingerprint/devices'
+    router.use(
+      [base, `${base}/:id`],
+      express.json({ limit: '1mb' }),
+      authenticate(credentials),
+    )
+    const manager = (res: express.Response): Actor => {
+      const actor = actorOf(res)
+      allowRole(actor, 'testDevices.manage')
+      return actor
+    }
+    const refusals = (
+      route: Parameters<typeof json>[0],
+    ): express.RequestHandler =>
+      json(async (req, res) => {
+        try {
+          return await route(req, res)
+        } catch (error) {
+          if (error instanceof NodeDevicesRefusal && error.status === 404)
+            throw new NotFound(error.message)
+          if (error instanceof NodeDevicesRefusal && error.status === 409)
+            throw new Conflict(error.message)
+          throw error
+        }
+      })
+    router.get(
+      base,
+      refusals((req, res) => {
+        manager(res)
+        return this.view(String(req.params.fingerprint))
+      }),
+    )
+    router.put(
+      base,
+      refusals((req, res) =>
+        this.replace(manager(res), String(req.params.fingerprint), req.body),
+      ),
+    )
+    router.put(
+      `${base}/:id`,
+      refusals((req, res) =>
+        this.put(
+          manager(res),
+          String(req.params.fingerprint),
+          String(req.params.id),
+          req.body,
+        ),
+      ),
+    )
+    router.delete(
+      `${base}/:id`,
+      refusals(
+        async (req, res) =>
+          await this.remove(
+            manager(res),
+            String(req.params.fingerprint),
+            String(req.params.id),
+            req.query.endLeases === 'true',
+          ),
+      ),
+    )
+    router.use([base, `${base}/:id`], apiErrors)
+    return router
+  }
+}
+
+/** A device the engine lists with a lease or a reservation that has not started. */
+function held(device: DiscoveredDevice): boolean {
+  return device.lease != null || (device.reservations?.length ?? 0) > 0
+}
+
+/** One reported device, or undefined for an entry that does not read as one. */
+const asUnknownDevice = (raw: unknown): DiscoveredDevice | undefined =>
+  asMaybe(asDiscoveredDevice)(raw)

@@ -36,6 +36,7 @@ import { testDevicesRoutes } from '../node/testDevices.js'
 import { deviceTicketRoutes } from './deviceTickets.js'
 import { logsApi } from './logs/api.js'
 import { openSearchApi } from './logs/openSearchApi.js'
+import { masterPrincipalsApi } from './principals.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -137,6 +138,10 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(openSearchApi(master))
   // The audit log, ahead of masterApi's /api/v2 catch-all.
   app.use(logsApi({ logs: master.logs, authenticate: authenticate(master) }))
+  // Node device configuration and lease holders' names, before masterApi's
+  // catch-all.
+  app.use(master.nodeDevices.routes(master))
+  app.use(masterPrincipalsApi(master, master.database.db))
   app.use(
     masterApi({
       keys: master.keys,

@@ -79,6 +79,9 @@ import {
 } from './systemLog.js'
 import { LocalTail } from './localTail.js'
 import type { QueueGate } from '../master/logs/ingest.js'
+import { TestDevicesNode } from './testDevicesConfig.js'
+import { recordSeed } from './testDevicesSeed.js'
+import type { DiscoveredDevice } from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -262,6 +265,8 @@ export interface RunningNode {
   systemLogTail: SystemLogTail
   /** With an engine: the short local tail kept while logs are shipped. */
   localTail?: LocalTail
+  /** Its side of its device configuration: the master's pushes, discovery, the seed. */
+  testDevices: TestDevicesNode
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -488,6 +493,16 @@ export async function startNode(
     // The short local tail while logs are shipped: the engine's log limit
     // and the service log's trim (set by the master's LogShipping).
     let localTail: LocalTail | undefined
+    // Where its discovery reports go: the master's link, or in process on a master.
+    let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
+      false
+    const testDevicesNode = new TestDevicesNode({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      report: (devices): boolean => reportTo(devices),
+      log,
+    })
+    cleanup.push(() => testDevicesNode.stop())
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const tail = new LocalTail({
@@ -514,6 +529,7 @@ export async function startNode(
             deviceFarmReady?.()
             auditPump?.wake()
             tail.engineReady()
+            testDevicesNode.ready()
           },
         },
         log,
@@ -523,6 +539,17 @@ export async function startNode(
       // Cleanup runs in reverse: the tail stops just before the engine, so
       // nothing reaches it after its SIGTERM.
       cleanup.push(() => tail.stop())
+      // The first boot of this release records what this machine's
+      // maestro-d hub shared, before the engine is spawned; a later start
+      // puts the saved configuration back in place.
+      try {
+        recordSeed(dir, options.engine.env ?? process.env)
+      } catch (error) {
+        log(
+          `testDevices: could not record the first-boot seed: ${(error as Error).message}`,
+        )
+      }
+      testDevicesNode.start()
       supervisor.start()
       // The engine's records go into the outbox; on the master, the store drains it.
       const pump = new AuditPump({
@@ -870,6 +897,7 @@ export async function startNode(
       requests: {
         ...worker?.methods().requests,
         ...meshMember.methods().requests,
+        ...testDevicesNode.methods().requests,
         ...options.nodeMethods?.requests,
         ...logMethods.requests,
       },
@@ -898,6 +926,7 @@ export async function startNode(
                 requests: {
                   ...hostRuntime?.methods().requests,
                   ...meshMember.methods().requests,
+                  ...testDevicesNode.methods().requests,
                   ...options.nodeMethods?.requests,
                   ...logMethods.requests,
                 },
@@ -914,6 +943,7 @@ export async function startNode(
                 },
               },
         onLink: (opened) => {
+          testDevicesNode.linkUp()
           worker?.flushSoon()
           logForwarder?.connected()
           replicaLink?.connected(opened)
@@ -935,6 +965,8 @@ export async function startNode(
           log('Removed by its master; start with --new-key to pair it again.')
           // Its mesh key and state go, and its engine leaves the mesh.
           meshMember.clear()
+          // Its secrets and configuration go, and its engine shares nothing.
+          testDevicesNode.clear()
         },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
@@ -952,6 +984,12 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
+      reportTo = (devices): boolean => {
+        const current = nodeLinks.current()
+        if (current == null || current.closed) return false
+        current.event('testDevices.discovered', { devices })
+        return true
+      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
@@ -1001,6 +1039,25 @@ export async function startNode(
       master.logs.onShipping((on) => systemLog.setEnabled(on))
       queueGate = master.logShipping.bound
       master.start(options.pollMs)
+      // The master's own engine is configured under its fingerprint, in process.
+      if (engine != null) {
+        reportTo = (devices): boolean => {
+          running.nodeDevices.discovered(identity.fingerprint, { devices })
+          return true
+        }
+        void running.nodeDevices
+          .attachLocal({
+            apply: async (config) => await testDevicesNode.apply(config),
+            seed: async () => await testDevicesNode.seedAnswer(),
+            endLeases: async (devices) =>
+              await testDevicesNode.endLeases(devices),
+          })
+          .catch((error: unknown) =>
+            log(
+              `testDevices: the master's own engine was not configured: ${(error as Error)?.message ?? String(error)}`,
+            ),
+          )
+      }
     }
     if (options.role === 'master' && !configured())
       setupCode = newSetupCode(dir)
@@ -1135,6 +1192,7 @@ export async function startNode(
       systemLog,
       systemLogTail,
       ...(localTail == null ? {} : { localTail }),
+      testDevices: testDevicesNode,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),
