@@ -1117,13 +1117,13 @@ export async function work(ctx: Stage) {
     const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
     const month =
       Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - start
-    const before = await master.pools.spend(now)
+    const before = await master.cloudSpend.total(now)
     // 1000 GiB stored since the month began: 1000 × $0.02 × the month's share so far.
     db.prepare(
       "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,bytes) VALUES('spend-check','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',?,?,?)",
     ).run(start, now + 3_600_000, 1000 * 2 ** 30)
     try {
-      const added = (await master.pools.spend(now)) - before
+      const added = (await master.cloudSpend.total(now)) - before
       const expected = (1000 * 0.02 * (now - start)) / month
       assert(Math.abs(added - expected) < 1e-9, `${added} vs ${expected}`)
     } finally {
@@ -1158,6 +1158,98 @@ export async function work(ctx: Stage) {
         0,
       )
     } finally {
+      await master.settings.set(admin, 'cloud', cloudSetting)
+    }
+  })
+
+  it('U11.11 test storage and test machines draw on one nonzero budget: either one’s spend alone refuses the other’s create, and the budget route counts both', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const owner = { role: 'admin' as const, accountId: 1, label: 'account:1' }
+    const month = (now: number): { start: number; share: number } => {
+      const date = new Date(now)
+      const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+      const end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
+      return { start, share: (now - start) / (end - start) }
+    }
+    const budget = Math.ceil(await master.cloudSpend.total()) + 10
+    const cloudSetting = master.settings.value('cloud') as Json
+    await master.settings.set(admin, 'cloud', {
+      ...cloudSetting,
+      monthlyBudget: budget,
+    })
+    const readBudget = async (): Promise<Json> => {
+      const reply = await c.api(
+        'GET',
+        '/api/v2/cloud/budget',
+        undefined,
+        c.admin,
+      )
+      assert.equal(reply.status, 200, reply.text)
+      return reply.json
+    }
+    const refused = `The monthly cloud budget of $${budget} is spent`
+    try {
+      // Stored bytes worth twice the budget, since the month began.
+      const { start, share } = month(Date.now() + offset)
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,bytes) VALUES('one-budget','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',?,?,?)",
+      ).run(
+        start,
+        Date.now() + offset + 3_600_000,
+        Math.ceil(((2 * budget) / (0.02 * Math.max(share, 1e-3))) * 2 ** 30),
+      )
+      offset += 1000
+      await wait(
+        () => master.pools.budgetRefusal() === refused,
+        10_000,
+        'the pass to see test storage’s spend',
+      )
+      await assert.rejects(
+        master.testMachines.create(owner, { platform: { os: 'ubuntu' } }),
+        { message: refused },
+      )
+      let read = await readBudget()
+      assert(read.spent >= budget, JSON.stringify(read))
+      assert.equal(read.testMachines, 0)
+      db.prepare("DELETE FROM test_storage WHERE name='one-budget'").run()
+      offset += 1000
+      await wait(
+        () => master.pools.budgetRefusal() == null,
+        10_000,
+        'the pass to see the Space gone',
+      )
+      // A test machine alive since the month began, priced at twice the budget.
+      const now = Date.now() + offset
+      const hours = Math.max((now - month(now).start) / 3_600_000, 1e-3)
+      db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,created_at,expires_at,destroyed_at)
+         VALUES('tm-onebudget0','account:1','budget','[]','{}','ubuntu','24.04','x64','fixture',NULL,'fixture','vm',2,4,20,?,'{}','inbound','ssh-ed25519 AAAA','k','destroyed','deleted',?,?,?)`,
+      ).run(
+        (2 * budget) / hours,
+        month(now).start,
+        now + 3_600_000,
+        now + 30 * 86_400_000,
+      )
+      offset += 1000
+      await wait(
+        () => master.pools.budgetRefusal() === refused,
+        10_000,
+        'the pass to see the test machine’s spend',
+      )
+      await assert.rejects(
+        master.testStorage.create(owner, {
+          region: 'sfo3',
+          name: 'one-budget-refused',
+        }),
+        { message: refused },
+      )
+      read = await readBudget()
+      assert(read.testMachines >= budget, JSON.stringify(read))
+      assert(read.spent >= read.testMachines, JSON.stringify(read))
+    } finally {
+      db.prepare("DELETE FROM test_storage WHERE name='one-budget'").run()
+      db.prepare("DELETE FROM test_machines WHERE id='tm-onebudget0'").run()
       await master.settings.set(admin, 'cloud', cloudSetting)
     }
   })

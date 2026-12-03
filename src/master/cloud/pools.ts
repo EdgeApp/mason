@@ -254,11 +254,10 @@ export interface PoolsOptions {
   spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
-  /** Other cloud spend in `[start, end)`, in dollars: test storage's stored bytes. */
-  storageSpend?: (start: number, end: number) => number
   /**
    * Whether any cloud account exists: each pass then works out the month's
-   * spend even with no pool, since test storage spends too.
+   * spend even with no pool and nothing spending, so a spent budget (one of
+   * $0, say) refuses test storage's creates through `budgetRefusal`.
    */
   hasCloudAccount?: () => boolean
   log?: (line: string) => void
@@ -519,10 +518,7 @@ export class Pools {
     await this.ticking
   }
 
-  /**
-   * This month's spend: machine time at each size's price, snapshot
-   * storage, and test storage's stored bytes.
-   */
+  /** This month's spend: machine time at each size's price, plus snapshot storage. */
   async spend(now = this.now()): Promise<number> {
     const rows = await this.spendRows(
       monthStart(now),
@@ -531,10 +527,7 @@ export class Pools {
     return rows.reduce((sum, row) => sum + row.dollars, 0)
   }
 
-  /**
-   * The pools' spend source: the code `spend` totals, one row per machine
-   * and snapshot, and one for test storage's stored bytes.
-   */
+  /** The pools' spend source: the code `spend` totals, one row per machine and snapshot. */
   spendSource(): SpendSource {
     return {
       kind: 'pools',
@@ -600,10 +593,6 @@ export class Pools {
         dollars: share * row.size_gb * SNAPSHOT_GB_MONTH,
       })
     }
-    // Test storage's stored bytes, one row: they draw on the same budget.
-    const storage = this.options.storageSpend?.(start, end) ?? 0
-    if (storage > 0)
-      out.push({ kind: 'testStorage', owner: 'test storage', dollars: storage })
     return out
   }
 
