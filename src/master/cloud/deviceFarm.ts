@@ -14,7 +14,12 @@ import { allow } from '../permissions.js'
 import type { Actor } from '../roles.js'
 import type { CloudAccount } from './accounts.js'
 import type { EngineEvent } from '../../node/engine.js'
-import type { SpendRow, SpendSource } from '../machines/spend.js'
+import {
+  monthEnd,
+  monthStart,
+  type SpendRow,
+  type SpendSource,
+} from '../machines/spend.js'
 
 /**
  * AWS Device Farm on the master: the `cloud.deviceFarm` setting (the `aws`
@@ -153,17 +158,6 @@ export function changeDeviceFarm(
     account: change.account === undefined ? setting.account : change.account,
     limits,
   }
-}
-
-/** The first moment of `now`'s calendar month (UTC). */
-export const monthStart = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
-}
-/** The first moment of the month after `now`'s (UTC). */
-export const monthEnd = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
 }
 
 interface SessionRow {
