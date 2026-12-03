@@ -5,6 +5,7 @@
 // the `<video>` plays `URL.createObjectURL(mediaSource)`, a `blob:` URL,
 // which the shell's Content-Security-Policy allows (`media-src blob:`).
 // Closing the dialog cancels the stream.
+import { asUnknown } from 'cleaners'
 import { useEffect, useRef, useState, type JSX } from 'react'
 import {
   TEST_DEVICES_API,
@@ -291,13 +292,34 @@ export function Viewer({
   })
   useEffect(() => {
     const stop = new AbortController()
+    const headers = { 'X-Maestro-Lease': lease }
+    const base = `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}`
+    /** The stream; a leased device no session has attached yet is attached first. */
+    const open = async (): Promise<Response> => {
+      try {
+        return await client.stream(
+          `${base}/stream?fps=${VIEWER_FPS}&audio=false`,
+          { headers, signal: stop.signal },
+        )
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'DEVICE_NOT_ATTACHED')
+          throw error
+        await client.post(`${base}/attach`, asUnknown, {
+          body: {},
+          headers,
+          signal: stop.signal,
+        })
+        return await client.stream(
+          `${base}/stream?fps=${VIEWER_FPS}&audio=false`,
+          { headers, signal: stop.signal },
+        )
+      }
+    }
     const run = async (): Promise<void> => {
       while (!stop.signal.aborted) {
         try {
-          const response = await client.stream(
-            `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/stream?fps=${VIEWER_FPS}&audio=false`,
-            { headers: { 'X-Maestro-Lease': lease }, signal: stop.signal },
-          )
+          const response = await open()
+          if (stop.signal.aborted) return
           const codecs = response.headers.get('X-Maestro-Codecs') ?? ''
           const mime = `video/mp4; codecs="${codecs}"`
           if (!media.supported(mime)) {

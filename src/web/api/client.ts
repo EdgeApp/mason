@@ -97,6 +97,8 @@ export interface RequestOptions {
   /** Whether a non-`GET` sends the session's CSRF proof; sign-in has none yet. */
   csrf?: boolean
   signal?: AbortSignal
+  /** More headers: the device engine's `X-Maestro-Lease`. */
+  headers?: Record<string, string>
 }
 
 /**
@@ -288,7 +290,10 @@ export class ApiClient {
     options: RequestOptions,
     retry: boolean,
   ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' }
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...options.headers,
+    }
     const proven = method !== 'GET' && options.csrf !== false
     if (proven) {
       this.csrf ??= (

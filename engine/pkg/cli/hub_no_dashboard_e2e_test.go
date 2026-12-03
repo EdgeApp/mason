@@ -12,7 +12,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
-// maestro-d-hub serves no dashboard: --web-port is an unknown flag, start
+// maestro-d-hub serves no dashboard: its port flag is an unknown flag, start
 // and status print no dashboard line, and neither the READY line,
 // daemon.json nor GET /v1/hub carries a web address.
 func TestE2E_HubNoDashboard(t *testing.T) {
@@ -23,6 +23,7 @@ func TestE2E_HubNoDashboard(t *testing.T) {
 	// The removed flag and variable are spelled in two halves so the
 	// removal check's grep does not match this test.
 	flag, envVar := "web"+"-port", "WEB"+"_PORT"
+	webField := "web" + "Addr"
 	r := e.runEnv(h.env, "maestro-d-hub", "start", "--"+flag, "0", "--name", h.name, "--no-mdns", "--listen", "127.0.0.1:0",
 		"--token", "restart-token", "--peer-token", "restart-peer")
 	if r.code != 2 || !strings.Contains(r.stderr, "unknown flag --"+flag) {
@@ -40,7 +41,7 @@ func TestE2E_HubNoDashboard(t *testing.T) {
 	}
 	run := filepath.Join(home, "hub", "run")
 	raw, err := os.ReadFile(filepath.Join(run, "daemon.json"))
-	if err != nil || strings.Contains(string(raw), "webAddr") || !strings.Contains(string(raw), "httpAddr") {
+	if err != nil || strings.Contains(string(raw), webField) || !strings.Contains(string(raw), "httpAddr") {
 		t.Fatalf("daemon.json: %v\n%s", err, raw)
 	}
 	if err := json.Unmarshal(raw, &h.info); err != nil || h.info.HTTPAddr == "" {
@@ -68,7 +69,7 @@ func TestE2E_HubNoDashboard(t *testing.T) {
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK || strings.Contains(string(body), "webAddr") || !strings.Contains(string(body), `"listen"`) {
+	if err != nil || resp.StatusCode != http.StatusOK || strings.Contains(string(body), webField) || !strings.Contains(string(body), `"listen"`) {
 		t.Fatalf("GET /v1/hub: %s %v\n%s", resp.Status, err, body)
 	}
 }

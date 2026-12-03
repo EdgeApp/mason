@@ -584,6 +584,49 @@ describe('Test devices', () => {
       await until(() => aborted, 'the stream closed')
     })
 
+    it('attaches a leased device no session attached, then plays its stream', async () => {
+      const appended: Uint8Array[] = []
+      fakeMedia(appended)
+      let asked = 0
+      let attached: string | null = null
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: () => {
+          asked++
+          if (attached == null)
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'DEVICE_NOT_ATTACHED',
+                  message: 'device m-1 is not attached',
+                },
+              }),
+              { status: 409 },
+            )
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller): void {
+                controller.enqueue(ftyp)
+              },
+            }),
+            { headers: { 'X-Maestro-Codecs': 'avc3.640028' } },
+          )
+        },
+        [`POST ${API}/devices/m-1%40mini/attach`]: (
+          _url: string,
+          init: RequestInit,
+        ) => {
+          attached = new Headers(init.headers).get('X-Maestro-Lease')
+          return new Response('{"ok":true}')
+        },
+      })
+      await table()
+      fireEvent.click(await screen.findByRole('button', { name: 'View m-1' }))
+      await until(() => appended.length > 0, 'the stream after the attach')
+      assert.equal(attached, 'L-m1')
+      assert.equal(asked, 2)
+    })
+
     it('shows the engine’s reason when the device has no screen stream', async () => {
       fakeMedia([])
       open('developer', 'master', {
