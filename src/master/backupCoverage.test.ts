@@ -1401,7 +1401,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22q a restore keeps the certificates, the testMachines, sshCa and cluster settings with sshCertHours', async () => {
+    it('U13.22s a restore keeps the certificates, the testMachines, sshCa and cluster settings with sshCertHours', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
