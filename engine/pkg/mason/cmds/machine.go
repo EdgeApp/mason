@@ -64,7 +64,8 @@ need it). No init script runs unless --init is given.
 list shows your machines (--all: every machine), show one machine, logs its
 init output (--follow until the script ends), destroy ends a machine and
 waits until it is destroyed, and spend sums a month's spend (UTC; this month
-by default) by key or by project.
+by default) by key or by project, then prints one instance-wide line for
+the snapshots stored that month and their storage.
 --address-pair gives the machine one of the master's DNS/IP address pairs
 (mason address), in a region that has a free one; --address-pair-name
 names the pair. The pair's reserved IP is assigned once the machine is up,
@@ -513,7 +514,11 @@ type machineSpendAnswer struct {
 		Hours    float64 `json:"hours"`
 		Dollars  float64 `json:"dollars"`
 	} `json:"rows"`
-	Total float64 `json:"total"`
+	Total     float64 `json:"total"`
+	Snapshots *struct {
+		Count   float64 `json:"count"`
+		Dollars float64 `json:"dollars"`
+	} `json:"snapshots"`
 }
 
 // machineFinal is whether a state is one create stops following a machine
@@ -916,7 +921,13 @@ func machineSpend(env Env, a *args) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month)
+	if _, err := fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month); err != nil {
+		return err
+	}
+	// Snapshot storage is billed to the Mason instance: one line for everyone.
+	if s.Snapshots != nil {
+		_, err = fmt.Fprintf(env.Stdout, "snapshots  %s $%.4f\n", number(s.Snapshots.Count), s.Snapshots.Dollars)
+	}
 	return err
 }
 

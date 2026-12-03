@@ -255,13 +255,25 @@ export interface TestMachineSpendRow {
   dollars: number
 }
 
+/**
+ * The spend answer's instance-wide line: the snapshots of test machines
+ * stored in the month and their storage, billed to the Mason instance as
+ * a whole, the same for every caller.
+ */
+export interface TestMachineSpendSnapshots {
+  count: number
+  dollars: number
+}
+
 /** What the spend route answers. */
 export interface TestMachineSpend {
   /** `YYYY-MM`, UTC. */
   month: string
   by: 'key' | 'project'
   rows: TestMachineSpendRow[]
+  /** The machines' dollars: the rows' sum. */
   total: number
+  snapshots: TestMachineSpendSnapshots
 }
 
 export const asTestMachineState = asValue(
@@ -330,6 +342,7 @@ export const asTestMachineSpend = asObject<TestMachineSpend>({
     }),
   ),
   total: asNumber,
+  snapshots: asObject({ count: asNumber, dollars: asNumber }),
 })
 
 /**

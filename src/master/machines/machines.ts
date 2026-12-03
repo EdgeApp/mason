@@ -194,7 +194,7 @@ const restoreView = (restore: LatestRestore): TestMachineRestore => ({
 })
 
 /** The master's own actors, as its audit rows name them. */
-const masterActor = (label: string): Actor => ({ role: 'admin', label })
+export const masterActor = (label: string): Actor => ({ role: 'admin', label })
 
 /**
  * A request body, checked: what create resolves and stores. `os` and
@@ -1316,7 +1316,7 @@ export class TestMachines extends EventEmitter {
     actor: Actor,
     by: 'key' | 'project',
     month: string | undefined,
-  ): Promise<TestMachineSpend> {
+  ): Promise<Omit<TestMachineSpend, 'snapshots'>> {
     const now = this.now()
     const name = month ?? monthOf(now)
     const match = /^(\d{4})-(\d{2})$/.exec(name)
