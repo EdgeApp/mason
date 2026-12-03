@@ -30,9 +30,13 @@ import {
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
 import { branchKey } from '../catalog/platform.js'
+import { EngineSupervisor } from '../node/engine.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { digest } from '../store.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { DF_KEY_ID, DF_SECRET } from '../test/deviceFarmMaster.js'
+import { FakeDeviceFarm } from '../test/fakeDeviceFarm.js'
+import { fakeEngineBinary } from '../test/fakeEngine.js'
 import { seedSecret } from '../test/secrets.js'
 import { localOperator } from './roles.js'
 
@@ -506,6 +510,8 @@ describe('Every Mason screen at three widths', function () {
   let wrapper: string
   let root: string
   let gate: string
+  let deviceFarm: FakeDeviceFarm | undefined
+  let farmEngine: EngineSupervisor | undefined
   const fixtures: Record<string, string> = {}
   const people: Record<string, number> = {}
   /** One line per capture: screen, width, the page's final address and heading. */
@@ -526,9 +532,20 @@ describe('Every Mason screen at three widths', function () {
     mkdirSync(artifacts, { recursive: true })
     root = mkdtempSync(path.join(realpathSync(parent), 'screens-'))
     gate = path.join(root, 'follow-gate')
+    // Device Farm is a fake: the account's check and the engine's catalog.
+    deviceFarm = new FakeDeviceFarm({
+      accessKeyId: DF_KEY_ID,
+      secretAccessKey: DF_SECRET,
+      projects: ['mason'],
+      trialMinutes: { total: 1000, remaining: 988 },
+    })
+    await deviceFarm.start()
     c = await cluster(path.join(root, 'cluster'), {
       coWorker: true,
       workers: [{ name: 'mac-mini-1', type: 'mac', setup: false }],
+      masterOptions: {
+        cloudAccounts: { endpoints: { aws: deviceFarm.endpoint } },
+      },
     })
     host = await c.startHost('host')
     const master = c.master.master!
@@ -537,6 +554,52 @@ describe('Every Mason screen at three widths', function () {
       workerOrigin: host.web!.url,
     })
     await master.settings.set(localOperator, 'nodeTypes', { mac: {} })
+    // An `aws` account serving Device Farm on a fake engine attached as
+    // serve.ts attaches the master's own, with one closed session this month.
+    await master.cloudAccounts.add(localOperator, {
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      key: DF_SECRET,
+      accessKeyId: DF_KEY_ID,
+    })
+    await master.cloudAccounts.check(localOperator, 'df')
+    await master.changeDeviceFarm(localOperator, {
+      account: 'df',
+      limits: { df: { maxDevices: 3, monthlyBudget: 50 } },
+    })
+    const farmHome = path.join(root, 'devicefarm-engine')
+    mkdirSync(farmHome, { recursive: true })
+    farmEngine = new EngineSupervisor(
+      path.join(root, 'devicefarm-node'),
+      {
+        binary: fakeEngineBinary(path.join(root, 'devicefarm-bin')),
+        home: farmHome,
+        name: 'master-node',
+        onReady: (): void => master.deviceFarm.ready(),
+      },
+      () => undefined,
+    )
+    master.deviceFarm.attach(farmEngine)
+    farmEngine.start()
+    const minute = 60_000
+    master.database.db
+      .prepare(
+        'INSERT INTO device_farm_sessions(ref, account, device, model, platform, holder, started_at, released_at, metered_minutes, total_minutes, estimated, price_per_minute) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)',
+      )
+      .run(
+        'arn:aws:devicefarm:us-west-2:111122223333:session:fixture',
+        'df',
+        'df-1a2b3c4d',
+        'Google Pixel 8',
+        'android',
+        'account:1',
+        Date.now() - 20 * minute,
+        Date.now() - 8 * minute,
+        12,
+        12,
+        0.17,
+      )
     // Two projects: Fixture with two apps, Website with none.
     const repo = c.repo('fixtures/fixture')
     repo.commit(
@@ -820,6 +883,8 @@ describe('Every Mason screen at three widths', function () {
     await fresh?.close()
     await waiting?.close()
     await c?.close()
+    await farmEngine?.stop()
+    await deviceFarm?.close()
   })
 
   /** A screen's path with its fixtures filled in. */
