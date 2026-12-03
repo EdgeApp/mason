@@ -5,6 +5,7 @@ import {
   asObject,
   asOptional,
   asString,
+  asValue,
 } from 'cleaners'
 
 /**
@@ -128,4 +129,152 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       capabilities: asTestMachineCapabilities,
     }),
   ),
+})
+
+/** `/api/v2/test-machines`: create (POST) and list (GET, `?all=1` for every machine). */
+export const TEST_MACHINES_PATH = '/api/v2/test-machines'
+
+/** `GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`. */
+export const TEST_MACHINE_SPEND_PATH = '/api/v2/test-machines/spend'
+
+/** A test machine's state. */
+export type TestMachineState =
+  | 'creating'
+  | 'initializing'
+  | 'ready'
+  | 'init-failed'
+  | 'destroying'
+  | 'destroyed'
+
+/** What `POST /api/v2/test-machines` takes. */
+export interface TestMachineRequest {
+  platform: {
+    os: string
+    /** A version range; `*` when absent. */
+    version?: string
+    /** `x64` when absent. */
+    arch?: string
+    lts?: boolean
+  }
+  minCores?: number
+  minMemoryGb?: number
+  minDiskGb?: number
+  /** 5 to `testMachines.maxTtlMinutes` (10080 when unset). */
+  ttlMinutes: number
+  /** 1–200 characters. */
+  purpose: string
+  /** Up to 10, each 1–60 characters of DigitalOcean's tag rule. */
+  labels?: string[]
+  /** A script starting with `#!`, at most 1 MiB, run as root once the machine answers. */
+  initScript?: string
+  publicIp?: boolean
+  addressPair?: boolean
+  snapshot?: boolean
+}
+
+/** A test machine as every route answers it: never a key, token or script. */
+export interface TestMachine {
+  id: string
+  platform: { os: string; version: string; arch: string }
+  cores: number
+  memoryGb: number
+  diskGb: number
+  region: string
+  /** `digitalocean <account>` or `fixture`. */
+  provider: string
+  capabilities: TestMachineCapabilities
+  state: TestMachineState
+  /** Why it failed or was destroyed: `ttl`, `stuck`, an init failure, … */
+  reason?: string
+  purpose: string
+  labels: string[]
+  /** The caller that made it: `key:<id>`, `account:<id>` or `local operator`. */
+  owner: string
+  createdAt: number
+  readyAt?: number
+  expiresAt: number
+  destroyedAt?: number
+  /** The init script's SHA-256, kept after the script is deleted. */
+  initSha256?: string
+  initExit?: number
+}
+
+/** `GET /api/v2/test-machines/:id/logs?after=<seq>`: the init script's output after a chunk. */
+export interface TestMachineLogs {
+  state: TestMachineState
+  chunks: Array<{ seq: number; at: number; data: string }>
+  /** The script has finished, or will never run: no more chunks come. */
+  done: boolean
+}
+
+/** One row of the spend answer: a key (an owner label) or a project (`none` for none). */
+export interface TestMachineSpendRow {
+  key?: string
+  project?: string
+  machines: number
+  hours: number
+  dollars: number
+}
+
+/** What the spend route answers. */
+export interface TestMachineSpend {
+  /** `YYYY-MM`, UTC. */
+  month: string
+  by: 'key' | 'project'
+  rows: TestMachineSpendRow[]
+  total: number
+}
+
+export const asTestMachineState = asValue(
+  'creating',
+  'initializing',
+  'ready',
+  'init-failed',
+  'destroying',
+  'destroyed',
+)
+
+export const asTestMachine = asObject<TestMachine>({
+  id: asString,
+  platform: asObject({ os: asString, version: asString, arch: asString }),
+  cores: asNumber,
+  memoryGb: asNumber,
+  diskGb: asNumber,
+  region: asString,
+  provider: asString,
+  capabilities: asTestMachineCapabilities,
+  state: asTestMachineState,
+  reason: asOptional(asString),
+  purpose: asString,
+  labels: asArray(asString),
+  owner: asString,
+  createdAt: asNumber,
+  readyAt: asOptional(asNumber),
+  expiresAt: asNumber,
+  destroyedAt: asOptional(asNumber),
+  initSha256: asOptional(asString),
+  initExit: asOptional(asNumber),
+})
+
+export const asTestMachines = asArray(asTestMachine)
+
+export const asTestMachineLogs = asObject<TestMachineLogs>({
+  state: asTestMachineState,
+  chunks: asArray(asObject({ seq: asNumber, at: asNumber, data: asString })),
+  done: asBoolean,
+})
+
+export const asTestMachineSpend = asObject<TestMachineSpend>({
+  month: asString,
+  by: asValue('key', 'project'),
+  rows: asArray(
+    asObject({
+      key: asOptional(asString),
+      project: asOptional(asString),
+      machines: asNumber,
+      hours: asNumber,
+      dollars: asNumber,
+    }),
+  ),
+  total: asNumber,
 })

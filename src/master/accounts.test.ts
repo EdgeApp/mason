@@ -1624,6 +1624,14 @@ describe('Master sign-in, setup, people and permissions', function () {
       // Test machines: a manager reaches the route (the refusing stub
       // answers 502 for the platforms), a developer is refused first.
       'GET /api/v2/test-machines/platforms': 'testMachines.lease',
+      // The rest: a manager's key is 404 (an unknown id), 400 ({} to
+      // create) or 200; a developer's is refused before the id or body.
+      'POST /api/v2/test-machines': 'testMachines.lease',
+      'GET /api/v2/test-machines': 'testMachines.lease',
+      'GET /api/v2/test-machines/spend': 'testMachines.lease',
+      'GET /api/v2/test-machines/:id': 'testMachines.lease',
+      'GET /api/v2/test-machines/:id/logs': 'testMachines.lease',
+      'DELETE /api/v2/test-machines/:id': 'testMachines.lease',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',
       'GET /api/v2/catalog/apps/:id': 'builds.read',

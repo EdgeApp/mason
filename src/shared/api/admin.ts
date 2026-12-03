@@ -59,6 +59,10 @@ export interface CloudBudget {
   monthly: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
+  /** Dollars spent this month across pools and test machines. */
+  spent?: number
+  /** The test machines' share of `spent`. */
+  testMachines?: number
 }
 
 /** What Settings → Apple shows. */
@@ -137,6 +141,8 @@ export const asNodeViews = asArray(asNodeView)
 export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
   notice: asOptional(asString),
+  spent: asOptional(asNumber),
+  testMachines: asOptional(asNumber),
 })
 
 export const asCloudDomains = asArray(asString)

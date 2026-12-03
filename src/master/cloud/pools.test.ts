@@ -20,7 +20,15 @@ import {
   ProviderError,
   type CloudProvider,
 } from './digitalocean.js'
-import { Pools, refusalBackoff, type PoolsOptions } from './pools.js'
+import {
+  Pools,
+  refusalBackoff,
+  type CloudSetting,
+  type PoolsOptions,
+} from './pools.js'
+import { DatabaseSync } from 'node:sqlite'
+import { MasterDatabase } from '../database.js'
+import { CloudSpend } from '../machines/spend.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -62,6 +70,7 @@ describe('Cloud node pools', function () {
   ): Record<string, unknown> => ({
     name: 'linux-cloud',
     type: 'linux-cloud',
+    provider: 'digitalocean' as const,
     account: 'do',
     region: 'nyc3',
     size: 's-1vcpu-1gb',
@@ -1295,5 +1304,178 @@ describe('Pools.providerOf', () => {
     await pools.catalog('a')
     assert.equal(made, 1)
     assert.equal(catalogs, 1)
+  })
+})
+
+describe('Pools and test machines share one budget', () => {
+  const pool = {
+    name: 'linux-cloud',
+    type: 'linux-cloud',
+    provider: 'digitalocean' as const,
+    account: 'do',
+    region: 'nyc3',
+    size: 's-1vcpu-1gb',
+    image: 'ubuntu-24-04-x64',
+    labels: [],
+    maxNodes: 2,
+    slots: 1,
+    ttlMinutes: 10,
+    maxHoursPerNode: 4,
+  }
+  const make = (
+    setting: CloudSetting,
+    machines: number,
+    other: boolean,
+    broken?: { error?: Error },
+  ): { pools: Pools; asked: () => number; master: MasterDatabase } => {
+    const now = Date.UTC(2026, 11, 2)
+    let asked = 0
+    const spend = new CloudSpend({ now: (): number => now })
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const pools = new Pools({
+      master,
+      registry: {},
+      setting: () => setting,
+      // No key: no provider is ever asked.
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+      spend,
+    } as unknown as PoolsOptions)
+    spend.register(pools.spendSource())
+    spend.register({
+      kind: 'testMachines',
+      spends: () => other,
+      rows: async () => {
+        asked++
+        await Promise.resolve()
+        return [{ kind: 'testMachines', owner: 'key:k1', dollars: machines }]
+      },
+    })
+    if (broken != null)
+      spend.register({
+        kind: 'pools',
+        spends: () => true,
+        rows: async () => {
+          if (broken.error != null) throw broken.error
+          return await Promise.resolve([
+            { kind: 'pools', owner: 'pool linux-cloud', dollars: 40 },
+          ])
+        },
+      })
+    return { pools, asked: () => asked, master }
+  }
+
+  it('warns at 80% and refuses at the cap with test machines and no pool', async () => {
+    const warned = make({ monthlyBudget: 100, pools: [] }, 85, true)
+    await warned.pools.tick()
+    assert.equal(
+      warned.pools.notice(),
+      'Cloud spend this month is $85.00 of the $100 budget',
+    )
+    const spent = make({ monthlyBudget: 100, pools: [] }, 100, true)
+    await spent.pools.tick()
+    assert.equal(
+      spent.pools.notice(),
+      'The monthly cloud budget of $100 is spent',
+    )
+    // Nothing spent besides pools, and no pool: nothing is read.
+    const idle = make({ monthlyBudget: 0, pools: [] }, 0, false)
+    await idle.pools.tick()
+    assert.equal(idle.asked(), 0)
+    assert.equal(idle.pools.notice(), undefined)
+    // A snapshot kept this month is the pools' own spend: it is read.
+    idle.master.db
+      .prepare(
+        "INSERT INTO cloud_snapshots(pool,provider_id,size_gb,version,created_at,deleted_at) VALUES('linux-cloud','s-1',1,'1.0.0',?,?)",
+      )
+      .run(Date.UTC(2026, 10, 1), Date.UTC(2026, 11, 1, 1))
+    await idle.pools.tick()
+    assert.equal(idle.asked(), 1)
+  })
+
+  it("drops last month's budget notice when nothing spends this month and there is no pool", async () => {
+    let now = Date.UTC(2026, 10, 30, 23)
+    const spend = new CloudSpend({ now: (): number => now })
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const pools = new Pools({
+      master,
+      registry: {},
+      setting: () => ({ monthlyBudget: 100, pools: [] }),
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+      spend,
+    } as unknown as PoolsOptions)
+    spend.register(pools.spendSource())
+    // Last month's machines were all destroyed before the 1st.
+    const destroyedAt = Date.UTC(2026, 10, 30, 23, 30)
+    const broken: { error?: Error } = {}
+    spend.register({
+      kind: 'testMachines',
+      spends: (start) => destroyedAt > start,
+      rows: async () => {
+        await Promise.resolve()
+        if (broken.error != null) throw broken.error
+        return [{ kind: 'testMachines', owner: 'key:k1', dollars: 100 }]
+      },
+    })
+    await pools.tick()
+    assert.equal(pools.notice(), 'The monthly cloud budget of $100 is spent')
+    now = Date.UTC(2026, 11, 1, 1)
+    await pools.tick()
+    assert.equal(pools.notice(), undefined)
+    // So does last month's failure to read the spend.
+    now = Date.UTC(2026, 10, 30, 23, 45)
+    broken.error = new Error('DigitalOcean is down')
+    await pools.tick()
+    assert.match(pools.notice() ?? '', /cannot be checked/)
+    now = Date.UTC(2026, 11, 1, 1)
+    await pools.tick()
+    assert.equal(pools.notice(), undefined)
+  })
+
+  it('refuses to grow a pool when test machines alone spent the budget', async () => {
+    const { pools } = make({ monthlyBudget: 50, pools: [pool] }, 50, true)
+    await pools.tick()
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: 'The monthly cloud budget of $50 is spent',
+      serving: false,
+    })
+    assert.equal(await pools.spend(), 0)
+  })
+
+  it('refuses to grow a pool while a spend source cannot be read, and grows again once it can', async () => {
+    // Read, the pools' $40 and the machines' $20 are past the $50 budget.
+    const broken: { error?: Error } = {
+      error: new Error('DigitalOcean has no size s-retired'),
+    }
+    const { pools } = make(
+      { monthlyBudget: 50, pools: [pool] },
+      20,
+      true,
+      broken,
+    )
+    await pools.tick()
+    const closed =
+      'The monthly cloud budget cannot be checked: The cloud spend of pools (DigitalOcean has no size s-retired) could not be read'
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: closed,
+      serving: false,
+    })
+    assert.equal(pools.notice(), closed)
+    delete broken.error
+    await pools.tick()
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: 'The monthly cloud budget of $50 is spent',
+      serving: false,
+    })
+    // Under budget once read, it no longer refuses for the budget.
+    const read = make({ monthlyBudget: 100, pools: [pool] }, 20, true, {})
+    await read.pools.tick()
+    assert.doesNotMatch(
+      read.pools.demand('linux-cloud')?.reason ?? '',
+      /budget/,
+    )
   })
 })
