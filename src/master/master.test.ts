@@ -1256,6 +1256,108 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('brings a Snapshots-lane database at 39 and a Mesh-lane database at 38 up to 42 with every table, keeping their rows', () => {
+    const tableNames = (db: DatabaseSync): string[] =>
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('test_storage','test_machines','test_machine_output','ssh_certificates','address_assignments','mesh_ca','mesh_certificates','test_snapshots','test_restores') ORDER BY name",
+          )
+          .all() as Json[]
+      ).map((row) => row.name as string)
+    const every = [
+      'address_assignments',
+      'mesh_ca',
+      'mesh_certificates',
+      'ssh_certificates',
+      'test_machine_output',
+      'test_machines',
+      'test_restores',
+      'test_snapshots',
+      'test_storage',
+    ]
+    const schemaOf = (db: DatabaseSync): string =>
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value as string
+    const meshColumns = (db: DatabaseSync): string[] =>
+      (db.prepare('PRAGMA table_info(nodes)').all() as Json[])
+        .map((column) => column.name as string)
+        .filter((name) => name.startsWith('mesh_'))
+        .sort()
+
+    // A Snapshots-lane build's 39: test machines with from_snapshot,
+    // snapshots and restores; no test storage, address pairs or mesh.
+    const snapshotsFile = path.join(root, 'lane-snapshots-39.sqlite')
+    const snapshotsMade = new MasterDatabase(new DatabaseSync(snapshotsFile))
+    snapshotsMade.db.exec(`
+      DROP TABLE test_storage; DROP TABLE address_assignments;
+      DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
+      ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
+      INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,from_snapshot)
+        VALUES('tm-ssssssssss','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','ready',1,2,'ts-ssssssssss');
+      INSERT INTO test_snapshots(id,name,machine,creator,creator_account,provider,account,provider_id,provider_name,action_id,os,version,arch,size,region,regions,size_gb,min_disk_gb,mode,prior_state,state,ttl_hours,created_at,completed_at,expires_at)
+        VALUES('ts-ssssssssss','lane-one','tm-ssssssssss','key:k1',NULL,'digitalocean','do-test','1234','mason-tm-m0-ts-ssssssssss','2701','ubuntu','24.04','x64','s-1vcpu-1gb','nyc3','["nyc3"]',2.5,25,'stop','ready','available',48,1,2,3);
+      UPDATE meta SET value='39' WHERE key='master_schema';`)
+    snapshotsMade.db.close()
+    const snapshots = new DatabaseSync(snapshotsFile)
+    new MasterDatabase(snapshots)
+    assert.equal(schemaOf(snapshots), String(MASTER_SCHEMA))
+    assert.deepEqual(tableNames(snapshots), every)
+    assert.deepEqual(meshColumns(snapshots), ['mesh_name', 'mesh_port'])
+    assert.equal(
+      (
+        snapshots
+          .prepare(
+            "SELECT from_snapshot FROM test_machines WHERE id='tm-ssssssssss'",
+          )
+          .get() as Json
+      ).from_snapshot,
+      'ts-ssssssssss',
+    )
+    assert.equal(
+      (
+        snapshots
+          .prepare("SELECT state FROM test_snapshots WHERE id='ts-ssssssssss'")
+          .get() as Json
+      ).state,
+      'available',
+    )
+    snapshots.close()
+
+    // A Mesh-lane build's 38: the mesh tables and columns, and none of
+    // Storage's, Machines', Pairs' or Snapshots' tables.
+    const meshFile = path.join(root, 'lane-mesh-38.sqlite')
+    const meshMade = new MasterDatabase(new DatabaseSync(meshFile))
+    meshMade.db.exec(`
+      DROP TABLE test_restores; DROP TABLE test_snapshots;
+      DROP TABLE test_machine_output; DROP TABLE test_machines;
+      DROP TABLE ssh_certificates; DROP TABLE address_assignments;
+      DROP TABLE test_storage;
+      INSERT INTO mesh_ca(id,master_name,certificate,private_key,created_at) VALUES(1,'m','c','k',1);
+      UPDATE meta SET value='38' WHERE key='master_schema';`)
+    meshMade.db.close()
+    const mesh = new DatabaseSync(meshFile)
+    new MasterDatabase(mesh)
+    assert.equal(schemaOf(mesh), String(MASTER_SCHEMA))
+    assert.deepEqual(tableNames(mesh), every)
+    assert.deepEqual(meshColumns(mesh), ['mesh_name', 'mesh_port'])
+    assert.equal(
+      (mesh.prepare('SELECT master_name FROM mesh_ca').get() as Json)
+        .master_name,
+      'm',
+    )
+    // 39 made test_machines in its old shape; 42 rebuilt it.
+    assert(
+      (mesh.prepare('PRAGMA table_info(test_machines)').all() as Json[]).some(
+        (column) => column.name === 'from_snapshot',
+      ),
+    )
+    mesh.close()
+  })
+
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {
     const v1 = `mason_v1_${'a'.repeat(32)}.${'B'.repeat(43)}`
     assert.deepEqual(tokenLookup(v1), {
