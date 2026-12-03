@@ -124,7 +124,11 @@ import {
   type StorageSetting,
 } from './hostSettings.js'
 import { StorageLocations } from './storageLocations.js'
-import { TestStorage, testStorageArea } from './testStorage.js'
+import {
+  TestStorage,
+  testStorageArea,
+  TestStorageUnavailable,
+} from './testStorage.js'
 import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
@@ -887,7 +891,6 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
-      hasCloudAccount: (): boolean => this.cloudAccounts.all().length > 0,
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -1063,7 +1066,23 @@ export class Master {
       provider: (account): CloudProvider | undefined =>
         this.cloudHosts.provider(account),
       spaces: this.spacesOptions,
-      budgetRefusal: (): string | undefined => this.pools.budgetRefusal(),
+      // The one budget, read live as a test-machine create reads it.
+      budgetRefusal: async (): Promise<string | undefined> => {
+        const budget =
+          (this.settings.value('cloud') as CloudSetting | undefined)
+            ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
+        let spent: number
+        try {
+          spent = await this.cloudSpend.total()
+        } catch (error) {
+          throw new TestStorageUnavailable(
+            `The monthly cloud budget cannot be checked: ${(error as Error).message}`,
+          )
+        }
+        return spent >= budget
+          ? `The monthly cloud budget of $${budget} is spent`
+          : undefined
+      },
       ...(options.testStorage?.tickMs == null
         ? {}
         : { tickMs: options.testStorage.tickMs }),
