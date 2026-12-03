@@ -12,8 +12,6 @@ import { fakeNode, until, type Reply } from '../../test/render.js'
 import { WorkerApp } from './WorkerApp.js'
 import { GRACE_OVER, workerPageTiming } from './WorkerHome.js'
 
-const NOW = Date.now()
-
 const workerNode = (fields: Partial<WorkerNodeInfo> = {}): WorkerNodeInfo => ({
   role: 'worker',
   version: '0.9.0',
@@ -27,7 +25,8 @@ const master = (fields: Partial<WorkerMaster> = {}): WorkerMaster => ({
   name: 'master.example',
   address: 'https://master.example:19501',
   connected: true,
-  lastSeen: NOW - 30_000,
+  // Read at each call: a long run imports this file well before the case runs.
+  lastSeen: Date.now() - 30_000,
   state: 'ok',
   ...fields,
 })
@@ -49,9 +48,9 @@ const run = (n: number, fields: Partial<WorkerRun> = {}): WorkerRun => ({
   branch: 'master',
   runId: `run${n}`,
   stage: 'page',
-  started: NOW - 120_000,
+  started: Date.now() - 120_000,
   result: 'succeeded',
-  finished: NOW - 60_000,
+  finished: Date.now() - 60_000,
   ...fields,
 })
 
