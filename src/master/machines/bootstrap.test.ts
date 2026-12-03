@@ -107,6 +107,12 @@ describe('The bootstrap script', () => {
       /ExecStart=\/usr\/bin\/env mason machine-agent --config \/etc\/mason\/reach.json/,
     )
     assert(script.includes('systemctl enable mason-machine-agent'))
+    // The agent starts last, once sshd holds the pinned host key and the master's key.
+    const lines = script.trimEnd().split('\n')
+    assert.deepEqual(lines.slice(-2), [
+      'systemctl restart ssh 2>/dev/null || systemctl restart sshd',
+      'systemctl restart mason-machine-agent',
+    ])
     assert.equal(spawnSync('bash', ['-n'], { input: script }).status, 0)
   })
 
