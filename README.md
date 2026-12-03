@@ -113,6 +113,18 @@ give each masond node on this computer its own --mesh-port`. A service
 installed by a release without the mesh carries no `--mesh-port`: install the
 second node's service again with one.
 
+Nodes need no device configuration of their own. Which test devices a node
+shares, their names and limits, and the cluster's engine settings live on
+the master (`PUT /api/v2/nodes/<fingerprint>/devices`, see
+[docs/api.md](docs/api.md#node-device-configuration)), which pushes each node
+its configuration; a node shares nothing until a manager adds a device. An
+upgraded node keeps the devices its maestro-d hub shared: its first start of
+this release reads the hub's `--share-device`, `--share-tv`, per-device
+`--lease-max` and `config.json` devices (a node of an earlier Mason 2.0,
+which shared every local device, keeps sharing them), and the master takes
+them as that node's configuration. Others stay unshared until a manager
+adds them.
+
 A host on a public server can leave TLS to a terminator on the same machine,
 such as Caddy with `builds.example.test { reverse_proxy 127.0.0.1:9200 }`:
 its web port then serves plain HTTP on loopback, while the link stays on Mason's
