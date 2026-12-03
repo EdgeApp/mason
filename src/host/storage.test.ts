@@ -16,7 +16,6 @@ import type { Readable } from 'node:stream'
 import { after, before, describe, it } from 'mocha'
 import { signV4 } from '../shared/aws/sigv4.js'
 import { FakeS3 } from '../test/fakeS3.js'
-import { signV4 } from '../shared/aws/sigv4.js'
 import {
   DiskStorage,
   S3Storage,
