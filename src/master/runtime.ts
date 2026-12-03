@@ -81,6 +81,9 @@ import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { CloudSpend } from './machines/spend.js'
 import { OnwardConnections } from './relay/onward.js'
+import { auditRecords, type RelayRecords } from './relay/records.js'
+import { SshRelay } from './relay/relay.js'
+import { SshCa, sshCaArea } from './relay/sshCa.js'
 import {
   testMachinesArea,
   type TestMachinesSetting,
@@ -212,6 +215,8 @@ export interface MasterOptions {
       'retryMs' | 'stuckMs' | 'initTimeoutMs' | 'sleep'
     >
     reaperMs?: number
+    /** Where the SSH relay records certificates and sessions; the audit log by default. */
+    relayRecords?: RelayRecords
   }
   /** How the master checks cloud accounts: a fake provider API in tests. */
   cloudAccounts?: Pick<
@@ -309,6 +314,10 @@ export class Master {
   readonly reaper: Reaper
   /** The master's onward SSH connections to test machines. */
   readonly onward: OnwardConnections
+  /** The SSH user CA and the relay's host key. */
+  readonly sshCa: SshCa
+  /** The SSH relay every client reaches a test machine through. */
+  readonly relay: SshRelay
   /** The fixture provider, on a `--test-endpoints` master given `MASON_TEST_MACHINES`. */
   private readonly fixtureProvider: MachineProvider | undefined
   readonly cloudAccounts: CloudAccounts
@@ -708,6 +717,12 @@ export class Master {
     })
     this.secrets = new Secrets(this.database, this.backups)
     this.settings.register('backup', this.backups.area())
+    this.settings.register('sshCa', sshCaArea)
+    this.sshCa = new SshCa({
+      database: this.database,
+      settings: this.settings,
+      backups: this.backups,
+    })
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),
@@ -877,6 +892,18 @@ export class Master {
       ...options.testMachines?.timings,
     })
     this.cloudSpend.register(this.testMachines.spendSource())
+    this.relay = new SshRelay({
+      database: this.database,
+      keys: this.keys,
+      machines: this.testMachines,
+      ca: this.sshCa,
+      records:
+        options.testMachines?.relayRecords ??
+        auditRecords(this.database, (line): void =>
+          (this.options.log ?? console.log)(line),
+        ),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.reaper = new Reaper({
       now: (): number => this.database.now(),
       tickMs:
@@ -1306,6 +1333,7 @@ export class Master {
     this.workerAuth.stop()
     clearInterval(this.expiry)
     await this.reaper.stop()
+    this.relay.stop()
     await this.testMachines.stop()
     await this.pools.stop()
     await this.cloudHosts.stop()
@@ -1365,11 +1393,13 @@ export class Master {
     const apple = this.apple.status()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
+    const ca = this.sshCa.notice()
     return [
       ...(backup == null ? [] : [backup]),
       ...this.appleSigning.notices(),
       ...(apple.notice == null ? [] : [apple.notice]),
       ...(cloud == null ? [] : [cloud]),
+      ...(ca == null ? [] : [ca]),
     ]
   }
 

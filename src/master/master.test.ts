@@ -894,12 +894,13 @@ describe('Master database, setup and import', function () {
     database.db.close()
   })
 
-  it('migration 38 adds the test-machine tables', () => {
+  it('migration 38 adds the test-machine tables and the SSH certificates', () => {
     const file = path.join(root, 'migration-38.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db.exec(`
       DROP TABLE test_machine_output;
       DROP TABLE test_machines;
+      DROP TABLE ssh_certificates;
       UPDATE meta SET value='37' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
@@ -907,11 +908,15 @@ describe('Master database, setup and import', function () {
     const tables = (
       db
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'test_machine%' ORDER BY name",
+          "SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'test_machine%' OR name='ssh_certificates') ORDER BY name",
         )
         .all() as Json[]
     ).map((row) => row.name)
-    assert.deepEqual(tables, ['test_machine_output', 'test_machines'])
+    assert.deepEqual(tables, [
+      'ssh_certificates',
+      'test_machine_output',
+      'test_machines',
+    ])
     assert.equal(
       (
         db
