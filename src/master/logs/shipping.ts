@@ -33,6 +33,7 @@ import {
   OpenSearchSystemSource,
   type OpenSearchStoreOptions,
 } from './openSearch/openSearchStore.js'
+import { Provisioner, type ProvisionerOptions } from './openSearch/provision.js'
 import { QueueBound } from './queueBound.js'
 import type { OutboxRow } from './types.js'
 
@@ -387,6 +388,13 @@ export interface LogShippingOptions {
   onSwitch?: (status: SwitchStatus) => void
   /** Records per copy page; 1000. */
   pageSize?: number
+  /** Create on DigitalOcean: the cloud accounts, the master's id; fakes and timings in tests. */
+  provision?: Partial<
+    Pick<
+      ProvisionerOptions,
+      'account' | 'masterId' | 'fetch' | 'pollMs' | 'waitLimitMs' | 'timers'
+    >
+  >
 }
 
 /** The switch's progress, kept in the host's meta (P7's log_meta). */
@@ -487,6 +495,8 @@ export class LogShipping {
   readonly host: LogHost
   /** The master queue's bound. */
   readonly bound: QueueBound
+  /** Create on DigitalOcean and Delete cluster. */
+  readonly provisioner: Provisioner
   private target: Target | undefined
   /** A store still in use until the next swap, to close then. */
   private retired: Target | undefined
@@ -530,6 +540,19 @@ export class LogShipping {
     this.bound = new QueueBound({
       queue: (): { rows: number; bytes: number } => this.host.queue(),
       queueMb: (): number => this.value().queueMb,
+    })
+    this.provisioner = new Provisioner({
+      account: (): undefined => undefined,
+      masterId: (): string => 'master00',
+      ...options.provision,
+      setting: (): StoredShipping => this.value(),
+      save: async (actor, provisioned, fields): Promise<unknown> =>
+        await this.saveProvisioned(actor, provisioned, fields),
+      testEndpoints: options.testEndpoints === true,
+      ...(options.audit == null ? {} : { audit: options.audit }),
+      log: this.log,
+      now: this.now,
+      ...(options.client == null ? {} : { client: options.client }),
     })
   }
 
@@ -591,6 +614,13 @@ export class LogShipping {
     await this.enqueue(async () => {
       await this.startNow()
     })
+    // A cluster being created is waited for again; an online one re-firewalled.
+    if (!this.stopped) this.provisioner.resume()
+  }
+
+  /** The master's hourly tick: a provisioned cluster's firewall follows the master's address. */
+  async tick(): Promise<void> {
+    await this.provisioner.tick()
   }
 
   private async startNow(): Promise<void> {
@@ -632,6 +662,7 @@ export class LogShipping {
 
   async stop(): Promise<void> {
     this.stopped = true
+    await this.provisioner.stop()
     this.cancel()
     this.stopProbe()
     await this.chain
