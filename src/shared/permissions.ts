@@ -43,6 +43,7 @@ export const permissions = [
   'testDevices.shell',
   'testMachines.lease',
   'testMachines.manage',
+  'audit.read',
 ] as const
 export type Permission = (typeof permissions)[number]
 
@@ -59,6 +60,7 @@ export const clusterPermissions = [
   'testDevices.shell',
   'testMachines.lease',
   'testMachines.manage',
+  'audit.read',
 ] as const satisfies readonly Permission[]
 
 /** Whether a permission is one a key's scopes do not restrict. */
@@ -110,6 +112,7 @@ const areaTable: ReadonlyArray<{
   },
   { area: 'testDevices', label: 'Test devices', prefixes: ['testDevices'] },
   { area: 'testMachines', label: 'Test machines', prefixes: ['testMachines'] },
+  { area: 'audit', label: 'Audit log', prefixes: ['audit'] },
 ]
 
 /** Permission names grouped into the form's areas, each name once, in the given order within an area. */

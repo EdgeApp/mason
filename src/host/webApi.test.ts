@@ -1057,4 +1057,39 @@ describe('Host web API: the pages’ reads, from its cache', function () {
       m.projects.remove(localOperator, 'dormant')
     }
   })
+
+  it('forwards an audit-log read to the master for a key and for a signed-in session, which the master checks for audit.read', async () => {
+    const routes = [
+      '/api/v2/logs/device-commands',
+      '/api/v2/logs/ssh-sessions',
+      '/api/v2/logs/status',
+    ]
+    for (const route of routes) {
+      const key = await get(route, { key: f.keys.manager })
+      assert.equal(key.status, 200, `${route}: ${key.text}`)
+      for (const role of ['manager', 'admin'] as const) {
+        const session = await get(route, as(role))
+        assert.equal(session.status, 200, `${route} ${role}: ${session.text}`)
+      }
+      // The master refuses the account's role.
+      for (const role of ['tester', 'developer'] as const) {
+        const refused = await get(route, as(role))
+        assert.equal(refused.status, 403, `${route} ${role}: ${refused.text}`)
+      }
+      assert.equal((await get(route, { key: f.keys.developer })).status, 403)
+    }
+    assert.equal(
+      (await get('/api/v2/logs/status', as('manager'))).json.systemSource,
+      'link',
+    )
+    // A session's write to the audit log is refused by the host itself.
+    const write = await post('/api/v2/logs/status', as('manager'))
+    assert.equal(write.status, 403, write.text)
+    assert.match(
+      write.json.error,
+      /A host session may only read run logs and the audit log/,
+    )
+    // No session and no key: sign in first.
+    assert.equal((await get('/api/v2/logs/status', {})).status, 401)
+  })
 })

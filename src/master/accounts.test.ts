@@ -1632,6 +1632,11 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/apple/session/resend': 'apple.change',
       'GET /api/v2/apple/setup': 'apple.change',
       'POST /api/v2/apple/setup': 'apple.change',
+      // The audit log needs testDevices.read and audit.read, a manager's.
+      'GET /api/v2/logs/device-commands': 'audit.read',
+      'GET /api/v2/logs/ssh-sessions': 'audit.read',
+      'GET /api/v2/logs/system': 'audit.read',
+      'GET /api/v2/logs/status': 'audit.read',
     }
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(

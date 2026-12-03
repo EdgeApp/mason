@@ -181,4 +181,37 @@ describe('API keys with a permission list', () => {
       '["testDevices.read"]',
     )
   })
+
+  it('K5 no list lifts a developer to audit.read; a manager key gets it, and a manager list without it leaves it out', () => {
+    const { keys } = fresh()
+    assert.throws(
+      () =>
+        keys.create(localOperator, {
+          role: 'developer',
+          permissions: ['testDevices.read', 'testDevices.lease', 'audit.read'],
+        }),
+      /^Error: The developer role cannot use audit\.read$/,
+    )
+    const manager = actorOf(
+      keys,
+      keys.create(localOperator, { role: 'manager', name: 'manager' }),
+    )
+    assert.equal(can(manager, 'audit.read'), true)
+    const noAudit = actorOf(
+      keys,
+      keys.create(localOperator, {
+        role: 'manager',
+        name: 'manager-noaudit',
+        permissions: ['testDevices.read', 'testDevices.lease'],
+      }),
+    )
+    assert.equal(can(noAudit, 'testDevices.read'), true)
+    assert.equal(can(noAudit, 'audit.read'), false)
+    const listed = keys.create(localOperator, {
+      role: 'manager',
+      permissions: ['testDevices.read', 'audit.read'],
+    })
+    assert.deepEqual(listed.permissions, ['testDevices.read', 'audit.read'])
+    assert.equal(can(actorOf(keys, listed), 'audit.read'), true)
+  })
 })

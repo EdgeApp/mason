@@ -3053,3 +3053,102 @@ export const mesh: MeshStatus = {
 with `reason` when it is not `ready`. A member's `meshReady` is false until
 it has answered for its mesh key, and `certificate` is absent until it has
 one. `addr` is empty for a member no other member can dial.
+
+### Audit and system logs
+
+Every device step is recorded once, by the engine that owns the device:
+each one-shot command, each step of a step list or a flow (at every
+nesting depth, never rolled up into its flow), each flow, each app install
+or uninstall, each `eval` and `vars` call, and each lease action (acquire,
+reserve, start, renew, release, expire, end), including a request the lease
+gate refuses. A record keeps the owning node's mesh name at the time, the
+device id and lease id in the client's `<id>@<mesh name>` form, the
+principal (`key:<id>` or `account:<id>`), the client's label (the
+`X-Mason-Client-Label` header, or a lease's holder text) and address, and
+the node the client entered when it is not the owner.
+
+- **Redaction.** Before a record leaves the engine, every value whose name
+  marks it as a secret is reduced to its length, `{"redacted": <length>}`:
+  a name that contains `secret`, `password`, `passphrase`, `token`,
+  `apikey`, `api_key` or `credential`, or is exactly `pin`, in any case,
+  whether it names a request field, a setting, or an entry of an env map,
+  `--env` or `vars`. Every other value is
+  kept: an env or vars entry such as `API_HOST` keeps its value, and typed
+  text is kept (`inputText`'s args are `{"text": "<the text>"}`). A step's
+  args are its fields under their flow-file names, without a compound
+  step's children; a string over 4,096 characters is cut with
+  `…(+<n> chars)`, and an error's text is kept to 1,000 characters.
+- **Delivery.** The engine spools its records to disk until its node's
+  masond takes them; each node keeps them in its `logs.sqlite` outbox and
+  sends them to the master over its link in acknowledged batches. Records
+  made while the master is away arrive when the link is back, and a
+  record delivered twice is stored once, by its id.
+- **Retention.** The master keeps device commands and SSH sessions in its
+  own `logs.sqlite` for 30 days. They are never in `master.sqlite`, so no
+  backup holds them.
+- **System logs** stay on each node: masond's own log (its `<role>.log`
+  under launchd, its journal under systemd, otherwise its last 5,000 lines
+  in memory) and its engine's `daemon.log`. The master reads a node's lines
+  over its link when asked.
+
+Every route below is on the master, needs both `testDevices.read` and
+`audit.read` (403 otherwise), and answers newest first. `audit.read` is a
+manager's and an administrator's; a key's permission list may leave it out,
+and no list gives it to a developer or a tester. An unknown query field or a
+malformed value is 400. `limit` is 1 to 1000 (100 when left out). `since`
+and `until` are an ISO 8601 time or a span back from now (`30m`, `2h`,
+`7d`). Every filter is an exact match. A page with more after it has
+`next`, an opaque cursor: pass it as `before` for the page after; a page
+without `next` is the last.
+
+| Route                              | Query                                                                                                                                                                                       | Answer                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GET /api/v2/logs/device-commands` | `device`, `principal`, `lease`, `node`, `kind` (`command`, `step`, `flow`, `install`, `lease`), `flow`, `result` (`ok`, `failed`, `unsure`, `refused`), `since`, `until`, `before`, `limit` | `{records: DeviceCommandRecord[], next?}`                                                                |
+| `GET /api/v2/logs/ssh-sessions`    | `principal`, `machine`, `open` (`true`: only sessions without an end), `since`, `until`, `before`, `limit`                                                                                  | `{records: SshSessionRecord[], next?}`                                                                   |
+| `GET /api/v2/logs/system`          | `node` (a mesh name, required), `source` (`masond` or `engine`; both when left out), `q` (a substring), `since`, `until`, `before`, `limit`                                                 | `{records: SystemLogLine[], next?}`; 404 `unknown node <name>`, 503 `node <name> is not connected`       |
+| `GET /api/v2/logs/status`          | none                                                                                                                                                                                        | `{store, retentionDays, oldest?, counts: {deviceCommands, sshSessions}, outbox: {master}, systemSource}` |
+
+`status` names the store (`local`), the retention in days, the oldest
+record, the counts, the rows waiting in the master's outbox, and where
+system lines are read (`link`: from the node itself).
+
+**On the host** these routes are forwarded to the master: for an API key
+with its bearer token, and for a signed-in host session as a read (no
+request proof), with the session's account, which the master checks for
+both permissions. A host session's request of any other method to
+`/api/v2/logs/*` is refused by the host with 403.
+
+```ts
+import type { DeviceCommandRecord } from "@mason/api";
+
+export const typed: DeviceCommandRecord = {
+  id: "b2f0c1d4e5a6:118",
+  at: "2026-12-02T12:00:03.250Z",
+  node: "bravo",
+  entryNode: "alpha",
+  deviceId: "pixel-8@bravo",
+  deviceModel: "Pixel 8",
+  platform: "android",
+  leaseId: "4c1d2e3f@bravo",
+  principal: "key:7",
+  clientLabel: "ci@build-3",
+  clientAddress: "192.0.2.10",
+  kind: "step",
+  name: "inputText",
+  argsRedacted: { text: "hello from the flow" },
+  result: "ok",
+  durationMs: 412,
+  flowId: "f-9a8b7c6d",
+};
+
+export const env: DeviceCommandRecord = {
+  ...typed,
+  id: "b2f0c1d4e5a6:117",
+  kind: "flow",
+  name: "flow",
+  argsRedacted: {
+    env: { API_HOST: "staging.example.test", API_TOKEN: { redacted: 32 } },
+  },
+  durationMs: 2210,
+};
+```

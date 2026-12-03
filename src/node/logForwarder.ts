@@ -2,11 +2,17 @@ import { LinkError, type Link, type MethodTable } from '../link/link.js'
 import {
   LOGS_CONFIGURE,
   LOGS_DELIVER,
+  LOGS_TAIL,
   type LogsDelivered,
 } from '../master/logs/types.js'
 import type { EngineClock } from './engine.js'
 import type { LogOutbox } from './logOutbox.js'
-import type { SystemLogCapture } from './systemLog.js'
+import {
+  asTailQuery,
+  type SystemLogCapture,
+  type SystemLogTail,
+  type SystemLogTailPage,
+} from './systemLog.js'
 
 /** How often a node with pending rows sends a batch. */
 export const FORWARD_TICK_MS = 1000
@@ -121,12 +127,20 @@ export class LogForwarder {
 /**
  * The log methods a worker or host accepts from its master, spread last
  * into its method table: `logs.configure` turns system-log shipping on or
- * off.
+ * off, and `logs.tail` answers a page of the node's own system log.
  */
 export function logNodeMethods(options: {
   capture?: SystemLogCapture
+  tail?: SystemLogTail
 }): MethodTable {
   return {
+    requests: {
+      [LOGS_TAIL]: async (params): Promise<SystemLogTailPage> => {
+        if (options.tail == null)
+          throw new LinkError('This node keeps no system log', 'refused')
+        return await options.tail.lines(asTailQuery(params))
+      },
+    },
     events: {
       [LOGS_CONFIGURE]: (params): void => {
         options.capture?.setEnabled(
