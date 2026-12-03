@@ -1004,7 +1004,7 @@ describe('Master database, setup and import', function () {
           .prepare("SELECT value FROM meta WHERE key='master_schema'")
           .get() as Json
       ).value,
-      '40',
+      String(MASTER_SCHEMA),
     )
     assert(MASTER_SCHEMA >= 40)
     // A Pairs-lane database at 39 had no test_storage: 40 makes it.
@@ -1204,6 +1204,7 @@ describe('Master database, setup and import', function () {
       'test_machines',
       'test_restores',
       'test_snapshots',
+      'test_storage',
     ])
     assert.deepEqual(
       names('index').filter((name) => !name.startsWith('sqlite_autoindex')),
@@ -1214,6 +1215,7 @@ describe('Master database, setup and import', function () {
         'test_snapshots_live_name',
         'test_snapshots_machine',
         'test_snapshots_state',
+        'test_storage_state',
       ],
     )
     const columns = (table: string): string[] =>
