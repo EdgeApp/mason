@@ -130,6 +130,7 @@ const SETTINGS_AREAS = [
   'nodeTypes',
   'signIn',
   'storage',
+  'testMachines',
 ]
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
@@ -519,6 +520,10 @@ describe('Backup coverage of the 1.x master schema', function () {
       db.prepare(
         "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,?)",
       ).run(clock)
+      await master.settings.set(localOperator, 'testMachines', {
+        regions: ['nyc3'],
+        maxTtlMinutes: 600,
+      })
       for (const table of [...CONFIGURATION, ...CLEARED_ON_RESTORE])
         assert(
           db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get() != null,
