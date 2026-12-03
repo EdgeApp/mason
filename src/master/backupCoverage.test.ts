@@ -1470,7 +1470,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22r a restore keeps the addressPairs pool and the address_assignments rows; an import backs up within the debounce, claims and releases do not', async () => {
+    it('U13.22t a restore keeps the addressPairs pool and the address_assignments rows; an import backs up within the debounce, claims and releases do not', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
