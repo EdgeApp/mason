@@ -150,7 +150,7 @@ describe('The OpenSearch routes, through the master’s whole app', function () 
     const stored = await call(
       'PUT',
       '/api/v2/settings/logShipping',
-      { url: fake.url, username: 'someone', password: fake.password },
+      { url: fake.url, username: fake.username, password: fake.password },
       admin,
     )
     assert.equal(stored.status, 200, stored.text)
@@ -161,6 +161,18 @@ describe('The OpenSearch routes, through the master’s whole app', function () 
       admin,
     )
     assert.equal(kept.status, 200, kept.text)
+    // Only for the stored URL and username.
+    const elsewhere = await call(
+      'POST',
+      OPENSEARCH_CHECK_PATH,
+      { ...body, username: 'someone', password: { keep: true } },
+      admin,
+    )
+    assert.equal(elsewhere.status, 400, elsewhere.text)
+    assert.match(
+      elsewhere.json.error,
+      /Enter the password for the new username/,
+    )
   })
 
   it('connecting and disconnecting through the settings route: the status follows, and no answer holds the password', async () => {
