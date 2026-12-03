@@ -55,11 +55,11 @@ export interface NodeView {
 
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
-  /** Dollars a month the pools may spend. */
+  /** Dollars a month the pools, test machines and test storage may spend together. */
   monthly: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
-  /** Dollars spent this month across pools and test machines. */
+  /** Dollars spent this month across pools, test machines and test storage. */
   spent?: number
   /** The test machines' share of `spent`. */
   testMachines?: number
