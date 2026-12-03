@@ -513,9 +513,9 @@ export class Pools {
   }
 
   /**
-   * This month's spend: machine time at each size's price, snapshot
-   * storage, and Device Farm's sessions (running ones for their minutes so
-   * far).
+   * The pools' own spend this month: machine time at each size's price,
+   * plus snapshot storage. The budget's figure is `CloudSpend`'s total,
+   * which adds every other source.
    */
   async spend(now = this.now()): Promise<number> {
     const rows = await this.spendRows(
@@ -1135,9 +1135,9 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     if (this.stopped) return
     if (this.accounts().length === 0) {
       // No pool, but other spend (test machines and their snapshots, test
-      // storage) still draws on the one budget: its warning shows without a
-      // pool. Nothing spending this month is $0 spent, so an earlier
-      // month's warning or failure goes.
+      // storage, Device Farm) still draws on the one budget: its warning
+      // shows without a pool. Nothing spending this month is $0 spent, so an
+      // earlier month's warning or failure goes.
       if (this.options.spend?.spends() === true) await this.measure()
       else {
         this.spent = undefined
