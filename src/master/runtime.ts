@@ -951,6 +951,8 @@ export class Master {
     })
     for (const source of this.testMachines.reapSources())
       this.reaper.register(source)
+    // After P10's sources, so a throwing address source never stops theirs.
+    this.reaper.register(this.addressPairs.reapSource())
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>
         this.apple.ready()
@@ -1098,6 +1100,8 @@ export class Master {
     this.workerAuth.start()
     this.pools.start()
     this.testMachines.start()
+    // The start pass reconciles the pool before the reaper's first tick.
+    this.addressPairs.start()
     this.reaper.start()
     this.cloudHosts.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.

@@ -371,7 +371,13 @@ describe('Cloud pools', () => {
 
   it('reads this month’s spend and the test machines’ share when the master answers them', async () => {
     openNodes({
-      [PATHS.budget]: { monthly: 200, spent: 12.5, testMachines: 2.25 },
+      [PATHS.budget]: {
+        monthly: 200,
+        spent: 12.5,
+        testMachines: 2.25,
+        // The address pool is reported beside the budget, not in spent.
+        addressPairs: 3.75,
+      },
     })
     const card = await poolsCard()
     await within(card).findByText(

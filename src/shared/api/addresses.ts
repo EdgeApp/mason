@@ -167,3 +167,52 @@ export const asAddressClaim = asObject<AddressClaim>({
 export const asAddressReleased = asObject<AddressReleased>({
   released: asString,
 })
+
+/**
+ * `GET /api/v2/addresses/spend[?month=YYYY-MM]` (`testMachines.lease`): what
+ * the pool's reserved IPs cost in a month, UTC (this month by default). A
+ * reserved IP on no droplet is billed by the hour up to $5 a month; one on
+ * any droplet, or one that no longer exists, costs nothing. The pool is not
+ * counted against `cloud.monthlyBudget`.
+ */
+export const ADDRESS_SPEND_PATH = '/api/v2/addresses/spend'
+
+/** One pool pair's month: its hours by where it was, and what its unassigned hours cost. */
+export interface AddressPairSpend {
+  name: string
+  ip: string
+  account: string
+  /** Hours on no droplet: the billed ones. */
+  unassignedHours: number
+  /** Hours on a Mason test machine. */
+  assignedHours: number
+  /** Hours on a droplet outside Mason. */
+  outsideHours: number
+  /** Hours while DigitalOcean no longer had the reserved IP. */
+  goneHours: number
+  dollars: number
+}
+
+/** What `GET /api/v2/addresses/spend` answers. */
+export interface AddressSpend {
+  month: string
+  pairs: AddressPairSpend[]
+  total: number
+}
+
+export const asAddressSpend = asObject<AddressSpend>({
+  month: asString,
+  pairs: asArray(
+    asObject({
+      name: asString,
+      ip: asString,
+      account: asString,
+      unassignedHours: asNumber,
+      assignedHours: asNumber,
+      outsideHours: asNumber,
+      goneHours: asNumber,
+      dollars: asNumber,
+    }),
+  ),
+  total: asNumber,
+})
