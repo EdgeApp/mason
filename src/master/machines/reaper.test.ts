@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { describe, it } from 'mocha'
+import type { CloudAccount } from '../cloud/accounts.js'
+import type { CloudProvider, ProviderMachine } from '../cloud/digitalocean.js'
+import { MasterDatabase } from '../database.js'
+import { OnwardConnections } from '../relay/onward.js'
+import { TestMachines } from './machines.js'
+import { MachineProviders } from './providers.js'
+import { Reaper, REAPER_MS, reaperTick } from './reaper.js'
+import { CloudSpend } from './spend.js'
+
+describe('The reaper', () => {
+  it('runs each source in turn, past a failing listing and a failing item, and a later source too', async () => {
+    const lines: string[] = []
+    const reaped: string[] = []
+    const reaper = new Reaper({
+      now: (): number => 5,
+      log: (line): void => {
+        lines.push(line)
+      },
+    })
+    reaper.register({
+      kind: 'broken',
+      due: () => {
+        throw new Error('listing failed')
+      },
+      reap: async () => undefined,
+    })
+    reaper.register<string>({
+      kind: 'items',
+      due: (now) => [`a${now}`, 'bad', 'b'],
+      reap: async (item) => {
+        if (item === 'bad') throw new Error('stuck item')
+        reaped.push(item)
+        await Promise.resolve()
+      },
+    })
+    reaper.register<string>({
+      kind: 'extra',
+      due: async () => await Promise.resolve(['x']),
+      reap: async (item) => {
+        reaped.push(item)
+      },
+    })
+    await reaper.tick()
+    assert.deepEqual(reaped, ['a5', 'b', 'x'])
+    assert.deepEqual(lines, [
+      'The reaper could not list broken: listing failed',
+      'The reaper could not end a items item: stuck item',
+    ])
+  })
+
+  it('ticks at start and on its timer, one pass at a time, and stops', async () => {
+    let passes = 0
+    const reaper = new Reaper({ now: Date.now, tickMs: 20 })
+    reaper.register({
+      kind: 'count',
+      due: () => {
+        passes++
+        return []
+      },
+      reap: async () => undefined,
+    })
+    reaper.start()
+    assert.equal(passes, 1)
+    await delay(70)
+    await reaper.stop()
+    const seen = passes
+    assert(seen >= 3, String(seen))
+    await delay(40)
+    assert.equal(passes, seen)
+  })
+
+  it('reads MASON_TEST_REAPER_MS only with --test-endpoints, and refuses under 1000', () => {
+    assert.equal(REAPER_MS, 30_000)
+    assert.equal(reaperTick(false, {}), 30_000)
+    assert.equal(reaperTick(false, { MASON_TEST_REAPER_MS: '5000' }), 30_000)
+    assert.equal(reaperTick(true, { MASON_TEST_REAPER_MS: '5000' }), 5000)
+    assert.equal(reaperTick(true, {}), 30_000)
+    assert.throws(
+      () => reaperTick(true, { MASON_TEST_REAPER_MS: '999' }),
+      /1000 or more/,
+    )
+    assert.throws(
+      () => reaperTick(true, { MASON_TEST_REAPER_MS: 'soon' }),
+      /MASON_TEST_REAPER_MS is soon/,
+    )
+  })
+
+  it('lists only the accounts test machines name, and destroys an orphan after two listings', async () => {
+    const clock = { now: Date.UTC(2026, 11, 2) }
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const listed: string[] = []
+    const destroyed: string[] = []
+    const droplets: Record<string, ProviderMachine[]> = {
+      a: [
+        { id: '11', name: 'tm-orphanaaaa', status: 'active', tags: [] },
+        { id: '12', name: 'tm-liveaaaaaa', status: 'active', tags: [] },
+      ],
+      b: [{ id: '21', name: 'tm-orphanbbbb', status: 'active', tags: [] }],
+    }
+    const cloud = (account: string): CloudProvider =>
+      ({
+        list: async (tag: string) => {
+          listed.push(`${account} ${tag}`)
+          return await Promise.resolve(droplets[account]!)
+        },
+        destroy: async (id: string) => {
+          destroyed.push(`${account} ${id}`)
+          await Promise.resolve()
+        },
+      }) as unknown as CloudProvider
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        accounts: (): CloudAccount[] =>
+          [
+            { id: 'a', name: 'a', provider: 'digitalocean', key: 'k' },
+            { id: 'b', name: 'b', provider: 'digitalocean', key: 'k' },
+          ] as unknown as CloudAccount[],
+        setting: (): undefined => undefined,
+        providerOf: (account): CloudProvider => cloud(account),
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: (): number => clock.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+    })
+    const reaper = new Reaper({ now: (): number => clock.now })
+    for (const source of machines.reapSources()) reaper.register(source)
+    await reaper.tick()
+    assert.deepEqual(listed, [])
+    const insert = (
+      id: string,
+      account: string | null,
+      provider: string,
+    ): void => {
+      database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,created_at,expires_at)
+           VALUES(?,'key:k1','p','[]','{}','ubuntu','24.04','x64',?,?,'nyc3','s',1,1,1,0,'{}','inbound','k','k','ready','12',?,?)`,
+        )
+        .run(id, provider, account, clock.now, clock.now + 3_600_000)
+    }
+    insert('tm-fixtureaaa', null, 'fixture')
+    await reaper.tick()
+    assert.deepEqual(listed, [])
+    insert('tm-liveaaaaaa', 'a', 'digitalocean')
+    await reaper.tick()
+    assert.deepEqual(listed, ['a mason-tm-m0'])
+    assert.deepEqual(destroyed, [])
+    await reaper.tick()
+    assert.deepEqual(listed, ['a mason-tm-m0', 'a mason-tm-m0'])
+    assert.deepEqual(destroyed, ['a 11'])
+    const audit = database.db
+      .prepare(
+        "SELECT target,via FROM audit WHERE action='testMachine.destroy'",
+      )
+      .all()
+    assert.deepEqual(
+      audit.map((row) => ({ ...row })),
+      [{ target: 'tm-orphanaaaa', via: 'reaper orphan' }],
+    )
+    await machines.stop()
+  })
+})

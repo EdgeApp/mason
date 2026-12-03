@@ -190,7 +190,6 @@ describe('Master database, setup and import', function () {
   })
 
   it('migration 38 adds test_storage, with its index and state checks, to a schema 37 database', () => {
-    assert.equal(MASTER_SCHEMA, 38)
     const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
     migrateMaster(db)
     db.exec(`DROP TABLE test_storage;
@@ -202,7 +201,7 @@ describe('Master database, setup and import', function () {
           .prepare("SELECT value FROM meta WHERE key='master_schema'")
           .get() as { value: string }
       ).value,
-      '38',
+      String(MASTER_SCHEMA),
     )
     assert.notEqual(
       db
@@ -865,7 +864,6 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert.equal(MASTER_SCHEMA, 38)
     assert.equal(
       (
         db
@@ -925,6 +923,39 @@ describe('Master database, setup and import', function () {
     })
     third.db.close()
     database.db.close()
+  })
+
+  it('migration 39 adds the test-machine tables', () => {
+    const file = path.join(root, 'migration-39.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      DROP TABLE test_machine_output;
+      DROP TABLE test_machines;
+      UPDATE meta SET value='38' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    new MasterDatabase(db)
+    const tables = (
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'test_machine%' ORDER BY name",
+        )
+        .all() as Json[]
+    ).map((row) => row.name)
+    assert.deepEqual(tables, ['test_machine_output', 'test_machines'])
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.equal(MASTER_SCHEMA, 39)
+    // Replaying it, as a database rewound to an older schema does, keeps the tables.
+    db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
+    new MasterDatabase(db)
+    db.close()
   })
 
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {
