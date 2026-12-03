@@ -392,7 +392,7 @@ describe('Cloud pools', () => {
       name: 'Add a pool on DigitalOcean',
     })
     within(sheet).getByText(
-      'Monthly budget across pools, test machines and test storage: $200.',
+      'Monthly budget across pools, test machines, test storage and Device Farm: $200.',
     )
   })
 
@@ -429,7 +429,7 @@ describe('Cloud pools', () => {
       name: 'Add a pool on DigitalOcean',
     })
     within(sheet).getByText(
-      'Monthly budget across pools, test machines and test storage: $200.',
+      'Monthly budget across pools, test machines, test storage and Device Farm: $200.',
     )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
