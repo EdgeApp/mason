@@ -1637,6 +1637,10 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/test-machines/:id/logs': 'testMachines.lease',
       'DELETE /api/v2/test-machines/:id': 'testMachines.lease',
       'POST /api/v2/test-machines/:id/ssh-certificate': 'testMachines.lease',
+      'GET /api/v2/addresses': 'testMachines.lease',
+      'POST /api/v2/addresses': 'testMachines.manage',
+      'GET /api/v2/addresses/candidates': 'testMachines.manage',
+      'DELETE /api/v2/addresses/:name': 'testMachines.manage',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',
       'GET /api/v2/catalog/apps/:id': 'builds.read',

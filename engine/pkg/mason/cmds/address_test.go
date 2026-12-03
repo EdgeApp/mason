@@ -1,0 +1,223 @@
+package cmds
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+)
+
+// recordedAddresses is address.api.json: the address routes' answers,
+// checked against the routes by addressesApi.test.ts.
+type recordedAddresses struct {
+	Candidates        exchange `json:"candidates"`
+	CandidatesAccount exchange `json:"candidatesAccount"`
+	Import            exchange `json:"import"`
+	ImportAgain       exchange `json:"importAgain"`
+	List              exchange `json:"list"`
+	ListAvailable     exchange `json:"listAvailable"`
+	Remove            exchange `json:"remove"`
+	RemoveUnknown     exchange `json:"removeUnknown"`
+	ListEmpty         exchange `json:"listEmpty"`
+	ImportBoth        exchange `json:"importBoth"`
+	ListHeld          exchange `json:"listHeld"`
+}
+
+func loadAddresses(t *testing.T) recordedAddresses {
+	t.Helper()
+	var r recordedAddresses
+	data, err := os.ReadFile("testdata/address.api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestAddressList(t *testing.T) {
+	rec := loadAddresses(t)
+	m := newMachinesAPI(t, rec.ListHeld, rec.ListAvailable)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "list"}, m.args()...)...)
+	want := "NAME                IP            ACCOUNT  REGION  STATE     MACHINE        REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    assigned  tm-abcdefghij  -\n" +
+		"pair-2.example.com  203.0.113.11  do-test  sfo3    outside   -              -\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("list = %q, %q, %v", out, errOut, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--available"}, m.args()...)...)
+	want = "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        -\n"
+	if err != nil || out != want {
+		t.Errorf("list --available = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.ListHeld.Answer) {
+		t.Errorf("list --json = %q, %v", out, err)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "GET /api/v2/addresses GET /api/v2/addresses?available=1 GET /api/v2/addresses" {
+		t.Errorf("requests = %v", got)
+	}
+	invalid := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses", Status: 200,
+		Answer: json.RawMessage(`{"pairs":[{"name":"pair-3.example.com","ip":"203.0.113.12","account":"do-test","region":"nyc3","state":"invalid","reason":"the reserved IP 203.0.113.12 is gone"}]}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list"}, invalid.args()...)...)
+	if err != nil || !strings.Contains(out, "invalid  -        the reserved IP 203.0.113.12 is gone\n") {
+		t.Errorf("invalid = %q, %v", out, err)
+	}
+	empty := newMachinesAPI(t, rec.ListEmpty, exchange{Method: "GET", Path: "/api/v2/addresses?available=1", Status: 200, Answer: json.RawMessage(`{"pairs":[]}`)})
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "list"}, empty.args()...)...); err != nil || out != "No address pairs\n" {
+		t.Errorf("empty = %q, %v", out, err)
+	}
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "list", "--available"}, empty.args()...)...); err != nil || out != "No free address pairs\n" {
+		t.Errorf("empty --available = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses", Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "list"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("a list is not the answer: %v", err)
+	}
+	refused := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses", Status: 403,
+		Answer: json.RawMessage(`{"error":"Not allowed for the developer role"}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "list"}, refused.args()...)...); exitCode(err) != 1 || err.Error() != "HTTP 403: Not allowed for the developer role" {
+		t.Errorf("403: %v", err)
+	}
+}
+
+func TestAddressCandidates(t *testing.T) {
+	rec := loadAddresses(t)
+	m := newMachinesAPI(t, rec.Candidates, rec.CandidatesAccount)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "candidates"}, m.args()...)...)
+	want := "NAME                IP            REGION  DOMAIN       IN POOL  HELD\n" +
+		"pair-1.example.com  203.0.113.10  nyc3    example.com  no       free\n" +
+		"pair-2.example.com  203.0.113.11  sfo3    example.com  no       outside\n" +
+		"Skipped twice.example.com: twice.example.com has 2 A records\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("candidates = %q, %q, %v", out, errOut, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "candidates", "--account", "do-test", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.CandidatesAccount.Answer) {
+		t.Errorf("candidates --account --json = %q, %v", out, err)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "GET /api/v2/addresses/candidates GET /api/v2/addresses/candidates?account=do-test" {
+		t.Errorf("requests = %v", got)
+	}
+	none := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/candidates", Status: 200,
+		Answer: json.RawMessage(`{"account":"do-test","candidates":[],"skipped":[]}`)})
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "candidates"}, none.args()...)...); err != nil || out != "No candidates in do-test\n" {
+		t.Errorf("none = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/candidates", Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "candidates"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("a list is not the answer: %v", err)
+	}
+	refused := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/candidates", Status: 400,
+		Answer: json.RawMessage(`{"error":"Name the account: do-a, do-b"}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "candidates"}, refused.args()...)...); exitCode(err) != 1 || err.Error() != "HTTP 400: Name the account: do-a, do-b" {
+		t.Errorf("400: %v", err)
+	}
+}
+
+func TestAddressImport(t *testing.T) {
+	rec := loadAddresses(t)
+	m := newMachinesAPI(t, rec.Import, rec.ImportAgain)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "import", "pair-1.example.com"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Added pair-1.example.com (203.0.113.10, nyc3)\n" {
+		t.Errorf("import = %q, %q, %v", out, errOut, err)
+	}
+	_, _, err = runMachine(machineEnv(t), append([]string{"address", "import", "pair-1.example.com"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 409: pair-1.example.com is already in the pool" {
+		t.Errorf("again: %v", err)
+	}
+	if got := m.bodies; len(got) != 2 || !jsonEqual(t, []byte(got[0]), rec.Import.Body) {
+		t.Errorf("bodies = %v", got)
+	}
+	both := newMachinesAPI(t, rec.ImportBoth)
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "import", "pair-1.example.com", "--account", "do-test", "pair-2.example.com"}, both.args()...)...)
+	if err != nil || out != "Added pair-1.example.com (203.0.113.10, nyc3)\nAdded pair-2.example.com (203.0.113.11, sfo3)\n" {
+		t.Errorf("import both = %q, %v", out, err)
+	}
+	if got := both.bodies; len(got) != 1 || !jsonEqual(t, []byte(got[0]), rec.ImportBoth.Body) {
+		t.Errorf("bodies = %v", got)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "import", "pair-1.example.com", "pair-2.example.com", "--account", "do-test", "--json"}, both.args()...)...)
+	if err != nil || out != compact(t, rec.ImportBoth.Answer) {
+		t.Errorf("import --json = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "POST", Path: "/api/v2/addresses", Status: 201, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "import", "x"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("a list is not the answer: %v", err)
+	}
+}
+
+func TestAddressRemove(t *testing.T) {
+	rec := loadAddresses(t)
+	m := newMachinesAPI(t, rec.Remove, rec.RemoveUnknown)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "remove", "pair-1.example.com"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Removed pair-1.example.com\n" {
+		t.Errorf("remove = %q, %q, %v", out, errOut, err)
+	}
+	_, _, err = runMachine(machineEnv(t), append([]string{"address", "remove", "pair-1.example.com"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 404: No address pair pair-1.example.com" {
+		t.Errorf("unknown: %v", err)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "DELETE /api/v2/addresses/pair-1.example.com DELETE /api/v2/addresses/pair-1.example.com" {
+		t.Errorf("requests = %v", got)
+	}
+}
+
+func TestAddressUsage(t *testing.T) {
+	m := newMachinesAPI(t)
+	for _, argv := range [][]string{
+		{"address"},
+		{"address", "nope"},
+		{"address", "list", "x"},
+		{"address", "list", "--all"},
+		{"address", "candidates", "x"},
+		{"address", "candidates", "--account"},
+		{"address", "import"},
+		{"address", "import", "--bogus"},
+		{"address", "remove"},
+		{"address", "remove", "a", "b"},
+		{"address", "remove", "--json", "a"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	for _, argv := range [][]string{
+		{"address", "candidates", "--account", "a", "--account", "b"},
+		{"address", "import", "x", "--account", "a", "--account", "b"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 || !strings.Contains(err.Error(), "may be given once") {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if len(m.seen()) != 0 {
+		t.Errorf("a usage error asked the master: %v", m.seen())
+	}
+	// A control socket is refused, for each subcommand.
+	for _, argv := range [][]string{
+		{"address", "list"},
+		{"address", "candidates"},
+		{"address", "import", "x"},
+		{"address", "remove", "x"},
+	} {
+		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, append(argv, "--data", t.TempDir())...)
+		if exitCode(err) != 2 || !strings.Contains(err.Error(), "mason address needs an HTTPS target") {
+			t.Errorf("%v --data: %v", argv, err)
+		}
+	}
+	// An unknown target is refused before anything is asked.
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "address", "list", "--target", "nope"); err == nil {
+		t.Error("an unknown target is not refused")
+	}
+}
+
+func TestAddressHelp(t *testing.T) {
+	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "address", "--help")
+	for _, sub := range []string{"list [--available]", "candidates [--account <id>]", "import <name>...", "remove <name>"} {
+		if err != nil || !strings.Contains(out, "mason address "+sub) {
+			t.Errorf("help lacks %q: %q, %v", sub, out, err)
+		}
+	}
+}
