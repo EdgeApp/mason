@@ -3240,6 +3240,28 @@ upgrade it answers, with a one-line `text/plain` body, 401 without a key
 must be the machine id. The socket pings every 25 s. `mason ssh --proxy`
 dials it; nothing else needs to.
 
+### SSH through the host
+
+A host answers the same `GET /api/v2/ssh/:id` upgrade, so `mason ssh
+--target <host>` works where only the host is reachable. The host does not
+check the key itself: it carries the socket to the master over its link
+(an `ssh.forward` stream holding the machine, the bearer and the client's
+address), where the master makes the checks its own upgrade makes and
+hands the stream to the relay. The SSH session still runs end to end
+between the client and the relay, so the host sees only ciphertext, and the
+session's audit row reads `via` `host key:…`. Each direction is paced by
+the link stream's credit, and either side closing closes the other.
+
+Before the upgrade the host answers, with a one-line `text/plain` body,
+401 without a key, and 503 `The Mason master is unreachable; retry later`
+while its link is down. A refusal the master makes after the upgrade
+closes the socket with code 1008 and the master's status and sentence as
+the reason (`404 No test machine <id>`), which `mason ssh --proxy` prints
+as `mason: <target> closed the SSH connection: <reason>`; a link that
+drops mid-session closes it with 1012 and the 503's sentence. A host
+waiting for its master answers 503 `This Mason host is waiting for its
+master.`.
+
 ### The cluster.sshCertHours and sshCa settings
 
 The `cluster` setting (`signIn.change`) gains `sshCertHours`, 24 to 720:
