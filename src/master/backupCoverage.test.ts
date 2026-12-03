@@ -971,7 +971,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(live().length, 0)
     })
 
-    it('U13.22n a mesh CA creation pushes before it saves, and saves nothing when the push fails', async () => {
+    it('U13.22w a mesh CA creation pushes before it saves, and saves nothing when the push fails', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -1017,7 +1017,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       assert.equal(live().length, 0)
     })
 
-    it('U13.22o an unbacked mesh CA is in the first backup after backups are configured', async () => {
+    it('U13.22x an unbacked mesh CA is in the first backup after backups are configured', async () => {
       // The cluster's master made its CA at start, before backups were
       // configured: the backups since carry it, and it reads as backed up.
       await quiet()
@@ -1714,7 +1714,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22p a node removal’s revocation is in the backup that follows it', async () => {
+    it('U13.22y a node removal’s revocation is in the backup that follows it', async () => {
       const master = c.master.master!
       await c.startWorker({ name: 'w9' })
       const fingerprint = c.fingerprint('w9')
