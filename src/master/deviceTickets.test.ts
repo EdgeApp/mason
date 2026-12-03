@@ -6,11 +6,12 @@ import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
 import { MASTER_AWAY } from '../host/deviceTickets.js'
+import { READY_TIMEOUT_MS } from '../node/engine.js'
 import type { Link } from '../link/link.js'
 import type { RunningNode } from '../node/serve.js'
 import type { Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { fakeEngineBinary } from '../test/fakeEngine.js'
+import { fakeEngineBinary, fakeEngineStarts } from '../test/fakeEngine.js'
 import { signClaims, verifyClaims } from './artifacts.js'
 import {
   deviceTicketMethods,
@@ -276,6 +277,31 @@ describe('device tickets: the master’s and the host’s routes', function () {
       type: '',
       labels: [],
     })
+    // Its mesh certificate restarts a node's engine under its mesh name; a
+    // test-devices request in that window is 503. The master's and the
+    // worker's engines answer the requests below, so each first runs an
+    // engine started under its certified name, past its READY.
+    for (const [label, node] of [
+      ['the master', c.master],
+      ['w1', worker],
+    ] as const)
+      await c.until(
+        () => {
+          const name = node.mesh.saved()?.name
+          const engine = node.engine!
+          const { state, pid } = engine.status()
+          const argv = fakeEngineStarts(engine.home).find(
+            (start) => start.pid === pid,
+          )?.argv
+          return (
+            name != null &&
+            state === 'running' &&
+            argv?.[argv.indexOf('--name') + 1] === name
+          )
+        },
+        READY_TIMEOUT_MS,
+        `${label}’s engine running under its mesh name`,
+      )
   })
   after(async () => {
     await c?.close()
