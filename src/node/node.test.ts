@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -44,6 +45,14 @@ import {
   type ServiceSystem,
 } from './service.js'
 import { isLoopback, webCertificate } from './web.js'
+import { ENGINE_ENV } from './engine.js'
+import { cluster } from '../test/cluster.js'
+import {
+  fakeAdminRequests,
+  fakeCloudPushes,
+  fakeEngineBinary,
+  fakeEngineStarts,
+} from '../test/fakeEngine.js'
 
 let root: string
 const cli = new URL('../cli.js', import.meta.url).pathname
@@ -1645,5 +1654,111 @@ describe('Configuration-free nodes', function () {
     ])
     assert.equal(status.code, 1)
     assert.match(status.err, /No Mason data directory/)
+  })
+})
+
+describe('Device Farm credentials by role', function () {
+  this.timeout(120_000)
+  it('only the master pushes PUT /v1/cloud/devicefarm to its own engine after READY; host and worker engines get no /v1/cloud request; no file under --data and no engine environment holds the secret; the co-worker adds no push', async () => {
+    const dir = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'df-roles-'),
+    )
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    const c = await cluster(dir, {
+      coWorker: true,
+      workers: [{ name: 'w1' }],
+      engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
+    })
+    try {
+      const host = await c.startHost('h1')
+      for (const node of [c.master, host, c.workers.get('w1')!])
+        await c.until(() => node.engine?.status().state === 'running')
+      const master = c.master.master!
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'df',
+            name: 'Device Farm',
+            provider: 'aws',
+            key: secret,
+            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          },
+        ],
+      })
+      await master.changeDeviceFarm(localOperator, { account: 'df' })
+      const masterHome = path.join(dir, 'master-daemon')
+      await c.until(
+        () => fakeCloudPushes(masterHome).length === 1,
+        20_000,
+        'the master’s push',
+      )
+      assert.deepEqual(
+        {
+          method: fakeCloudPushes(masterHome)[0]!.method,
+          route: fakeCloudPushes(masterHome)[0]!.path,
+        },
+        { method: 'PUT', route: '/v1/cloud/devicefarm' },
+      )
+      assert.equal(
+        fakeCloudPushes(masterHome)[0]!.body!.secretAccessKey,
+        secret,
+      )
+      // A new master engine is pushed again at its READY.
+      const pid = c.master.engine!.status().pid!
+      process.kill(pid, 'SIGKILL')
+      await c.until(
+        () =>
+          fakeCloudPushes(masterHome).length === 2 &&
+          fakeCloudPushes(masterHome)[1]!.pid !== pid,
+        30_000,
+        'the push at the next READY',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      // One engine on the master, the co-worker's too: two pushes in all.
+      assert.equal(fakeCloudPushes(masterHome).length, 2)
+      for (const name of ['h1', 'w1']) {
+        const home = path.join(dir, `${name}-daemon`)
+        assert.deepEqual(fakeCloudPushes(home), [], name)
+        assert(
+          !fakeAdminRequests(home).some((entry) =>
+            entry.url.startsWith('/v1/cloud'),
+          ),
+          name,
+        )
+      }
+      const walk = (at: string): string[] =>
+        readdirSync(at).flatMap((name) => {
+          const file = path.join(at, name)
+          const stat = statSync(file)
+          return stat.isDirectory() ? walk(file) : stat.isFile() ? [file] : []
+        })
+      for (const name of ['master', 'h1', 'w1'])
+        for (const file of walk(path.join(dir, name)))
+          if (!/master\.sqlite/.test(path.basename(file)))
+            assert(
+              !readFileSync(file).includes(secret),
+              `${file} holds the secret`,
+            )
+      for (const name of ['master', 'h1', 'w1'])
+        for (const start of fakeEngineStarts(
+          path.join(dir, `${name}-daemon`),
+        )) {
+          assert(
+            !start.envText.includes(secret),
+            `${name}'s engine environment`,
+          )
+          assert(
+            !start.argv.join(' ').includes(secret),
+            `${name}'s engine argv`,
+          )
+          for (const variable of start.env)
+            assert(
+              (ENGINE_ENV as readonly string[]).includes(variable),
+              variable,
+            )
+        }
+    } finally {
+      await c.close()
+    }
   })
 })

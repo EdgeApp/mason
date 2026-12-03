@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 42
+export const MASTER_SCHEMA = 43
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -923,6 +923,25 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // restores keep the provider's action id, so a restarted master resumes
   // the action. Rows are never deleted, so ids are never reused.
   (db): void => migrateTestSnapshots(db),
+  // 43: Device Farm's sessions, one row per session the master's engine
+  // started: its account, holder and billed minutes, priced at the
+  // account's price per minute when it began.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS device_farm_sessions (
+      ref TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      device TEXT NOT NULL,
+      model TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      holder TEXT,
+      started_at INTEGER NOT NULL,
+      released_at INTEGER,
+      metered_minutes REAL,
+      total_minutes REAL,
+      estimated INTEGER NOT NULL DEFAULT 0,
+      price_per_minute REAL NOT NULL
+    ) STRICT;`),
 ]
 
 /** Migration 40's address pair assignments and their indexes. */

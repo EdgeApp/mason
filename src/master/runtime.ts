@@ -102,6 +102,13 @@ import {
 } from './cloud/accounts.js'
 import type { CloudProvider } from './cloud/digitalocean.js'
 import { HostDns } from './cloud/dns.js'
+import {
+  changeDeviceFarm,
+  DEFAULT_DEVICE_FARM,
+  DeviceFarm,
+  type DeviceFarmPushOptions,
+} from './cloud/deviceFarm.js'
+import type { DeviceFarmView } from '../shared/api/settings.js'
 import { HostSpace, type SpaceStorage } from './cloud/hostSpace.js'
 import { CloudHosts, type CloudHostsOptions } from './cloud/hosts.js'
 import { hostView } from './cloudHostsApi.js'
@@ -244,6 +251,11 @@ export interface MasterOptions {
     CloudAccountsOptions,
     'fetch' | 'endpoints' | 'timeoutMs'
   >
+  /** Device Farm's timings, shortened in tests. */
+  deviceFarm?: Pick<
+    DeviceFarmPushOptions,
+    'debounceMs' | 'retryMs' | 'reconcileMs' | 'catalogMs' | 'log'
+  >
 }
 
 /**
@@ -349,6 +361,8 @@ export class Master {
   web: { url: string; pin?: string } | undefined
   /** The fixture provider, on a `--test-endpoints` master given `MASON_TEST_MACHINES`. */
   private readonly fixtureProvider: MachineProvider | undefined
+  /** Device Farm on the master's own engine: the push, the ledger, the settings view. */
+  readonly deviceFarm: DeviceFarm
   readonly cloudAccounts: CloudAccounts
   readonly cloudHosts: CloudHosts
   /** Makes DigitalOcean Spaces and their keys, for hosts and for storage. */
@@ -673,9 +687,8 @@ export class Master {
         ...options.cloudAccounts?.endpoints,
       },
     })
-    this.settings.register(
-      'cloudAccounts',
-      cloudAccountsArea(
+    this.settings.register('cloudAccounts', {
+      ...cloudAccountsArea(
         (id) => [
           ...this.pools
             .pools()
@@ -692,14 +705,17 @@ export class Master {
             ? ['the testMachines setting']
             : []),
           ...this.addressPairs.usedBy(id),
+          ...this.deviceFarmUsers(id),
         ],
         (id) => this.cloudHosts.list().some((row) => row.account === id),
       ),
-    )
-    this.settings.register(
-      'cloud',
-      cloudArea(() => this.cloudAccounts.all()),
-    )
+      // A new key for the account Device Farm uses is pushed to the engine.
+      changed: (): void => this.deviceFarm.changed(),
+    })
+    this.settings.register('cloud', {
+      ...cloudArea(() => this.cloudAccounts.all()),
+      changed: (): void => this.deviceFarm.changed(),
+    })
     this.settings.register(
       'testStorage',
       testStorageArea(() => this.cloudAccounts.all()),
@@ -965,6 +981,7 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
+      afterPass: (): void => this.deviceFarm.gate(),
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
@@ -1049,6 +1066,18 @@ export class Master {
     this.reaper.register(this.addressPairs.reapSource())
     for (const source of this.testSnapshots.reapSources())
       this.reaper.register(source)
+    this.deviceFarm = new DeviceFarm({
+      db: this.database.db,
+      now: this.database.now,
+      setting: (): NonNullable<CloudSetting['deviceFarm']> =>
+        this.deviceFarmSetting(),
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      budgetReason: (): string | undefined => this.pools.budgetReason(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      ...options.deviceFarm,
+    })
+    // Device Farm's sessions count against the one cloud budget.
+    this.cloudSpend.register(this.deviceFarm.spendSource())
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>
         this.apple.ready()
@@ -1523,6 +1552,7 @@ export class Master {
     this.reaches.removeAllListeners()
     this.reaches.close()
     await this.pools.stop()
+    await this.deviceFarm.stop()
     await this.cloudHosts.stop()
     await this.testStorage.stop()
     clearInterval(this.compaction)
@@ -1593,7 +1623,38 @@ export class Master {
       ...(cloud == null ? [] : [cloud]),
       ...this.testStorage.notices(),
       ...(ca == null ? [] : [ca]),
+      ...this.deviceFarm.notices(),
     ]
+  }
+
+  /** `cloud.deviceFarm` as stored, or off. */
+  deviceFarmSetting(): NonNullable<CloudSetting['deviceFarm']> {
+    return (
+      (this.settings.value('cloud') as CloudSetting | undefined)?.deviceFarm ??
+      DEFAULT_DEVICE_FARM
+    )
+  }
+
+  /** What of Device Farm uses a cloud account: the active account, and an account with limits. */
+  private deviceFarmUsers(id: string): string[] {
+    const setting = this.deviceFarmSetting()
+    if (setting.account === id) return ['Device Farm']
+    return setting.limits[id] == null ? [] : ['Device Farm limits']
+  }
+
+  /** `PUT /api/v2/settings/cloud/deviceFarm` and `cloud.deviceFarm.set`: one change of the `deviceFarm` field, the rest of the area kept. */
+  async changeDeviceFarm(
+    actor: Actor,
+    change: unknown,
+  ): Promise<DeviceFarmView> {
+    allow(actor, 'settings.change')
+    await this.settings.set(actor, 'cloud', {
+      ...(this.settings.value('cloud') ?? {}),
+      deviceFarm: changeDeviceFarm(this.deviceFarmSetting(), change),
+    })
+    // The answer shows the engine after the push, not before it.
+    await this.deviceFarm.settle()
+    return await this.deviceFarm.view(actor)
   }
 
   /** The hourly backup, and the weekly reminder while there is none. */
@@ -1900,6 +1961,9 @@ export class Master {
         await this.cloudAccounts.remove(actor, String(args.id ?? ''))
         return null
       },
+      'cloud.deviceFarm.get': async () => await this.deviceFarm.view(actor),
+      'cloud.deviceFarm.set': async (args) =>
+        await this.changeDeviceFarm(actor, args.value),
       'cloud.hosts.list': () => this.cloudHosts.list().map(hostView),
       'cloud.hosts.add': async (args) =>
         hostView(await this.cloudHosts.create(args.value)),

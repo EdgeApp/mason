@@ -44,7 +44,10 @@ const DeviceFarmUnconfigured = "Device Farm is not set up on this node: the mast
 // /v1/cloud/devicefarm ends.
 const CredentialsRemoved = daemon.ReleaseCredentialsRemoved
 
-// The limits a push may set.
+// The limits a push may set. They are the master's DEVICE_FARM_BOUNDS
+// (src/shared/api/settings.ts: maxDevices, idleReleaseMinutes × 60,
+// sessionMinutes), which src/shared/api/api.test.ts checks against
+// these lines: change both together.
 const (
 	maxDeviceFarmDevices                 = 20
 	minIdleReleaseSec, maxIdleReleaseSec = 60, 9000

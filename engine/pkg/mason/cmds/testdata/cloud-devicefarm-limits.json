@@ -1,0 +1,197 @@
+{
+  "argv": [
+    "cloud",
+    "devicefarm",
+    "limits",
+    "df",
+    "--max-devices",
+    "2",
+    "--idle-release-minutes",
+    "2",
+    "--session-minutes",
+    "10",
+    "--price-per-minute",
+    "0.2",
+    "--monthly-budget",
+    "0.5"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.deviceFarm.set",
+      "args": {
+        "value": {
+          "limits": {
+            "df": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 2,
+              "sessionMinutes": 10,
+              "pricePerMinute": 0.2,
+              "monthlyBudget": 0.5
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "setting": {
+        "account": "df",
+        "limits": {
+          "df": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 2,
+            "sessionMinutes": 10,
+            "pricePerMinute": 0.2,
+            "monthlyBudget": 0.5
+          }
+        }
+      },
+      "accounts": [
+        {
+          "id": "df",
+          "name": "Device Farm",
+          "active": true,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 2,
+            "sessionMinutes": 10,
+            "pricePerMinute": 0.2,
+            "monthlyBudget": 0.5
+          },
+          "defaults": false,
+          "month": {
+            "dollars": 0.64,
+            "minutes": 3.2,
+            "sessions": 2,
+            "running": 1
+          }
+        },
+        {
+          "id": "df2",
+          "name": "Second farm",
+          "active": false,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 10,
+            "sessionMinutes": 150,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          },
+          "defaults": true,
+          "month": {
+            "dollars": 0,
+            "minutes": 0,
+            "sessions": 0,
+            "running": 0
+          }
+        }
+      ],
+      "engine": {
+        "configured": true,
+        "accessKeyId": "…T001",
+        "project": "mason",
+        "maxDevices": 2,
+        "held": 1,
+        "budget": {
+          "open": false,
+          "reason": "Device Farm account df has spent its monthly cap of $0.5"
+        }
+      },
+      "month": {
+        "dollars": 0.64,
+        "minutes": 3.2,
+        "sessions": 2,
+        "running": 1
+      }
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/settings/cloud/deviceFarm",
+      "body": {
+        "limits": {
+          "df": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 2,
+            "sessionMinutes": 10,
+            "pricePerMinute": 0.2,
+            "monthlyBudget": 0.5
+          }
+        }
+      },
+      "status": 200,
+      "answer": {
+        "setting": {
+          "account": "df",
+          "limits": {
+            "df": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 2,
+              "sessionMinutes": 10,
+              "pricePerMinute": 0.2,
+              "monthlyBudget": 0.5
+            }
+          }
+        },
+        "accounts": [
+          {
+            "id": "df",
+            "name": "Device Farm",
+            "active": true,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 2,
+              "sessionMinutes": 10,
+              "pricePerMinute": 0.2,
+              "monthlyBudget": 0.5
+            },
+            "defaults": false,
+            "month": {
+              "dollars": 0.64,
+              "minutes": 3.2,
+              "sessions": 2,
+              "running": 1
+            }
+          },
+          {
+            "id": "df2",
+            "name": "Second farm",
+            "active": false,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 10,
+              "sessionMinutes": 150,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            },
+            "defaults": true,
+            "month": {
+              "dollars": 0,
+              "minutes": 0,
+              "sessions": 0,
+              "running": 0
+            }
+          }
+        ],
+        "engine": {
+          "configured": true,
+          "accessKeyId": "…T001",
+          "project": "mason",
+          "maxDevices": 2,
+          "held": 1,
+          "budget": {
+            "open": false,
+            "reason": "Device Farm account df has spent its monthly cap of $0.5"
+          }
+        },
+        "month": {
+          "dollars": 0.64,
+          "minutes": 3.2,
+          "sessions": 2,
+          "running": 1
+        }
+      }
+    }
+  ]
+}
