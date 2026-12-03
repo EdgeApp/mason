@@ -447,6 +447,12 @@ export class TestStorage {
       )
     const budget = await this.options.budgetRefusal?.()
     if (budget != null) throw new Conflict(budget)
+    // `stop` may have run during the budget's read, and waits only for
+    // creates already in `creating`.
+    if (this.stopping)
+      throw new Conflict(
+        'The master is stopping; make the Space once it is back',
+      )
     const { id: account, provider } = this.account()
     const now = this.now()
     const expiresAt = now + (request.ttlHours ?? setting.defaultTtlHours) * HOUR
