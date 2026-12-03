@@ -57,6 +57,8 @@ describe('Test storage', function () {
   let budget: string | undefined
   /** What reading the budget throws: a spend that cannot be read. */
   let budgetError: Error | undefined
+  /** When set, the budget's read waits for it. */
+  let budgetHold: Promise<void> | undefined
   let storage: TestStorage
   let mona: Actor
   let max: Actor
@@ -96,7 +98,7 @@ describe('Test storage', function () {
       provider: (id) =>
         accounts.some((entry) => entry.id === id) ? cloud : undefined,
       budgetRefusal: async (): Promise<string | undefined> => {
-        await Promise.resolve()
+        await (budgetHold ?? Promise.resolve())
         if (budgetError != null) throw budgetError
         return budget
       },
@@ -175,6 +177,7 @@ describe('Test storage', function () {
     holding = false
     budget = undefined
     budgetError = undefined
+    budgetHold = undefined
     storage = make()
     mona = person('Mona', 'manager')
     max = person('Max', 'manager')
@@ -1775,6 +1778,32 @@ describe('Test storage', function () {
           item,
         })),
       )
+    })
+
+    it('TS34c a create whose budget read outlasts the master’s stop is refused, writing no row and making no key', async () => {
+      let release = (): void => undefined
+      budgetHold = new Promise((resolve) => (release = resolve))
+      const pending = create(mona, { name: 'stopped-mid-read' })
+      await Promise.resolve()
+      await storage.stop()
+      release()
+      await assert.rejects(pending, (error) => {
+        assert(error instanceof Conflict)
+        assert.equal(
+          error.message,
+          'The master is stopping; make the Space once it is back',
+        )
+        return true
+      })
+      assert.equal(
+        database.db
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='stopped-mid-read'",
+          )
+          .get()!.n,
+        0,
+      )
+      assert.deepEqual(keyNames(), [])
     })
 
     it('TS34b a create is refused, writing no row, while the budget cannot be read', async () => {
