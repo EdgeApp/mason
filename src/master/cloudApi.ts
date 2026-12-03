@@ -126,10 +126,10 @@ export function cloudApi(master: Master): Router {
       const notice = master.pools.notice()
       const now = master.database.now()
       const rows = await master.cloudSpend.month(now)
-      const dollars = (kind?: string): number =>
+      const dollars = (...kinds: string[]): number =>
         Math.round(
           rows
-            .filter((row) => kind == null || row.kind === kind)
+            .filter((row) => kinds.length === 0 || kinds.includes(row.kind))
             .reduce((sum, row) => sum + row.dollars, 0) * 1e6,
         ) / 1e6
       return {
@@ -139,7 +139,8 @@ export function cloudApi(master: Master): Router {
         ),
         ...(notice == null ? {} : { notice }),
         spent: dollars(),
-        testMachines: dollars('testMachines'),
+        // Test machines and the instance's snapshots of them.
+        testMachines: dollars('testMachines', 'testSnapshots'),
         // The address pool's reserved IPs: reported, not under the budget.
         addressPairs: master.addressPairs.monthDollars(now),
       }

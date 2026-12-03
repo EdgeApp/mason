@@ -11,9 +11,11 @@ import { run } from '../../test/ssh2ProxyClient.js'
 import { Conflict, NotFound } from '../api.js'
 import {
   isPendingEvent,
+  ProviderError,
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { localOperator } from '../roles.js'
 import {
   MachineRefusal,
   type MachineRow,
@@ -30,6 +32,7 @@ import type {
   PlatformCatalog,
   PlatformOffer,
 } from './providers.js'
+import { Reaper } from './reaper.js'
 import { CloudSpend, type SpendRow } from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
 
@@ -196,6 +199,8 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
       return made
     },
   }
+  // Snapshot storage counts toward the one budget, as the runtime registers it.
+  spend.register(out.snapshots.spendSource())
   rigs.push(out)
   return out
 }
@@ -2794,5 +2799,476 @@ describe('Making a test machine from a snapshot', function () {
     )
     // Ready, it no longer holds the snapshot.
     assert.equal(r.snapshots.delete(r.other.actor, t).state, 'deleting')
+  })
+})
+
+/** A reaper over the snapshots' sources only, on the rig's clock. */
+function snapshotReaper(r: Rig): Reaper {
+  const reaper = new Reaper({
+    now: r.clock.now,
+    log: (line): void => {
+      r.relay.logs.push(line)
+    },
+  })
+  for (const source of r.snapshots.reapSources()) reaper.register(source)
+  return reaper
+}
+
+/** Sets a snapshot's expiry. */
+const expire = (r: Rig, id: string, at: number): void => {
+  r.relay.database.db
+    .prepare('UPDATE test_snapshots SET expires_at=? WHERE id=?')
+    .run(at, id)
+}
+
+/** A provider snapshot nobody recorded, as DigitalOcean would list it. */
+const providerSnapshot = (r: Rig, id: string, name: string): void => {
+  r.cloud.snapshotList.set(id, {
+    id,
+    name,
+    sizeGb: 1,
+    createdAt: r.clock.now(),
+    regions: ['nyc3'],
+    minDiskGb: 25,
+    from: 'elsewhere',
+  })
+}
+
+describe('Snapshot expiry, the reaper and spend', function () {
+  this.timeout(60_000)
+
+  it('deletes an expired available snapshot as ttl; a requested delete is request; an expired failed one is left', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const reaper = snapshotReaper(r)
+    const taken = await r.snapshots.take(r.lease.actor, a, {
+      name: 'e4-ttl',
+      ttlHours: 1,
+    })
+    await settled(r, taken.id, 'available')
+    const providerId = row(r, taken.id).provider_id!
+    r.cloud.holdActions.add('snapshot')
+    const failing = await r.snapshots.take(r.lease.actor, a, { ttlHours: 1 })
+    await r.relay.until(
+      () => row(r, failing.id).action_id != null,
+      'the action',
+    )
+    r.cloud.release(row(r, failing.id).action_id!, 'errored')
+    await settled(r, failing.id, 'failed')
+    r.cloud.holdActions.clear()
+    // Not yet: a minute before the expiry.
+    r.clock.advance(HOUR - 60_000)
+    await reaper.tick()
+    assert.equal(row(r, taken.id).state, 'available')
+    r.clock.advance(60_000)
+    await reaper.tick()
+    const gone = r.snapshots.get(taken.id)
+    assert.equal(gone.state, 'deleted')
+    assert.equal(gone.deletedVia, 'ttl')
+    assert.equal('reason' in gone, false)
+    assert.equal(gone.deletedAt, r.clock.now())
+    assert(r.cloud.deletedSnapshots.includes(providerId))
+    assert.equal(row(r, failing.id).state, 'failed')
+    assert.equal(row(r, failing.id).deleted_via, null)
+    // The name is free again.
+    const again = await snapshotOf(r, a, 'e4-ttl', r.manage)
+    assert.notEqual(again, taken.id)
+    assert.equal(r.snapshots.get('e4-ttl').id, again)
+    r.snapshots.delete(r.other.actor, again)
+    await settled(r, again, 'deleted')
+    assert.equal(r.snapshots.get(again).deletedVia, 'request')
+    assert.deepEqual(
+      audits(r).filter((entry) => entry.action === 'testSnapshot.delete'),
+      [
+        { action: 'testSnapshot.delete', target: taken.id, via: 'reaper ttl' },
+        {
+          action: 'testSnapshot.delete',
+          target: again,
+          via: r.other.actor.label,
+        },
+      ],
+    )
+  })
+
+  it('slides the expiry: a snapshot restored from and made from an hour before it expires outlives that expiry, and goes one TTL after its last use', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const reaper = snapshotReaper(r)
+    const s = (
+      await r.snapshots.take(r.lease.actor, a, { name: 'slide', ttlHours: 2 })
+    ).id
+    await settled(r, s, 'available')
+    const first = row(r, s).expires_at
+    assert.equal(first, r.clock.now() + 2 * HOUR)
+    // An hour before the expiry, the machine is restored from it.
+    r.clock.advance(HOUR)
+    r.snapshots.restore(r.lease.actor, a, { snapshot: 'slide' })
+    await restored(r, a, 'done')
+    assert.equal(row(r, s).expires_at, r.clock.now() + 2 * HOUR)
+    // Then, an hour before that expiry, a machine is made from it.
+    r.clock.advance(HOUR)
+    const made = await r.relay.machines.create(r.other.actor, from(s))
+    await r.relay.until(
+      () => machineRow(r, made.id).state === 'ready',
+      `${made.id} ready`,
+    )
+    const last = r.clock.now()
+    assert.equal(row(r, s).expires_at, last + 2 * HOUR)
+    // Past the first expiry and the restore's: it stays.
+    r.clock.advance(60_000)
+    assert(r.clock.now() > first)
+    await reaper.tick()
+    r.clock.advance(HOUR)
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'available')
+    r.clock.advance(last + 2 * HOUR - r.clock.now() - 1)
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'available')
+    r.clock.advance(1)
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'deleted')
+    assert.equal(row(r, s).deleted_via, 'ttl')
+  })
+
+  it('has no owner pass: revoking the key that took a snapshot, and disabling its account, delete nothing', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'kept')
+    r.relay.database.db
+      .prepare(
+        "INSERT INTO accounts(id,name,email,role,created_at) VALUES(7,'Dev','dev@example.test','manager',0)",
+      )
+      .run()
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET creator_account=7 WHERE id=?')
+      .run(s)
+    r.relay.keys.revoke(localOperator, r.lease.id)
+    r.relay.database.db
+      .prepare('UPDATE accounts SET disabled=1 WHERE id=7')
+      .run()
+    const reaper = snapshotReaper(r)
+    for (const source of r.relay.machines.reapSources()) reaper.register(source)
+    for (let tick = 0; tick < 3; tick++) await reaper.tick()
+    assert.equal(row(r, s).state, 'available')
+    assert.deepEqual(r.cloud.deletedSnapshots, [])
+    assert.equal(
+      r.relay.database.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM test_snapshots WHERE deleted_via IS NOT NULL AND deleted_via NOT IN ('request','ttl')",
+        )
+        .get()!.n,
+      0,
+    )
+  })
+
+  it('retries a delete left deleting on each tick, names it in the log from the 10th failure, and ends it deleted', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'stuck')
+    const reaper = snapshotReaper(r)
+    r.cloud.failDeleteSnapshot = 'unavailable'
+    r.snapshots.delete(r.lease.actor, s)
+    await r.relay.until(() => row(r, s).delete_attempts === 1, 'one failure')
+    const named = (): number =>
+      r.relay.logs.filter((line) =>
+        line.startsWith(
+          `Snapshot ${s} (mason-tm-m0-${s}) is still not deleted`,
+        ),
+      ).length
+    for (let attempt = 2; attempt <= 9; attempt++) {
+      await reaper.tick()
+      assert.equal(row(r, s).delete_attempts, attempt)
+    }
+    assert.equal(named(), 0)
+    await reaper.tick()
+    assert.equal(row(r, s).delete_attempts, 10)
+    assert.equal(named(), 1)
+    assert(
+      r.relay.logs.includes(
+        `Snapshot ${s} (mason-tm-m0-${s}) is still not deleted after 10 attempts; delete it at the provider by hand`,
+      ),
+    )
+    await reaper.tick()
+    assert.equal(named(), 2)
+    assert.equal(row(r, s).state, 'deleting')
+    r.cloud.failDeleteSnapshot = undefined
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'deleted')
+    assert.equal(row(r, s).deleted_via, 'request')
+    // A deleted row is not retried.
+    await reaper.tick()
+    assert.equal(named(), 2)
+  })
+
+  it('deletes an orphan after two listings; never a creating row’s, a live one’s, a pool’s or another master’s', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const live = await snapshotOf(r, a, 'live')
+    // A snapshot whose action failed, but whose disk landed later.
+    r.cloud.holdActions.add('snapshot')
+    const late = await r.snapshots.take(r.lease.actor, a, {})
+    await r.relay.until(() => row(r, late.id).action_id != null, 'the action')
+    r.cloud.release(row(r, late.id).action_id!, 'errored')
+    await settled(r, late.id, 'failed')
+    providerSnapshot(r, '9001', `mason-tm-m0-${late.id}`)
+    // A snapshot still being taken, whose disk the provider already lists.
+    const creating = await r.snapshots.take(r.lease.actor, a, {})
+    await r.relay.until(
+      () => row(r, creating.id).action_id != null,
+      'the action',
+    )
+    providerSnapshot(r, '9002', `mason-tm-m0-${creating.id}`)
+    providerSnapshot(r, '9003', 'mason-pool-m0-linux-1')
+    providerSnapshot(r, '9004', 'mason-tm-m1-ts-aaaaaaaaaa')
+    const reaper = snapshotReaper(r)
+    await reaper.tick()
+    assert.deepEqual(r.cloud.deletedSnapshots, [])
+    // Seen in one listing only: an orphan that comes and goes is never deleted.
+    providerSnapshot(r, '9005', 'mason-tm-m0-ts-bbbbbbbbbb')
+    await reaper.tick()
+    assert.deepEqual(r.cloud.deletedSnapshots, ['9001'])
+    r.cloud.snapshotList.delete('9005')
+    await reaper.tick()
+    assert.deepEqual(r.cloud.deletedSnapshots, ['9001'])
+    assert.equal(row(r, live).state, 'available')
+    assert.equal(row(r, creating.id).state, 'creating')
+    assert.equal(row(r, late.id).state, 'failed')
+    assert.deepEqual(
+      audits(r).filter((entry) => entry.via === 'reaper orphan'),
+      [
+        {
+          action: 'testSnapshot.delete',
+          target: `mason-tm-m0-${late.id}`,
+          via: 'reaper orphan',
+        },
+      ],
+    )
+    assert(
+      r.relay.logs.includes(
+        `Deleted orphan snapshot mason-tm-m0-${late.id} (digitalocean do-test 9001)`,
+      ),
+    )
+    r.cloud.release(row(r, creating.id).action_id!)
+  })
+
+  it('skips a snapshot in use, and goes on past a throwing provider to the next source', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'used')
+    expire(r, s, r.clock.now() - 1)
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_machines SET state='creating', from_snapshot=? WHERE id=?",
+      )
+      .run(s, a)
+    const reaper = snapshotReaper(r)
+    const later: string[] = []
+    reaper.register({
+      kind: 'later',
+      due: () => ['x'],
+      reap: async (item) => {
+        later.push(item)
+        await Promise.resolve()
+      },
+    })
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'available')
+    // Asked directly, as when a use lands between the listing and the reap.
+    const ttl = r.snapshots
+      .reapSources()
+      .find((source) => source.kind === 'testSnapshots ttl')!
+    await ttl.reap(s as never)
+    assert.equal(row(r, s).state, 'available')
+    r.relay.database.db
+      .prepare("UPDATE test_machines SET state='ready' WHERE id=?")
+      .run(a)
+    // The provider throws on the listing and on the delete.
+    r.cloud.snapshots = async (): Promise<never> => {
+      await Promise.resolve()
+      throw new ProviderError('Fake listing failure', 'unavailable')
+    }
+    r.cloud.failDeleteSnapshot = 'unavailable'
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'deleting')
+    assert.equal(row(r, s).delete_attempts, 1)
+    assert(
+      r.relay.logs.includes(
+        'The reaper could not list testSnapshots orphan: Fake listing failure',
+      ),
+    )
+    assert.deepEqual(later, ['x', 'x'])
+    // An unexpired one is not due, nor is one already deleting.
+    assert.deepEqual(await ttl.due(r.clock.now()), [])
+  })
+
+  it('races a create from an expired snapshot: a tick first makes the create 409 deleting; a create first is in use and renewed', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const reaper = snapshotReaper(r)
+    const s = await snapshotOf(r, a, 'race')
+    expire(r, s, r.clock.now() - 1)
+    const count = (): number =>
+      (
+        r.relay.database.db
+          .prepare('SELECT COUNT(*) AS n FROM test_machines')
+          .get() as { n: number }
+      ).n
+    const before = count()
+    let release!: () => void
+    r.doTest.gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const creating = r.relay.machines.create(r.lease.actor, from('race'))
+    await r.relay.until(() => r.doTest.asked === 1, 'the catalog asked')
+    // The tick lands while the create waits; its delete fails once, so the
+    // snapshot is still deleting when the create commits.
+    r.cloud.failDeleteSnapshot = 'unavailable'
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'deleting')
+    release()
+    await rejects(creating, Conflict, `Snapshot ${s} is deleting`)
+    assert.equal(count(), before)
+    assert.equal(r.doTest.made.length, 0)
+    r.cloud.failDeleteSnapshot = undefined
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'deleted')
+    assert.equal(row(r, s).deleted_via, 'ttl')
+
+    // The other order: the create commits first.
+    r.doTest.gate = undefined
+    const t = await snapshotOf(r, a, 'race2')
+    expire(r, t, r.clock.now() - 1)
+    let made!: () => void
+    r.doTest.createGate = new Promise<void>((resolve) => {
+      made = resolve
+    })
+    const answer = await r.relay.machines.create(r.lease.actor, from(t))
+    assert.equal(answer.state, 'creating')
+    assert.equal(row(r, t).expires_at, r.clock.now() + 168 * HOUR)
+    await reaper.tick()
+    assert.equal(row(r, t).state, 'available')
+    made()
+    await r.relay.until(
+      () => machineRow(r, answer.id).state === 'ready',
+      `${answer.id} ready`,
+    )
+  })
+
+  it('prices snapshot storage for the instance: size × $0.06 × its share of the month, from completion to deletion, split at months', async () => {
+    const r = rig()
+    const a = await machine(r)
+    r.cloud.snapshotSizeGb = 10
+    const half = await snapshotOf(r, a, 'half')
+    const spans = await snapshotOf(r, a, 'spans')
+    r.cloud.holdActions.add('snapshot')
+    const creating = await r.snapshots.take(r.lease.actor, a, {})
+    await r.relay.until(
+      () => row(r, creating.id).action_id != null,
+      'the action',
+    )
+    const set = (
+      id: string,
+      completed: number,
+      deleted: number | null,
+    ): void => {
+      r.relay.database.db
+        .prepare(
+          'UPDATE test_snapshots SET completed_at=?, deleted_at=? WHERE id=?',
+        )
+        .run(completed, deleted, id)
+    }
+    const dec = Date.UTC(2026, 11, 1)
+    const jan = Date.UTC(2027, 0, 1)
+    const nov = Date.UTC(2026, 10, 1)
+    // Alive the first half of December.
+    set(half, dec, dec + (jan - dec) / 2)
+    // Alive from mid-November on.
+    set(spans, Date.UTC(2026, 10, 16), null)
+    const source = r.snapshots.spendSource()
+    assert.equal(source.kind, 'testSnapshots')
+    const december = await source.rows(dec, jan)
+    const close = (actual: number, expected: number): void =>
+      assert(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`)
+    assert.deepEqual(
+      december.map((entry) => entry.item).sort(),
+      [half, spans].sort(),
+    )
+    for (const entry of december) {
+      assert.equal(entry.kind, 'testSnapshots')
+      assert.equal(entry.owner, 'instance')
+      assert.equal('project' in entry, false)
+    }
+    const of = (rows: SpendRow[], id: string): SpendRow =>
+      rows.find((entry) => entry.item === id)!
+    close(of(december, half).dollars, 10 * 0.06 * 0.5)
+    close(of(december, half).hours!, 31 * 12)
+    close(of(december, spans).dollars, 10 * 0.06)
+    // November: half of its 30 days, for the one alive then.
+    const november = await source.rows(nov, dec)
+    assert.deepEqual(
+      november.map((entry) => entry.item),
+      [spans],
+    )
+    close(november[0]!.dollars, 10 * 0.06 * 0.5)
+    // A creating one has no size yet, and costs nothing.
+    assert(!december.some((entry) => entry.item === creating.id))
+    // The line up to now: both, for 1.5 days of December's 31.
+    const now = r.clock.now()
+    assert.equal(now, Date.UTC(2026, 11, 2, 12))
+    const line = await r.snapshots.spendLine('2026-12')
+    assert.equal(line.count, 2)
+    close(line.dollars, Math.round(2 * 10 * 0.06 * (1.5 / 31) * 1e6) / 1e6)
+    assert.deepEqual(await r.snapshots.spendLine('2026-11'), {
+      count: 1,
+      dollars: 0.3,
+    })
+    assert.deepEqual(await r.snapshots.spendLine('2027-01'), {
+      count: 0,
+      dollars: 0,
+    })
+    await rejects(
+      () => r.snapshots.spendLine('2026-1'),
+      Error,
+      'month is YYYY-MM',
+    )
+    // CloudSpend's total counts them beside the machines.
+    const machines = (
+      await r.relay.machines.spendSource().rows(dec, now)
+    ).reduce((sum, entry) => sum + entry.dollars, 0)
+    close(await r.spend.total(), machines + 2 * 10 * 0.06 * (1.5 / 31))
+    assert(r.snapshots.storedSince(dec))
+    set(half, nov, nov + HOUR)
+    set(spans, nov, nov + HOUR)
+    assert(!r.snapshots.storedSince(dec))
+    assert(r.snapshots.storedSince(nov))
+    r.cloud.release(row(r, creating.id).action_id!)
+  })
+
+  it('refuses a snapshot once snapshot storage alone has spent the budget', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const big = await snapshotOf(r, a, 'big')
+    // 1 TB stored since the month began: 1.5 days of December's 31.
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET size_gb=?, completed_at=? WHERE id=?')
+      .run(1000, Date.UTC(2026, 11, 1), big)
+    r.budget.dollars = 2.9
+    assert.equal(
+      (
+        await r.relay.machines
+          .spendSource()
+          .rows(Date.UTC(2026, 11, 1), r.clock.now())
+      ).reduce((sum, entry) => sum + entry.dollars, 0),
+      0,
+    )
+    assert((await r.spend.total()) >= 2.9)
+    await rejects(
+      r.snapshots.take(r.lease.actor, a, {}),
+      Conflict,
+      'The monthly cloud budget of $2.9 is spent',
+    )
+    r.budget.dollars = 3
+    const taken = await r.snapshots.take(r.lease.actor, a, {})
+    await settled(r, taken.id, 'available')
   })
 })

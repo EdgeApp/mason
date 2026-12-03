@@ -63,9 +63,9 @@ export interface CloudBudget {
   monthly: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
-  /** Dollars spent this month across pools, test machines and test storage. */
+  /** Dollars spent this month across pools, test machines and their snapshots, and test storage. */
   spent?: number
-  /** The test machines' share of `spent`. */
+  /** The test machines' share of `spent`, their snapshots' storage included. */
   testMachines?: number
   /**
    * This month's dollars for the address pool's unassigned reserved IPs,
