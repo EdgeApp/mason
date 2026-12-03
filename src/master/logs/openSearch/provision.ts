@@ -209,6 +209,13 @@ export class Provisioner {
       const value = this.config.setting()
       if (value.provisioned != null && value.provisioned.state !== 'failed')
         throw new ProvisionRefused('A cluster is already provisioned', 409)
+      // A failed cluster that was created is still in the account: its
+      // record is what Delete cluster deletes it by.
+      if (value.provisioned != null && value.provisioned.databaseId !== '')
+        throw new ProvisionRefused(
+          `${value.provisioned.name} is still in your DigitalOcean account: delete it first`,
+          409,
+        )
       if (value.store === 'opensearch')
         throw new ProvisionRefused(
           'Disconnect first: the logs are kept in OpenSearch',
@@ -246,7 +253,14 @@ export class Provisioner {
           version,
           state: 'creating',
         }
-        await this.config.save(actor, provisioned)
+        try {
+          await this.config.save(actor, provisioned)
+        } catch (error) {
+          // Unrecorded, the cluster would be billed with nothing to delete
+          // it by: it goes again.
+          await this.unrecorded(api, provisioned, error as Error)
+          throw error
+        }
         this.log(
           `Creating the Managed OpenSearch cluster ${name} on DigitalOcean (${region}, ${size}, version ${version})`,
         )
@@ -266,6 +280,24 @@ export class Provisioner {
         throw new ProvisionRefused(error.message, 400, error.kind)
       }
     })
+  }
+
+  /** Deletes a cluster just created whose record could not be saved. */
+  private async unrecorded(
+    api: DigitalOcean,
+    cluster: ProvisionedCluster,
+    error: Error,
+  ): Promise<void> {
+    this.log(
+      `Saving the new cluster ${cluster.name} failed (${error.message}): deleting it`,
+    )
+    try {
+      await api.deleteDatabase(cluster.databaseId)
+    } catch (deleting) {
+      this.log(
+        `Deleting ${cluster.name} (${cluster.databaseId}) failed: ${(deleting as Error).message}; it is left in your DigitalOcean account`,
+      )
+    }
   }
 
   /** Reads the cluster after `ms`, until it is online. */

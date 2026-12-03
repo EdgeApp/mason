@@ -408,6 +408,19 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
       /^mason-logs-abcdef12 is still not online after 45 minutes; the cluster is left in your DigitalOcean account$/,
     )
     assert.equal(timers.pending.size, 0)
+    // The failed cluster is still in the account: Create waits for its Delete.
+    const left = provisioned().databaseId
+    assert.notEqual(left, '')
+    await assert.rejects(
+      create(),
+      refused(
+        409,
+        /^mason-logs-abcdef12 is still in your DigitalOcean account: delete it first$/,
+      ),
+    )
+    assert.equal(provisioned().databaseId, left)
+    await shipping.provisioner.delete(admin, { confirm: NAME })
+    assert(requests().includes(`DELETE /v2/databases/${left}`))
     await create()
     api.failNext = [401]
     await poll()
@@ -420,6 +433,30 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
         'local operator settings.set logShipping',
       ],
     )
+  })
+
+  it('a created cluster whose record cannot be saved is deleted again', async () => {
+    shipping = await open({
+      save: async (who, input): Promise<unknown> => {
+        const given = (input as { provisioned?: { state?: string } })
+          .provisioned
+        if (given?.state === 'creating') throw new Error('the disk is full')
+        return await settings.set(who, 'logShipping', input)
+      },
+    })
+    await endpoints()
+    await assert.rejects(create(), /the disk is full/)
+    assert(api.requests.some((r) => r.method === 'POST'))
+    assert.equal(
+      requests().filter((line) => line.startsWith('DELETE /v2/databases/'))
+        .length,
+      1,
+    )
+    assert(
+      logs.some((line) => /deleting it$/.test(line)),
+      logs.join('\n'),
+    )
+    assert.equal(value().provisioned, undefined)
   })
 
   it('a restart while creating resumes the wait at once', async () => {
