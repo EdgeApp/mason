@@ -186,7 +186,14 @@ describe('the workers’ key replicas', function () {
         'role',
         'disabled',
         'removed_at',
+        'name',
       ]),
+    )
+    // Each account's name, for the worker's page: its display name, else its username.
+    assert(
+      snapshot.entities.workerAccount!.some(
+        (value) => value.row.id === person && value.row.name === 'Devon',
+      ),
     )
     assert(
       snapshot.entities.workerAccount!.some(
@@ -210,7 +217,10 @@ describe('the workers’ key replicas', function () {
       'listed key name',
       ...passwords.map((row) => row.password),
     ])
-      assert(!text.includes(secret), 'the snapshot holds a secret or a name')
+      assert(
+        !text.includes(secret),
+        'the snapshot holds a secret or a key name',
+      )
     // No host sync carries the worker's accounts.
     assert.equal('workerAccount' in master.changes.entities, false)
     const hostSnapshot = master.changes.snapshot()

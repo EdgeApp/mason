@@ -563,3 +563,66 @@ export const asEngineLeases = asObject({
 
 /** `POST /api/v2/test-devices/leases`. */
 export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })
+
+/** `GET /api/v2/worker/runs` on a worker's own listener, with `runs.read`. */
+export const WORKER_RUNS_PATH = '/api/v2/worker/runs'
+
+/** `GET /api/v2/worker/master` on a worker's own listener, with `testDevices.read`. */
+export const WORKER_MASTER_PATH = '/api/v2/worker/master'
+
+/** A stage a worker ran for a run: `result` and `finished` once it was reported. */
+export interface WorkerRun {
+  /** `<job>/<stage>/<attempt>`. */
+  key: string
+  project: string
+  branch: string
+  runId: string
+  stage: string
+  /** Milliseconds since the epoch. */
+  started: number
+  result?: string
+  finished?: number
+}
+
+/** `GET /api/v2/worker/runs`: the stages running now, and the newest 20 reported, newest first. */
+export interface WorkerRuns {
+  current: WorkerRun[]
+  recent: WorkerRun[]
+}
+
+/** `GET /api/v2/worker/master`: the master this worker is paired with, as its replica knows it. */
+export interface WorkerMaster {
+  /** The master's web origin's host name; absent until the master sets its origin. */
+  name?: string
+  /** The master's web origin (the `master` setting's, else the `host` setting's). */
+  address?: string
+  /** Whether the link to the master is up. */
+  connected: boolean
+  /** When the worker last knew its link was up, in milliseconds since the epoch. */
+  lastSeen?: number
+  state: 'ok' | 'waitingForMaster' | 'offlineGraceOver'
+}
+
+export const asWorkerRun = asObject<WorkerRun>({
+  key: asString,
+  project: asString,
+  branch: asString,
+  runId: asString,
+  stage: asString,
+  started: asNumber,
+  result: asOptional(asString),
+  finished: asOptional(asNumber),
+})
+
+export const asWorkerRuns = asObject<WorkerRuns>({
+  current: asArray(asWorkerRun),
+  recent: asArray(asWorkerRun),
+})
+
+export const asWorkerMaster = asObject<WorkerMaster>({
+  name: asOptional(asString),
+  address: asOptional(asString),
+  connected: asBoolean,
+  lastSeen: asOptional(asNumber),
+  state: asValue('ok', 'waitingForMaster', 'offlineGraceOver'),
+})

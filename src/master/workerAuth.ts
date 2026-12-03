@@ -26,14 +26,17 @@ const PAGE_HOLD_MS = 5 * 60_000
 const watched = new Set(['key', 'account', 'setting'])
 
 /**
- * Every account's role and state, for a key's creator: what a worker needs
- * to cap a key at its creator's role, and nothing else (no name, no email,
- * no password hash). Not a `Changes` entity, so no host sync carries it.
+ * Every account's role and state, for a key's creator and a ticket's
+ * session, and its name (its display name, else its username) for the
+ * worker's page: nothing else (no email, no password hash). Not a
+ * `Changes` entity, so no host sync carries it.
  */
 function workerAccounts(db: DatabaseSync): Projected[] {
   return (
     db
-      .prepare('SELECT id,role,disabled,removed_at FROM accounts ORDER BY id')
+      .prepare(
+        "SELECT id,role,disabled,removed_at,COALESCE(NULLIF(name,''),username) AS name FROM accounts ORDER BY id",
+      )
       .all() as Array<Record<string, unknown>>
   ).map((row) => ({ row: { ...row } }))
 }

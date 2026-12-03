@@ -10,15 +10,29 @@ import express from 'express'
 import type { Link } from '../link/link.js'
 import { readPrivate, writePrivate } from '../node/dataDir.js'
 import { InvalidTicket, verifyDeviceTicket } from '../master/deviceTickets.js'
-import { actorPermissions, permissionsOf } from '../master/permissions.js'
-import { asRole, type Actor } from '../master/roles.js'
+import {
+  actorPermissions,
+  allowRole,
+  covers,
+  permissionsOf,
+} from '../master/permissions.js'
+import { asRole, Forbidden, type Actor } from '../master/roles.js'
+import { assetRoutes } from '../node/assets.js'
 import { engineInfo, type EngineStatus } from '../node/engine.js'
 import { nodeInfoRoutes, releaseInfo } from '../node/nodeInfo.js'
 import {
   testDevicesRoutes,
   type TestDevicesEngine,
 } from '../node/testDevices.js'
-import type { WorkerNodeInfo } from '../shared/api/index.js'
+import { sendShell, webAppRoutes } from '../node/webRoutes.js'
+import {
+  WORKER_MASTER_PATH,
+  WORKER_RUNS_PATH,
+  type SessionInfo,
+  type WorkerMaster,
+  type WorkerNodeInfo,
+  type WorkerRuns,
+} from '../shared/api/index.js'
 import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
 import { isPermission, type Permission } from '../shared/permissions.js'
 import { safeReturn } from '../shared/routes.js'
@@ -28,6 +42,7 @@ import {
   WAITING_FOR_MASTER,
   type AuthReplica,
 } from './authReplica.js'
+import type { Journal } from './journal.js'
 
 export interface WorkerWebContext {
   /** The version the worker answers in `GET /api/v2/node` and judges CLIs by; this release's unless a test names another. */
@@ -48,6 +63,10 @@ export interface WorkerWebContext {
   sessionKey?: Buffer
   /** Milliseconds since the epoch, for tickets and sessions; tests move it. */
   now?: () => number
+  /** The worker's journal, whose stage runs its page lists; none lists none. */
+  journal?: Journal
+  /** The web app's bundle directory; the built one by default. */
+  webDir?: string
 }
 
 /** The worker's `GET /api/v2/node`. */
@@ -224,6 +243,53 @@ function signInOrigin(replica: AuthReplica | undefined): string | undefined {
   return undefined
 }
 
+/** The master's web origin, as the replica holds it: the `master` setting's, else the `host` setting's. */
+function masterOrigin(replica: AuthReplica | undefined): string | undefined {
+  for (const area of ['master', 'host'] as const) {
+    const origin = replica?.setting(area)?.origin
+    if (typeof origin === 'string' && /^https?:\/\//.test(origin))
+      return origin.replace(/\/+$/, '')
+  }
+  return undefined
+}
+
+/** `GET /api/v2/worker/master`: the master, its address and whether the link is up. */
+export function workerMaster(context: WorkerWebContext): WorkerMaster {
+  const address = masterOrigin(context.replica)
+  let name: string | undefined
+  try {
+    name = address == null ? undefined : new URL(address).hostname
+  } catch {
+    name = undefined
+  }
+  const lastSeen = context.replica?.contactAt()
+  return {
+    ...(name == null ? {} : { name }),
+    ...(address == null ? {} : { address }),
+    connected: context.link() != null,
+    ...(lastSeen == null ? {} : { lastSeen }),
+    state: workerNodeInfo(context).state,
+  }
+}
+
+/**
+ * `GET /api/v2/worker/runs`: the stage runs this worker runs and the ones
+ * it reported, under the master's rule for runs: `runs.read`, and a scoped
+ * key sees only the projects and branches its scopes cover.
+ */
+export function workerRuns(
+  actor: Actor,
+  journal: Journal | undefined,
+): WorkerRuns {
+  allowRole(actor, 'runs.read')
+  const visible = (run: { project: string; branch: string }): boolean =>
+    covers(actor, { project: run.project, branch: run.branch })
+  return {
+    current: (journal?.currentStages() ?? []).filter(visible),
+    recent: (journal?.recentStages() ?? []).filter(visible),
+  }
+}
+
 /** A browser's page request: one that accepts HTML. */
 const wantsPage = (req: express.Request): boolean =>
   /\btext\/html\b/.test(req.get('accept') ?? '')
@@ -371,15 +437,31 @@ function ticketRoute(
   }
 }
 
+/** Answers a refusal from the master's rules as JSON, and anything else to express. */
+function refused(
+  res: express.Response,
+  next: express.NextFunction,
+  error: unknown,
+): void {
+  if (error instanceof Forbidden) {
+    res.status(403).json({ error: error.message })
+    return
+  }
+  next(error)
+}
+
 /**
  * A worker's own HTTPS listener (`masond worker --port`, 9320 by default).
  * Anonymous: `GET /api/v2/node` and `GET /ticket`, where a device ticket
  * becomes a worker session. Everything else needs a key from the worker's
- * replica of its master's, or that session: the device engine's
- * `/api/v2/test-devices`, and `GET /api/v2/session` for a session. A
- * browser without either is sent to sign in and comes back. No web page
- * yet; every other path is 404. Without a replica (a test's), every
- * credential is 503: the worker waits for its master.
+ * replica of its master's, or that session: the worker's page (`/`, the
+ * shell under `/_web` and the app's assets), the device engine's
+ * `/api/v2/test-devices`, `GET /api/v2/worker/master` and
+ * `/api/v2/worker/runs` for the page, and `GET /api/v2/session` for a
+ * session. A browser without either is sent to sign in and comes back.
+ * Any other page is the shell with 404, and any other path 404 JSON.
+ * Without a replica (a test's), every credential is 503: the worker waits
+ * for its master.
  */
 export function workerApp(context: WorkerWebContext): express.Express {
   const sessions = new WorkerSessions(context.sessionKey ?? randomBytes(32))
@@ -404,14 +486,40 @@ export function workerApp(context: WorkerWebContext): express.Express {
       return
     }
     const actor = res.locals.actor as Actor
-    res.json({
-      sub: claims.sub,
+    const session: SessionInfo & { sub: string } = {
+      accountId: actor.accountId!,
+      name:
+        context.replica?.account(actor.accountId!)?.name ??
+        `account:${actor.accountId!}`,
       role: actor.role,
       permissions: actorPermissions(actor).filter((name) =>
         claims.perms.includes(name),
       ),
       csrf: claims.csrf,
-    })
+      emails: [],
+      sub: claims.sub,
+    }
+    res.json(session)
+  })
+  app.get(WORKER_MASTER_PATH, (_req, res, next) => {
+    try {
+      allowRole(res.locals.actor as Actor, 'testDevices.read')
+      res.json(workerMaster(context))
+    } catch (error) {
+      refused(res, next, error)
+    }
+  })
+  app.get(WORKER_RUNS_PATH, (_req, res, next) => {
+    try {
+      res.json(workerRuns(res.locals.actor as Actor, context.journal))
+    } catch (error) {
+      refused(res, next, error)
+    }
+  })
+  app.use(assetRoutes())
+  app.use(webAppRoutes(context.webDir == null ? {} : { dir: context.webDir }))
+  app.get('/', (_req, res) => {
+    sendShell(res, context.webDir == null ? {} : { dir: context.webDir })
   })
   app.use(
     testDevicesRoutes({
@@ -421,6 +529,16 @@ export function workerApp(context: WorkerWebContext): express.Express {
       },
     }),
   )
+  app.get('/{*path}', (req, res, next) => {
+    if (!wantsPage(req)) {
+      next()
+      return
+    }
+    sendShell(res, {
+      status: 404,
+      ...(context.webDir == null ? {} : { dir: context.webDir }),
+    })
+  })
   app.use((_req, res) => {
     res.status(404).json({ error: 'Not found' })
   })

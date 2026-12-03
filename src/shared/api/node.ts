@@ -95,8 +95,9 @@ export const asNodeInfo = asObject<NodeInfo>({
 
 /**
  * A worker's `GET /api/v2/node` on its own listener (`masond worker
- * --port`, 9320 by default), which serves only this and
- * `/api/v2/test-devices`. A worker never serves the web app.
+ * --port`, 9320 by default), the one route it answers anonymously. Behind
+ * a device ticket's session or a key it serves its own page (the web app
+ * with `workerProfile`), `/api/v2/test-devices` and the page's reads.
  */
 export interface WorkerNodeInfo {
   role: 'worker'

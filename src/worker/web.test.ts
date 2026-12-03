@@ -23,7 +23,7 @@ import { nodeName } from '../node/engine.js'
 import { savedMeshName } from '../node/mesh.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { signPrincipal, type Principal } from '../node/principal.js'
-import { asWorkerNodeInfo } from '../shared/api/index.js'
+import { asWorkerNodeInfo, type WorkerRun } from '../shared/api/index.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import {
@@ -41,7 +41,9 @@ import {
 import { Journal } from './journal.js'
 import {
   workerApp,
+  workerMaster,
   workerNodeInfo,
+  workerRuns,
   workerSessionKey,
   WorkerSessions,
   WORKER_SESSION_MS,
@@ -249,7 +251,7 @@ describe('a worker’s own listener', function () {
     assert.equal(worker.status().pin, worker.web!.certificate!.pin)
   })
 
-  it('answers WorkerNodeInfo to anyone, and 404 JSON for everything else', async () => {
+  it('answers WorkerNodeInfo to anyone, its page to a key, and 404 JSON for everything else', async () => {
     const reply = await get('/api/v2/node')
     assert.equal(reply.status, 200)
     const info = asWorkerNodeInfo(await reply.json())
@@ -258,10 +260,15 @@ describe('a worker’s own listener', function () {
     assert.equal(info.version, version)
     assert.equal(info.engine?.state, 'running')
     assert.equal(info.engine?.version, FAKE_ENGINE_VERSION)
-    for (const route of ['/', '/api/v2/runs', '/health', '/_web/']) {
+    for (const route of ['/api/v2/runs', '/health', '/api/v2/status']) {
       const other = await get(route, bearer('developer'))
       assert.equal(other.status, 404, route)
       assert.deepEqual(await other.json(), { error: 'Not found' }, route)
+    }
+    for (const route of ['/', '/_web/']) {
+      const page = await get(route, bearer('developer'))
+      assert.equal(page.status, 200, route)
+      assert.match(page.headers.get('content-type')!, /text\/html/, route)
     }
     assert.equal(reply.headers.get('cache-control'), 'no-store')
   })
@@ -957,5 +964,336 @@ describe('a worker’s device tickets and sessions', () => {
     const renewed = workerSessionKey(dir)
     assert.equal(renewed.length, 32)
     assert.notDeepEqual(renewed, key)
+  })
+})
+
+describe('a worker’s page and its reads', () => {
+  const FP = 'mldsa65:' + 'p'.repeat(43)
+  const pair = generateKeyPairSync('ml-dsa-65')
+  const clock = { now: 1_800_000_000_000 }
+  const HOUR = 3_600_000
+  let revision = 1
+  let db: DatabaseSync
+  let replica: AuthReplica
+  let journal: Journal
+  let linked: Link | undefined
+  let server: Server
+  let base: string
+  let webDir: string
+  const tokens = new Map<string, string>()
+  /** A key row as the master's projection sends it, and its token. */
+  const keyRow = (
+    name: string,
+    fields: { role?: string; permissions?: string[]; projects?: string[] },
+  ): Record<string, unknown> => {
+    const id = randomBytes(16).toString('hex')
+    const token = `mason_v1_${id}.${randomBytes(32).toString('base64url').slice(0, 43)}`
+    tokens.set(name, token)
+    return {
+      id,
+      hash: createHash('sha256').update(token).digest('hex'),
+      role: fields.role ?? 'developer',
+      projects: JSON.stringify(fields.projects ?? []),
+      branches: '[]',
+      format: 'v1',
+      creator: null,
+      expires_at: null,
+      permissions:
+        fields.permissions == null ? null : JSON.stringify(fields.permissions),
+    }
+  }
+  const call = async (
+    route: string,
+    headers: Record<string, string> = {},
+  ): Promise<Response> =>
+    await fetch(base + route, { headers, redirect: 'manual' })
+  const sessionFor = async (sub: string, role: string): Promise<string> => {
+    const iat = Math.floor(clock.now / 1000)
+    const t = signDeviceTicket(
+      {
+        sub,
+        role: role as DeviceTicketClaims['role'],
+        perms: ['testDevices.read', 'testDevices.lease'],
+        node: FP,
+        iat,
+        exp: iat + 300,
+      },
+      pair.privateKey,
+    )
+    const reply = await call(`/ticket?t=${t}&next=%2F`)
+    assert.equal(reply.status, 302, await reply.text())
+    return reply.headers.get('set-cookie')!.split(';')[0]!
+  }
+  /** A stage the journal ran and reported. */
+  const ran = (n: number, project: string, result: string): void => {
+    const key = `job${n}/page/1`
+    journal.start(key, 'stage', {
+      kind: 'stage',
+      key,
+      project,
+      stage: 'page',
+      run: { id: `run${n}`, branch: 'master' },
+    })
+    journal.finish(key, { status: result })
+    journal.reported(key)
+  }
+
+  before(async () => {
+    webDir = root()
+    writeFileSync(
+      path.join(webDir, 'index.html'),
+      '<!doctype html><title>Mason</title><div id="root"></div>',
+    )
+    writeFileSync(path.join(webDir, 'app-ABCDEFGH.js'), 'console.log(1)')
+    db = new DatabaseSync(':memory:')
+    journal = new Journal(db)
+    replica = new AuthReplica(db, { now: (): number => clock.now })
+    replica.apply({
+      kind: 'snapshot',
+      revision: ++revision,
+      entities: {
+        key: [
+          { row: keyRow('developer', {}) },
+          {
+            row: keyRow('devices', {
+              permissions: ['testDevices.read'],
+            }),
+          },
+          { row: keyRow('scoped', { projects: ['pages'] }) },
+          { row: keyRow('runs-only', { permissions: ['runs.read'] }) },
+        ],
+        workerAccount: [
+          {
+            row: {
+              id: 7,
+              role: 'developer',
+              disabled: 0,
+              removed_at: null,
+              name: 'Devon',
+            },
+          },
+          {
+            row: {
+              id: 8,
+              role: 'tester',
+              disabled: 0,
+              removed_at: null,
+              name: 'Tess',
+            },
+          },
+        ],
+        setting: [
+          {
+            row: {
+              area: 'master',
+              value: JSON.stringify({
+                origin: 'https://master.example:19501/',
+              }),
+            },
+          },
+          {
+            row: {
+              area: 'host',
+              value: JSON.stringify({ origin: 'https://host.example' }),
+            },
+          },
+        ],
+      },
+    })
+    ran(1, 'pages', 'succeeded')
+    ran(2, 'other', 'failed')
+    journal.start('job3/page/1', 'stage', {
+      kind: 'stage',
+      key: 'job3/page/1',
+      project: 'pages',
+      stage: 'page',
+      run: { id: 'run3', branch: 'master' },
+    })
+    journal.start('job4/@setup/1', 'setup', {
+      kind: 'setup',
+      project: 'pages',
+    })
+    linked = someLink
+    server = createServer(
+      workerApp({
+        link: () => linked,
+        replica,
+        journal,
+        webDir,
+        masterKey: () => pair.publicKey,
+        fingerprint: FP,
+        now: (): number => clock.now,
+      }),
+    )
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+  after(() => {
+    server?.close()
+  })
+
+  it('serves its page, the shell and the bundles only to a session or a key', async () => {
+    const html = { accept: 'text/html' }
+    const anonymous = await call('/', html)
+    assert.equal(anonymous.status, 302)
+    assert.match(
+      anonymous.headers.get('location')!,
+      /^https:\/\/host\.example\/device-ticket\?node=/,
+    )
+    assert.equal((await call('/assets/web/app-ABCDEFGH.js')).status, 401)
+    assert.equal((await call('/_web')).status, 401)
+    const cookie = await sessionFor('account:7', 'developer')
+    const page = await call('/', { cookie, ...html })
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /<div id="root">/)
+    assert.match(
+      page.headers.get('content-security-policy')!,
+      /media-src blob:/,
+    )
+    assert.equal(
+      (await call('/_web/anything', { cookie, ...html })).status,
+      200,
+    )
+    const bundle = await call('/assets/web/app-ABCDEFGH.js', { cookie })
+    assert.equal(bundle.status, 200)
+    assert.match(bundle.headers.get('cache-control')!, /immutable/)
+    const keyed = await call('/', {
+      authorization: `Bearer ${tokens.get('developer')!}`,
+    })
+    assert.equal(keyed.status, 200)
+    // Another page is the shell with 404; another JSON path is 404 JSON.
+    const other = await call('/runs/12', { cookie, ...html })
+    assert.equal(other.status, 404)
+    assert.match(await other.text(), /<div id="root">/)
+    const json = await call('/api/v2/status', { cookie })
+    assert.equal(json.status, 404)
+    assert.deepEqual(await json.json(), { error: 'Not found' })
+    // The node answer stays anonymous, with P4's fields and no address.
+    const node = await call('/api/v2/node')
+    assert.equal(node.status, 200)
+    const info = (await node.json()) as Record<string, unknown>
+    assert.deepEqual(plain(asWorkerNodeInfo(info)), info)
+    assert(!JSON.stringify(info).includes('example'))
+  })
+
+  it('GET /api/v2/session answers SessionInfo with sub and the account’s name', async () => {
+    const cookie = await sessionFor('account:7', 'developer')
+    const session = (await (
+      await call('/api/v2/session', { cookie })
+    ).json()) as Record<string, unknown>
+    assert.equal(session.accountId, 7)
+    assert.equal(session.name, 'Devon')
+    assert.equal(session.role, 'developer')
+    assert.equal(session.sub, 'account:7')
+    assert.deepEqual(session.emails, [])
+    assert.match(String(session.csrf), /^[A-Za-z0-9_-]{32}$/)
+    assert.deepEqual(session.permissions, [
+      'testDevices.read',
+      'testDevices.lease',
+    ])
+  })
+
+  it('GET /api/v2/worker/master: linked, away within the grace, past it; 401 anonymous, 403 without testDevices.read', async () => {
+    const cookie = await sessionFor('account:8', 'tester')
+    replica.touch()
+    const seen = clock.now
+    const linkedNow = (await (
+      await call('/api/v2/worker/master', { cookie })
+    ).json()) as Record<string, unknown>
+    assert.deepEqual(linkedNow, {
+      name: 'master.example',
+      address: 'https://master.example:19501',
+      connected: true,
+      lastSeen: seen,
+      state: 'ok',
+    })
+    linked = undefined
+    clock.now += HOUR
+    try {
+      const away = (await (
+        await call('/api/v2/worker/master', { cookie })
+      ).json()) as Record<string, unknown>
+      assert.equal(away.connected, false)
+      assert.equal(away.lastSeen, seen)
+      assert.equal(away.state, 'waitingForMaster')
+      clock.now += 200 * HOUR
+      const over = await call('/api/v2/worker/master', { cookie })
+      assert.equal(over.status, 503)
+      assert.equal(
+        workerMaster({ link: () => undefined, replica }).state,
+        'offlineGraceOver',
+      )
+    } finally {
+      linked = someLink
+      clock.now = seen
+      replica.touch()
+    }
+    assert.equal((await call('/api/v2/worker/master')).status, 401)
+    // A key whose list lacks testDevices.read: 403 with the master's sentence.
+    const refused = await call('/api/v2/worker/master', {
+      authorization: `Bearer ${tokens.get('runs-only')!}`,
+    })
+    assert.equal(refused.status, 403)
+    assert.deepEqual(await refused.json(), {
+      error: "This key's permission list does not include testDevices.read",
+    })
+    // No origin known: the master's name and address are left out.
+    const bareDb = new DatabaseSync(':memory:')
+    new Journal(bareDb)
+    const bare = new AuthReplica(bareDb)
+    assert.deepEqual(
+      plain(workerMaster({ link: () => someLink, replica: bare })),
+      { connected: true, state: 'ok' },
+    )
+  })
+
+  it('GET /api/v2/worker/runs: current and recent stages under runs.read and a key’s scopes', async () => {
+    const developer = await sessionFor('account:7', 'developer')
+    const answer = (await (
+      await call('/api/v2/worker/runs', { cookie: developer })
+    ).json()) as { current: WorkerRun[]; recent: WorkerRun[] }
+    assert.deepEqual(
+      answer.current.map((run) => [run.key, run.result, run.finished]),
+      [['job3/page/1', undefined, undefined]],
+    )
+    assert.deepEqual(
+      answer.recent.map((run) => [run.project, run.result]),
+      [
+        ['other', 'failed'],
+        ['pages', 'succeeded'],
+      ],
+    )
+    const tester = await sessionFor('account:8', 'tester')
+    const refused = await call('/api/v2/worker/runs', { cookie: tester })
+    assert.equal(refused.status, 403)
+    assert.deepEqual(await refused.json(), {
+      error: 'Not allowed for the tester role',
+    })
+    const listed = await call('/api/v2/worker/runs', {
+      authorization: `Bearer ${tokens.get('devices')!}`,
+    })
+    assert.equal(listed.status, 403)
+    assert.deepEqual(await listed.json(), {
+      error: "This key's permission list does not include runs.read",
+    })
+    const scoped = (await (
+      await call('/api/v2/worker/runs', {
+        authorization: `Bearer ${tokens.get('scoped')!}`,
+      })
+    ).json()) as { current: WorkerRun[]; recent: WorkerRun[] }
+    assert.deepEqual(
+      [...scoped.current, ...scoped.recent].map((run) => run.project),
+      ['pages', 'pages'],
+    )
+    // No journal: nothing listed.
+    assert.deepEqual(
+      workerRuns(
+        { role: 'developer', label: 'account:7', accountId: 7 },
+        undefined,
+      ),
+      { current: [], recent: [] },
+    )
   })
 })

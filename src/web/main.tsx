@@ -1,16 +1,11 @@
 // The web app's entry: bundle-web.mjs builds it into app-[hash].js, which
 // index.html loads as a module. It reads GET /api/v2/node, picks the node's
-// profile, and mounts the router on #root (with the /_web basename inside
-// that mount).
+// profile (a worker gets its own page), and mounts the router on #root (with
+// the /_web basename inside that mount).
 import { StrictMode, useEffect, useState, type JSX } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { BrowserRouter } from 'react-router'
-import {
-  asNodeInfo,
-  NODE_PATH,
-  type NodeInfo,
-  type SignInFlow,
-} from '../shared/api/index.js'
+import { NODE_PATH, type SignInFlow } from '../shared/api/index.js'
 import { ApiClient, ApiError } from './api/client.js'
 import { ApiProvider } from './api/context.js'
 import {
@@ -21,10 +16,13 @@ import {
 import { browserLiveWindow, LiveClient, liveUrl } from './live/LiveClient.js'
 import { LiveProvider } from './live/LiveProvider.js'
 import { FlowPage, readFlow } from './pages/auth/Flow.js'
+import { WorkerApp } from './pages/worker/WorkerApp.js'
 import {
+  asAnyNodeInfo,
   masterProfile,
   profileFor,
   ProfileContext,
+  type AnyNodeInfo,
 } from './profile/NodeProfile.js'
 import { AppRoutes } from './profile/routes.js'
 import { ToastProvider } from './ui/Toast.js'
@@ -40,7 +38,7 @@ export function basenameFor(pathname: string): string | undefined {
 }
 
 export interface AppProps {
-  node: NodeInfo
+  node: AnyNodeInfo
   client: ApiClient
   live?: LiveClient
   basename?: string
@@ -48,7 +46,11 @@ export interface AppProps {
   flow?: SignInFlow
 }
 
-/** The app for a node: its profile, client, live updates, toasts and routes. */
+/**
+ * The app for a node: its profile, client, live updates, toasts and
+ * routes. A worker gets its own page in every state: its link being down
+ * is not the host's waiting screen, since its page still reads.
+ */
 export function App({
   node,
   client,
@@ -56,6 +58,14 @@ export function App({
   basename,
   flow,
 }: AppProps): JSX.Element {
+  if (node.role === 'worker')
+    return (
+      <WorkerApp
+        node={node}
+        client={client}
+        {...(basename == null ? {} : { basename })}
+      />
+    )
   const profile = profileFor(node)
   if (flow != null)
     return (
@@ -99,13 +109,13 @@ export function Root({
   onNode,
 }: Omit<AppProps, 'node'> & {
   /** Told which node this is, once it answers. */
-  onNode?: (node: NodeInfo) => void
+  onNode?: (node: AnyNodeInfo) => void
 }): JSX.Element {
-  const [node, setNode] = useState<NodeInfo | undefined>()
+  const [node, setNode] = useState<AnyNodeInfo | undefined>()
   const [failure, setFailure] = useState<string | undefined>()
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    client.get(NODE_PATH, asNodeInfo, { redirect: false }).then(
+    client.get(NODE_PATH, asAnyNodeInfo, { redirect: false }).then(
       (info) => {
         onNode?.(info)
         setFailure(undefined)
@@ -150,7 +160,7 @@ export function start(
       signIn(`${win.location.pathname}${win.location.search}`),
     ...(navigate == null ? {} : { navigate }),
   })
-  const onNode = (node: NodeInfo): void => {
+  const onNode = (node: AnyNodeInfo): void => {
     signIn = profileFor(node).signIn
   }
   const live = new LiveClient(liveUrl(win.location), browserLiveWindow(win))

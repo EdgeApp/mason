@@ -12,7 +12,15 @@ import {
   TAB_BAR_MAX,
   tabBar,
 } from './navigation.js'
-import { hostProfile, masterProfile, profileFor } from './NodeProfile.js'
+import {
+  asAnyNodeInfo,
+  hostProfile,
+  masterProfile,
+  profileFor,
+  workerProfile,
+} from './NodeProfile.js'
+import { routesFor } from './routes.js'
+import { visibleTabs } from '../pages/testDevices/tabs.js'
 
 const labels = (
   node: 'master' | 'host',
@@ -182,5 +190,28 @@ describe('Node profiles', () => {
       '/auth/login?return=%2F_web%2Fapps%3Fplatform%3Dios',
     )
     assert.equal(host.clusterChips || host.secrets || host.admin, false)
+  })
+
+  it('gives a worker its own profile: no sign-in of its own, no admin, no nav or routes', () => {
+    const node = {
+      role: 'worker',
+      version: '0.9.0',
+      state: 'waitingForMaster',
+      cli: { oldest: '0.9.0' },
+    } as const
+    assert.deepEqual(JSON.parse(JSON.stringify(asAnyNodeInfo(node))), node)
+    assert.equal(asAnyNodeInfo(nodeInfo('host')).role, 'host')
+    const worker = profileFor(node)
+    assert.deepEqual(
+      { ...worker, signIn: undefined },
+      { ...workerProfile('0.9.0'), signIn: undefined },
+    )
+    assert.equal(worker.role, 'worker')
+    assert.equal(worker.name, 'Mason Worker')
+    assert.equal(worker.signIn('/?x=1'), '/?x=1')
+    assert.equal(worker.clusterChips || worker.secrets || worker.admin, false)
+    assert.deepEqual(navFor('worker', permissionsOf('admin')), [])
+    assert.deepEqual(routesFor('worker'), [])
+    assert.deepEqual(visibleTabs('worker', permissionsOf('admin')), [])
   })
 })

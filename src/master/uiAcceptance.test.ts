@@ -2896,4 +2896,145 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.close()
     }
   })
+
+  it('N9 the worker’s page: a developer opens it through a device ticket and reads its two runs, the master connected and no engine; a tester has no Runs', async () => {
+    const master = c.master.master!
+    const n9 = await c.startWorker({ name: 'n9', labels: ['n9'], setup: false })
+    const fingerprint = c.fingerprints.get('n9')!
+    const pages: Browser[] = []
+    try {
+      const repo = c.repo('fixtures/pages')
+      repo.commit(
+        {
+          'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('page', { triggers: [{ request: true }] }, (w) => {
+    w.stage('page', { on: { labels: ['n9'] }, run: page })
+  })
+}
+export async function page(ctx: Stage) {
+  ctx.log.info('on the worker n9')
+}
+`,
+        },
+        'master',
+        'Pages Masonfile',
+      )
+      master.saveProject(localOperator, 'pages', {
+        name: 'Pages',
+        repository: repo.url,
+        rules: [{ pattern: 'master', mode: 'request' }],
+        apps: [],
+      })
+      for (let n = 0; n < 2; n++) {
+        const created = await c.api('POST', '/api/v2/runs', {
+          project: 'pages',
+          branch: 'master',
+          workflow: 'page',
+        })
+        assert.equal(created.status, 202, created.text)
+        const done = await c.until(
+          () => {
+            const run = master.run(created.json.id) as Json
+            return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+              run.status,
+            )
+              ? run
+              : undefined
+          },
+          120_000,
+          `pages run ${n + 1}`,
+        )
+        assert.equal(done.status, 'succeeded', master.scheduler.logs(done.id))
+      }
+      await c.until(
+        () => n9.worker!.journal.recentStages().length === 2,
+        30_000,
+        'both stages in n9’s recent runs',
+      )
+      assert.deepEqual(
+        n9
+          .worker!.journal.recentStages()
+          .map((run) => [run.project, run.stage]),
+        [
+          ['pages', 'page'],
+          ['pages', 'page'],
+        ],
+      )
+      trust(n9)
+      const ticket = `/device-ticket?node=${encodeURIComponent(fingerprint)}&next=%2F`
+      const hop = async (b: Browser): Promise<void> => {
+        await b.open(ticket)
+        await holds(
+          b,
+          `location.origin === ${JSON.stringify(origin(n9))} && document.querySelector('h1')?.textContent === 'This worker'`,
+          'the worker’s page through the ticket',
+        )
+      }
+      const developer = await browser('mason-n9-dev', c.master, '1440x900')
+      pages.push(developer)
+      await masterSignIn(developer, 'dev', PASSWORDS.dev!)
+      await holds(developer, "location.pathname !== '/sign-in'", 'signed in')
+      await hop(developer)
+      await holds(
+        developer,
+        'document.querySelectorAll(\'[aria-label="Recent runs"] [data-run]\').length === 2',
+        'both runs in Recent',
+      )
+      await developer.visible('Connected')
+      await developer.visible('This worker runs no device engine')
+      await developer.visible('Dev Developer')
+      await holds(
+        developer,
+        "[...document.querySelectorAll('[aria-label=\"Recent runs\"] [data-run]')].every((row) => row.textContent.includes('pages · page') && row.textContent.includes('master') && row.textContent.includes('Succeeded'))",
+        'each run’s project, stage, branch and result',
+      )
+      await developer.shot('worker-page-runs.png')
+      // The three widths of screens.test.ts, each a fresh browser through the ticket.
+      for (const [width, height] of [
+        [390, 844],
+        [834, 1194],
+        [1440, 900],
+      ] as const) {
+        const sized = await browser(
+          `mason-n9-${width}`,
+          c.master,
+          `${width}x${height}`,
+        )
+        pages.push(sized)
+        await masterSignIn(sized, 'dev', PASSWORDS.dev!)
+        await holds(sized, "location.pathname !== '/sign-in'", 'signed in')
+        await hop(sized)
+        await holds(
+          sized,
+          'document.querySelectorAll(\'[aria-label="Recent runs"] [data-run]\').length === 2',
+          `both runs at ${width}`,
+        )
+        await holds(
+          sized,
+          'document.documentElement.scrollWidth <= innerWidth',
+          `no horizontal scroll at ${width}`,
+        )
+        await sized.shot(`worker-page-${width}.png`)
+        await sized.close()
+      }
+      // A tester: the page, no Runs section.
+      const tester = await browser('mason-n9-tess', c.master, '1440x900')
+      pages.push(tester)
+      await masterSignIn(tester, 'tess', PASSWORDS.tess!)
+      await holds(tester, "location.pathname !== '/sign-in'", 'signed in')
+      await hop(tester)
+      await tester.visible('Connected')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await holds(
+        tester,
+        "![...document.querySelectorAll('h2')].some((h) => h.textContent === 'Runs')",
+        'no Runs section for a tester',
+      )
+    } finally {
+      for (const page of pages) await page.close()
+    }
+  })
 })
