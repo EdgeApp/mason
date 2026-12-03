@@ -867,8 +867,10 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     ) STRICT;
     CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`),
   // 39: test machines, asked for by platform, and their init scripts'
-  // output. Rows are never deleted, so an id is never reused. Replaying an
-  // older schema number finds the tables already made.
+  // output; the SSH certificates the relay issued for them (configuration:
+  // `machine` is the id as text, with no foreign key into the hourly
+  // machines). Rows are never deleted, so an id is never reused. Replaying
+  // an older schema number finds the tables already made.
   (db): void =>
     db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
@@ -890,6 +892,11 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE TABLE IF NOT EXISTS test_machine_output (
       machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
       at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS ssh_certificates (
+      serial INTEGER PRIMARY KEY, machine TEXT NOT NULL, principal TEXT NOT NULL,
+      key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
+      valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
     ) STRICT;`),
 ]
 

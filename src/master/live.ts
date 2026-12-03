@@ -906,11 +906,13 @@ export interface LiveViewer {
  * upgrade. The socket pings every 25 seconds and closes a client that has
  * not answered two, or whose viewer may no longer watch; closing the server
  * closes every socket with 1012, so pages reconnect to its successor.
+ * A path `others` names is left to the upgrade handler that owns it; every
+ * other path is refused with 404.
  */
 export function serveLive(
   server: Server,
   accept: (req: IncomingMessage) => LiveViewer | number,
-  options: { pingMs?: number } = {},
+  options: { pingMs?: number; others?: (pathname: string) => boolean } = {},
 ): { close(): void } {
   const wss = new WebSocketServer({
     noServer: true,
@@ -931,8 +933,9 @@ export function serveLive(
     socket: Duplex,
     head: Buffer,
   ): void => {
-    if (new URL(req.url ?? '/', 'http://node').pathname !== LIVE_PATH) {
-      refuse(socket, 404)
+    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    if (pathname !== LIVE_PATH) {
+      if (options.others?.(pathname) !== true) refuse(socket, 404)
       return
     }
     let viewer: LiveViewer | number
