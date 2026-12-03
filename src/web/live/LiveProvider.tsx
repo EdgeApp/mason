@@ -25,9 +25,11 @@ import type {
 /**
  * What a /live event makes stale: `status` (the shell: status,
  * notifications, the sidebar's projects), `queue` (the dashboard and the
- * queue), `run` (a run and the runs lists).
+ * queue), `run` (a run and the runs lists). `cloudSettings` comes from the
+ * page itself, not /live: a save on Settings' Device Farm or Cloud budget
+ * card makes both cards' reads stale.
  */
-export type Topic = 'status' | 'queue' | 'run'
+export type Topic = 'status' | 'queue' | 'run' | 'cloudSettings'
 
 /** Who to tell when a topic's reads are stale. */
 export class Invalidations {
