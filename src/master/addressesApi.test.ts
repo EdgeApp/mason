@@ -14,6 +14,8 @@ import {
   asAddressPairs,
   asAddressReleased,
   asAddressRemoved,
+  asAddressSpend,
+  asCloudBudget,
   asTestMachine,
   asTestMachines,
 } from '../shared/api/index.js'
@@ -81,7 +83,11 @@ describe('The address routes', function () {
     cloud.addRecord('example.com', 'twice', '203.0.113.10')
     cloud.addRecord('example.com', 'twice', '198.51.100.6')
     c = await cluster(path.join(dir, 'cluster'), {
-      masterOptions: { cloud: { provider: () => cloud } },
+      masterOptions: {
+        cloud: { provider: () => cloud },
+        // Only the cases' own passes reconcile: the tick would settle their seeded rows.
+        testMachines: { reaperMs: 3_600_000 },
+      },
     })
     const master = c.master.master!
     const make = (name: string, body: Json): void => {
@@ -140,6 +146,8 @@ describe('The address routes', function () {
       'listEmpty',
       'importBoth',
       'listHeld',
+      'spendMonth',
+      'spendBadMonth',
     ]) {
       if (name === 'listHeld') {
         insertClaim(
@@ -156,6 +164,47 @@ describe('The address routes', function () {
           localOperator,
         )
       }
+      if (name === 'spendMonth') {
+        const db = master.database.db
+        const day = (date: number): number => Date.UTC(2026, 9, date)
+        const stored = JSON.parse(
+          (
+            db
+              .prepare("SELECT value FROM settings WHERE area='addressPairs'")
+              .get() as { value: string }
+          ).value,
+        ) as { pairs: Array<{ name: string; addedAt: number }> }
+        for (const pair of stored.pairs)
+          pair.addedAt = pair.name === 'pair-1.example.com' ? day(1) : day(15)
+        db.prepare("UPDATE settings SET value=? WHERE area='addressPairs'").run(
+          JSON.stringify(stored),
+        )
+        const span = db.prepare(
+          "INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at,assigned_at,released_at,release_via) VALUES(?,?,'do-test',?,?,'released','key:k1',?,?,?,?,?)",
+        )
+        span.run(
+          'pair-1.example.com',
+          '203.0.113.10',
+          'tm-abcdefghij',
+          '601',
+          'request',
+          day(2),
+          day(2),
+          day(12),
+          'request',
+        )
+        span.run(
+          'pair-2.example.com',
+          '203.0.113.11',
+          null,
+          '501',
+          'reconcile',
+          day(20),
+          null,
+          day(21),
+          'reconcile',
+        )
+      }
       const exchange = recorded[name]!
       const reply = await call(exchange.method, exchange.path, exchange.body)
       assert.equal(reply.status, exchange.status, `${name}: ${reply.text}`)
@@ -165,7 +214,9 @@ describe('The address routes', function () {
           ? asAddressCandidates
           : name === 'remove'
             ? asAddressRemoved
-            : asAddressPairs)(reply.json)
+            : name.startsWith('spend')
+              ? asAddressSpend
+              : asAddressPairs)(reply.json)
     }
     await empty()
   })
@@ -192,6 +243,11 @@ describe('The address routes', function () {
     )
     assert.equal(developer.status, 403)
     assert.equal(developer.json.error, 'Not allowed for the developer role')
+    assert.equal(
+      (await call('GET', '/api/v2/addresses/spend', undefined, keys.developer))
+        .status,
+      403,
+    )
     assert.equal(
       (await call('GET', '/api/v2/addresses', undefined, 'nope')).status,
       401,
@@ -458,6 +514,123 @@ describe('The address routes', function () {
     master.database.db
       .prepare("UPDATE test_machines SET state='destroyed' WHERE id=?")
       .run('tm-owned')
+    await empty()
+  })
+
+  it('reports the pool’s spend to testMachines.lease, beside the budget and outside it', async () => {
+    const master = c.master.master!
+    await call('POST', '/api/v2/addresses', {
+      names: ['pair-1.example.com'],
+    })
+    // In the pool since this month began, on no droplet.
+    const db = master.database.db
+    const stored = JSON.parse(
+      (
+        db
+          .prepare("SELECT value FROM settings WHERE area='addressPairs'")
+          .get() as { value: string }
+      ).value,
+    ) as { pairs: Array<{ addedAt: number }> }
+    const now = Date.now()
+    const start = Date.UTC(
+      new Date(now).getUTCFullYear(),
+      new Date(now).getUTCMonth(),
+    )
+    stored.pairs[0]!.addedAt = start
+    db.prepare("UPDATE settings SET value=? WHERE area='addressPairs'").run(
+      JSON.stringify(stored),
+    )
+    const spend = await call(
+      'GET',
+      '/api/v2/addresses/spend',
+      undefined,
+      keys.lease,
+    )
+    assert.equal(spend.status, 200, spend.text)
+    const answer = asAddressSpend(spend.json)
+    assert.equal(answer.month, new Date(now).toISOString().slice(0, 7))
+    assert.equal(answer.pairs[0]?.name, 'pair-1.example.com')
+    assert.ok(answer.total > 0)
+    const budget = asCloudBudget(
+      (await call('GET', '/api/v2/cloud/budget')).json,
+    )
+    assert.ok((budget.addressPairs ?? 0) > 0, JSON.stringify(budget))
+    assert.ok(Math.abs((budget.addressPairs ?? 0) - answer.total) < 0.001)
+    // Not in CloudSpend: the budget's total, and so its refusals, leave the pool out.
+    assert.equal(budget.spent, budget.testMachines)
+    assert.ok(
+      Math.abs((await master.cloudSpend.total()) - budget.spent!) < 0.001,
+    )
+    const rows = await master.cloudSpend.rows(start, Date.now())
+    assert.equal(rows.filter((row) => row.kind === 'addressPairs').length, 0)
+    const bad = await call(
+      'GET',
+      '/api/v2/addresses/spend?month=x',
+      undefined,
+      keys.lease,
+    )
+    assert.equal(bad.status, 400)
+    assert.equal(bad.json.error, 'month is YYYY-MM')
+    await empty()
+  })
+
+  it('reconciles at start before the address routes answer', async () => {
+    await call('POST', '/api/v2/addresses', {
+      names: ['pair-1.example.com'],
+    })
+    insertMachine(
+      c.master.master!.database.db,
+      'tm-start00001',
+      'do-test',
+      '701',
+    )
+    insertClaim(
+      c.master.master!.database.db,
+      'pair-1.example.com',
+      '203.0.113.10',
+      'do-test',
+      'tm-start00001',
+      'assigned',
+    )
+    c.master
+      .master!.database.db.prepare(
+        "UPDATE address_assignments SET droplet='701' WHERE machine='tm-start00001'",
+      )
+      .run()
+    // Live past the restart: the reaper's first tick would end a machine past its TTL.
+    c.master
+      .master!.database.db.prepare(
+        "UPDATE test_machines SET expires_at=? WHERE id='tm-start00001'",
+      )
+      .run(Date.now() + 3_600_000)
+    // While the master is down, someone unassigns the IP (the fake never had it on 701).
+    const hold = cloud.holdIp('reservedIps')
+    await c.restartMaster()
+    let answered = false
+    const listing = call('GET', '/api/v2/addresses').then((reply) => {
+      answered = true
+      return reply
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(answered, false)
+    hold()
+    const reply = await listing
+    assert.equal(reply.status, 200)
+    assert.deepEqual(
+      reply.json.pairs.map((pair: Json) => pair.state),
+      ['free'],
+    )
+    const row = c.master
+      .master!.database.db.prepare(
+        "SELECT release_via FROM address_assignments WHERE machine='tm-start00001'",
+      )
+      .get() as { release_via: string }
+    assert.equal(row.release_via, 'outside')
+    c.master
+      .master!.database.db.prepare(
+        "UPDATE test_machines SET state='destroyed' WHERE id='tm-start00001'",
+      )
+      .run()
     await empty()
   })
 

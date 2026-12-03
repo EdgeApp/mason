@@ -14,10 +14,11 @@ const addressUsage = `mason address list [--available] [--json]
    mason address candidates [--account <id>] [--json]
    mason address import <name>... [--account <id>] [--json]
    mason address remove <name>
+   mason address spend [--month YYYY-MM] [--json]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // addressLine is the one-line usage a usage error prints.
-const addressLine = "mason address list [--available] | candidates [--account <id>] | import <name>... [--account <id>] | remove <name>"
+const addressLine = "mason address list [--available] | candidates [--account <id>] | import <name>... [--account <id>] | remove <name> | spend [--month YYYY-MM]"
 
 // addressesPath is the address pool's route (src/shared/api/addresses.ts).
 const addressesPath = "/api/v2/addresses"
@@ -34,8 +35,12 @@ only the free ones. candidates lists the account's reserved IPs that have
 an A record now (--account names the DigitalOcean account when there is
 more than one), import adds the named candidates to the pool (all or
 none), and remove takes a pair no machine holds out of it. Mason never
-creates, changes or deletes a reserved IP. list needs testMachines.lease;
-candidates, import and remove need testMachines.manage.
+creates, changes or deletes a reserved IP; it rewrites a pool pair's own A
+record when it drifts. spend shows each pair's hours in a month (this one by
+default, UTC) by where it was, and what its unassigned hours cost: $5 a
+month at most, reported but not counted against the cloud budget. list and
+spend need testMachines.lease; candidates, import and remove need
+testMachines.manage.
 Over HTTPS only (--target, else MASON_TARGET, else the builds default): a
 control socket is refused.`, func(c *cli.Context, argv []string) error {
 		return address(envOf(c, version), argv)
@@ -124,6 +129,14 @@ func address(env Env, argv []string) error {
 		}
 		if len(a.positional) == 1 {
 			return addressRemove(env, a)
+		}
+	case "spend":
+		a, err := parseArgs(rest, valued("--month"), []string{"--json"})
+		if err != nil {
+			return err
+		}
+		if len(a.positional) == 0 {
+			return addressSpend(env, a)
 		}
 	}
 	return addressUsageError()
@@ -278,5 +291,59 @@ func addressRemove(env Env, a *args) error {
 		return err
 	}
 	_, err = fmt.Fprintf(env.Stdout, "Removed %s\n", strings.TrimSpace(answer.Removed))
+	return err
+}
+
+// addressSpend is mason address spend.
+func addressSpend(env Env, a *args) error {
+	month, err := a.single("--month")
+	if err != nil {
+		return err
+	}
+	r, err := addressRemote(env, a)
+	if err != nil {
+		return err
+	}
+	path := addressesPath + "/spend"
+	if month != "" {
+		path += "?" + url.Values{"month": {month}}.Encode()
+	}
+	var answer raw
+	if err := r.json("GET", path, nil, &answer); err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printCompact(env.Stdout, answer)
+	}
+	var spend struct {
+		Month string `json:"month"`
+		Pairs []struct {
+			Name            string  `json:"name"`
+			IP              string  `json:"ip"`
+			Account         string  `json:"account"`
+			UnassignedHours float64 `json:"unassignedHours"`
+			AssignedHours   float64 `json:"assignedHours"`
+			OutsideHours    float64 `json:"outsideHours"`
+			GoneHours       float64 `json:"goneHours"`
+			Dollars         float64 `json:"dollars"`
+		} `json:"pairs"`
+		Total float64 `json:"total"`
+	}
+	if err := json.Unmarshal(answer, &spend); err != nil {
+		return fmt.Errorf("the address spend answer is not the JSON expected: %w", err)
+	}
+	if len(spend.Pairs) == 0 {
+		_, err := fmt.Fprintf(env.Stdout, "No address pairs in %s\n", spend.Month)
+		return err
+	}
+	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tIP\tACCOUNT\tUNASSIGNED\tASSIGNED\tOUTSIDE\tGONE\tDOLLARS")
+	for _, p := range spend.Pairs {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%.2fh\t%.2fh\t%.2fh\t%.2fh\t$%.4f\n", p.Name, p.IP, p.Account, p.UnassignedHours, p.AssignedHours, p.OutsideHours, p.GoneHours, p.Dollars)
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(env.Stdout, "Total for %s: $%.4f (not counted against the cloud budget)\n", spend.Month, spend.Total)
 	return err
 }

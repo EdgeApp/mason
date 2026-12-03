@@ -287,6 +287,7 @@ export class FakeCloud implements CloudProvider {
     name: string,
     data: string,
   ): Promise<{ id: string; data: string }> {
+    this.refuseDns()
     this.dnsCalls.push(`create ${name} ${data}`)
     return { id: this.addRecord(domain, name, data), data }
   }
@@ -295,6 +296,7 @@ export class FakeCloud implements CloudProvider {
     id: string,
     data: string,
   ): Promise<void> {
+    this.refuseDns()
     this.dnsCalls.push(`update ${id} ${data}`)
     this.setRecord(domain, id, data)
   }
@@ -383,10 +385,11 @@ export class FakeCloud implements CloudProvider {
   /** Calls held open, by kind, until their release is called. */
   private readonly ipHolds = new Map<string, Promise<void>>()
   /**
-   * Holds the next `assign` or `unassign` call open (after it is recorded,
-   * before it acts) until the function returned is called.
+   * Holds the next `reservedIps`, `assign` or `unassign` call open (after it
+   * is recorded, before it acts; a listing is taken before it is held) until
+   * the function returned is called.
    */
-  holdIp(call: 'assign' | 'unassign'): () => void {
+  holdIp(call: 'reservedIps' | 'assign' | 'unassign'): () => void {
     let release!: () => void
     this.ipHolds.set(call, new Promise<void>((resolve) => (release = resolve)))
     return () => release()
@@ -397,8 +400,13 @@ export class FakeCloud implements CloudProvider {
     this.ipHolds.delete(call)
     await hold
   }
+  /** The listing as it is when called: a held one answers that, stale, once released. */
   async reservedIps(): Promise<ReservedIp[]> {
-    return [...this.reservedIpList.values()].map((entry) => ({ ...entry }))
+    const list = [...this.reservedIpList.values()].map((entry) => ({
+      ...entry,
+    }))
+    await this.ipHeld('reservedIps')
+    return list
   }
   async reservedIp(ip: string): Promise<ReservedIp | undefined> {
     this.ipCalls.push(`read ${ip}`)
@@ -456,6 +464,19 @@ export class FakeCloud implements CloudProvider {
       this.ipLocks.delete(ip)
       release()
     }
+  }
+  /**
+   * Makes `createDnsRecord` and `updateDnsRecord` throw a `ProviderError` of
+   * this kind before they write: `auth` (a token that may not write the
+   * domain), `missing` (the zone gone).
+   */
+  failDns: ProviderError['kind'] | undefined
+  private refuseDns(): void {
+    if (this.failDns != null)
+      throw new ProviderError(
+        `DigitalOcean refused the DNS write (${this.failDns})`,
+        this.failDns,
+      )
   }
   async aRecords(domain: string): Promise<ARecord[]> {
     return (this.dns.get(domain) ?? []).map((record) => ({

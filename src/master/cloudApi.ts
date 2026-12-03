@@ -139,6 +139,8 @@ export function cloudApi(master: Master): Router {
         ...(notice == null ? {} : { notice }),
         spent: dollars(),
         testMachines: dollars('testMachines'),
+        // The address pool's reserved IPs: reported, not under the budget.
+        addressPairs: master.addressPairs.monthDollars(now),
       }
     }),
   )
