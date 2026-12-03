@@ -444,6 +444,10 @@ interface SwitchRun {
   record: SwitchRecord
   actor: Actor
   cancelled: boolean
+  /** The copy holds the host's drain, until the swap resumes it. */
+  paused?: boolean
+  /** Cancelled by a caller that leaves the drain to this run to resume. */
+  release?: boolean
   timer?: unknown
   wake?: () => void
   done: Promise<void>
@@ -497,11 +501,14 @@ export class LogShipping {
   readonly bound: QueueBound
   /** Create on DigitalOcean and Delete cluster. */
   readonly provisioner: Provisioner
+  /** The cluster and prefix saved last: the one in use, or one being switched to. */
   private target: Target | undefined
-  /** A store still in use until the next swap, to close then. */
-  private retired: Target | undefined
-  /** Whether the target's store and source are the host's. */
-  private inUse = false
+  /**
+   * The target whose store and source the host uses, from its swap until
+   * the next swap or a disconnect: the previous one while a switch to
+   * `target` is under way.
+   */
+  private active: Target | undefined
   private run: SwitchRun | undefined
   private probe: unknown
   private lastWrite: ShippingOutcome | undefined
@@ -521,6 +528,8 @@ export class LogShipping {
   /** The retention the installed policy was made for. */
   private installedRetention: number | undefined
   private flags: LogFlags | undefined
+  /** Why the saved connection could not be built (a notice), if it could not. */
+  private unusable: string | undefined
   /** Rejected rows of stores already closed. */
   private rejectedBefore = 0
   private chain: Promise<void> = Promise.resolve()
@@ -631,7 +640,8 @@ export class LogShipping {
       this.host.resume()
       return
     }
-    const target = this.build(value)
+    const target = this.tryBuild(value)
+    if (target == null) return
     this.target = target
     const record = this.record()
     const same =
@@ -663,12 +673,12 @@ export class LogShipping {
   async stop(): Promise<void> {
     this.stopped = true
     await this.provisioner.stop()
-    this.cancel()
+    this.cancel(false)
     this.stopProbe()
     await this.chain
-    const closing = [this.target, this.retired]
+    const closing = new Set([this.target, this.active])
     this.target = undefined
-    this.retired = undefined
+    this.active = undefined
     for (const target of closing)
       if (target != null) await target.client.destroy()
   }
@@ -695,7 +705,7 @@ export class LogShipping {
         this.installedRetention !== next.retentionDays
       )
         await this.reinstall(next)
-      if (this.inUse && this.flags?.tailMb !== next.tailMb)
+      if (this.active != null && this.flags?.tailMb !== next.tailMb)
         this.setFlags({ system: true, tailMb: next.tailMb })
     })
   }
@@ -723,8 +733,11 @@ export class LogShipping {
         now: this.now,
       },
       (ok, error) => {
-        // A store no longer the target's (closed, replaced) reports nothing.
-        if (this.target?.store === store) this.outcome('write', ok, error)
+        // Only the store in use reports (before any swap, the one being
+        // switched to); one closed, replaced or still waiting for its swap
+        // reports nothing.
+        if ((this.active ?? this.target)?.store === store)
+          this.outcome('write', ok, error)
       },
     )
     return {
@@ -774,16 +787,38 @@ export class LogShipping {
   /** A new connection to another cluster or prefix: a switch to it. */
   private connect(value: StoredShipping, actor: Actor): void {
     this.cancel()
+    // The target in use stays until the new one's swap; one that never
+    // reached its swap is superseded and closed.
     const previous = this.target
-    if (previous != null) {
-      if (this.inUse) {
-        if (this.retired != null) void this.retired.client.destroy()
-        this.retired = previous
-      } else void previous.client.destroy()
+    if (previous != null && previous !== this.active) {
+      this.rejectedBefore += previous.store.rejectedRows
+      void previous.client.destroy()
     }
-    this.target = this.build(value)
     this.installedRetention = undefined
-    this.launch(this.newRecord(this.target), actor)
+    const target = this.tryBuild(value)
+    // Unusable, the store in use stays; the next save tries again.
+    this.target = target ?? this.active
+    if (target != null) this.launch(this.newRecord(target), actor)
+  }
+
+  /**
+   * Builds the saved connection's target. One that cannot be built (a
+   * stored `http://` URL on a master started without --test-endpoints)
+   * leaves the store in use, its drain running, and a notice.
+   */
+  private tryBuild(value: StoredShipping): Target | undefined {
+    try {
+      const target = this.build(value)
+      this.unusable = undefined
+      return target
+    } catch (error) {
+      this.unusable = connectionMessage(error)
+      this.log(
+        `Log shipping: the saved OpenSearch connection cannot be used: ${this.unusable}`,
+      )
+      if (this.active == null) this.host.resume()
+      return undefined
+    }
   }
 
   /** The same cluster with a new password or CA: a new client in place. */
@@ -792,7 +827,10 @@ export class LogShipping {
     const next = this.build(value)
     this.rejectedBefore += old.store.rejectedRows
     this.target = next
-    if (this.inUse) {
+    // Only the target in use is the host's; one being switched to reaches
+    // the host at its swap.
+    if (this.active === old) {
+      this.active = next
       this.host.useStore(next.store)
       this.host.useSystemSource(next.source)
     }
@@ -844,17 +882,18 @@ export class LogShipping {
   }
 
   private async disconnect(value: StoredShipping, actor: Actor): Promise<void> {
-    this.cancel()
+    this.cancel(false)
     this.stopProbe()
     const target = this.target
+    const active = this.active
     this.target = undefined
-    if (this.inUse) {
+    if (active != null) {
       await this.host.pause()
       this.host.useStore(this.host.local())
       this.host.useSystemSource(this.host.linkSource())
       this.setFlags({ system: false, tailMb: value.tailMb })
       this.host.resume()
-      this.inUse = false
+      this.active = undefined
       this.host.meta.set(SWITCH_META, undefined)
       this.options.audit?.(actor, 'logs.store', 'local')
       this.log('Log records are kept in the local store again')
@@ -863,25 +902,31 @@ export class LogShipping {
       this.host.meta.set(SWITCH_META, undefined)
       this.host.resume()
     }
-    for (const closing of [target, this.retired])
+    for (const closing of new Set([target, active]))
       if (closing != null) {
         this.rejectedBefore += closing.store.rejectedRows
         await closing.client.destroy()
       }
-    this.retired = undefined
     this.cluster = undefined
     this.installedRetention = undefined
     this.retention = { mode: 'master' }
     this.failingSince = undefined
+    this.unusable = undefined
   }
 
-  private cancel(): void {
+  /**
+   * Ends the switch under way. A drain its copy held is resumed on the store
+   * still in use, unless the caller swaps or resumes the host itself.
+   */
+  private cancel(resume = true): void {
     const run = this.run
     if (run == null) return
     run.cancelled = true
+    run.release = resume
     if (run.timer != null) this.timers.clearTimeout(run.timer)
     run.wake?.()
     this.run = undefined
+    if (resume && run.paused === true) this.host.resume()
   }
 
   private launch(record: SwitchRecord, actor: Actor): void {
@@ -970,6 +1015,7 @@ export class LogShipping {
     }
     if (record.phase === 'swap') {
       this.swapCalls(this.value())
+      run.paused = false
       record.phase = 'clear'
       delete record.error
       this.save(record)
@@ -992,7 +1038,12 @@ export class LogShipping {
   private async copy(run: SwitchRun): Promise<void> {
     const record = run.record
     await this.host.pause()
-    if (run.cancelled) return
+    run.paused = true
+    if (run.cancelled) {
+      // Cancelled while the pause was awaited.
+      if (run.release === true) this.host.resume()
+      return
+    }
     const local = this.host.local()
     record.cursor ??= { stream: 'device_command' }
     const limit = this.options.pageSize ?? 1000
@@ -1015,6 +1066,10 @@ export class LogShipping {
         rows = page.records.map(sessionRow)
         next = page.next
       }
+      // A connect or disconnect while the page was read cancelled the run
+      // before it replaced the target: a cancelled run writes nowhere. The
+      // target is read only now, so a password change copies on with it.
+      if (run.cancelled) return
       if (rows.length > 0) await this.target!.store.write(rows)
       if (run.cancelled) return
       record.copied += rows.length
@@ -1036,15 +1091,15 @@ export class LogShipping {
   /** The swap: the store, the system source and the flags, then the drain runs. */
   private swapCalls(value: StoredShipping): void {
     const target = this.target!
+    const previous = this.active
     this.host.useStore(target.store)
     this.host.useSystemSource(target.source)
     this.setFlags({ system: true, tailMb: value.tailMb })
     this.host.resume()
-    this.inUse = true
-    if (this.retired != null) {
-      this.rejectedBefore += this.retired.store.rejectedRows
-      void this.retired.client.destroy()
-      this.retired = undefined
+    this.active = target
+    if (previous != null && previous !== target) {
+      this.rejectedBefore += previous.store.rejectedRows
+      void previous.client.destroy()
     }
     this.startProbe()
   }
@@ -1069,26 +1124,33 @@ export class LogShipping {
     this.probe = undefined
   }
 
-  /** Reads the cluster's health once. */
+  /**
+   * Reads the health of the cluster in use once. The connection the status
+   * shows is the saved one: while a switch to another is under way, the
+   * probe of the one in use reports only its reachability.
+   */
   async probeOnce(): Promise<void> {
-    const target = this.target
+    const probed = (): Target | undefined => this.active ?? this.target
+    const target = probed()
     if (target == null || this.stopped) return
     try {
       const health = await target.client.health()
-      if (this.target !== target) return
-      this.cluster = {
-        ...this.cluster,
-        clusterName: health.clusterName,
-        health: health.status,
-      }
-      if (this.cluster.version == null) {
-        const info = await target.client.info()
-        this.cluster.version = info.version
-        this.cluster.ism = await target.client.ismAvailable()
+      if (probed() !== target) return
+      if (this.target === target) {
+        this.cluster = {
+          ...this.cluster,
+          clusterName: health.clusterName,
+          health: health.status,
+        }
+        if (this.cluster.version == null) {
+          const info = await target.client.info()
+          this.cluster.version = info.version
+          this.cluster.ism = await target.client.ismAvailable()
+        }
       }
       this.outcome('probe', true)
     } catch (error) {
-      if (this.target !== target) return
+      if (probed() !== target) return
       this.outcome('probe', false, connectionMessage(error))
     }
   }
@@ -1132,7 +1194,12 @@ export class LogShipping {
       ...(this.failingSince == null
         ? {}
         : { unreachableSince: this.failingSince }),
-      rejected: this.rejectedBefore + (this.target?.store.rejectedRows ?? 0),
+      rejected:
+        this.rejectedBefore +
+        (this.target?.store.rejectedRows ?? 0) +
+        (this.active != null && this.active !== this.target
+          ? this.active.store.rejectedRows
+          : 0),
       ...(value.provisioned == null ? {} : { provisioned: value.provisioned }),
       retentionDays: opensearch ? value.retentionDays : LOCAL_RETENTION_DAYS,
       retention: opensearch ? this.retention.mode : 'master',
@@ -1147,12 +1214,16 @@ export class LogShipping {
   notices(): string[] {
     const out: string[] = []
     if (
-      this.inUse &&
+      this.active != null &&
       this.failingSince != null &&
       this.now() - this.failingSince >= UNREACHABLE_NOTICE_MS
     )
       out.push(
         `OpenSearch is unreachable since ${new Date(this.failingSince).toISOString()}: ${this.host.queue().rows} rows waiting in the send queue`,
+      )
+    if (this.unusable != null)
+      out.push(
+        `The saved OpenSearch connection cannot be used, so log records are not sent to it: ${this.unusable}`,
       )
     const error = this.run?.record.error
     if (error != null)

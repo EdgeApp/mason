@@ -35,6 +35,7 @@ import {
   type ShippingTimers,
 } from './shipping.js'
 import { LogReadError } from './store.js'
+import type { OutboxRow } from './types.js'
 
 const DAY = 86_400_000
 const root = (): string =>
@@ -826,6 +827,135 @@ describe('LogShipping', function () {
     await down.stop()
     assert.equal(timers.intervals.size, 0)
     assert.equal(timers.cleared.length, 1)
+  })
+
+  const systemRow = (id: string): OutboxRow => ({
+    seq: 1,
+    stream: 'system',
+    id,
+    at: clock,
+    data: JSON.stringify({
+      id,
+      at: new Date(clock).toISOString(),
+      node: 'w1',
+      role: 'worker',
+      source: 'masond',
+      text: 'hello',
+    }),
+  })
+
+  it('a switch to another prefix keeps the store in use until its swap: a password or CA change during it leaves the host alone, and a second switch closes only the first one’s store', async () => {
+    value = connection()
+    await shipping.start()
+    await shipping.idle()
+    const inUse = host.current()
+    timers.hold = true
+    host.events.length = 0
+    // B's install fails and waits to retry.
+    fake.failNext.push({ status: 503 })
+    value = { ...value, indexPrefix: 'b' }
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'B waits')
+    // A CA change rebuilds B, not the store in use.
+    value = {
+      ...value,
+      caCertificate: `${fake.ca}${fakeOpenSearchCertificates().ca}`,
+    }
+    await shipping.apply(value, admin)
+    assert.deepEqual(host.events, [])
+    assert.equal(host.current(), inUse)
+    // A tailMb change goes to the nodes: the store in use ships.
+    value = { ...value, tailMb: 8 }
+    await shipping.apply(value, admin)
+    assert.deepEqual(host.events, [
+      'configureNodes {"system":true,"tailMb":8}',
+      'onLogConfigure {"system":true,"tailMb":8}',
+    ])
+    host.events.length = 0
+    // C before B swapped: the store in use still writes.
+    fake.failNext.push({ status: 503 })
+    value = { ...value, indexPrefix: 'c' }
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 2, 'C waits')
+    await inUse.write([systemRow('w1:masond:1:1')])
+    assert.equal(host.current(), inUse)
+    // C's swap closes the store that was in use.
+    timers.held.at(-1)!()
+    await until(
+      () => JSON.parse(host.meta.get(SWITCH_META)!).phase === 'done',
+      'C done',
+    )
+    assert.notEqual(host.current(), inUse)
+    await assert.rejects(inUse.write([systemRow('w1:masond:1:2')]))
+    await host.current().write([systemRow('w1:masond:1:3')])
+    assert.equal(fake.docs('c-system-*').length, 1)
+    assert.equal(fake.docs('b-system-*').length, 0)
+  })
+
+  it('a switch cancelled during its copy resumes the drain on the store in use', async () => {
+    seed(300, 10, 0)
+    timers.hold = true
+    fake.itemStatus = (): number => 503
+    await shipping.start()
+    value = connection()
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'the copy waits')
+    assert.equal(host.held(), true)
+    fake.itemStatus = undefined
+    // Another prefix whose install keeps failing.
+    fake.failNext.push({ status: 503 })
+    value = { ...value, indexPrefix: 'b' }
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 2, 'the install waits')
+    assert.equal(host.held(), false)
+    assert.equal(host.current().kind, 'local')
+  })
+
+  it('a run cancelled while it read a page writes nothing into the next target', async () => {
+    seed(300, 3, 0)
+    timers.hold = true
+    await shipping.start()
+    const original = local.deviceCommands.bind(local)
+    let pages = 0
+    local.deviceCommands = async (
+      query,
+    ): ReturnType<FakeLocalLogStore['deviceCommands']> => {
+      const page = await original(query)
+      if (++pages === 2) {
+        // B's credentials are wrong: its install fails and waits.
+        value = { ...value, indexPrefix: 'b', password: 'not-it' }
+        await shipping.apply(value, admin)
+      }
+      return page
+    }
+    value = connection()
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'B waits')
+    // The cancelled run's page is done with by now.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert(
+      !fake.requests.some(
+        (r) => r.path === '/_bulk' && r.body.includes('"_index":"b-'),
+      ),
+      'nothing bulk-written into b-*',
+    )
+  })
+
+  it('a stored connection that cannot be built leaves the local store’s drain running, with a notice', async () => {
+    value = connection({ url: 'http://127.0.0.1:1' })
+    await shipping.start()
+    assert.deepEqual(host.events, ['resume'])
+    assert.equal(host.held(), false)
+    assert.equal(host.current().kind, 'local')
+    assert(
+      shipping
+        .notices()
+        .some((n) => /The saved OpenSearch connection cannot be used/.test(n)),
+      shipping.notices().join('; '),
+    )
+    value = { store: 'local' }
+    await shipping.apply(value, admin)
+    assert.deepEqual(shipping.notices(), [])
   })
 
   it('the queue’s bound and its notice', async () => {
