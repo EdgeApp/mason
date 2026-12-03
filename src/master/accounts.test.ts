@@ -1631,6 +1631,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/nodes/:fingerprint/wda/build': 'testDevices.manage',
       // Lease holders' names (principals.test.ts).
       'GET /api/v2/principals': 'testDevices.read',
+      // The workers "Open node" reaches (nodeDevices.test.ts).
+      'GET /api/v2/device-workers': 'testDevices.read',
       'GET /api/v2/apple/certificates': 'apple.change',
       'POST /api/v2/apple/certificates': 'apple.change',
       'DELETE /api/v2/apple/certificates/:id': 'apple.change',
