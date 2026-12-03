@@ -342,7 +342,7 @@ each permission needs (`src/master/permissions.ts`):
 | `settings.change`   | manager   |     | `testDevices.read`    | tester    |
 |                     |           |     | `testDevices.lease`   | developer |
 |                     |           |     | `testDevices.manage`  | manager   |
-|                     |           |     | `testDevices.cloud`   | manager   |
+|                     |           |     | `testDevices.cloud`   | developer |
 |                     |           |     | `testDevices.shell`   | admin     |
 |                     |           |     | `testMachines.lease`  | manager   |
 |                     |           |     | `testMachines.manage` | admin     |
@@ -1391,20 +1391,20 @@ host or node; 409 for a pool name in use; 400 otherwise.
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `GET /api/v2/cloud/accounts`             | The accounts and their last check.                                                                                      | `settings.read`                                           |
 | `POST /api/v2/cloud/accounts`            | Adds an account. 201.                                                                                                   | `settings.change`                                         |
-| `PUT /api/v2/cloud/accounts/:id/key`     | Replaces the account's key: `{ "key" }`.                                                                                | `settings.change`; the host's account also `hosts.change` |
+| `PUT /api/v2/cloud/accounts/:id/key`     | Replaces the account's key: `{ "key" }`, and an `aws` account's `accessKeyId` when given.                               | `settings.change`; the host's account also `hosts.change` |
 | `POST /api/v2/cloud/accounts/:id/check`  | Asks the provider about the key again.                                                                                  | `settings.read`                                           |
 | `DELETE /api/v2/cloud/accounts/:id`      | Removes an account.                                                                                                     | `settings.change`; the host's account also `hosts.change` |
-| `GET /api/v2/cloud/accounts/:id/catalog` | The regions, sizes and images a pool may use.                                                                           | `settings.read`                                           |
+| `GET /api/v2/cloud/accounts/:id/catalog` | The regions, sizes and images a pool may use; for the `aws` account Device Farm uses, its phone models.                 | `settings.read`                                           |
 | `GET /api/v2/cloud/accounts/:id/domains` | The account's DNS domains, for a host's name: `["example.test"]`. None for NoMac or when the provider cannot list them. | `nodes.read`                                              |
 
 `POST` takes:
 
-| Field      | Type                                                                                   |
-| ---------- | -------------------------------------------------------------------------------------- |
-| `name`     | required, up to 80 characters                                                          |
-| `provider` | required: `digitalocean` or `nomac`                                                    |
-| `key`      | required: a DigitalOcean API token (`dop_v1_…`), or a NoMac API key (`nmk_…`)          |
-| `id`       | a slug of lowercase letters, digits and dashes, up to 40 (default: made from the name) |
+| Field      | Type                                                                                                                    |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `name`     | required, up to 80 characters                                                                                           |
+| `provider` | required: `digitalocean`, `nomac` or `aws`                                                                              |
+| `key`      | required: a DigitalOcean API token (`dop_v1_…`), a NoMac API key (`nmk_…`), or an AWS secret access key (40 characters) |
+| `id`       | a slug of lowercase letters, digits and dashes, up to 40 (default: made from the name)                                  |
 
 An account answers as:
 
@@ -1448,17 +1448,53 @@ keyed by an administrator. The catalog answers
 "priceMonthly", "regions" }], "images": [{ "slug", "name" }] }`; 400 for a
 provider with no catalog (NoMac).
 
+### AWS accounts
+
+An `aws` account holds an AWS access key for Device Farm (section 12,
+Device Farm, and section 18, Cloud devices). Beside `name`, `key` and `id`,
+`POST` takes:
+
+| Field               | Type                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessKeyId`       | required: a long-lived access key's id, `AKIA` and 16 letters or digits; a temporary `ASIA` id is refused, since the account keeps no session token |
+| `region`            | an AWS region (default `us-west-2`), kept for later use; Device Farm is always `us-west-2`                                                          |
+| `deviceFarmProject` | a project name of 1 to 256 characters, or a Device Farm project ARN (default `mason`)                                                               |
+
+`key` is the secret access key, write-only like every key: the account
+answers `accessKeyId`, `region` and `deviceFarmProject` beside
+`key: { "set": true }`. `mason cloud accounts add --provider aws
+--access-key-id AKIA… --key-stdin` reads the secret from standard input,
+never from its command line. AWS issues a new key id with each new secret,
+so `PUT …/:id/key` on an `aws` account also takes `accessKeyId`, which
+replaces the stored id with the secret.
+
+The check calls Device Farm in `us-west-2` with the key:
+`GetAccountSettings`, then the project (`GetProject` for an ARN, else
+`ListProjects` by name). `check.aws` has `trialMinutes` (`{ total,
+remaining }`, while the account has a free trial), `unmeteredDevices` by
+platform, and `project`, `{ name, arn }` or `{ name, missing: true }` for a
+name not made yet: the master's engine makes it on first use. A wrong
+secret is `refused`.
+
+The key's IAM user needs the actions of the engine's Device Farm policy
+(`engine/docs/cloud-providers/devicefarm.md`, Credentials) and
+`devicefarm:GetProject`, or `AWSDeviceFarmFullAccess`.
+
+A pool cannot use an `aws` account (400), and a host is never made in one.
+The account Device Farm uses, or one with Device Farm limits, is in use:
+`DELETE` answers 400 naming it until `cloud.deviceFarm` lets it go.
+
 ### Pools
 
 Pools live in the `cloud` settings area beside the monthly budget.
 
-| Method and path                    | What it does                                                                                                      | Permission        |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                          | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `{ "monthly", "notice"? }`: the monthly budget in dollars and, once pools near or pass it, why they stop growing. | `settings.read`   |
-| `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
-| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
-| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                              | `settings.change` |
+| Method and path                    | What it does                                                                                                   | Permission        |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                       | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the monthly budget in dollars, this month's spend, Device Farm's share, and the notice (below). | `settings.read`   |
+| `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                              | `settings.change` |
+| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                            | `settings.change` |
+| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                           | `settings.change` |
 
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |
@@ -1813,8 +1849,107 @@ when there is none. Both answer the `nodeTypes` area.
 ### Cloud budget
 
 **`PUT /api/v2/settings/cloud/budget`** takes `{ "monthlyBudget": 300 }`,
-dollars per calendar month across all pools, and keeps the pools. It
-answers the `cloud` area.
+dollars per calendar month across all pools and Device Farm, and keeps the
+pools and `deviceFarm`. It answers the `cloud` area.
+
+### Device Farm
+
+`cloud.deviceFarm` names the one `aws` account (section 9, AWS accounts)
+whose Device Farm phones the master's engine serves, or `null` for off,
+and keeps Device Farm's limits for each `aws` account. An account with no
+entry uses the defaults. The master pushes the active account's key and
+limits to its own engine only (section 18, Cloud devices).
+
+| Method and path                         | What it does                                                                                                                          | Permission        |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `GET /api/v2/settings/cloud/deviceFarm` | `DeviceFarmView`: the setting, each `aws` account's limits and month, the engine.                                                     | `settings.read`   |
+| `PUT /api/v2/settings/cloud/deviceFarm` | Applies a `DeviceFarmChange`, keeping the rest of the `cloud` area; answers the view once the change's push to the engine has landed. | `settings.change` |
+
+`DeviceFarmLimits`, an account's entry:
+
+| Field                | Type                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| `maxDevices`         | phones held at once, 0–20 (default 2); 0 launches none                                           |
+| `idleReleaseMinutes` | a lease's idle release, 1–150 (default 10)                                                       |
+| `sessionMinutes`     | the longest session, 5–150 (default 150, Device Farm's own limit)                                |
+| `pricePerMinute`     | dollars a device minute, 0–10 (default 0.17, metered remote access)                              |
+| `monthlyBudget`      | dollars of Device Farm a month on this account, 0–100000, or `null` (default): no cap of its own |
+
+A change's `account` (absent: unchanged) must name an `aws` account, or be
+`null`. Each entry of its `limits` replaces the fields it gives of that
+account's entry (or of the defaults), and `null` removes the entry. A
+refusal is 400 naming the field: `deviceFarm.limits.df.maxDevices is a whole
+number from 0 to 20`.
+
+```ts
+import type {
+  DeviceFarmChange,
+  DeviceFarmSetting,
+  DeviceFarmView,
+} from "@mason/api";
+
+export const change: DeviceFarmChange = {
+  account: "df",
+  limits: { df: { maxDevices: 3, monthlyBudget: 50 }, old: null },
+};
+
+export const setting: DeviceFarmSetting = {
+  account: "df",
+  limits: {
+    df: {
+      maxDevices: 3,
+      idleReleaseMinutes: 10,
+      sessionMinutes: 150,
+      pricePerMinute: 0.17,
+      monthlyBudget: 50,
+    },
+  },
+};
+
+export const view: DeviceFarmView = {
+  setting,
+  accounts: [
+    {
+      id: "df",
+      name: "Device Farm",
+      active: true,
+      limits: setting.limits.df!,
+      defaults: false,
+      month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+    },
+  ],
+  engine: {
+    configured: true,
+    accessKeyId: "MPLE",
+    project: "mason",
+    maxDevices: 3,
+    held: 1,
+    budget: { open: true },
+  },
+  month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+};
+```
+
+`engine` is what the master's engine reports (the key id only as its last
+four characters, after `…`), or `{ "error" }` when it could not be read.
+Each account's `month` and the total `month` count this calendar month's
+sessions in UTC: closed ones at their billed minutes, running ones for
+their minutes so far, up to the account's session length (Device Farm
+stops a session there, so a row whose release was missed stops growing).
+The hourly reconcile closes such a row at its session length even while
+Device Farm is off.
+
+**The account's cap.** An account with a `monthlyBudget` stops launching
+once its Device Farm spend this month reaches it: a new cloud lease is 409
+`BUSY` `Device Farm account df has spent its monthly cap of $50`, and the
+master's notices say `Device Farm account df has used 80% of its monthly
+cap of $50` first. The one instance budget (Cloud budget, above) still
+covers everything; the cap only closes the gate sooner for that account.
+
+`mason cloud devicefarm` prints the view; `mason cloud devicefarm set
+--account df` (or `--off`) changes the account, and `mason cloud
+devicefarm limits df --max-devices 3 --monthly-budget 50` (or
+`--no-monthly-budget`, or `--clear` for the defaults) its limits.
 
 ## 13. Apple
 
@@ -2716,11 +2851,11 @@ project and branch scopes do not restrict test devices.
 
 A `runShell` step runs on the node's computer, as the user masond runs
 as, only for a caller with `testDevices.shell`; for any other it fails as
-`FORBIDDEN`. `testDevices.cloud` has no check yet: cloud devices are not
-served.
+`FORBIDDEN`. A cloud device (`location: "cloud"`) also needs
+`testDevices.cloud` (Cloud devices, below).
 
 **Not served.** `shutdown`, `config` and everything under it, `hub/link`,
-`hub/cluster` and `viewer` answer 404 `Not found` without reaching the engine, as does a
+`hub/cluster`, `cloud` and everything under it, and `viewer` answer 404 `Not found` without reaching the engine, as does a
 path with an empty, `.` or `..` segment or an encoded `/`.
 
 **When the engine is not there.**
@@ -3053,3 +3188,76 @@ export const mesh: MeshStatus = {
 with `reason` when it is not `ready`. A member's `meshReady` is false until
 it has answered for its mesh key, and `certificate` is absent until it has
 one. `addr` is empty for a member no other member can dial.
+
+### Cloud devices
+
+Real phones in AWS Device Farm are test devices too, served by the
+master's engine alone, and leased from any node of the cluster.
+
+- **On the master's engine.** While `cloud.deviceFarm` names an `aws`
+  account (section 12, Device Farm), the master's masond pushes that
+  account's key, its limits and the budget's state to its own engine over
+  the engine's admin socket, at every start of the engine and on every
+  change, and removes them when Device Farm is turned off. No file, flag or
+  environment variable carries the key, and no other node gets it. The
+  engine tells the other members of the mesh it has Device Farm.
+- **From any entry.** A catalog, lease or reservation with
+  `location: "cloud"` at any node's `/api/v2/test-devices` goes to the
+  master's engine. With no account active it is `USAGE` `no hub in this
+mesh has Device Farm credentials`.
+- **Ids.** A cloud phone is `df-<8 hex>` on the master, and
+  `df-<8 hex>@<master's mesh name>` from another entry, with `location`
+  `cloud` and the model's name. Releasing the lease, or its idle release
+  or end, stops the Device Farm session.
+- **`testDevices.cloud`.** A developer has it by default. The node a
+  request enters checks it before it routes a cloud request, and the
+  master's engine checks it again, before it asks Device Farm anything, for
+  callers at its own node and those forwarded over the mesh. A refusal is
+  403 `testDevices.cloud is needed to use cloud devices`. A cloud lease
+  also needs `testDevices.lease`, as any lease does.
+- **The limits.** The active account's `maxDevices` (409 `BUSY` when that
+  many are held or launching), `idleReleaseMinutes` and `sessionMinutes`
+  (a lease longer than the session is refused before a launch).
+- **The budget.** Every session's minutes are recorded on the master and
+  priced at its account's `pricePerMinute` against the one monthly cloud
+  budget (section 12, Cloud budget), running sessions as they run. Once the
+  budget is spent, a new cloud lease is 409 `BUSY` with the budget's
+  sentence, `The monthly cloud budget of $200 is spent`; phones already
+  held run to their lease's end. An account's own `monthlyBudget` closes
+  the gate the same way for that account. `GET /api/v2/cloud/budget`
+  shows Device Farm's share:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const budget: CloudBudget = {
+  monthly: 200,
+  spent: 14.5,
+  deviceFarm: {
+    dollars: 2.04,
+    minutes: 12,
+    sessions: 2,
+    running: 1,
+    byAccount: {
+      df: {
+        dollars: 2.04,
+        minutes: 12,
+        sessions: 2,
+        running: 1,
+        monthlyBudget: 50,
+      },
+    },
+  },
+};
+```
+
+`spent` is the pools' machines and snapshots and Device Farm together, as
+of the master's last pass, and `notice` says why pools stop growing, once
+the spend nears or passes the budget.
+
+```sh
+mason device catalog --location cloud --platform android --target lab
+mason lease --location cloud --platform android --name 'Google Pixel 8' --target lab/bravo
+mason screenshot screen.png --target lab/bravo --device df-2fd5de78@main
+mason release --target lab/bravo --device df-2fd5de78@main
+```

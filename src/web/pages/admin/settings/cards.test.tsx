@@ -3,9 +3,13 @@ import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import {
+  BUDGET,
+  budgetFixture,
   card,
   CLOUD,
   CLUSTER,
+  DEVICE_FARM,
+  deviceFarmFixture,
   GITHUB,
   held,
   HOST,
@@ -17,7 +21,7 @@ import {
 } from '../../../test/settings.js'
 import { graceHours, graceSentence } from './cluster.js'
 import { nowText } from './github.js'
-import { hostSentence } from './host.js'
+import { deviceFarmLine, hostSentence } from './host.js'
 
 afterEach(() => cleanup())
 
@@ -404,7 +408,9 @@ describe('Settings → Cloud budget', () => {
     fireEvent.click(within(budget).getByRole('button', { name: 'Save' }))
     await within(budget).findByText('monthlyBudget is a number of dollars')
     cleanup()
-    const app = openSettings({ [CLOUD]: { status: 500, body: { error: 'X' } } })
+    const app = openSettings({
+      [CLOUD]: { status: 500, body: { error: 'X' } },
+    })
     const failed = await card('Cloud budget')
     await within(failed).findByText(/The cloud budget could not be read: X/)
     app.node.set(CLOUD, { monthlyBudget: 50 })
@@ -413,5 +419,83 @@ describe('Settings → Cloud budget', () => {
       'Monthly budget (dollars)',
     )
     assert.equal((again as HTMLInputElement).value, '50')
+  })
+
+  it('says Device Farm’s share while an account serves it, and nothing when it is off', async () => {
+    const app = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: 'df' } },
+    })
+    const budget = await card('Cloud budget')
+    await within(budget).findByText(
+      'This month: $14.50 of $200.00, Device Farm $2.04 (12 minutes in 2 sessions, 1 running).',
+    )
+    await requested(app, `GET ${BUDGET}`)
+    cleanup()
+    const off = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: null } },
+    })
+    const quiet = await card('Cloud budget')
+    await within(quiet).findByLabelText('Monthly budget (dollars)')
+    assert.doesNotMatch(text(quiet), /Device Farm \$/)
+    assert.ok(!off.node.requests.includes(`GET ${BUDGET}`))
+  })
+
+  it('reads Device Farm’s line again after a budget save, and drops it when the Device Farm card turns it off', async () => {
+    // The replies change what the reads answer next.
+    const opened: { app?: ReturnType<typeof openSettings> } = {}
+    const json = (body: unknown): Response =>
+      new Response(JSON.stringify(body), { status: 200 })
+    opened.app = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: 'df' } },
+      'PUT /api/v2/settings/cloud/budget': (): Response => {
+        opened.app!.node.set(CLOUD, {
+          monthlyBudget: 300,
+          deviceFarm: { account: 'df' },
+        })
+        opened.app!.node.set(BUDGET, { ...budgetFixture(), monthly: 300 })
+        return json({ monthlyBudget: 300 })
+      },
+      [`PUT ${DEVICE_FARM}`]: (): Response => {
+        opened.app!.node.set(CLOUD, {
+          monthlyBudget: 300,
+          deviceFarm: { account: null },
+        })
+        return json(deviceFarmFixture())
+      },
+    })
+    const budget = await card('Cloud budget')
+    await within(budget).findByText(/^This month: \$14\.50 of \$200\.00,/)
+    type(budget, 'Monthly budget (dollars)', '300')
+    fireEvent.click(within(budget).getByRole('button', { name: 'Save' }))
+    await within(budget).findByText(/^This month: \$14\.50 of \$300\.00,/)
+    const farm = await card('Device Farm')
+    const form = await within(farm).findByRole('form', {
+      name: 'Device Farm account',
+    })
+    fireEvent.change(within(form).getByLabelText('Account'), {
+      target: { value: '' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: 'Save' }))
+    await until(
+      () => !/Device Farm \$/.test(text(budget)),
+      'the line gone once Device Farm is off',
+    )
+  })
+
+  it('words Device Farm’s share', () => {
+    assert.equal(deviceFarmLine({ monthly: 200 }), undefined)
+    assert.equal(
+      deviceFarmLine({
+        monthly: 200,
+        deviceFarm: {
+          dollars: 0.17,
+          minutes: 1,
+          sessions: 1,
+          running: 0,
+          byAccount: {},
+        },
+      }),
+      'This month: $0.17 of $200.00, Device Farm $0.17 (1 minute in 1 session).',
+    )
   })
 })

@@ -74,6 +74,7 @@ describe('Settings', () => {
         '#storage',
         '#signIn',
         '#cloud',
+        '#deviceFarm',
         '#nodeTypes',
       ],
     )

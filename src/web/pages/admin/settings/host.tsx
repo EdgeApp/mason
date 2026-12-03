@@ -3,9 +3,15 @@
 // decides where invitation links open, so only an administrator changes it
 // (signIn.change); managers read it as a sentence. How long it serves
 // without the master is the Cluster card's. The budget caps what cloud
-// pools spend in a month.
+// pools and Device Farm spend in a month, and says Device Farm's share
+// while an account serves it.
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
+import {
+  asCloudBudget,
+  CLOUD_BUDGET_PATH,
+  type CloudBudget,
+} from '../../../../shared/api/admin.js'
 import {
   asCloudSetting,
   asHostSetting,
@@ -16,6 +22,7 @@ import {
 import type { Resource } from '../../../hooks/useResource.js'
 import { useApi } from '../../../api/context.js'
 import { useResource } from '../../../hooks/useResource.js'
+import { useInvalidations } from '../../../live/LiveProvider.js'
 import { Button } from '../../../ui/Button.js'
 import { TextInput } from '../../../ui/Field.js'
 import { useToast } from '../../../ui/Toast.js'
@@ -211,7 +218,7 @@ function BudgetForm({
           value={text}
           onChange={setText}
           error={error}
-          help="Cloud pools stop making machines when this month’s spend would pass it."
+          help="Cloud pools stop making machines, and Device Farm launches no new phones, once this month’s spend would pass it."
           inputMode="decimal"
           autoComplete="off"
           mono
@@ -231,9 +238,37 @@ function BudgetForm({
   )
 }
 
+/**
+ * This month's spend against the budget, and Device Farm's share of it, in
+ * words: "This month: $14.50 of $200.00, Device Farm $2.04 (…)".
+ */
+export function deviceFarmLine(budget: CloudBudget): string | undefined {
+  const share = budget.deviceFarm
+  if (share == null) return undefined
+  const rounded = Math.round(share.minutes * 10) / 10
+  return `This month: $${(budget.spent ?? share.dollars).toFixed(2)} of $${budget.monthly.toFixed(
+    2,
+  )}, Device Farm $${share.dollars.toFixed(2)} (${rounded} ${
+    rounded === 1 ? 'minute' : 'minutes'
+  } in ${share.sessions} ${share.sessions === 1 ? 'session' : 'sessions'}${
+    share.running > 0 ? `, ${share.running} running` : ''
+  }).`
+}
+
 /** Settings → Cloud budget. */
 export function BudgetCard(): JSX.Element {
-  const read = useResource(settingsPath('cloud'), asCloudSetting)
+  const invalidations = useInvalidations()
+  // Both reads follow either card's save: the budget's here, and Device
+  // Farm turned on or off on its own card.
+  const read = useResource(settingsPath('cloud'), asCloudSetting, {
+    invalidatedBy: ['cloudSettings'],
+  })
+  // Device Farm's line only while an account serves it.
+  const on = read.data?.deviceFarm?.account != null
+  const budget = useResource(on ? CLOUD_BUDGET_PATH : null, asCloudBudget, {
+    invalidatedBy: ['cloudSettings'],
+  })
+  const line = budget.data == null ? undefined : deviceFarmLine(budget.data)
   return (
     <SettingsCard id="cloud" icon="cloud" title="Cloud budget">
       <Read read={read} what="The cloud budget">
@@ -241,9 +276,16 @@ export function BudgetCard(): JSX.Element {
           <div className="m-card__body m-stack">
             <p className="m-t-callout m-secondary">
               Pools are edited on the <Link to="/nodes">Nodes</Link> page and
-              cloud accounts on the <Link to="/cloud">Cloud</Link> page.
+              cloud accounts on the <Link to="/cloud">Cloud</Link> page; Device
+              Farm’s phones count too.
             </p>
-            <BudgetForm budget={cloud.monthlyBudget} done={read.reload} />
+            <BudgetForm
+              budget={cloud.monthlyBudget}
+              done={() => invalidations.invalidate('cloudSettings')}
+            />
+            {on && line != null && (
+              <p className="m-t-callout m-settings__readonly">{line}</p>
+            )}
           </div>
         )}
       </Read>
