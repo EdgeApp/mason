@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
@@ -156,7 +157,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			entry, e = s.reserveDeviceLocked(daemon.CallerFrom(r.Context()).Remote, d, holder, start, req.TTLSec)
 			s.leaseMu.Unlock()
 		}
+		if e != nil {
+			s.recordRefusedGrant(daemon.RecordContextFrom(r), label, d.ID, audit.LeaseReserve, e)
+		}
 	} else {
+		// A selector that matches no device it can reserve records
+		// nothing: no device was touched.
 		entry, e = s.reserveSelect(r, *req.Select, holder, start, req.TTLSec)
 	}
 	if e != nil {
@@ -183,9 +189,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		info = &devs[0]
 	}
 	result := daemon.LeaseResult{Envelope: daemon.Envelope{OK: true}, Lease: l, Device: info}
-	if s.commitAcquisition(w, r, entry, result) {
-		daemon.WriteJSON(w, http.StatusOK, result)
+	if ce := s.commitAcquisition(w, r, entry, result); ce != nil {
+		s.recordLease(daemon.RecordContextFrom(r), entry, entry.device, audit.LeaseReserve, nil, audit.ResultFailed, ce.Message)
+		return
 	}
+	s.recordGrant(daemon.RecordContextFrom(r), entry, audit.LeaseReserve)
+	daemon.WriteJSON(w, http.StatusOK, result)
 }
 
 // reservable returns the listed, shared device id names, refusing one no

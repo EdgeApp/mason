@@ -306,6 +306,9 @@ func (s *Session) Execute(ctx context.Context, step flow.Step) *StepOutcome {
 	defer s.settleReport()
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
+	// A one-shot's own record is its caller's; a compound one's nested
+	// steps record as a flow's do (steprecord.go).
+	defer s.beginRecord(ctx, false)()
 	return s.applyDenial(s.withOutputs(s.executeLocked(ctx, step), call), call)
 }
 
@@ -384,6 +387,7 @@ func (s *Session) ExecuteAll(ctx context.Context, steps []flow.Step, continueOnE
 	defer s.settleReport()
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
+	defer s.beginRecord(ctx, true)()
 	outs := make([]*StepOutcome, 0, len(steps))
 	for i, step := range steps {
 		if i > 0 && s.fr.config.StepDelay > 0 {
@@ -446,6 +450,7 @@ func (s *Session) runFlow(ctx context.Context, f flow.Flow, opts *TestFlowOption
 	}
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
+	defer s.beginRecord(ctx, false)()
 	return s.applyDenial(s.withOutputs(s.runFlowLocked(ctx, f, opts), call), call)
 }
 
@@ -531,6 +536,10 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 		indexWriter: parent.indexWriter, totalFlows: 1, shaper: parent.shaper,
 		undo: parent.undo,
 		rec:  stepRecording{onSaved: func(path string) { recordings = append(recordings, path) }},
+		// The test case's AI checks run with the session's keys, and its
+		// steps reach the call's recorder.
+		ai:      parent.ai,
+		stepRec: parent.stepRec,
 	}
 	// A driver whose SetFindTimeout ignores zero gets back the timeout it had,
 	// not the session's unset value.
@@ -751,6 +760,12 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 	fr := s.fr
 	desc := step.Describe()
 	typ := string(step.Type())
+	// The step as written, before ExpandStep or applyDefaultAppID rewrite
+	// it; a step list's step is recorded here (steprecord.go).
+	var recArgs map[string]any
+	if fr.stepRec != nil && fr.stepRec.top {
+		recArgs = fr.stepRec.asWritten(step)
+	}
 
 	// Build the report entry the same way BuildSkeleton would so params and
 	// selectors render identically.
@@ -818,6 +833,9 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 			result = fr.executeRunShell(st)
 		default:
 			s.applyDefaultAppID(step)
+			// The step itself is its caller's record: finishStep's for a
+			// step list, the one-shot handler's for Execute.
+			fr.recordedByCaller = fr.stepRec != nil
 			result = fr.executeNestedStep(step)
 		}
 	}()
@@ -837,7 +855,11 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 	if screenshotPath != "" {
 		before.ScreenshotAfter = screenshotPath
 	}
-	return s.finishStep(ctx, idx, desc, typ, step.IsOptional(), result, start, panicked, subs, before, fr.config.Artifacts)
+	out := s.finishStep(ctx, idx, desc, typ, step.IsOptional(), result, start, panicked, subs, before, fr.config.Artifacts)
+	if fr.stepRec != nil && fr.stepRec.top {
+		fr.stepRec.record(fr.depth, fr.script, step, recArgs, result, start)
+	}
+	return out
 }
 
 // applyDefaultAppID fills the session appId into app-lifecycle steps that

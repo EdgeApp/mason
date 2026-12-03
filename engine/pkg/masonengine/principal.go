@@ -131,6 +131,10 @@ func VerifyPrincipal(key []byte, node, header string, now time.Time) (*daemon.Pr
 	case p.Node != node:
 		return nil, fmt.Errorf("signed for node %q, not %q", truncate(p.Node), node)
 	}
+	// The client's label and address reach the audit records: cleaned by
+	// the lease label's rule whatever the signer sent (control characters
+	// dropped, trimmed, at most 64 characters).
+	p.Label, p.Addr = daemon.LeaseLabel(p.Label), daemon.LeaseLabel(p.Addr)
 	return &p, nil
 }
 
