@@ -73,11 +73,12 @@ export interface DeviceFarmMonth {
 export interface CloudBudget {
   /** Dollars a month the pools, test machines, test storage and Device Farm may spend together. */
   monthly: number
-  /** Dollars spent this month: the pools' machines and snapshots, and Device Farm. */
-  spent?: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
-  /** Dollars spent this month across pools, test machines and their snapshots, and test storage. */
+  /**
+   * Dollars spent this month across pools, test machines and their
+   * snapshots, test storage, and Device Farm.
+   */
   spent?: number
   /** The test machines' share of `spent`, their snapshots' storage included. */
   testMachines?: number
@@ -183,7 +184,6 @@ export const asDeviceFarmMonth = asObject<DeviceFarmMonth>(deviceFarmMonthShape)
 
 export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
-  spent: asOptional(asNumber),
   notice: asOptional(asString),
   spent: asOptional(asNumber),
   testMachines: asOptional(asNumber),

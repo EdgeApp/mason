@@ -865,7 +865,10 @@ export class DeviceFarm {
             this.options.db,
             this.options.now,
             this.sessionMinutes,
-          ).rows(start, end),
+          )
+            .rows(start, end)
+            // A session whose holder is not known is still Device Farm's.
+            .map((row) => ({ ...row, owner: row.owner ?? 'deviceFarm' })),
         ),
     }
   }
