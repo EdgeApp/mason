@@ -1614,6 +1614,10 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/logs/opensearch': 'settings.read',
       // It may send a stored password to any URL: administrators only.
       'POST /api/v2/logs/opensearch/check': 'signIn.change',
+      // Create on DigitalOcean and Delete cluster: administrators only.
+      'GET /api/v2/logs/opensearch/options': 'signIn.change',
+      'POST /api/v2/logs/opensearch/provision': 'signIn.change',
+      'DELETE /api/v2/logs/opensearch/provisioned': 'signIn.change',
       'GET /api/v2/keys': 'keys.read',
       'GET /api/v2/keys/permissions': 'keys.create',
       'POST /api/v2/keys': 'keys.create',
