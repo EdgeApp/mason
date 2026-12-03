@@ -1835,15 +1835,17 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     })
   }
 
-  it('U11.11 Device Farm dollars join Pools.spend(), a running session for its minutes so far, priced with no pool at all; the 80% notice and budgetReason() count them', async () => {
+  it('U11.14 Device Farm dollars join the one cloud spend, a running session for its minutes so far, priced with no pool at all; the 80% notice and budgetReason() count them', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     const { master } = f
     const pools = master.pools
-    assert.equal(await pools.spend(), 0)
+    const spent = async (): Promise<number> =>
+      await master.cloudSpend.total(f!.now())
+    assert.equal(await spent(), 0)
     session('arn:closed', 4, 0.5)
-    assert.equal(await pools.spend(), 2)
+    assert.equal(await spent(), 2)
     session('arn:running', 2, 1, true)
-    const running = await pools.spend()
+    const running = await spent()
     assert(running > 3.9 && running < 4.2, String(running))
     // No pool and no account a pool uses: the pass prices Device Farm once it is on.
     assert.equal(pools.pools().length, 0)
@@ -1870,7 +1872,7 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     assert(master.notices().includes('The monthly cloud budget of $4 is spent'))
   })
 
-  it('U11.11b a Device-Farm-only master’s spend is this month’s once the month turns, with Device Farm off and no session yet', async () => {
+  it('U11.14b a Device-Farm-only master’s spend is this month’s once the month turns, with Device Farm off and no session yet', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     const pools = f.master.pools
     session('arn:closed', 4, 1)
@@ -1882,11 +1884,12 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     )
     f.advance(monthEnd(f.now()) - f.now() + MINUTE)
     await pools.tick()
-    assert.equal(pools.spentDollars(), 0)
+    // Nothing spends this month: last month's figure and refusal go.
+    assert.equal(pools.spentDollars(), undefined)
     assert.equal(pools.budgetReason(), undefined)
   })
 
-  it('U11.12 crossing the budget closes Device Farm’s gate on the engine, and a raised budget opens it', async () => {
+  it('U11.15 crossing the budget closes Device Farm’s gate on the engine, and a raised budget opens it', async () => {
     f = await deviceFarmMaster()
     const { master } = f
     await master.changeDeviceFarm(admin, { account: 'df' })
@@ -1904,7 +1907,7 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     assert.deepEqual(fakeCloudPushes(f.home)[2]!.body, { open: true })
   })
 
-  it('U11.13 an account’s own cap never changes budgetReason() nor a pool’s demand', async () => {
+  it('U11.16 an account’s own cap never changes budgetReason() nor a pool’s demand', async () => {
     const cloud = new FakeCloud(root())
     f = await deviceFarmMaster({
       noEngine: true,
