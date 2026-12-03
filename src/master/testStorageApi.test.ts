@@ -208,7 +208,7 @@ describe('The test storage API', function () {
     )
   })
 
-  it('TA3 answers 400, 404, 409, 413 and 502 with their sentences', async () => {
+  it('TA3 answers 400, 404, 409, 413, 502 and 503 with their sentences', async () => {
     const send = async (
       method: string,
       route: string,
@@ -259,6 +259,32 @@ describe('The test storage API', function () {
       )
     } finally {
       cloud.createSpacesKey = original
+    }
+    // A spend source that cannot be read closes the one budget: 503.
+    let down = true
+    master().cloudSpend.register({
+      kind: 'broken',
+      spends: (): boolean => down,
+      rows: async () => {
+        await Promise.resolve()
+        if (down) throw new Error('the meter is down')
+        return []
+      },
+    })
+    try {
+      assert.deepEqual(
+        await send('POST', '/api/v2/test-storage', {
+          region: 'sfo3',
+          name: 'api-unread',
+        }),
+        {
+          status: 503,
+          error:
+            'The monthly cloud budget cannot be checked: The cloud spend of broken (the meter is down) could not be read',
+        },
+      )
+    } finally {
+      down = false
     }
     const large = await asPerson(
       'mona',

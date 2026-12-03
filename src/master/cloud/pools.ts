@@ -241,12 +241,6 @@ export interface PoolsOptions {
   spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
-  /**
-   * Whether any cloud account exists: each pass then works out the month's
-   * spend even with no pool and nothing spending, so a spent budget (one of
-   * $0, say) refuses test storage's creates through `budgetRefusal`.
-   */
-  hasCloudAccount?: () => boolean
   log?: (line: string) => void
 }
 
@@ -578,13 +572,6 @@ export class Pools {
     if (this.spent != null && this.spent.dollars >= budget)
       return `The monthly cloud budget of $${budget} is spent`
     return undefined
-  }
-  /**
-   * Why cloud spend is refused: the month's spend, as the last pass found
-   * it, is at or over the budget. Test storage refuses a create with it.
-   */
-  budgetRefusal(): string | undefined {
-    return this.budgetReason()
   }
   /** The budget warning, for the master's notices. */
   notice(): string | undefined {
@@ -1110,11 +1097,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       // on the one budget: its warning shows without a pool. Nothing
       // spending this month is $0 spent, so an earlier month's warning or
       // failure goes.
-      if (
-        this.options.spend?.spends() === true ||
-        this.options.hasCloudAccount?.() === true
-      )
-        await this.measure()
+      if (this.options.spend?.spends() === true) await this.measure()
       else {
         this.spent = undefined
         this.spendFailure = undefined
