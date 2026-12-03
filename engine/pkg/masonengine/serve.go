@@ -3,8 +3,8 @@ package masonengine
 // serve.go: `mason-engine serve`, the engine masond runs as its child.
 //
 // It wires pkg/daemon, pkg/hubd and pkg/hub as maestro-d-hub's serveHub
-// does, without the TCP parts: no client listener, no dashboard page, no
-// client or peer token, no mDNS and no static peer. It shares only what
+// does, without the TCP parts: no client listener, no client or peer
+// token, no mDNS and no static peer. It shares only what
 // <home>/config.json lists (masond writes it from the master's node
 // configuration), under each entry's name and limits, the computer device
 // included when listed, and serves no /v1/config/devices: --share-local

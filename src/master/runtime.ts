@@ -949,6 +949,9 @@ export class Master {
       pushed: (fingerprint): void => {
         if (!this.stopped) void this.wda.check(fingerprint)
       },
+      // "Open node" on the Test devices page: a worker's reported address.
+      workerWeb: (fingerprint): { url: string } | undefined =>
+        this.workerAuth.web(fingerprint),
       log: (line): void => (options.log ?? console.log)(line),
     })
     // The engine settings and the test secrets reach nodes in their pushes.

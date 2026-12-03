@@ -64,6 +64,7 @@ describe('The app shell’s navigation per node and role', () => {
         'Artifacts',
         'Install apps',
         'Devices',
+        'Test devices',
         'Nodes',
         'Cloud',
         'Logs',
@@ -100,6 +101,7 @@ describe('The app shell’s navigation per node and role', () => {
     assert.deepEqual(texts(sheet.querySelectorAll('.m-list__title')), [
       'Artifacts',
       'Devices',
+      'Test devices',
       'Nodes',
       'Cloud',
       'Logs',
@@ -125,7 +127,7 @@ describe('The app shell’s navigation per node and role', () => {
     assert.equal(where.path, '/groups')
   })
 
-  it('gives a tester on the host only Install apps and Devices, two tabs and no More, and sends them home to Install apps', async () => {
+  it('gives a tester on the host only Install apps, Devices and Test devices, three tabs and no More, and sends them home to Install apps', async () => {
     renderApp({
       node: nodeInfo('host'),
       replies: shellReplies('tester', 'host'),
@@ -138,6 +140,7 @@ describe('The app shell’s navigation per node and role', () => {
     )
     assert.deepEqual(texts(sidebar().querySelectorAll('.m-sidebar__label')), [
       'Distribute',
+      'Cluster',
     ])
     assert.equal(
       sidebar().querySelector('.m-sidebar__node')!.textContent!.slice(1),
@@ -147,13 +150,13 @@ describe('The app shell’s navigation per node and role', () => {
       texts(tabbar().querySelectorAll('.m-tabbar__platter > *')).map((text) =>
         text.slice(1),
       ),
-      ['Install', 'Devices'],
+      ['Install', 'Devices', 'Test'],
     )
     assert.equal(within(tabbar()).queryByRole('button', { name: 'More' }), null)
     assert.equal(document.querySelector('.m-topbar__chips'), null)
   })
 
-  it('sends a developer home to Install apps on the host, with four destinations and Artifacts and Devices in More', async () => {
+  it('sends a developer home to Install apps on the host, with five destinations and Artifacts, Devices and Test devices in More', async () => {
     renderApp({
       node: nodeInfo('host'),
       replies: shellReplies('developer', 'host', {
@@ -163,7 +166,7 @@ describe('The app shell’s navigation per node and role', () => {
     })
     await page('Install apps')
     await until(() => /^\/apps\?platform=\w+$/.test(where.path), 'Install apps')
-    assert.equal(sidebar().querySelectorAll('nav .m-navitem').length, 4)
+    assert.equal(sidebar().querySelectorAll('nav .m-navitem').length, 5)
     assert.deepEqual(
       texts(tabbar().querySelectorAll('.m-tabbar__platter > *')).map((text) =>
         text.slice(1),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- removed: The hub's read-only HTTPS dashboard (`https://HOST:9400/`), `maestro-d-hub start --web-port`, `MAESTRO_D_HUB_WEB_PORT`, and the `webAddr` fields of `daemon.json` and `GET /v1/hub` (and of the JavaScript `DaemonInfo` and `HubStatus` types). `--web-port` is now an unknown flag. Mason's Test devices page replaces the dashboard.
+
 ## 4.0.0 (2026-11-27)
 
 ### Breaking changes

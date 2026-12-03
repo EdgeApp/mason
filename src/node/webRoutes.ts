@@ -231,6 +231,7 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
   // The audit log: the Logs page on the master, Test commands on both.
   { path: '/logs', permission: 'audit.read', masterOnly: true },
   { path: '/test-devices/commands', permission: 'audit.read' },
+  { path: '/test-devices', permission: 'testDevices.read' },
 ]
 
 /** What a page answers: the shell with a status, or a redirect. */

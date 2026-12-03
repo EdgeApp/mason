@@ -28,6 +28,7 @@ describe('Navigation per node and role', () => {
         'Build:Artifacts',
         'Distribute:Install apps',
         'Distribute:Devices',
+        'Cluster:Test devices',
         'Cluster:Nodes',
         'Cluster:Cloud',
         'Cluster:Logs',
@@ -40,12 +41,17 @@ describe('Navigation per node and role', () => {
   })
 
   it('gives each role on the master what its permissions open', () => {
-    assert.deepEqual(labels('master', 'tester'), ['Install apps', 'Devices'])
+    assert.deepEqual(labels('master', 'tester'), [
+      'Install apps',
+      'Devices',
+      'Test devices',
+    ])
     assert.deepEqual(labels('master', 'developer'), [
       'Projects & apps',
       'Artifacts',
       'Install apps',
       'Devices',
+      'Test devices',
     ])
     const all = NAV.map((entry) => entry.label)
     assert.deepEqual(labels('master', 'manager'), all)
@@ -53,12 +59,17 @@ describe('Navigation per node and role', () => {
   })
 
   it('never lists the master’s administration on the host, whatever the role', () => {
-    assert.deepEqual(labels('host', 'tester'), ['Install apps', 'Devices'])
+    assert.deepEqual(labels('host', 'tester'), [
+      'Install apps',
+      'Devices',
+      'Test devices',
+    ])
     assert.deepEqual(labels('host', 'admin'), [
       'Projects & apps',
       'Artifacts',
       'Install apps',
       'Devices',
+      'Test devices',
     ])
   })
 
@@ -94,7 +105,7 @@ describe('Navigation per node and role', () => {
       navSections(navFor('host', permissionsOf('tester'))).map(
         (s) => s.section,
       ),
-      ['Distribute'],
+      ['Distribute', 'Cluster'],
     )
   })
 
@@ -109,6 +120,7 @@ describe('Navigation per node and role', () => {
       [
         'Artifacts',
         'Devices',
+        'Test devices',
         'Nodes',
         'Cloud',
         'Logs',
@@ -121,9 +133,17 @@ describe('Navigation per node and role', () => {
     for (const node of ['master', 'host'] as const) {
       const developer = tabBar(navFor(node, permissionsOf('developer')))
       assert.deepEqual(shorts(developer.tabs), ['Projects', 'Install'], node)
-      assert.deepEqual(shorts(developer.more), ['Artifacts', 'Devices'], node)
+      assert.deepEqual(
+        shorts(developer.more),
+        ['Artifacts', 'Devices', 'Test'],
+        node,
+      )
       const tester = tabBar(navFor(node, permissionsOf('tester')))
-      assert.deepEqual(shorts(tester.tabs), ['Install', 'Devices'], node)
+      assert.deepEqual(
+        shorts(tester.tabs),
+        ['Install', 'Devices', 'Test'],
+        node,
+      )
       assert.deepEqual(tester.more, [], node)
     }
     // Three or fewer: every one a tab, no More.
@@ -131,7 +151,7 @@ describe('Navigation per node and role', () => {
     assert.deepEqual(shorts(three.tabs), ['Projects', 'Artifacts', 'Install'])
     assert.deepEqual(three.more, [])
     // Without Projects or Install apps, the first two, and More the rest.
-    const admin2 = tabBar(NAV.slice(4))
+    const admin2 = tabBar(NAV.slice(5))
     assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Cloud'])
     assert.deepEqual(shorts(admin2.more), [
       'Logs',

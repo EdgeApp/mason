@@ -13,7 +13,7 @@ import { PAGE_ROUTES } from './routes.js'
 afterEach(() => cleanup())
 
 describe('The app’s routes', () => {
-  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps and Devices', () => {
+  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps, Devices and Test devices', () => {
     assert.deepEqual(
       PAGE_ROUTES.map((route) => route.path),
       [
@@ -44,6 +44,7 @@ describe('The app’s routes', () => {
         '/cli/login',
         '/logs',
         '/test-devices/commands',
+        '/test-devices',
       ],
     )
     // The Logs page is the master's; Test commands is on both (M4 of P7).

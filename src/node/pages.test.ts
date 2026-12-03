@@ -609,6 +609,30 @@ describe('Pages on the master and the host', function () {
     assert.equal((await get(c.master, `/test/session/${token}`)).status, 303)
   })
 
+  it('M4 /test-devices opens for every role on both nodes under the shell’s policy, with media-src blob:; signed out it goes to sign in', async () => {
+    for (const [node, cookie] of [
+      [c.master, onMaster('tester')],
+      [host, onHost('tester')],
+      [c.master, onMaster('admin')],
+    ] as const) {
+      const reply = await get(node, '/test-devices', cookie)
+      assert.equal(reply.status, 200)
+      assert.equal(reply.csp, shellContentSecurityPolicy)
+      assert.match(reply.csp, /; media-src blob:$/)
+    }
+    const out = await get(c.master, '/test-devices')
+    assert.equal(out.status, 303)
+    assert.equal(out.location, '/sign-in')
+    assert.doesNotMatch(out.csp, /media-src/)
+    const hostOut = await get(host, '/test-devices')
+    assert.equal(hostOut.status, 303)
+    assert.doesNotMatch(hostOut.csp, /media-src/)
+    // The shell under /_web, as the browser reads it, has the same policy.
+    const shell = await get(c.master, '/_web/test-devices')
+    assert.equal(shell.status, 200)
+    assert.equal(shell.csp, shellContentSecurityPolicy)
+  })
+
   it('M11 every page address on both nodes answers the web app’s shell, never a page the server drew', async () => {
     const index = readFileSync(path.join(webBundlesDir, 'index.html'), 'utf8')
     const token = 'A'.repeat(43)
@@ -644,6 +668,7 @@ describe('Pages on the master and the host', function () {
       '/apps/1',
       '/apps/1/branches/bWFzdGVy',
       '/devices',
+      '/test-devices',
       `/devices/complete/${token}`,
       '/no/such/page',
     ]
