@@ -798,14 +798,25 @@ export function LogsCard({
                 </div>
               ),
             )}
-            {admin && setting.data != null && (
-              <ConnectionForm
-                key={formKey(setting.data)}
-                setting={setting.data}
-                connected={data.store === 'opensearch'}
-                done={changed}
-              />
-            )}
+            {data.provisioned?.state === 'creating' &&
+            data.store !== 'opensearch'
+              ? // The master connects the cluster once it is online, and
+                // refuses another meanwhile.
+                admin && (
+                  <div className="m-card__body m-t-subhead m-secondary">
+                    {data.provisioned.name} is connected once it is online. To
+                    connect another cluster, delete it first.
+                  </div>
+                )
+              : admin &&
+                setting.data != null && (
+                  <ConnectionForm
+                    key={formKey(setting.data)}
+                    setting={setting.data}
+                    connected={data.store === 'opensearch'}
+                    done={changed}
+                  />
+                )}
           </>
         )}
       </Read>

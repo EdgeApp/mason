@@ -341,7 +341,7 @@ describe('Settings → Logs', () => {
     assert.equal(within(logs).queryByRole('progressbar'), null)
   })
 
-  it('shows a cluster being created, online, or failed with its message; Create again only when the failed one was never created', async () => {
+  it('shows a cluster being created, online, or failed with its message; Create again only when the failed one was never created; no connection form while creating', async () => {
     for (const [cluster, words] of [
       [
         provisionedCluster({
@@ -372,8 +372,22 @@ describe('Settings → Logs', () => {
         'DigitalOcean cluster mason-logs-master00 in nyc3: mason-logs-master00 is still not online after 45 minutes; the cluster is left in your DigitalOcean account',
       ],
     ] as const) {
-      openSettings({ [LOGS_STATUS]: logsStatus({ provisioned: cluster }) })
+      const app = openSettings({
+        [LOGS_STATUS]: logsStatus({ provisioned: cluster }),
+      })
       const logs = await logsCard()
+      // The master connects a cluster being created, and refuses another
+      // connection meanwhile.
+      if (cluster.state === 'creating') {
+        await within(logs).findByText(
+          'mason-logs-master00 is connected once it is online. To connect another cluster, delete it first.',
+        )
+        await until(
+          () => app.node.requests.includes(`GET ${LOG_SHIPPING}`),
+          'the setting read',
+        )
+        assert.equal(within(logs).queryByLabelText('URL'), null)
+      } else await within(logs).findByLabelText('URL')
       const line = logs.querySelector('[data-logs="cluster"]')!
       assert.equal(text(line.querySelector('p')), words)
       assert.equal(text(line.querySelector('.m-status')), cluster.state)
