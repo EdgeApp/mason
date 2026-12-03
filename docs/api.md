@@ -1412,7 +1412,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
 | `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                          | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `{ "monthly", "notice"? }`: the monthly budget in dollars and, once pools near or pass it, why they stop growing. | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `{ "monthly", "notice"?, "spent", "testMachines" }`: the one monthly budget, its warning, and this month's spend. | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                              | `settings.change` |
@@ -1656,7 +1656,7 @@ send `{ "keep": true }` to keep the stored value.
 | `DELETE /api/v2/settings/signIn/methods/:id` | Removes one sign-in method.                         | `signIn.change`   |
 | `PUT /api/v2/settings/nodeTypes/:type`       | Adds or changes one node type.                      | `settings.change` |
 | `DELETE /api/v2/settings/nodeTypes/:type`    | Removes one node type.                              | `settings.change` |
-| `PUT /api/v2/settings/cloud/budget`          | Sets the cloud pools' monthly budget.               | `settings.change` |
+| `PUT /api/v2/settings/cloud/budget`          | Sets the one monthly cloud budget.                  | `settings.change` |
 
 An unknown area is 404. Changing `signIn`, `master`, `host` (all of it:
 `origin` and `workerOrigin`) or `cluster` also needs `signIn.change`
@@ -1775,11 +1775,13 @@ and keeps the pools. It answers the `cloud` area.
 
 The month's spend counts pool machine time, snapshot storage, test
 machines' time (section 20), and test storage's stored bytes (section 19)
-at $0.02 per GiB-month. The master works it out every 15 seconds while a
-cloud account exists or test machines have spent this month; once it is
-at or over the budget, pools start no machine and retire idle ones, and a
-test machine or test Space create is 409
-`The monthly cloud budget of $<n> is spent`.
+at $0.02 per GiB-month. A test machine or test Space create reads it
+when it is asked, and is 409 `The monthly cloud budget of $<n> is spent`
+once it is at or over the budget, or 503 `The monthly cloud budget cannot
+be checked: <why>` when a part of it cannot be read. The pools read it
+every 15 seconds while there is a pool or anything has spent this month:
+at or over the budget they start no machine and retire idle ones, and
+while it cannot be read they start no machine.
 
 ## 13. Apple
 
@@ -2975,6 +2977,8 @@ keys.
 - 409 `The Space name <name> is taken by another account; choose another`.
 - 409 `The monthly cloud budget of $<n> is spent`: the month's cloud spend
   (section 12, "Cloud budget") is at or over the budget.
+- 503 `The monthly cloud budget cannot be checked: <why>`: a part of the
+  month's cloud spend cannot be read, so the budget is closed.
 - 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
   most `maxSpaces` test Spaces (default 50) are alive at once, counting
   those being made and those being deleted, so test storage never uses up
@@ -3204,7 +3208,8 @@ export const request: TestMachineRequest = {
 - **The budget.** Test machines, cloud pools and test storage share the
   one `cloud.monthlyBudget` (section 12). When this month's spend is at
   or over it, the answer is 409 `The monthly cloud budget of $<n> is
-  spent`.
+  spent`; while a part of it cannot be read, 503 `The monthly cloud
+  budget cannot be checked: <why>`.
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
 
