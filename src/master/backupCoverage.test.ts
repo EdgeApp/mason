@@ -1309,7 +1309,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22o the SSH CA is saved only once the backup holding it is pushed, and nothing is saved when the push fails', async () => {
+    it('U13.22q the SSH CA is saved only once the backup holding it is pushed, and nothing is saved when the push fails', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -1357,7 +1357,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       )
     })
 
-    it('U13.22p a certificate issue backs up within the debounce; ssh.session and testMachine.* rows do not mark an edit', async () => {
+    it('U13.22r a certificate issue backs up within the debounce; ssh.session and testMachine.* rows do not mark an edit', async () => {
       await quiet()
       const master = c.master.master!
       clock += 120_000
