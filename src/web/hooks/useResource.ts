@@ -24,7 +24,7 @@ export interface Resource<T> {
 }
 
 export interface ResourceOptions {
-  /** The /live topics whose events make this read stale. */
+  /** The topics (/live's, or one the page raises itself) whose invalidation makes this read stale. */
   invalidatedBy?: Topic[]
   /**
    * The path's query carries a choice made on the page (a platform, a
