@@ -3319,7 +3319,7 @@ export const spend: TestMachineSpend = {
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
 across pools, test machines and test storage), `testMachines` (their
 share), and `addressPairs` (the address pool's dollars, outside `spent` and
-the budget; §20). The Nodes page's Cloud pools card reads `This month:
+the budget; §21). The Nodes page's Cloud pools card reads `This month:
 $<spent> of $<monthly>, test machines $<x>.` The budget warnings (80% and
 spent) show in the master's notices whether or not it has a pool.
 
@@ -3588,7 +3588,7 @@ A Node `ssh2` client reaches a machine the same way: run `mason ssh
 --ensure-cert` for the certificate, spawn `mason ssh --proxy` as the
 socket, and authenticate with the store's key offering that certificate.
 
-## 20. Address pairs
+## 21. Address pairs
 
 An address pair is a DNS name and an address that go together: a
 DigitalOcean reserved IP that already has an A record in one of the same
