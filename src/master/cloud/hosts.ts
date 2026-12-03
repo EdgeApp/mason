@@ -435,7 +435,7 @@ export class CloudHosts {
   }
 
   /** The provider of the host or permanent node with this fingerprint. */
-  providerOf(fingerprint: string): string | undefined {
+  providerKindOf(fingerprint: string): string | undefined {
     const row = this.db
       .prepare(
         "SELECT provider FROM cloud_hosts WHERE fingerprint=? AND state<>'removed'",
