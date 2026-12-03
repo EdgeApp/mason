@@ -218,8 +218,8 @@ export function PoolSheet({
           />
         ) : budget != null ? (
           <p className="m-t-subhead m-secondary m-nodes__flush">
-            Monthly budget across pools, test machines and test storage: $
-            {budget.monthly}.
+            Monthly budget across pools, test machines, test storage and Device
+            Farm: ${budget.monthly}.
           </p>
         ) : null}
         <FormSection legend="Machine">
