@@ -141,6 +141,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   // Node device configuration and lease holders' names, before masterApi's
   // catch-all.
   app.use(master.nodeDevices.routes(master))
+  app.use(master.wda.routes(master))
   app.use(masterPrincipalsApi(master, master.database.db))
   app.use(
     masterApi({

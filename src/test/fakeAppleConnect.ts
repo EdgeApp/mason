@@ -648,6 +648,12 @@ export class FakeAppleConnect {
       return { status: 201, json: { data: item } }
     }
     const profile = /^\/v1\/profiles\/([^/]+)$/.exec(p)
+    if (profile != null && method === 'GET') {
+      const item = this.profiles.get(profile[1]!)
+      if (item == null)
+        return { status: 404, json: { errors: [{ title: 'Not found' }] } }
+      return { status: 200, json: { data: item } }
+    }
     if (profile != null && method === 'DELETE') {
       if (!this.profiles.delete(profile[1]!))
         return { status: 404, json: { errors: [{ title: 'Not found' }] } }

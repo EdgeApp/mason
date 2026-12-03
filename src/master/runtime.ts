@@ -5,6 +5,11 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ControlHandler } from '../node/control.js'
 import type { Identity } from '../node/identity.js'
 import type { Link, MethodTable, Stream } from '../link/link.js'
+import type {
+  DiscoveredDevice,
+  WdaBuildRequest,
+  WdaStatus,
+} from '../shared/api/testDevices.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
@@ -158,6 +163,7 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices } from './nodeDevices.js'
+import { WdaSigning } from './wda.js'
 import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
 const sshUtils = ssh2.utils
@@ -412,6 +418,7 @@ export class Master {
   readonly logShipping: LogShipping
   /** Every node's device configuration, its push and the first-boot seed. */
   readonly nodeDevices: NodeDevices
+  readonly wda: WdaSigning
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -465,7 +472,7 @@ export class Master {
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
           mergeMethods(
-            this.nodeDevices.methods(),
+            mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
             mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
           ),
         ),
@@ -930,6 +937,15 @@ export class Master {
           ...(meshName == null ? {} : { meshName }),
         }
       },
+      // WebDriverAgent's team for a node that shares an iPhone, its
+      // status, and its signing after each push.
+      wda: (fingerprint): { teamId: string; bundleId: string } | undefined =>
+        this.wda.pushed(fingerprint),
+      wdaStatus: (fingerprint): WdaStatus | undefined =>
+        this.wda.status(fingerprint),
+      pushed: (fingerprint): void => {
+        if (!this.stopped) void this.wda.check(fingerprint)
+      },
       log: (line): void => (options.log ?? console.log)(line),
     })
     // The engine settings and the test secrets reach nodes in their pushes.
@@ -1061,6 +1077,52 @@ export class Master {
       jobs: this.jobs,
       scheduler: this.scheduler,
       log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.wda = new WdaSigning({
+      master: this.database,
+      apple: this.appleSigning,
+      provisioning: this.provisioning,
+      setting: (): { appleTeam?: string; wdaBundlePrefix?: string } =>
+        (this.settings.value('testDevices') ?? {}) as {
+          appleTeam?: string
+          wdaBundlePrefix?: string
+        },
+      iphones: (fingerprint): DiscoveredDevice[] =>
+        this.nodeDevices.sharedIphones(fingerprint),
+      fingerprint: identity.fingerprint,
+      link: (fingerprint): Link | undefined => this.registry.link(fingerprint),
+      local: (): ((request: WdaBuildRequest) => Promise<unknown>) | undefined =>
+        this.nodeDevices.localWdaBuild(),
+      macOS: (fingerprint): boolean | undefined => {
+        if (fingerprint === identity.fingerprint)
+          return process.platform === 'darwin'
+        const row = this.database.db
+          .prepare('SELECT inventory FROM worker_inventory WHERE fingerprint=?')
+          .get(fingerprint) as { inventory: string } | undefined
+        if (row == null) return undefined
+        try {
+          const os = (JSON.parse(row.inventory) as { os?: string }).os
+          return os == null ? undefined : os === 'macos'
+        } catch {
+          return undefined
+        }
+      },
+      node: (fingerprint): { name: string; version?: string } => {
+        if (fingerprint === identity.fingerprint)
+          return { name: this.meshCa.row()?.masterName ?? hostname() }
+        const node = this.registry.get(fingerprint)
+        return {
+          name: node?.name ?? fingerprint,
+          ...(node == null ? {} : { version: node.version }),
+        }
+      },
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.registry.on('disconnected', (fingerprint: string) => {
+      this.wda.linkDown(fingerprint)
+    })
+    this.registry.on('removed', (fingerprint: string) => {
+      if (fingerprint !== identity.fingerprint) this.wda.forget(fingerprint)
     })
     // Names this master's cloud resources, so a shared provider account's
     // other masters are left alone; a restored master keeps it.
@@ -1411,6 +1473,7 @@ export class Master {
     this.mesh.listen()
     this.mesh.start()
     this.nodeDevices.listen()
+    this.wda.start()
     void this.meshCa.ensure()
     // Records drain into the store, and what is 30 days old goes, now and hourly.
     this.logs.start()
@@ -1689,6 +1752,7 @@ export class Master {
     clearInterval(this.logShippingTimer)
     await this.logShipping.stop()
     this.nodeDevices.stop()
+    this.wda.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()
