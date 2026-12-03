@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
 	"github.com/devicelab-dev/maestro-runner/pkg/executor"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -113,6 +114,11 @@ type Config struct {
 	// only (Mason's engine: masond pushes the cluster mesh's credentials
 	// and peers there). Every other listener answers it FORBIDDEN.
 	HubCluster http.Handler
+	// Audit, when set, receives a record of every device step, install,
+	// eval, vars call and lease action (pkg/audit; Mason's engine with
+	// --audit-dir). A sink that is also an audit.Source is read on the
+	// unix socket's GET /v1/audit. Nil records nothing.
+	Audit audit.Sink
 }
 
 // WebListener is a bound hub dashboard, served when the mesh is ready.
@@ -140,6 +146,7 @@ type Server struct {
 	idle           *idleTimer
 	idem           *idemCache
 	blobs          *BlobStore
+	audit          *audit.Recorder
 	// idemGrace: how long a dropped TCP request waits for its retry.
 	idemGrace time.Duration
 
@@ -189,6 +196,7 @@ func New(cfg Config, deps Deps) *Server {
 		done:           make(chan struct{}),
 	}
 	s.registry.runDir = cfg.RunDir()
+	s.audit = audit.NewRecorder(cfg.Audit, s.HubName, s.deviceModel)
 	s.registry.deps = deps
 	if deps.BootDevice != nil {
 		s.registry.boot = deps.BootDevice
@@ -665,10 +673,11 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 	mux.HandleFunc("POST /v1/devices/{id}/eval", leased(s.handleEval))
 	mux.HandleFunc("HEAD /v1/devices/{id}/blobs/{sha256}", leased(busy(s.handleBlobHead)))
 	mux.HandleFunc("PUT /v1/devices/{id}/blobs/{sha256}", leased(busy(s.handleBlobPut)))
-	mux.HandleFunc("POST /v1/devices/{id}/apps", leased(busy(s.Idempotent(s.handleInstallApp))))
-	mux.HandleFunc("DELETE /v1/devices/{id}/apps/{appId}", leased(s.handleUninstallApp))
+	mux.HandleFunc("POST /v1/devices/{id}/apps", leased(busy(s.Idempotent(s.recordInstall(s.handleInstallApp)))))
+	mux.HandleFunc("DELETE /v1/devices/{id}/apps/{appId}", leased(s.recordUninstall(s.handleUninstallApp)))
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts", leased(s.handleListArtifacts))
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts/{path...}", leased(s.handleGetArtifact))
+	s.auditRoutes(mux, kind)
 	if kind == listenUnix {
 		if s.cfg.HubCluster != nil {
 			mux.Handle("PUT /v1/hub/cluster", s.cfg.HubCluster)
@@ -1277,6 +1286,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	if cwd != "" && CallerFrom(r.Context()).Remote {
 		e := Forbidden("?cwd= names a directory on the daemon's host; a remote caller may not send it").WithDetails("field", "cwd")
 		s.LogForbidden(r, e)
+		s.record(RecordContextFrom(r), a.id, audit.KindCommand, name, map[string]any{"cwd": cwd}, audit.ResultRefused, e.Message, time.Now(), nil)
 		WriteError(w, e)
 		return
 	}
@@ -1295,9 +1305,23 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	defer s.release(a)
 	ctx, cancel := s.runCtx(r, a)
 	defer cancel()
+	// The one-shot's own record is this handler's, its args the step as
+	// written. A compound one (runFlow, repeat, retry) gets a flow id, and
+	// each step nested in it is a step record under that id.
+	var args map[string]any
+	o := RecordContextFrom(r)
+	if s.audit.Enabled() {
+		args = audit.RedactStep(step)
+		if compoundStep(step) {
+			o = s.beginFlow(w, r)
+		}
+		ctx = s.stepRecorder(ctx, &o, a.id)
+	}
+	start := time.Now()
 	out := a.session.Execute(ctx, step)
 	res := ResultFromOutcome(a.id, a.reportDir, out)
 	s.cloudResult(&res)
+	s.recordCommand(o, a.id, name, args, out, res, start)
 	if c := CallerFrom(r.Context()); c.Remote || c.ClientOutputs {
 		res.ForRemote(a.reportDir)
 	}
@@ -1361,6 +1385,9 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.runCtxBundle(r, a, bundleDir, flowDir)
 	defer cancel()
+	// Each executed step is one step record under the request's flow id.
+	rc := s.beginFlow(w, r)
+	ctx = s.stepRecorder(ctx, &rc, a.id)
 	outs := a.session.ExecuteAll(ctx, steps, req.ContinueOnError)
 	results := make([]StepResult, 0, len(outs))
 	for _, o := range outs {
@@ -1399,6 +1426,11 @@ func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
 		}
 		if e != nil {
 			s.LogForbidden(r, e)
+			name := "inline"
+			if req.File != "" {
+				name = filepath.Base(req.File)
+			}
+			s.record(RecordContextFrom(r), a.id, audit.KindFlow, name, map[string]any{"cwd": req.Cwd, "file": req.File}, audit.ResultRefused, e.Message, time.Now(), nil)
 			WriteError(w, e)
 			return
 		}
@@ -1472,6 +1504,16 @@ func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
 	if req.Bundle != nil {
 		logger.Info("Running flow bundle %q on %s", req.Bundle.Root, a.id)
 	}
+	// One flow record, and each executed step its own step record, under
+	// the request's flow id. The flow record's args are the parsed flow's
+	// (--env merged), never the request's yaml text.
+	o := s.beginFlow(w, r)
+	ctx = s.stepRecorder(ctx, &o, a.id)
+	var flowArgs map[string]any
+	if s.audit.Enabled() {
+		flowArgs = flowRecordArgs(f, req)
+	}
+	start := time.Now()
 	var out *executor.StepOutcome
 	if req.Test != nil {
 		out = a.session.RunTestFlow(ctx, *f, *req.Test)
@@ -1480,6 +1522,10 @@ func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
 	}
 	res := ResultFromOutcome(a.id, a.reportDir, out)
 	s.cloudResult(&res)
+	if s.audit.Enabled() {
+		result, errText := stepResultOf(res)
+		s.record(o, a.id, audit.KindFlow, flowName(f), flowArgs, result, errText, start, nil)
+	}
 	if c := CallerFrom(r.Context()); c.Remote || c.ClientOutputs {
 		res.ForRemote(a.reportDir)
 	}
@@ -1641,28 +1687,37 @@ func (s *Server) handleSetVars(w http.ResponseWriter, r *http.Request) {
 	// Accept {"vars": {...}} (the shape GET returns) as well as a bare map.
 	var body map[string]json.RawMessage
 	if e := DecodeBody(r, &body); e != nil {
+		s.recordRejected(r, a.id, "vars", map[string]any{}, e)
 		WriteError(w, e)
 		return
 	}
 	vars := map[string]string{}
 	if raw, ok := body["vars"]; ok && len(body) == 1 && len(raw) > 0 && raw[0] == '{' {
 		if err := json.Unmarshal(raw, &vars); err != nil {
-			WriteError(w, Errorf(CodeUsage, "invalid vars: %v", err))
+			e := Errorf(CodeUsage, "invalid vars: %v", err)
+			s.recordRejected(r, a.id, "vars", rejectedVars(raw), e)
+			WriteError(w, e)
 			return
 		}
 	} else {
 		for k, raw := range body {
 			var v string
 			if err := json.Unmarshal(raw, &v); err != nil {
-				WriteError(w, Errorf(CodeUsage, "variable %q must be a string", k))
+				e := Errorf(CodeUsage, "variable %q must be a string", k)
+				sent, _ := json.Marshal(body)
+				s.recordRejected(r, a.id, "vars", rejectedVars(sent), e)
+				WriteError(w, e)
 				return
 			}
 			vars[k] = v
 		}
 	}
+	start := time.Now()
 	for k, v := range vars {
 		a.session.SetVar(k, v)
 	}
+	// Each var's value is kept unless its name is secret-like (RedactArgs).
+	s.record(RecordContextFrom(r), a.id, audit.KindCommand, "vars", map[string]any{"vars": vars}, audit.ResultOK, "", start, nil)
 	WriteJSON(w, http.StatusOK, VarsResult{Envelope: Envelope{OK: true}, Vars: a.session.Vars()})
 }
 
@@ -1673,24 +1728,30 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 	}
 	var req EvalRequest
 	if e := DecodeBody(r, &req); e != nil {
+		s.recordRejected(r, a.id, "eval", map[string]any{}, e)
 		WriteError(w, e)
 		return
 	}
 	if strings.TrimSpace(req.Script) == "" {
-		WriteError(w, Errorf(CodeUsage, "eval: script is required"))
+		e := Errorf(CodeUsage, "eval: script is required")
+		s.recordRejected(r, a.id, "eval", map[string]any{"script": req.Script}, e)
+		WriteError(w, e)
 		return
 	}
 	if !s.acquire(w, r, a) {
 		return
 	}
 	defer s.release(a)
+	start := time.Now()
 	v, err := a.session.Eval(req.Script)
 	if err != nil {
 		e := Errorf(CodeCommandFailed, "%v", err)
 		e.Step = "eval"
+		s.record(RecordContextFrom(r), a.id, audit.KindCommand, "eval", map[string]any{"script": req.Script}, audit.ResultFailed, e.Message, start, nil)
 		WriteError(w, e)
 		return
 	}
+	s.record(RecordContextFrom(r), a.id, audit.KindCommand, "eval", map[string]any{"script": req.Script}, audit.ResultOK, "", start, nil)
 	WriteJSON(w, http.StatusOK, EvalResult{Envelope: Envelope{OK: true}, Value: jsonSafe(v)})
 }
 
