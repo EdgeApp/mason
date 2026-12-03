@@ -385,7 +385,9 @@ describe('Cloud pools', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'Add a pool on DigitalOcean',
     })
-    within(sheet).getByText('Monthly budget across all pools: $200.')
+    within(sheet).getByText(
+      'Monthly budget across pools, test machines and test storage: $200.',
+    )
   })
 
   it('reads spend under a cent to a hundredth of a cent, so minutes of a machine never read as none', async () => {
@@ -420,7 +422,9 @@ describe('Cloud pools', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'Add a pool on DigitalOcean',
     })
-    within(sheet).getByText('Monthly budget across all pools: $200.')
+    within(sheet).getByText(
+      'Monthly budget across pools, test machines and test storage: $200.',
+    )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
       'Capacity and retirement',
