@@ -3063,3 +3063,133 @@ in the restored master; its first pass finds it missing and marks it
 `deleted` (`missing`). A Space made after the backup is not in the
 restored master: find it by its key's name, `mason-ts-<master>-<name>`, among the
 account's Spaces keys, and delete the key and the Space by hand.
+
+## 20. Test machines and the SSH relay
+
+A client asks the master for a test machine by platform, version range and
+minimums, never by provider. The master resolves the request against its
+providers' catalog. The master answers these routes; a host forwards them
+to its master as it forwards the rest of `/api/v2`.
+
+### Platforms and resolution
+
+**`GET /api/v2/test-machines/platforms`** (`testMachines.lease`) lists every
+platform the providers offer. A caller without the permission is 403 before
+anything else is read: `Not allowed for the developer role`, or `This key's
+permission list does not include testMachines.lease`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-machines/platforms"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%3E%3D24.04+%3C26&minCores=2&minMemoryGb=4"
+```
+
+```ts
+import type { TestMachinePlatforms } from "@mason/api";
+
+export const answer: TestMachinePlatforms = {
+  platforms: [
+    {
+      os: "ubuntu",
+      version: "24.04",
+      arch: "x64",
+      lts: true,
+      capabilities: { publicIp: true, addressPair: true, snapshot: true },
+      providers: ["digitalocean do-test"],
+    },
+  ],
+  skipped: 3,
+  failed: [],
+  resolution: {
+    version: "24.04",
+    provider: "digitalocean do-test",
+    region: "nyc1",
+    size: "s-2vcpu-4gb",
+    cores: 2,
+    memoryGb: 4,
+    diskGb: 80,
+    priceHourly: 0.03571,
+    capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  },
+};
+```
+
+- **The catalog.** DigitalOcean's distribution images (`GET
+  /v2/images?type=distribution`), sizes and regions, every page, kept by the
+  master for ten minutes. An image whose slug is `<distro>-<parts>-x64` is
+  a platform: `ubuntu-24-04-x64` is ubuntu 24.04, `centos-stream-9-x64`
+  centos-stream 9. Any other image (no slug, another arch, another shape) is
+  counted in `skipped`. `lts` is set for Ubuntu's even-year `.04` releases
+  only. A platform is offered in each available region that lists both the
+  image and a size.
+- **Capabilities.** `publicIp`, `addressPair` (a DNS name and address pair)
+  and `snapshot`, per platform and region. DigitalOcean has all three in
+  every region; a platform's listed capabilities are the union over its
+  regions.
+- **Providers**, in order: the fixture provider on a master started with
+  `--test-endpoints` and a fixture file, then each DigitalOcean cloud
+  account the `testMachines` setting names (by default every DigitalOcean
+  account, in stored order). An account with no key is left out; a NoMac
+  account is never a test-machine provider.
+- **A provider that fails** is left out of that request and listed in
+  `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
+  error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
+  names the route and status, never the token. A failure is not kept: the
+  next request asks again. When providers were asked and none answered,
+  the answer is 502 `No test-machine provider answered: <provider>:
+  <reason>` with `failed`. With no provider at all the list is empty.
+
+**The request** is `request=<os>@<range>` (`<os>` alone is any version),
+with `minCores`, `minMemoryGb` and `minDiskGb` (positive whole numbers),
+`arch` (default `x64`), and the flags `lts`, `publicIp`, `addressPair` and
+`snapshot` (`true` or `false`). A range is space-separated comparators, all
+of which must hold: `>=`, `>`, `<=`, `<`, `=` or a bare version (exact),
+`^24.04` (up to the next first part, `<25`), `~24.04` (up to the next last
+part, `<24.05`) and `*`. Versions compare part by part, so `24.04` equals
+`24.4`. Anything else is 400 `Version range <text> is invalid`.
+
+**Resolution** keeps the platforms whose os and arch match, whose version is
+in range and, with `lts`, is LTS; picks the newest version; then, among that
+version's regions that have every capability the request sets, the cheapest
+size with the minimum cores, memory and disk. A price tie goes to the
+`testMachines.regions` order, then the provider order, then the provider's
+own region order. Nothing left is 422 with the reason that cut the last
+candidate, and `failed`, since a provider that did not answer might have
+matched:
+
+```json
+{ "error": "No platform satisfies debian@>=99", "failed": [] }
+```
+
+The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
+memory`, `GB of disk`) and `No region offers addressPair for ubuntu 24.04`.
+
+### The testMachines setting
+
+`PUT /api/v2/settings/testMachines` (`settings.change` and
+`testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?}`:
+`accounts`, the DigitalOcean cloud accounts test machines use, in order
+(an unknown or NoMac account is refused); `regions`, the regions that win a
+price tie, first first; `maxTtlMinutes`, the longest TTL a machine may ask
+for, 5 to 43200 (default 10080, seven days).
+
+### mason machine
+
+`mason machine platforms [<os>@<range>] [--min-cores n] [--min-memory gb]
+[--min-disk gb] [--lts] [--public-ip] [--address-pair] [--snapshot]
+[--json]` prints the platform table, or with `<os>@<range>` the
+resolution, and names each provider that did not answer on stderr as
+`mason: provider <provider> did not answer: <reason>`. It exits 0 with a
+listing or a resolution and 1 on the 422 or the 502. It runs over HTTPS only
+(`--target`, else `MASON_TARGET`, else the builds default); a control
+socket (`--data`) is refused with exit 2.
+
+```sh
+mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
+```
+
+```
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
+  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
+  capabilities: publicIp addressPair snapshot
+```

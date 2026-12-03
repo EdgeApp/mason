@@ -1,3 +1,9 @@
+import {
+  digitalOceanPlatforms,
+  type DigitalOceanPages,
+} from '../machines/catalog.js'
+import type { PlatformCatalog } from '../machines/providers.js'
+
 /**
  * The cloud providers pools use. DigitalOcean is the first: its API token
  * lives only in the master's `cloud` settings.
@@ -109,6 +115,8 @@ export interface CloudProvider {
     grants: SpacesGrant[],
   ): Promise<{ id: string; secret: string }>
   deleteSpacesKey?(id: string): Promise<void>
+  /** The platforms test machines can be made on, with each region's capabilities. */
+  platforms?(): Promise<PlatformCatalog>
 }
 
 /** A Spaces key's right on a bucket; an empty bucket with fullaccess is every bucket. */
@@ -146,13 +154,19 @@ interface Droplet {
   networks?: { v4?: Array<{ ip_address: string; type: string }> }
 }
 
+/** How long the catalog pages are kept: ten minutes. */
+const PAGES_MS = 600_000
+
 export class DigitalOcean implements CloudProvider {
   private prices: Map<string, number> | undefined
+  /** The catalog pages `catalog()` and `platforms()` share, while fresh. */
+  private pages: { at: number; pages: Promise<DigitalOceanPages> } | undefined
   constructor(
     private readonly token: string,
     private readonly api = 'https://api.digitalocean.com/v2',
     private readonly wait = (ms: number): Promise<void> =>
       new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly now: () => number = Date.now,
   ) {}
 
   private async call<T>(
@@ -359,9 +373,15 @@ export class DigitalOcean implements CloudProvider {
     }
   }
 
-  /** Available regions and sizes, and distribution images with a slug. */
-  async catalog(): Promise<Catalog> {
-    const pages = async <T>(route: string, field: string): Promise<T[]> => {
+  /**
+   * The regions, sizes and distribution images, every page, kept for ten
+   * minutes. A failure is not kept: the next call asks again.
+   */
+  private async catalogPages(): Promise<DigitalOceanPages> {
+    const cached = this.pages
+    if (cached != null && this.now() - cached.at < PAGES_MS)
+      return await cached.pages
+    const all = async <T>(route: string, field: string): Promise<T[]> => {
       const out: T[] = []
       for (let page = 1; ; page++) {
         const body = await this.call<
@@ -374,23 +394,41 @@ export class DigitalOcean implements CloudProvider {
         if (body.links?.pages?.next == null) return out
       }
     }
-    const [regions, sizes, images] = await Promise.all([
-      pages<{ slug: string; name: string; available: boolean }>(
-        '/regions',
-        'regions',
-      ),
-      pages<{
-        slug: string
-        description?: string
-        price_monthly: number
-        regions: string[]
-        available: boolean
-      }>('/sizes', 'sizes'),
-      pages<{ slug: string | null; name: string; distribution: string }>(
-        '/images?type=distribution',
-        'images',
-      ),
-    ])
+    const pages = (async (): Promise<DigitalOceanPages> => {
+      const settled = await Promise.allSettled([
+        all<DigitalOceanPages['regions'][number]>('/regions', 'regions'),
+        all<DigitalOceanPages['sizes'][number]>('/sizes', 'sizes'),
+        all<DigitalOceanPages['images'][number]>(
+          '/images?type=distribution',
+          'images',
+        ),
+      ])
+      // The first failure in this order, so the reason does not depend on
+      // which request answered first.
+      for (const result of settled)
+        if (result.status === 'rejected') throw result.reason
+      const [regions, sizes, images] = settled.map(
+        (result) => (result as PromiseFulfilledResult<unknown[]>).value,
+      )
+      return {
+        regions: regions as DigitalOceanPages['regions'],
+        sizes: sizes as DigitalOceanPages['sizes'],
+        images: images as DigitalOceanPages['images'],
+      }
+    })()
+    const entry = { at: this.now(), pages }
+    this.pages = entry
+    try {
+      return await pages
+    } catch (error) {
+      if (this.pages === entry) this.pages = undefined
+      throw error
+    }
+  }
+
+  /** Available regions and sizes, and distribution images with a slug. */
+  async catalog(): Promise<Catalog> {
+    const { regions, sizes, images } = await this.catalogPages()
     return {
       regions: regions
         .filter((region) => region.available)
@@ -410,6 +448,14 @@ export class DigitalOcean implements CloudProvider {
           name: `${image.distribution} ${image.name}`,
         })),
     }
+  }
+
+  /**
+   * The distribution images as platforms per region, with the sizes each
+   * region offers; publicIp, addressPair and snapshot everywhere.
+   */
+  async platforms(): Promise<PlatformCatalog> {
+    return digitalOceanPlatforms(await this.catalogPages())
   }
 
   async priceHourly(size: string): Promise<number> {
