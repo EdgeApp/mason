@@ -22,6 +22,14 @@ export const addressPath = (name: string): string =>
   `${ADDRESSES_PATH}/${encodeURIComponent(name)}`
 
 /**
+ * `POST /api/v2/test-machines/:id/address` claims a pair for a machine
+ * (`{name?}`), and `DELETE` releases it (`testMachines.lease`, the
+ * machine's owner or a `testMachines.manage` holder).
+ */
+export const machineAddressPath = (id: string): string =>
+  `/api/v2/test-machines/${encodeURIComponent(id)}/address`
+
+/**
  * Where a pool pair is: on nothing (`free`), held for a machine being made or
  * a claim in progress (`pending`), on a Mason test machine (`assigned`), on a
  * droplet outside Mason (`outside`), or unusable (`invalid`).
@@ -128,3 +136,34 @@ export const asAddressCandidates = asObject<AddressCandidates>({
 })
 
 export const asAddressRemoved = asObject<AddressRemoved>({ removed: asString })
+
+/** `POST /api/v2/test-machines/:id/address`: the pair to claim; the first free one in the machine's region when left out. */
+export interface AddressClaimRequest {
+  name?: string
+}
+
+/** What a claim answers: the pair now on the machine. */
+export interface AddressClaim {
+  name: string
+  ip: string
+  region: string
+  machine: string
+  assignedAt: number
+}
+
+/** What a release answers. */
+export interface AddressReleased {
+  released: string
+}
+
+export const asAddressClaim = asObject<AddressClaim>({
+  name: asString,
+  ip: asString,
+  region: asString,
+  machine: asString,
+  assignedAt: asNumber,
+})
+
+export const asAddressReleased = asObject<AddressReleased>({
+  released: asString,
+})

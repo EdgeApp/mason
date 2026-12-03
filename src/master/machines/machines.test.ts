@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, realpathSync } from 'node:fs'
+import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { connect, createServer, type Socket } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, it } from 'mocha'
 import { FakeMachine } from '../../test/fakeMachine.js'
 import type { CloudAccount } from '../cloud/accounts.js'
+import { FakeCloud } from '../../test/fakeCloud.js'
+import {
+  insertClaim,
+  insertMachine,
+  seedAccountA,
+} from '../../test/addressRig.js'
+import { AddressPairs } from '../addresses/pairs.js'
+import { addressPairsArea } from '../addresses/settings.js'
+import { Settings } from '../settings.js'
 import {
   ProviderError,
   type CloudProvider,
@@ -401,6 +412,18 @@ describe('Test machines', function () {
           /platform has no field size/,
         ],
         [body({ platform: 'ubuntu' }), /platform is \{os/],
+        [
+          body({ addressPairName: '' }),
+          /addressPairName is the DNS name of an address pair/,
+        ],
+        [
+          body({ addressPairName: 7 }),
+          /addressPairName is the DNS name of an address pair/,
+        ],
+        [
+          body({ addressPairName: 'a.example.com', addressPair: false }),
+          /addressPairName needs addressPair/,
+        ],
         [[] as unknown as Record<string, unknown>, /is a JSON object/],
       ]
       for (const [input, sentence] of cases)
@@ -457,6 +480,25 @@ describe('Test machines', function () {
           snapshot: true,
         },
       )
+    })
+
+    it('reads addressPairName as a pair that implies addressPair', () => {
+      for (const extra of [{}, { addressPair: true }])
+        assert.deepEqual(
+          machineRequest(
+            body({ addressPairName: 'pair-1.example.com', ...extra }),
+            600,
+          ),
+          {
+            os: 'ubuntu',
+            version: '>=24.04',
+            ttlMinutes: 30,
+            purpose: 'a test',
+            labels: [],
+            addressPair: true,
+            addressPairName: 'pair-1.example.com',
+          },
+        )
     })
 
     it('makes unguessable ids', () => {
@@ -1225,6 +1267,320 @@ describe('Test machines', function () {
         state(r, 'tm-bbbbbbbbbb').reason!,
         /^create-failed: the master restarted/,
       )
+    })
+  })
+  describe('address pairs', () => {
+    interface Paired extends Rig {
+      pairs: AddressPairs
+      cloud: FakeCloud
+      lines: string[]
+    }
+    const paired: AddressPairs[] = []
+    afterEach(async () => {
+      for (const pairs of paired.splice(0)) await pairs.stop()
+    })
+    /** A rig whose provider is DigitalOcean account do-a in nyc3, with pair-1 (and pair-2) in the pool. */
+    async function pairedRig(
+      options: Parameters<typeof rig>[0] = {},
+      names = ['pair-1.example.com'],
+    ): Promise<Paired> {
+      const holder: { pairs?: AddressPairs } = {}
+      const r = await rig({
+        addresses: (): AddressPairs | undefined => holder.pairs,
+        ...options,
+      })
+      r.provider.name = 'digitalocean'
+      r.provider.account = 'do-a'
+      r.provider.offers = [
+        offer({
+          capabilities: { publicIp: true, addressPair: true, snapshot: true },
+        }),
+      ]
+      const settings = new Settings(r.database)
+      settings.register('addressPairs', addressPairsArea)
+      const cloud = new FakeCloud(
+        mkdtempSync(
+          path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'paired-'),
+        ),
+      )
+      seedAccountA(cloud)
+      const lines: string[] = []
+      const pairs = new AddressPairs({
+        database: r.database,
+        settings,
+        accounts: (): CloudAccount[] => [
+          { id: 'do-a', name: 'do-a', provider: 'digitalocean', key: 'k' },
+        ],
+        providerOf: (id): CloudProvider | undefined =>
+          id === 'do-a' ? cloud : undefined,
+        log: (line): number => lines.push(line),
+      })
+      holder.pairs = pairs
+      pairs.listen(r.machines)
+      paired.push(pairs)
+      await pairs.import(localOperator, { names })
+      return { ...r, pairs, cloud, lines }
+    }
+    const claim = (r: Paired, id: string): unknown => {
+      const row = r.pairs.claimOf(id)
+      return row == null
+        ? undefined
+        : { name: row.name, state: row.state, via: row.via }
+    }
+    const released = (r: Paired, id: string): string | undefined =>
+      (
+        r.database.db
+          .prepare(
+            "SELECT release_via FROM address_assignments WHERE machine=? AND state='released' ORDER BY id DESC",
+          )
+          .get(id) as { release_via: string } | undefined
+      )?.release_via
+
+    it('holds the pair with the machine, assigns it before the first SSH attempt, and runs the init script with its name and IP', async () => {
+      const r = await pairedRig()
+      const assign = r.cloud.holdIp('assign')
+      const made = await r.machines.create(
+        lease,
+        body({
+          addressPair: true,
+          initScript:
+            '#!/bin/bash\necho "$MASON_ADDRESS_NAME $MASON_ADDRESS_IP"\n',
+        }),
+      )
+      // Written in the machine's own transaction, before any provider call.
+      assert.deepEqual(made.addressPair, {
+        name: 'pair-1.example.com',
+        ip: '203.0.113.10',
+      })
+      assert.deepEqual(claim(r, made.id), {
+        name: 'pair-1.example.com',
+        state: 'pending',
+        via: 'create',
+      })
+      await until(
+        () => r.cloud.ipCalls.includes('assign 203.0.113.10 p-1'),
+        'the assign',
+      )
+      await delay(50)
+      // Nothing has dialled the machine while the assign is in flight.
+      assert.equal(r.machine.commands.length, 0)
+      assert.equal(state(r, made.id).state, 'creating')
+      assign()
+      await until(() => state(r, made.id).state === 'ready', 'ready')
+      assert.equal(output(r, made.id), 'pair-1.example.com 203.0.113.10\n')
+      assert(
+        r.machine.commands.includes(
+          "env MASON_ADDRESS_NAME='pair-1.example.com' MASON_ADDRESS_IP='203.0.113.10' bash -l -c '/root/.mason-init'",
+        ),
+        r.machine.commands.join('\n'),
+      )
+      assert.deepEqual(claim(r, made.id), {
+        name: 'pair-1.example.com',
+        state: 'assigned',
+        via: 'create',
+      })
+      assert.deepEqual(r.machines.get(lease, made.id).addressPair, {
+        name: 'pair-1.example.com',
+        ip: '203.0.113.10',
+      })
+      await r.machines.destroy(lease, made.id)
+      await r.machines.settled(made.id)
+      await until(() => released(r, made.id) != null, 'the release')
+      assert.equal(released(r, made.id), 'destroy')
+      assert.equal(r.machines.get(lease, made.id).addressPair, undefined)
+      assert.equal('addressPair' in r.machines.get(lease, made.id), false)
+    })
+
+    it('runs the base command for a machine without a pair', async () => {
+      const r = await pairedRig()
+      const { id } = await r.machines.create(
+        lease,
+        body({ initScript: '#!/bin/bash\necho "[$MASON_ADDRESS_NAME]"\n' }),
+      )
+      await until(() => state(r, id).state === 'ready', 'ready')
+      assert.equal(output(r, id), '[]\n')
+      assert(r.machine.commands.includes("bash -l -c '/root/.mason-init'"))
+      assert(!r.machine.commands.some((command) => command.includes('env ')))
+      assert.equal('addressPair' in r.machines.get(lease, id), false)
+      assert.deepEqual(r.cloud.ipCalls, [])
+    })
+
+    it('never asks the provider for a machine when no pair is free, and writes none when the pair is taken before it is held', async () => {
+      const r = await pairedRig()
+      insertClaim(
+        r.database.db,
+        'pair-1.example.com',
+        '203.0.113.10',
+        'do-a',
+        'tm-other',
+        'assigned',
+      )
+      await assert.rejects(
+        r.machines.create(lease, body({ addressPair: true })),
+        (error: unknown) =>
+          error instanceof MachineRefusal &&
+          error.status === 422 &&
+          error.message ===
+            'No free address pair in a region that offers ubuntu 24.04',
+      )
+      await assert.rejects(
+        r.machines.create(
+          lease,
+          body({ addressPairName: 'pair-1.example.com' }),
+        ),
+        (error: unknown) =>
+          error instanceof MachineRefusal &&
+          error.message === 'Address pair pair-1.example.com is assigned',
+      )
+      r.database.db.prepare('DELETE FROM address_assignments').run()
+      // The named pair is taken while the providers answer.
+      const platforms = r.provider.platforms
+      r.provider.platforms = async (): Promise<{
+        offers: PlatformOffer[]
+        skipped: number
+      }> => {
+        insertClaim(
+          r.database.db,
+          'pair-1.example.com',
+          '203.0.113.10',
+          'do-a',
+          'tm-other',
+          'assigned',
+        )
+        return await platforms()
+      }
+      await assert.rejects(
+        r.machines.create(
+          lease,
+          body({ addressPairName: 'pair-1.example.com' }),
+        ),
+        (error: unknown) =>
+          error instanceof MachineRefusal &&
+          error.status === 422 &&
+          error.message === 'Address pair pair-1.example.com is assigned',
+      )
+      assert.deepEqual(r.provider.creates, [])
+      assert.equal(
+        (
+          r.database.db
+            .prepare('SELECT COUNT(*) AS n FROM test_machines')
+            .get() as { n: number }
+        ).n,
+        0,
+      )
+      assert.deepEqual(r.cloud.ipCalls, [])
+    })
+
+    it('destroys the machine as create-failed when the assign fails, and the row ends released', async () => {
+      const r = await pairedRig()
+      r.cloud.assignReservedIp = async (): Promise<never> =>
+        await Promise.reject(
+          new ProviderError(
+            'DigitalOcean POST /reserved_ips/203.0.113.10/actions: 422 busy',
+            'other',
+          ),
+        )
+      const { id } = await r.machines.create(lease, body({ addressPair: true }))
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      assert.equal(
+        state(r, id).reason,
+        'create-failed: DigitalOcean POST /reserved_ips/203.0.113.10/actions: 422 busy',
+      )
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      await until(() => released(r, id) != null, 'the release')
+      assert.equal(released(r, id), 'create-failed')
+      assert.equal(r.machine.commands.length, 0)
+    })
+
+    it('releases with the TTL’s and stuck’s words, and an init failure’s DELETE with destroy, without holding the teardown', async () => {
+      const r = await pairedRig({ stuckMs: 60_000 }, [
+        'pair-1.example.com',
+        'pair-2.example.com',
+      ])
+      const ttl = r.machines
+        .reapSources()
+        .find((source) => source.kind === 'testMachines ttl')!
+      const first = await r.machines.create(
+        lease,
+        body({ addressPair: true, ttlMinutes: 5 }),
+      )
+      await until(() => state(r, first.id).state === 'ready', 'ready')
+      // The teardown finishes while the unassign is held open.
+      const unassign = r.cloud.holdIp('unassign')
+      r.clock.now += 5 * 60_000
+      for (const item of await ttl.due(r.clock.now)) await ttl.reap(item)
+      await r.machines.settled(first.id)
+      assert.equal(state(r, first.id).state, 'destroyed')
+      assert.equal(claim(r, first.id) != null, true)
+      unassign()
+      await until(() => released(r, first.id) != null, 'the release')
+      assert.equal(released(r, first.id), 'ttl')
+      // An init failure keeps its reason; a DELETE after it releases with destroy.
+      const failed = await r.machines.create(
+        lease,
+        body({ addressPair: true, initScript: '#!/bin/bash\nexit 1\n' }),
+      )
+      await until(() => state(r, failed.id).state === 'init-failed', 'failed')
+      await r.machines.destroy(lease, failed.id)
+      await until(() => released(r, failed.id) != null, 'the release')
+      assert.equal(state(r, failed.id).reason, 'the init script exited 1')
+      assert.equal(released(r, failed.id), 'destroy')
+      // A machine that never gets an address keeps its pair held, then stuck releases it.
+      r.provider.address = undefined
+      const stuck = await r.machines.create(lease, body({ addressPair: true }))
+      await until(() => state(r, stuck.id).state === 'destroyed', 'stuck')
+      await until(() => released(r, stuck.id) != null, 'the release')
+      assert.match(state(r, stuck.id).reason!, /^stuck: /)
+      assert.equal(released(r, stuck.id), 'stuck')
+    })
+
+    it('after a restart, assigns a held pair of a machine still being made, and leaves an assigned one', async () => {
+      const r = await pairedRig({}, [
+        'pair-1.example.com',
+        'pair-2.example.com',
+      ])
+      for (const [id, droplet, pair, ip, held] of [
+        [
+          'tm-aaaaaaaaaa',
+          'd-a',
+          'pair-1.example.com',
+          '203.0.113.10',
+          'pending',
+        ],
+        [
+          'tm-bbbbbbbbbb',
+          'd-b',
+          'pair-2.example.com',
+          '203.0.113.11',
+          'assigned',
+        ],
+      ] as const) {
+        insertMachine(
+          r.database.db,
+          id,
+          'do-a',
+          droplet,
+          'creating',
+          lease.label,
+        )
+        r.database.db
+          .prepare(
+            "UPDATE test_machines SET address='127.0.0.1', port=?, created_at=?, expires_at=? WHERE id=?",
+          )
+          .run(r.machine.port, r.clock.now, r.clock.now + 3_600_000, id)
+        insertClaim(r.database.db, pair, ip, 'do-a', id, held)
+      }
+      r.cloud.assignOutside('203.0.113.11', 'd-b')
+      r.machines.start()
+      await until(
+        () => r.pairs.claimOf('tm-aaaaaaaaaa')?.state === 'assigned',
+        'the assign',
+      )
+      assert.deepEqual(r.cloud.ipCalls, [
+        'read 203.0.113.10',
+        'assign 203.0.113.10 d-a',
+      ])
+      assert.equal(r.pairs.claimOf('tm-bbbbbbbbbb')?.state, 'assigned')
     })
   })
 })
