@@ -32,6 +32,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
+import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 const root = (): string =>
@@ -144,6 +145,47 @@ describe('Master web API: administration, Install apps and Devices', function ()
       ]),
       [['mac', true]],
     )
+  })
+
+  it('GET /api/v2/cloud/budget counts snapshot storage in its testMachines share, and the budget notice shows with only a snapshot', async () => {
+    const runtime = master.master!
+    const db = runtime.database.db
+    const now = runtime.database.now()
+    // 1 TB stored since a minute ago (or the month's start), on no account.
+    const completed = Math.max(now - 60_000, monthStart(now))
+    db.prepare(
+      `INSERT INTO test_snapshots(id,name,machine,creator,provider,provider_id,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at)
+       VALUES('ts-budgetaaaa','budget','tm-budgetaaaa','key:k1','digitalocean','1','mason-tm-x-ts-budgetaaaa','ubuntu','24.04','x64','s','nyc3',1000,'live','available',?,?,?)`,
+    ).run(completed, completed, now + 3_600_000)
+    try {
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS n FROM test_machines').get()!.n,
+        0,
+      )
+      const budget = shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('manager'))).json,
+      )
+      assert(budget.testMachines! > 0, JSON.stringify(budget))
+      assert.equal(budget.testMachines, budget.spent)
+      // No pool and no test machine: the snapshot alone shows the notice.
+      await runtime.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 0.0001,
+        pools: [],
+      })
+      await runtime.pools.tick()
+      assert.equal(
+        runtime.pools.notice(),
+        'The monthly cloud budget of $0.0001 is spent',
+      )
+    } finally {
+      db.prepare("DELETE FROM test_snapshots WHERE id='ts-budgetaaaa'").run()
+      await runtime.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+      await runtime.pools.tick()
+    }
   })
 
   it('GET /api/v2/apple/signing: the Apple ID, its teams, failures and teams being set up', async () => {

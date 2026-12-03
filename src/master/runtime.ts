@@ -1015,6 +1015,7 @@ export class Master {
       masterId,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
+    this.cloudSpend.register(this.testSnapshots.spendSource())
     this.relay = new SshRelay({
       database: this.database,
       keys: this.keys,
@@ -1041,6 +1042,8 @@ export class Master {
       this.reaper.register(source)
     // After P10's sources, so a throwing address source never stops theirs.
     this.reaper.register(this.addressPairs.reapSource())
+    for (const source of this.testSnapshots.reapSources())
+      this.reaper.register(source)
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>
         this.apple.ready()
