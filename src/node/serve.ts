@@ -11,6 +11,7 @@ import { HostRuntime, type HostOptions } from '../host/runtime.js'
 import { recordIdentity } from '../master/identity.js'
 import { masterApp } from '../master/web.js'
 import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
+import { isSshPath, serveSsh } from '../master/relay/websocket.js'
 import {
   applyPendingRestore,
   PENDING_RESTORE,
@@ -538,8 +539,20 @@ export async function startNode(
           : hostRuntime == null
             ? undefined
             : hostLive(hostRuntime, { testEndpoints })
+      // The master's SSH WebSocket shares the listener; /live leaves its path alone.
+      const ssh =
+        master != null
+          ? serveSsh(server, {
+              keys: master.keys,
+              machines: master.testMachines,
+              relay: master.relay,
+            })
+          : undefined
+      if (ssh != null) cleanup.push(() => ssh.close())
       if (accept != null) {
-        const live = serveLive(server, accept)
+        const live = serveLive(server, accept, {
+          ...(ssh == null ? {} : { others: isSshPath }),
+        })
         cleanup.push(() => live.close())
       }
       if (hostRuntime != null && web != null)

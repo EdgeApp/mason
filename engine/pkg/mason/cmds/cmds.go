@@ -158,5 +158,8 @@ func Commands(version string) []*cli.Command {
 		backupCommand(version),
 		storageCommand(version),
 		machineCommand(version),
+		sshCommand(version),
+		scpCommand(version),
+		sshConfigCommand(version),
 	}
 }

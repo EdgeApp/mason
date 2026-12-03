@@ -15,12 +15,20 @@ import type { DigitalOceanPages } from './machines/catalog.js'
 import type { MachineProvider, PlatformCatalog } from './machines/providers.js'
 import { localOperator } from './roles.js'
 import { FakeMachine } from '../test/fakeMachine.js'
+import { Recorded } from '../test/relayRig.js'
+import { pinnedFetch } from '../node/pinnedFetch.js'
+import ssh2 from 'ssh2'
+import { MASTER_SESSION_COOKIE } from './auth.js'
+import { sshKeyPair } from './relay/onward.js'
+import { parseCertificate } from './relay/sshCert.js'
+import { UNBACKED_CA } from './relay/sshCa.js'
 import {
   asTestMachine,
   asTestMachineLogs,
   asTestMachinePlatforms,
   asTestMachines,
   asTestMachineSpend,
+  asTestMachineSshCertificate,
 } from '../shared/api/index.js'
 
 // Answers are compared whole and read field by field.
@@ -428,6 +436,7 @@ class InProcessProvider implements MachineProvider {
 describe('The test-machine routes', function () {
   this.timeout(120_000)
   const machine = new FakeMachine()
+  const records = new Recorded()
   let provider: InProcessProvider
   let c: Cluster
   const keys: Record<string, string> = {}
@@ -435,7 +444,9 @@ describe('The test-machine routes', function () {
     await machine.start()
     provider = new InProcessProvider(machine)
     c = await cluster(root('test-machine-routes-'), {
-      masterOptions: { testMachines: { fixture: provider } },
+      masterOptions: {
+        testMachines: { fixture: provider, relayRecords: records },
+      },
     })
     const master = c.master.master!
     const make = (name: string, body: Json): void => {
@@ -483,6 +494,11 @@ describe('The test-machine routes', function () {
       ['GET', '/api/v2/test-machines/tm-aaaaaaaaaa', undefined],
       ['GET', '/api/v2/test-machines/tm-aaaaaaaaaa/logs', undefined],
       ['DELETE', '/api/v2/test-machines/tm-aaaaaaaaaa', undefined],
+      [
+        'POST',
+        '/api/v2/test-machines/tm-aaaaaaaaaa/ssh-certificate',
+        { publicKey: 'nope' },
+      ],
     ] as const) {
       const reply = await api(method, route, body, developer)
       assert.equal(reply.status, 403, `${method} ${route}: ${reply.text}`)
@@ -739,5 +755,132 @@ describe('The test-machine routes', function () {
     assert.equal(fixture.destroy!.status, 202)
     await api('DELETE', `/api/v2/test-machines/${made.json.id}`)
     await until(made.json.id, 'destroyed')
+  })
+
+  it('trades a key’s ed25519 public key for a certificate on its ready machine, as long as cluster.sshCertHours says', async () => {
+    const master = c.master.master!
+    const made = await api('POST', '/api/v2/test-machines', create)
+    const id = asTestMachine(made.json).id
+    await until(id, 'ready')
+    const pair = sshKeyPair('me')
+    const trade = async (
+      machineId: string,
+      key = keys.lease,
+      body: Json = { publicKey: pair.public },
+    ): Promise<{ status: number; json: Json; text: string }> =>
+      await api(
+        'POST',
+        `/api/v2/test-machines/${machineId}/ssh-certificate`,
+        body,
+        key,
+      )
+    for (const target of [id, 'tm-aaaaaaaaaa']) {
+      const developer = await trade(target, keys.developer)
+      assert.equal(developer.status, 403, developer.text)
+      const other = await trade(target, keys.other)
+      assert.equal(other.status, 404)
+      assert.equal(other.json.error, `No test machine ${target}`)
+    }
+    // A signed-in person's session is refused: certificates are for keys.
+    const admin = master.database.db
+      .prepare("SELECT id FROM accounts WHERE role='admin' LIMIT 1")
+      .get() as { id: number }
+    const { token, session } = master.auth.start(admin.id, '127.0.0.1')
+    const origin = c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
+    const browser = await pinnedFetch(
+      `${origin}/api/v2/test-machines/${id}/ssh-certificate`,
+      {
+        method: 'POST',
+        headers: {
+          cookie: `${MASTER_SESSION_COOKIE}=${token}`,
+          'x-mason-csrf': session.csrf,
+          origin: new URL(origin).origin,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ publicKey: pair.public }),
+      },
+      master.identity.pin,
+    )
+    assert.equal(browser.status, 403)
+    assert.equal(
+      ((await browser.json()) as Json).error,
+      'SSH certificates are for API keys',
+    )
+    const ecdsa = ssh2.utils.generateKeyPairSync('ecdsa', { bits: 256 })
+    for (const body of [{ publicKey: ecdsa.public }, { publicKey: 7 }, {}]) {
+      const bad = await trade(id, keys.lease, body)
+      assert.equal(bad.status, 400, bad.text)
+      assert.equal(
+        bad.json.error,
+        'publicKey is an ssh-ed25519 public key line',
+      )
+    }
+    // Only a ready (or init-failed) machine trades.
+    master.database.db
+      .prepare("UPDATE test_machines SET state='creating' WHERE id=?")
+      .run(id)
+    const early = await trade(id)
+    assert.equal(early.status, 409)
+    assert.match(early.json.error, /is creating/)
+    master.database.db
+      .prepare("UPDATE test_machines SET state='ready' WHERE id=?")
+      .run(id)
+    const first = await trade(id)
+    assert.equal(first.status, 200, first.text)
+    const answer = asTestMachineSshCertificate(first.json)
+    assert.equal(answer.user, id)
+    assert.equal(answer.relayHostKey, master.sshCa.stored()!.hostPublicKey)
+    // The suite's master has no backups: the CA is unbacked, and says so.
+    assert.equal(answer.warning, UNBACKED_CA)
+    assert(master.notices().includes(UNBACKED_CA))
+    assert.equal(
+      answer.validBefore - answer.validAfter,
+      24 * 3_600_000 + 300_000,
+    )
+    const cert = parseCertificate(answer.certificate)
+    assert.deepEqual(cert.principals, [id])
+    assert.equal(cert.keyId, `${made.json.owner}/${id}`)
+    assert.equal(cert.serial, BigInt(answer.serial))
+    assert.equal(records.certificates.at(-1)!.serial, answer.serial)
+    assert.equal(records.certificates.at(-1)!.machine, id)
+    await master.settings.set(localOperator, 'cluster', {
+      offlineGraceHours: 72,
+      sshCertHours: 48,
+    })
+    try {
+      const second = asTestMachineSshCertificate((await trade(id)).json)
+      assert.equal(second.serial, answer.serial + 1)
+      assert.equal(
+        second.validBefore - second.validAfter,
+        48 * 3_600_000 + 300_000,
+      )
+      // A manager of every machine trades for its own key.
+      const managed = await trade(id, keys.admin)
+      assert.equal(managed.status, 200, managed.text)
+      assert.match(
+        parseCertificate(managed.json.certificate).keyId,
+        /^key:[0-9a-f]+\//,
+      )
+    } finally {
+      await master.settings.set(localOperator, 'cluster', {
+        offlineGraceHours: 72,
+      })
+    }
+    assert.deepEqual(
+      master.database.db
+        .prepare(
+          "SELECT action,via FROM audit WHERE action='ssh.certificate' AND target=? ORDER BY id",
+        )
+        .all(id)
+        .map((row) => row.via),
+      [
+        made.json.owner,
+        made.json.owner,
+        records.certificates.at(-1)!.principal,
+      ],
+    )
+    await api('DELETE', `/api/v2/test-machines/${id}`)
+    await until(id, 'destroyed')
+    assert.equal((await trade(id)).status, 409)
   })
 })

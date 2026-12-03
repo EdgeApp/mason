@@ -1,0 +1,180 @@
+import { STATUS_CODES, type IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+import { createWebSocketStream, WebSocketServer, type WebSocket } from 'ws'
+import type { MasterKeys } from '../keys.js'
+import type { TestMachines } from '../machines/machines.js'
+import { allow } from '../permissions.js'
+import { Forbidden, type Actor } from '../roles.js'
+import type { SshRelay } from './relay.js'
+
+/** The SSH WebSocket's path: `/api/v2/ssh/<machine id>`. */
+export const SSH_PATH = /^\/api\/v2\/ssh\/([^/]+)$/
+
+/** How often the socket pings; a client that misses two is closed. */
+const PING_MS = 25_000
+
+/** Whether an upgrade path is the SSH WebSocket's. */
+export const isSshPath = (pathname: string): boolean => SSH_PATH.test(pathname)
+
+/** Refuses an upgrade with a status and a one-line text body, then closes the socket. */
+export function refuseUpgrade(
+  socket: Duplex,
+  status: number,
+  message: string,
+): void {
+  socket.on('error', () => undefined)
+  const body = `${message.replace(/[\r\n]+/g, ' ')}\n`
+  socket.end(
+    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ''}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  )
+}
+
+/** The token of an `Authorization: Bearer` header. */
+const bearer = (header: string | undefined): string | undefined =>
+  header == null ? undefined : /^Bearer (\S+)$/.exec(header)?.[1]
+
+/** Who an SSH upgrade is from, or the status and sentence that refuse it. */
+export function sshCaller(
+  keys: Pick<MasterKeys, 'authenticate' | 'actor'>,
+  machines: Pick<TestMachines, 'access'>,
+  authorization: string | undefined,
+  machine: string,
+): { actor: Actor } | { status: number; message: string } {
+  // SSH is for keys: a browser session's cookie is not enough.
+  const token = bearer(authorization)
+  const key = token == null ? undefined : keys.authenticate(token)
+  if (key == null)
+    return {
+      status: 401,
+      message: 'SSH needs an API key: Authorization: Bearer <key>',
+    }
+  let actor: Actor
+  try {
+    actor = keys.actor(key)
+    allow(actor, 'testMachines.lease')
+  } catch (error) {
+    if (!(error instanceof Forbidden)) throw error
+    return { status: 403, message: error.message }
+  }
+  try {
+    machines.access(actor, machine)
+  } catch {
+    return { status: 404, message: `No test machine ${machine}` }
+  }
+  return { actor }
+}
+
+export interface SshWebSocketOptions {
+  keys: Pick<MasterKeys, 'authenticate' | 'actor'>
+  machines: Pick<TestMachines, 'access'>
+  relay: Pick<SshRelay, 'accept'>
+  pingMs?: number
+}
+
+/**
+ * The SSH WebSockets one listener holds: binary frames only (a text frame
+ * closes the socket with 1003), a ping every interval, and a socket that
+ * missed two pings dropped.
+ */
+export function sshSockets(pingMs = PING_MS): {
+  upgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    carry: (ws: WebSocket) => void,
+  ): void
+  close(): void
+} {
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false })
+  const sockets = new Map<WebSocket, { missed: number }>()
+  const timer = setInterval(() => {
+    for (const [ws, entry] of sockets) {
+      if (entry.missed >= 2) ws.terminate()
+      else {
+        entry.missed++
+        ws.ping()
+      }
+    }
+  }, pingMs)
+  timer.unref()
+  return {
+    upgrade: (req, socket, head, carry): void => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const entry = { missed: 0 }
+        sockets.set(ws, entry)
+        ws.on('pong', () => {
+          entry.missed = 0
+        })
+        ws.on('message', (_data, binary) => {
+          if (!binary) ws.close(1003)
+        })
+        ws.on('close', () => sockets.delete(ws))
+        ws.on('error', () => undefined)
+        carry(ws)
+      })
+    },
+    close: (): void => {
+      clearInterval(timer)
+      for (const ws of sockets.keys()) ws.terminate()
+      wss.close()
+    },
+  }
+}
+
+/**
+ * The master's `/api/v2/ssh/:id` upgrade: a key holding
+ * `testMachines.lease` with access to the machine (403, then 404, before
+ * the upgrade), then binary frames carrying the client's SSH stream into
+ * the relay. Other paths are left to the server's other upgrade handlers.
+ */
+export function serveSsh(
+  server: {
+    on(event: 'upgrade', listener: UpgradeListener): unknown
+    off(event: 'upgrade', listener: UpgradeListener): unknown
+  },
+  options: SshWebSocketOptions,
+): { close(): void } {
+  const sockets = sshSockets(options.pingMs)
+  const upgrade: UpgradeListener = (req, socket, head) => {
+    const pathname = new URL(req.url ?? '/', 'http://node').pathname
+    const match = SSH_PATH.exec(pathname)
+    if (match == null) return
+    let machine: string
+    try {
+      machine = decodeURIComponent(match[1]!)
+    } catch {
+      refuseUpgrade(socket, 404, 'Not found')
+      return
+    }
+    const caller = sshCaller(
+      options.keys,
+      options.machines,
+      req.headers.authorization,
+      machine,
+    )
+    if ('status' in caller) {
+      refuseUpgrade(socket, caller.status, caller.message)
+      return
+    }
+    sockets.upgrade(req, socket, head, (ws) => {
+      options.relay.accept(createWebSocketStream(ws), {
+        transport: 'websocket',
+        address: req.socket.remoteAddress ?? '',
+        machine,
+      })
+    })
+  }
+  server.on('upgrade', upgrade)
+  return {
+    close: (): void => {
+      server.off('upgrade', upgrade)
+      sockets.close()
+    },
+  }
+}
+
+export type UpgradeListener = (
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+) => void
