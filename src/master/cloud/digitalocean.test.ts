@@ -23,6 +23,7 @@ class FakeApi {
   firewalls: Json[] = []
   records: Json[] = []
   spacesKeys: Json[] = []
+  databases = new Map<string, Json>()
   tags = new Set<string>()
   actions = new Map<
     number,
@@ -335,6 +336,64 @@ class FakeApi {
           if (this.spacesKeys.length === before)
             send(404, { message: 'no key' })
           else send(204)
+        } else if (route === 'GET /v2/databases/options') {
+          send(200, {
+            options: {
+              mysql: { regions: ['nyc1'], versions: ['8'], layouts: [] },
+              opensearch: {
+                regions: ['nyc3', 'ams3'],
+                versions: ['1', '2'],
+                layouts: [
+                  { num_nodes: 1, sizes: ['db-s-1vcpu-2gb'] },
+                  { num_nodes: 3, sizes: ['db-s-2vcpu-4gb'] },
+                ],
+              },
+            },
+          })
+        } else if (route === 'POST /v2/databases') {
+          const database = {
+            id: `db-${this.next++}`,
+            ...body,
+            status: 'creating',
+            connection: {
+              host: 'db.example.com',
+              port: 25060,
+              user: 'doadmin',
+              password: 'db-password',
+              ssl: true,
+            },
+          }
+          this.databases.set(database.id, database)
+          send(201, { database })
+        } else if (
+          (match = /^(GET|DELETE) \/v2\/databases\/([^/]+)$/.exec(route)) !=
+          null
+        ) {
+          const database = this.databases.get(match[2]!)
+          if (database == null) send(404, { message: 'no database' })
+          else if (match[1] === 'GET') send(200, { database })
+          else {
+            this.databases.delete(database.id)
+            send(204)
+          }
+        } else if (
+          (match = /^PUT \/v2\/databases\/([^/]+)\/firewall$/.exec(route)) !=
+          null
+        ) {
+          this.databases.get(match[1]!)!.rules = body.rules
+          send(204)
+        } else if (
+          (match = /^GET \/v2\/databases\/([^/]+)\/ca$/.exec(route)) != null
+        ) {
+          if (match[1] === 'db-noca') send(404, { message: 'no ca' })
+          else
+            send(200, {
+              ca: {
+                certificate: Buffer.from(
+                  '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n',
+                ).toString('base64'),
+              },
+            })
         } else send(404, { message: `no route ${route}` })
       })
     })
@@ -846,6 +905,122 @@ describe('DigitalOcean provider', () => {
       (error: unknown) =>
         error instanceof ProviderError && error.kind === 'auth',
     )
+  })
+
+  it('U11.10 Managed OpenSearch: the options, a create, its status and connection, the firewall, the CA and the delete', async () => {
+    api.requests.length = 0
+    assert.deepEqual(await provider.databaseOptions(), {
+      regions: ['nyc3', 'ams3'],
+      versions: ['1', '2'],
+      layouts: [
+        { num_nodes: 1, sizes: ['db-s-1vcpu-2gb'] },
+        { num_nodes: 3, sizes: ['db-s-2vcpu-4gb'] },
+      ],
+    })
+    const spec = {
+      name: 'mason-logs-abcdef12',
+      engine: 'opensearch' as const,
+      version: '2',
+      region: 'nyc3',
+      size: 'db-s-1vcpu-2gb',
+      num_nodes: 1,
+      tags: ['mason', 'mason-logs'],
+    }
+    const made = await provider.createDatabase(spec)
+    assert.equal(made.status, 'creating')
+    assert.equal(made.name, 'mason-logs-abcdef12')
+    const request = api.requests.find(
+      (entry) => entry.method === 'POST' && entry.path === '/v2/databases',
+    )
+    assert.deepEqual(request?.body, spec)
+    assert.equal(request?.auth, 'Bearer dop_v1_token')
+    api.databases.get(made.id).status = 'online'
+    assert.deepEqual(await provider.database(made.id), {
+      id: made.id,
+      name: 'mason-logs-abcdef12',
+      status: 'online',
+      connection: {
+        host: 'db.example.com',
+        port: 25060,
+        user: 'doadmin',
+        password: 'db-password',
+      },
+    })
+    // No connection yet: none in the answer.
+    api.databases.set('db-bare', {
+      id: 'db-bare',
+      name: 'b',
+      status: 'creating',
+    })
+    assert.deepEqual(await provider.database('db-bare'), {
+      id: 'db-bare',
+      name: 'b',
+      status: 'creating',
+    })
+    await provider.databaseFirewall(made.id, ['203.0.113.7'])
+    assert.deepEqual(
+      api.requests.find(
+        (entry) => entry.path === `/v2/databases/${made.id}/firewall`,
+      ),
+      {
+        method: 'PUT',
+        path: `/v2/databases/${made.id}/firewall`,
+        body: { rules: [{ type: 'ip_addr', value: '203.0.113.7' }] },
+        auth: 'Bearer dop_v1_token',
+      },
+    )
+    assert.equal(
+      await provider.databaseCa(made.id),
+      '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n',
+    )
+    assert.equal(await provider.databaseCa('db-noca'), undefined)
+    await provider.deleteDatabase(made.id)
+    assert(
+      api.requests.some(
+        (entry) =>
+          entry.method === 'DELETE' &&
+          entry.path === `/v2/databases/${made.id}`,
+      ),
+    )
+    // Already gone: deleted.
+    await provider.deleteDatabase(made.id)
+    await assert.rejects(provider.database(made.id), (error: unknown) => {
+      assert(error instanceof ProviderError)
+      assert.equal(error.kind, 'missing')
+      return true
+    })
+    for (const [status, message, kind] of [
+      [401, 'Unable to authenticate you', 'auth'],
+      [
+        422,
+        'You have reached the database cluster limit for your account',
+        'quota',
+      ],
+      [422, 'region is invalid', 'other'],
+      [503, 'unavailable', 'unavailable'],
+    ] as const) {
+      api.fail = { status, message }
+      await assert.rejects(provider.createDatabase(spec), (error: unknown) => {
+        assert(error instanceof ProviderError)
+        assert.equal(error.kind, kind)
+        assert.equal(
+          error.message,
+          `DigitalOcean POST /databases: ${status} ${message}`,
+        )
+        return true
+      })
+    }
+    for (const call of [
+      (): Promise<unknown> => provider.databaseCa('x'),
+      (): Promise<unknown> => provider.deleteDatabase('x'),
+    ]) {
+      api.fail = { status: 401, message: 'Unable to authenticate you' }
+      await assert.rejects(
+        call(),
+        (error: unknown) =>
+          error instanceof ProviderError && error.kind === 'auth',
+      )
+    }
   })
 })
 
