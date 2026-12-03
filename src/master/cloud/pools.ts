@@ -17,6 +17,14 @@ import {
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
 import { compareSemver } from '../../release/install.js'
+import {
+  hoursWithin,
+  monthEnd,
+  monthStart,
+  type CloudSpend,
+  type SpendRow,
+  type SpendSource,
+} from '../machines/spend.js'
 
 /** One pool: machines of one node type, made on demand and reused like in-house computers. */
 export interface PoolSetting {
@@ -226,6 +234,11 @@ export interface PoolsOptions {
   /** The link port machines listen on. */
   linkPort?: number
   tickMs?: number
+  /**
+   * Every cloud spend source, the pools' among them: the budget is checked
+   * against its total. The pools' own spend when absent.
+   */
+  spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
   /** Other cloud spend in `[start, end)`, in dollars: test storage's stored bytes. */
@@ -280,15 +293,6 @@ export function nomacLimits(pool: {
 }
 /** Cloud machines are x86-64 Linux droplets. */
 const machinePlatform = 'linux-x64'
-
-const monthStart = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
-}
-const monthEnd = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
-}
 
 /**
  * Cloud node pools: a node type backed by machines the master creates when
@@ -492,9 +496,33 @@ export class Pools {
    * storage, and test storage's stored bytes.
    */
   async spend(now = this.now()): Promise<number> {
-    const start = monthStart(now)
-    const end = Math.min(now, monthEnd(now))
-    let total = 0
+    const rows = await this.spendRows(
+      monthStart(now),
+      Math.min(now, monthEnd(now)),
+    )
+    return rows.reduce((sum, row) => sum + row.dollars, 0)
+  }
+
+  /**
+   * The pools' spend source: the code `spend` totals, one row per machine
+   * and snapshot, and one for test storage's stored bytes.
+   */
+  spendSource(): SpendSource {
+    return {
+      kind: 'pools',
+      spends: (start): boolean =>
+        this.db
+          .prepare(
+            'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
+          )
+          .get(start, start) != null,
+      rows: async (start, end): Promise<SpendRow[]> =>
+        await this.spendRows(start, end),
+    }
+  }
+
+  private async spendRows(start: number, end: number): Promise<SpendRow[]> {
+    const out: SpendRow[] = []
     for (const row of this.db
       .prepare(
         'SELECT pool,account,size,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
@@ -511,34 +539,51 @@ export class Pools {
         row.account ?? this.pool(row.pool)?.account,
       )
       if (provider == null) continue
-      const hours =
-        (Math.min(row.destroyed_at ?? end, end) -
-          Math.max(row.created_at, start)) /
-        3_600_000
-      total += Math.max(0, hours) * (await provider.priceHourly(row.size))
+      const hours = hoursWithin(
+        row.created_at,
+        row.destroyed_at ?? end,
+        start,
+        end,
+      )
+      out.push({
+        kind: 'pools',
+        owner: `pool ${row.pool}`,
+        hours,
+        dollars: hours * (await provider.priceHourly(row.size)),
+      })
     }
-    const month = monthEnd(now) - start
+    const monthHours = (monthEnd(start) - start) / 3_600_000
     for (const row of this.db
       .prepare(
-        'SELECT size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+        'SELECT pool,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
       )
       .all(end, start) as Array<{
+      pool: string
       size_gb: number
       created_at: number
       deleted_at: number | null
     }>) {
       const share =
-        (Math.min(row.deleted_at ?? end, end) -
-          Math.max(row.created_at, start)) /
-        month
-      total += Math.max(0, share) * row.size_gb * SNAPSHOT_GB_MONTH
+        hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
+        monthHours
+      out.push({
+        kind: 'pools',
+        owner: `pool ${row.pool}`,
+        dollars: share * row.size_gb * SNAPSHOT_GB_MONTH,
+      })
     }
-    total += this.options.storageSpend?.(start, end) ?? 0
-    return total
+    // Test storage's stored bytes, one row: they draw on the same budget.
+    const storage = this.options.storageSpend?.(start, end) ?? 0
+    if (storage > 0)
+      out.push({ kind: 'testStorage', owner: 'test storage', dollars: storage })
+    return out
   }
 
   private spent: { at: number; dollars: number } | undefined
+  /** Why the last pass could not read the spend; the budget stays closed until one can. */
+  private spendFailure: string | undefined
   private budgetReason(): string | undefined {
+    if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
     if (this.spent != null && this.spent.dollars >= budget)
@@ -554,6 +599,7 @@ export class Pools {
   }
   /** The budget warning, for the master's notices. */
   notice(): string | undefined {
+    if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
     if (this.spent == null || budget === 0) return this.budgetReason()
@@ -1048,15 +1094,48 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       }))
   }
 
+  /**
+   * Reads this month's spend across every source: the pools', test
+   * machines' and more. A spend that cannot be read closes the budget, so
+   * no machine is made on a figure that may be short, until a pass reads it.
+   */
+  private async measure(): Promise<void> {
+    try {
+      const dollars =
+        this.options.spend == null
+          ? await this.spend()
+          : await this.options.spend.total(this.now())
+      this.spent = { at: this.now(), dollars }
+      this.spendFailure = undefined
+    } catch (error) {
+      const reason = `The monthly cloud budget cannot be checked: ${(error as Error).message}`
+      if (reason !== this.spendFailure) this.log(reason)
+      this.spendFailure = reason
+    }
+  }
+
   private async pass(): Promise<void> {
     if (this.stopped) return
-    const accounts = this.accounts()
-    if (accounts.length === 0 && this.options.hasCloudAccount?.() !== true)
+    if (this.accounts().length === 0) {
+      // No pool, but other spend (test machines, test storage) still draws
+      // on the one budget: its warning shows without a pool. Nothing
+      // spending this month is $0 spent, so an earlier month's warning or
+      // failure goes.
+      if (
+        this.options.spend?.spends() === true ||
+        this.options.hasCloudAccount?.() === true
+      )
+        await this.measure()
+      else {
+        this.spent = undefined
+        this.spendFailure = undefined
+      }
       return
-    this.spent = { at: this.now(), dollars: await this.spend() }
-    // No pool or machine: the spend is all there is to do.
-    if (accounts.length === 0) return
-    const overBudget = this.budgetReason() != null
+    }
+    await this.measure()
+    // Only a read spend past the budget retires machines; one that cannot be
+    // read stops new machines (demand) and leaves the running ones alone.
+    const overBudget = this.spendFailure == null && this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {
       const provider = this.providerOf(account)
       if (provider != null) await this.firewall(account, provider)

@@ -1005,6 +1005,26 @@ describe('Host web API: the pages’ reads, from its cache', function () {
     }
   })
 
+  it('refuses a test-machine create over the 512 KB it forwards, with its own sentence', async () => {
+    const script = '#!/bin/bash\n' + '#'.repeat(600_000)
+    const body = {
+      platform: { os: 'ubuntu' },
+      ttlMinutes: 30,
+      purpose: 'through the host',
+      initScript: script,
+    }
+    const reply = await post(
+      '/api/v2/test-machines',
+      { key: f.keys.manager },
+      body,
+    )
+    assert.equal(reply.status, 413, reply.text)
+    assert.equal(
+      reply.json.error,
+      'The request is over the 512 KB a host forwards; send it to the master directly',
+    )
+  })
+
   it('answers a disabled project 404 on its pages and its reads, on either node', async () => {
     const m = f.c.master.master!
     const cache = host.host!.cache.db

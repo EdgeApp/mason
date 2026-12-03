@@ -10,10 +10,14 @@ import {
 import type { TestMachinesSetting } from './machines/settings.js'
 import { parseRange } from './machines/versions.js'
 import { allow } from './permissions.js'
+import { MachineRefusal } from './machines/machines.js'
 import type { Master } from './runtime.js'
 import type {
+  TestMachine,
+  TestMachineLogs,
   TestMachinePlatforms,
   TestMachinePlatformsRefusal,
+  TestMachineSpend,
 } from '../shared/api/index.js'
 
 /** An answer with a status the error mapping has no class for. */
@@ -85,17 +89,15 @@ export function platformRequest(req: Request): PlatformRequest | undefined {
 
 /**
  * `/api/v2/test-machines`: machines asked for by platform, never by
- * provider. Its own body parser reads bodies up to 8 MB (a 1 MiB init
- * script, escaped), before `masterApi`'s 1 MB one, so it is mounted first.
- * Every route checks its permission before it reads anything else.
+ * provider. Create's own body parser reads bodies up to 8 MB (a 1 MiB
+ * init script, escaped), before `masterApi`'s 1 MB one, so the router is
+ * mounted first. Every route checks its permission before it reads the
+ * body or looks the id up.
  */
 export function testMachinesApi(master: Master): Router {
   const router = Router()
-  router.use(
-    '/api/v2/test-machines',
-    express.json({ limit: '8mb' }),
-    authenticate(master),
-  )
+  router.use('/api/v2/test-machines', authenticate(master))
+  // The literal paths come before `/:id`, which would read them as ids.
   router.get(
     '/api/v2/test-machines/platforms',
     json(async (req, res): Promise<TestMachinePlatforms | undefined> => {
@@ -140,6 +142,90 @@ export function testMachinesApi(master: Master): Router {
         res.status(error.status).json(error.body)
         return undefined
       }
+    }),
+  )
+  router.get(
+    '/api/v2/test-machines/spend',
+    json(async (req, res): Promise<TestMachineSpend> => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      const by = field(req, 'by') ?? 'key'
+      if (by !== 'key' && by !== 'project')
+        throw new Error('by is key or project')
+      return await master.testMachines.spend(actor, by, field(req, 'month'))
+    }),
+  )
+  router.post(
+    '/api/v2/test-machines',
+    // The permission is checked before the body is read.
+    (_req, res, next) => {
+      allow(actorOf(res), 'testMachines.lease')
+      next()
+    },
+    express.json({ limit: '8mb' }),
+    json(async (req, res): Promise<TestMachine | undefined> => {
+      try {
+        const machine = await master.testMachines.create(
+          actorOf(res),
+          req.body as unknown,
+        )
+        res.status(201)
+        return machine
+      } catch (error) {
+        if (!(error instanceof MachineRefusal)) throw error
+        res.status(error.status).json({
+          error: error.message,
+          ...(error.failed == null ? {} : { failed: error.failed }),
+        })
+        return undefined
+      }
+    }),
+  )
+  router.get(
+    '/api/v2/test-machines',
+    json((req, res): TestMachine[] => {
+      const actor = actorOf(res)
+      const all = field(req, 'all')
+      if (all != null && all !== '1' && all !== 'true' && all !== '0')
+        throw new Error('all is 1 or absent')
+      const every = all === '1' || all === 'true'
+      allow(actor, every ? 'testMachines.manage' : 'testMachines.lease')
+      return master.testMachines.list(actor, every)
+    }),
+  )
+  router.get(
+    '/api/v2/test-machines/:id',
+    json((req, res): TestMachine => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      return master.testMachines.get(actor, String(req.params.id))
+    }),
+  )
+  router.get(
+    '/api/v2/test-machines/:id/logs',
+    json((req, res): TestMachineLogs => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      const text = field(req, 'after') ?? '0'
+      if (!/^[0-9]{1,15}$/.test(text))
+        throw new Error('after is a chunk number, 0 or more')
+      return master.testMachines.logs(
+        actor,
+        String(req.params.id),
+        Number(text),
+      )
+    }),
+  )
+  router.delete(
+    '/api/v2/test-machines/:id',
+    json(async (req, res): Promise<TestMachine> => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      const id = String(req.params.id)
+      master.testMachines.access(actor, id)
+      const machine = await master.testMachines.destroy(actor, id)
+      res.status(202)
+      return machine
     }),
   )
   router.use('/api/v2/test-machines', apiErrors)

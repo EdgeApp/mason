@@ -445,6 +445,22 @@ function PoolRow({
   )
 }
 
+/**
+ * Dollars to the cent, or to a hundredth of a cent below a cent, as
+ * `mason machine spend` prints them, so minutes of a small machine never
+ * read as no spend.
+ */
+function dollars(amount: number): string {
+  if (amount > 0 && amount < 0.00005) return 'under $0.0001'
+  return `$${amount > 0 && amount < 0.01 ? amount.toFixed(4) : amount.toFixed(2)}`
+}
+
+/** The budget sentence: this month's spend and the test machines' share, when the master answers them. */
+function budgetLine(money: CloudBudget): string {
+  if (money.spent == null) return ` Monthly budget: $${money.monthly}.`
+  return ` This month: ${dollars(money.spent)} of $${money.monthly}, test machines ${dollars(money.testMachines ?? 0)}.`
+}
+
 /** The Cloud pools card: the budget, every pool, and Add a pool per account. */
 export function PoolsCard({
   read,
@@ -495,7 +511,7 @@ export function PoolsCard({
         <p className="m-t-subhead m-secondary m-nodes__flush">
           Machines made on demand for a node type, reused like your own
           computers and retired when idle.
-          {money != null && ` Monthly budget: $${money.monthly}.`}
+          {money != null && budgetLine(money)}
         </p>
         {money?.notice != null && (
           <Banner

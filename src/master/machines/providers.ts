@@ -149,13 +149,26 @@ export class MachineProviders {
   constructor(private readonly options: MachineProvidersOptions) {}
 
   list(): MachineProvider[] {
+    return this.providers(this.options.setting()?.accounts)
+  }
+
+  /**
+   * Every provider a machine can be in, whatever the setting names: the
+   * setting governs where new machines are made, while a machine made
+   * before it changed is still torn down, restarted and swept in its own
+   * account.
+   */
+  all(): MachineProvider[] {
+    return this.providers(undefined)
+  }
+
+  private providers(named: string[] | undefined): MachineProvider[] {
     const out: MachineProvider[] = []
     const fixture = this.options.fixture?.()
     if (fixture != null) out.push(fixture)
     const accounts = this.options
       .accounts()
       .filter((account) => account.provider === 'digitalocean')
-    const named = this.options.setting()?.accounts
     const ordered =
       named == null
         ? accounts

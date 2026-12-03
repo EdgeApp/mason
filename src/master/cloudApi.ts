@@ -121,15 +121,24 @@ export function cloudApi(master: Master): Router {
   )
   router.get(
     '/api/v2/cloud/budget',
-    json((_req, res): CloudBudget => {
+    json(async (_req, res): Promise<CloudBudget> => {
       allow(actorOf(res), 'settings.read')
       const notice = master.pools.notice()
+      const rows = await master.cloudSpend.month(master.database.now())
+      const dollars = (kind?: string): number =>
+        Math.round(
+          rows
+            .filter((row) => kind == null || row.kind === kind)
+            .reduce((sum, row) => sum + row.dollars, 0) * 1e6,
+        ) / 1e6
       return {
         monthly: Number(
           ((master.settings.value('cloud') ?? {}) as { monthlyBudget?: number })
             .monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,
         ),
         ...(notice == null ? {} : { notice }),
+        spent: dollars(),
+        testMachines: dollars('testMachines'),
       }
     }),
   )
