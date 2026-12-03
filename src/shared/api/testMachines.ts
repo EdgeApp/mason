@@ -170,6 +170,8 @@ export interface TestMachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
+  addressPairName?: string
 }
 
 /** A test machine as every route answers it: never a key, token or script. */
@@ -183,6 +185,8 @@ export interface TestMachine {
   /** `digitalocean <account>` or `fixture`. */
   provider: string
   capabilities: TestMachineCapabilities
+  /** The address pair it holds, while it holds one. */
+  addressPair?: { name: string; ip: string }
   state: TestMachineState
   /** Why it failed or was destroyed: `ttl`, `stuck`, an init failure, … */
   reason?: string
@@ -243,6 +247,7 @@ export const asTestMachine = asObject<TestMachine>({
   region: asString,
   provider: asString,
   capabilities: asTestMachineCapabilities,
+  addressPair: asOptional(asObject({ name: asString, ip: asString })),
   state: asTestMachineState,
   reason: asOptional(asString),
   purpose: asString,

@@ -5,13 +5,17 @@ import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeCloud } from '../test/fakeCloud.js'
-import { insertClaim } from '../test/addressRig.js'
+import { insertClaim, insertMachine } from '../test/addressRig.js'
 import { ProviderError } from './cloud/digitalocean.js'
 import { localOperator } from './roles.js'
 import {
   asAddressCandidates,
+  asAddressClaim,
   asAddressPairs,
+  asAddressReleased,
   asAddressRemoved,
+  asTestMachine,
+  asTestMachines,
 } from '../shared/api/index.js'
 
 // Answers are compared whole and read field by field.
@@ -33,6 +37,19 @@ const recorded = JSON.parse(
     fileURLToPath(
       new URL(
         '../../engine/pkg/mason/cmds/testdata/address.api.json',
+        import.meta.url,
+      ),
+    ),
+    'utf8',
+  ),
+) as Record<string, Exchange>
+
+/** machine.api.json: the claim and release exchanges, and the machine answers with a pair. */
+const machines = JSON.parse(
+  readFileSync(
+    fileURLToPath(
+      new URL(
+        '../../engine/pkg/mason/cmds/testdata/machine.api.json',
         import.meta.url,
       ),
     ),
@@ -253,6 +270,27 @@ describe('The address routes', function () {
     const listed = await call('GET', '/api/v2/addresses', undefined, keys.lease)
     assert.equal(listed.status, 200)
     assert.deepEqual(listed.json, { pairs: [] })
+    const claim = await call(
+      'POST',
+      '/api/v2/test-machines/tm-nonexistent/address',
+      {},
+      keys.lease,
+    )
+    assert.equal(claim.status, 404)
+    assert.deepEqual(claim.json, {
+      error: 'No test machine tm-nonexistent',
+    })
+    assert.equal(
+      (
+        await call(
+          'POST',
+          '/api/v2/test-machines/tm-nonexistent/address',
+          {},
+          'nope',
+        )
+      ).status,
+      401,
+    )
     const nope = await call('GET', '/api/v2/nope')
     assert.equal(nope.status, 404)
     assert.deepEqual(nope.json, { error: 'Not found' })
@@ -277,6 +315,150 @@ describe('The address routes', function () {
     )
     assert.equal(unknown.status, 404)
     assert.deepEqual(Object.keys(unknown.json), ['error'])
+  })
+
+  it('answers the claim and release exchanges machine.api.json records', async () => {
+    const master = c.master.master!
+    await call('POST', '/api/v2/addresses', { names: ['pair-1.example.com'] })
+    // The recorded machine: ready in do-test's nyc3, on droplet 601.
+    insertMachine(master.database.db, 'tm-abcdefghij', 'do-test', '601')
+    for (const name of [
+      'claim',
+      'claimAgain',
+      'showPaired',
+      'listPaired',
+      'release',
+      'releaseNone',
+    ]) {
+      const exchange = machines[name]!
+      const reply = await call(
+        exchange.method,
+        // The recorded machine is another key's: the admin lists every one.
+        name === 'listPaired' ? `${exchange.path}?all=1` : exchange.path,
+        exchange.method === 'POST' ? {} : undefined,
+        keys.admin,
+      )
+      assert.equal(reply.status, exchange.status, `${name}: ${reply.text}`)
+      if (name === 'claim') {
+        asAddressClaim(reply.json)
+        assert.equal(typeof reply.json.assignedAt, 'number')
+        assert.deepEqual(
+          { ...reply.json, assignedAt: exchange.answer.assignedAt },
+          exchange.answer,
+        )
+      } else if (name === 'showPaired') {
+        // The recorded machine is written by hand; its pair is the live one's.
+        asTestMachine(exchange.answer)
+        assert.deepEqual(reply.json.addressPair, exchange.answer.addressPair)
+      } else if (name === 'listPaired') {
+        asTestMachines(exchange.answer)
+        assert.deepEqual(
+          reply.json.find((entry: Json) => entry.id === 'tm-abcdefghij')
+            .addressPair,
+          exchange.answer[0].addressPair,
+        )
+      } else {
+        assert.deepEqual(reply.json, exchange.answer, name)
+        if (name === 'release') asAddressReleased(reply.json)
+      }
+    }
+    assert.deepEqual(cloud.ipCalls.slice(-4), [
+      'read 203.0.113.10',
+      'assign 203.0.113.10 601',
+      'read 203.0.113.10',
+      'unassign 203.0.113.10',
+    ])
+    const machine = await call(
+      'GET',
+      '/api/v2/test-machines/tm-abcdefghij',
+      undefined,
+      keys.admin,
+    )
+    assert.equal('addressPair' in machine.json, false)
+    await empty()
+    master.database.db
+      .prepare("UPDATE test_machines SET state='destroyed' WHERE id=?")
+      .run('tm-abcdefghij')
+  })
+
+  it('claims and releases only on a machine the caller may reach, with testMachines.lease, before the body or the id', async () => {
+    const master = c.master.master!
+    await call('POST', '/api/v2/addresses', { names: ['pair-1.example.com'] })
+    const owner = master.keys.list().find((key) => key.name === 'lease')!
+    insertMachine(
+      master.database.db,
+      'tm-owned',
+      'do-test',
+      '602',
+      'ready',
+      `key:${owner.id}`,
+    )
+    const route = '/api/v2/test-machines/tm-owned/address'
+    for (const [method, body] of [
+      ['POST', { name: 7 }],
+      ['DELETE', undefined],
+    ] as Array<[string, Json]>) {
+      const reply = await call(method, route, body, keys.developer)
+      assert.equal(reply.status, 403, `${method}: ${reply.text}`)
+      // Another lease holder gets the same 404 as for an unknown machine.
+      for (const id of ['tm-owned', 'tm-unknown']) {
+        const hidden = await call(
+          method,
+          `/api/v2/test-machines/${id}/address`,
+          body,
+          keys.other,
+        )
+        assert.equal(hidden.status, 404, `${method} ${id}: ${hidden.text}`)
+        assert.equal(hidden.json.error, `No test machine ${id}`)
+      }
+    }
+    const bad = await call('POST', route, { name: 7 }, keys.lease)
+    assert.equal(bad.status, 400)
+    assert.equal(bad.json.error, 'A claim is {name?}, name an address pair')
+    const extra = await call('POST', route, { other: 1 }, keys.lease)
+    assert.equal(extra.status, 400)
+    const claimed = await call(
+      'POST',
+      route,
+      { name: 'pair-1.example.com' },
+      keys.lease,
+    )
+    assert.equal(claimed.status, 200, claimed.text)
+    assert.equal(claimed.json.machine, 'tm-owned')
+    // The pair's holder is shown to every lease holder; the machine only to its owner.
+    const listed = await call('GET', '/api/v2/addresses', undefined, keys.other)
+    assert.equal(listed.json.pairs[0].machine, 'tm-owned')
+    // testMachines.manage may release any machine's pair.
+    const released = await call('DELETE', route, undefined, keys.admin)
+    assert.equal(released.status, 200, released.text)
+    assert.deepEqual(released.json, { released: 'pair-1.example.com' })
+    const audit = master.database.db
+      .prepare(
+        "SELECT action, target FROM audit WHERE action LIKE 'addressPair.%' ORDER BY id DESC LIMIT 2",
+      )
+      .all()
+      .map((row) => `${row.action} ${row.target}`)
+    assert.deepEqual(audit, [
+      'addressPair.release pair-1.example.com tm-owned',
+      'addressPair.claim pair-1.example.com tm-owned',
+    ])
+    // A provider refusal is 502 with its sentence, and the claim is closed.
+    const assign = cloud.assignReservedIp.bind(cloud)
+    cloud.assignReservedIp = async (): Promise<never> => {
+      throw new ProviderError('DigitalOcean POST: 422 nope', 'other')
+    }
+    try {
+      const down = await call('POST', route, {}, keys.lease)
+      assert.equal(down.status, 502)
+      assert.equal(down.json.error, 'DigitalOcean POST: 422 nope')
+    } finally {
+      cloud.assignReservedIp = assign
+    }
+    assert.equal(master.addressPairs.claimOf('tm-owned'), undefined)
+    master.database.db
+      .prepare("UPDATE test_machines SET state='destroyed' WHERE id=?")
+      .run('tm-owned')
+    await empty()
   })
 
   it('refuses settings writes to addressPairs, and an account with pairs cannot be removed until they are', async () => {
