@@ -1553,6 +1553,32 @@ describe('The address pool', function () {
       )
       assert.equal(states()['pair-1.example.com'], 'outside')
     })
+
+    it('does not move a pair off a machine held for a snapshot or a restore: the machine is alive', async () => {
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      insertMachine(database.db, 'm-2', 'do-a', 'd-2')
+      for (const held of ['snapshotting', 'restoring']) {
+        database.db
+          .prepare('UPDATE test_machines SET state=? WHERE id=?')
+          .run(held, 'm-1')
+        a.assignOutside('203.0.113.10', 'd-1')
+        a.ipCalls.length = 0
+        await assert.rejects(
+          pairs.claim(lease, 'm-2', 'pair-1.example.com'),
+          refused(
+            409,
+            'Address pair pair-1.example.com is assigned outside Mason',
+          ),
+        )
+        // Read, never assigned elsewhere: the held machine keeps its IP.
+        assert.deepEqual(a.ipCalls, ['read 203.0.113.10'], held)
+        assert.equal(a.reservedIpList.get('203.0.113.10')!.dropletId, 'd-1')
+        assert.equal(states()['pair-1.example.com'], 'outside', held)
+        delete a.reservedIpList.get('203.0.113.10')!.dropletId
+        await pairs.reconcile()
+        assert.equal(states()['pair-1.example.com'], 'free', held)
+      }
+    })
   })
 
   describe('the lock and stop', () => {
