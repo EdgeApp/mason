@@ -3323,10 +3323,11 @@ export const spend: TestMachineSpend = {
 ```
 
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
-across pools, test machines and test storage) and `testMachines` (their
-share). The Nodes page's Cloud pools card reads `This month: $<spent> of
-$<monthly>, test machines $<x>.` The budget warnings (80% and spent) show
-in the master's notices whether or not it has a pool.
+across pools, test machines and test storage), `testMachines` (their
+share), and `addressPairs` (the address pool's dollars, outside `spent` and
+the budget; §20). The Nodes page's Cloud pools card reads `This month:
+$<spent> of $<monthly>, test machines $<x>.` The budget warnings (80% and
+spent) show in the master's notices whether or not it has a pool.
 
 ### The testMachines setting
 
@@ -3648,6 +3649,9 @@ A pair's `state` is one of:
 - `invalid`: the reserved IP is gone, or the name's A record could not be
   put back; `reason` says which. `invalid` wins over the other states.
 
+The master corrects these states from DigitalOcean at start and on the
+reaper's tick (see Reconciliation and the DNS fix).
+
 ### Candidates
 
 **`GET /api/v2/addresses/candidates[?account=<id>]`**
@@ -3859,6 +3863,97 @@ waits for it. Each claim and release is one `addressPair.claim` or
 `addressPair.release` audit row (target `<name> <machine>`), hourly state
 rather than a settings edit.
 
+### Reconciliation and the DNS fix
+
+DigitalOcean is the truth about where a reserved IP is. The master reads
+each account's reserved IPs once at start, before the address routes
+answer, and then on the reaper's tick at most once a minute, and corrects
+its records pair by pair, each under the pair's lock. A pair whose lock is
+held by a claim, release or destroy in flight is skipped that pass. When the
+account's listing and the records disagree, the master reads that one IP
+again and acts on that answer, so a claim or release that finished after the
+listing is never undone:
+
+- a claim whose IP DigitalOcean shows on no droplet, on another droplet, or
+  not at all is released (`outside`, audit `addressPair.release` by `master
+  reconcile`);
+- a claim the master stopped in the middle of (a `pending` row of a machine
+  that is `initializing`, `ready` or `init-failed`) becomes `assigned` when
+  the IP is on that machine's droplet (audit `addressPair.claim` by `master
+  reconcile`), and is closed otherwise; a `pending` row of a machine still
+  being made is left to its create;
+- an IP on the droplet of a live Mason machine that holds no pair is
+  recorded as that machine's claim (`via` `reconcile`); one on a machine
+  that already holds a pair is left there and the pair marked `outside`;
+- an IP on the droplet of a machine being torn down is left as it is:
+  DigitalOcean drops it with the droplet;
+- an IP on a droplet that is no Mason machine is `outside`, never claimed
+  or unassigned, until a pass finds it unassigned again;
+- a reserved IP DigitalOcean no longer has is `invalid` (`the reserved IP
+  <ip> is gone`) until a pass finds it again.
+
+A failing listing is logged once and the states stand until a read works.
+On the same tick, a claim whose machine is destroyed or gone (a release a
+restart missed) is closed as `missed`, unassigning the IP only when
+DigitalOcean still has it on that droplet.
+
+At start and then every ten minutes the master also checks each pool
+pair's A records: exactly one, holding the pair's IP. A record holding
+another address is updated back; a deleted one is made again with the
+pair's label (its new id stored in the pool); each fix is one
+`addressPair.dnsFix` audit row by `master reconcile`. This is the only DNS
+record Mason writes, so the account's token must be able to update and
+create records in the pair's domain. Several A records for the name are
+`invalid` (`<name> has <n> A records`), and a fix DigitalOcean refuses (no
+access, the zone gone) is `invalid` (`<name> could not be put back: <the
+sentence>`), until a check finds the record right again.
+
+### Spend
+
+A reserved IP on no droplet costs $5 a month, billed by the hour (672
+hours a month) up to $5; one on any droplet, or one that no longer exists,
+costs nothing. **`GET /api/v2/addresses/spend[?month=YYYY-MM]`**
+(`testMachines.lease`; this month by default, UTC; another month name is
+400 `month is YYYY-MM`) answers each pool pair's hours from when it joined
+the pool, by where it was, and what its unassigned hours cost:
+
+```ts
+import type { AddressSpend } from "@mason/api";
+
+export const spend: AddressSpend = {
+  month: "2026-10",
+  pairs: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      account: "do-test",
+      unassignedHours: 504,
+      assignedHours: 240,
+      outsideHours: 0,
+      goneHours: 0,
+      dollars: 3.75,
+    },
+  ],
+  total: 3.75,
+};
+```
+
+The pool is not counted against `cloud.monthlyBudget`: it never makes a
+pool or a test machine wait for the budget. `GET /api/v2/cloud/budget`
+reports this month's pool dollars beside the budget, as `addressPairs`,
+outside `spent`:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const budget: CloudBudget = {
+  monthly: 200,
+  spent: 12.5,
+  testMachines: 4.25,
+  addressPairs: 3.75,
+};
+```
+
 ### mason address
 
 ```
@@ -3866,6 +3961,7 @@ mason address list [--available] [--json]
 mason address candidates [--account <id>] [--json]
 mason address import <name>... [--account <id>] [--json]
 mason address remove <name>
+mason address spend [--month YYYY-MM] [--json]
 mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] …
 mason machine address claim <id> [<name>] [--json]
 mason machine address release <id>
@@ -3875,8 +3971,9 @@ Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
 control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
 MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
 and a `Skipped <name>: <reason>` line for each skipped name, `import`
-prints `Added <name> (<ip>, <region>)` for each name, and `remove` prints
-`Removed <name>`. `mason machine create --address-pair-name <name>` sends
+prints `Added <name> (<ip>, <region>)` for each name, `remove` prints
+`Removed <name>`, and `spend` prints `NAME IP ACCOUNT UNASSIGNED ASSIGNED
+OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line. `mason machine create --address-pair-name <name>` sends
 `addressPair` and `addressPairName`; `mason machine address claim` prints
 `Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from
 <id>`. `mason machine list` shows each machine's `FLAGS` (its capability
