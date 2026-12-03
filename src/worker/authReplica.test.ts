@@ -91,7 +91,7 @@ const refusal = (
 }
 
 describe('the worker’s key replica', () => {
-  it('worker.sqlite at schema 1, with runs, migrates to 2 and keeps them; 3 is refused', () => {
+  it('worker.sqlite at schema 1, with runs, migrates to 3 and keeps them; 4 is refused', () => {
     const db = new DatabaseSync(':memory:')
     db.exec(`
       CREATE TABLE runs (
@@ -116,7 +116,7 @@ describe('the worker’s key replica', () => {
     assert.equal(
       (db.prepare('PRAGMA user_version').get() as { user_version: number })
         .user_version,
-      2,
+      3,
     )
     assert.deepEqual(
       journal.runs().map((run) => run.key),
@@ -142,11 +142,54 @@ describe('the worker’s key replica', () => {
       ['r1'],
     )
     const newer = new DatabaseSync(':memory:')
-    newer.exec('PRAGMA user_version = 3')
+    newer.exec('PRAGMA user_version = 4')
     assert.throws(
       () => new Journal(newer),
       /worker\.sqlite belongs to a newer Mason version/,
     )
+  })
+
+  it('keeps each account’s name, and the next sync fills it in an upgraded file', () => {
+    const { db, replica: r } = replica()
+    db.prepare(
+      'INSERT INTO auth_accounts(id,role,disabled,removed_at) VALUES(7,?,0,NULL)',
+    ).run('developer')
+    assert.equal(r.account(7)?.name, undefined)
+    r.apply(
+      snapshot(2, {
+        key: [],
+        workerAccount: [
+          {
+            row: {
+              id: 7,
+              role: 'developer',
+              disabled: 0,
+              removed_at: null,
+              name: 'Devon',
+            },
+          },
+          {
+            row: {
+              id: 8,
+              role: 'tester',
+              disabled: 0,
+              removed_at: null,
+              name: '',
+            },
+          },
+          account(9, 'manager'),
+        ],
+        setting: [],
+      }),
+    )
+    assert.deepEqual(r.account(7), {
+      role: 'developer',
+      disabled: false,
+      removed: false,
+      name: 'Devon',
+    })
+    assert.equal(r.account(8)?.name, undefined)
+    assert.equal(r.account(9)?.name, undefined)
   })
 
   it('applies a snapshot whole, and decides keys by the host’s rule', () => {
