@@ -175,3 +175,34 @@ func TestPrincipal_CompareIsHMACEqual(t *testing.T) {
 		t.Fatal("VerifyPrincipal no longer compares with hmac.Equal")
 	}
 }
+
+// The client's address and label verify and come back cleaned by the lease
+// label's rule; a principal without them (P4's signer) still verifies.
+func TestPrincipal_AddrAndLabel(t *testing.T) {
+	g, key := readGolden(t)
+	now := time.Unix(g.Now, 0)
+	p := g.Payload
+	p.Addr, p.Label = "192.0.2.10", "e1"
+	got, err := VerifyPrincipal(key, p.Node, SignPrincipal(key, p), now)
+	if err != nil || got.Addr != "192.0.2.10" || got.Label != "e1" {
+		t.Fatalf("addr and label: %+v %v", got, err)
+	}
+	for in, want := range map[string]string{
+		"\x07ci\trun\n":                "cirun",
+		"  padded  ":                   "padded",
+		strings.Repeat("a", 70):        strings.Repeat("a", 64),
+		strings.Repeat("é", 70):        strings.Repeat("é", 64),
+		strings.Repeat("b", 63) + "😀x": strings.Repeat("b", 63) + "😀",
+		"":                             "",
+	} {
+		p.Label = in
+		got, err := VerifyPrincipal(key, p.Node, SignPrincipal(key, p), now)
+		if err != nil || got.Label != want || got.Label != daemon.LeaseLabel(in) {
+			t.Errorf("label %q: %q %v", in, got.Label, err)
+		}
+	}
+	got, err = VerifyPrincipal(key, g.Payload.Node, g.Header, now)
+	if err != nil || got.Addr != "" || got.Label != "" {
+		t.Fatalf("without them: %+v %v", got, err)
+	}
+}
