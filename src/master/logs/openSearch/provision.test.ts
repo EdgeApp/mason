@@ -435,6 +435,63 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
     )
   })
 
+  it('an online cluster that cannot be connected yet is tried again at the next poll, until the wait limit', async () => {
+    let refuseOnline = 0
+    shipping = await open({
+      save: async (who, input): Promise<unknown> => {
+        const given = (input as { provisioned?: { state?: string } })
+          .provisioned
+        if (given?.state === 'online' && refuseOnline > 0) {
+          refuseOnline--
+          throw new Error('the disk is full')
+        }
+        return await settings.set(who, 'logShipping', input)
+      },
+    })
+    await endpoints()
+    await create()
+    clock += 60_000
+    // The public address fails: the cluster stays creating.
+    api.publicAddress = 'not an address'
+    await poll()
+    assert.equal(provisioned().state, 'creating', provisioned().error)
+    assert.equal(timers.pending.size, 1)
+    assert(
+      logs.some((line) =>
+        /^Connecting mason-logs-abcdef12: .*not an IPv4 address; trying again$/.test(
+          line,
+        ),
+      ),
+      logs.join('\n'),
+    )
+    // The save fails once: tried again.
+    api.publicAddress = '203.0.113.7'
+    refuseOnline = 1
+    clock += POLL_MS
+    await poll()
+    assert.equal(provisioned().state, 'creating', provisioned().error)
+    assert.equal(value().store, 'local')
+    clock += POLL_MS
+    await poll()
+    assert.equal(provisioned().state, 'online', provisioned().error)
+    assert.equal(value().store, 'opensearch')
+    await shipping.idle()
+    // Still not connected at the wait limit: failed, with the last reason.
+    await settings.set(admin, 'logShipping', { store: 'local' })
+    await shipping.idle()
+    await shipping.provisioner.delete(admin, { confirm: NAME })
+    await create()
+    clock += WAIT_LIMIT_MS
+    api.publicAddress = 'not an address'
+    await poll()
+    assert.equal(provisioned().state, 'failed')
+    assert.match(
+      provisioned().error!,
+      /^mason-logs-abcdef12 is online but could not be connected after 45 minutes: .*not an IPv4 address; the cluster is left in your DigitalOcean account$/,
+    )
+    assert.equal(timers.pending.size, 0)
+  })
+
   it('a created cluster whose record cannot be saved is deleted again', async () => {
     shipping = await open({
       save: async (who, input): Promise<unknown> => {

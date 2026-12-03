@@ -324,7 +324,13 @@ export class Provisioner {
     this.timer = undefined
   }
 
-  /** One read of a cluster being created; online, it is firewalled and connected. */
+  /**
+   * One read of a cluster being created; online, it is firewalled and
+   * connected. Once it is online, a failure to connect it (the public
+   * address, the firewall, the cluster's answer, the save) is tried again at
+   * the next poll until the wait limit; only a certificate that its CA does
+   * not fix ends it at once.
+   */
   private async poll(databaseId: string): Promise<void> {
     const cluster = this.config.setting().provisioned
     if (
@@ -333,13 +339,21 @@ export class Provisioner {
       cluster.databaseId !== databaseId
     )
       return
+    const minutes = Math.round(this.waitLimitMs / 60_000)
+    let notConnected: string | undefined
     try {
       const api = this.digitalOcean(cluster.account)
       const database = await api.database(databaseId)
       if (this.stopped) return
       if (database.status === 'online' && database.connection != null) {
-        await this.connect(api, cluster, database.connection)
-        return
+        try {
+          await this.connect(api, cluster, database.connection)
+          return
+        } catch (error) {
+          if (this.stopped || isTlsFailure(error)) throw error
+          notConnected = (error as Error).message
+          this.log(`Connecting ${cluster.name}: ${notConnected}; trying again`)
+        }
       }
     } catch (error) {
       if (this.stopped) return
@@ -354,7 +368,9 @@ export class Provisioner {
     if (this.now() - cluster.createdAt >= this.waitLimitMs) {
       await this.fail(
         cluster,
-        `${cluster.name} is still not online after ${Math.round(this.waitLimitMs / 60_000)} minutes; the cluster is left in your DigitalOcean account`,
+        notConnected != null
+          ? `${cluster.name} is online but could not be connected after ${minutes} minutes: ${notConnected}; the cluster is left in your DigitalOcean account`
+          : `${cluster.name} is still not online after ${minutes} minutes; the cluster is left in your DigitalOcean account`,
       )
       return
     }
