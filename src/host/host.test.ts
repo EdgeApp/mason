@@ -34,6 +34,8 @@ import { named, xcodeRoutes } from './web.js'
 import { HostRuntime, newerPart } from './runtime.js'
 import { DatabaseSync } from 'node:sqlite'
 import { LinkError, type Link } from '../link/link.js'
+import { localOperator } from '../master/roles.js'
+import { WebSocket } from 'ws'
 import { Outbox } from './outbox.js'
 import { HostCache } from './cache.js'
 import { hostMasonfileCommits } from './reads.js'
@@ -1789,6 +1791,74 @@ describe('Host cache, sign-in and offline serving', function () {
     assert.equal(posted.status, 503)
     assert.match(await posted.text(), /waiting for its master/)
     server.close()
+  })
+
+  it('carries the host’s SSH WebSocket to the master over ssh.forward, beside /live, and answers 503 while the master is away', async () => {
+    const master = c.master.master!
+    const made = master.keys.create(localOperator, {
+      name: 'host-ssh',
+      role: 'manager',
+      permissions: ['testMachines.lease'],
+    })
+    const base = c.hosts.get('host')!.web!.url.replace(/^http/, 'ws')
+    /** The upgrade's status, then how the socket closed. */
+    const dial = async (
+      pathname: string,
+      authorization?: string,
+    ): Promise<{
+      status: number
+      body?: string
+      code?: number
+      reason?: string
+    }> => {
+      const ws = new WebSocket(base + pathname, {
+        rejectUnauthorized: false,
+        headers: authorization == null ? {} : { authorization },
+      })
+      ws.on('error', () => undefined)
+      return await new Promise((resolve) => {
+        ws.once('unexpected-response', (_req, res) => {
+          let body = ''
+          res.on('data', (chunk: Buffer) => (body += chunk.toString()))
+          res.on('end', () => {
+            resolve({ status: res.statusCode ?? 0, body })
+            ws.terminate()
+          })
+        })
+        ws.once('open', () => {
+          if (pathname === '/live') {
+            ws.close()
+            resolve({ status: 101 })
+            return
+          }
+          ws.once('close', (code, reason) =>
+            resolve({ status: 101, code, reason: reason.toString() }),
+          )
+        })
+      })
+    }
+    const bearer = `Bearer ${made.token}`
+    // The master answers through the host: the upgrade, then its refusal.
+    assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa', bearer), {
+      status: 101,
+      code: 1008,
+      reason: '404 No test machine tm-aaaaaaaaaa',
+    })
+    assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa'), {
+      status: 401,
+      body: 'SSH needs an API key: Authorization: Bearer <key>\n',
+    })
+    assert.equal((await dial('/live', bearer)).status, 101)
+    assert.equal((await dial('/other', bearer)).status, 404)
+    await c.drop('host', 1000, async () => {
+      await c.until(() => !runtime().online(), 2000, 'offline')
+      assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa', bearer), {
+        status: 503,
+        body: 'The Mason master is unreachable; retry later\n',
+      })
+    })
+    await c.until(() => runtime().online(), 10000, 'online')
+    master.keys.revoke(localOperator, made.id)
   })
 
   it('U10.5 test endpoints move the host clock and open a session, only with --test-endpoints', async () => {

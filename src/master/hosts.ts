@@ -170,6 +170,8 @@ export class HostLinks {
       forward?: (params: unknown, stream: Stream) => Promise<void>
       /** Serves one of the host's pages' live connections. */
       live?: (params: unknown, stream: Stream) => void
+      /** Takes an SSH WebSocket a client opened on the host, into the relay. */
+      ssh?: (params: unknown, stream: Stream) => void
       /** Password sign-in on the host, checked by the master. */
       password?: {
         parameters: (username: unknown) => unknown
@@ -968,6 +970,20 @@ export class HostLinks {
             return
           }
           this.options.live(params, stream)
+        },
+        /** An SSH WebSocket on the host, carried to the relay (`ssh.forward`). */
+        'ssh.forward': (stream, params, link): void => {
+          try {
+            this.host(link)
+          } catch (error) {
+            stream.abort((error as Error).message)
+            return
+          }
+          if (this.options.ssh == null) {
+            stream.abort('The master does not relay SSH')
+            return
+          }
+          this.options.ssh(params, stream)
         },
       },
     }

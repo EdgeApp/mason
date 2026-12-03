@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { asObject, asOptional, asString } from 'cleaners'
 import { hostApp } from '../host/web.js'
 import { hostLive } from '../host/live.js'
+import { serveHostSsh } from '../host/sshForward.js'
 import { HostRuntime, type HostOptions } from '../host/runtime.js'
 import { recordIdentity } from '../master/identity.js'
 import { masterApp } from '../master/web.js'
@@ -539,7 +540,9 @@ export async function startNode(
           : hostRuntime == null
             ? undefined
             : hostLive(hostRuntime, { testEndpoints })
-      // The master's SSH WebSocket shares the listener; /live leaves its path alone.
+      // The SSH WebSocket shares the listener, on the master into its relay
+      // and on a host over its link; /live leaves its path alone. A host
+      // with no runtime has no /live, so its SSH handler answers every path.
       const ssh =
         master != null
           ? serveSsh(server, {
@@ -547,12 +550,12 @@ export async function startNode(
               machines: master.testMachines,
               relay: master.relay,
             })
-          : undefined
-      if (ssh != null) cleanup.push(() => ssh.close())
+          : serveHostSsh(server, {
+              ...(hostRuntime == null ? {} : { host: hostRuntime }),
+            })
+      cleanup.push(() => ssh.close())
       if (accept != null) {
-        const live = serveLive(server, accept, {
-          ...(ssh == null ? {} : { others: isSshPath }),
-        })
+        const live = serveLive(server, accept, { others: isSshPath })
         cleanup.push(() => live.close())
       }
       if (hostRuntime != null && web != null)
