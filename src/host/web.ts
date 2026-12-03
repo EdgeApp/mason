@@ -14,6 +14,7 @@ import { LinkError, type Link } from '../link/link.js'
 import type { Session } from '../auth/accounts.js'
 import { forwardRoutes, sessionRequestProven } from './forward.js'
 import { hostDeviceTicketRoutes } from './deviceTickets.js'
+import { hostPrincipalsApi } from './principals.js'
 import { deviceCallbackRoutes } from '../devices/routes.js'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
 import { storedDetails } from '../master/projectDetails.js'
@@ -421,6 +422,8 @@ export function hostApp(
   app.use(hostCatalogApi(host))
   // Tickets for worker pages: the host's session, minted by the master.
   app.use(hostDeviceTicketRoutes(host))
+  // Lease holders' names, from the cache.
+  app.use(hostPrincipalsApi(host))
   app.use(forwardRoutes(host))
   app.use((req, res, next) => {
     if (host.cache.host() == null) {

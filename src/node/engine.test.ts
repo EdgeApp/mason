@@ -49,6 +49,7 @@ import {
 } from './engine.js'
 import { engineLine, nodeMain, type MainIO } from './main.js'
 import { defaultPorts, startNode, type RunningNode } from './serve.js'
+import { isolatedEngineEnv } from '../test/cluster.js'
 import type { ServiceSystem } from './service.js'
 
 let root: string
@@ -308,7 +309,11 @@ describe('mason-engine supervision', function () {
           data: path.join(root, 'master'),
           port: 0,
           listen: '127.0.0.1',
-          engine: { env: { MASON_ENGINE_BIN: set }, appRoot: app, spawn },
+          engine: {
+            env: isolatedEngineEnv(root, 'master', { MASON_ENGINE_BIN: set }),
+            appRoot: app,
+            spawn,
+          },
         },
         (line) => lines.push(line),
       )
@@ -357,6 +362,8 @@ describe('mason-engine supervision', function () {
         MASON_DAEMON_HOME: path.join(root, 'daemon-home'),
         MASON_API_KEY: 'secret-key',
         GITHUB_TOKEN: 'secret-token',
+        // WebDriverAgent's team comes from the master's configuration.
+        MAESTRO_TEAM_ID: 'ABCDE12345',
         MAESTRO_D_MOCK_DEVICES: 'mock-1,mock-2',
         MASON_ENGINE_DISCOVERY: 'mock',
       }
@@ -389,9 +396,10 @@ describe('mason-engine supervision', function () {
         path.join(dir, 'engine', 'principal.key'),
         '--name',
         nodeName(),
-        '--share-local',
         '--exit-with-stdin',
       ])
+      // It shares only what config.json lists: no --share-local.
+      assert(!child.args.includes('--share-local'))
       assert.equal(paths.admin, controlSocketPath(paths.dir, 'admin'))
       assert.equal(paths.front, controlSocketPath(paths.dir, 'front'))
       assert.deepEqual(child.options.stdio, ['pipe', 'pipe', 'pipe'])
@@ -587,9 +595,8 @@ describe('mason-engine supervision', function () {
       engine.restartAs('alpha')
       engine.start()
       const first = spawn.children[0]!
-      assert.deepEqual(first.args.slice(-7), [
+      assert.deepEqual(first.args.slice(-6), [
         'alpha',
-        '--share-local',
         '--exit-with-stdin',
         '--mesh-listen',
         '127.0.0.1:19390',
@@ -621,6 +628,59 @@ describe('mason-engine supervision', function () {
       engine.restartAs('charlie')
       assert.equal(spawn.children.length, 2)
       assert.equal(engine.name, 'charlie')
+    })
+
+    it('an adb directory goes first on the engine PATH: set before a start it waits, set with a restart it restarts the engine once', async () => {
+      const spawn = fakeSpawn()
+      const clock = new FakeClock()
+      const { engine, lines } = supervisor('adb', {
+        binary: '/opt/mason-engine',
+        spawn,
+        clock,
+        random: () => 0.5,
+        env: { PATH: '/usr/bin:/bin', HOME: '/home/node-user' },
+      })
+      // Before the first start: the start takes it, nothing restarts.
+      engine.setPathPrefix('/opt/adb', true)
+      assert.equal(engine.pathFirst, '/opt/adb')
+      engine.start()
+      const first = spawn.children[0]!
+      assert.equal(first.options.env!.PATH, '/opt/adb:/usr/bin:/bin')
+      first.line('READY socket=a front=b pid=1')
+      await until(() => engine.status().state === 'running')
+      // The same directory does nothing; another restarts once, at once.
+      engine.setPathPrefix('/opt/adb', true)
+      assert.deepEqual(first.kills, [])
+      engine.setPathPrefix('/srv/adb-stub', true)
+      assert.deepEqual(first.kills, ['SIGTERM'])
+      await until(() => spawn.children.length === 2)
+      const second = spawn.children[1]!
+      assert.equal(second.options.env!.PATH, '/srv/adb-stub:/usr/bin:/bin')
+      assert.equal(engine.status().restarts, 1)
+      assert(
+        lines.includes('engine: restarting with /srv/adb-stub first on PATH'),
+      )
+      second.line('READY socket=a front=b pid=2')
+      await until(() => engine.status().state === 'running')
+      // Without a restart the next start takes it; none clears it.
+      engine.setPathPrefix(undefined, false)
+      assert.deepEqual(second.kills, [])
+      assert.equal(engine.pathFirst, undefined)
+      await engine.stop()
+      // Stopped: a change restarts nothing.
+      engine.setPathPrefix('/opt/adb', true)
+      assert.equal(spawn.children.length, 2)
+      // An environment with no PATH gets the directory alone.
+      const { engine: bare } = supervisor('adb-bare', {
+        binary: '/opt/mason-engine',
+        spawn,
+        clock,
+        env: {},
+      })
+      bare.setPathPrefix('/opt/adb', false)
+      bare.start()
+      assert.equal(spawn.children[2]!.options.env!.PATH, '/opt/adb')
+      await bare.stop()
     })
 
     it('a READY read after its engine exited leaves the next engine alone: its key stays and it is not counted as running', async () => {
@@ -1133,6 +1193,7 @@ describe('mason-engine supervision', function () {
             spawn,
             clock,
             home: path.join(root, 'master-daemon'),
+            env: isolatedEngineEnv(root, 'master'),
           },
         },
         () => undefined,
@@ -1171,7 +1232,7 @@ const node = await startNode({
   data: ${JSON.stringify(path.join(root, 'master'))},
   port: 0,
   listen: '127.0.0.1',
-  engine: { binary: ${JSON.stringify(binary)}, home: ${JSON.stringify(path.join(root, 'daemon'))} },
+  engine: { binary: ${JSON.stringify(binary)}, home: ${JSON.stringify(path.join(root, 'daemon'))}, env: { ...process.env, MAESTRO_D_HOME: ${JSON.stringify(path.join(root, 'master-maestro-d'))} } },
 }, () => undefined)
 const wait = setInterval(() => {
   const status = node.engine.status()

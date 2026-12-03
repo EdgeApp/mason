@@ -108,6 +108,9 @@ import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
 import { ClusterMesh, MeshRefusal } from './mesh.js'
 import type { MeshRenamePreview, MeshStatus } from '../shared/api/mesh.js'
+import { hostname } from 'node:os'
+import { NodeDevices } from './nodeDevices.js'
+import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
 const sshUtils = ssh2.utils
 
@@ -297,6 +300,8 @@ export class Master {
   readonly meshCa: MeshCa
   /** Mesh names' certificates, their renewal, and `GET /api/v2/mesh`. */
   readonly mesh: ClusterMesh
+  /** Every node's device configuration, its push and the first-boot seed. */
+  readonly nodeDevices: NodeDevices
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -347,7 +352,10 @@ export class Master {
                 this.workerAuth.methods(),
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
-          options.methods?.(role) ?? {},
+          mergeMethods(
+            this.nodeDevices.methods(),
+            options.methods?.(role) ?? {},
+          ),
         ),
       ...(options.heartbeatMs == null
         ? {}
@@ -688,6 +696,39 @@ export class Master {
       log: meshLog,
     })
     this.settings.register('backup', this.backups.area())
+    this.nodeDevices = new NodeDevices({
+      master: this.database,
+      registry: this.registry,
+      settings: this.settings,
+      fingerprint: identity.fingerprint,
+      own: (): { name: string; meshName?: string } => {
+        const meshName = this.meshCa.row()?.masterName
+        return {
+          name: meshName ?? hostname(),
+          ...(meshName == null ? {} : { meshName }),
+        }
+      },
+      log: (line): void => (options.log ?? console.log)(line),
+    })
+    // The engine settings and the test secrets reach nodes in their pushes.
+    this.settings.register(
+      'testDevices',
+      testDevicesArea({
+        teams: () => this.appleSigning.teams(),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
+    this.settings.register(
+      'testSecrets',
+      testSecretsArea({
+        usedBy: (name) => this.nodeDevices.usedBy(name),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),
@@ -1006,6 +1047,7 @@ export class Master {
     // and each member's at its link up.
     this.mesh.listen()
     this.mesh.start()
+    this.nodeDevices.listen()
     void this.meshCa.ensure()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
@@ -1255,6 +1297,7 @@ export class Master {
     clearInterval(this.backupTimer)
     this.mesh.stop()
     this.meshCa.stop()
+    this.nodeDevices.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()

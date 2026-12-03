@@ -13,6 +13,7 @@ import { version as masonVersion } from '../version.js'
 import { nodeName } from '../node/engine.js'
 import { migrateMaster } from './schema.js'
 import { SETUP_LABEL } from '../pipeline/graph.js'
+import { withoutScreen } from './testDevicesSettings.js'
 
 export interface NodeRecord {
   id: number
@@ -496,11 +497,29 @@ export class NodeRegistry extends EventEmitter {
     return this.get(fingerprint)!
   }
 
+  /** Drops a removed node's screen entry from the `testSecrets` area. */
+  private forgetScreen(fingerprint: string, now: number): void {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE area='testSecrets'")
+      .get() as { value: string } | undefined
+    if (row == null) return
+    const value = withoutScreen(JSON.parse(row.value), fingerprint)
+    if (value == null) return
+    this.db
+      .prepare(
+        "UPDATE settings SET value=?,updated_at=? WHERE area='testSecrets'",
+      )
+      .run(JSON.stringify(value), now)
+  }
+
   /**
    * Closes the node's link, tells it it was removed, and stops dialing it.
    * A mesh member's unexpired mesh certificates are revoked in the same
    * transaction, so the removal's backup carries them; the in-process
    * worker's row, which carries the master's fingerprint, revokes nothing.
+   * Its `node_devices` and `node_engines` rows and its screen's entry in
+   * the `testSecrets` area are deleted in the same transaction, except the
+   * master's own engine's.
    */
   remove(fingerprint: string): void {
     const row = this.row(fingerprint)
@@ -518,6 +537,19 @@ export class NodeRegistry extends EventEmitter {
             'UPDATE mesh_certificates SET revoked_at=? WHERE node_fingerprint=? AND revoked_at IS NULL AND not_after > ?',
           )
           .run(now, fingerprint, now)
+      // Its device configuration and its screen's passwords (the
+      // testSecrets area's `screens` entry) go with it; under the master's
+      // own fingerprint (the in-process co-worker's row) they are the
+      // master's engine's, and stay.
+      if (fingerprint !== this.identity.fingerprint) {
+        this.db
+          .prepare('DELETE FROM node_devices WHERE node=?')
+          .run(fingerprint)
+        this.db
+          .prepare('DELETE FROM node_engines WHERE node=?')
+          .run(fingerprint)
+        this.forgetScreen(fingerprint, now)
+      }
       if (own) this.db.exec('COMMIT')
     } catch (error) {
       if (own) this.db.exec('ROLLBACK')

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/maestro-d</string>
+    <string>hub</string>
+    <string>start</string>
+    <string>--foreground</string>
+    <string>--share-device</string>
+    <string>mock-3</string>
+    <string>--share-tv</string>
+    <string>tv-1</string>
+    <string>--lease-max</string>
+    <string>mock-1=30m</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MAESTRO_D_CONFIG</key>
+    <string>__CONFIG__</string>
+    <key>MAESTRO_D_TOKEN_NOTE</key>
+    <string>a &amp; b</string>
+  </dict>
+</dict>
+</plist>
