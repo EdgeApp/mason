@@ -257,3 +257,25 @@ func TestRotate_Failures(t *testing.T) {
 		t.Fatalf("a file was made: %v", err)
 	}
 }
+
+// A file that cannot be moved is tried again after another limit's worth
+// of writes, not on every line: one warning per limit.
+func TestRotate_FailedMoveWaitsALimit(t *testing.T) {
+	path := limited(t, 100)
+	renames := 0
+	rename = func(string, string) error {
+		renames++
+		return errors.New("busy")
+	}
+	t.Cleanup(func() { rename = os.Rename })
+	// 34 bytes a line: a try every third line, not on each of the 19 after the limit.
+	for i := 0; i < 21; i++ {
+		Info("%s", strings.Repeat("k", 10))
+	}
+	if renames == 0 || renames > 10 {
+		t.Fatalf("%d tries to move the file for 21 lines", renames)
+	}
+	if s := fileSize(t, path); s < 21*30 {
+		t.Fatalf("the file that cannot move was not written on: %d", s)
+	}
+}

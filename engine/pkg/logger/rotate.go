@@ -37,6 +37,8 @@ var (
 	midLine bool
 	// openFile opens the log file; tests replace it.
 	openFile = os.OpenFile
+	// rename moves the log file to .1; tests count it.
+	rename = os.Rename
 )
 
 // SetMaxBytes sets the size past which the log file rotates; n <= 0 turns
@@ -104,12 +106,14 @@ func write(p []byte) (int, error) {
 
 // rotate moves the log file to <file>.1 and starts a new one with its
 // marker. The file is closed before it moves, as Windows needs. A file that
-// cannot be moved is reopened and written on; one that cannot be reopened
-// leaves the logger without a file. The caller holds mu.
+// cannot be moved is reopened and written on, and the next try waits for
+// another limit's worth of writes (one warning per limit, not per line);
+// one that cannot be reopened leaves the logger without a file. The caller
+// holds mu.
 func rotate() {
 	_ = logFile.Close()
 	logFile = nil
-	moved := os.Rename(logPath, logPath+".1")
+	moved := rename(logPath, logPath+".1")
 	if moved != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot rotate %s: %v\n", logPath, moved)
 	}
@@ -121,6 +125,7 @@ func rotate() {
 	}
 	logFile = f
 	if moved != nil {
+		size = 0
 		return
 	}
 	rotations++
