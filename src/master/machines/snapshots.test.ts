@@ -2843,11 +2843,12 @@ describe('Snapshot expiry, the reaper and spend', function () {
   it('narrows a create from a snapshot with an address pair to its regions with a free pair, holds the pair beside the snapshot’s use, and rolls the hold back when the snapshot is gone at the insert', async () => {
     let free = ['nyc3']
     const holds: string[] = []
-    let r!: Rig
+    // The rig, once made: the stub pool below writes through its database.
+    const box: { rig?: Rig } = {}
     const pending = (): number =>
       (
-        r.relay.database.db
-          .prepare(
+        box
+          .rig!.relay.database.db.prepare(
             "SELECT COUNT(*) AS n FROM address_assignments WHERE state='pending'",
           )
           .get() as { n: number }
@@ -2864,8 +2865,8 @@ describe('Snapshot expiry, the reaper and spend', function () {
           : undefined,
       hold: (id): void => {
         holds.push(id)
-        r.relay.database.db
-          .prepare(
+        box
+          .rig!.relay.database.db.prepare(
             "INSERT INTO address_assignments(name,ip,account,machine,state,claimed_by,via,created_at) VALUES('pair-1.example.com','203.0.113.10','do-test',?,'pending','key:k1','create',1)",
           )
           .run(id)
@@ -2874,7 +2875,8 @@ describe('Snapshot expiry, the reaper and spend', function () {
       initEnv: (): undefined => undefined,
       pairOf: (): undefined => undefined,
     }
-    r = rig({ addresses: () => addresses })
+    const r = rig({ addresses: () => addresses })
+    box.rig = r
     const a = await machine(r)
     const s = await snapshotOf(r, a, 'e3-pair')
     r.relay.database.db
