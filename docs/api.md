@@ -1775,9 +1775,10 @@ when there is none. Both answer the `nodeTypes` area.
 dollars per calendar month across all pools, and keeps the pools. It
 answers the `cloud` area.
 
-The month's spend counts pool machine time, snapshot storage, and test
-storage's stored bytes (section 19) at $0.02 per GiB-month. The master
-works it out every 15 seconds while a cloud account exists; once it is at
+The month's spend counts pool machine time, snapshot storage, test
+machines' time (section 20), and test storage's stored bytes (section 19)
+at $0.02 per GiB-month. The master works it out every 15 seconds while a
+cloud account exists; once it is at
 or over the budget, pools start no machine and retire idle ones, and a
 test Space create is 409 `The monthly cloud budget of $<n> is spent`.
 
@@ -3205,8 +3206,8 @@ export const request: TestMachineRequest = {
   host, a larger create gets the host's 413 `The request is over the 512 KB
   a host forwards; send it to the master directly`. Send a large script to
   the master's own target.
-- **The budget.** Test machines and cloud pools share the one
-  `cloud.monthlyBudget`. When this month's spend is at or over it, the
+- **The budget.** Test machines, cloud pools and test storage share the
+  one `cloud.monthlyBudget` (section 12). When this month's spend is at or over it, the
   answer is 409 `The monthly cloud budget of $<n> is spent`.
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
@@ -3315,7 +3316,7 @@ export const spend: TestMachineSpend = {
 ```
 
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
-across pools and test machines) and `testMachines` (their share). The
+across pools, test machines and test storage) and `testMachines` (their share). The
 Nodes page's Cloud pools card reads `This month: $<spent> of $<monthly>,
 test machines $<x>.` The budget warnings (80% and spent) show in the
 master's notices whether or not it has a pool.
