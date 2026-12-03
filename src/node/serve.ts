@@ -875,6 +875,7 @@ export async function startNode(
             sessionKey: workerSessionKey(dir),
             engine: engineStatus,
             testDevices: (): EngineSupervisor | undefined => engine,
+            ...(worker == null ? {} : { journal: worker.journal }),
             ...(options.webVersion == null
               ? {}
               : { version: options.webVersion }),

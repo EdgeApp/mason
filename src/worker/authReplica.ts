@@ -45,10 +45,10 @@ const integerOrNull = (value: unknown): number | null =>
 
 /**
  * A worker's copy of what its listener needs to decide a credential, in
- * `worker.sqlite` (`Journal` schema 2): every live key's digest, role,
- * scopes, creator, expiry and permission list; every account's role and
- * state; and the `cluster`, `master` and `host` settings. It holds no
- * secret. The master sends it whole (`worker.sync`, and the `workerAuth`
+ * `worker.sqlite` (`Journal` schema 3): every live key's digest, role,
+ * scopes, creator, expiry and permission list; every account's role,
+ * state and name (for its page); and the `cluster`, `master` and `host`
+ * settings. It holds no secret. The master sends it whole (`worker.sync`, and the `workerAuth`
  * event on each change), and the worker honours it for the cluster's
  * `offlineGraceHours` after it last reached its master.
  */
@@ -140,7 +140,7 @@ export class AuthReplica {
           integerOrNull(row.expires_at),
         )
       const account = this.db.prepare(
-        'INSERT INTO auth_accounts(id,role,disabled,removed_at) VALUES(?,?,?,?)',
+        'INSERT INTO auth_accounts(id,role,disabled,removed_at,name) VALUES(?,?,?,?,?)',
       )
       for (const row of rows('workerAccount'))
         account.run(
@@ -148,6 +148,7 @@ export class AuthReplica {
           text(row.role),
           Number(row.disabled ?? 0),
           integerOrNull(row.removed_at),
+          typeof row.name === 'string' && row.name !== '' ? row.name : null,
         )
       const setting = this.db.prepare(
         'INSERT INTO auth_settings(area,value) VALUES(?,?)',
@@ -177,11 +178,20 @@ export class AuthReplica {
   /** An account's current role and state, as the master last sent it; none when unknown. */
   account(
     id: number,
-  ): { role: string; disabled: boolean; removed: boolean } | undefined {
+  ):
+    | { role: string; disabled: boolean; removed: boolean; name?: string }
+    | undefined {
     const row = this.db
-      .prepare('SELECT role,disabled,removed_at FROM auth_accounts WHERE id=?')
+      .prepare(
+        'SELECT role,disabled,removed_at,name FROM auth_accounts WHERE id=?',
+      )
       .get(id) as
-      | { role: string; disabled: number; removed_at: number | null }
+      | {
+          role: string
+          disabled: number
+          removed_at: number | null
+          name: string | null
+        }
       | undefined
     return row == null
       ? undefined
@@ -189,6 +199,7 @@ export class AuthReplica {
           role: row.role,
           disabled: Number(row.disabled) !== 0,
           removed: row.removed_at != null,
+          ...(row.name == null ? {} : { name: row.name }),
         }
   }
 
