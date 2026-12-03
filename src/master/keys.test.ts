@@ -181,4 +181,34 @@ describe('API keys with a permission list', () => {
       '["testDevices.read"]',
     )
   })
+
+  it('K5 a developer may make a key that lists testDevices.cloud, which a tester key may not hold', () => {
+    const { keys } = fresh()
+    const made = keys.create(dev, {
+      role: 'developer',
+      name: 'cloud phones',
+      permissions: ['testDevices.read', 'testDevices.cloud'],
+    })
+    assert.deepEqual(made.permissions, [
+      'testDevices.read',
+      'testDevices.cloud',
+    ])
+    assert.equal(can(actorOf(keys, made), 'testDevices.cloud'), true)
+    assert.equal(can(actorOf(keys, made), 'testDevices.lease'), false)
+    assert.equal(
+      can(
+        actorOf(keys, keys.create(dev, { role: 'developer', name: 'all' })),
+        'testDevices.cloud',
+      ),
+      true,
+    )
+    assert.throws(
+      () =>
+        keys.create(dev, {
+          role: 'tester',
+          permissions: ['testDevices.cloud'],
+        }),
+      /^Error: The tester role cannot use testDevices\.cloud$/,
+    )
+  })
 })

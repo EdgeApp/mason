@@ -53,3 +53,53 @@ func TestCloudAccountsAWSAnswers(t *testing.T) {
 		t.Errorf("short key id: %q, %v", out, err)
 	}
 }
+
+// TestCloudDeviceFarmUsage: limits needs a flag and --clear stands alone,
+// set needs exactly one of --account and --off, numbers are checked, and
+// the show takes no change. None sends a request.
+func TestCloudDeviceFarmUsage(t *testing.T) {
+	ctl := newFakeControl(t, `{"ok":true,"result":null}`)
+	env := []string{"HOME=" + t.TempDir()}
+	for _, c := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"limits", "df"}, "usage: mason cloud devicefarm limits <account id>"},
+		{[]string{"limits", "df", "--clear", "--max-devices", "3"}, "--clear takes no other limit"},
+		{[]string{"limits", "df", "--clear", "--no-monthly-budget"}, "--clear takes no other limit"},
+		{[]string{"limits", "df", "--monthly-budget", "5", "--no-monthly-budget"}, "exclude each other"},
+		{[]string{"limits", "df", "--max-devices", "two"}, "--max-devices is a whole number"},
+		{[]string{"limits", "df", "--max-devices", "2.5"}, "--max-devices is a whole number"},
+		{[]string{"limits", "df", "--price-per-minute", "cheap"}, "--price-per-minute is a number"},
+		{[]string{"limits", "df", "--monthly-budget", "1,000"}, "--monthly-budget is a number"},
+		{[]string{"limits", "df", "--price-per-minute", "0.17usd"}, "--price-per-minute is a number"},
+		{[]string{"limits", "df", "--monthly-budget", "Inf"}, "--monthly-budget is a number"},
+		{[]string{"limits", "df", "--price-per-minute", "NaN"}, "--price-per-minute is a number"},
+		{[]string{"limits", "df", "--max-devices", "1", "--max-devices", "2"}, "may be given once"},
+		{[]string{"limits"}, "usage: mason cloud devicefarm [--json]"},
+		{[]string{"set"}, "usage: mason cloud devicefarm set --account <id>|--off"},
+		{[]string{"set", "--account", "df", "--off"}, "usage: mason cloud devicefarm set --account <id>|--off"},
+		{[]string{"set", "--account", "a", "--account", "b"}, "may be given once"},
+		{[]string{"--off"}, "usage: mason cloud devicefarm [--json]"},
+		{[]string{"--max-devices", "2"}, "usage: mason cloud devicefarm [--json]"},
+		{[]string{"enable"}, "usage: mason cloud devicefarm [--json]"},
+	} {
+		argv := append([]string{"cloud", "devicefarm"}, c.argv...)
+		_, err := runCmd(env, append(argv, "--data", ctl.dir)...)
+		if exitCode(err) != 2 || err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: %v, want a usage error saying %q", c.argv, err, c.want)
+		}
+	}
+	if n := len(ctl.requests()); n != 0 {
+		t.Errorf("%d control requests", n)
+	}
+	out, err := runCmd(env, "cloud", "--help")
+	if err != nil || !strings.Contains(out, "mason cloud devicefarm [--json]") || !strings.Contains(out, "--no-monthly-budget") {
+		t.Errorf("cloud --help = %q, %v", out, err)
+	}
+	// An answer that is not an object is said so.
+	odd := newFakeControl(t, `{"ok":true,"result":[1]}`)
+	if _, err := runCmd(env, "cloud", "devicefarm", "--data", odd.dir); err == nil || !strings.Contains(err.Error(), "not an object") {
+		t.Errorf("odd answer: %v", err)
+	}
+}

@@ -1521,6 +1521,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'PUT /api/v2/settings/signIn/methods/:id': 'signIn.change',
       'DELETE /api/v2/settings/signIn/methods/:id': 'signIn.change',
       'PUT /api/v2/settings/cloud/budget': 'settings.change',
+      'GET /api/v2/settings/cloud/deviceFarm': 'settings.read',
+      'PUT /api/v2/settings/cloud/deviceFarm': 'settings.change',
       'PUT /api/v2/settings/nodeTypes/:type': 'settings.change',
       'DELETE /api/v2/settings/nodeTypes/:type': 'settings.change',
       'POST /api/v2/storage/disk': 'settings.change',

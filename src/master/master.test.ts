@@ -911,7 +911,7 @@ describe('Master database, setup and import', function () {
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert.equal(MASTER_SCHEMA, 38)
+    assert(MASTER_SCHEMA >= 38)
     assert.deepEqual(
       {
         ...(db.prepare('SELECT mesh_name,mesh_port FROM nodes').get() as Json),
@@ -940,6 +940,71 @@ describe('Master database, setup and import', function () {
     assert.equal(
       (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
         .n,
+      1,
+    )
+    db.close()
+  })
+
+  it('migration 39 adds device_farm_sessions, and replaying it keeps the rows', () => {
+    const file = path.join(root, 'migration-39.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 38: no Device Farm ledger.
+    made.db.exec(`
+      DROP TABLE device_farm_sessions;
+      UPDATE meta SET value='38' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert.equal(MASTER_SCHEMA, 39)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      '39',
+    )
+    assert.deepEqual(
+      db
+        .prepare('PRAGMA table_info(device_farm_sessions)')
+        .all()
+        .map((column) => column.name),
+      [
+        'ref',
+        'account',
+        'device',
+        'model',
+        'platform',
+        'holder',
+        'started_at',
+        'released_at',
+        'metered_minutes',
+        'total_minutes',
+        'estimated',
+        'price_per_minute',
+      ],
+    )
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES('arn:s','df','df-1','Pixel','ANDROID',1,0.17)",
+    ).run()
+    // STRICT: a price that is not a number is refused.
+    assert.throws(
+      () =>
+        db
+          .prepare(
+            "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES('arn:t','df','df-2','Pixel','ANDROID',1,'x')",
+          )
+          .run(),
+      /cannot store TEXT value in REAL column/,
+    )
+    db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare('SELECT count(*) AS n FROM device_farm_sessions')
+          .get() as Json
+      ).n,
       1,
     )
     db.close()

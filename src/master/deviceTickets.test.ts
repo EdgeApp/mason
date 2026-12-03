@@ -300,7 +300,11 @@ describe('device tickets: the master’s and the host’s routes', function () {
     })
     assert.equal(claims.sub, `account:${people.get('developer')}`)
     assert.equal(claims.role, 'developer')
-    assert.deepEqual(claims.perms, ['testDevices.read', 'testDevices.lease'])
+    assert.deepEqual(claims.perms, [
+      'testDevices.read',
+      'testDevices.lease',
+      'testDevices.cloud',
+    ])
     assert.equal(claims.exp - claims.iat, 300)
     // No next is the worker's /.
     const bare = await mint(session('developer'), { node: workerFp })
@@ -488,7 +492,11 @@ describe('device tickets: the master’s and the host’s routes', function () {
       })
     ).json()) as { sub: string; csrf: string; permissions: string[] }
     assert.equal(me.sub, `account:${people.get('developer')}`)
-    assert.deepEqual(me.permissions, ['testDevices.read', 'testDevices.lease'])
+    assert.deepEqual(me.permissions, [
+      'testDevices.read',
+      'testDevices.lease',
+      'testDevices.cloud',
+    ])
     const lease = await fetch(workerUrl() + '/api/v2/test-devices/leases', {
       method: 'POST',
       dispatcher: insecure,

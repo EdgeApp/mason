@@ -39,9 +39,11 @@ describe('The cluster permissions and per-key permission lists', () => {
     const newOf = (role: (typeof roles)[number]): string[] =>
       permissionsOf(role).filter((name) => NEW.includes(name))
     assert.deepEqual(newOf('tester'), ['testDevices.read'])
+    // Developers lease cloud phones too, within the cloud budget.
     assert.deepEqual(newOf('developer'), [
       'testDevices.read',
       'testDevices.lease',
+      'testDevices.cloud',
     ])
     assert.deepEqual(newOf('manager'), [
       'testDevices.read',
@@ -145,5 +147,26 @@ describe('The cluster permissions and per-key permission lists', () => {
         ),
       /Not allowed for the tester role/,
     )
+  })
+
+  it('P6 testDevices.cloud is a developer’s: a key without a list carries it, a list that omits it does not, and a developer may make a key that lists it', () => {
+    assert.equal(roleCan('developer', 'testDevices.cloud'), true)
+    assert.equal(roleCan('tester', 'testDevices.cloud'), false)
+    assert(!permissionsOf('tester').includes('testDevices.cloud'))
+    const plain = key()
+    assert.equal(can(plain, 'testDevices.cloud'), true)
+    assert(actorPermissions(plain).includes('testDevices.cloud'))
+    const listed = key({
+      permissions: ['testDevices.read', 'testDevices.lease'],
+    })
+    assert.equal(can(listed, 'testDevices.cloud'), false)
+    assert(!actorPermissions(listed).includes('testDevices.cloud'))
+    assert.throws(
+      () => allow(listed, 'testDevices.cloud'),
+      /This key's permission list does not include testDevices\.cloud/,
+    )
+    const cloud = key({ permissions: ['testDevices.cloud'] })
+    assert.equal(can(cloud, 'testDevices.cloud'), true)
+    assert.equal(can(key({ role: 'tester' }), 'testDevices.cloud'), false)
   })
 })

@@ -78,6 +78,9 @@ const CONFIGURATION = [
  * removal (a `nodes` edit) or a rename (its audit row), whose backup
  * carries it.
  */
+// AWS's documented example secret, never a real one.
+const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+
 const HOURLY = [
   'account_devices',
   'apple_bundle_ids',
@@ -100,6 +103,7 @@ const HOURLY = [
   'cloud_snapshots',
   'device_build_requests',
   'device_challenges',
+  'device_farm_sessions',
   'devices',
   'graphs',
   'host_receipts',
@@ -462,9 +466,32 @@ describe('Backup coverage of the 1.x master schema', function () {
             provider: 'digitalocean',
             key: 'dop_v1_' + 'c'.repeat(64),
           },
+          // An AWS account: its secret access key is write-only, like any key.
+          {
+            id: 'df',
+            name: 'Device Farm',
+            provider: 'aws',
+            key: AWS_SECRET,
+            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+            deviceFarmProject: 'mason-coverage',
+          },
         ],
       })
-      await master.settings.set(localOperator, 'cloud', { pools: [] })
+      await master.settings.set(localOperator, 'cloud', {
+        pools: [],
+        deviceFarm: {
+          account: 'df',
+          limits: {
+            df: {
+              maxDevices: 1,
+              idleReleaseMinutes: 5,
+              sessionMinutes: 30,
+              pricePerMinute: 0.17,
+              monthlyBudget: 25,
+            },
+          },
+        },
+      })
       await master.settings.set(localOperator, 'nodeTypes', { mac: {} })
       await master.settings.set(localOperator, 'buildNumbers', {
         countBase: 0,
@@ -1221,6 +1248,63 @@ describe('Backup coverage of the 1.x master schema', function () {
         )
       } finally {
         snapshot.close()
+      }
+    })
+
+    it('U13.22q an aws account and cloud.deviceFarm come back from a backup, the secret access key intact; Device Farm sessions are hourly history', async () => {
+      const master = c.master.master!
+      const db = master.database.db
+      assert.equal(master.cloudAccounts.get('df')?.key, AWS_SECRET)
+      assert.equal(master.deviceFarmSetting().account, 'df')
+      db.prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('arn:coverage','df','df-0000abcd','Google Pixel 8','ANDROID',?,?,3,3,0.17)",
+      ).run(clock - 180_000, clock)
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, 'restored-q.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-scratch-q'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        const value = (area: string): Record<string, unknown> =>
+          JSON.parse(
+            (
+              restored.db
+                .prepare('SELECT value FROM settings WHERE area=?')
+                .get(area) as { value: string }
+            ).value,
+          ) as Record<string, unknown>
+        const df = (
+          value('cloudAccounts').accounts as Array<Record<string, unknown>>
+        ).find((account) => account.id === 'df')
+        assert.deepEqual(df, {
+          id: 'df',
+          name: 'Device Farm',
+          provider: 'aws',
+          key: AWS_SECRET,
+          adminKeyed: true,
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          region: 'us-west-2',
+          deviceFarmProject: 'mason-coverage',
+        })
+        assert.deepEqual(value('cloud').deviceFarm, master.deviceFarmSetting())
+        assert.deepEqual(
+          {
+            ...restored.db
+              .prepare(
+                "SELECT ref,account,metered_minutes FROM device_farm_sessions WHERE ref='arn:coverage'",
+              )
+              .get(),
+          },
+          { ref: 'arn:coverage', account: 'df', metered_minutes: 3 },
+        )
+      } finally {
+        restored.db.close()
       }
     })
 

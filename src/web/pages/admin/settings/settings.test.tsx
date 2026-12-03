@@ -811,7 +811,11 @@ describe('Settings → API keys', () => {
         [true, true, true, true],
       ],
       ['API keys', ['keys.create'], [true]],
-      ['Test devices', ['testDevices.read', 'testDevices.lease'], [true, true]],
+      [
+        'Test devices',
+        ['testDevices.read', 'testDevices.lease', 'testDevices.cloud'],
+        [true, true, true],
+      ],
     ])
     assert.equal(
       within(sheet).queryByRole('group', { name: 'Test machines' }),

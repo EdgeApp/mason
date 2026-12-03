@@ -39,6 +39,15 @@ import { fileURLToPath } from 'node:url'
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). Any other
  * request is answered with the size and SHA-256 of the body it sent.
+ *
+ * The admin socket answers `PUT /v1/hub/cluster`, the rename preview's
+ * `GET /v1/devices` and `GET /v1/leases`, and the master's Device Farm
+ * routes: `PUT`, `GET` and `DELETE /v1/cloud/devicefarm` and `PUT
+ * /v1/cloud/devicefarm/budget` (recorded, failing while
+ * `failCloudRoutes` says so), `GET /v1/events` (the scripted events,
+ * numbered and resumable with `scope=local`, as the engine's router serves
+ * them), the cloud catalog and the sessions listing. It records every
+ * request but `/v1/status` in `<home>/fake-engine-admin.jsonl`.
  */
 export interface FakeEngineSpec {
   mode?: string
@@ -58,6 +67,10 @@ export interface FakeEngineStart {
   /** SHA-256 of the key file, its size and mode, and its directory's mode, when it was read. */
   key?: { sha256: string; bytes: number; mode: number; dirMode: number }
   stdin: boolean
+  /** The names in its environment, as masond gave it (the launcher's own FAKE_ENGINE_* and coverage aside). */
+  env: string[]
+  /** Its environment's values, joined, so a test can look for a secret in them. */
+  envText: string
 }
 
 const script = (): string => fileURLToPath(import.meta.url)
@@ -315,6 +328,327 @@ function clusterPush(
   })
 }
 
+/** One admin-socket request the fake engine got (every one but `/v1/status`). */
+export interface FakeAdminRequest {
+  method: string
+  url: string
+  lastEventId?: string
+  /** The engine process that got it. */
+  pid: number
+}
+
+/** The admin-socket requests a fake engine got, in a home. */
+export function fakeAdminRequests(home: string): FakeAdminRequest[] {
+  return jsonLines<FakeAdminRequest>(path.join(home, 'fake-engine-admin.jsonl'))
+}
+
+/** One change sent to the fake engine's `/v1/cloud/devicefarm` routes (a PUT or DELETE), with its body as sent (the secret included, so a test can tell where it went). */
+export interface FakeCloudPush {
+  method: string
+  path: string
+  body?: Record<string, unknown>
+  /** The engine process that got it. */
+  pid: number
+}
+
+/** The Device Farm pushes a fake engine got, in a home. */
+export function fakeCloudPushes(home: string): FakeCloudPush[] {
+  return jsonLines<FakeCloudPush>(path.join(home, 'fake-engine-cloud.jsonl'))
+}
+
+/** Makes the fake engine's cloud routes fail with 500 and this message; undefined lets them through again. */
+export function failCloudRoutes(
+  home: string,
+  message: string | undefined,
+): void {
+  const file = path.join(home, 'fake-engine-cloud-fail')
+  if (message == null) rmSync(file, { force: true })
+  else {
+    mkdirSync(home, { recursive: true })
+    writeFileSync(file, message)
+  }
+}
+
+/**
+ * Adds events to the fake engine's script (`<home>/fake-engine-events.jsonl`).
+ * Every engine process serves the whole script, numbered from 1 as a new
+ * engine's events are, and a running one sends what is added while a
+ * stream is open. `{ drop: true }` is no event: a stream that reaches it
+ * the first time in a process ends there, so its client resumes.
+ */
+export function scriptEngineEvents(
+  home: string,
+  events: Array<Record<string, unknown>>,
+): void {
+  mkdirSync(home, { recursive: true })
+  appendFileSync(
+    path.join(home, 'fake-engine-events.jsonl'),
+    events.map((event) => JSON.stringify(event) + '\n').join(''),
+  )
+}
+
+/** Sets what `GET /v1/providers/devicefarm/sessions` lists. */
+export function scriptEngineSessions(home: string, sessions: unknown[]): void {
+  mkdirSync(home, { recursive: true })
+  writeFileSync(
+    path.join(home, 'fake-engine-sessions.json'),
+    JSON.stringify(sessions),
+  )
+}
+
+/** The Device Farm models the fake engine's cloud catalog lists. */
+export const FAKE_DEVICE_FARM_MODELS = [
+  {
+    id: 'df:android:google-pixel-8:14',
+    arn: 'arn:aws:devicefarm:us-west-2::device:FAKEPIXEL8',
+    platform: 'android',
+    name: 'Google Pixel 8',
+    osVersion: '14',
+    formFactor: 'PHONE',
+    manufacturer: 'Google',
+    availability: 'HIGHLY_AVAILABLE',
+    available: true,
+  },
+  {
+    id: 'df:ios:apple-iphone-15:17.4',
+    arn: 'arn:aws:devicefarm:us-west-2::device:FAKEIPHONE15',
+    platform: 'ios',
+    name: 'Apple iPhone 15',
+    osVersion: '17.4',
+    formFactor: 'PHONE',
+    manufacturer: 'Apple',
+    availability: 'AVAILABLE',
+    available: true,
+  },
+]
+
+function jsonLines<T>(file: string): T[] {
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as T)
+}
+
+/** Reads a request's body as JSON; `{}` when empty or not JSON. */
+async function readJson(
+  req: IncomingMessage,
+): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk as Buffer)
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<
+      string,
+      unknown
+    >
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * The admin socket's Device Farm: the cloud routes (recorded, with the
+ * pushed state in memory), the cloud catalog, the sessions listing, and
+ * the event stream, as the real engine's router serves them.
+ */
+class FakeCloud {
+  private pushed: Record<string, unknown> | undefined
+  private budget: Record<string, unknown> = { open: true }
+  /** The drop lines this process's streams have passed. */
+  private readonly dropped = new Set<number>()
+  constructor(
+    private readonly home: string,
+    private readonly name: string,
+  ) {}
+
+  private json(res: ServerResponse, status: number, body: unknown): void {
+    res
+      .writeHead(status, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify(body))
+  }
+  private usage(res: ServerResponse, status: number, message: string): void {
+    this.json(res, status, {
+      ok: false,
+      exitCode: 2,
+      error: { code: 'USAGE', message },
+    })
+  }
+
+  private view(): Record<string, unknown> {
+    const b = this.pushed
+    const id = typeof b?.accessKeyId === 'string' ? b.accessKeyId : ''
+    return {
+      ok: true,
+      configured: b != null,
+      ...(b == null
+        ? { maxDevices: 0 }
+        : {
+            account: b.account,
+            accessKeyId: `…${id.slice(-4)}`,
+            project: b.project ?? 'mason',
+            maxDevices: b.maxDevices,
+            idleReleaseSec: b.idleReleaseSec,
+            sessionMinutes: b.sessionMinutes,
+          }),
+      budget: this.budget,
+      held: 0,
+    }
+  }
+
+  /** Answers a request it serves; false for one it does not. */
+  handle(req: IncomingMessage, res: ServerResponse): boolean {
+    const url = new URL(req.url ?? '/', 'http://e')
+    const route = url.pathname
+    if (
+      route === '/v1/cloud/devicefarm' ||
+      route === '/v1/cloud/devicefarm/budget'
+    ) {
+      void this.cloud(req, res, route)
+      return true
+    }
+    if (req.method === 'GET' && route === '/v1/events') {
+      this.events(req, res, url)
+      return true
+    }
+    if (
+      req.method === 'GET' &&
+      route === '/v1/catalog' &&
+      url.searchParams.get('location') === 'cloud'
+    ) {
+      this.json(res, 200, {
+        ok: true,
+        cloud: [
+          {
+            provider: 'devicefarm',
+            hub: this.name,
+            models: FAKE_DEVICE_FARM_MODELS,
+          },
+        ],
+      })
+      return true
+    }
+    if (req.method === 'GET' && route === '/v1/providers/devicefarm/sessions') {
+      const file = path.join(this.home, 'fake-engine-sessions.json')
+      this.json(res, 200, {
+        ok: true,
+        provider: 'devicefarm',
+        hub: this.name,
+        sessions: existsSync(file)
+          ? (JSON.parse(readFileSync(file, 'utf8')) as unknown[])
+          : [],
+      })
+      return true
+    }
+    return false
+  }
+
+  private async cloud(
+    req: IncomingMessage,
+    res: ServerResponse,
+    route: string,
+  ): Promise<void> {
+    const body = req.method === 'PUT' ? await readJson(req) : undefined
+    const push: FakeCloudPush = {
+      method: req.method ?? '',
+      path: route,
+      ...(body == null ? {} : { body }),
+      pid: process.pid,
+    }
+    // Reads are not pushes; the admin log has them.
+    if (req.method !== 'GET')
+      appendFileSync(
+        path.join(this.home, 'fake-engine-cloud.jsonl'),
+        JSON.stringify(push) + '\n',
+      )
+    const fail = path.join(this.home, 'fake-engine-cloud-fail')
+    if (existsSync(fail)) {
+      this.json(res, 500, {
+        ok: false,
+        exitCode: 1,
+        error: { code: 'INTERNAL', message: readFileSync(fail, 'utf8') },
+      })
+      return
+    }
+    if (route === '/v1/cloud/devicefarm/budget') {
+      if (req.method !== 'PUT') {
+        this.usage(res, 404, `no route ${req.method} ${route}`)
+        return
+      }
+      this.budget = body!
+    } else if (req.method === 'PUT') {
+      this.pushed = body
+      this.budget = (body!.budget as Record<string, unknown>) ?? { open: true }
+    } else if (req.method === 'DELETE') {
+      this.pushed = undefined
+      this.budget = { open: true }
+    } else if (req.method !== 'GET') {
+      this.usage(res, 404, `no route ${req.method} ${route}`)
+      return
+    }
+    this.json(res, 200, this.view())
+  }
+
+  /** The scripted events, numbered from 1: drop lines take no number. */
+  private script(): Array<{ id: number; event: string } | { drop: number }> {
+    const file = path.join(this.home, 'fake-engine-events.jsonl')
+    if (!existsSync(file)) return []
+    let id = 0
+    return readFileSync(file, 'utf8')
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line, index) =>
+        (JSON.parse(line) as { drop?: unknown }).drop === true
+          ? { drop: index }
+          : { id: ++id, event: line },
+      )
+  }
+
+  /**
+   * `GET /v1/events`: with `scope=local` this hub's own numbered events
+   * after `after` or `Last-Event-ID`; without it the mesh's merged
+   * stream, which has no `id:` lines and cannot be resumed.
+   */
+  private events(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const local = url.searchParams.get('scope') === 'local'
+    const lastEventId = req.headers['last-event-id'] as string | undefined
+    const after = url.searchParams.get('after') ?? lastEventId
+    if (!local && after != null) {
+      this.usage(
+        res,
+        400,
+        'the merged event stream of a hub cannot be resumed: read one hub with ?hub=<name> or ?scope=local',
+      )
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(': connected\n\n')
+    let sent = Number(after ?? 0)
+    let lines = 0
+    const pump = (): void => {
+      const script = this.script()
+      for (const entry of script.slice(lines)) {
+        lines++
+        if ('drop' in entry) {
+          if (this.dropped.has(entry.drop)) continue
+          this.dropped.add(entry.drop)
+          clearInterval(timer)
+          res.end()
+          return
+        }
+        if (entry.id <= sent) continue
+        sent = entry.id
+        const type = (JSON.parse(entry.event) as { type?: string }).type ?? ''
+        res.write(
+          `${local ? `id: ${entry.id}\n` : ''}event: ${type}\ndata: ${entry.event}\n\n`,
+        )
+      }
+    }
+    const timer = setInterval(pump, 50)
+    res.on('close', () => clearInterval(timer))
+    pump()
+  }
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')
@@ -356,11 +690,26 @@ async function serve(argv: string[]): Promise<void> {
   const modes = (process.env.FAKE_ENGINE_MODE ?? 'ready').split(',')
   const mode = modes[Math.min(start, modes.length - 1)]!
   const keyDir = path.dirname(keyFile)
+  // The launcher's own variables, those its shell sets, and the one macOS
+  // sets in every process it starts are not masond's.
+  const shell = new Set([
+    'NODE_V8_COVERAGE',
+    'PWD',
+    'OLDPWD',
+    'SHLVL',
+    '_',
+    '__CF_USER_TEXT_ENCODING',
+  ])
+  const given = Object.entries(process.env).filter(
+    ([name]) => !name.startsWith('FAKE_ENGINE_') && !shell.has(name),
+  )
   const record: FakeEngineStart = {
     start,
     pid: process.pid,
     argv,
     stdin: argv.includes('--exit-with-stdin'),
+    env: given.map(([name]) => name).sort(),
+    envText: given.map(([, value]) => value).join('\n'),
   }
   let principalKey: Buffer | undefined
   if (existsSync(keyFile)) {
@@ -407,12 +756,26 @@ async function serve(argv: string[]): Promise<void> {
     return
   }
   const delay = mode.startsWith('slow:') ? Number(mode.slice(5)) : 0
+  const cloud = new FakeCloud(home, flag(argv, '--name') ?? 'node')
   servers.push(
     await listen(admin, (req, res) => {
+      if (req.url !== '/v1/status')
+        appendFileSync(
+          path.join(home, 'fake-engine-admin.jsonl'),
+          JSON.stringify({
+            method: req.method,
+            url: req.url,
+            ...(req.headers['last-event-id'] == null
+              ? {}
+              : { lastEventId: req.headers['last-event-id'] }),
+            pid: process.pid,
+          }) + '\n',
+        )
       if (req.method === 'PUT' && req.url === '/v1/hub/cluster') {
         clusterPush(home, req, res)
         return
       }
+      if (cloud.handle(req, res)) return
       // The admin listing a rename's preview reads: its devices, as the
       // engine names them, and one live lease.
       const named = flag(argv, '--name') ?? 'node'

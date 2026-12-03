@@ -16,6 +16,15 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import {
+  asDeviceFarmSetting,
+  DEFAULT_DEVICE_FARM,
+  deviceFarmLimits,
+  deviceFarmSpend,
+  monthEnd,
+  monthStart,
+  type DeviceFarmSetting,
+} from './deviceFarm.js'
 import { compareSemver } from '../../release/install.js'
 
 /** One pool: machines of one node type, made on demand and reused like in-house computers. */
@@ -38,9 +47,11 @@ export interface PoolSetting {
 }
 
 export interface CloudSetting {
-  /** Dollars per calendar month across all pools. */
+  /** Dollars per calendar month across all pools and Device Farm. */
   monthlyBudget: number
   pools: PoolSetting[]
+  /** The `aws` account that serves Device Farm, and each account's limits. */
+  deviceFarm?: DeviceFarmSetting
 }
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -141,7 +152,7 @@ export const DEFAULT_MONTHLY_BUDGET = 200
 
 export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
   return {
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
       if (value.token != null)
         throw new Error(
@@ -162,7 +173,18 @@ export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
           throw new Error(`Pool ${pool.name} is listed twice`)
         names.add(pool.name)
       }
-      return { monthlyBudget: budget, pools }
+      // A value without deviceFarm keeps the stored one.
+      const deviceFarm = asDeviceFarmSetting(
+        value.deviceFarm === undefined
+          ? (previous as { deviceFarm?: unknown } | undefined)?.deviceFarm
+          : value.deviceFarm,
+        known,
+      )
+      return {
+        monthlyBudget: budget,
+        pools,
+        deviceFarm,
+      } as unknown as SettingValue
     },
   }
 }
@@ -235,6 +257,8 @@ export interface PoolsOptions {
   tickMs?: number
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
+  /** After each pass, with the month's spend known: Device Farm's budget gate. */
+  afterPass?: () => void
   log?: (line: string) => void
 }
 
@@ -280,15 +304,6 @@ export function nomacLimits(pool: {
 }
 /** Cloud machines are x86-64 Linux droplets. */
 const machinePlatform = 'linux-x64'
-
-const monthStart = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
-}
-const monthEnd = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
-}
 
 /**
  * Cloud node pools: a node type backed by machines the master creates when
@@ -491,7 +506,11 @@ export class Pools {
     await this.ticking
   }
 
-  /** This month's spend: machine time at each size's price, plus snapshot storage. */
+  /**
+   * This month's spend: machine time at each size's price, snapshot
+   * storage, and Device Farm's sessions (running ones for their minutes so
+   * far).
+   */
   async spend(now = this.now()): Promise<number> {
     const start = monthStart(now)
     const end = Math.min(now, monthEnd(now))
@@ -534,11 +553,22 @@ export class Pools {
         month
       total += Math.max(0, share) * row.size_gb * SNAPSHOT_GB_MONTH
     }
+    const deviceFarm = this.options.setting()?.deviceFarm ?? DEFAULT_DEVICE_FARM
+    total += deviceFarmSpend(
+      this.db,
+      () => now,
+      (account) => deviceFarmLimits(deviceFarm, account).sessionMinutes,
+    ).month(start, monthEnd(now)).dollars
     return total
   }
 
   private spent: { at: number; dollars: number } | undefined
-  private budgetReason(): string | undefined {
+  /** The month's spend as the last pass found it. */
+  spentDollars(): number | undefined {
+    return this.spent?.dollars
+  }
+  /** Why the instance budget is spent, as of the last pass; Device Farm's gate reads it too. */
+  budgetReason(): string | undefined {
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
     if (this.spent != null && this.spent.dollars >= budget)
@@ -1038,11 +1068,33 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       )
       .finally(() => {
         this.ticking = undefined
+        if (!this.stopped) this.options.afterPass?.()
       }))
   }
 
+  /** Whether Device Farm is on, or has sessions this month to price. */
+  private deviceFarm(): boolean {
+    if (this.options.setting()?.deviceFarm?.account != null) return true
+    const now = this.now()
+    return (
+      this.db
+        .prepare(
+          'SELECT 1 FROM device_farm_sessions WHERE started_at>=? AND started_at<? LIMIT 1',
+        )
+        .get(monthStart(now), monthEnd(now)) != null
+    )
+  }
+
   private async pass(): Promise<void> {
-    if (this.stopped || this.accounts().length === 0) return
+    if (this.stopped) return
+    // Pools with no account, and no Device Farm, have nothing to price;
+    // a figure from an earlier month is not this month's, so it is priced
+    // once again.
+    if (this.accounts().length === 0 && !this.deviceFarm()) {
+      if (this.spent != null && this.spent.at < monthStart(this.now()))
+        this.spent = { at: this.now(), dollars: await this.spend() }
+      return
+    }
     this.spent = { at: this.now(), dollars: await this.spend() }
     const overBudget = this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {

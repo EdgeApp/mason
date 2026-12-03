@@ -26,8 +26,11 @@ import { asNodeInfo, type NodeInfo } from '../shared/api/node.js'
 import { cluster } from '../test/cluster.js'
 import {
   FAKE_ENGINE_VERSION,
+  fakeAdminRequests,
   fakeEngineBinary,
   fakeEngineStarts,
+  scriptEngineEvents,
+  type FakeAdminRequest,
 } from '../test/fakeEngine.js'
 import { parseRoleCommand } from './args.js'
 import { controlSocketPath } from './control.js'
@@ -43,6 +46,7 @@ import {
   restartDelay,
   nodeName,
   type EngineClock,
+  type EngineEvent,
   type EngineOptions,
   type EngineSpawn,
 } from './engine.js'
@@ -358,6 +362,11 @@ describe('mason-engine supervision', function () {
         GITHUB_TOKEN: 'secret-token',
         MAESTRO_D_MOCK_DEVICES: 'mock-1,mock-2',
         MASON_ENGINE_DISCOVERY: 'mock',
+        // Device Farm's fake and its short timings reach the engine; an AWS key never does.
+        MAESTRO_D_DEVICEFARM_ENDPOINT: 'http://127.0.0.1:19710',
+        MAESTRO_D_TEST_FAST_CLOUD: '1',
+        AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+        AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
       }
       const dir = path.join(root, 'spawned')
       mkdirSync(dir, { mode: 0o700 })
@@ -399,6 +408,8 @@ describe('mason-engine supervision', function () {
         HOME: '/home/node-user',
         MAESTRO_D_MOCK_DEVICES: 'mock-1,mock-2',
         MASON_ENGINE_DISCOVERY: 'mock',
+        MAESTRO_D_DEVICEFARM_ENDPOINT: 'http://127.0.0.1:19710',
+        MAESTRO_D_TEST_FAST_CLOUD: '1',
       })
       for (const name of Object.keys(child.options.env!))
         assert((ENGINE_ENV as readonly string[]).includes(name))
@@ -650,6 +661,81 @@ describe('mason-engine supervision', function () {
       await until(() => engine.status().state === 'running')
       assert.equal(ready, 1)
       await engine.stop()
+    })
+
+    it('events follows GET /v1/events?scope=local: after=0 for each engine process, Last-Event-ID within one, and nothing after its stop', async () => {
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const { engine } = supervisor('events', { binary })
+      const home = path.join(root, 'events-home')
+      const seen: EngineEvent[] = []
+      const stop = engine.events((event) => seen.push(event))
+      try {
+        // A second follower that stops at once reads nothing.
+        engine.events(() => assert.fail('a stopped follower read'))()
+        engine.start()
+        scriptEngineEvents(home, [
+          {
+            type: 'device.created',
+            device: 'df-1',
+            cloud: { provider: 'devicefarm', ref: 'arn:1' },
+          },
+          { drop: true },
+          {
+            type: 'device.released',
+            device: 'df-1',
+            cloud: { provider: 'devicefarm', ref: 'arn:1' },
+          },
+        ])
+        await until(() => seen.length === 2, 10_000, 'both events')
+        const pid = engine.status().pid!
+        const reads = (): FakeAdminRequest[] =>
+          fakeAdminRequests(home).filter((entry) =>
+            entry.url.startsWith('/v1/events'),
+          )
+        assert.deepEqual(
+          reads().map((entry) => [entry.url, entry.lastEventId, entry.pid]),
+          [
+            ['/v1/events?scope=local&after=0', undefined, pid],
+            ['/v1/events?scope=local', '1', pid],
+          ],
+        )
+        // The merged stream refuses a resume, as the engine's router does.
+        const merged = await engine.admin('GET', '/v1/events?after=0')
+        assert.equal(merged.status, 400)
+        assert.match(
+          merged.body,
+          /the merged event stream of a hub cannot be resumed/,
+        )
+        // A new process starts at 1 again: read from after=0, the script again.
+        process.kill(pid, 'SIGKILL')
+        await until(() => seen.length === 4, 20_000, 'the replay')
+        assert.deepEqual(
+          seen.map((event) => event.type),
+          [
+            'device.created',
+            'device.released',
+            'device.created',
+            'device.released',
+          ],
+        )
+        assert(
+          reads().some(
+            (entry) =>
+              entry.pid !== pid &&
+              entry.url === '/v1/events?scope=local&after=0',
+          ),
+        )
+        // Every read but the test's own merged request names the scope.
+        for (const entry of reads())
+          if (entry.url !== '/v1/events?after=0')
+            assert.match(entry.url, /^\/v1\/events\?scope=local(&after=0)?$/)
+        stop()
+        scriptEngineEvents(home, [{ type: 'device.attached', device: 'm-1' }])
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        assert.equal(seen.length, 4)
+      } finally {
+        await engine.stop()
+      }
     })
 
     it('admin sends a JSON body', async () => {

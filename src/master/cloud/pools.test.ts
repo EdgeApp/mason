@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { after, before, describe, it } from 'mocha'
+import { after, afterEach, before, describe, it } from 'mocha'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { loadIdentity } from '../../node/identity.js'
 import { startNode } from '../../node/serve.js'
@@ -22,6 +22,13 @@ import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
 import { version } from '../../version.js'
 import { IN_PROCESS } from '../nodes.js'
+import {
+  deviceFarmMaster,
+  until,
+  type DeviceFarmMaster,
+} from '../../test/deviceFarmMaster.js'
+import { fakeCloudPushes } from '../../test/fakeEngine.js'
+import { monthEnd } from './deviceFarm.js'
 import { inventoryPlatform } from '../updates.js'
 
 // API responses are read field by field in assertions.
@@ -1344,5 +1351,158 @@ export async function work(ctx: Stage) {
       await c.close()
       await cloud.close()
     }
+  })
+})
+
+describe('Pools and Device Farm in the one cloud budget', function () {
+  this.timeout(60_000)
+  let f: DeviceFarmMaster | undefined
+  afterEach(async () => {
+    await f?.close()
+    f = undefined
+  })
+  /** A Device Farm session this month on an account, closed after `minutes` at `price`, or running since `minutes` ago. */
+  const session = (
+    ref: string,
+    minutes: number,
+    price: number,
+    running = false,
+  ): void => {
+    const now = f!.now()
+    f!.master.database.db
+      .prepare(
+        running
+          ? "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES(?,'df','df-1','Pixel','ANDROID',?,?)"
+          : "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES(?,'df','df-1','Pixel','ANDROID',?,?,?,?,?)",
+      )
+      .run(
+        ...((running
+          ? [ref, now - minutes * MINUTE, price]
+          : [
+              ref,
+              now - minutes * MINUTE - MINUTE,
+              now - MINUTE,
+              minutes,
+              minutes,
+              price,
+            ]) as [string, number, number]),
+      )
+  }
+  const budget = async (dollars: number): Promise<void> => {
+    await f!.master.settings.set(admin, 'cloud', {
+      ...(f!.master.settings.value('cloud') ?? {}),
+      monthlyBudget: dollars,
+    })
+  }
+
+  it('U11.11 Device Farm dollars join Pools.spend(), a running session for its minutes so far, priced with no pool at all; the 80% notice and budgetReason() count them', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const { master } = f
+    const pools = master.pools
+    assert.equal(await pools.spend(), 0)
+    session('arn:closed', 4, 0.5)
+    assert.equal(await pools.spend(), 2)
+    session('arn:running', 2, 1, true)
+    const running = await pools.spend()
+    assert(running > 3.9 && running < 4.2, String(running))
+    // No pool and no account a pool uses: the pass prices Device Farm once it is on.
+    assert.equal(pools.pools().length, 0)
+    await pools.tick()
+    assert.equal(
+      pools.spentDollars() != null,
+      true,
+      'sessions this month are priced',
+    )
+    await master.changeDeviceFarm(admin, { account: 'df' })
+    await budget(5)
+    await pools.tick()
+    assert.match(
+      pools.notice() ?? '',
+      /^Cloud spend this month is \$4\.\d\d of the \$5 budget$/,
+    )
+    assert.equal(pools.budgetReason(), undefined)
+    await budget(4)
+    await pools.tick()
+    assert.equal(
+      pools.budgetReason(),
+      'The monthly cloud budget of $4 is spent',
+    )
+    assert(master.notices().includes('The monthly cloud budget of $4 is spent'))
+  })
+
+  it('U11.11b a Device-Farm-only master’s spend is this month’s once the month turns, with Device Farm off and no session yet', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const pools = f.master.pools
+    session('arn:closed', 4, 1)
+    await budget(4)
+    await pools.tick()
+    assert.equal(
+      pools.budgetReason(),
+      'The monthly cloud budget of $4 is spent',
+    )
+    f.advance(monthEnd(f.now()) - f.now() + MINUTE)
+    await pools.tick()
+    assert.equal(pools.spentDollars(), 0)
+    assert.equal(pools.budgetReason(), undefined)
+  })
+
+  it('U11.12 crossing the budget closes Device Farm’s gate on the engine, and a raised budget opens it', async () => {
+    f = await deviceFarmMaster()
+    const { master } = f
+    await master.changeDeviceFarm(admin, { account: 'df' })
+    await until(() => fakeCloudPushes(f!.home).length === 1, 10_000, 'the push')
+    session('arn:big', 10, 1)
+    await budget(5)
+    await master.pools.tick()
+    await until(() => fakeCloudPushes(f!.home).length === 2)
+    assert.deepEqual(fakeCloudPushes(f.home)[1]!.body, {
+      open: false,
+      reason: 'The monthly cloud budget of $5 is spent',
+    })
+    await budget(50)
+    await until(() => fakeCloudPushes(f!.home).length === 3)
+    assert.deepEqual(fakeCloudPushes(f.home)[2]!.body, { open: true })
+  })
+
+  it('U11.13 an account’s own cap never changes budgetReason() nor a pool’s demand', async () => {
+    const cloud = new FakeCloud(root())
+    f = await deviceFarmMaster({
+      noEngine: true,
+      master: {
+        cloud: {
+          provider: () => cloud,
+          tickMs: 3_600_000,
+          publicAddress: async (): Promise<undefined> => undefined,
+        },
+      },
+    })
+    const { master } = f
+    await master.changeDeviceFarm(admin, {
+      account: 'df',
+      limits: { df: { monthlyBudget: 1 } },
+    })
+    session('arn:capped', 10, 1)
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') ?? {}),
+      pools: [
+        {
+          name: 'linux-cloud',
+          type: 'linux-cloud',
+          account: 'do',
+          region: 'nyc3',
+          size: 's-1vcpu-1gb',
+          image: 'ubuntu-24-04-x64',
+        },
+      ],
+    })
+    await master.pools.tick()
+    assert.equal(master.pools.budgetReason(), undefined)
+    assert.equal(
+      master.deviceFarm.budgetFor('df').reason,
+      'Device Farm account df has spent its monthly cap of $1',
+    )
+    const answer = master.pools.demand('linux-cloud')
+    assert.notEqual(answer, undefined)
+    assert.doesNotMatch(answer!.reason, /cap|budget/)
   })
 })

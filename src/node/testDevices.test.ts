@@ -207,12 +207,30 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
       '/viewer',
       '/viewer/app.js',
       '/shutdown',
+      // Device Farm is masond's to push, on the admin socket.
+      '/cloud',
+      '/cloud/devicefarm',
+      '/cloud/devicefarm/budget',
     ]) {
       const refused = await fetch(`${base}${PREFIX}${route}`)
       assert.equal(refused.status, 404, route)
       assert.deepEqual(await refused.json(), { error: 'Not found' })
     }
     assert.equal(front.seen.length, 1)
+    // Cloud catalogs and provider routes are the engine's, as before.
+    actor = { role: 'developer', label: 'key:d' }
+    for (const route of [
+      '/catalog?location=cloud',
+      '/providers/devicefarm/sessions',
+      '/cloudy',
+    ])
+      assert.equal((await fetch(`${base}${PREFIX}${route}`)).status, 200, route)
+    assert.deepEqual(front.seen.slice(1), [
+      'GET /v1/catalog?location=cloud',
+      'GET /v1/providers/devicefarm/sessions',
+      'GET /v1/cloudy',
+    ])
+    front.seen.length = 1
     // A path that only starts like the prefix is not the proxy's.
     assert.equal((await fetch(`${base}${PREFIX}x/devices`)).status, 418)
   })
@@ -290,14 +308,30 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
     assert.deepEqual((await ask(readOnly, 'GET', '/devices/mock-1')).perms, [
       'testDevices.read',
     ])
-    // A developer with no list leases, and the engine hears its role's permissions.
+    // A developer with no list leases, cloud phones too, and the engine
+    // hears its role's permissions.
     assert.deepEqual(
       await ask({ role: 'developer', label: 'key:d' }, 'POST', '/leases'),
       {
         status: 200,
         body: { ok: true },
-        perms: ['testDevices.read', 'testDevices.lease'],
+        perms: ['testDevices.read', 'testDevices.lease', 'testDevices.cloud'],
       },
+    )
+    // A developer key whose list omits it does not carry it.
+    assert.deepEqual(
+      (
+        await ask(
+          {
+            role: 'developer',
+            label: 'key:l',
+            permissions: ['testDevices.read', 'testDevices.lease'],
+          },
+          'POST',
+          '/leases',
+        )
+      ).perms,
+      ['testDevices.read', 'testDevices.lease'],
     )
     // So does a developer key scoped to a project: scopes play no part.
     assert.equal(
@@ -498,6 +532,7 @@ describe('/api/v2/test-devices on master and host', function () {
       ['developer', 'developer', []],
       ['scoped', 'developer', ['fixture']],
       ['readonly', 'developer', [], ['testDevices.read']],
+      ['admin', 'admin', []],
     ] as Array<[string, Role, string[], Permission[]?]>) {
       const made = master.keys.create(localOperator, {
         name,
@@ -776,6 +811,7 @@ describe('/api/v2/test-devices on master and host', function () {
         assert.deepEqual(principal.perms, [
           'testDevices.read',
           'testDevices.lease',
+          'testDevices.cloud',
         ])
       }
     })
@@ -800,6 +836,17 @@ describe('/api/v2/test-devices on master and host', function () {
           assert.equal(reply.status, 404, `${method} ${route}`)
           assert.deepEqual(await reply.json(), { error: 'Not found' })
         }
+      }
+      // Device Farm's admin routes, even for an administrator.
+      for (const [method, route] of [
+        ['GET', '/cloud/devicefarm'],
+        ['PUT', '/cloud/devicefarm'],
+        ['GET', '/cloud'],
+        ['PUT', '/cloud/devicefarm/budget'],
+      ] as const) {
+        const reply = await send(node(), method, route, bearer('admin').headers)
+        assert.equal(reply.status, 404, `${method} ${route}`)
+        assert.deepEqual(await reply.json(), { error: 'Not found' })
       }
       assert.equal(fakeEngineRequests(home()).length, before)
     })

@@ -106,13 +106,50 @@ describe('Master web API: administration, Install apps and Devices', function ()
 
   it('GET /api/v2/cloud/budget and …/accounts/:id/domains; the accounts list says which an administrator keyed', async () => {
     await matrix('/api/v2/cloud/budget', ['manager', 'admin'])
-    assert.deepEqual(
-      shape(
-        asCloudBudget,
-        (await get('/api/v2/cloud/budget', as('manager'))).json,
-      ),
-      { monthly: 200 },
+    const none = { dollars: 0, minutes: 0, sessions: 0, running: 0 }
+    const budget = shape(
+      asCloudBudget,
+      (await get('/api/v2/cloud/budget', as('manager'))).json,
     )
+    assert.deepEqual(
+      { ...budget, spent: undefined },
+      {
+        monthly: 200,
+        spent: undefined,
+        deviceFarm: { ...none, byAccount: {} },
+      },
+    )
+    assert.equal(typeof budget.spent, 'number')
+    // A Device Farm session this month: its dollars and minutes, by account.
+    const db = master.master!.database.db
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('arn:admin-budget','df','df-1','Google Pixel 8','ANDROID',?,?,2,3,0.25)",
+    ).run(Date.now() - 300_000, Date.now() - 60_000)
+    try {
+      const farm = shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('admin'))).json,
+      ).deviceFarm!
+      assert.deepEqual(farm, {
+        dollars: 0.5,
+        minutes: 2,
+        sessions: 1,
+        running: 0,
+        byAccount: {
+          df: {
+            dollars: 0.5,
+            minutes: 2,
+            sessions: 1,
+            running: 0,
+            monthlyBudget: null,
+          },
+        },
+      })
+    } finally {
+      db.prepare(
+        "DELETE FROM device_farm_sessions WHERE ref='arn:admin-budget'",
+      ).run()
+    }
     await master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: [
         {
