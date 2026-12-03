@@ -422,6 +422,8 @@ export class Master {
   /** The Apple ID the teams were read for. */
   private appleListedFor: string | undefined
   private compaction: NodeJS.Timeout | undefined
+  /** The hourly re-firewall of a provisioned OpenSearch cluster. */
+  private logShippingTimer: NodeJS.Timeout | undefined
   constructor(
     db: DatabaseSync,
     readonly identity: Identity,
@@ -901,6 +903,10 @@ export class Master {
         : { onLogConfigure: options.onLogConfigure }),
       log: (line): void => (this.options.log ?? console.log)(line),
       now: this.database.now,
+      provision: {
+        account: (id): CloudAccount | undefined => this.cloudAccounts.get(id),
+        masterId: (): string => this.masterId,
+      },
     })
     this.settings.register('logShipping', this.logShipping.area())
     this.releases = new Releases(
@@ -1369,6 +1375,14 @@ export class Master {
     this.logs.start()
     // The log store in use; an unreachable OpenSearch does not stop the master.
     void this.logShipping.start()
+    // A provisioned cluster's firewall follows the master's public address.
+    this.logShippingTimer = setInterval(
+      () => {
+        if (!this.stopped) void this.logShipping.tick()
+      },
+      60 * 60 * 1000,
+    )
+    this.logShippingTimer.unref()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
     void this.apple.check().catch(() => undefined)
@@ -1701,6 +1715,7 @@ export class Master {
     this.mesh.stop()
     this.meshCa.stop()
     await this.logs.stop()
+    clearInterval(this.logShippingTimer)
     await this.logShipping.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()

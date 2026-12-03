@@ -33,6 +33,7 @@ import {
   OpenSearchSystemSource,
   type OpenSearchStoreOptions,
 } from './openSearch/openSearchStore.js'
+import { Provisioner, type ProvisionerOptions } from './openSearch/provision.js'
 import { QueueBound } from './queueBound.js'
 import type { OutboxRow } from './types.js'
 
@@ -234,11 +235,47 @@ export interface ShippingBase {
 }
 
 /**
+ * While a cluster Mason is creating waits to come online, the connection is
+ * the one it saves then: connecting another cluster by hand is refused (an
+ * administrator deletes the cluster first), and the cluster's own save does
+ * not replace a cluster the logs are already kept in. A create is not
+ * recorded over a cluster the logs are kept in, either, also one connected
+ * by hand while the create was made.
+ */
+function refuseWhileCreating(
+  store: StoredShipping['store'],
+  url: string | undefined,
+  provisioned: StoredShipping['provisioned'],
+  stored: StoredShipping,
+  provisioner: boolean,
+): void {
+  if (
+    provisioner &&
+    provisioned?.state === 'creating' &&
+    stored.store === 'opensearch'
+  )
+    throw new Error(
+      `Disconnect first: the logs are kept in OpenSearch at ${stored.url}`,
+    )
+  const cluster = stored.provisioned
+  if (cluster?.state !== 'creating' || store !== 'opensearch') return
+  if (stored.store === 'opensearch' && url === stored.url) return
+  if (!provisioner)
+    throw new Error(
+      `${cluster.name} is being created on DigitalOcean and is connected once it is online: delete it (Delete cluster) to connect another cluster`,
+    )
+  if (stored.store === 'opensearch')
+    throw new Error(
+      `The logs are kept in OpenSearch at ${stored.url}: ${cluster.name} is not connected over it`,
+    )
+}
+
+/**
  * Rebases a validated value onto the value stored when it is written (the
  * area's `check`): a field it left out that changed meanwhile takes the new
  * value; a field it set that changed meanwhile, or any connection field
  * once it set one (its connection was tried against the old one), refuses
- * the write.
+ * the write, and so does a hand connection once a create began meanwhile.
  */
 export function rebaseShipping(
   value: SettingValue,
@@ -258,6 +295,14 @@ export function rebaseShipping(
     if (now[field] === undefined) delete value[field]
     else value[field] = now[field]
   }
+  const after = storedShipping(value)
+  refuseWhileCreating(
+    after.store,
+    after.url,
+    after.provisioned,
+    storedShipping(current),
+    given.has('provisioned'),
+  )
 }
 
 export interface ValidateOptions {
@@ -380,6 +425,7 @@ export async function validateShipping(
           }),
     }
   })
+  refuseWhileCreating(store, url, provisioned, prev, body[PROVISIONER] === true)
   if (
     store === 'opensearch' &&
     (url == null || username == null || password == null)
@@ -453,6 +499,13 @@ export interface LogShippingOptions {
   onSwitch?: (status: SwitchStatus) => void
   /** Records per copy page; 1000. */
   pageSize?: number
+  /** Create on DigitalOcean: the cloud accounts, the master's id; fakes and timings in tests. */
+  provision?: Partial<
+    Pick<
+      ProvisionerOptions,
+      'account' | 'masterId' | 'fetch' | 'pollMs' | 'waitLimitMs' | 'timers'
+    >
+  >
 }
 
 /** The switch's progress, kept in the host's meta (P7's log_meta). */
@@ -557,6 +610,8 @@ export class LogShipping {
   readonly host: LogHost
   /** The master queue's bound. */
   readonly bound: QueueBound
+  /** Create on DigitalOcean and Delete cluster. */
+  readonly provisioner: Provisioner
   /** The cluster and prefix saved last: the one in use, or one being switched to. */
   private target: Target | undefined
   /**
@@ -607,6 +662,19 @@ export class LogShipping {
     this.bound = new QueueBound({
       queue: (): { rows: number; bytes: number } => this.host.queue(),
       queueMb: (): number => this.value().queueMb,
+    })
+    this.provisioner = new Provisioner({
+      account: (): undefined => undefined,
+      masterId: (): string => 'master00',
+      ...options.provision,
+      setting: (): StoredShipping => this.value(),
+      save: async (actor, provisioned, fields): Promise<unknown> =>
+        await this.saveProvisioned(actor, provisioned, fields),
+      testEndpoints: options.testEndpoints === true,
+      ...(options.audit == null ? {} : { audit: options.audit }),
+      log: this.log,
+      now: this.now,
+      ...(options.client == null ? {} : { client: options.client }),
     })
   }
 
@@ -678,6 +746,13 @@ export class LogShipping {
     await this.enqueue(async () => {
       await this.startNow()
     })
+    // A cluster being created is waited for again; an online one re-firewalled.
+    if (!this.stopped) this.provisioner.resume()
+  }
+
+  /** The master's hourly tick: a provisioned cluster's firewall follows the master's address. */
+  async tick(): Promise<void> {
+    await this.provisioner.tick()
   }
 
   private async startNow(): Promise<void> {
@@ -720,6 +795,7 @@ export class LogShipping {
 
   async stop(): Promise<void> {
     this.stopped = true
+    await this.provisioner.stop()
     this.cancel(false)
     this.stopProbe()
     await this.chain
