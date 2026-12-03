@@ -156,12 +156,14 @@ export interface SnapshotUse {
   /**
    * Before the insert: 404 or 409 for a snapshot that cannot be used, a
    * platform the snapshot does not satisfy (422), then the resolution over
-   * the snapshot's own account and regions (409, 422 or 502). Answers the
-   * snapshot's id with it.
+   * the snapshot's own account and regions (409, 422 or 502), narrowed by
+   * `accept`, the address pool's filter, for a request with a pair.
+   * Answers the snapshot's id with it.
    */
   resolveFrom(
     key: string,
     request: MachineRequest,
+    accept?: OfferFilter,
   ): Promise<{ snapshot: string; resolved: Resolved }>
   /**
    * In create's insert transaction: the snapshot re-read (409 when it is
