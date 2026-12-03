@@ -13,13 +13,25 @@ import {
   seedAccountB,
 } from '../../test/addressRig.js'
 import type { CloudAccount } from '../cloud/accounts.js'
-import { ProviderError, type CloudProvider } from '../cloud/digitalocean.js'
+import {
+  ProviderError,
+  type CloudProvider,
+  type ReservedIp,
+} from '../cloud/digitalocean.js'
 import { MasterDatabase } from '../database.js'
 import { Forbidden, localOperator, type Actor } from '../roles.js'
 import { Settings } from '../settings.js'
 import { MachineRefusal, type MachineRequest } from '../machines/machines.js'
 import type { MachineProvider, PlatformOffer } from '../machines/providers.js'
-import { AddressPairs, AddressRefusal, releaseVia } from './pairs.js'
+import { Reaper } from '../machines/reaper.js'
+import {
+  AddressPairs,
+  AddressRefusal,
+  DNS_CHECK_MS,
+  RECONCILE_MS,
+  releaseVia,
+  type AddressReapItem,
+} from './pairs.js'
 import { addressPairsArea, storedPairs } from './settings.js'
 
 const root = (): string =>
@@ -1031,7 +1043,7 @@ describe('The address pool', function () {
       assert.equal(states()['pair-1.example.com'], 'assigned')
     })
 
-    it('leaves an IP moved off the machine’s droplet where it is and closes the claim', async () => {
+    it('leaves an IP moved off the machine’s droplet where it is, closes the claim, and the next pass marks it outside', async () => {
       await pairs.claim(lease, 'm-1', undefined)
       a.assignOutside('203.0.113.10', '999')
       a.ipCalls.length = 0
@@ -1044,6 +1056,9 @@ describe('The address pool', function () {
       assert.deepEqual(audit().slice(-1), [
         'addressPair.release pair-1.example.com m-1',
       ])
+      await pairs.reconcile()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      assert.equal(a.reservedIpList.get('203.0.113.10')!.dropletId, '999')
     })
 
     it('leaves an IP an outside move holds on the machine’s droplet where the move puts it', async () => {
@@ -1459,6 +1474,9 @@ describe('The address pool', function () {
       ])
       assert.equal(a.reservedIpList.get('203.0.113.10')!.dropletId, 'd-2')
       assert.equal(a.reservedIpList.get('203.0.113.11')!.dropletId, '999')
+      await pairs.reconcile()
+      assert.equal(pairs.claimOf('m-2')?.name, 'pair-1.example.com')
+      assert.equal(states()['pair-2.example.com'], 'outside')
     })
 
     it('releases the row even when the unassign fails', async () => {
@@ -1636,6 +1654,1123 @@ describe('The address pool', function () {
         'The address pair of test machine m-2 was not released: The master is stopping',
       ])
       assert.equal(pairs.claimOf('m-2')?.state, 'pending')
+    })
+  })
+
+  describe('reconciliation', () => {
+    const lease: Actor = { role: 'manager', label: 'key:k1' }
+    let lines: string[]
+    /** A pool whose log lines are kept: do-a's pair-1, pair-2 (nyc3) and pair-3 (sfo3). */
+    beforeEach(async () => {
+      lines = []
+      pairs = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (id): CloudProvider | undefined =>
+          id === 'do-a' ? a : undefined,
+        log: (line): number => lines.push(line),
+      })
+      await pairs.import(manager, {
+        names: [
+          'pair-1.example.com',
+          'pair-2.example.com',
+          'pair-3.example.com',
+        ],
+      })
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      insertMachine(database.db, 'm-2', 'do-a', 'd-2')
+    })
+    /** The pool's audit rows with who wrote them. */
+    const audits = (): string[] =>
+      (
+        database.db
+          .prepare(
+            "SELECT action,target,via FROM audit WHERE action LIKE 'addressPair.%' AND action<>'addressPair.import' ORDER BY id",
+          )
+          .all() as Array<{ action: string; target: string; via: string }>
+      ).map((row) => `${row.action} ${row.target} by ${row.via}`)
+    const later = async (): Promise<void> => {
+      clock += RECONCILE_MS
+      await pairs.reconcile()
+    }
+
+    it('settles and checks the other pairs when one fails, and checks the A records again the next pass', async () => {
+      const recordId = pairs
+        .pool()
+        .find((pair) => pair.name === 'pair-2.example.com')!.recordId
+      a.setRecord('example.com', recordId, '198.51.100.9')
+      const update = a.updateDnsRecord.bind(a)
+      a.updateDnsRecord = async (): Promise<never> => {
+        a.updateDnsRecord = update
+        throw new Error('the DNS write broke')
+      }
+      const third = pairs
+        .pool()
+        .find((pair) => pair.name === 'pair-3.example.com')!.recordId
+      a.setRecord('example.com', third, '198.51.100.8')
+      const records = a.dnsRecords.bind(a)
+      a.dnsRecords = async (
+        domain: string,
+        fqdn: string,
+      ): Promise<Array<{ id: string; data: string }>> => {
+        if (fqdn !== 'pair-3.example.com') return await records(domain, fqdn)
+        a.dnsRecords = records
+        throw new ProviderError('DigitalOcean: 429 slow down', 'rate')
+      }
+      a.assignOutside('203.0.113.10', '998')
+      a.assignOutside('203.0.113.11', '999')
+      const read = a.reservedIp.bind(a)
+      a.reservedIp = async (ip): Promise<ReservedIp | undefined> => {
+        if (ip === '203.0.113.10')
+          throw new ProviderError('DigitalOcean: 503 down', 'unavailable')
+        return await read(ip)
+      }
+      await later()
+      assert.deepEqual(states(), {
+        'pair-1.example.com': 'free',
+        'pair-2.example.com': 'outside',
+        'pair-3.example.com': 'free',
+      })
+      assert.deepEqual(a.records('example.com', 'pair-2.example.com'), [
+        { id: recordId, data: '198.51.100.9' },
+      ])
+      assert.deepEqual(a.records('example.com', 'pair-3.example.com'), [
+        { id: third, data: '198.51.100.8' },
+      ])
+      // Within ten minutes, as the check did not finish: a failed write and
+      // a failed read alike.
+      await later()
+      assert.deepEqual(a.records('example.com', 'pair-2.example.com'), [
+        { id: recordId, data: '203.0.113.11' },
+      ])
+      assert.deepEqual(a.records('example.com', 'pair-3.example.com'), [
+        { id: third, data: '203.0.113.12' },
+      ])
+      assert.deepEqual(lines, [
+        'Address pair pair-1.example.com could not be reconciled; it keeps its state: DigitalOcean: 503 down',
+        'The A record of address pair pair-2.example.com could not be checked: the DNS write broke',
+        'The A record of address pair pair-3.example.com could not be checked: DigitalOcean: 429 slow down',
+        'The A record of address pair pair-2.example.com held 198.51.100.9; it is put back to 203.0.113.11',
+        'The A record of address pair pair-3.example.com held 198.51.100.8; it is put back to 203.0.113.12',
+      ])
+      a.reservedIp = read
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+    })
+
+    it('leaves a pair removed while its live read is in flight alone', async () => {
+      a.assignOutside('203.0.113.10', 'd-2')
+      const read = a.reservedIp.bind(a)
+      let release!: () => void
+      const reading = new Promise<void>((resolve) => {
+        a.reservedIp = async (ip): Promise<ReservedIp | undefined> => {
+          resolve()
+          await new Promise<void>((done) => (release = done))
+          return await read(ip)
+        }
+      })
+      clock += RECONCILE_MS
+      const pass = pairs.reconcile()
+      await reading
+      pairs.remove(manager, 'pair-1.example.com')
+      release()
+      await pass
+      assert.equal(pairs.claimOf('m-2'), undefined)
+      assert.deepEqual(rows(), [])
+      assert.deepEqual(lines, [])
+    })
+
+    it('releases a claim whose IP was unassigned outside, and records an outside assign to a Mason machine', async () => {
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      a.unassignOutside('203.0.113.10')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.equal(pairs.claimOf('m-1'), undefined)
+      a.assignOutside('203.0.113.10', 'd-2')
+      await later()
+      assert.deepEqual(
+        pairs
+          .list(false)
+          .pairs.find((pair) => pair.name === 'pair-1.example.com'),
+        {
+          name: 'pair-1.example.com',
+          ip: '203.0.113.10',
+          account: 'do-a',
+          region: 'nyc3',
+          state: 'assigned',
+          machine: 'm-2',
+          assignedAt: clock,
+        },
+      )
+      assert.deepEqual(rows(), [
+        {
+          name: 'pair-1.example.com',
+          machine: 'm-1',
+          droplet: 'd-1',
+          state: 'released',
+          via: 'request',
+          release_via: 'outside',
+        },
+        {
+          name: 'pair-1.example.com',
+          machine: 'm-2',
+          droplet: 'd-2',
+          state: 'assigned',
+          via: 'reconcile',
+          release_via: null,
+        },
+      ])
+      assert.deepEqual(audits(), [
+        'addressPair.claim pair-1.example.com m-1 by key:k1',
+        'addressPair.release pair-1.example.com m-1 by master reconcile',
+        'addressPair.claim pair-1.example.com m-2 by master reconcile',
+      ])
+      assert.deepEqual(lines, [])
+    })
+
+    it('marks an IP on a foreign droplet outside, never touches it, and closes the span when it is unassigned', async () => {
+      a.assignOutside('203.0.113.10', '999')
+      await pairs.reconcile()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      await assert.rejects(
+        pairs.claim(lease, 'm-1', 'pair-1.example.com'),
+        refused(409, 'Address pair pair-1.example.com is outside'),
+      )
+      await assert.rejects(
+        pairs.release(lease, 'm-1'),
+        refused(404, 'Machine m-1 has no address pair'),
+      )
+      const source = pairs.reapSource()
+      assert.deepEqual(await source.due(clock), [])
+      clock += RECONCILE_MS
+      const due = await source.due(clock)
+      assert.deepEqual(due, [{ kind: 'reconcile' }])
+      await source.reap(due[0]!)
+      await pairs.reaped()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      assert.deepEqual(
+        a.ipCalls.filter((call) => !call.startsWith('read')),
+        [],
+      )
+      a.unassignOutside('203.0.113.10')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.deepEqual(rows(), [
+        {
+          name: 'pair-1.example.com',
+          machine: null,
+          droplet: '999',
+          state: 'released',
+          via: 'reconcile',
+          release_via: 'reconcile',
+        },
+      ])
+      assert.deepEqual(audits(), [])
+    })
+
+    it('leaves a second pool IP on a machine that holds a pair where it is, marked outside, and goes on with the others', async () => {
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      a.assignOutside('203.0.113.11', 'd-1')
+      a.assignOutside('203.0.113.12', 'd-2')
+      await later()
+      await later()
+      assert.deepEqual(states(), {
+        'pair-1.example.com': 'assigned',
+        'pair-2.example.com': 'outside',
+        'pair-3.example.com': 'assigned',
+      })
+      assert.deepEqual(
+        rows().filter(
+          (row) => (row as { name: string }).name === 'pair-2.example.com',
+        ),
+        [
+          {
+            name: 'pair-2.example.com',
+            machine: null,
+            droplet: 'd-1',
+            state: 'outside',
+            via: 'reconcile',
+            release_via: null,
+          },
+        ],
+      )
+      assert.equal(pairs.claimOf('m-2')?.name, 'pair-3.example.com')
+      assert.deepEqual(lines, [
+        'Address pair pair-2.example.com is on test machine m-1, which holds another pair; it is left there and marked outside',
+      ])
+    })
+
+    it('takes a pair marked outside on a live Mason machine up as its claim once that machine holds no other', async () => {
+      // A claim refused because the IP is on m-2, which holds no pair.
+      insertMachine(database.db, 'm-3', 'do-a', 'd-3')
+      a.assignOutside('203.0.113.10', 'd-2')
+      await assert.rejects(
+        pairs.claim(lease, 'm-3', 'pair-1.example.com'),
+        refused(
+          409,
+          'Address pair pair-1.example.com is assigned outside Mason',
+        ),
+      )
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'assigned')
+      assert.equal(pairs.claimOf('m-2')?.name, 'pair-1.example.com')
+      // A second pair on m-2 stays outside until m-2 lets the first go.
+      a.assignOutside('203.0.113.11', 'd-2')
+      await later()
+      assert.equal(states()['pair-2.example.com'], 'outside')
+      await pairs.release(lease, 'm-2')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.equal(states()['pair-2.example.com'], 'assigned')
+      assert.equal(pairs.claimOf('m-2')?.name, 'pair-2.example.com')
+    })
+
+    it('leaves a pending claim of a machine still creating to attach', async () => {
+      insertMachine(database.db, 'm-c', 'do-a', 'd-c', 'creating')
+      insertClaim(
+        database.db,
+        'pair-1.example.com',
+        '203.0.113.10',
+        'do-a',
+        'm-c',
+        'pending',
+      )
+      await pairs.reconcile()
+      assert.equal(pairs.claimOf('m-c')?.state, 'pending')
+      assert.deepEqual(a.ipCalls, [])
+    })
+
+    it('marks a deleted reserved IP invalid with a gone span, closed when it is back or when the pair is removed', async () => {
+      a.removeReservedIp('203.0.113.10')
+      await pairs.reconcile()
+      const gone = {
+        name: 'pair-1.example.com',
+        ip: '203.0.113.10',
+        account: 'do-a',
+        region: 'nyc3',
+        state: 'invalid',
+        reason: 'the reserved IP 203.0.113.10 is gone',
+      }
+      assert.deepEqual(pairs.list(false).pairs[0], gone)
+      assert.equal(pairs.usableRegions('do-a').has('nyc3'), true)
+      await later()
+      // A restarted master reads the gone span as invalid, and the next pass keeps it.
+      pairs = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (id): CloudProvider | undefined =>
+          id === 'do-a' ? a : undefined,
+      })
+      assert.deepEqual(pairs.list(false).pairs[0], gone)
+      await pairs.reconcile()
+      assert.deepEqual(pairs.list(false).pairs[0], gone)
+      assert.equal(
+        rows().filter((row) => (row as { state: string }).state === 'gone')
+          .length,
+        1,
+      )
+      a.addReservedIp('203.0.113.10', 'nyc3')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      // Back on a foreign droplet: the gone span closes before the outside one opens.
+      a.removeReservedIp('203.0.113.10')
+      await later()
+      a.addReservedIp('203.0.113.10', 'nyc3')
+      a.assignOutside('203.0.113.10', '999')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      a.removeReservedIp('203.0.113.10')
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'invalid')
+      pairs.remove(manager, 'pair-1.example.com')
+      assert.deepEqual(
+        rows().map((row) => {
+          const { state, droplet, release_via } = row as Record<string, unknown>
+          return `${String(state)} ${String(droplet)} ${String(release_via)}`
+        }),
+        [
+          'released null reconcile',
+          'released null reconcile',
+          'released 999 reconcile',
+          'released null removed',
+        ],
+      )
+    })
+
+    it('keeps the last states when an account cannot be read, and logs it once', async () => {
+      a.assignOutside('203.0.113.10', '999')
+      await pairs.reconcile()
+      a.reservedIps = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean is unavailable', 'unavailable')
+      }
+      a.unassignOutside('203.0.113.10')
+      await later()
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      assert.deepEqual(lines, [
+        'The reserved IPs of do-a could not be read; its address pairs keep their states: DigitalOcean is unavailable',
+      ])
+      delete (a as Partial<FakeCloud>).reservedIps
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.equal(lines.length, 1)
+    })
+
+    it('settles at start before ready() answers, checks the A records after, and runs on the tick at most once a minute, never beside the start pass', async () => {
+      a.assignOutside('203.0.113.10', '999')
+      const hold = a.holdIp('reservedIps')
+      pairs.start()
+      let ready = false
+      const waiting = pairs.ready().then(() => {
+        ready = true
+      })
+      await delay(10)
+      assert.equal(ready, false)
+      hold()
+      await waiting
+      assert.equal(states()['pair-1.example.com'], 'outside')
+      const source = pairs.reapSource()
+      assert.equal(source.kind, 'addressPairs')
+      assert.deepEqual(await source.due(clock + RECONCILE_MS - 1), [])
+      assert.deepEqual(await source.due(clock + RECONCILE_MS), [
+        { kind: 'reconcile' },
+      ])
+      await pairs.reaped()
+      // A start pass held past a minute: a tick starts no second pass.
+      let listings = 0
+      const list = a.reservedIps.bind(a)
+      a.reservedIps = async (): Promise<ReservedIp[]> => {
+        listings++
+        return await list()
+      }
+      const again = a.holdIp('reservedIps')
+      pairs.start()
+      clock += RECONCILE_MS
+      const due = await source.due(clock)
+      assert.deepEqual(due, [{ kind: 'reconcile' }])
+      for (const item of due) await source.reap(item)
+      again()
+      await pairs.ready()
+      await pairs.reaped()
+      assert.equal(listings, 1)
+      // ready() waits for the settling only, not for the A-record checks.
+      clock += DNS_CHECK_MS
+      let open!: () => void
+      const gate = new Promise<void>((resolve) => (open = resolve))
+      const records = a.dnsRecords.bind(a)
+      a.dnsRecords = async (
+        domain: string,
+        fqdn: string,
+      ): Promise<Array<{ id: string; data: string }>> => {
+        await gate
+        return await records(domain, fqdn)
+      }
+      pairs.start()
+      await pairs.ready()
+      open()
+      await pairs.reaped()
+      a.dnsRecords = records
+      // A pool whose start pass fails still answers.
+      const failing = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (): never => {
+          throw new Error('no provider')
+        },
+        log: (line): number => lines.push(line),
+      })
+      assert.deepEqual(await failing.reapSource().due(clock), [
+        { kind: 'reconcile' },
+      ])
+      failing.start()
+      await failing.ready()
+      await failing.reaped()
+      assert.deepEqual(lines, [
+        'The address pairs could not be reconciled at start: no provider',
+      ])
+    })
+
+    it('skips a pair whose release is still unassigning: the request closes the row', async () => {
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      const unassign = a.holdIp('unassign')
+      const releasing = pairs.release(lease, 'm-1')
+      await delay(5)
+      a.unassignOutside('203.0.113.10')
+      await later()
+      assert.equal(pairs.claimOf('m-1')?.state, 'assigned')
+      unassign()
+      await releasing
+      assert.deepEqual(
+        rows().map((row) => (row as { release_via: string }).release_via),
+        ['request'],
+      )
+      assert.deepEqual(audits(), [
+        'addressPair.claim pair-1.example.com m-1 by key:k1',
+        'addressPair.release pair-1.example.com m-1 by key:k1',
+      ])
+    })
+
+    it('marks nothing outside for an IP still on the droplet of a machine being torn down', async () => {
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      await pairs.claim(lease, 'm-2', 'pair-2.example.com')
+      for (const [id, state] of [
+        ['m-1', 'destroying'],
+        ['m-2', 'destroyed'],
+      ] as const) {
+        database.db
+          .prepare('UPDATE test_machines SET state=? WHERE id=?')
+          .run(state, id)
+        database.db
+          .prepare(
+            "UPDATE address_assignments SET state='released', release_via='destroy', released_at=? WHERE machine=?",
+          )
+          .run(clock, id)
+      }
+      a.ipCalls.length = 0
+      await later()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.equal(states()['pair-2.example.com'], 'free')
+      assert.equal(rows().length, 2)
+      assert.deepEqual(a.ipCalls, [])
+    })
+
+    it('judges a claim or release that finished after the account read by a live read', async () => {
+      // A claim: the read showed the IP unassigned.
+      let hold = a.holdIp('reservedIps')
+      let pass = later()
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      a.ipCalls.length = 0
+      hold()
+      await pass
+      assert.equal(states()['pair-1.example.com'], 'assigned')
+      assert.deepEqual(a.ipCalls, ['read 203.0.113.10'])
+      // A pass that agrees with the rows reads nothing more.
+      await later()
+      assert.deepEqual(a.ipCalls, ['read 203.0.113.10'])
+      // A release: the read showed the IP on m-1's droplet.
+      hold = a.holdIp('reservedIps')
+      pass = later()
+      await pairs.release(lease, 'm-1')
+      a.ipCalls.length = 0
+      hold()
+      await pass
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.deepEqual(a.ipCalls, ['read 203.0.113.10'])
+      assert.deepEqual(
+        rows().map((row) => (row as { via: string }).via),
+        ['request'],
+      )
+      assert.deepEqual(audits(), [
+        'addressPair.claim pair-1.example.com m-1 by key:k1',
+        'addressPair.release pair-1.example.com m-1 by key:k1',
+      ])
+    })
+
+    it('settles a claim the master stopped in the middle of, from where DigitalOcean has the IP', async () => {
+      const orphan = (machine: string, name: string, ip: string): void =>
+        insertClaim(database.db, name, ip, 'do-a', machine, 'pending')
+      // At start: the IP made it to the droplet.
+      orphan('m-1', 'pair-1.example.com', '203.0.113.10')
+      a.assignOutside('203.0.113.10', 'd-1')
+      // At start: it did not.
+      orphan('m-2', 'pair-2.example.com', '203.0.113.11')
+      pairs.start()
+      await pairs.ready()
+      assert.equal(states()['pair-1.example.com'], 'assigned')
+      assert.equal(states()['pair-2.example.com'], 'free')
+      assert.deepEqual(
+        rows().map((row) => {
+          const { machine, state, release_via } = row as Record<string, unknown>
+          return `${String(machine)} ${String(state)} ${String(release_via)}`
+        }),
+        ['m-1 assigned null', 'm-2 released failed'],
+      )
+      assert.deepEqual(audits(), [
+        'addressPair.claim pair-1.example.com m-1 by master reconcile',
+      ])
+      assert.deepEqual(lines, [
+        'The claim of pair-2.example.com for test machine m-2 never finished; it is closed',
+      ])
+      await pairs.reaped()
+      // On the tick, for an init-failed machine.
+      insertMachine(database.db, 'm-f', 'do-a', 'd-f', 'init-failed')
+      orphan('m-f', 'pair-2.example.com', '203.0.113.11')
+      const source = pairs.reapSource()
+      clock += RECONCILE_MS
+      const due = await source.due(clock)
+      assert.deepEqual(due, [{ kind: 'reconcile' }])
+      await source.reap(due[0]!)
+      await pairs.reaped()
+      assert.equal(pairs.claimOf('m-f'), undefined)
+      assert.equal(audits().length, 1)
+    })
+
+    it('skips a pending claim whose lock is held: the claim closes it', async () => {
+      const assign = a.holdIp('assign')
+      const claiming = pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      await delay(5)
+      assert.equal(pairs.claimOf('m-1')?.state, 'pending')
+      await later()
+      assert.equal(pairs.claimOf('m-1')?.state, 'pending')
+      assign()
+      await claiming
+      assert.deepEqual(
+        rows().map((row) => (row as { state: string }).state),
+        ['assigned'],
+      )
+    })
+  })
+
+  describe('the DNS fix', () => {
+    let lines: string[]
+    beforeEach(async () => {
+      lines = []
+      pairs = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (id): CloudProvider | undefined =>
+          id === 'do-a' ? a : undefined,
+        log: (line): number => lines.push(line),
+      })
+      await pairs.import(manager, {
+        names: ['pair-1.example.com', 'pair-2.example.com'],
+      })
+      a.dnsCalls.length = 0
+    })
+    const record = (): string => pairs.pool()[0]!.recordId
+    const writes = (): string[] => a.dnsCalls.filter((call) => call !== 'list')
+    const dnsAudits = (): string[] =>
+      (
+        database.db
+          .prepare(
+            "SELECT target,via FROM audit WHERE action='addressPair.dnsFix' ORDER BY id",
+          )
+          .all() as Array<{ target: string; via: string }>
+      ).map((row) => `${row.target} by ${row.via}`)
+
+    it('puts a changed record back, audited, without marking an edit', async () => {
+      const id = record()
+      a.setRecord('example.com', id, '198.51.100.9')
+      const before = edits
+      await pairs.reconcile()
+      assert.deepEqual(writes(), [`update ${id} 203.0.113.10`])
+      assert.deepEqual(a.records('example.com', 'pair-1.example.com'), [
+        { id, data: '203.0.113.10' },
+      ])
+      assert.deepEqual(dnsAudits(), ['pair-1.example.com by master reconcile'])
+      assert.equal(edits, before)
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.deepEqual(lines, [
+        'The A record of address pair pair-1.example.com held 198.51.100.9; it is put back to 203.0.113.10',
+      ])
+    })
+
+    it('makes a deleted record again with the pair’s label, and stores its id', async () => {
+      const id = record()
+      a.removeRecord('example.com', id)
+      const before = edits
+      await pairs.reconcile()
+      assert.deepEqual(writes(), ['create pair-1 203.0.113.10'])
+      const [made] = a.records('example.com', 'pair-1.example.com')
+      assert.equal(made?.data, '203.0.113.10')
+      assert.notEqual(made?.id, id)
+      assert.equal(record(), made?.id)
+      assert.equal(edits, before + 1)
+      assert.deepEqual(dnsAudits(), ['pair-1.example.com by master reconcile'])
+    })
+
+    it('marks two records, a refused update and a gone zone invalid, and valid again once the record is right', async () => {
+      const id = record()
+      const extra = a.addRecord('example.com', 'pair-1', '203.0.113.10')
+      await pairs.reconcile()
+      assert.deepEqual(
+        pairs.list(false).pairs[0]?.reason,
+        'pair-1.example.com has 2 A records',
+      )
+      assert.deepEqual(writes(), [])
+      a.removeRecord('example.com', extra)
+      a.setRecord('example.com', id, '198.51.100.9')
+      a.failDns = 'auth'
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      assert.deepEqual(pairs.list(false).pairs[0], {
+        name: 'pair-1.example.com',
+        ip: '203.0.113.10',
+        account: 'do-a',
+        region: 'nyc3',
+        state: 'invalid',
+        reason:
+          'pair-1.example.com could not be put back: DigitalOcean refused the DNS write (auth)',
+      })
+      assert.equal(pairs.usableRegions('do-a').has('nyc3'), true)
+      a.removeRecord('example.com', id)
+      a.failDns = 'missing'
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      assert.equal(
+        pairs.list(false).pairs[0]?.reason,
+        'pair-1.example.com could not be put back: DigitalOcean refused the DNS write (missing)',
+      )
+      assert.deepEqual(writes(), [])
+      assert.deepEqual(dnsAudits(), [])
+      // A finding about the record is not one about the IP: a pass that finds the IP unassigned keeps it.
+      clock += RECONCILE_MS
+      await pairs.reconcile()
+      assert.equal(states()['pair-1.example.com'], 'invalid')
+      a.failDns = undefined
+      a.addRecord('example.com', 'pair-1', '203.0.113.10')
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      assert.equal(states()['pair-1.example.com'], 'free')
+      assert.deepEqual(writes(), [])
+    })
+
+    it('marks a pair whose records cannot be read for want of access invalid, and leaves any other read failure for the next pass', async () => {
+      const read = a.dnsRecords.bind(a)
+      a.dnsRecords = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean refused the token', 'auth')
+      }
+      await pairs.reconcile()
+      assert.equal(
+        pairs.list(false).pairs[0]?.reason,
+        'pair-1.example.com could not be put back: DigitalOcean refused the token',
+      )
+      pairs.remove(manager, 'pair-1.example.com')
+      a.dnsRecords = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean is unavailable', 'unavailable')
+      }
+      clock += DNS_CHECK_MS
+      lines.length = 0
+      await pairs.reconcile()
+      // The last finding stands until a read works, logged once.
+      assert.equal(states()['pair-2.example.com'], 'invalid')
+      clock += RECONCILE_MS
+      await pairs.reconcile()
+      assert.deepEqual(lines, [
+        'The A record of address pair pair-2.example.com could not be checked: DigitalOcean is unavailable',
+      ])
+      a.dnsRecords = read
+      clock += RECONCILE_MS
+      await pairs.reconcile()
+      assert.equal(states()['pair-2.example.com'], 'free')
+    })
+
+    it('writes no A record for a pair whose reserved IP is gone, deleted with its record or not', async () => {
+      const [first, second] = pairs.pool()
+      a.removeReservedIp('203.0.113.10')
+      a.removeRecord('example.com', first!.recordId)
+      a.removeReservedIp('203.0.113.11')
+      a.setRecord('example.com', second!.recordId, '198.51.100.9')
+      await pairs.reconcile()
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      assert.deepEqual(writes(), [])
+      assert.deepEqual(dnsAudits(), [])
+      assert.deepEqual(a.records('example.com', 'pair-1.example.com'), [])
+      assert.deepEqual(
+        a.records('example.com', 'pair-2.example.com').map((r) => r.data),
+        ['198.51.100.9'],
+      )
+      assert.deepEqual(
+        pairs.list(false).pairs.map((pair) => pair.reason),
+        [
+          'the reserved IP 203.0.113.10 is gone',
+          'the reserved IP 203.0.113.11 is gone',
+        ],
+      )
+    })
+
+    it('writes no A record for a pair whose reserved IP is gone on a pass whose account read failed', async () => {
+      const [first, second] = pairs.pool()
+      await pairs.reconcile()
+      a.removeReservedIp('203.0.113.10')
+      a.removeRecord('example.com', first!.recordId)
+      a.setRecord('example.com', second!.recordId, '198.51.100.9')
+      a.reservedIps = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean: 503 down', 'unavailable')
+      }
+      a.ipCalls.length = 0
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      // Only the write is read for live: the IP still owned is put back.
+      assert.deepEqual(writes(), [`update ${second!.recordId} 203.0.113.11`])
+      assert.deepEqual(dnsAudits(), ['pair-2.example.com by master reconcile'])
+      assert.deepEqual(a.ipCalls, ['read 203.0.113.10', 'read 203.0.113.11'])
+      assert.deepEqual(a.records('example.com', 'pair-1.example.com'), [])
+    })
+
+    it('reads the records at start and then at most every ten minutes, and nothing else writes DNS', async () => {
+      const lists = (): number =>
+        a.dnsCalls.filter((call) => call === 'list').length
+      await pairs.reconcile()
+      assert.equal(lists(), 2)
+      clock += RECONCILE_MS
+      await pairs.reconcile()
+      assert.equal(lists(), 2)
+      clock += DNS_CHECK_MS - RECONCILE_MS
+      await pairs.reconcile()
+      assert.equal(lists(), 4)
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      const lease: Actor = { role: 'manager', label: 'key:k1' }
+      await pairs.claim(lease, 'm-1', undefined)
+      await pairs.release(lease, 'm-1')
+      pairs.remove(manager, 'pair-2.example.com')
+      assert.deepEqual(writes(), [])
+    })
+  })
+
+  describe('the reaper’s item', () => {
+    const lease: Actor = { role: 'manager', label: 'key:k1' }
+    beforeEach(async () => {
+      await pairs.import(manager, {
+        names: ['pair-1.example.com', 'pair-2.example.com'],
+      })
+    })
+
+    it('releases a claim whose machine is destroyed or gone with missed, unassigning only an IP still on its droplet', async () => {
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      insertMachine(database.db, 'm-2', 'do-a', 'd-2')
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      await pairs.claim(lease, 'm-2', 'pair-2.example.com')
+      database.db
+        .prepare("UPDATE test_machines SET state='destroyed' WHERE id='m-1'")
+        .run()
+      database.db.prepare("DELETE FROM test_machines WHERE id='m-2'").run()
+      a.unassignOutside('203.0.113.11')
+      await pairs.reconcile()
+      a.ipCalls.length = 0
+      const source = pairs.reapSource()
+      const due = await source.due(clock)
+      assert.deepEqual(due, [
+        { kind: 'missed', id: 1 },
+        { kind: 'missed', id: 2 },
+      ] satisfies AddressReapItem[])
+      for (const item of due) await source.reap(item)
+      await pairs.reaped()
+      assert.deepEqual(a.ipCalls, [
+        'read 203.0.113.10',
+        'unassign 203.0.113.10',
+        'read 203.0.113.11',
+      ])
+      assert.deepEqual(
+        rows().map((row) => (row as { release_via: string }).release_via),
+        ['missed', 'missed'],
+      )
+      assert.deepEqual(audit().slice(-2), [
+        'addressPair.release pair-1.example.com m-1',
+        'addressPair.release pair-2.example.com m-2',
+      ])
+      assert.deepEqual(await source.due(clock), [])
+      // An item already closed is nothing to do.
+      await source.reap({ kind: 'missed', id: 1 })
+      await source.reap({ kind: 'missed', id: 99 })
+      await pairs.reaped()
+      assert.equal(audit().length, 6)
+    })
+
+    it('closes a missed claim even when the unassign fails or the account has no provider', async () => {
+      const lines: string[] = []
+      let provider: CloudProvider | undefined = a
+      pairs = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (): CloudProvider | undefined => provider,
+        log: (line): number => lines.push(line),
+      })
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      insertMachine(database.db, 'm-2', 'do-a', 'd-2')
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      await pairs.claim(lease, 'm-2', 'pair-2.example.com')
+      database.db.prepare("UPDATE test_machines SET state='destroyed'").run()
+      a.unassignReservedIp = async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean unassign failed', 'other')
+      }
+      const source = pairs.reapSource()
+      await source.reap({ kind: 'missed', id: 1 })
+      await pairs.reaped()
+      provider = undefined
+      await source.reap({ kind: 'missed', id: 2 })
+      await pairs.reaped()
+      assert.deepEqual(
+        rows().map((row) => (row as { release_via: string }).release_via),
+        ['missed', 'missed'],
+      )
+      assert.deepEqual(lines, [
+        'Address pair pair-1.example.com could not be unassigned from test machine m-1; DigitalOcean drops it with the droplet: DigitalOcean unassign failed',
+        'Address pair pair-2.example.com could not be unassigned from test machine m-2; DigitalOcean drops it with the droplet: Account do-a cannot assign reserved IPs',
+      ])
+      assert.deepEqual(states(), {
+        'pair-1.example.com': 'free',
+        'pair-2.example.com': 'free',
+      })
+      assert.deepEqual(
+        (await source.due(clock)).filter((item) => item.kind === 'missed'),
+        [],
+      )
+    })
+
+    it('never stops the test machines’ sources when it throws', async () => {
+      const ran: string[] = []
+      const lines: string[] = []
+      const reaper = new Reaper({
+        now: (): number => clock,
+        log: (line): number => lines.push(line),
+      })
+      reaper.register({
+        kind: 'testMachines ttl',
+        due: () => ['ttl'],
+        reap: async (item: string): Promise<void> => {
+          ran.push(item)
+        },
+      })
+      pairs = new AddressPairs({
+        database,
+        settings,
+        accounts: (): CloudAccount[] => accounts,
+        providerOf: (): never => {
+          throw new Error('no provider')
+        },
+        log: (line): number => lines.push(line),
+      })
+      reaper.register(pairs.reapSource())
+      reaper.register({
+        kind: 'testMachines teardown',
+        due: () => ['teardown'],
+        reap: async (item: string): Promise<void> => {
+          ran.push(item)
+        },
+      })
+      await reaper.tick()
+      await pairs.reaped()
+      clock += RECONCILE_MS
+      await reaper.tick()
+      await pairs.reaped()
+      assert.deepEqual(ran, ['ttl', 'teardown', 'ttl', 'teardown'])
+      assert.deepEqual(lines, [
+        'The address pairs could not be reconciled: no provider',
+        'The address pairs could not be reconciled: no provider',
+      ])
+    })
+
+    it('runs its items apart from the reaper’s tick, each one at a time', async () => {
+      const ran: string[] = []
+      const reaper = new Reaper({ now: (): number => clock })
+      reaper.register(pairs.reapSource())
+      reaper.register({
+        kind: 'testMachines ttl',
+        due: () => ['ttl'],
+        reap: async (item: string): Promise<void> => {
+          ran.push(item)
+        },
+      })
+      let listings = 0
+      const list = a.reservedIps.bind(a)
+      a.reservedIps = async (): Promise<ReservedIp[]> => {
+        listings++
+        return await list()
+      }
+      // A pass held on its listing does not hold the tick up, and a tick
+      // while it runs starts no second one.
+      const release = a.holdIp('reservedIps')
+      await reaper.tick()
+      assert.deepEqual(ran, ['ttl'])
+      clock += RECONCILE_MS
+      await reaper.tick()
+      assert.deepEqual(ran, ['ttl', 'ttl'])
+      release()
+      await pairs.reaped()
+      assert.equal(listings, 1)
+      clock += RECONCILE_MS
+      await reaper.tick()
+      await pairs.reaped()
+      assert.equal(listings, 2)
+      // A missed claim's unassign held open does not hold the tick up either.
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      await pairs.claim(lease, 'm-1', 'pair-1.example.com')
+      database.db
+        .prepare("UPDATE test_machines SET state='destroyed' WHERE id='m-1'")
+        .run()
+      const unassign = a.holdIp('unassign')
+      await reaper.tick()
+      assert.equal(pairs.claimOf('m-1')?.state, 'assigned')
+      unassign()
+      await pairs.reaped()
+      assert.equal(pairs.claimOf('m-1'), undefined)
+      await pairs.stop()
+      // A stopped pool starts nothing.
+      clock += RECONCILE_MS
+      await reaper.tick()
+      await pairs.reaped()
+      assert.equal(listings, 2)
+    })
+  })
+
+  describe('spend', () => {
+    const october = Date.UTC(2026, 9, 1)
+    const day = 24 * 3_600_000
+    const lease: Actor = { role: 'manager', label: 'key:k1' }
+    beforeEach(async () => {
+      clock = october
+      await pairs.import(manager, { names: ['pair-1.example.com'] })
+      clock = october + 14 * day
+      await pairs.import(manager, { names: ['pair-2.example.com'] })
+      clock = Date.UTC(2026, 10, 8)
+    })
+    /** A closed or open row, as reconciliation or a claim writes it. */
+    const span = (
+      name: string,
+      ip: string,
+      kind: 'assigned' | 'outside' | 'gone',
+      from: number,
+      to: number | null,
+    ): void => {
+      database.db
+        .prepare(
+          'INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at,assigned_at,released_at,release_via) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        )
+        .run(
+          name,
+          ip,
+          'do-a',
+          kind === 'assigned' ? 'm-1' : null,
+          kind === 'gone' ? null : 'd-1',
+          to == null ? kind : 'released',
+          'x',
+          'reconcile',
+          kind === 'assigned' ? from - 3_600_000 : from,
+          kind === 'assigned' ? from : null,
+          to,
+          to == null ? null : 'reconcile',
+        )
+    }
+
+    it('prices each pair’s unassigned hours from when it joined, up to $5 a month, and leaves out assigned, outside and gone hours', () => {
+      const p1 = ['pair-1.example.com', '203.0.113.10'] as const
+      span(...p1, 'assigned', october + day, october + 3 * day)
+      span(...p1, 'outside', october + 4 * day, october + 5 * day)
+      span(...p1, 'gone', october + 10 * day, october + 12 * day)
+      // A pending row that never got the IP is unassigned time.
+      insertClaim(database.db, ...p1, 'do-a', 'm-9', 'pending', october)
+      database.db
+        .prepare(
+          "UPDATE address_assignments SET state='released', released_at=? WHERE machine='m-9'",
+        )
+        .run(october + day)
+      const answer = pairs.spend('2026-10')
+      assert.deepEqual(answer, {
+        month: '2026-10',
+        pairs: [
+          {
+            name: 'pair-1.example.com',
+            ip: '203.0.113.10',
+            account: 'do-a',
+            unassignedHours: 744 - 48 - 24 - 48,
+            assignedHours: 48,
+            outsideHours: 24,
+            goneHours: 48,
+            dollars: Math.round(((5 * 624) / 672) * 1e6) / 1e6,
+          },
+          {
+            name: 'pair-2.example.com',
+            ip: '203.0.113.11',
+            account: 'do-a',
+            unassignedHours: 17 * 24,
+            assignedHours: 0,
+            outsideHours: 0,
+            goneHours: 0,
+            dollars: Math.round(((5 * 408) / 672) * 1e6) / 1e6,
+          },
+        ],
+        total: Math.round(((5 * (624 + 408)) / 672) * 1e6) / 1e6,
+      })
+      assert.deepEqual(pairs.spendRows(october, october + 31 * day)[1], {
+        kind: 'addressPairs',
+        owner: 'address pool',
+        item: 'pair-2.example.com',
+        hours: 408,
+        dollars: (5 * 408) / 672,
+      })
+      // A whole month never assigned costs the cap; a month before the pool, nothing.
+      assert.equal(pairs.spend('2026-09').pairs.length, 0)
+      clock = Date.UTC(2027, 0, 1)
+      assert.deepEqual(
+        pairs.spend('2026-11').pairs.map((pair) => pair.dollars),
+        [5, 5],
+      )
+      assert.throws(() => pairs.spend('2026-13'), /month is YYYY-MM/)
+      assert.throws(() => pairs.spend('Oct'), /month is YYYY-MM/)
+    })
+
+    it('stops pricing a pair found gone at that pass, and counts a part month as hours of 672', async () => {
+      a.removeReservedIp('203.0.113.10')
+      clock = Date.UTC(2026, 10, 4)
+      await pairs.reconcile()
+      clock = Date.UTC(2026, 10, 8)
+      assert.deepEqual(
+        pairs
+          .spend(undefined)
+          .pairs.map((pair) => [
+            pair.unassignedHours,
+            pair.goneHours,
+            pair.dollars,
+          ]),
+        [
+          [72, 96, Math.round(((5 * 72) / 672) * 1e6) / 1e6],
+          [168, 0, 1.25],
+        ],
+      )
+      assert.equal(pairs.spend(undefined).month, '2026-11')
+      assert.equal(
+        pairs.monthDollars(),
+        Math.round(((5 * (72 + 168)) / 672) * 1e6) / 1e6,
+      )
+      // Assigned hours are free.
+      a.addReservedIp('203.0.113.10', 'nyc3')
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1')
+      clock += 1000
+      await pairs.reconcile()
+      await pairs.claim(lease, 'm-1', 'pair-2.example.com')
+      const claimed = pairs.spend(undefined).pairs[1]!
+      clock += day
+      const day2 = pairs.spend(undefined).pairs[1]!
+      assert.equal(day2.assignedHours, 24)
+      assert.equal(day2.unassignedHours, claimed.unassignedHours)
+      assert.equal(day2.dollars, claimed.dollars)
+    })
+
+    it('counts a pair removed and imported again only from the new import, each earlier row clipped, never below zero', async () => {
+      const p1 = ['pair-1.example.com', '203.0.113.10'] as const
+      span(...p1, 'assigned', october + day, october + 20 * day)
+      span(...p1, 'outside', october + 2 * day, october + 3 * day)
+      clock = october + 20 * day
+      pairs.remove(manager, 'pair-1.example.com')
+      clock = october + 16 * day
+      // Imported again on day 16 (the clock set back so the earlier claim spans it).
+      await pairs.import(manager, { names: ['pair-1.example.com'] })
+      const p2 = ['pair-2.example.com', '203.0.113.11'] as const
+      span(...p2, 'assigned', october, october + 31 * day)
+      span(...p2, 'gone', october, october + 31 * day)
+      clock = Date.UTC(2026, 10, 8)
+      const [one, two] = pairs.spend('2026-10').pairs
+      assert.deepEqual(
+        [one?.unassignedHours, one?.assignedHours, one?.outsideHours],
+        [15 * 24 - 4 * 24, 4 * 24, 0],
+      )
+      assert.deepEqual(
+        [
+          two?.unassignedHours,
+          two?.assignedHours,
+          two?.goneHours,
+          two?.dollars,
+        ],
+        [0, 17 * 24, 17 * 24, 0],
+      )
     })
   })
 })
