@@ -271,6 +271,16 @@ describe('Create on DigitalOcean’s routes, through the master’s whole app', 
       provider: 'digitalocean',
       key: 'route-do-token-0123456789',
     })
+    // A manager's account: its key may be the manager's own.
+    await master.cloudAccounts.add(
+      { role: 'manager', label: 'test manager' },
+      {
+        id: 'do-manager',
+        name: 'do-manager',
+        provider: 'digitalocean',
+        key: 'route-do-token-managers-own',
+      },
+    )
     await master.settings.set(localOperator, 'logShipping', {
       endpoints: { digitalocean: api.api, publicAddressUrl: `${api.url}/ip` },
     })
@@ -304,6 +314,27 @@ describe('Create on DigitalOcean’s routes, through the master’s whole app', 
       admin,
     )
     assert.equal(unknown.status, 400, unknown.text)
+    const requests = api.requests.length
+    for (const [method, route, body] of [
+      ['GET', `${OPENSEARCH_OPTIONS_PATH}?account=do-manager`, undefined],
+      [
+        'POST',
+        OPENSEARCH_PROVISION_PATH,
+        { account: 'do-manager', region: 'nyc3', size: FAKE_SIZES[0] },
+      ],
+    ] as const) {
+      const unvouched = await call(method, route, body, admin)
+      assert.equal(
+        unvouched.status,
+        409,
+        `${method} ${route} ${unvouched.text}`,
+      )
+      assert.match(
+        unvouched.text,
+        /An administrator must re-enter the key of account do-manager/,
+      )
+    }
+    assert.equal(api.requests.length, requests)
     for (const [method, route, body] of [
       ['GET', `${OPENSEARCH_OPTIONS_PATH}?account=do`, undefined],
       [

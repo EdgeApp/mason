@@ -71,7 +71,9 @@ export interface ProvisionerOptions {
     fields?: Record<string, unknown>,
   ) => Promise<unknown>
   /** A stored cloud account. */
-  account: (id: string) => Pick<CloudAccount, 'provider' | 'key'> | undefined
+  account: (
+    id: string,
+  ) => Pick<CloudAccount, 'provider' | 'key' | 'adminKeyed'> | undefined
   /** The master's id; the cluster is `mason-logs-<its first 8>`. */
   masterId: () => string
   /** `endpoints` are used only on a master started with `--test-endpoints`. */
@@ -104,6 +106,17 @@ const isTransient = (error: unknown): boolean =>
     (error.kind === 'unreachable' ||
       error.kind === 'busy' ||
       error.kind === 'unavailable'))
+
+/**
+ * An account whose key no administrator entered: whoever holds the account
+ * holds the cluster and every record in it, so Mason makes and uses none
+ * there (as `AccountNotVouched` refuses a cloud host).
+ */
+const notVouched = (account: string): ProvisionRefused =>
+  new ProvisionRefused(
+    `An administrator must re-enter the key of account ${account} before the logs cluster is made or used in it`,
+    409,
+  )
 
 const major = (version: string): number => Number.parseInt(version, 10)
 
@@ -159,8 +172,10 @@ export class Provisioner {
     allow(actor, 'signIn.change')
   }
 
-  /** The DigitalOcean API for a stored DigitalOcean account. */
-  private digitalOcean(accountId: string): DigitalOcean {
+  /** A stored DigitalOcean account whose key an administrator entered. */
+  private vouched(
+    accountId: string,
+  ): Pick<CloudAccount, 'provider' | 'key' | 'adminKeyed'> {
     const account = this.config.account(accountId)
     if (account == null)
       throw new ProvisionRefused(`No cloud account ${accountId}`, 400)
@@ -169,13 +184,24 @@ export class Provisioner {
         `${accountId} is not a DigitalOcean account`,
         400,
       )
+    if (account.adminKeyed !== true) throw notVouched(accountId)
+    return account
+  }
+
+  /** The DigitalOcean API for a token. */
+  private api(token: string): DigitalOcean {
     const endpoint = this.config.testEndpoints
       ? this.config.setting().endpoints?.digitalocean
       : undefined
     return (
       this.config.provider ??
       ((key, api): DigitalOcean => new DigitalOcean(key, api))
-    )(account.key, endpoint ?? DIGITALOCEAN_API)
+    )(token, endpoint ?? DIGITALOCEAN_API)
+  }
+
+  /** The DigitalOcean API for a stored DigitalOcean account an administrator keyed. */
+  private digitalOcean(accountId: string): DigitalOcean {
+    return this.api(this.vouched(accountId).key)
   }
 
   /** `GET …/opensearch/options`: regions, versions 2 and later, the one-node sizes. */
@@ -221,7 +247,8 @@ export class Provisioner {
           'Disconnect first: the logs are kept in OpenSearch',
           409,
         )
-      const api = this.digitalOcean(account)
+      const vouched = this.vouched(account).key
+      const api = this.api(vouched)
       const name = `mason-logs-${this.config.masterId().slice(0, 8)}`
       const createdAt = this.now()
       let version = given
@@ -253,6 +280,15 @@ export class Provisioner {
           version,
           state: 'creating',
         }
+        // The account is checked again: its key may have been replaced
+        // while the cluster was made, and the record would then point the
+        // wait, the firewall and Delete at whoever holds the new key.
+        const current = this.config.account(account)
+        if (current?.adminKeyed !== true || current.key !== vouched) {
+          const refusal = notVouched(account)
+          await this.unrecorded(api, provisioned, refusal)
+          throw refusal
+        }
         try {
           await this.config.save(actor, provisioned)
         } catch (error) {
@@ -282,14 +318,14 @@ export class Provisioner {
     })
   }
 
-  /** Deletes a cluster just created whose record could not be saved. */
+  /** Deletes a cluster just created that is not recorded. */
   private async unrecorded(
     api: DigitalOcean,
     cluster: ProvisionedCluster,
     error: Error,
   ): Promise<void> {
     this.log(
-      `Saving the new cluster ${cluster.name} failed (${error.message}): deleting it`,
+      `The new cluster ${cluster.name} was not recorded (${error.message}): deleting it`,
     )
     try {
       await api.deleteDatabase(cluster.databaseId)
@@ -528,11 +564,13 @@ export class Provisioner {
           "Disconnect first: the cluster's records are deleted with it",
           409,
         )
+      // The account first: refused, the wait under way goes on.
+      const api =
+        cluster.databaseId === ''
+          ? undefined
+          : this.digitalOcean(cluster.account)
       this.endWait()
-      if (cluster.databaseId !== '')
-        await this.digitalOcean(cluster.account).deleteDatabase(
-          cluster.databaseId,
-        )
+      if (api != null) await api.deleteDatabase(cluster.databaseId)
       await this.config.save(
         actor,
         null,

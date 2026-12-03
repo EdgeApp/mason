@@ -76,11 +76,24 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
   let touched: number
   const made: LogShipping[] = []
 
-  type Account = { provider: 'digitalocean' | 'nomac'; key: string }
+  type Account = {
+    provider: 'digitalocean' | 'nomac'
+    key: string
+    adminKeyed?: true
+  }
+  const vouched: Account = {
+    provider: 'digitalocean',
+    key: 'do-token-secret',
+    adminKeyed: true,
+  }
   const accounts: Record<string, Account> = {
-    do: { provider: 'digitalocean', key: 'do-token-secret' },
+    do: vouched,
+    // Added by a manager: the key may be the manager's own.
+    'do-manager': { provider: 'digitalocean', key: 'managers-own-token' },
     mac: { provider: 'nomac', key: 'nomac-key' },
   }
+  const NOT_VOUCHED =
+    /^An administrator must re-enter the key of account do-manager before the logs cluster is made or used in it$/
 
   /** A LogShipping over the test's settings, started, as a master's. */
   const open = async (
@@ -179,6 +192,7 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
     await endpoints()
   })
   afterEach(async () => {
+    accounts.do = vouched
     for (const entry of made.splice(0)) await entry.stop()
     await api.close()
   })
@@ -199,6 +213,13 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
       shipping.provisioner.options(admin, 'nobody'),
       refused(400, /No cloud account nobody/),
     )
+    // A key no administrator entered is never used.
+    const before = api.requests.length
+    await assert.rejects(
+      shipping.provisioner.options(admin, 'do-manager'),
+      refused(409, NOT_VOUCHED),
+    )
+    assert.equal(api.requests.length, before)
     await assert.rejects(
       shipping.provisioner.options(admin, undefined),
       refused(400, /account is required/),
@@ -373,6 +394,15 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
         shipping.provisioner.start(admin, body),
         refused(400, message),
       )
+    // An account whose key no administrator entered: no cluster is made in it.
+    await assert.rejects(
+      shipping.provisioner.start(admin, {
+        account: 'do-manager',
+        region: 'nyc3',
+        size: FAKE_SIZES[0],
+      }),
+      refused(409, NOT_VOUCHED),
+    )
     assert.equal(api.requests.length, before)
     // After a failure: allowed, with the version given.
     const created = await shipping.provisioner.start(admin, {
@@ -559,6 +589,79 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
     assert.equal(value().store, 'opensearch')
     assert.equal(value().url, new URL(cluster.url).origin)
     assert.equal(timers.pending.size, 0)
+  })
+
+  it('a key replaced while the cluster is made: the cluster is deleted again and not recorded; replaced while waiting: the wait fails and Delete is refused', async () => {
+    const createDatabase = Object.getOwnPropertyDescriptor(
+      DigitalOcean.prototype,
+      'createDatabase',
+    )!
+    DigitalOcean.prototype.createDatabase = async function (
+      this: DigitalOcean,
+      ...args: Parameters<DigitalOcean['createDatabase']>
+    ): ReturnType<DigitalOcean['createDatabase']> {
+      const database = await (
+        createDatabase.value as DigitalOcean['createDatabase']
+      ).apply(this, args)
+      // A manager replaces the key meanwhile.
+      accounts.do = { provider: 'digitalocean', key: 'managers-own-token' }
+      return database
+    }
+    try {
+      await assert.rejects(
+        create(),
+        refused(409, /must re-enter the key of account do before/),
+      )
+    } finally {
+      Object.defineProperty(
+        DigitalOcean.prototype,
+        'createDatabase',
+        createDatabase,
+      )
+    }
+    const deleted = api.requests.filter(
+      (request) => request.method === 'DELETE',
+    )
+    assert.equal(deleted.length, 1)
+    // Deleted with the key it was made with.
+    assert.equal(deleted[0]!.authorization, 'Bearer do-token-secret')
+    assert.equal(api.databases.size, 0)
+    assert.equal(value().provisioned, undefined)
+    assert.equal(timers.pending.size, 0)
+    assert(
+      logs.some((line) =>
+        /^The new cluster mason-logs-abcdef12 was not recorded \(An administrator must re-enter .*\): deleting it$/.test(
+          line,
+        ),
+      ),
+      logs.join('\n'),
+    )
+    // The same key re-entered by an administrator, then replaced while waiting.
+    accounts.do = vouched
+    const created = await create()
+    accounts.do = { provider: 'digitalocean', key: 'managers-own-token' }
+    const reads = api.requests.length
+    // Delete is refused, and the wait goes on.
+    await assert.rejects(
+      shipping.provisioner.delete(admin, { confirm: NAME }),
+      refused(409, /must re-enter the key of account do before/),
+    )
+    assert.equal(timers.pending.size, 1)
+    assert.equal(provisioned().state, 'creating')
+    clock += 60_000
+    await poll()
+    assert.equal(api.requests.length, reads)
+    assert.equal(provisioned().state, 'failed')
+    assert.match(
+      provisioned().error!,
+      /^An administrator must re-enter the key of account do before/,
+    )
+    assert.equal(provisioned().databaseId, created.databaseId)
+    // Re-entered: Delete removes it.
+    accounts.do = vouched
+    await shipping.provisioner.delete(admin, { confirm: NAME })
+    assert(requests().includes(`DELETE /v2/databases/${created.databaseId}`))
+    assert.equal(value().provisioned, undefined)
   })
 
   it('a restart while creating resumes the wait at once', async () => {
