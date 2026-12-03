@@ -25,12 +25,16 @@ import { Agent, fetch } from 'undici'
 import { asNodeInfo, type NodeInfo } from '../shared/api/node.js'
 import { cluster } from '../test/cluster.js'
 import {
+  addFakeAuditRecords,
+  setFakeAuditSpool,
   FAKE_ENGINE_VERSION,
   fakeAdminRequests,
+  fakeAuditAcks,
   fakeEngineBinary,
   fakeEngineStarts,
   scriptEngineEvents,
   type FakeAdminRequest,
+  setFakeAuditMode,
 } from '../test/fakeEngine.js'
 import { parseRoleCommand } from './args.js'
 import { controlSocketPath } from './control.js'
@@ -752,6 +756,50 @@ describe('mason-engine supervision', function () {
         body: { name: 'x' },
       })
       assert.equal(answer.status, 200)
+      await engine.stop()
+    })
+
+    it('--audit-dir names an owner-only directory, and the fake engine answers audit reads and acks as the engine does', async () => {
+      const binary = fakeEngineBinary(path.join(root, 'bin'))
+      const name = 'audited'
+      const auditDir = path.join(root, name, 'engine', 'audit')
+      const { engine } = supervisor(name, { binary, auditDir })
+      engine.start()
+      await until(() => engine.status().state === 'running')
+      const home = path.join(root, `${name}-home`)
+      const argv = fakeEngineStarts(home).at(-1)!.argv
+      assert.deepEqual(argv.slice(-2), ['--audit-dir', auditDir])
+      assert.equal(statSync(auditDir).mode & 0o777, 0o700)
+      // With nothing spooled, a read waits, then answers none.
+      const empty = await engine.admin('GET', '/v1/audit?after=0&wait=0')
+      assert.equal(empty.status, 200)
+      assert.deepEqual(JSON.parse(empty.body), {
+        records: [],
+        last: 0,
+        spool: 'fakespool0000000',
+      })
+      setFakeAuditSpool(home, 's')
+      addFakeAuditRecords(home, [
+        { seq: 1, id: 's:1' },
+        { seq: 2, id: 's:2' },
+      ])
+      const read = await engine.admin('GET', '/v1/audit?after=1&limit=5&wait=1')
+      assert.deepEqual(JSON.parse(read.body), {
+        records: [{ seq: 2, id: 's:2' }],
+        last: 2,
+        spool: 's',
+      })
+      const ack = await engine.admin('POST', '/v1/audit/ack', {
+        body: { seq: 2 },
+      })
+      assert.deepEqual(JSON.parse(ack.body), { ok: true })
+      assert.deepEqual(fakeAuditAcks(home), [2])
+      setFakeAuditMode(home, '503')
+      assert.equal((await engine.admin('GET', '/v1/audit')).status, 503)
+      setFakeAuditMode(home, 'drop')
+      await assert.rejects(engine.admin('GET', '/v1/audit'))
+      setFakeAuditMode(home, undefined)
+      assert.equal((await engine.admin('GET', '/v1/audit')).status, 200)
       await engine.stop()
     })
 

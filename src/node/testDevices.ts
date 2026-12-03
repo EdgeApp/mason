@@ -8,7 +8,10 @@ import { actorPermissions, can, listRefusal } from '../master/permissions.js'
 import type { Actor } from '../master/roles.js'
 import type { Permission } from '../shared/permissions.js'
 import type { EngineStatus } from './engine.js'
+import { clientAddress } from '../master/forward.js'
 import {
+  CLIENT_LABEL_HEADER,
+  clientLabel,
   PRINCIPAL_HEADER,
   PRINCIPAL_LIFETIME_S,
   signPrincipal,
@@ -119,6 +122,8 @@ const REFUSED = [
   /^hub\/cluster$/,
   // Device Farm is masond's to push, on the admin socket.
   /^cloud(\/|$)/,
+  // The audit records are masond's to read, on the admin socket.
+  /^audit(\/|$)/,
 ]
 
 function notFound(res: express.Response): void {
@@ -236,6 +241,13 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
     }
     const iat = Math.floor(now() / 1000)
     const headers = endToEnd(req.headers, STRIPPED)
+    // Node reads a header's bytes as Latin-1; a client sends its label as UTF-8.
+    const header = req.headers[CLIENT_LABEL_HEADER]
+    const raw = Array.isArray(header) ? header[0] : header
+    const label = clientLabel(
+      raw == null ? undefined : Buffer.from(raw, 'latin1').toString('utf8'),
+    )
+    const addr = clientAddress(req)
     headers[PRINCIPAL_HEADER] = signPrincipal(key, {
       sub,
       role: actor.role,
@@ -243,6 +255,8 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       node: engine.name,
       iat,
       exp: iat + PRINCIPAL_LIFETIME_S,
+      ...(addr === '' ? {} : { addr }),
+      ...(label == null ? {} : { label }),
     })
     // A body with no length is framed again for the engine: Node chunks a
     // GET or DELETE body only when told to, and would otherwise write its

@@ -41,6 +41,7 @@ import { TestStorage, type TestStorageRow } from './testStorage.js'
 import type { CloudAccount } from './cloud/accounts.js'
 import { storeSetting } from './settings.js'
 import { verifyMeshLeaf, newEcKey, spkiBase64 } from '../node/x509.js'
+import { openLogsDb } from '../node/logsDb.js'
 
 /**
  * The §11 backup-coverage test for the 1.x schema: every table of
@@ -1907,6 +1908,105 @@ describe('Backup coverage of the 1.x master schema', function () {
         )
       } finally {
         restored.db.close()
+      }
+    })
+
+    it('U13.22q no log table and no logs.sqlite is in a backup, and a restore leaves the new master’s logs.sqlite empty', async () => {
+      await quiet()
+      const master = c.master.master!
+      const logs = c.master.logOutbox.db
+      const now = Date.now()
+      logs
+        .prepare(
+          `INSERT INTO device_commands(id,at,node,device_id,device_model,platform,principal,kind,name,args,result,duration_ms)
+           VALUES ('coverage:1',?,'m','mock-1@m','','mock','key:1','command','tapOn','{}','ok',1)`,
+        )
+        .run(now)
+      logs
+        .prepare(
+          `INSERT INTO ssh_sessions(id,node,principal,machine,transport,start,bytes_in,bytes_out,forwards)
+           VALUES ('coverage-session','m','key:1','mac-1','websocket',?,0,0,'[]')`,
+        )
+        .run(now)
+      logs
+        .prepare(
+          "INSERT INTO log_outbox(stream,id,at,data) VALUES ('device_command','coverage:2',?,'{}')",
+        )
+        .run(now)
+      for (const table of LOG_TABLES)
+        assert(
+          (
+            logs.prepare(`SELECT count(*) AS n FROM ${table}`).get() as {
+              n: number
+            }
+          ).n > 0,
+          table,
+        )
+      // A change to master.sqlite, so the backup pushes a new snapshot.
+      master.database.db
+        .prepare(
+          "UPDATE accounts SET name='Logs-Coverage-Marker' WHERE id=(SELECT MIN(id) FROM accounts)",
+        )
+        .run()
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const snapshot = pushedSnapshot()
+      try {
+        assert(
+          snapshot
+            .prepare("SELECT 1 FROM accounts WHERE name='Logs-Coverage-Marker'")
+            .get() != null,
+          'the snapshot is this backup',
+        )
+        assert.deepEqual(
+          LOG_TABLES.filter((table) => tablesOf(snapshot).includes(table)),
+          [],
+        )
+      } finally {
+        snapshot.close()
+      }
+      const files = execFileSync(
+        'git',
+        ['--git-dir', bare, 'ls-tree', '-r', '--name-only', 'backups'],
+        { encoding: 'utf8' },
+      )
+        .split('\n')
+        .filter((name) => name !== '')
+      assert(files.length > 0)
+      assert.deepEqual(
+        files.filter((name) => /logs|outbox|device_commands/i.test(name)),
+        [],
+      )
+      // Restored into a fresh master: its logs.sqlite is its own, and empty.
+      const fresh = path.join(c.root, 'logs-restored')
+      mkdirSync(fresh, { recursive: true })
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target: path.join(fresh, 'master.sqlite'),
+        scratch: path.join(c.root, 'logs-restore-scratch'),
+      })
+      const restored = new DatabaseSync(path.join(fresh, 'master.sqlite'))
+      const restoredLogs = openLogsDb(fresh, 'master')
+      try {
+        assert.deepEqual(
+          LOG_TABLES.filter((table) => tablesOf(restored).includes(table)),
+          [],
+        )
+        for (const table of LOG_TABLES)
+          assert.equal(
+            (
+              restoredLogs
+                .prepare(`SELECT count(*) AS n FROM ${table}`)
+                .get() as { n: number }
+            ).n,
+            0,
+            table,
+          )
+      } finally {
+        restored.close()
+        restoredLogs.close()
       }
     })
   })
