@@ -2,11 +2,15 @@
 // /settings on the master for a role, with helpers to hold a reply (to see a
 // busy state), record what was sent, and wait for a request.
 import { screen } from '@testing-library/react'
-import type { AppleSigning } from '../../shared/api/admin.js'
-import type { CloudAccountView } from '../../shared/api/cloud.js'
+import type { AppleSigning, CloudBudget } from '../../shared/api/admin.js'
+import type {
+  CloudAccountView,
+  DeviceFarmCatalog,
+} from '../../shared/api/cloud.js'
 import type {
   ApiKey,
   ClusterSetting,
+  DeviceFarmView,
   GithubSetting,
   HostSetting,
   KeyPermissions,
@@ -45,6 +49,9 @@ export const NODE_TYPES = '/api/v2/settings/nodeTypes'
 export const CLOUD = '/api/v2/settings/cloud'
 export const STORAGE = '/api/v2/storage'
 export const ACCOUNTS = '/api/v2/cloud/accounts'
+export const DEVICE_FARM = '/api/v2/settings/cloud/deviceFarm'
+export const BUDGET = '/api/v2/cloud/budget'
+export const DF_CATALOG = '/api/v2/cloud/accounts/df/catalog'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -295,6 +302,94 @@ export const accountsFixture = (): CloudAccountView[] => [
   },
 ]
 
+/** Device Farm on `df`, with its own limits and cap, and `df2` on the defaults. */
+export const deviceFarmFixture = (
+  fields: Partial<DeviceFarmView> = {},
+): DeviceFarmView => {
+  const own = {
+    maxDevices: 3,
+    idleReleaseMinutes: 5,
+    sessionMinutes: 30,
+    pricePerMinute: 0.17,
+    monthlyBudget: 50,
+  }
+  const defaults = {
+    maxDevices: 2,
+    idleReleaseMinutes: 10,
+    sessionMinutes: 150,
+    pricePerMinute: 0.17,
+    monthlyBudget: null,
+  }
+  return {
+    setting: { account: 'df', limits: { df: own } },
+    accounts: [
+      {
+        id: 'df',
+        name: 'Device Farm',
+        active: true,
+        limits: own,
+        defaults: false,
+        month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+      },
+      {
+        id: 'df2',
+        name: 'Second farm',
+        active: false,
+        limits: defaults,
+        defaults: true,
+        month: { dollars: 0, minutes: 0, sessions: 0, running: 0 },
+      },
+    ],
+    engine: {
+      configured: true,
+      accessKeyId: 'MPLE',
+      project: 'mason',
+      maxDevices: 3,
+      held: 1,
+      budget: { open: true },
+    },
+    month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+    ...fields,
+  }
+}
+
+/** The Device Farm models the active account can launch. */
+export const deviceFarmCatalog = (): DeviceFarmCatalog => ({
+  models: [
+    ['android', 'Google Pixel 8', '14'],
+    ['android', 'Samsung Galaxy S24', '14'],
+    ['ios', 'Apple iPhone 15', '17.4'],
+  ].map(([platform, name, osVersion]) => ({
+    id: `df:${platform}:${name}:${osVersion}`,
+    arn: `arn:aws:devicefarm:us-west-2::device:${name}`,
+    platform: platform!,
+    name: name!,
+    osVersion: osVersion!,
+    available: true,
+  })),
+})
+
+/** This month's spend, Device Farm's share inside it. */
+export const budgetFixture = (): CloudBudget => ({
+  monthly: 200,
+  spent: 14.5,
+  deviceFarm: {
+    dollars: 2.04,
+    minutes: 12,
+    sessions: 2,
+    running: 1,
+    byAccount: {
+      df: {
+        dollars: 2.04,
+        minutes: 12,
+        sessions: 2,
+        running: 1,
+        monthlyBudget: 50,
+      },
+    },
+  },
+})
+
 /** Every area's answer. */
 export const settingsReplies = (): Record<string, Reply> => ({
   [SIGNING]: signingFixture(),
@@ -308,6 +403,9 @@ export const settingsReplies = (): Record<string, Reply> => ({
   [CLOUD]: { monthlyBudget: 200, pools: [] },
   [STORAGE]: storageFixture(),
   [ACCOUNTS]: accountsFixture(),
+  [DEVICE_FARM]: deviceFarmFixture(),
+  [DF_CATALOG]: deviceFarmCatalog(),
+  [BUDGET]: budgetFixture(),
 })
 
 /** A role's session without some of its permissions. */

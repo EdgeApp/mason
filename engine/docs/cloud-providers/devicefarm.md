@@ -77,6 +77,25 @@ install` records its path, never the keys. At start the hub reads the
 account once (`cloud: devicefarm ready (trial minutes left N)` in its log)
 and refuses to start when that fails.
 
+## In Mason
+
+Mason's engine (`mason-engine serve`) reads no AWS credentials of its own:
+no environment variable, `~/.aws` file or flag. The Mason master keeps an
+`aws` cloud account (its access key id, its write-only secret, and a
+Device Farm project, `mason` by default), and the master's masond pushes
+the account that serves Device Farm, with its limits and the budget's
+state, to its own engine with `PUT /v1/cloud/devicefarm` on the engine's
+admin unix socket, at every engine start and on every change. The engine
+keeps them in memory only; `DELETE /v1/cloud/devicefarm` turns Device Farm
+off. Only the master's engine has them: the other nodes' engines route
+cloud requests to it over the cluster mesh. Mason's API reference
+(`docs/api.md`, section 18, Cloud devices) has the rest.
+
+`--devicefarm`, `--devicefarm-credentials-file`, `--devicefarm-profile`,
+`--devicefarm-project` and `--cloud-max-devices` are maestro-d-hub flags
+only; Mason's engine takes none of them. Its limits (devices at once, idle
+release, session length) come with the push, per account.
+
 ## Installing apps during a session
 
 `maestro-d install app.apk --device df-3f2a9c1e` (or `installApp` in JS,

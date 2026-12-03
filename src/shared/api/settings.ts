@@ -224,6 +224,8 @@ export interface NodeType {
 /** The `cloud` area, as the budget card reads it. */
 export interface CloudSetting {
   monthlyBudget?: number
+  /** Device Farm's account; null or absent: off. */
+  deviceFarm?: { account: string | null }
 }
 
 /** One `aws` account's Device Farm limits. */
@@ -487,6 +489,9 @@ export const asNodeTypeSettings: Cleaner<Record<string, NodeType>> =
 
 export const asCloudSetting = asObject<CloudSetting>({
   monthlyBudget: asOptional(asNumber),
+  deviceFarm: asOptional(
+    asObject({ account: asOptional(asEither(asString, asNull), null) }),
+  ),
 })
 
 export const asDeviceFarmLimits = asObject<DeviceFarmLimits>({
