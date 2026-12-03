@@ -412,4 +412,46 @@ describe('Following a log across the engine’s rotations', function () {
       follower.close()
     }
   })
+
+  it('the rest of a rotated-away file is bounded by maxReadBytes too: its last whole lines are read, the bytes before them counted as skipped, its marker kept', () => {
+    const file = path.join(root, 'daemon.log')
+    const log = new EngineLog(file)
+    log.write(1)
+    const held = new LogFollower(file, undefined, { maxReadBytes: 30 })
+    const first = held.read()
+    assert.deepEqual(texts(first), ['line 1'])
+    assert.equal(first.skippedBytes, 0)
+    // Rotation was off: the file grows past the limit, then is rotated away.
+    log.write(9) // 'line 2' … 'line 10' at 7 … 69
+    log.rotate()
+    log.write(1)
+    // Held open, and resumed after a restart from the saved state: the last
+    // 30 bytes start inside 'line 6', so the rest is 'line 7' … 'line 10'.
+    const resumed = new LogFollower(file, first.state, { maxReadBytes: 30 })
+    for (const follower of [held, resumed]) {
+      const rest = follower.read()
+      assert.deepEqual(texts(rest), numbered(7, 10))
+      assert.equal(rest.lines[0]!.offset, 42)
+      assert.equal(rest.skippedBytes, 42 - 7)
+      assert.equal(rest.missedFiles, 0)
+      assert.deepEqual(texts(follower.read()), ['line 11'])
+      follower.close()
+    }
+    // The middle of two rotations, past the limit: its marker is still
+    // counted, so the next one is no gap.
+    const other = path.join(root, 'other.log')
+    const second = new EngineLog(other)
+    second.write(1)
+    const follower = new LogFollower(other, undefined, { maxReadBytes: 30 })
+    assert.deepEqual(texts(follower.read()), ['line 1'])
+    second.rotate()
+    second.write(9) // 'line 2' … 'line 10' after the 25-byte marker
+    second.rotate()
+    const across = follower.read()
+    assert.deepEqual(texts(across), numbered(7, 10))
+    assert.equal(across.skippedBytes, 60 - 25)
+    assert.equal(across.rotations, 2)
+    assert.equal(across.missedFiles, 0)
+    follower.close()
+  })
 })

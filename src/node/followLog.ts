@@ -57,14 +57,21 @@ export interface FollowRead {
   missedFiles: number
   /** The rotation markers this read went past. */
   rotations: number
+  /**
+   * The bytes of a rotated-away file this read skipped: more than
+   * `MAX_READ_BYTES` of it were left, and only their last whole lines were
+   * read.
+   */
+  skippedBytes: number
 }
 
 const MARKER = /^-- log rotation (\d+) (\d+) --$/
 const CHUNK = 1 << 16
 /**
- * The most one read takes of the file it follows, and how far from its end
- * a follower with no state starts: the file is unbounded while rotation is
- * off. A rotated file is bounded by the rotation limit and read whole.
+ * The most one read takes of the file it follows, how far from its end a
+ * follower with no state starts, and how much of the rest of a rotated-away
+ * file it reads: the file is unbounded while rotation is off, and the first
+ * rotation after the limit is set renames all of it.
  */
 export const MAX_READ_BYTES = 4 << 20
 
@@ -117,13 +124,13 @@ export class LogFollower {
   /** The whole lines written since the last read. */
   read(): FollowRead {
     const gaps = this.state.gaps
-    const read = { lines: [] as FollowedLine[], rotations: 0 }
+    const read = { lines: [] as FollowedLine[], rotations: 0, skippedBytes: 0 }
     const current = statOrNull(this.path)
     let moved = false
     if (this.fd != null && current?.ino !== this.state.inode) {
       // Rotated (or removed) since the last read: the rest of the old file
       // through its descriptor, which a rename or a delete leaves readable.
-      this.state.offset = this.drain(this.fd, this.state.offset, true, read)
+      this.state.offset = this.rest(this.fd, this.state.offset, read)
       closeSync(this.fd)
       this.fd = undefined
       moved = true
@@ -149,7 +156,7 @@ export class LogFollower {
         const fd = openSync(`${this.path}.1`, 'r')
         try {
           if (this.same(fd))
-            this.state.offset = this.drain(fd, this.state.offset, true, read)
+            this.state.offset = this.rest(fd, this.state.offset, read)
         } finally {
           closeSync(fd)
         }
@@ -186,6 +193,7 @@ export class LogFollower {
       state: { ...this.state },
       missedFiles: this.state.gaps - gaps,
       rotations: read.rotations,
+      skippedBytes: read.skippedBytes,
     }
   }
 
@@ -215,7 +223,36 @@ export class LogFollower {
   private tail(fd: number): number {
     const size = fstatSync(fd).size
     if (size <= this.maxRead) return 0
-    const from = size - this.maxRead
+    return this.lineStart(fd, size - this.maxRead, size)
+  }
+
+  /**
+   * Reads the rest of a rotated-away file from `from`: all of it when at
+   * most `maxRead` bytes are left, else from the first whole line of its
+   * last `maxRead` bytes, counting the bytes skipped (a rotation marker
+   * on its first line is read).
+   */
+  private rest(
+    fd: number,
+    from: number,
+    read: Omit<FollowRead, 'state' | 'missedFiles'>,
+  ): number {
+    const size = fstatSync(fd).size
+    if (size - from <= this.maxRead) return this.drain(fd, from, true, read)
+    let skipFrom = from
+    // A file read from its start keeps its rotation marker.
+    const first = from === 0 ? head(fd) : undefined
+    if (first != null && MARKER.test(first)) {
+      this.line(first, 0, read)
+      skipFrom = Buffer.byteLength(first) + 1
+    }
+    const start = this.lineStart(fd, size - this.maxRead, size)
+    read.skippedBytes += start - skipFrom
+    return this.drain(fd, start, true, read)
+  }
+
+  /** The start of the first whole line at or after `from`; `size` when none. */
+  private lineStart(fd: number, from: number, size: number): number {
     const before = Buffer.alloc(1)
     if (readSync(fd, before, 0, 1, from - 1) === 1 && before[0] === 0x0a)
       return from
@@ -232,7 +269,7 @@ export class LogFollower {
     this.state.file = Math.max(this.now(), this.state.file + 1)
   }
 
-  /** Reads all of a file it has not seen (the middle of two rotations). */
+  /** Reads a file it has not seen (the middle of two rotations), as `rest` does. */
   private whole(
     file: string,
     read: Omit<FollowRead, 'state' | 'missedFiles'>,
@@ -242,7 +279,7 @@ export class LogFollower {
     const offset = this.state.offset
     this.startFile()
     try {
-      this.drain(fd, 0, true, read)
+      this.rest(fd, 0, read)
     } finally {
       closeSync(fd)
       this.state.offset = offset
