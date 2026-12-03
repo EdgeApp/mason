@@ -888,6 +888,71 @@ describe('Settings → Logs', () => {
     )
   })
 
+  it('the sheet offers only DigitalOcean accounts an administrator keyed, and with none of them says the key must be re-entered', async () => {
+    const managers = {
+      id: 'do-manager',
+      name: 'Manager’s DigitalOcean',
+      provider: 'digitalocean' as const,
+      key: { set: true },
+      adminKeyed: false,
+    }
+    const app = openSettings({
+      [ACCOUNTS]: [...accountsFixture(), managers],
+      [OPTIONS]: {
+        account: 'do-main',
+        regions: ['nyc3'],
+        versions: ['2'],
+        sizes: ['db-s-1vcpu-2gb'],
+      },
+    })
+    const logs = await logsCard()
+    fireEvent.click(
+      within(logs).getByRole('button', { name: 'Create on DigitalOcean' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create on DigitalOcean',
+    })
+    await requested(app, `GET ${OPTIONS}?account=do-main`)
+    assert.deepEqual(
+      [
+        ...(within(sheet).getByLabelText('Account') as HTMLSelectElement)
+          .options,
+      ].map((option) => option.value),
+      ['do-main'],
+    )
+    within(sheet).getByText('Only accounts whose key an administrator entered.')
+    cleanup()
+    openSettings({
+      [ACCOUNTS]: [
+        ...accountsFixture().filter(
+          (account) => account.provider !== 'digitalocean',
+        ),
+        managers,
+      ],
+    })
+    const again = await logsCard()
+    fireEvent.click(
+      within(again).getByRole('button', { name: 'Create on DigitalOcean' }),
+    )
+    const sheet2 = await screen.findByRole('dialog', {
+      name: 'Create on DigitalOcean',
+    })
+    await within(sheet2).findByText(
+      /An administrator must re-enter a DigitalOcean account’s key under Cloud/,
+    )
+    assert.equal(
+      within(sheet2)
+        .getByRole('link', { name: /Cloud accounts/ })
+        .getAttribute('href'),
+      '/cloud',
+    )
+    assert.equal(
+      within(sheet2).queryByRole('button', { name: 'Create cluster' }),
+      null,
+    )
+    assert.equal(within(sheet2).queryByLabelText('Account'), null)
+  })
+
   it('Delete cluster shows only for a cluster Mason created with the local store, and sends only after its name is typed', async () => {
     // Connected to it: no Delete cluster.
     openSettings({

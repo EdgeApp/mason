@@ -492,9 +492,12 @@ function CreateClusterSheet({
     open ? CLOUD_ACCOUNTS_PATH : null,
     asCloudAccountViews,
   )
-  const ocean = (accounts.data ?? []).filter(
+  const digitalOcean = (accounts.data ?? []).filter(
     (account) => account.provider === 'digitalocean',
   )
+  // Whoever holds the account holds the cluster and every record in it: only
+  // a key an administrator entered is offered.
+  const ocean = digitalOcean.filter((account) => account.adminKeyed)
   const [chosen, setChosen] = useState<string | undefined>()
   const account = chosen ?? ocean[0]?.id
   const options = useResource(
@@ -551,7 +554,20 @@ function CreateClusterSheet({
     label,
   })
   let content: ReactNode
-  if (accounts.data != null && ocean.length === 0)
+  if (accounts.data != null && ocean.length === 0 && digitalOcean.length > 0)
+    content = (
+      <div className="m-stack" data-logs="no-vouched-account">
+        <p className="m-t-callout">
+          An administrator must re-enter a DigitalOcean account’s key under
+          Cloud before Mason creates the cluster in it: whoever holds the
+          account holds the cluster and every record in it.
+        </p>
+        <ButtonLink to="/cloud" variant="tinted" size="sm" icon="cloud">
+          Cloud accounts
+        </ButtonLink>
+      </div>
+    )
+  else if (accounts.data != null && ocean.length === 0)
     content = (
       <div className="m-stack" data-logs="no-account">
         <p className="m-t-callout">
@@ -586,6 +602,11 @@ function CreateClusterSheet({
             value: entry.id,
             label: entry.name,
           }))}
+          help={
+            ocean.length < digitalOcean.length
+              ? 'Only accounts whose key an administrator entered.'
+              : undefined
+          }
         />
         {options.error != null && (
           <FormError>
