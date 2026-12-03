@@ -61,6 +61,12 @@ export interface FollowRead {
 
 const MARKER = /^-- log rotation (\d+) (\d+) --$/
 const CHUNK = 1 << 16
+/**
+ * The most one read takes of the file it follows, and how far from its end
+ * a follower with no state starts: the file is unbounded while rotation is
+ * off. A rotated file is bounded by the rotation limit and read whole.
+ */
+export const MAX_READ_BYTES = 4 << 20
 
 function statOrNull(file: string): Stats | undefined {
   try {
@@ -93,14 +99,19 @@ export class LogFollower {
   /** The file it reads, open between reads. */
   private fd: number | undefined
   private readonly now: () => number
+  private readonly maxRead: number
+  /** No state was given: the first file starts near its end. */
+  private fresh: boolean
 
   constructor(
     private readonly path: string,
     state?: FollowState,
-    options: { now?: () => number } = {},
+    options: { now?: () => number; maxReadBytes?: number } = {},
   ) {
     this.state = state == null ? { offset: 0, file: 0, gaps: 0 } : { ...state }
+    this.fresh = state == null
     this.now = options.now ?? Date.now
+    this.maxRead = options.maxReadBytes ?? MAX_READ_BYTES
   }
 
   /** The whole lines written since the last read. */
@@ -153,12 +164,20 @@ export class LogFollower {
           if (moved || ino !== this.state.inode || !this.same(fd)) {
             this.state.inode = ino
             this.startFile()
+            if (this.fresh) this.state.offset = this.tail(fd)
           }
+          this.fresh = false
         }
       }
       if (this.fd != null) {
         if (fstatSync(this.fd).size < this.state.offset) this.startFile()
-        this.state.offset = this.drain(this.fd, this.state.offset, false, read)
+        this.state.offset = this.drain(
+          this.fd,
+          this.state.offset,
+          false,
+          read,
+          this.maxRead,
+        )
         this.state.head ??= head(this.fd)
       }
     }
@@ -189,6 +208,23 @@ export class LogFollower {
     return this.state.head == null || head(fd) === this.state.head
   }
 
+  /**
+   * Where a follower with no state starts: the start of the file, or of the
+   * first whole line in its last `maxRead` bytes.
+   */
+  private tail(fd: number): number {
+    const size = fstatSync(fd).size
+    if (size <= this.maxRead) return 0
+    const from = size - this.maxRead
+    const before = Buffer.alloc(1)
+    if (readSync(fd, before, 0, 1, from - 1) === 1 && before[0] === 0x0a)
+      return from
+    const chunk = Buffer.alloc(this.maxRead)
+    const n = readSync(fd, chunk, 0, chunk.length, from)
+    const end = chunk.subarray(0, n).indexOf(0x0a)
+    return end < 0 ? size : from + end + 1
+  }
+
   /** Starts a file from its beginning, under a new stamp. */
   private startFile(): void {
     this.state.offset = 0
@@ -214,21 +250,24 @@ export class LogFollower {
   }
 
   /**
-   * Reads fd from `from` to its end, yielding its whole lines (and, when
-   * the file is done, a last line without its newline), and returns the
-   * offset read to.
+   * Reads fd from `from` to its end, or `limit` bytes of it, yielding its
+   * whole lines (and, when the file is done, a last line without its
+   * newline; when one line fills the limit, its first `limit` bytes), and
+   * returns the offset read to: the next read goes on from there.
    */
   private drain(
     fd: number,
     from: number,
     done: boolean,
     read: Omit<FollowRead, 'state' | 'missedFiles'>,
+    limit = Infinity,
   ): number {
     const chunks: Buffer[] = []
     let position = from
-    for (;;) {
-      const chunk = Buffer.alloc(CHUNK)
-      const n = readSync(fd, chunk, 0, CHUNK, position)
+    while (position - from < limit) {
+      const size = Math.min(CHUNK, limit - (position - from))
+      const chunk = Buffer.alloc(size)
+      const n = readSync(fd, chunk, 0, size, position)
       if (n === 0) break
       chunks.push(chunk.subarray(0, n))
       position += n
@@ -241,7 +280,10 @@ export class LogFollower {
       this.line(data.subarray(start, end).toString('utf8'), from + start, read)
       start = end + 1
     }
-    if (done && start < data.length) {
+    if (
+      start < data.length &&
+      (done || (start === 0 && data.length >= limit))
+    ) {
       this.line(data.subarray(start).toString('utf8'), from + start, read)
       start = data.length
     }

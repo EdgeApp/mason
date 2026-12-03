@@ -380,4 +380,36 @@ describe('Following a log across the engine’s rotations', function () {
     unique([...all, ...again.lines])
     fresh.close()
   })
+
+  it('takes at most maxReadBytes a read, going on from there; a line longer than that comes in parts; a fresh follower starts at the first whole line of the last maxReadBytes', () => {
+    const file = path.join(root, 'daemon.log')
+    const log = new EngineLog(file)
+    log.write(9) // 'line 1\n' … 'line 9\n': 7 bytes each, 63 in all
+    // The last 20 bytes start inside 'line 7'.
+    const fresh = new LogFollower(file, undefined, { maxReadBytes: 20 })
+    const first = fresh.read()
+    assert.deepEqual(texts(first), numbered(8, 9))
+    assert.equal(first.lines[0]!.offset, 49)
+    const resumed = new LogFollower(
+      file,
+      { offset: 0, file: 1, gaps: 0, inode: statSync(file).ino },
+      { maxReadBytes: 20 },
+    )
+    const reads: string[][] = []
+    for (let i = 0; i < 5; i++) reads.push(texts(resumed.read()))
+    assert.deepEqual(reads, [
+      numbered(1, 2),
+      numbered(3, 4),
+      numbered(5, 6),
+      numbered(7, 8),
+      numbered(9, 9),
+    ])
+    appendFileSync(file, `${'x'.repeat(30)}\n`)
+    log.write(1)
+    for (const follower of [fresh, resumed]) {
+      assert.deepEqual(texts(follower.read()), ['x'.repeat(20)])
+      assert.deepEqual(texts(follower.read()), ['x'.repeat(10), 'line 10'])
+      follower.close()
+    }
+  })
 })
