@@ -160,5 +160,6 @@ func Commands(version string) []*cli.Command {
 		sshCommand(version),
 		scpCommand(version),
 		sshConfigCommand(version),
+		machineAgentCommand(version),
 	}
 }

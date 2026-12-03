@@ -65,6 +65,25 @@ export class MachineRefusal extends Error {
   }
 }
 
+/**
+ * Why an outbound machine's agent could not dial `origin`, or nothing when
+ * it can: the agent takes only an https origin, and a wildcard listen
+ * address names no host a machine can reach.
+ */
+export function undialable(origin: string): string | undefined {
+  if (origin === '') return 'the master knows no origin for it'
+  let url: URL
+  try {
+    url = new URL(origin)
+  } catch {
+    return `${origin} is not an origin`
+  }
+  if (url.protocol !== 'https:') return `${origin} is not an https origin`
+  if (['', '0.0.0.0', '[::]'].includes(url.hostname))
+    return `${origin} names no host a machine can reach`
+  return undefined
+}
+
 /** One `test_machines` row. */
 export interface MachineRow {
   id: string
@@ -504,6 +523,18 @@ export class TestMachines extends EventEmitter {
     const machineKey = sshKeyPair(`mason ${id}`)
     const hostKey = sshKeyPair(id)
     const { offer, size, provider } = resolved
+    let dial: { origin: string; pin: string } | undefined
+    if (offer.reach === 'outbound') {
+      // Refused now, not left creating until the stuck reaper: the agent
+      // could never dial back.
+      dial = this.options.outbound?.(offer) ?? { origin: '', pin: '' }
+      const why = undialable(dial.origin)
+      if (why != null)
+        throw new MachineRefusal(
+          502,
+          `An outbound machine's agent cannot dial the master: ${why}`,
+        )
+    }
     const token =
       offer.reach === 'outbound'
         ? randomBytes(32).toString('base64url')
@@ -552,10 +583,7 @@ export class TestMachines extends EventEmitter {
       hostPublicKey: hostKey.public,
       ...(offer.reach === 'outbound'
         ? {
-            outbound: {
-              ...(this.options.outbound?.(offer) ?? { origin: '', pin: '' }),
-              token: token!,
-            },
+            outbound: { ...dial!, token: token! },
           }
         : {}),
     })
@@ -596,7 +624,10 @@ export class TestMachines extends EventEmitter {
             kind: 'outbound',
             stream: async (): Promise<Duplex> => {
               if (this.options.outboundStream == null)
-                throw new Error(`machine ${row.id} is not connected`)
+                throw new OnwardError(
+                  `machine ${row.id} is not connected`,
+                  'unreachable',
+                )
               return await this.options.outboundStream(row.id)
             },
           }
@@ -922,6 +953,28 @@ export class TestMachines extends EventEmitter {
       void teardown.then(forget, forget)
     }
     return this.view(this.row(id)!)
+  }
+
+  /**
+   * An outbound machine's agent connected: a machine being made is tried
+   * at once, and a live one's reason no longer says it is away.
+   */
+  outboundConnected(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE test_machines SET reason=NULL WHERE id=? AND reason=? AND state='ready'",
+      )
+      .run(id, `machine ${id} is not connected`)
+    for (const wake of [...this.sleepers]) wake()
+  }
+
+  /** An outbound machine's agent went away: a ready machine's reason says so. */
+  outboundLost(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE test_machines SET reason=? WHERE id=? AND state='ready' AND reach='outbound'",
+      )
+      .run(`machine ${id} is not connected`, id)
   }
 
   /** Waits for a machine's teardown, when one runs. */

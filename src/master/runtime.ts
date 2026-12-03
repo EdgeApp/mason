@@ -84,6 +84,7 @@ import { OnwardConnections } from './relay/onward.js'
 import { auditRecords, type RelayRecords } from './relay/records.js'
 import { SshRelay } from './relay/relay.js'
 import { acceptForwardedSsh } from './relay/websocket.js'
+import { OutboundReaches } from './relay/outbound.js'
 import { SshCa, sshCaArea } from './relay/sshCa.js'
 import {
   testMachinesArea,
@@ -319,6 +320,10 @@ export class Master {
   readonly sshCa: SshCa
   /** The SSH relay every client reaches a test machine through. */
   readonly relay: SshRelay
+  /** The links outbound machines' agents open to the master. */
+  readonly reaches = new OutboundReaches()
+  /** The master's own web listener, once it listens: its origin and certificate pin. */
+  web: { url: string; pin?: string } | undefined
   /** The fixture provider, on a `--test-endpoints` master given `MASON_TEST_MACHINES`. */
   private readonly fixtureProvider: MachineProvider | undefined
   readonly cloudAccounts: CloudAccounts
@@ -889,14 +894,19 @@ export class Master {
       onward: this.onward,
       masterId,
       log: (line): void => (this.options.log ?? console.log)(line),
-      // An outbound entry's agent dials the origin its fixture names.
+      // An outbound entry's agent dials the origin its fixture names, else
+      // the master's own, pinned to the master's web certificate.
       outbound: (offer): { origin: string; pin: string } => ({
         origin:
           (this.fixtureProvider as FixtureProvider | undefined)?.masterOrigin?.(
             offer.entry ?? '',
-          ) ?? '',
-        pin: '',
+          ) ??
+          this.web?.url ??
+          '',
+        pin: this.web?.pin ?? '',
       }),
+      outboundStream: async (id): Promise<Duplex> =>
+        await Promise.resolve(this.reaches.take(id)),
       ...options.testMachines?.timings,
     })
     this.cloudSpend.register(this.testMachines.spendSource())
@@ -910,8 +920,11 @@ export class Master {
         auditRecords(this.database, (line): void =>
           (this.options.log ?? console.log)(line),
         ),
+      away: (machine): string | undefined =>
+        this.reaches.away(this.testMachines.row(machine)),
       log: (line): void => (this.options.log ?? console.log)(line),
     })
+    this.reaches.attach(this.testMachines)
     this.reaper = new Reaper({
       now: (): number => this.database.now(),
       tickMs:
@@ -1343,6 +1356,9 @@ export class Master {
     await this.reaper.stop()
     this.relay.stop()
     await this.testMachines.stop()
+    // The links end after the database may have closed: nothing records it.
+    this.reaches.removeAllListeners()
+    this.reaches.close()
     await this.pools.stop()
     await this.cloudHosts.stop()
     clearInterval(this.compaction)
