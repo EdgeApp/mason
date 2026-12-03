@@ -1,0 +1,139 @@
+{
+  "argv": [
+    "cloud",
+    "devicefarm",
+    "set",
+    "--off"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.deviceFarm.set",
+      "args": {
+        "value": {
+          "account": null
+        }
+      }
+    },
+    "result": {
+      "setting": {
+        "account": null,
+        "limits": {}
+      },
+      "accounts": [
+        {
+          "id": "df",
+          "name": "Device Farm",
+          "active": false,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 10,
+            "sessionMinutes": 150,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          },
+          "defaults": true,
+          "month": {
+            "dollars": 0.51,
+            "minutes": 3,
+            "sessions": 1,
+            "running": 0
+          }
+        },
+        {
+          "id": "df2",
+          "name": "Second farm",
+          "active": false,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 10,
+            "sessionMinutes": 150,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          },
+          "defaults": true,
+          "month": {
+            "dollars": 0,
+            "minutes": 0,
+            "sessions": 0,
+            "running": 0
+          }
+        }
+      ],
+      "engine": {
+        "error": "The master's engine is not running"
+      },
+      "month": {
+        "dollars": 0.51,
+        "minutes": 3,
+        "sessions": 1,
+        "running": 0
+      }
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/settings/cloud/deviceFarm",
+      "body": {
+        "account": null
+      },
+      "status": 200,
+      "answer": {
+        "setting": {
+          "account": null,
+          "limits": {}
+        },
+        "accounts": [
+          {
+            "id": "df",
+            "name": "Device Farm",
+            "active": false,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 10,
+              "sessionMinutes": 150,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            },
+            "defaults": true,
+            "month": {
+              "dollars": 0.51,
+              "minutes": 3,
+              "sessions": 1,
+              "running": 0
+            }
+          },
+          {
+            "id": "df2",
+            "name": "Second farm",
+            "active": false,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 10,
+              "sessionMinutes": 150,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            },
+            "defaults": true,
+            "month": {
+              "dollars": 0,
+              "minutes": 0,
+              "sessions": 0,
+              "running": 0
+            }
+          }
+        ],
+        "engine": {
+          "error": "The master's engine is not running"
+        },
+        "month": {
+          "dollars": 0.51,
+          "minutes": 3,
+          "sessions": 1,
+          "running": 0
+        }
+      }
+    }
+  ]
+}

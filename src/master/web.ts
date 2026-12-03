@@ -142,6 +142,11 @@ export function masterApp(context: MasterWebContext): express.Express {
       mesh: () => master.mesh.status(),
       meshRename: async (actor, fingerprint, meshName, confirm) =>
         await master.mesh.rename(actor, fingerprint, meshName, confirm),
+      deviceFarm: {
+        view: async (actor) => await master.deviceFarm.view(actor),
+        change: async (actor, change) =>
+          await master.changeDeviceFarm(actor, change),
+      },
       apple: {
         status: () => master.apple.status(),
         signIn: async (actor, appleId, password) =>

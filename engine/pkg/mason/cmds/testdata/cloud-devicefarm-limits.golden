@@ -1,0 +1,6 @@
+Device Farm: account df
+Engine: Running on the master's engine, 1 of 2 held
+Budget: closed: Device Farm account df has spent its monthly cap of $0.5
+df  Device Farm  active  max 2 devices, idle release 2 min, sessions 10 min, $0.20/min, cap $0.50  this month: $0.64, 3.2 min, 2 sessions, 1 running of $0.50
+df2  Second farm  defaults  max 2 devices, idle release 10 min, sessions 150 min, $0.17/min, no monthly cap  this month: $0.00, 0.0 min, 0 sessions
+This month: $0.64, 3.2 min, 2 sessions, 1 running

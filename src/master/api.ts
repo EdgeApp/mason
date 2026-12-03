@@ -41,7 +41,7 @@ import {
   type Permission,
   type Role,
 } from '../shared/permissions.js'
-import type { KeyPermissions } from '../shared/api/settings.js'
+import type { DeviceFarmView, KeyPermissions } from '../shared/api/settings.js'
 import {
   MESH_PATH,
   type MeshRenamePreview,
@@ -88,6 +88,11 @@ export interface ApiContext {
     meshName: unknown,
     confirm: boolean,
   ) => Promise<MeshRenamePreview>
+  /** Device Farm's settings: the view, and a change of `cloud.deviceFarm` (`/api/v2/settings/cloud/deviceFarm`). */
+  deviceFarm?: {
+    view(actor: Actor): Promise<DeviceFarmView>
+    change(actor: Actor, change: unknown): Promise<DeviceFarmView>
+  }
   /** The master's Apple ID session for Xcode downloads. */
   apple?: {
     status(): unknown
@@ -392,6 +397,23 @@ export function masterApi(context: ApiContext): Router {
         ...(context.settings.value('cloud') ?? {}),
         monthlyBudget: budget,
       })
+    }),
+  )
+  // Explicit: the generic area route takes one path segment.
+  router.get(
+    '/api/v2/settings/cloud/deviceFarm',
+    json(async (_req, res): Promise<DeviceFarmView> => {
+      allow(actorOf(res), 'settings.read')
+      if (context.deviceFarm == null) throw new NotFound('No Device Farm here')
+      return await context.deviceFarm.view(actorOf(res))
+    }),
+  )
+  router.put(
+    '/api/v2/settings/cloud/deviceFarm',
+    json(async (req, res): Promise<DeviceFarmView> => {
+      allow(actorOf(res), 'settings.change')
+      if (context.deviceFarm == null) throw new NotFound('No Device Farm here')
+      return await context.deviceFarm.change(actorOf(res), req.body)
     }),
   )
 
