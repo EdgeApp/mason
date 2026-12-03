@@ -486,6 +486,5 @@ The binaries report the engine's version, `Version` in
 
 Mason's CI runs the engine's checks on every push: the `engine` job runs
 gen-check, the build, vet, lint, the Go suite and the JavaScript library's
-tests on Linux, `engine-dashboard` the hub dashboard's tests and bundle
-check, `engine-windows` the Windows file-lock tests, and
+tests on Linux, `engine-windows` the Windows file-lock tests, and
 `engine-release-build` the snapshot build.

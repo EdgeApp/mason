@@ -13,7 +13,7 @@ import { PAGE_ROUTES } from './routes.js'
 afterEach(() => cleanup())
 
 describe('The app’s routes', () => {
-  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps and Devices', () => {
+  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps, Devices and Test devices', () => {
     assert.deepEqual(
       PAGE_ROUTES.map((route) => route.path),
       [
@@ -42,6 +42,7 @@ describe('The app’s routes', () => {
         '/devices',
         '/devices/complete/:token',
         '/cli/login',
+        '/test-devices',
       ],
     )
     // Approve sign-in is on both nodes (M3 of P2).

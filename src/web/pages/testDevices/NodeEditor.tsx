@@ -1,0 +1,506 @@
+// A node's device configuration, edited on the master: the devices its
+// engine found beside the ones it shares. Share adds a found device under
+// its discovered name; each shared device takes a name, a description, its
+// capabilities and traffic shaping as JSON (the shaping secrets' names
+// listed), and a lease maximum; Unshare drops it (a leased one waits for
+// its lease), and "Unshare and end lease" ends the lease first. The node's
+// own screen (`mac`) and the adb path are here too. Save is one PUT of the
+// whole configuration.
+import { useState, type JSX } from 'react'
+import {
+  asNodeDevicesView,
+  asTestSecretsSetting,
+  COMPUTER_DEVICE,
+  nodeDevicePath,
+  nodeDevicesPath,
+  TEST_SECRETS_SETTINGS_PATH,
+  type DiscoveredDeviceView,
+  type NodeDeviceInput,
+  type NodeDevicesView,
+} from '../../../shared/api/testDevices.js'
+import { useApi } from '../../api/context.js'
+import { useResource } from '../../hooks/useResource.js'
+import { Alert } from '../../ui/Alert.js'
+import { Button } from '../../ui/Button.js'
+import { CheckboxInput, TextAreaInput, TextInput } from '../../ui/Field.js'
+import { Sheet } from '../../ui/Sheet.js'
+import { StatusPill } from '../../ui/StatusPill.js'
+import { useToast } from '../../ui/Toast.js'
+import { appliedState, useNodeView, wdaState } from './NodesTab.js'
+
+/** One shared device as the form holds it: text fields as typed. */
+export interface DraftDevice {
+  id: string
+  name: string
+  description: string
+  capabilities: string
+  shaping: string
+  leaseMaxMinutes: string
+}
+
+/** The form's devices from a node's view. */
+export function draftOf(view: NodeDevicesView): DraftDevice[] {
+  return view.shared.map((device) => ({
+    id: device.id,
+    name: device.name ?? '',
+    description: device.description,
+    capabilities:
+      device.capabilities == null
+        ? ''
+        : JSON.stringify(device.capabilities, null, 2),
+    shaping:
+      device.shaping == null ? '' : JSON.stringify(device.shaping, null, 2),
+    leaseMaxMinutes:
+      device.leaseMaxSeconds == null
+        ? ''
+        : String(Math.round(device.leaseMaxSeconds / 60)),
+  }))
+}
+
+/** A JSON object field: the object, none for an empty field, or why it is not one. */
+export function jsonObject(text: string): {
+  value?: Record<string, unknown>
+  error?: string
+} {
+  if (text.trim() === '') return {}
+  try {
+    const value = JSON.parse(text) as unknown
+    if (value == null || typeof value !== 'object' || Array.isArray(value))
+      return { error: 'Enter a JSON object, {…}' }
+    return { value: value as Record<string, unknown> }
+  } catch (error) {
+    return { error: `Not JSON: ${(error as Error).message}` }
+  }
+}
+
+/** The form's errors by `<id>.<field>`, and the configuration to send when there are none. */
+export function inputOf(devices: readonly DraftDevice[]): {
+  devices: NodeDeviceInput[]
+  errors: Record<string, string>
+} {
+  const errors: Record<string, string> = {}
+  const out: NodeDeviceInput[] = []
+  for (const device of devices) {
+    const entry: NodeDeviceInput = { id: device.id }
+    if (device.name.trim() !== '') entry.name = device.name.trim()
+    if (device.description.trim() !== '')
+      entry.description = device.description.trim()
+    if (device.id !== COMPUTER_DEVICE) {
+      const capabilities = jsonObject(device.capabilities)
+      if (capabilities.error != null)
+        errors[`${device.id}.capabilities`] = capabilities.error
+      else if (capabilities.value != null)
+        entry.capabilities = capabilities.value
+      const shaping = jsonObject(device.shaping)
+      if (shaping.error != null) errors[`${device.id}.shaping`] = shaping.error
+      else if (shaping.value != null)
+        entry.shaping = shaping.value as unknown as NodeDeviceInput['shaping']
+      const minutes = device.leaseMaxMinutes.trim()
+      if (minutes !== '') {
+        if (!/^[0-9]+$/.test(minutes) || Number(minutes) < 1)
+          errors[`${device.id}.leaseMax`] = 'Enter whole minutes, 1 or more.'
+        else entry.leaseMaxSeconds = Number(minutes) * 60
+      }
+    }
+    out.push(entry)
+  }
+  return { devices: out, errors }
+}
+
+/** A found device's line: what it is, and Share when it is not shared. */
+function Found({
+  device,
+  shared,
+  onShare,
+}: {
+  device: DiscoveredDeviceView
+  shared: boolean
+  onShare: () => void
+}): JSX.Element {
+  return (
+    <li className="m-list__row">
+      <div className="m-list__main">
+        <strong>{device.name ?? device.id}</strong>
+        <span className="m-secondary">
+          {[device.platform, device.kind, device.model, device.osVersion]
+            .filter((part) => part != null && part !== '')
+            .join(' · ')}
+        </span>
+        <code className="m-secondary">{device.id}</code>
+      </div>
+      {shared ? (
+        <StatusPill status="ready" label="Shared" quiet />
+      ) : (
+        <Button
+          size="sm"
+          variant="tinted"
+          aria-label={`Share ${device.name ?? device.id}`}
+          onClick={onShare}
+        >
+          Share
+        </Button>
+      )}
+    </li>
+  )
+}
+
+/** One shared device's fields. */
+function SharedFields({
+  device,
+  found,
+  errors,
+  secrets,
+  onChange,
+  onUnshare,
+  onEndAndUnshare,
+}: {
+  device: DraftDevice
+  found: DiscoveredDeviceView | undefined
+  errors: Record<string, string>
+  secrets: string[]
+  onChange: (device: DraftDevice) => void
+  onUnshare: () => void
+  onEndAndUnshare: () => void
+}): JSX.Element {
+  const set =
+    (field: keyof DraftDevice): ((value: string) => void) =>
+    (value: string): void =>
+      onChange({ ...device, [field]: value })
+  const label = device.name || found?.name || device.id
+  const leased = found?.lease != null || (found?.reservations?.length ?? 0) > 0
+  return (
+    <fieldset className="m-fieldset m-stack" aria-label={label}>
+      <legend>
+        <strong>{label}</strong>{' '}
+        <code className="m-secondary">{device.id}</code>
+      </legend>
+      <TextInput
+        label="Name"
+        optional
+        value={device.name}
+        onChange={set('name')}
+        placeholder={found?.name}
+        maxLength={64}
+        autoComplete="off"
+      />
+      <TextInput
+        label="Description"
+        optional
+        value={device.description}
+        onChange={set('description')}
+        maxLength={500}
+        autoComplete="off"
+      />
+      {device.id !== COMPUTER_DEVICE && (
+        <>
+          <TextAreaInput
+            label="Capabilities (JSON)"
+            optional
+            mono
+            rows={3}
+            value={device.capabilities}
+            onChange={set('capabilities')}
+            error={errors[`${device.id}.capabilities`]}
+          />
+          <TextAreaInput
+            label="Traffic shaping (JSON)"
+            optional
+            mono
+            rows={4}
+            value={device.shaping}
+            onChange={set('shaping')}
+            error={errors[`${device.id}.shaping`]}
+            help={
+              secrets.length === 0
+                ? '{"setTrafficShape": {…}, "resetTrafficShape": {…}}. No shaping secrets yet: add them in Settings → Test secrets.'
+                : `{"setTrafficShape": {…}, "resetTrafficShape": {…}}. Secrets: ${secrets
+                    .map((name) => `{{secret:${name}}}`)
+                    .join(', ')}`
+            }
+          />
+          <TextInput
+            label="Lease maximum (minutes)"
+            optional
+            value={device.leaseMaxMinutes}
+            onChange={set('leaseMaxMinutes')}
+            error={errors[`${device.id}.leaseMax`]}
+            help="Empty: the cluster’s maximum."
+            inputMode="numeric"
+            mono
+            autoComplete="off"
+          />
+        </>
+      )}
+      <div className="m-row">
+        <Button
+          size="sm"
+          variant="secondary"
+          aria-label={`Unshare ${label}`}
+          onClick={onUnshare}
+        >
+          Unshare
+        </Button>
+        {leased && (
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label={`Unshare ${label} and end its lease`}
+            onClick={onEndAndUnshare}
+          >
+            Unshare and end lease
+          </Button>
+        )}
+      </div>
+    </fieldset>
+  )
+}
+
+export function NodeEditor({
+  fingerprint,
+  onClose,
+}: {
+  fingerprint: string
+  onClose: () => void
+}): JSX.Element {
+  const client = useApi()
+  const toast = useToast()
+  const read = useNodeView(fingerprint)
+  const secrets = useResource(TEST_SECRETS_SETTINGS_PATH, asTestSecretsSetting)
+  const view = read.data
+  // The form's edits; until the first (and again after a save) it shows the
+  // node's configuration as read.
+  const [devices, setDevices] = useState<DraftDevice[] | undefined>()
+  const [typedAdbPath, setAdbPath] = useState<string | undefined>()
+  const dirty = devices != null || typedAdbPath != null
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [failure, setFailure] = useState<string | undefined>()
+  const [busy, setBusy] = useState(false)
+  const [ending, setEnding] = useState<string | undefined>()
+  const draft = devices ?? (view == null ? [] : draftOf(view))
+  const adbPath = typedAdbPath ?? view?.engine.adbPath ?? ''
+  const change = (next: DraftDevice[]): void => {
+    setDevices(next)
+  }
+  const sharedIds = new Set(draft.map((device) => device.id))
+  const found = (id: string): DiscoveredDeviceView | undefined =>
+    view?.discovered.find((device) => device.id === id)
+  const share = (device: DiscoveredDeviceView): void =>
+    change([
+      ...draft,
+      {
+        id: device.id,
+        name: device.name ?? '',
+        description: '',
+        capabilities: '',
+        shaping: '',
+        leaseMaxMinutes: '',
+      },
+    ])
+  const screenShared = sharedIds.has(COMPUTER_DEVICE)
+  const screenSecrets =
+    view == null ? undefined : secrets.data?.screens[view.node.fingerprint]
+  const save = async (): Promise<void> => {
+    const input = inputOf(draft)
+    setErrors(input.errors)
+    if (Object.keys(input.errors).length > 0) return
+    setBusy(true)
+    setFailure(undefined)
+    try {
+      await client.put(nodeDevicesPath(fingerprint), asNodeDevicesView, {
+        body: {
+          devices: input.devices,
+          engine: adbPath.trim() === '' ? {} : { adbPath: adbPath.trim() },
+        },
+      })
+      toast({
+        text: `Saved ${view?.node.name ?? 'the node'}`,
+        icon: 'check_circle',
+      })
+      setDevices(undefined)
+      setAdbPath(undefined)
+      read.reload()
+    } catch (error) {
+      setFailure((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const endAndUnshare = async (id: string): Promise<void> => {
+    setBusy(true)
+    try {
+      await client.delete(
+        `${nodeDevicePath(fingerprint, id)}?endLeases=true`,
+        asNodeDevicesView,
+      )
+      toast({ text: 'Unshared, and its lease ended', icon: 'check_circle' })
+      setEnding(undefined)
+      if (devices != null)
+        setDevices(devices.filter((device) => device.id !== id))
+      read.reload()
+    } catch (error) {
+      setFailure((error as Error).message)
+      setEnding(undefined)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const applied = view == null ? undefined : appliedState(view)
+  const wda = view == null ? undefined : wdaState(view)
+  const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
+  return (
+    <>
+      <Sheet
+        open
+        size="large"
+        dirty={dirty}
+        onClose={onClose}
+        title={view == null ? 'Node' : `${view.node.name}’s test devices`}
+        footer={(close) => (
+          <>
+            <Button variant="secondary" onClick={close}>
+              Close
+            </Button>
+            <Button
+              variant="primary"
+              icon="check"
+              busy={busy}
+              disabled={view == null}
+              onClick={() => void save()}
+            >
+              Save
+            </Button>
+          </>
+        )}
+      >
+        {view == null ? (
+          <p className="m-secondary">
+            {read.error?.message ?? 'Loading the node…'}
+          </p>
+        ) : (
+          <div className="m-stack m-stack--lg">
+            <div className="m-row" aria-label="State">
+              {applied != null && (
+                <StatusPill status={applied.status} label={applied.label} />
+              )}
+              {wda != null && (
+                <StatusPill status={wda.status} label={wda.label} />
+              )}
+            </div>
+            {failure != null && (
+              <p className="m-field__error" role="alert">
+                {failure}
+              </p>
+            )}
+            <div className="m-testdevices__editor">
+              <section aria-label="Found devices" className="m-stack">
+                <h3 className="m-t-headline">Found on {view.node.name}</h3>
+                {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
+                  .length === 0 ? (
+                  <p className="m-secondary">
+                    {view.node.connected
+                      ? 'Its engine found no devices.'
+                      : 'The node is offline; nothing found yet.'}
+                  </p>
+                ) : (
+                  <ul className="m-list">
+                    {view.discovered
+                      .filter((device) => device.id !== COMPUTER_DEVICE)
+                      .map((device) => (
+                        <Found
+                          key={device.id}
+                          device={device}
+                          shared={sharedIds.has(device.id)}
+                          onShare={() => share(device)}
+                        />
+                      ))}
+                  </ul>
+                )}
+              </section>
+              <section aria-label="Shared devices" className="m-stack">
+                <h3 className="m-t-headline">Shared</h3>
+                {draft.filter((d) => d.id !== COMPUTER_DEVICE).length === 0 && (
+                  <p className="m-secondary">Nothing shared.</p>
+                )}
+                {draft
+                  .filter((device) => device.id !== COMPUTER_DEVICE)
+                  .map((device) => (
+                    <SharedFields
+                      key={device.id}
+                      device={device}
+                      found={found(device.id)}
+                      errors={errors}
+                      secrets={shapingNames}
+                      onChange={(next) =>
+                        change(
+                          draft.map((entry) =>
+                            entry.id === device.id ? next : entry,
+                          ),
+                        )
+                      }
+                      onUnshare={() =>
+                        change(draft.filter((entry) => entry.id !== device.id))
+                      }
+                      onEndAndUnshare={() => setEnding(device.id)}
+                    />
+                  ))}
+              </section>
+            </div>
+            <section aria-label="This node’s screen" className="m-stack">
+              <h3 className="m-t-headline">This node’s screen</h3>
+              <CheckboxInput
+                label="Share this node’s screen"
+                checked={screenShared}
+                onChange={(checked) =>
+                  change(
+                    checked
+                      ? [
+                          ...draft,
+                          {
+                            id: COMPUTER_DEVICE,
+                            name: '',
+                            description: '',
+                            capabilities: '',
+                            shaping: '',
+                            leaseMaxMinutes: '',
+                          },
+                        ]
+                      : draft.filter((device) => device.id !== COMPUTER_DEVICE),
+                  )
+                }
+                help={
+                  screenSecrets == null
+                    ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
+                    : 'Its screen credentials are set.'
+                }
+              />
+            </section>
+            <TextInput
+              label="adb path"
+              optional
+              value={adbPath}
+              onChange={(value) => {
+                setAdbPath(value)
+              }}
+              help="Where this node’s adb is, when it is not on the engine’s PATH."
+              mono
+              verbatim
+              autoComplete="off"
+            />
+          </div>
+        )}
+      </Sheet>
+      <Alert
+        open={ending != null}
+        title="Unshare and end its lease?"
+        message={`${ending ?? ''} is leased or reserved. Its holder loses it now.`}
+        confirm="Unshare and end lease"
+        tone="danger"
+        busy={busy}
+        onConfirm={() => {
+          if (ending != null) void endAndUnshare(ending)
+        }}
+        onCancel={() => setEnding(undefined)}
+      />
+    </>
+  )
+}

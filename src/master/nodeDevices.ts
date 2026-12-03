@@ -12,7 +12,9 @@ import {
 import {
   asDiscoveredDevice,
   COMPUTER_DEVICE,
+  DEVICE_WORKERS_PATH,
   type DeviceShaping,
+  type DeviceWorker,
   type DiscoveredDevice,
   type NodeDevice,
   type NodeDeviceInput,
@@ -411,6 +413,8 @@ export class NodeDevices {
       wdaStatus?: (fingerprint: string) => WdaStatus | undefined
       /** A node applied a push: WebDriverAgent's signing follows it. */
       pushed?: (fingerprint: string) => void
+      /** The web address a worker reported, which a device ticket opens. */
+      workerWeb?: (fingerprint: string) => { url: string } | undefined
       log: (line: string) => void
     },
   ) {}
@@ -1312,15 +1316,59 @@ export class NodeDevices {
     return this.view(fingerprint)
   }
 
-  /** The routes, mounted before `masterApi`: every one needs `testDevices.manage`. */
+  /**
+   * The workers whose pages a device ticket opens (`mintDeviceTicket`'s
+   * rule): connected, with a mesh name and a reported web address, and not
+   * the master's in-process co-worker. The Test devices page links a
+   * device named `<id>@<meshName>` to its worker by them.
+   */
+  deviceWorkers(): DeviceWorker[] {
+    const out: DeviceWorker[] = []
+    for (const node of this.options.registry.list()) {
+      if (
+        node.role !== 'worker' ||
+        !node.connected ||
+        node.meshName == null ||
+        node.host === IN_PROCESS ||
+        this.options.workerWeb?.(node.fingerprint) == null
+      )
+        continue
+      out.push({
+        meshName: node.meshName,
+        fingerprint: node.fingerprint,
+        name: node.name,
+      })
+    }
+    return out.sort((a, b) => a.meshName.localeCompare(b.meshName))
+  }
+
+  /**
+   * The routes, mounted before `masterApi`: `GET /api/v2/device-workers`
+   * needs `testDevices.read`; every configuration route `testDevices.manage`.
+   */
   routes(credentials: Credentials): Router {
     const router = Router()
+    router.get(
+      DEVICE_WORKERS_PATH,
+      authenticate(credentials),
+      json((_req, res) => {
+        allowRole(actorOf(res), 'testDevices.read')
+        return this.deviceWorkers()
+      }),
+    )
+    router.use(DEVICE_WORKERS_PATH, apiErrors)
     const base = '/api/v2/nodes/:fingerprint/devices'
     router.use(
       [base, `${base}/:id`],
       express.json({ limit: '1mb' }),
       authenticate(credentials),
     )
+    // `master` names the master's own engine, for a page that has not
+    // learned the master's fingerprint.
+    const node = (req: express.Request): string => {
+      const named = String(req.params.fingerprint)
+      return named === 'master' ? this.options.fingerprint : named
+    }
     const manager = (res: express.Response): Actor => {
       const actor = actorOf(res)
       allowRole(actor, 'testDevices.manage')
@@ -1344,24 +1392,17 @@ export class NodeDevices {
       base,
       refusals((req, res) => {
         manager(res)
-        return this.view(String(req.params.fingerprint))
+        return this.view(node(req))
       }),
     )
     router.put(
       base,
-      refusals((req, res) =>
-        this.replace(manager(res), String(req.params.fingerprint), req.body),
-      ),
+      refusals((req, res) => this.replace(manager(res), node(req), req.body)),
     )
     router.put(
       `${base}/:id`,
       refusals((req, res) =>
-        this.put(
-          manager(res),
-          String(req.params.fingerprint),
-          String(req.params.id),
-          req.body,
-        ),
+        this.put(manager(res), node(req), String(req.params.id), req.body),
       ),
     )
     router.delete(
@@ -1370,7 +1411,7 @@ export class NodeDevices {
         async (req, res) =>
           await this.remove(
             manager(res),
-            String(req.params.fingerprint),
+            node(req),
             String(req.params.id),
             req.query.endLeases === 'true',
           ),

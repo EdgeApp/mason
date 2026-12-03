@@ -479,8 +479,6 @@ export interface HubStatus {
   /** The --advertise address, when set. */
   addr?: string
   listen?: string
-  /** Address and port bound by the hub’s public HTTPS dashboard. */
-  webAddr?: string
   tls?: boolean
   /** False with --no-mdns. */
   mdns: boolean
@@ -796,8 +794,6 @@ export interface DaemonInfo {
   version: string
   socketPath: string
   httpAddr?: string
-  /** Address and port bound by the hub’s public HTTPS dashboard. */
-  webAddr?: string
   startedAt: string
   startArgs?: string[]
   runDir: string

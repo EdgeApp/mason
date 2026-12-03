@@ -426,7 +426,7 @@ func TestListener_RunServesBothSocketsAndLeavesTheirDirectory(t *testing.T) {
 				t.Fatalf("socket dir: %v %v", st, err)
 			}
 			info, err := readInfoAt(HubRunDir())
-			if err != nil || info.FrontSocket != front || info.SocketPath != admin || info.HTTPAddr != "" || info.WebAddr != "" {
+			if err != nil || info.FrontSocket != front || info.SocketPath != admin || info.HTTPAddr != "" {
 				t.Fatalf("daemon.json: %+v %v", info, err)
 			}
 			// Both sockets answer.
@@ -517,7 +517,7 @@ func TestReadyLine(t *testing.T) {
 		{"127.0.0.1:1", "/f", "READY socket=/a http=127.0.0.1:1 front=/f pid=7"},
 	}
 	for _, c := range cases {
-		if got := readyLine("/a", c.http, c.front, 7, ""); got != c.want {
+		if got := readyLine("/a", c.http, c.front, 7); got != c.want {
 			t.Errorf("readyLine(%q, %q) = %q", c.http, c.front, got)
 		}
 	}

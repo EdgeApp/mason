@@ -75,6 +75,8 @@ describe('Settings', () => {
         '#signIn',
         '#cloud',
         '#nodeTypes',
+        '#testDevices',
+        '#testSecrets',
       ],
     )
     assert.equal(links[0]!.getAttribute('aria-current'), 'true')
@@ -88,6 +90,8 @@ describe('Settings', () => {
       'signIn',
       'cloud',
       'nodeTypes',
+      'testDevices',
+      'testSecrets',
     ])
       assert.ok(document.getElementById(id), id)
     // The cards come in the index's order: Cluster right after Host.
@@ -117,6 +121,7 @@ describe('Settings', () => {
           'apple.change',
           'keys.revoke',
           'keys.create',
+          'testDevices.manage',
         ]),
       },
       'manager',

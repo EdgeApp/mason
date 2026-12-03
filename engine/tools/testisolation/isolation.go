@@ -57,7 +57,7 @@ var netCalls = map[string]bool{
 }
 
 // portFlags take an address or port.
-var portFlags = map[string]bool{"http": true, "listen": true, "web-port": true, "target-hub": true}
+var portFlags = map[string]bool{"http": true, "listen": true, "target-hub": true}
 
 // Check parses every *_test.go under root and reports each site that breaks
 // a rule and is not in allow (keyed by Finding.Key, valued by the reason):
@@ -66,7 +66,7 @@ var portFlags = map[string]bool{"http": true, "listen": true, "web-port": true, 
 //     with no t.Setenv("HOME", …) before it in its function literal or one
 //     that encloses it;
 //  2. a dial or listen on a literal address with a fixed port;
-//  3. --http, --listen, --web-port or --target-hub given a literal fixed
+//  3. --http, --listen or --target-hub given a literal fixed
 //     address or port, as two literals or one "--flag=value" literal;
 //  4. exec.Command or exec.CommandContext of launchctl;
 //  5. a package whose test build depends on pkg/daemon with no TestMain that

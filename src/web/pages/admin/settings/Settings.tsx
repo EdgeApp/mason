@@ -1,9 +1,10 @@
 // Settings, on the master for managers and administrators
 // (screen-10-settings, screen-10b-settings-more): a section index beside
 // the cards — Apple ID and signing, API keys, GitHub, Host, Cluster,
-// Storage, Sign-in, Cloud budget, Node types — and links to the other
-// administration pages. Each card reads its own area and shows its own
-// loading, empty and error states. Everyone here reads; settings.change
+// Storage, Sign-in, Cloud budget, Node types, Test devices, Test secrets —
+// and links to the other administration pages. Each card reads its own
+// area and shows its own loading, empty and error states. testDevices.manage
+// edits Test devices and Test secrets. Everyone here reads; settings.change
 // edits GitHub, storage, the budget and node types, and reads the host and
 // the cluster's offline grace; administrators (signIn.change) also change
 // the host, the offline grace, the master address and the sign-in methods;
@@ -25,6 +26,8 @@ import { BudgetCard, HostCard } from './host.js'
 import { KeysCard } from './keys.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import { SignInCard } from './signIn.js'
+import { TestDevicesCard } from './testDevices.js'
+import { TestSecretsCard } from './testSecrets.js'
 
 /** The sections, in the order the cards come. */
 const SECTIONS: ReadonlyArray<{
@@ -42,6 +45,8 @@ const SECTIONS: ReadonlyArray<{
   { id: 'signIn', label: 'Sign-in', needs: 'settings.change' },
   { id: 'cloud', label: 'Cloud budget', needs: 'settings.change' },
   { id: 'nodeTypes', label: 'Node types', needs: 'settings.change' },
+  { id: 'testDevices', label: 'Test devices', needs: 'testDevices.manage' },
+  { id: 'testSecrets', label: 'Test secrets', needs: 'testDevices.manage' },
 ]
 
 const RELATED: ReadonlyArray<{ to: string; label: string; icon: IconName }> = [
@@ -126,6 +131,12 @@ export function SettingsPage(): JSX.Element {
               <SignInCard host={host} admin={admin} />
               <BudgetCard />
               <NodeTypesCard />
+            </>
+          )}
+          {may('testDevices.manage') && (
+            <>
+              <TestDevicesCard />
+              <TestSecretsCard />
             </>
           )}
         </div>
