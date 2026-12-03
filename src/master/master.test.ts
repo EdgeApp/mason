@@ -925,13 +925,14 @@ describe('Master database, setup and import', function () {
     database.db.close()
   })
 
-  it('migration 39 adds the test-machine tables and the SSH certificates', () => {
+  it('migration 39 adds the test-machine tables and the SSH certificates, and test_storage where 38 did not', () => {
     const file = path.join(root, 'migration-39.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db.exec(`
       DROP TABLE test_machine_output;
       DROP TABLE test_machines;
       DROP TABLE ssh_certificates;
+      DROP TABLE test_storage;
       UPDATE meta SET value='38' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
@@ -948,6 +949,15 @@ describe('Master database, setup and import', function () {
       'test_machine_output',
       'test_machines',
     ])
+    // A Machines-lane database at 38 had no test_storage: 39 makes it.
+    assert.notEqual(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='index' AND name='test_storage_state'",
+        )
+        .get(),
+      undefined,
+    )
     assert.equal(
       (
         db
