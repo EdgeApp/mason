@@ -3462,7 +3462,7 @@ machine stays `creating` until the agent has connected.
 | `initializing` | The init script runs, as root under a login shell. |
 | `ready` | It answered, and its script (if any) exited 0. |
 | `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
-| `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 20): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
+| `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
 
 A provider error destroys the machine with reason `create-failed: <error>`;
@@ -3507,7 +3507,7 @@ key (owner) or project (`none` until a run names one). A
 own. Nothing is refused on these totals. Beside the rows and their
 `total`, `snapshots` is one instance-wide line: the snapshots of test
 machines stored in the month and their storage (see [section
-20](#20-snapshots-of-test-machines)), the same in every answer.
+22](#22-snapshots-of-test-machines)), the same in every answer.
 
 ```ts
 import type { TestMachineSpend } from "@mason/api";
@@ -3539,7 +3539,7 @@ the regions that win a price tie, first first; `maxTtlMinutes`, the longest
 TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
 `snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
 (default 168, seven days), read at each use of the snapshot (see
-[section 20](#20-snapshots-of-test-machines)). A write stores the area whole:
+[section 22](#22-snapshots-of-test-machines)). A write stores the area whole:
 a field left out is absent, and its default applies.
 
 ### mason machine
