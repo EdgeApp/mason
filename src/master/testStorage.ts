@@ -19,7 +19,13 @@ import {
   type SpaceCredentials,
 } from './cloud/spaces.js'
 import type { MasterDatabase } from './database.js'
-import type { SpendRow, SpendSource } from './machines/spend.js'
+import {
+  hoursWithin,
+  monthEnd,
+  monthStart,
+  type SpendRow,
+  type SpendSource,
+} from './machines/spend.js'
 import { creatorLimitedRole } from './keys.js'
 import { allow, can } from './permissions.js'
 import { Forbidden, type Actor, type Role } from './roles.js'
@@ -56,6 +62,9 @@ export interface TestStorageEvents {
 
 /** A provider or Spaces failure after the gates: answered 502 with its sentence. */
 export class TestStorageUpstream extends Error {}
+
+/** The month's cloud spend could not be read, so the budget is closed: answered 503. */
+export class TestStorageUnavailable extends Error {}
 
 export const testStorageDefaults: TestStorageSetting = {
   defaultTtlHours: 168,
@@ -115,8 +124,12 @@ export interface TestStorageOptions {
     regions?: string[]
   }
   events?: TestStorageEvents
-  /** Why the cloud budget refuses a create: the pools' last pass found it spent. */
-  budgetRefusal?: () => string | undefined
+  /**
+   * Why the one cloud budget refuses a create, read when the create asks:
+   * this month's spend is at or over it. Throws `TestStorageUnavailable`
+   * when the spend cannot be read.
+   */
+  budgetRefusal?: () => Promise<string | undefined> | string | undefined
   /** The reaper's pass interval: ten minutes. */
   tickMs?: number
   log?: (line: string) => void
@@ -144,15 +157,6 @@ const setupKeyName = (masterId: string, name: string): string =>
 /** The usage pass's setup key of a cloud account, before `withSetupKey`'s `-setup`. */
 const usageKeyName = (masterId: string, account: string): string =>
   `mason-tsu-${masterId}-${account}`
-
-/** The length of the UTC month holding `at`. */
-const monthLength = (at: number): number => {
-  const date = new Date(at)
-  return (
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) -
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
-  )
-}
 
 const wholeNumber = (value: unknown, low: number, high: number): boolean =>
   typeof value === 'number' &&
@@ -441,7 +445,7 @@ export class TestStorage {
       throw new Conflict(
         'The master is stopping; make the Space once it is back',
       )
-    const budget = this.options.budgetRefusal?.()
+    const budget = await this.options.budgetRefusal?.()
     if (budget != null) throw new Conflict(budget)
     const { id: account, provider } = this.account()
     const now = this.now()
@@ -1148,17 +1152,10 @@ export class TestStorage {
   }
 
   /**
-   * Test storage's spend in `[start, end)`, in dollars: each Space's
-   * measured bytes at `SPACES_GB_MONTH`, for the share of the month it was
-   * alive. A deleted Space stops counting at `deleted_at`.
-   */
-  spendBetween(start: number, end: number): number {
-    return this.spendRows(start, end).reduce((sum, row) => sum + row.dollars, 0)
-  }
-
-  /**
    * Test storage's source of cloud spend, beside the pools' and test
-   * machines': one row per Space, charged to its owner.
+   * machines': a row per Space, charged to its owner, of its measured bytes
+   * at `SPACES_GB_MONTH` for the share of the month it was alive. A deleted
+   * Space stops counting at `deleted_at`.
    */
   spendSource(): SpendSource {
     return {
@@ -1175,7 +1172,7 @@ export class TestStorage {
   }
 
   private spendRows(start: number, end: number): SpendRow[] {
-    const month = monthLength(start)
+    const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
     return (
       this.db
         .prepare(
@@ -1188,18 +1185,17 @@ export class TestStorage {
         created_at: number
         deleted_at: number | null
       }>
-    ).map((row) => {
-      const share =
-        (Math.min(row.deleted_at ?? end, end) -
-          Math.max(row.created_at, start)) /
-        month
-      return {
-        kind: 'testStorage',
-        owner: row.owner,
-        item: row.name,
-        dollars: (Math.max(0, share) * row.bytes * SPACES_GB_MONTH) / 2 ** 30,
-      }
-    })
+    ).map((row) => ({
+      kind: 'testStorage',
+      owner: row.owner,
+      item: row.name,
+      dollars:
+        ((hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
+          monthHours) *
+          row.bytes *
+          SPACES_GB_MONTH) /
+        2 ** 30,
+    }))
   }
 
   /** Spaces whose teardown has failed ten times or more, for the master's notices. */

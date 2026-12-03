@@ -2,7 +2,7 @@ import express, { Router, type ErrorRequestHandler } from 'express'
 import { TEST_STORAGE_PATH } from '../shared/api/testStorage.js'
 import { actorOf, apiErrors, authenticate, json } from './api.js'
 import type { Master } from './runtime.js'
-import { TestStorageUpstream } from './testStorage.js'
+import { TestStorageUnavailable, TestStorageUpstream } from './testStorage.js'
 
 /**
  * `/api/v2/test-storage`: private test Spaces, each with a key scoped to
@@ -49,6 +49,8 @@ export function testStorageApi(master: Master): Router {
   const upstream: ErrorRequestHandler = (error, req, res, next) => {
     if (error instanceof TestStorageUpstream)
       res.status(502).json({ error: error.message })
+    else if (error instanceof TestStorageUnavailable)
+      res.status(503).json({ error: error.message })
     else apiErrors(error, req, res, next)
   }
   router.use(TEST_STORAGE_PATH, upstream)

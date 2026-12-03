@@ -19,6 +19,7 @@ import {
   asTestStorageRequest,
   TestStorage,
   testStorageArea,
+  TestStorageUnavailable,
   TestStorageUpstream,
   type TestStorageEvent,
   type TestStorageRow,
@@ -54,6 +55,8 @@ describe('Test storage', function () {
   let holding: boolean
   /** What the cloud budget answers a create. */
   let budget: string | undefined
+  /** What reading the budget throws: a spend that cannot be read. */
+  let budgetError: Error | undefined
   let storage: TestStorage
   let mona: Actor
   let max: Actor
@@ -92,7 +95,11 @@ describe('Test storage', function () {
       accounts: () => accounts,
       provider: (id) =>
         accounts.some((entry) => entry.id === id) ? cloud : undefined,
-      budgetRefusal: () => budget,
+      budgetRefusal: async () => {
+        await Promise.resolve()
+        if (budgetError != null) throw budgetError
+        return budget
+      },
       spaces: {
         endpoint: route.endpoint,
         fetch: (async (url: string | URL, init?: RequestInit) => {
@@ -167,6 +174,7 @@ describe('Test storage', function () {
     holdWhen = (url): boolean => /\/mason-check\//.test(url)
     holding = false
     budget = undefined
+    budgetError = undefined
     storage = make()
     mona = person('Mona', 'manager')
     max = person('Max', 'manager')
@@ -1733,28 +1741,59 @@ describe('Test storage', function () {
         )
     }
 
-    it('TS33 prices stored bytes at $0.02 per GiB-month for the share of the month each Space was alive', () => {
+    const spent = async (start: number, end: number): Promise<number> =>
+      (await storage.spendSource().rows(start, end)).reduce(
+        (sum, row) => sum + row.dollars,
+        0,
+      )
+
+    it('TS33 prices stored bytes at $0.02 per GiB-month for the share of the month each Space was alive, one row per Space charged to its owner', async () => {
       // November 2026 has 30 days.
       const start = Date.UTC(2026, 10, 1)
       const end = Date.UTC(2026, 11, 1)
       insert('half', 10 * GIB, start, start + 15 * DAY)
-      assert(Math.abs(storage.spendBetween(start, end) - 0.1) < 1e-9)
+      assert(Math.abs((await spent(start, end)) - 0.1) < 1e-9)
       // Deleted before the month: nothing.
       insert('before', 100 * GIB, start - 20 * DAY, start - DAY)
-      assert(Math.abs(storage.spendBetween(start, end) - 0.1) < 1e-9)
+      assert(Math.abs((await spent(start, end)) - 0.1) < 1e-9)
       // Made mid-month and still alive: prorated to the month's end, or to now.
       insert('late', 10 * GIB, start + 15 * DAY, null)
-      assert(Math.abs(storage.spendBetween(start, end) - 0.2) < 1e-9)
-      assert(
-        Math.abs(storage.spendBetween(start, start + 18 * DAY) - 0.12) < 1e-9,
-      )
+      assert(Math.abs((await spent(start, end)) - 0.2) < 1e-9)
+      assert(Math.abs((await spent(start, start + 18 * DAY)) - 0.12) < 1e-9)
       // Not measured yet: nothing.
       insert('unmeasured', 0, start, null)
-      assert(Math.abs(storage.spendBetween(start, end) - 0.2) < 1e-9)
+      assert(Math.abs((await spent(start, end)) - 0.2) < 1e-9)
       // Alive all of December: its whole month.
-      assert(
-        Math.abs(storage.spendBetween(end, Date.UTC(2027, 0, 1)) - 0.2) < 1e-9,
+      assert(Math.abs((await spent(end, Date.UTC(2027, 0, 1))) - 0.2) < 1e-9)
+      assert.deepEqual(
+        (await storage.spendSource().rows(start, end)).map(
+          ({ kind, owner, item }) => ({ kind, owner, item }),
+        ),
+        ['half', 'late'].map((item) => ({
+          kind: 'testStorage',
+          owner: 'account:1',
+          item,
+        })),
       )
+    })
+
+    it('TS34b a create is refused, writing no row, while the budget cannot be read', async () => {
+      budgetError = new TestStorageUnavailable(
+        'The monthly cloud budget cannot be checked: the meter is down',
+      )
+      await assert.rejects(create(mona, { name: 'unread-budget' }), (error) => {
+        assert(error instanceof TestStorageUnavailable)
+        return true
+      })
+      assert.equal(
+        database.db
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='unread-budget'",
+          )
+          .get()!.n,
+        0,
+      )
+      assert.deepEqual(keyNames(), [])
     })
 
     it('TS34 a create is refused, writing no row, while the budget is spent', async () => {
