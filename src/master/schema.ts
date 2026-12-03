@@ -853,32 +853,7 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // test_machines there and no test_storage.
   (db): void => {
     createTestStorage(db)
-    db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
-      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
-      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
-      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
-      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
-      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
-      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
-      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
-      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
-      machine_key TEXT NOT NULL, reach_token_hash TEXT,
-      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','destroying','destroyed')),
-      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
-      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
-      destroyed_at INTEGER
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
-    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
-    CREATE TABLE IF NOT EXISTS test_machine_output (
-      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
-      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS ssh_certificates (
-      serial INTEGER PRIMARY KEY, machine TEXT NOT NULL, principal TEXT NOT NULL,
-      key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
-      valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
-    ) STRICT;`)
+    createTestMachines(db)
   },
   // 40: address pairs' assignments: a row per claim of a pool pair by a test
   // machine, per span the pair's reserved IP was on a droplet outside Mason
@@ -921,8 +896,13 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // widen a CHECK, so `test_machines` is rebuilt with its rows (and
   // `test_machine_output` with it, to move its reference). Snapshots and
   // restores keep the provider's action id, so a restarted master resumes
-  // the action. Rows are never deleted, so ids are never reused.
-  (db): void => migrateTestSnapshots(db),
+  // the action. Rows are never deleted, so ids are never reused. It first
+  // makes 39's tables: a database a Cloud-lane build took to 39 (the mesh
+  // and Device Farm) has none, since that 39 is not this one.
+  (db): void => {
+    createTestMachines(db)
+    migrateTestSnapshots(db)
+  },
   // 43: Device Farm's sessions, one row per session the master's engine
   // started: its account, holder and billed minutes, priced at the
   // account's price per minute when it began.
@@ -943,6 +923,39 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       price_per_minute REAL NOT NULL
     ) STRICT;`),
 ]
+
+/**
+ * Migration 39's test machines, their output and the relay's SSH
+ * certificates, which 42 replays before its rebuild.
+ */
+function createTestMachines(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_machine_output (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS ssh_certificates (
+      serial INTEGER PRIMARY KEY, machine TEXT NOT NULL, principal TEXT NOT NULL,
+      key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
+      valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
+    ) STRICT;`)
+}
 
 /** Migration 40's address pair assignments and their indexes. */
 function createAddressAssignments(db: DatabaseSync): void {
