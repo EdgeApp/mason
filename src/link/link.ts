@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { Duplex } from 'node:stream'
 import type { Frame, Wire } from './wire.js'
 
 /** Link protocol major version; peers with another major are refused. */
@@ -222,6 +223,56 @@ export class Stream extends EventEmitter {
     this.emit('abort', reason)
     this.link.forgetStream(this.id)
   }
+}
+
+/**
+ * A link stream as a Node duplex, for code that takes a socket. What the
+ * duplex is written goes out paced by the stream's credit; what arrives is
+ * granted back only as the duplex's reader takes it, so a slow reader
+ * slows the writer at the other end. Ending the duplex ends the stream's
+ * sending. Destroying it before both ends have finished aborts the stream,
+ * and an abort destroys the duplex.
+ */
+export function streamDuplex(stream: Stream): Duplex {
+  stream.holdCredit()
+  let owed = 0
+  let sent = false
+  let received = false
+  const duplex = new Duplex({
+    read(): void {
+      if (owed === 0) return
+      const bytes = owed
+      owed = 0
+      stream.grant(bytes)
+    },
+    write(chunk: Buffer, _encoding, done): void {
+      stream.write(chunk).then(
+        () => done(),
+        (error: Error) => done(error),
+      )
+    },
+    final(done): void {
+      sent = true
+      stream.end()
+      done()
+    },
+    destroy(error, done): void {
+      if (!sent || !received) stream.abort(error?.message ?? 'Stream closed')
+      done(error)
+    },
+  })
+  stream.on('data', (chunk: Buffer) => {
+    if (duplex.push(chunk)) stream.grant(chunk.length)
+    else owed += chunk.length
+  })
+  stream.once('end', () => {
+    received = true
+    duplex.push(null)
+  })
+  stream.once('abort', (reason: string) => {
+    duplex.destroy(new LinkError(reason, 'closed'))
+  })
+  return duplex
 }
 
 export interface LinkOptions {

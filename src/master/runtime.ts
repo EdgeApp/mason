@@ -84,6 +84,7 @@ import { CloudSpend } from './machines/spend.js'
 import { OnwardConnections } from './relay/onward.js'
 import { auditRecords, type RelayRecords } from './relay/records.js'
 import { SshRelay } from './relay/relay.js'
+import { acceptForwardedSsh } from './relay/websocket.js'
 import { SshCa, sshCaArea } from './relay/sshCa.js'
 import {
   testMachinesArea,
@@ -791,6 +792,13 @@ export class Master {
       },
       live: (params, stream): void => {
         masterLiveStream(this, params, stream)
+      },
+      ssh: (params, stream): void => {
+        acceptForwardedSsh(
+          { keys: this.keys, machines: this.testMachines, relay: this.relay },
+          params,
+          stream,
+        )
       },
       password: {
         parameters: (username): unknown => this.auth.parameters(username),
