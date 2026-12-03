@@ -1298,6 +1298,7 @@ describe('Master database, setup and import', function () {
     snapshotsMade.db.exec(`
       DROP TABLE test_storage; DROP TABLE address_assignments;
       DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
+      DROP TABLE device_farm_sessions;
       ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
       INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,created_at,expires_at,from_snapshot)
         VALUES('tm-ssssssssss','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','ready',1,2,'ts-ssssssssss');
@@ -1338,7 +1339,7 @@ describe('Master database, setup and import', function () {
       DROP TABLE test_restores; DROP TABLE test_snapshots;
       DROP TABLE test_machine_output; DROP TABLE test_machines;
       DROP TABLE ssh_certificates; DROP TABLE address_assignments;
-      DROP TABLE test_storage;
+      DROP TABLE test_storage; DROP TABLE device_farm_sessions;
       INSERT INTO mesh_ca(id,master_name,certificate,private_key,created_at) VALUES(1,'m','c','k',1);
       UPDATE meta SET value='38' WHERE key='master_schema';`)
     meshMade.db.close()
