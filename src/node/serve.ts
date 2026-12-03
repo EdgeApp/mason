@@ -62,10 +62,16 @@ import { workerApp, workerSessionKey } from '../worker/web.js'
 import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
 import {
   EngineSupervisor,
+  nodeName,
   type EngineOptions,
   type EngineStatus,
 } from './engine.js'
 import { MeshMember, savedMeshName } from './mesh.js'
+import { openLogsDb } from './logsDb.js'
+import { LogOutbox, OUTBOX_BOUND_BYTES } from './logOutbox.js'
+import { AuditPump } from './auditPump.js'
+import { LogForwarder, logNodeMethods } from './logForwarder.js'
+import { daemonLogPath, SystemLogCapture } from './systemLog.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -158,6 +164,8 @@ export interface NodeOptions {
    * it); a co-worker uses its master's. Without it no engine starts.
    */
   engine?: EngineOptions
+  /** Tests: the most `data` a worker's or host's log outbox holds before it drops system lines. */
+  logOutboxBound?: number
   /** Worker internals for tests. */
   workerOptions?: Pick<
     WorkerOptions,
@@ -235,6 +243,14 @@ export interface RunningNode {
   engine?: EngineSupervisor
   /** Its member of the cluster mesh. */
   mesh: MeshMember
+  /** Its `logs.sqlite` outbox: audit records (and system lines, when shipped) on their way to the store. */
+  logOutbox: LogOutbox
+  /** On a node with an engine: the reader of its audit records. */
+  auditPump?: AuditPump
+  /** On a worker or host: the sender of its outbox to the master. */
+  logForwarder?: LogForwarder
+  /** Its system-log lines into the outbox, when the master turns shipping on. */
+  systemLog: SystemLogCapture
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -362,9 +378,16 @@ function boundPort(server: Server): number {
 /** Starts a node: takes the data directory, then serves its roles. */
 export async function startNode(
   options: NodeOptions,
-  log: (line: string) => void = console.log,
+  print: (line: string) => void = console.log,
   handlers: Record<string, ControlHandler> = {},
 ): Promise<RunningNode> {
+  // Every line is printed, and kept as a system-log line while the master
+  // asks for them.
+  let capture: SystemLogCapture | undefined
+  const log = (line: string): void => {
+    print(line)
+    capture?.line(line)
+  }
   if (options.coWorker && options.role !== 'master')
     throw new Error('--worker is only for a master')
   const dir = prepareDataDir(options.data)
@@ -397,6 +420,15 @@ export async function startNode(
       databases.set(name, db)
       cleanup.push(() => db.close())
     }
+    // The audit log's own database, on every role, never in a backup.
+    const logsDb = openLogsDb(dir, options.role)
+    cleanup.push(() => logsDb.close())
+    const logOutbox = new LogOutbox(
+      logsDb,
+      options.role === 'master'
+        ? {}
+        : { boundBytes: options.logOutboxBound ?? OUTBOX_BOUND_BYTES },
+    )
     // The device engine starts before the web listener and, as cleanup runs
     // in reverse, stops after it.
     let engine: EngineSupervisor | undefined
@@ -412,6 +444,21 @@ export async function startNode(
       port: meshPort,
       log,
     })
+    const logName = (): string =>
+      engine?.name ?? savedMeshName(dir) ?? nodeName()
+    const systemLog = new SystemLogCapture({
+      outbox: logOutbox,
+      node: logName,
+      role: options.role,
+      daemonLog: (): string | undefined =>
+        engine == null ? undefined : daemonLogPath(engine.home),
+    })
+    capture = systemLog
+    cleanup.push(() => {
+      systemLog.stop()
+      capture = undefined
+    })
+    let auditPump: AuditPump | undefined
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const supervisor = new EngineSupervisor(
@@ -420,11 +467,13 @@ export async function startNode(
           ...(saved == null ? {} : { name: saved }),
           meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
           masonVersion: version,
+          auditDir: path.join(dir, 'engine', 'audit'),
           ...options.engine,
           onReady: (): void => {
             options.engine?.onReady?.()
             meshMember.ready()
             deviceFarmReady?.()
+            auditPump?.wake()
           },
         },
         log,
@@ -432,6 +481,11 @@ export async function startNode(
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
       supervisor.start()
+      // The engine's records go into the outbox; on the master, the store drains it.
+      const pump = new AuditPump({ engine: supervisor, outbox: logOutbox, log })
+      auditPump = pump
+      pump.start()
+      cleanup.push(() => pump.stop())
     }
     const engineStatus = (): EngineStatus | undefined => engine?.status()
     const webOptions: WebOptions = {
@@ -489,6 +543,7 @@ export async function startNode(
             ...options.masterOptions,
             scratch: privateScratch(dir),
             dir,
+            logOutbox,
             // Its engine's mesh listener; a master without an engine has none.
             ...(engine == null ? {} : { meshPort }),
           })
@@ -648,6 +703,30 @@ export async function startNode(
           })
     }
     let links: NodeLinks | undefined
+    // A worker's or host's records go to the master over the link.
+    const logForwarder =
+      options.role === 'master'
+        ? undefined
+        : new LogForwarder({
+            outbox: logOutbox,
+            link: (): Link | undefined => workerLink(),
+            log,
+          })
+    if (logForwarder != null) {
+      logForwarder.start()
+      cleanup.push(() => logForwarder.stop())
+    }
+    // An outbox over its bound with records it never drops says so hourly.
+    const outboxNotice = setInterval(
+      () => {
+        const notice = logOutbox.notice()
+        if (notice != null) log(notice)
+      },
+      60 * 60 * 1000,
+    )
+    outboxNotice.unref()
+    cleanup.push(() => clearInterval(outboxNotice))
+    const logMethods = logNodeMethods({ capture: systemLog })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
     const workerDb = databases.get('worker.sqlite')
@@ -737,15 +816,18 @@ export async function startNode(
         ...worker?.methods().requests,
         ...meshMember.methods().requests,
         ...options.nodeMethods?.requests,
+        ...logMethods.requests,
       },
       events: {
         ...replicaLink?.methods().events,
         ...meshMember.methods().events,
         ...options.nodeMethods?.events,
+        ...logMethods.events,
       },
       streams: {
         ...worker?.methods().streams,
         ...options.nodeMethods?.streams,
+        ...logMethods.streams,
       },
     })
     if (link != null) {
@@ -762,19 +844,23 @@ export async function startNode(
                   ...hostRuntime?.methods().requests,
                   ...meshMember.methods().requests,
                   ...options.nodeMethods?.requests,
+                  ...logMethods.requests,
                 },
                 events: {
                   ...hostRuntime?.methods().events,
                   ...meshMember.methods().events,
                   ...options.nodeMethods?.events,
+                  ...logMethods.events,
                 },
                 streams: {
                   ...hostRuntime?.methods().streams,
                   ...options.nodeMethods?.streams,
+                  ...logMethods.streams,
                 },
               },
         onLink: (opened) => {
           worker?.flushSoon()
+          logForwarder?.connected()
           replicaLink?.connected(opened)
           void hostRuntime
             ?.connected()
@@ -856,6 +942,8 @@ export async function startNode(
         workerLink = (): Link | undefined => (local.closed ? undefined : local)
         await nodes.attachLocal(masterWire, identity.fingerprint, hostname())
       }
+      // The master's own lines ship when its nodes' do.
+      master.logs.onShipping((on) => systemLog.setEnabled(on))
       master.start(options.pollMs)
     }
     if (options.role === 'master' && !configured())
@@ -897,6 +985,7 @@ export async function startNode(
       ...noticesOf([
         ...(webNotice == null ? [] : [webNotice]),
         ...(master?.notices() ?? []),
+        ...(logOutbox.notice() == null ? [] : [logOutbox.notice()!]),
       ]),
     })
     const nodeHandlers: Record<string, ControlHandler> = {
@@ -984,6 +1073,10 @@ export async function startNode(
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
       ...(engine == null ? {} : { engine }),
       mesh: meshMember,
+      logOutbox,
+      ...(auditPump == null ? {} : { auditPump }),
+      ...(logForwarder == null ? {} : { logForwarder }),
+      systemLog,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),

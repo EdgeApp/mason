@@ -211,6 +211,9 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
       '/cloud',
       '/cloud/devicefarm',
       '/cloud/devicefarm/budget',
+      '/audit',
+      '/audit/ack',
+      '/audit?after=0',
     ]) {
       const refused = await fetch(`${base}${PREFIX}${route}`)
       assert.equal(refused.status, 404, route)
@@ -233,6 +236,33 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
     front.seen.length = 1
     // A path that only starts like the prefix is not the proxy's.
     assert.equal((await fetch(`${base}${PREFIX}x/devices`)).status, 418)
+  })
+
+  it('signs the client’s address and its X-Mason-Client-Label, cleaned as a lease label', async () => {
+    actor = { role: 'developer', label: 'key:7' }
+    engine = running()
+    const payload = (): Principal =>
+      JSON.parse(
+        Buffer.from(
+          front.principals.at(-1)!.split('.')[1]!,
+          'base64url',
+        ).toString(),
+      ) as Principal
+    for (const [sent, label] of [
+      ['  ci run 7 ', 'ci run 7'],
+      [Buffer.from('café ☕').toString('latin1'), 'café ☕'],
+      ['x'.repeat(70), 'x'.repeat(64)],
+      [' \t ', undefined],
+    ] as const) {
+      const reply = await fetch(`${base}${PREFIX}/devices`, {
+        headers: { 'x-mason-client-label': sent },
+      })
+      assert.equal(reply.status, 200)
+      assert.equal(payload().label, label, JSON.stringify(sent))
+      assert.equal(payload().addr, '127.0.0.1')
+    }
+    await fetch(`${base}${PREFIX}/devices`)
+    assert.equal(payload().label, undefined)
   })
 
   it('gates each request on testDevices.*: read to list, lease to use, lease or manage to end', async () => {
@@ -262,7 +292,9 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
         'node',
         'iat',
         'exp',
+        'addr',
       ])
+      assert.equal(payload.addr, '127.0.0.1')
       return { status: reply.status, body, perms: payload.perms }
     }
     const tester: Actor = { role: 'tester', label: 'key:t' }
