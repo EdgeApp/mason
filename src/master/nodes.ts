@@ -501,6 +501,8 @@ export class NodeRegistry extends EventEmitter {
    * A mesh member's unexpired mesh certificates are revoked in the same
    * transaction, so the removal's backup carries them; the in-process
    * worker's row, which carries the master's fingerprint, revokes nothing.
+   * Its `node_devices` and `node_engines` rows are deleted in the same
+   * transaction, except the master's own engine's.
    */
   remove(fingerprint: string): void {
     const row = this.row(fingerprint)
@@ -518,6 +520,17 @@ export class NodeRegistry extends EventEmitter {
             'UPDATE mesh_certificates SET revoked_at=? WHERE node_fingerprint=? AND revoked_at IS NULL AND not_after > ?',
           )
           .run(now, fingerprint, now)
+      // Its device configuration goes with it; under the master's own
+      // fingerprint (the in-process co-worker's row) it is the master's
+      // engine's, and stays.
+      if (fingerprint !== this.identity.fingerprint) {
+        this.db
+          .prepare('DELETE FROM node_devices WHERE node=?')
+          .run(fingerprint)
+        this.db
+          .prepare('DELETE FROM node_engines WHERE node=?')
+          .run(fingerprint)
+      }
       if (own) this.db.exec('COMMIT')
     } catch (error) {
       if (own) this.db.exec('ROLLBACK')

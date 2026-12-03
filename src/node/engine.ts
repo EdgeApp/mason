@@ -101,7 +101,11 @@ export interface EngineOptions {
   onReady?: () => void
 }
 
-/** The environment variables the engine gets from masond; nothing else, so no secret reaches it. */
+/**
+ * The environment variables the engine gets from masond; nothing else, so
+ * no secret reaches it. No `MAESTRO_TEAM_ID`: WebDriverAgent's team comes
+ * from the master's configuration.
+ */
 export const ENGINE_ENV = [
   'PATH',
   'HOME',
@@ -109,7 +113,6 @@ export const ENGINE_ENV = [
   'ANDROID_HOME',
   'ANDROID_SDK_ROOT',
   'DEVELOPER_DIR',
-  'MAESTRO_TEAM_ID',
   'MAESTRO_D_MOCK_DEVICES',
   'MAESTRO_D_MOCK_DEVICE_PROPS',
   'MASON_ENGINE_DISCOVERY',
@@ -296,8 +299,10 @@ export class EngineSupervisor {
   private healthTimer: unknown
   private stopping = false
   private exited: Promise<void> = Promise.resolve()
-  /** The engine stopped by `restartAs`, which starts again at once. */
+  /** The engine stopped by `restartAs` or `setPathPrefix`, which starts again at once. */
   private renaming: ChildProcess | undefined
+  /** The directory masond puts first on the engine's `PATH`. */
+  private pathPrefix: string | undefined
   private readonly meshListen: string | undefined
   private readonly masonVersion: string | undefined
   private readonly onReady: (() => void) | undefined
@@ -470,7 +475,33 @@ export class EngineSupervisor {
     const env: NodeJS.ProcessEnv = {}
     for (const name of ENGINE_ENV)
       if (this.env[name] != null) env[name] = this.env[name]
+    if (this.pathPrefix != null)
+      env.PATH =
+        env.PATH == null || env.PATH === ''
+          ? this.pathPrefix
+          : `${this.pathPrefix}${path.delimiter}${env.PATH}`
     return env
+  }
+
+  /** The directory first on the engine's `PATH` (the node's adb path), if any. */
+  get pathFirst(): string | undefined {
+    return this.pathPrefix
+  }
+
+  /**
+   * Puts a directory first on the engine's `PATH` (the node's adb path),
+   * or none. With `restart`, a running engine stops and a new one starts
+   * at once with it; otherwise the next start takes it.
+   */
+  setPathPrefix(dir: string | undefined, restart: boolean): void {
+    if (dir === this.pathPrefix) return
+    this.pathPrefix = dir
+    if (!restart || this.child == null || this.stopping) return
+    this.log(
+      `engine: restarting with ${dir ?? 'no adb directory'} first on PATH`,
+    )
+    this.renaming = this.child
+    this.terminate(this.child)
   }
 
   /** `<data>/engine`, owner-only, and a new principal key in it. */
@@ -518,7 +549,7 @@ export class EngineSupervisor {
       this.paths.key,
       '--name',
       this.name,
-      '--share-local',
+      // It shares what config.json lists: the master's configuration.
       '--exit-with-stdin',
       ...(this.meshListen == null ? [] : ['--mesh-listen', this.meshListen]),
       ...(this.masonVersion == null

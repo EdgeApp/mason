@@ -55,6 +55,8 @@ export interface NodeView {
   meshName?: string | null
   /** Its engine's mesh port, as it reported it; null until it does. */
   meshPort?: number | null
+  /** The devices its configuration shares (Test devices). */
+  sharedDevices?: number
 }
 
 /** What `GET /api/v2/cloud/budget` answers. */
@@ -137,6 +139,7 @@ export const asNodeView = asObject<NodeView>({
   inventory: asUnknown,
   meshName: asOptional(asString),
   meshPort: asOptional(asNumber),
+  sharedDevices: asOptional(asNumber),
 })
 export const asNodeViews = asArray(asNodeView)
 

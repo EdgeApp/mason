@@ -88,6 +88,21 @@ export class FakeRepo {
   }
 }
 
+/**
+ * A test node's engine environment: `env` (the process's by default) with
+ * `MAESTRO_D_HOME` at `<root>/<name>-maestro-d`, which does not exist, so
+ * the node's first-boot seed never reads the test machine's own maestro-d
+ * hub, its home or its LaunchAgent plist (a non-default home's label is
+ * suffixed).
+ */
+export function isolatedEngineEnv(
+  root: string,
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...env, MAESTRO_D_HOME: path.join(root, `${name}-maestro-d`) }
+}
+
 export interface WorkerSpec {
   name: string
   /** Where the worker finds Xcodes and downloads tools. */
@@ -154,7 +169,8 @@ export async function cluster(
     masterOptions?: NodeOptions['masterOptions']
     /**
      * Runs a device engine on the master, every worker and every host, each
-     * with its own daemon home `<root>/<name>-daemon`; off by default.
+     * with its own daemon home `<root>/<name>-daemon` and maestro-d home
+     * `<root>/<name>-maestro-d` (absent); off by default.
      */
     engine?: Omit<EngineOptions, 'home'>
   } = {},
@@ -166,6 +182,8 @@ export async function cluster(
           engine: {
             ...options.engine,
             home: path.join(root, `${name}-daemon`),
+            // The seed never reads this machine's own maestro-d hub.
+            env: isolatedEngineEnv(root, name, options.engine.env),
           },
         }
   const repos = new Map<string, FakeRepo>()

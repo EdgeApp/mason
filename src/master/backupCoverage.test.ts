@@ -31,6 +31,11 @@ import {
   type BackupSetting,
 } from './backup.js'
 import { MeshCa } from './meshCa.js'
+import { EventEmitter } from 'node:events'
+import type { Link } from '../link/link.js'
+import { NodeDevices } from './nodeDevices.js'
+import type { NodeRegistry } from './nodes.js'
+import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 import { Settings } from './settings.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
@@ -61,6 +66,8 @@ const CONFIGURATION = [
   'identities',
   'invitations',
   'mesh_ca',
+  'node_devices',
+  'node_engines',
   'nodes',
   'person_invitations',
   'project_apps',
@@ -142,6 +149,8 @@ const SETTINGS_AREAS = [
   'nodeTypes',
   'signIn',
   'storage',
+  'testDevices',
+  'testSecrets',
 ]
 /** Tables that belong in `logs.sqlite`, never in `master.sqlite`. */
 const LOG_TABLES = ['device_commands', 'ssh_sessions', 'log_outbox']
@@ -480,6 +489,17 @@ describe('Backup coverage of the 1.x master schema', function () {
       await master.settings.set(localOperator, 'cluster', {
         offlineGraceHours: 24,
       })
+      await master.settings.set(localOperator, 'testDevices', {
+        leaseMaxMinutes: 120,
+      })
+      await master.settings.set(localOperator, 'testSecrets', {
+        shaping: { COVERAGE_TOKEN: 'coverage-shaping' },
+      })
+      // A node's device configuration: a shared device and its engine's row.
+      master.nodeDevices.replace(localOperator, c.fingerprint('w1'), {
+        devices: [{ id: 'mock-1', name: 'Coverage phone' }],
+        engine: { adbPath: '/opt/android/platform-tools/adb' },
+      })
       // Stored as the settings API stores a checked connection and a checked Space.
       const storage = {
         driver: 's3',
@@ -600,6 +620,10 @@ describe('Backup coverage of the 1.x master schema', function () {
           restored.db
             .prepare('SELECT 1 FROM mesh_certificates WHERE serial=?')
             .get(leaf.serial) != null,
+        )
+        assert.deepEqual(
+          rowsOf(restored.db, 'node_devices').length,
+          rowsOf(db, 'node_devices').length,
         )
         // The 1.x stand-in for §11's node_devices check.
         const nodes = (from: DatabaseSync): unknown[] =>
@@ -1221,6 +1245,136 @@ describe('Backup coverage of the 1.x master schema', function () {
         )
       } finally {
         snapshot.close()
+      }
+    })
+
+    it('U13.22q the node device configuration tables are configuration, and its settings areas are listed', () => {
+      for (const table of ['node_devices', 'node_engines'])
+        assert(CONFIGURATION.includes(table), table)
+      for (const area of ['testDevices', 'testSecrets'])
+        assert(SETTINGS_AREAS.includes(area), area)
+      assert(
+        c.master.master!.settings.names().includes('testSecrets'),
+        'registered',
+      )
+    })
+
+    it('U13.22r a node device change backs up within the debounce, with its audit row', async () => {
+      await quiet()
+      const master = c.master.master!
+      const fingerprint = c.fingerprint('w1')
+      const pushes = commits()
+      clock += 120_000
+      master.nodeDevices.put(localOperator, fingerprint, 'mock-r', {
+        name: 'Debounced phone',
+      })
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      assert.equal(runs().at(-1)!.status, 'succeeded')
+      assert.equal(commits(), pushes + 1)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.deepEqual(
+          {
+            ...snapshot
+              .prepare(
+                "SELECT name FROM node_devices WHERE node=? AND device='mock-r'",
+              )
+              .get(fingerprint),
+          },
+          { name: 'Debounced phone' },
+        )
+        assert(
+          snapshot
+            .prepare(
+              "SELECT 1 FROM audit WHERE action='testDevices.config' AND target=?",
+            )
+            .get(`${fingerprint}/mock-r`) != null,
+        )
+      } finally {
+        snapshot.close()
+      }
+    })
+
+    it('U13.22s a restored master pushes each node the configuration it pushed before the backup', async () => {
+      await quiet()
+      const master = c.master.master!
+      const fingerprint = c.fingerprint('w1')
+      master.nodeDevices.replace(localOperator, fingerprint, {
+        devices: [
+          { id: 'mock-1', name: 'Restored phone', capabilities: { a: 1 } },
+          { id: 'mock-2', description: 'Second', leaseMaxSeconds: 600 },
+        ],
+        engine: { adbPath: '/opt/adb' },
+      })
+      await master.settings.set(localOperator, 'testDevices', {
+        leaseMaxMinutes: 90,
+        installAppHosts: ['builds.example.test'],
+      })
+      const withoutRevision = (config: { revision?: number }): unknown => {
+        const { revision: _revision, ...rest } = config
+        void _revision
+        return rest
+      }
+      const before = withoutRevision(
+        master.nodeDevices.configFor(fingerprint, 0),
+      )
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, `nodes-restored-${Math.random()}.sqlite`)
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        const settings = new Settings(restored)
+        settings.register('testDevices', testDevicesArea({ teams: () => [] }))
+        settings.register(
+          'testSecrets',
+          testSecretsArea({ usedBy: () => undefined }),
+        )
+        const record = master.registry.get(fingerprint)!
+        const pushed: unknown[] = []
+        const link = {
+          closed: false,
+          peer: { fingerprint, version: record.version },
+          request: async (
+            method: string,
+            params: unknown,
+          ): Promise<unknown> => {
+            if (method === 'testDevices.seed') return { seed: null }
+            pushed.push(params)
+            return { revision: 1, appliedAt: 1 }
+          },
+        }
+        const registry = Object.assign(new EventEmitter(), {
+          get: (fp: string): typeof record | undefined =>
+            fp === fingerprint ? record : undefined,
+          link: (fp: string): typeof link | undefined =>
+            fp === fingerprint ? link : undefined,
+        })
+        const devices = new NodeDevices({
+          master: restored,
+          registry: registry as unknown as NodeRegistry,
+          settings,
+          fingerprint: c.master.identity.fingerprint,
+          own: (): { name: string } => ({ name: 'restored' }),
+          log: (): undefined => undefined,
+        })
+        await devices.linkUp(fingerprint, link as unknown as Link)
+        assert.equal(pushed.length, 1)
+        assert.deepEqual(
+          withoutRevision(pushed[0] as { revision: number }),
+          before,
+        )
+        devices.stop()
+      } finally {
+        restored.db.close()
       }
     })
 

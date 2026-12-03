@@ -63,6 +63,9 @@ import {
   type EngineStatus,
 } from './engine.js'
 import { MeshMember, savedMeshName } from './mesh.js'
+import { TestDevicesNode } from './testDevicesConfig.js'
+import { recordSeed } from './testDevicesSeed.js'
+import type { DiscoveredDevice } from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -223,6 +226,8 @@ export interface RunningNode {
   engine?: EngineSupervisor
   /** Its member of the cluster mesh. */
   mesh: MeshMember
+  /** Its side of its device configuration: the master's pushes, discovery, the seed. */
+  testDevices: TestDevicesNode
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -382,6 +387,16 @@ export async function startNode(
       port: meshPort,
       log,
     })
+    // Where its discovery reports go: the master's link, or in process on a master.
+    let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
+      false
+    const testDevicesNode = new TestDevicesNode({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      report: (devices): boolean => reportTo(devices),
+      log,
+    })
+    cleanup.push(() => testDevicesNode.stop())
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const supervisor = new EngineSupervisor(
@@ -394,12 +409,24 @@ export async function startNode(
           onReady: (): void => {
             options.engine?.onReady?.()
             meshMember.ready()
+            testDevicesNode.ready()
           },
         },
         log,
       )
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
+      // The first boot of this release records what this machine's
+      // maestro-d hub shared, before the engine is spawned; a later start
+      // puts the saved configuration back in place.
+      try {
+        recordSeed(dir, options.engine.env ?? process.env)
+      } catch (error) {
+        log(
+          `testDevices: could not record the first-boot seed: ${(error as Error).message}`,
+        )
+      }
+      testDevicesNode.start()
       supervisor.start()
     }
     const engineStatus = (): EngineStatus | undefined => engine?.status()
@@ -672,6 +699,7 @@ export async function startNode(
       requests: {
         ...worker?.methods().requests,
         ...meshMember.methods().requests,
+        ...testDevicesNode.methods().requests,
         ...options.nodeMethods?.requests,
       },
       events: {
@@ -697,6 +725,7 @@ export async function startNode(
                 requests: {
                   ...hostRuntime?.methods().requests,
                   ...meshMember.methods().requests,
+                  ...testDevicesNode.methods().requests,
                   ...options.nodeMethods?.requests,
                 },
                 events: {
@@ -710,6 +739,7 @@ export async function startNode(
                 },
               },
         onLink: (opened) => {
+          testDevicesNode.linkUp()
           worker?.flushSoon()
           replicaLink?.connected(opened)
           void hostRuntime
@@ -730,6 +760,8 @@ export async function startNode(
           log('Removed by its master; start with --new-key to pair it again.')
           // Its mesh key and state go, and its engine leaves the mesh.
           meshMember.clear()
+          // Its secrets and configuration go, and its engine shares nothing.
+          testDevicesNode.clear()
         },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
@@ -747,6 +779,12 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
+      reportTo = (devices): boolean => {
+        const current = nodeLinks.current()
+        if (current == null || current.closed) return false
+        current.event('testDevices.discovered', { devices })
+        return true
+      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
@@ -787,6 +825,25 @@ export async function startNode(
         await nodes.attachLocal(masterWire, identity.fingerprint, hostname())
       }
       master.start(options.pollMs)
+      // The master's own engine is configured under its fingerprint, in process.
+      if (engine != null) {
+        reportTo = (devices): boolean => {
+          running.nodeDevices.discovered(identity.fingerprint, { devices })
+          return true
+        }
+        void running.nodeDevices
+          .attachLocal({
+            apply: async (config) => await testDevicesNode.apply(config),
+            seed: async () => await testDevicesNode.seedAnswer(),
+            endLeases: async (devices) =>
+              await testDevicesNode.endLeases(devices),
+          })
+          .catch((error: unknown) =>
+            log(
+              `testDevices: the master's own engine was not configured: ${(error as Error)?.message ?? String(error)}`,
+            ),
+          )
+      }
     }
     if (options.role === 'master' && !configured())
       setupCode = newSetupCode(dir)
@@ -913,6 +970,7 @@ export async function startNode(
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
       ...(engine == null ? {} : { engine }),
       mesh: meshMember,
+      testDevices: testDevicesNode,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),

@@ -58,6 +58,37 @@ export interface FakeEngineStart {
   /** SHA-256 of the key file, its size and mode, and its directory's mode, when it was read. */
   key?: { sha256: string; bytes: number; mode: number; dirMode: number }
   stdin: boolean
+  /** Whether the node's first-boot seed (`<data>/test-devices/seed.json`) was there when it started. */
+  seed?: boolean
+  /** Its `PATH`, which masond's adb path puts a directory first on. */
+  path?: string
+}
+
+/**
+ * Sets what the fake engine's admin socket lists at `GET /v1/devices`
+ * (`${name}` in an id is its `--name`), and its leases at `GET
+ * /v1/leases`; undefined puts back its own two devices and one lease.
+ */
+export function setFakeAdminListing(
+  home: string,
+  listing: { devices?: unknown[]; leases?: unknown[] } | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  for (const what of ['devices', 'leases'] as const) {
+    const file = path.join(home, `fake-engine-admin-${what}.json`)
+    if (listing?.[what] == null) rmSync(file, { force: true })
+    else writeFileSync(file, JSON.stringify(listing[what]))
+  }
+}
+
+/** The leases ended on a fake engine's admin socket (`DELETE /v1/leases/<id>`), in order. */
+export function fakeEndedLeases(home: string): string[] {
+  const file = path.join(home, 'fake-engine-ended.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as string)
 }
 
 const script = (): string => fileURLToPath(import.meta.url)
@@ -361,6 +392,14 @@ async function serve(argv: string[]): Promise<void> {
     pid: process.pid,
     argv,
     stdin: argv.includes('--exit-with-stdin'),
+    seed: existsSync(
+      path.join(
+        path.dirname(path.dirname(keyFile)),
+        'test-devices',
+        'seed.json',
+      ),
+    ),
+    ...(process.env.PATH == null ? {} : { path: process.env.PATH }),
   }
   let principalKey: Buffer | undefined
   if (existsSync(keyFile)) {
@@ -416,6 +455,39 @@ async function serve(argv: string[]): Promise<void> {
       // The admin listing a rename's preview reads: its devices, as the
       // engine names them, and one live lease.
       const named = flag(argv, '--name') ?? 'node'
+      const set = (what: string): unknown[] | undefined => {
+        const file = path.join(home, `fake-engine-admin-${what}.json`)
+        if (!existsSync(file)) return undefined
+        return JSON.parse(
+          readFileSync(file, 'utf8').replaceAll('${name}', named),
+        ) as unknown[]
+      }
+      const listed = set(req.url === '/v1/leases' ? 'leases' : 'devices')
+      if (
+        req.method === 'GET' &&
+        (req.url === '/v1/devices' || req.url === '/v1/leases') &&
+        listed != null
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            ok: true,
+            [req.url === '/v1/leases' ? 'leases' : 'devices']: listed,
+          }),
+        )
+        return
+      }
+      if (req.method === 'DELETE' && req.url?.startsWith('/v1/leases/')) {
+        appendFileSync(
+          path.join(home, 'fake-engine-ended.jsonl'),
+          JSON.stringify(
+            decodeURIComponent(req.url.slice('/v1/leases/'.length)),
+          ) + '\n',
+        )
+        res
+          .writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ ok: true }))
+        return
+      }
       if (req.method === 'GET' && req.url === '/v1/devices') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
           JSON.stringify({

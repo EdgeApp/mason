@@ -30,6 +30,7 @@ import { cliLoginRoutes } from './cliLogin.js'
 import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
 import { testDevicesRoutes } from '../node/testDevices.js'
 import { deviceTicketRoutes } from './deviceTickets.js'
+import { masterPrincipalsApi } from './principals.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -120,6 +121,10 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(buildsApi(master))
   // `mason login`: its start and poll have no caller yet.
   app.use(cliLoginRoutes(master))
+  // Node device configuration and lease holders' names, before masterApi's
+  // catch-all.
+  app.use(master.nodeDevices.routes(master))
+  app.use(masterPrincipalsApi(master, master.database.db))
   app.use(
     masterApi({
       keys: master.keys,

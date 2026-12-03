@@ -1,0 +1,24 @@
+{
+  "devices": {
+    "mock-3": {
+      "setTrafficShape": {
+        "method": "PUT",
+        "url": "http://shaper.example.test/devices/3?mbit=${mbit}"
+      },
+      "resetTrafficShape": {
+        "method": "DELETE",
+        "url": "http://shaper.example.test/devices/3"
+      }
+    },
+    "mock-9": {
+      "setTrafficShape": {
+        "method": "PUT",
+        "url": "http://shaper.example.test/devices/9?mbit=${mbit}"
+      },
+      "resetTrafficShape": {
+        "method": "DELETE",
+        "url": "http://shaper.example.test/devices/9"
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "hubDevices": [
+    {
+      "id": "mock-1",
+      "description": "Bench phone A",
+      "capabilities": { "camera": true },
+      "trafficShaping": {
+        "setTrafficShape": {
+          "method": "POST",
+          "url": "https://shaper.example.test/v1/shape?mbit=${mbit}",
+          "headers": { "Authorization": "Bearer EXAMPLE-TOKEN" }
+        },
+        "resetTrafficShape": {
+          "method": "DELETE",
+          "url": "https://shaper.example.test/v1/shape"
+        }
+      }
+    },
+    { "id": "mock-2" }
+  ],
+  "installApp": { "allowHosts": ["builds.example.test"] }
+}

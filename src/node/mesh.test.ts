@@ -17,6 +17,7 @@ import {
   refuseClusterPushes,
 } from '../test/fakeEngine.js'
 import { version } from '../version.js'
+import { isolatedEngineEnv } from '../test/cluster.js'
 import type { ServiceSystem } from './service.js'
 import { nodeMain, type MainIO } from './main.js'
 import {
@@ -124,6 +125,7 @@ async function worker(
       engine: {
         binary: fakeEngineBinary(path.join(root, 'bin')),
         home,
+        env: isolatedEngineEnv(root, name),
       },
     },
     (line) => lines.push(line),
@@ -258,7 +260,11 @@ describe('The node’s member of the cluster mesh', function () {
         port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
-        engine: { binary: fakeEngineBinary(path.join(root, 'bin')), home },
+        engine: {
+          binary: fakeEngineBinary(path.join(root, 'bin')),
+          home,
+          env: isolatedEngineEnv(root, 'alpha-again'),
+        },
       },
       () => undefined,
     )
