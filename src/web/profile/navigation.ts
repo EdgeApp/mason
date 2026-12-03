@@ -186,9 +186,10 @@ export const served = (entry: NavItem, node: 'master' | 'host'): boolean =>
 
 /** The destinations a viewer may open on this node, in order. */
 export function navFor(
-  node: 'master' | 'host',
+  node: 'master' | 'host' | 'worker',
   permissions: readonly Permission[],
 ): NavItem[] {
+  if (node === 'worker') return []
   return NAV.filter(
     (entry) => served(entry, node) && permissions.includes(entry.permission),
   )
