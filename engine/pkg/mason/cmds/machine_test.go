@@ -662,7 +662,8 @@ func TestMachineSpend(t *testing.T) {
 	want := "KEY     MACHINES  HOURS  DOLLARS\n" +
 		"key:k1  3         4.50   $0.1600\n" +
 		"key:k2  1         0.50   $0.0045\n" +
-		"Total $0.1645 for 2026-11\n"
+		"Total $0.1645 for 2026-11\n" +
+		"snapshots  2 $0.0123\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("spend = %q, %q, %v", out, errOut, err)
 	}
@@ -673,7 +674,8 @@ func TestMachineSpend(t *testing.T) {
 	want = "PROJECT  MACHINES  HOURS  DOLLARS\n" +
 		"web      2         12.25  $0.4375\n" +
 		"none     1         1.00   $0.0089\n" +
-		"Total $0.4464 for 2026-10\n"
+		"Total $0.4464 for 2026-10\n" +
+		"snapshots  1 $0.1440\n"
 	if err != nil || out != want {
 		t.Errorf("spend --by project = %q, %v", out, err)
 	}
@@ -699,6 +701,21 @@ func TestMachineSpend(t *testing.T) {
 	// A month the master holds nothing for is still asked for as given.
 	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend", "--month", "2026-12"}, m.args()...)...); exitCode(err) != 1 {
 		t.Errorf("404: %v", err)
+	}
+	// A master without the snapshots line prints no line for it.
+	var older map[string]any
+	if err := json.Unmarshal(rec.Spend.Answer, &older); err != nil {
+		t.Fatal(err)
+	}
+	delete(older, "snapshots")
+	olderAnswer, err := json.Marshal(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: olderAnswer})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend"}, prior.args()...)...)
+	if err != nil || strings.Contains(out, "snapshots") || !strings.HasSuffix(out, "Total $0.1645 for 2026-11\n") {
+		t.Errorf("spend without snapshots = %q, %v", out, err)
 	}
 	bad := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: json.RawMessage(`[]`)})
 	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend"}, bad.args()...)...); err == nil {

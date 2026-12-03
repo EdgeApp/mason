@@ -13,6 +13,7 @@ import {
 } from './cloud/digitalocean.js'
 import type { DigitalOceanPages } from './machines/catalog.js'
 import type { MachineProvider, PlatformCatalog } from './machines/providers.js'
+import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 import { FakeMachine } from '../test/fakeMachine.js'
 import { Recorded } from '../test/relayRig.js'
@@ -657,6 +658,81 @@ describe('The test-machine routes', function () {
         monthlyBudget: 200,
         pools: [],
       })
+    }
+  })
+
+  it('answers one instance-wide snapshots line in every spend answer, beside unchanged rows and total', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const now = master.database.now()
+    const completed = Math.max(now - 60_000, monthStart(now))
+    const insert = db.prepare(
+      `INSERT INTO test_snapshots(id,name,machine,creator,provider,provider_id,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at)
+       VALUES(?,?,'tm-spendaaaaa','key:k1','digitalocean',?,?,'ubuntu','24.04','x64','s','nyc3',?,'live','available',?,?,?)`,
+    )
+    insert.run(
+      'ts-spendaaaaa',
+      'spend-a',
+      '1',
+      'mason-tm-x-ts-spendaaaaa',
+      1000,
+      completed,
+      completed,
+      now + 3_600_000,
+    )
+    insert.run(
+      'ts-spendbbbbb',
+      'spend-b',
+      '2',
+      'mason-tm-x-ts-spendbbbbb',
+      500,
+      completed,
+      completed,
+      now + 3_600_000,
+    )
+    try {
+      const answers = []
+      for (const key of [keys.lease, keys.other, keys.admin])
+        for (const by of ['key', 'project'])
+          answers.push(
+            asTestMachineSpend(
+              (
+                await api(
+                  'GET',
+                  `/api/v2/test-machines/spend?by=${by}`,
+                  undefined,
+                  key,
+                )
+              ).json,
+            ),
+          )
+      const line = answers[0]!.snapshots
+      assert.equal(line.count, 2)
+      assert(line.dollars > 0)
+      for (const answer of answers) {
+        // The same line for each caller; storage accrues by the
+        // millisecond between the answers, so the dollars may differ in
+        // their last place.
+        assert.equal(answer.snapshots.count, line.count)
+        assert(Math.abs(answer.snapshots.dollars - line.dollars) < 1e-5)
+        // The rows are the machines', and the total is theirs alone.
+        assert(answer.rows.every((row) => row.key !== 'instance'))
+        assert(
+          Math.abs(
+            answer.total -
+              answer.rows.reduce((sum, row) => sum + row.dollars, 0),
+          ) < 1e-5,
+        )
+      }
+      // Another month's line counts only what was stored in it.
+      const other = asTestMachineSpend(
+        (await api('GET', '/api/v2/test-machines/spend?month=2020-01')).json,
+      )
+      assert.deepEqual(other.snapshots, { count: 0, dollars: 0 })
+    } finally {
+      db.prepare(
+        "DELETE FROM test_snapshots WHERE id IN ('ts-spendaaaaa','ts-spendbbbbb')",
+      ).run()
     }
   })
 

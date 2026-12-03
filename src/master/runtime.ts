@@ -855,7 +855,8 @@ export class Master {
           .prepare(
             'SELECT 1 FROM test_machines WHERE destroyed_at IS NULL OR destroyed_at>=? LIMIT 1',
           )
-          .get(monthStart(this.database.now())) != null,
+          .get(monthStart(this.database.now())) != null ||
+        this.testSnapshots.storedSince(monthStart(this.database.now())),
       registry: this.registry,
       setting: (): CloudSetting | undefined =>
         this.settings.value('cloud') as CloudSetting | undefined,
@@ -926,6 +927,7 @@ export class Master {
       masterId,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
+    this.cloudSpend.register(this.testSnapshots.spendSource())
     this.relay = new SshRelay({
       database: this.database,
       keys: this.keys,
@@ -949,6 +951,8 @@ export class Master {
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     for (const source of this.testMachines.reapSources())
+      this.reaper.register(source)
+    for (const source of this.testSnapshots.reapSources())
       this.reaper.register(source)
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>

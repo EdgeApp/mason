@@ -61,7 +61,8 @@ need it). No init script runs unless --init is given.
 list shows your machines (--all: every machine), show one machine, logs its
 init output (--follow until the script ends), destroy ends a machine and
 waits until it is destroyed, and spend sums a month's spend (UTC; this month
-by default) by key or by project.
+by default) by key or by project, then prints one instance-wide line for
+the snapshots stored that month and their storage.
 snapshot takes a snapshot of a machine whose provider takes them and
 prints its id, then each state until it is available (exit 0) or failed
 (exit 1). --live (the default) snapshots the running machine; --stop holds
@@ -467,7 +468,11 @@ type machineSpendAnswer struct {
 		Hours    float64 `json:"hours"`
 		Dollars  float64 `json:"dollars"`
 	} `json:"rows"`
-	Total float64 `json:"total"`
+	Total     float64 `json:"total"`
+	Snapshots *struct {
+		Count   float64 `json:"count"`
+		Dollars float64 `json:"dollars"`
+	} `json:"snapshots"`
 }
 
 // machineFinal is whether a state is one a machine stays in: create stops
@@ -844,6 +849,12 @@ func machineSpend(env Env, a *args) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month)
+	if _, err := fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month); err != nil {
+		return err
+	}
+	// Snapshot storage is billed to the Mason instance: one line for everyone.
+	if s.Snapshots != nil {
+		_, err = fmt.Fprintf(env.Stdout, "snapshots  %s $%.4f\n", number(s.Snapshots.Count), s.Snapshots.Dollars)
+	}
 	return err
 }
