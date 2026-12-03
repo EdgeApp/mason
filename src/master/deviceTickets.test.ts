@@ -6,11 +6,12 @@ import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
 import { MASTER_AWAY } from '../host/deviceTickets.js'
+import { READY_TIMEOUT_MS } from '../node/engine.js'
 import type { Link } from '../link/link.js'
 import type { RunningNode } from '../node/serve.js'
 import type { Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { fakeEngineBinary } from '../test/fakeEngine.js'
+import { fakeEngineBinary, fakeEngineStarts } from '../test/fakeEngine.js'
 import { signClaims, verifyClaims } from './artifacts.js'
 import {
   deviceTicketMethods,
@@ -276,6 +277,31 @@ describe('device tickets: the master’s and the host’s routes', function () {
       type: '',
       labels: [],
     })
+    // Its mesh certificate restarts a node's engine under its mesh name; a
+    // test-devices request in that window is 503. The master's and the
+    // worker's engines answer the requests below, so each first runs an
+    // engine started under its certified name, past its READY.
+    for (const [label, node] of [
+      ['the master', c.master],
+      ['w1', worker],
+    ] as const)
+      await c.until(
+        () => {
+          const name = node.mesh.saved()?.name
+          const engine = node.engine!
+          const { state, pid } = engine.status()
+          const argv = fakeEngineStarts(engine.home).find(
+            (start) => start.pid === pid,
+          )?.argv
+          return (
+            name != null &&
+            state === 'running' &&
+            argv?.[argv.indexOf('--name') + 1] === name
+          )
+        },
+        READY_TIMEOUT_MS,
+        `${label}’s engine running under its mesh name`,
+      )
   })
   after(async () => {
     await c?.close()
@@ -309,6 +335,69 @@ describe('device tickets: the master’s and the host’s routes', function () {
     // No next is the worker's /.
     const bare = await mint(session('developer'), { node: workerFp })
     assert.match(bare.json.url, /&next=%2F$/)
+  })
+
+  it('GET /api/v2/device-workers: the workers a ticket opens, for a tester on the master and through the host', async () => {
+    const expected = [
+      {
+        meshName: master().registry.get(workerFp)!.meshName,
+        fingerprint: workerFp,
+        name: master().registry.get(workerFp)!.name,
+      },
+    ]
+    assert.equal(typeof expected[0]!.meshName, 'string')
+    const tester = session('tester')
+    const listed = await send(c.master, 'GET', '/api/v2/device-workers', {
+      cookie: tester.cookie,
+    })
+    // The host, the in-process co-worker (no address) are left out.
+    assert.equal(listed.status, 200, listed.text)
+    assert.deepEqual(listed.json, expected)
+    // Each listed fingerprint is one the tester may mint a ticket for.
+    for (const entry of listed.json as Array<{ fingerprint: string }>)
+      assert.equal(
+        (await mint(tester, { node: entry.fingerprint })).status,
+        200,
+      )
+    assert.equal(
+      (await send(c.master, 'GET', '/api/v2/device-workers')).status,
+      401,
+    )
+    const narrow = master().keys.create(localOperator, {
+      name: 'no device reads',
+      role: 'developer',
+      permissions: ['runs.read'],
+    })
+    const keyed = await send(c.master, 'GET', '/api/v2/device-workers', {
+      authorization: `Bearer ${narrow.token}`,
+    })
+    assert.equal(keyed.status, 403)
+    assert.deepEqual(keyed.json, {
+      error: "This key's permission list does not include testDevices.read",
+    })
+    // Through the host, forwarded to the master, not the engine's pass-through.
+    const forwarded = await send(host, 'GET', '/api/v2/device-workers', {
+      cookie: hostSession('tester').cookie,
+    })
+    assert.equal(forwarded.status, 200, forwarded.text)
+    assert.deepEqual(forwarded.json, expected)
+    // A worker that is not connected is left out.
+    await c.drop('w1', 0, async () => {
+      await c.until(
+        () => master().registry.get(workerFp)?.connected === false,
+        5000,
+        'w1 to drop',
+      )
+      const dropped = await send(c.master, 'GET', '/api/v2/device-workers', {
+        cookie: tester.cookie,
+      })
+      assert.deepEqual(dropped.json, [])
+    })
+    await c.until(
+      () => master().registry.get(workerFp)?.connected === true,
+      10000,
+      'w1 back',
+    )
   })
 
   it('names a worker only by its fingerprint: unknown, removed, a host, a name 404; no address, or none at its last sync, 409; a shared name is no ambiguity', async () => {
@@ -671,6 +760,11 @@ describe('device tickets: the master’s and the host’s routes', function () {
         assert.equal(reply.status, 503)
         assert.deepEqual(reply.json, { error: MASTER_AWAY })
       }
+      // "Open node"'s list is the master's: the forward is 503 too.
+      const workers = await send(host, 'GET', '/api/v2/device-workers', {
+        cookie: who.cookie,
+      })
+      assert.equal(workers.status, 503)
     })
   })
 })

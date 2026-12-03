@@ -89,6 +89,16 @@ export const NAV: readonly NavItem[] = [
   ),
   item(
     'Cluster',
+    'testDevices',
+    'Test devices',
+    'Test',
+    'monitoring',
+    '/test-devices',
+    'testDevices.read',
+    'tester',
+  ),
+  item(
+    'Cluster',
     'nodes',
     'Nodes',
     'Nodes',

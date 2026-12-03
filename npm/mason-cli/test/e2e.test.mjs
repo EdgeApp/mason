@@ -790,8 +790,6 @@ describe('leases', () => {
       hubBin,
       [
         'start',
-        '--web-port',
-        '0',
         '--name',
         hubName,
         '--no-mdns',
@@ -833,7 +831,6 @@ describe('leases', () => {
         ...process.env,
         MASON_DAEMON_HOME: home,
         MAESTRO_D_HOME: home,
-        MAESTRO_D_HUB_WEB_PORT: '0',
         MAESTRO_D_MOCK_DEVICES: devices.join(','),
       }
       const result = execFileSync(
@@ -1403,8 +1400,6 @@ test('devices() lists both leased devices after their owner unshares them across
       hubBin,
       [
         'start',
-        '--web-port',
-        '0',
         '--name',
         name,
         '--no-mdns',
@@ -1509,8 +1504,6 @@ test('local config methods use the recorded socket in each long home; TCP config
       cli(
         home,
         'start',
-        '--web-port',
-        '0',
         '--name',
         name,
         '--no-mdns',
@@ -1639,8 +1632,6 @@ test('a local hub shutdown preserves the held device; a refused TCP shutdown lea
         hubBin,
         [
           'start',
-          '--web-port',
-          '0',
           '--name',
           'js-restore',
           '--listen',
@@ -1652,9 +1643,27 @@ test('a local hub shutdown preserves the held device; a refused TCP shutdown lea
           '--no-mdns',
           '--json',
         ],
-        { env },
+        { env, stdio: ['ignore', 'pipe', 'pipe'] },
       ),
     ).daemon
+  // The stopped hub's listener can take a moment to leave the port: the
+  // restart on the same address retries its bind until the port is free.
+  const restart = async (addr) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return start(addr)
+      } catch (e) {
+        if (
+          attempt >= 50 ||
+          !/address already in use|EADDRINUSE/i.test(
+            `${e.stdout ?? ''}${e.stderr ?? ''}`,
+          )
+        )
+          throw e
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    }
+  }
   t.after(() => {
     process.env.MASON_DAEMON_HOME = process.env.MAESTRO_D_HOME = savedHome
     execFileSync(hubBin, ['stop', '--end-leases'], { env })
@@ -1673,7 +1682,7 @@ test('a local hub shutdown preserves the held device; a refused TCP shutdown lea
       (l) => l.id === before.id,
     ),
   )
-  start(info.httpAddr)
+  await restart(info.httpAddr)
   assert.equal((await device.tapOn('working again')).ok, true)
   assert.equal(device.lease.id, before.id)
   assert.equal(device.lease.expiresAt, before.expiresAt)

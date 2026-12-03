@@ -40,6 +40,7 @@ import { DevicesPage } from '../pages/devices/Devices.js'
 import { CliLoginPage } from '../pages/cli/CliLogin.js'
 import { LogsPage } from '../pages/logs/LogsPage.js'
 import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
+import { TestDevicesPage } from '../pages/testDevices/TestDevices.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
 import { useProfile } from './NodeProfile.js'
@@ -304,6 +305,11 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
     masterOnly: false,
     crumbs: () => [{ label: 'Test commands' }],
   },
+  destination(
+    'testDevices',
+    'The devices the cluster shares, their leases and reservations.',
+    TestDevicesPage,
+  ),
 ]
 
 /** The pages a node registers. */

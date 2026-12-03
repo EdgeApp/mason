@@ -13,6 +13,9 @@ import {
 } from 'cleaners'
 import type { SecretSet } from './settings.js'
 
+/** The fingerprint the node device routes take for the master's own engine. */
+export const MASTER_NODE = 'master'
+
 /** `GET`, `PUT /api/v2/nodes/:fingerprint/devices`: a node's device configuration, master only. */
 export const nodeDevicesPath = (fingerprint: string): string =>
   `/api/v2/nodes/${encodeURIComponent(fingerprint)}/devices`
@@ -443,3 +446,120 @@ export const asTestSecretsSetting = asObject<TestSecretsSetting>({
 })
 
 export const asPrincipalNames: Cleaner<PrincipalNames> = asRecordOf(asString)
+
+/** `GET /api/v2/device-workers`: the workers a device ticket opens, for "Open node". */
+export const DEVICE_WORKERS_PATH = '/api/v2/device-workers'
+
+/** A connected worker that reported its web address: its mesh name names its devices (`<id>@<meshName>`). */
+export interface DeviceWorker {
+  meshName: string
+  fingerprint: string
+  name: string
+}
+
+export const asDeviceWorkers: Cleaner<DeviceWorker[]> = asArray(
+  asObject<DeviceWorker>({
+    meshName: asString,
+    fingerprint: asString,
+    name: asString,
+  }),
+)
+
+/** The node's device engine, `/api/v2/test-devices/<path>` for the engine's `/v1/<path>`. */
+export const TEST_DEVICES_API = '/api/v2/test-devices'
+
+/** A device's lease or reservation as the engine lists it on a device (no lease id). */
+export interface EngineHold {
+  holder?: string
+  label?: string
+  description?: string
+  startsAt?: string
+  expiresAt: string
+}
+
+/** A device as `GET /api/v2/test-devices/devices` lists it: `<localId>@<node>`. */
+export interface EngineDevice {
+  id: string
+  hub?: string
+  localId?: string
+  platform: string
+  kind?: string
+  name?: string
+  model?: string
+  osVersion?: string
+  state?: string
+  ready?: boolean
+  machine?: string
+  description?: string
+  lease?: EngineHold
+  reservations?: EngineHold[]
+  available?: boolean
+  maxSec?: number
+}
+
+/** A lease as `GET`/`POST /api/v2/test-devices/leases` answers it: its id is `X-Maestro-Lease`. */
+export interface EngineLease {
+  id: string
+  device: string
+  holder?: string
+  label?: string
+  description?: string
+  startsAt?: string
+  expiresAt: string
+  state?: string
+  ttlSec?: number
+  maxSec?: number
+}
+
+const asEngineHold = asObject<EngineHold>({
+  holder: asOptional(asString),
+  label: asOptional(asString),
+  description: asOptional(asString),
+  startsAt: asOptional(asString),
+  expiresAt: asString,
+})
+
+export const asEngineDevice = asObject<EngineDevice>({
+  id: asString,
+  hub: asOptional(asString),
+  localId: asOptional(asString),
+  platform: asOptional(asString, ''),
+  kind: asOptional(asString),
+  name: asOptional(asString),
+  model: asOptional(asString),
+  osVersion: asOptional(asString),
+  state: asOptional(asString),
+  ready: asOptional(asBoolean),
+  machine: asOptional(asString),
+  description: asOptional(asString),
+  lease: asOptional(asEngineHold),
+  reservations: asOptional(asArray(asEngineHold)),
+  available: asOptional(asBoolean),
+  maxSec: asOptional(asNumber),
+})
+
+export const asEngineLease = asObject<EngineLease>({
+  id: asString,
+  device: asString,
+  holder: asOptional(asString),
+  label: asOptional(asString),
+  description: asOptional(asString),
+  startsAt: asOptional(asString),
+  expiresAt: asString,
+  state: asOptional(asString),
+  ttlSec: asOptional(asNumber),
+  maxSec: asOptional(asNumber),
+})
+
+/** `GET /api/v2/test-devices/devices`. */
+export const asEngineDevices = asObject({
+  devices: asOptional(asArray(asEngineDevice), () => []),
+})
+
+/** `GET /api/v2/test-devices/leases`. */
+export const asEngineLeases = asObject({
+  leases: asOptional(asArray(asEngineLease), () => []),
+})
+
+/** `POST /api/v2/test-devices/leases`. */
+export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })

@@ -206,6 +206,13 @@ export const SCREENS: Screen[] = [
   // An administrator on the master.
   { name: 'dashboard', path: '/projects', as: 'admin', node: 'master' },
   { name: 'artifacts', path: '/artifacts', as: 'admin', node: 'master' },
+  { name: 'test-devices', path: '/test-devices', as: 'admin', node: 'master' },
+  {
+    name: 'test-devices-nodes',
+    path: '/test-devices?tab=nodes',
+    as: 'admin',
+    node: 'master',
+  },
   {
     name: 'artifacts-run',
     path: '/artifacts?run={run.succeeded}',
@@ -371,6 +378,12 @@ export const SCREENS: Screen[] = [
     node: 'host',
   },
   { name: 'devices', path: '/devices', as: 'tester', node: 'host' },
+  {
+    name: 'host-test-devices',
+    path: '/test-devices',
+    as: 'tester',
+    node: 'host',
+  },
   {
     name: 'device-registered',
     path: '/devices/complete/{device.token}',
@@ -546,6 +559,8 @@ describe('Every Mason screen at three widths', function () {
       masterOptions: {
         cloudAccounts: { endpoints: { aws: deviceFarm.endpoint } },
       },
+      // A device engine on each node, for the Test devices page's table.
+      engine: { binary: fakeEngineBinary(path.join(root, 'bin')) },
     })
     host = await c.startHost('host')
     const master = c.master.master!

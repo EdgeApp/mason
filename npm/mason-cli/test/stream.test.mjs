@@ -171,8 +171,6 @@ describe('streams on a hub', () => {
       hubBin,
       [
         'start',
-        '--web-port',
-        '0',
         '--name',
         hubName,
         '--no-mdns',
