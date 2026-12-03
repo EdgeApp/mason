@@ -136,6 +136,11 @@ export interface MachineProvidersOptions {
   setting: () => TestMachinesSetting | undefined
   /** A cloud account's provider, while it has a key (`Pools.providerOf`). */
   providerOf: (account: string) => CloudProvider | undefined
+  /**
+   * Wraps each DigitalOcean account's provider (the address pool sets its
+   * offers' `addressPair`); the fixture provider is never wrapped.
+   */
+  wrap?: (provider: MachineProvider) => MachineProvider
 }
 
 /**
@@ -162,7 +167,9 @@ export class MachineProviders {
         : named.flatMap((id) => accounts.filter((entry) => entry.id === id))
     for (const account of ordered) {
       const cloud = this.options.providerOf(account.id)
-      if (cloud != null) out.push(machineProvider(cloud, account.id))
+      if (cloud == null) continue
+      const provider = machineProvider(cloud, account.id)
+      out.push(this.options.wrap?.(provider) ?? provider)
     }
     return out
   }

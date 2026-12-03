@@ -207,11 +207,20 @@ describe('The test-machine platforms route', function () {
     assert.equal(
       (
         await resolution(
-          'request=ubuntu&lts=true&publicIp=1&addressPair=true&snapshot=true&arch=x64',
+          'request=ubuntu&lts=true&publicIp=1&snapshot=true&arch=x64',
         )
       ).version,
       '26.04',
     )
+    // do-test holds no address pair, so no region offers one.
+    const paired = await get(
+      '/api/v2/test-machines/platforms?request=ubuntu&lts=true&publicIp=1&snapshot=true&arch=x64&addressPair=true',
+    )
+    assert.equal(paired.status, 422)
+    assert.deepEqual(paired.json, {
+      error: 'No region offers addressPair for ubuntu 26.04',
+      failed: [],
+    })
     assert.equal(
       (await resolution('request=ubuntu%40%5E24&lts=false')).version,
       '24.04',
@@ -655,6 +664,7 @@ describe('The test-machine routes', function () {
           (key) =>
             ![
               'reason',
+              'addressPair',
               'readyAt',
               'destroyedAt',
               'initSha256',

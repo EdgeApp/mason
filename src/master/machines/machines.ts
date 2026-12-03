@@ -16,7 +16,13 @@ import type { MasterDatabase } from '../database.js'
 import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
 import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
-import { noneAnswered, NoPlatform, resolve, type Resolved } from './catalog.js'
+import {
+  noneAnswered,
+  NoPlatform,
+  resolve,
+  type OfferFilter,
+  type Resolved,
+} from './catalog.js'
 import {
   CAPABILITIES,
   providerLabel,
@@ -132,6 +138,8 @@ export interface MachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /** The pool pair to give the machine; implies `addressPair`. */
+  addressPairName?: string
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/
@@ -147,6 +155,7 @@ const FIELDS = [
   'publicIp',
   'addressPair',
   'snapshot',
+  'addressPairName',
 ]
 
 /** Checks a create body; every refusal is a 400 sentence, an oversized script a 413. */
@@ -245,8 +254,53 @@ export function machineRequest(
       throw new Error('The init script starts with #!, as #!/bin/bash')
     out.initScript = body.initScript
   }
+  if (body.addressPairName != null) {
+    if (
+      typeof body.addressPairName !== 'string' ||
+      body.addressPairName === '' ||
+      body.addressPairName.length > 253
+    )
+      throw new Error('addressPairName is the DNS name of an address pair')
+    if (out.addressPair === false)
+      throw new Error('addressPairName needs addressPair')
+    out.addressPair = true
+    out.addressPairName = body.addressPairName
+  }
   return out
 }
+
+/**
+ * What test machines ask of the address pool (`AddressPairs`), when the
+ * master has one: the filter a request with a pair resolves through, the
+ * pair held in the machine's own transaction, its assignment once the
+ * machine's address is known, the init script's environment, and the pair
+ * a machine holds.
+ */
+export interface MachineAddresses {
+  /**
+   * For a request with `addressPair`: offers whose account and region have
+   * a free pair (the named one's, with a name). A named pair that is
+   * unknown or not free is a 422 `MachineRefusal`.
+   */
+  filter(request: MachineRequest): OfferFilter | undefined
+  /** Holds the pair for a machine being made, in its transaction; a 422 `MachineRefusal` when none is free now. */
+  hold(
+    id: string,
+    request: MachineRequest,
+    provider: MachineProvider,
+    offer: PlatformOffer,
+    actor: Actor,
+  ): void
+  /** Assigns a held pair once the machine's address is known; throws why it could not. */
+  attach(id: string): Promise<void>
+  /** `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP` for the init script, when the machine holds a pair. */
+  initEnv(id: string): Record<string, string> | undefined
+  /** The pair a machine holds (pending or assigned). */
+  pairOf(id: string): { name: string; ip: string } | undefined
+}
+
+/** A word in single quotes, as a POSIX shell reads it. */
+const quoted = (word: string): string => `'${word.replaceAll("'", `'\\''`)}'`
 
 /** `tm-` and ten lowercase base32 characters. */
 export function machineId(): string {
@@ -281,6 +335,8 @@ export interface TestMachinesOptions {
   outbound?: (offer: PlatformOffer) => { origin: string; pin: string }
   /** An outbound machine's agent stream, while its link is up. */
   outboundStream?: (id: string) => Promise<Duplex>
+  /** The address pool, when the master has one. */
+  addresses?: () => MachineAddresses | undefined
 }
 
 /**
@@ -360,6 +416,7 @@ export class TestMachines extends EventEmitter {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
+      ...this.pairView(row.id),
       state: row.state,
       ...(row.reason == null ? {} : { reason: row.reason }),
       purpose: row.purpose,
@@ -372,6 +429,12 @@ export class TestMachines extends EventEmitter {
       ...(row.init_sha256 == null ? {} : { initSha256: row.init_sha256 }),
       ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
     }
+  }
+
+  /** The pair a machine holds, as its answer carries it. */
+  private pairView(id: string): Pick<TestMachine, 'addressPair'> {
+    const pair = this.options.addresses?.()?.pairOf(id)
+    return pair == null ? {} : { addressPair: pair }
   }
 
   /** Whether an actor may reach a machine: its owner, or a `testMachines.manage` holder. */
@@ -437,6 +500,8 @@ export class TestMachines extends EventEmitter {
     const budget = this.options.budget()
     if ((await this.options.spend.total()) >= budget)
       throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    const addresses = this.options.addresses?.()
+    const accept = addresses?.filter(request)
     const gathered = await this.options.providers.gather()
     if (gathered.asked > 0 && gathered.answered.length === 0)
       throw new MachineRefusal(
@@ -462,6 +527,7 @@ export class TestMachines extends EventEmitter {
         },
         gathered,
         setting?.regions ?? [],
+        accept,
       )
     } catch (error) {
       if (error instanceof NoPlatform)
@@ -513,6 +579,7 @@ export class TestMachines extends EventEmitter {
           now + request.ttlMinutes * 60_000,
         )
       this.options.database.audit(actor, 'testMachine.create', id)
+      if (accept != null) addresses!.hold(id, request, provider, offer, actor)
     })
     const userData = bootstrapScript({
       id,
@@ -606,6 +673,7 @@ export class TestMachines extends EventEmitter {
   ): Promise<void> {
     const retryMs = this.options.retryMs ?? 5000
     const stuckMs = this.options.stuckMs ?? 15 * 60_000
+    let attached = false
     if (make != null) {
       // A teardown meanwhile waits until the provider's answer is recorded.
       let recorded!: () => void
@@ -660,6 +728,22 @@ export class TestMachines extends EventEmitter {
           await this.sleep(retryMs)
           continue
         }
+      }
+      // A held pair is assigned once the address is known, before the
+      // first SSH attempt and the init script.
+      if (!attached) {
+        attached = true
+        try {
+          await this.options.addresses?.()?.attach(id)
+        } catch (error) {
+          await this.destroy(
+            masterActor('master create-failed'),
+            id,
+            `create-failed: ${(error as Error).message}`,
+          )
+          return
+        }
+        if (this.creating(id) == null) return
       }
       try {
         await this.options.onward.use(
@@ -807,9 +891,16 @@ export class TestMachines extends EventEmitter {
           ...(upload.exit == null ? {} : { exit: upload.exit }),
           reason: 'the init script could not be written to the machine',
         }
+      const env = this.options.addresses?.()?.initEnv(id)
       const ran = await this.exec(
         client,
-        "bash -l -c '/root/.mason-init'",
+        `${
+          env == null
+            ? ''
+            : `env ${Object.entries(env)
+                .map(([name, value]) => `${name}=${quoted(value)}`)
+                .join(' ')} `
+        }bash -l -c '/root/.mason-init'`,
         undefined,
         (text) => this.append(id, text),
         timeoutMs,

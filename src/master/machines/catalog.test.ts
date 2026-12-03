@@ -9,6 +9,7 @@ import {
   platformOfSlug,
   resolve,
   type DigitalOceanPages,
+  type OfferFilter,
   type PlatformRequest,
   type Resolved,
 } from './catalog.js'
@@ -436,6 +437,117 @@ describe('The DigitalOcean platform catalog and resolution', () => {
     assert.throws(
       () => ask({ os: 'ubuntu', version: 'latest' }),
       /Version range latest is invalid/,
+    )
+  })
+
+  it('narrows the offers by an accept filter after the capability flags, and refuses with its sentence', () => {
+    // ams3 is dearer than nyc1 for every size, and only ams3 has a free pair.
+    const dearer: PlatformCatalog = {
+      offers: doCatalog.offers.map(
+        (offer): PlatformOffer =>
+          offer.region === 'ams3'
+            ? {
+                ...offer,
+                sizes: offer.sizes.map((entry) => ({
+                  ...entry,
+                  priceHourly: entry.priceHourly * 2,
+                })),
+              }
+            : offer,
+      ),
+      skipped: 0,
+    }
+    const from = answered([digitalocean(dearer), dearer])
+    const seen: string[] = []
+    const ams3: OfferFilter = {
+      holds: (entry, offer): boolean => {
+        seen.push(`${entry.account} ${offer.region}`)
+        return offer.region === 'ams3'
+      },
+      refusal: (platform): string =>
+        `No free address pair in a region that offers ${platform}`,
+    }
+    // Without a filter, resolution is what it was: the cheaper region.
+    assert.deepEqual(
+      resolve({ os: 'debian', version: '*' }, from, [], undefined),
+      resolve({ os: 'debian', version: '*' }, from),
+    )
+    assert.equal(ask({ os: 'debian' }, from).answer.region, 'nyc1')
+    const paired = resolve(
+      { os: 'debian', version: '*', addressPair: true },
+      from,
+      [],
+      ams3,
+    )
+    assert.equal(paired.answer.region, 'ams3')
+    assert.deepEqual(seen.sort(), ['do ams3', 'do nyc1'])
+    // publicIp alone needs no pair: the cheaper region still wins.
+    assert.equal(
+      ask({ os: 'debian', publicIp: true }, from).answer.region,
+      'nyc1',
+    )
+    // The filter runs after the flags: a flag no region has is its own sentence.
+    const noPair: PlatformCatalog = {
+      offers: doCatalog.offers.map((offer) => ({
+        ...offer,
+        capabilities: { ...all, addressPair: false },
+      })),
+      skipped: 0,
+    }
+    refused(
+      () =>
+        resolve(
+          { os: 'debian', version: '*', addressPair: true },
+          answered([digitalocean(noPair), noPair]),
+          [],
+          ams3,
+        ),
+      'No region offers addressPair for debian 12',
+    )
+    const nowhere: OfferFilter = { ...ams3, holds: (): boolean => false }
+    refused(
+      () =>
+        resolve(
+          { os: 'debian', version: '*', addressPair: true },
+          from,
+          [],
+          nowhere,
+        ),
+      'No free address pair in a region that offers debian 12',
+    )
+  })
+
+  it('skips a fixture entry without publicIp when the request asks for it', () => {
+    const vm: PlatformCatalog = {
+      offers: [
+        {
+          os: 'debian',
+          version: '12',
+          arch: 'x64',
+          image: 'vm',
+          region: 'fixture',
+          sizes: [
+            { slug: 'vm', cores: 1, memoryGb: 1, diskGb: 10, priceHourly: 0 },
+          ],
+          capabilities: {
+            publicIp: false,
+            addressPair: false,
+            snapshot: false,
+          },
+          reach: 'inbound',
+          entry: 'vm',
+        },
+      ],
+      skipped: 0,
+    }
+    const from = answered(
+      [provider('fixture', vm), vm],
+      [digitalocean(doCatalog), doCatalog],
+    )
+    assert.equal(ask({ os: 'debian' }, from).answer.provider, 'fixture')
+    assert.equal(
+      ask({ os: 'debian', publicIp: true }, from).answer.provider,
+      'digitalocean do',
     )
   })
 

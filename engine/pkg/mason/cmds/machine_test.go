@@ -38,6 +38,12 @@ type recordedMachines struct {
 	Destroyed    exchange `json:"destroyed"`
 	Spend        exchange `json:"spend"`
 	SpendProject exchange `json:"spendProject"`
+	Claim        exchange `json:"claim"`
+	ClaimAgain   exchange `json:"claimAgain"`
+	ShowPaired   exchange `json:"showPaired"`
+	ListPaired   exchange `json:"listPaired"`
+	Release      exchange `json:"release"`
+	ReleaseNone  exchange `json:"releaseNone"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -141,21 +147,21 @@ func TestMachinePlatformsTable(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	want := []string{
-		"PLATFORM          ARCH  LTS  CAPABILITIES                   PROVIDERS",
-		"almalinux 10      x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"almalinux 9       x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"almalinux 8       x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"centos-stream 10  x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"centos-stream 9   x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"debian 13         x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"fedora 44         x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"fedora 43         x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"rockylinux 10     x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"rockylinux 9      x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"rockylinux 8      x64   -    publicIp addressPair snapshot  digitalocean do-test",
-		"ubuntu 26.04      x64   lts  publicIp addressPair snapshot  digitalocean do-test",
-		"ubuntu 24.04      x64   lts  publicIp addressPair snapshot  digitalocean do-test",
-		"ubuntu 22.04      x64   lts  publicIp addressPair snapshot  digitalocean do-test",
+		"PLATFORM          ARCH  LTS  CAPABILITIES       PROVIDERS",
+		"almalinux 10      x64   -    publicIp snapshot  digitalocean do-test",
+		"almalinux 9       x64   -    publicIp snapshot  digitalocean do-test",
+		"almalinux 8       x64   -    publicIp snapshot  digitalocean do-test",
+		"centos-stream 10  x64   -    publicIp snapshot  digitalocean do-test",
+		"centos-stream 9   x64   -    publicIp snapshot  digitalocean do-test",
+		"debian 13         x64   -    publicIp snapshot  digitalocean do-test",
+		"fedora 44         x64   -    publicIp snapshot  digitalocean do-test",
+		"fedora 43         x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 10     x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 9      x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 8      x64   -    publicIp snapshot  digitalocean do-test",
+		"ubuntu 26.04      x64   lts  publicIp snapshot  digitalocean do-test",
+		"ubuntu 24.04      x64   lts  publicIp snapshot  digitalocean do-test",
+		"ubuntu 22.04      x64   lts  publicIp snapshot  digitalocean do-test",
 		"3 provider images are not a platform",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
@@ -176,7 +182,7 @@ func TestMachinePlatformsResolution(t *testing.T) {
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4"}, m.args()...)...)
 	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1\n" +
 		"  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour\n" +
-		"  capabilities: publicIp addressPair snapshot\n"
+		"  capabilities: publicIp snapshot\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("resolution = %q, %q, %v", out, errOut, err)
 	}
@@ -269,7 +275,7 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
-	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]"} {
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>"} {
 		if err != nil || !strings.Contains(out, "mason machine "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
@@ -476,15 +482,15 @@ func TestMachineList(t *testing.T) {
 	rec := loadMachines(t)
 	m := newMachinesAPI(t, rec.List, rec.ListAll)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
-	want := "ID             PLATFORM      STATE  REGION  PROVIDER              EXPIRES               PURPOSE\n" +
-		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  mason machine create devbox\n"
+	want := "ID             PLATFORM      STATE  REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS  PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  -        mason machine create devbox\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("list = %q, %q, %v", out, errOut, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "list", "--all"}, m.args()...)...)
-	want = "ID             PLATFORM      STATE        REGION  PROVIDER              EXPIRES               PURPOSE\n" +
-		"tm-abcdefghij  ubuntu 24.04  ready        nyc3    digitalocean do-test  2026-11-30T11:00:00Z  mason machine create devbox\n" +
-		"tm-bcdefghijk  debian 12     init-failed  nyc3    fixture               2026-11-30T10:30:00Z  nightly package check\n"
+	want = "ID             PLATFORM      STATE        REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS  PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready        nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  -        mason machine create devbox\n" +
+		"tm-bcdefghijk  debian 12     init-failed  nyc3    fixture               2026-11-30T10:30:00Z  -                              -        nightly package check\n"
 	if err != nil || out != want {
 		t.Errorf("list --all = %q, %v", out, err)
 	}
@@ -702,5 +708,102 @@ func TestMachineSpend(t *testing.T) {
 	}
 	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "spend", "--data", t.TempDir()); exitCode(err) != 2 {
 		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineAddress(t *testing.T) {
+	rec := loadMachines(t)
+	// claim with no name sends an empty body; the master picks the pair.
+	m := newMachinesAPI(t, rec.Claim, rec.ClaimAgain)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Assigned pair-1.example.com (203.0.113.10) to tm-abcdefghij\n" {
+		t.Errorf("claim = %q, %q, %v", out, errOut, err)
+	}
+	if strings.Join(m.bodies, " ") != "{}" {
+		t.Errorf("claim body = %v", m.bodies)
+	}
+	// A refusal exits 1 with the master's sentence.
+	_, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 409: Machine tm-abcdefghij already has pair-1.example.com" {
+		t.Errorf("claim again: %v", err)
+	}
+	// claim with a name sends it; --json passes the answer through.
+	m = newMachinesAPI(t, rec.Claim)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij", "pair-1.example.com", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Claim.Answer) {
+		t.Errorf("claim --json = %q, %v", out, err)
+	}
+	if strings.Join(m.bodies, " ") != `{"name":"pair-1.example.com"}` || strings.Join(m.seen(), " ") != "POST "+rec.Claim.Path {
+		t.Errorf("named claim = %v %v", m.bodies, m.seen())
+	}
+	bad := newMachinesAPI(t, exchange{Method: "POST", Path: rec.Claim.Path, Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, bad.args()...)...); err == nil ||
+		!strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("not JSON: %v", err)
+	}
+	m = newMachinesAPI(t, rec.Release, rec.ReleaseNone)
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "address", "release", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Released pair-1.example.com from tm-abcdefghij\n" {
+		t.Errorf("release = %q, %q, %v", out, errOut, err)
+	}
+	_, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "release", "tm-abcdefghij"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 404: Machine tm-abcdefghij has no address pair" {
+		t.Errorf("release none: %v", err)
+	}
+	if strings.Join(m.seen(), " ") != "DELETE "+rec.Release.Path+" DELETE "+rec.Release.Path {
+		t.Errorf("release requests = %v", m.seen())
+	}
+	for _, argv := range [][]string{
+		{"machine", "address"},
+		{"machine", "address", "claim"},
+		{"machine", "address", "claim", "a", "b", "c"},
+		{"machine", "address", "claim", "a", "--all"},
+		{"machine", "address", "release"},
+		{"machine", "address", "release", "a", "b"},
+		{"machine", "address", "release", "a", "--json"},
+		{"machine", "address", "bogus", "a"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+	for _, sub := range []string{"claim", "release"} {
+		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "address", sub, "tm-abcdefghij", "--data", t.TempDir())
+		if exitCode(err) != 2 || !strings.Contains(err.Error(), "needs an HTTPS target") {
+			t.Errorf("%s --data: %v", sub, err)
+		}
+	}
+}
+
+func TestMachineAddressInAnswers(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.ShowPaired, rec.ListPaired)
+	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || !strings.Contains(out, "capabilities: publicIp addressPair snapshot\naddress:      pair-1.example.com (203.0.113.10)\nstate:") {
+		t.Errorf("show paired =\n%s(%v)", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
+	want := "ID             PLATFORM      STATE  REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS             PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  pair-1.example.com  mason machine create devbox\n"
+	if err != nil || out != want {
+		t.Errorf("list paired = %q, %v", out, err)
+	}
+}
+
+func TestMachineCreateAddressPairName(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "30m", "--purpose", "p",
+		"--address-pair-name", "pair-1.example.com", "--no-wait"}, m.args()...)...); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want := `{"platform":{"os":"ubuntu","version":"24.04"},"ttlMinutes":30,"purpose":"p","addressPair":true,"addressPairName":"pair-1.example.com"}`
+	if len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "5m",
+		"--address-pair-name", "a", "--address-pair-name", "b"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two names: %v", err)
 	}
 }

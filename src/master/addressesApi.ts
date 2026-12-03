@@ -9,7 +9,9 @@ import { allow } from './permissions.js'
 import type { Master } from './runtime.js'
 import type {
   AddressCandidates,
+  AddressClaim,
   AddressPairs,
+  AddressReleased,
   AddressRemoved,
 } from '../shared/api/index.js'
 
@@ -33,12 +35,20 @@ const refusals: ErrorRequestHandler = (error, req, res, next) => {
 /**
  * `/api/v2/addresses`: the pool of DNS/IP address pairs. Listing needs
  * `testMachines.lease`; candidates, import and removal need
- * `testMachines.manage`. Every route checks its permission before it reads
- * the body or asks DigitalOcean.
+ * `testMachines.manage`. `/api/v2/test-machines/:id/address` claims and
+ * releases a machine's pair (`testMachines.lease`, on a machine the caller
+ * may reach). Every route checks its permission before it reads the body,
+ * looks the machine up or asks DigitalOcean.
  */
 export function addressesApi(master: Master): Router {
   const router = Router()
   router.use('/api/v2/addresses', authenticate(master))
+  // testMachinesApi, mounted first, has authenticated these already.
+  const signedIn = authenticate(master)
+  router.use('/api/v2/test-machines/:id/address', (req, res, next) => {
+    if (res.locals.actor != null) next()
+    else signedIn(req, res, next)
+  })
   router.get(
     '/api/v2/addresses/candidates',
     json(async (req, res): Promise<AddressCandidates> => {
@@ -81,6 +91,47 @@ export function addressesApi(master: Master): Router {
       return master.addressPairs.remove(actor, String(req.params.name))
     }),
   )
+  router.post(
+    '/api/v2/test-machines/:id/address',
+    // The permission is checked before the body is read or the id looked up.
+    (_req, res, next) => {
+      allow(actorOf(res), 'testMachines.lease')
+      next()
+    },
+    express.json({ limit: '64kb' }),
+    json(async (req, res): Promise<AddressClaim> => {
+      const actor = actorOf(res)
+      const id = String(req.params.id)
+      master.testMachines.access(actor, id)
+      const body = (req.body ?? {}) as { name?: unknown }
+      if (
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'name') ||
+        (body.name != null &&
+          (typeof body.name !== 'string' ||
+            body.name === '' ||
+            body.name.length > 253))
+      )
+        throw new Error('A claim is {name?}, name an address pair')
+      return await master.addressPairs.claim(
+        actor,
+        id,
+        (body.name ?? undefined) as string | undefined,
+      )
+    }),
+  )
+  router.delete(
+    '/api/v2/test-machines/:id/address',
+    json(async (req, res): Promise<AddressReleased> => {
+      const actor = actorOf(res)
+      allow(actor, 'testMachines.lease')
+      const id = String(req.params.id)
+      master.testMachines.access(actor, id)
+      return await master.addressPairs.release(actor, id)
+    }),
+  )
   router.use('/api/v2/addresses', refusals)
+  router.use('/api/v2/test-machines', refusals)
   return router
 }

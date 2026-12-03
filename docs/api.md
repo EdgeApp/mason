@@ -3509,6 +3509,138 @@ changed with mason address`. Where each pair is lives in the
 `address_assignments` table (hourly state in the backup); DigitalOcean is
 always read again for it.
 
+### Capabilities: publicIp and addressPair
+
+`publicIp` and `addressPair` are separate flags. `publicIp` means the
+machine is reachable from the internet at its own address: every
+DigitalOcean region has it. `addressPair` means the machine can be given a
+pool pair: a DigitalOcean account's offer has it only in a region where the
+pool holds a pair of that account that is not `invalid` (free, held or
+outside). An account with no pool pair offers `publicIp` without
+`addressPair`, and the fixture provider's flags are its file's. `GET
+/api/v2/test-machines/platforms` and `mason machine platforms` show the
+flags so narrowed, and resolution reads them: `addressPair` with no such
+region is 422 `No region offers addressPair for <os> <version>`.
+
+### A machine made with a pair
+
+`POST /api/v2/test-machines` with `addressPair: true` resolves only to an
+account and region with a `free` pair (422 `No free address pair in a
+region that offers <os> <version>` when there is none), and
+`addressPairName` names the pair, which pins its account and region and
+implies `addressPair` (`addressPair: false` with a name is 400
+`addressPairName needs addressPair`; an unknown name is 422 `No address pair
+<name>`, and one that is not free 422 `Address pair <name> is <state>`).
+The pair is held (`pending`) in the machine's own transaction, so a request
+that finds none free writes nothing and never asks the provider for a
+droplet. Once the droplet's address is known, before the first SSH attempt
+and the init script, the master reads the reserved IP from DigitalOcean,
+assigns it to the droplet and records the claim; one DigitalOcean has on
+another droplet, or a provider error, destroys the machine as
+`create-failed: <the sentence>`. The init script then runs with the pair in
+its environment:
+
+```sh
+env MASON_ADDRESS_NAME='pair-1.example.com' MASON_ADDRESS_IP='203.0.113.10' bash -l -c '/root/.mason-init'
+```
+
+A machine without a pair runs `bash -l -c '/root/.mason-init'` as before.
+The SSH relay keeps dialling the droplet's own address; the reserved IP
+does not change it.
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  platform: { os: "ubuntu", version: ">=24.04 <26", lts: true },
+  ttlMinutes: 30,
+  purpose: "dns e2e",
+  addressPair: true,
+  addressPairName: "pair-1.example.com",
+};
+```
+
+While a machine holds a pair, every answer for it carries the pair:
+
+```ts
+import type { TestMachine } from "@mason/api";
+
+export const paired: TestMachine = {
+  id: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  cores: 1,
+  memoryGb: 1,
+  diskGb: 25,
+  region: "nyc3",
+  provider: "digitalocean do-test",
+  capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  addressPair: { name: "pair-1.example.com", ip: "203.0.113.10" },
+  state: "ready",
+  purpose: "dns e2e",
+  labels: [],
+  owner: "key:3f2a9c1d",
+  createdAt: 1796032800000,
+  readyAt: 1796032900000,
+  expiresAt: 1796034600000,
+};
+```
+
+### Claim and release
+
+**`POST /api/v2/test-machines/:id/address`** (`testMachines.lease`, on a
+machine the caller may reach: its owner, or a `testMachines.manage`
+holder; anyone else is 404 `No test machine <id>`) with `{name?}` assigns a
+pair to a live machine and answers 200 with it. Without a name it takes the
+first `free` pair, by name, in the machine's account and region. Refusals:
+
+- 409 `Machine <id> is <state>`: the machine is not `initializing`, `ready`
+  or `init-failed`;
+- 409 `Machine <id> cannot take an address pair`: it is not a DigitalOcean
+  machine whose account and region have pool pairs;
+- 409 `Machine <id> already has <name>`;
+- 404 `No address pair <name>`; 409 `Address pair <name> belongs to account
+  <a>; machine <id> to <b>`, `Address pair <name> is in <region>; machine
+  <id> is in <region>`, or `Address pair <name> is <state>`;
+- 409 `No free address pair in <region>`;
+- 409 `Address pair <name> is assigned outside Mason`: DigitalOcean has the
+  reserved IP on another droplet; the pair is marked `outside`;
+- 502 with DigitalOcean's sentence when the assign fails.
+
+```ts
+import type { AddressClaim, AddressClaimRequest } from "@mason/api";
+
+export const claim: AddressClaimRequest = { name: "pair-1.example.com" };
+
+export const claimed: AddressClaim = {
+  name: "pair-1.example.com",
+  ip: "203.0.113.10",
+  region: "nyc3",
+  machine: "tm-abcdefghij",
+  assignedAt: 1796032800000,
+};
+```
+
+**`DELETE /api/v2/test-machines/:id/address`** (the same permission and
+access) unassigns the reserved IP and answers `{ "released": "<name>" }`; a
+machine with no pair is 404 `Machine <id> has no address pair`.
+
+```ts
+import type { AddressReleased } from "@mason/api";
+
+export const released: AddressReleased = { released: "pair-1.example.com" };
+```
+
+Every destroy releases the machine's pair, without holding the teardown
+up: the master unassigns the IP (DigitalOcean also drops it with the
+droplet) and closes the claim with the reason's word: `ttl`, `stuck`,
+`create-failed`, `host-key-mismatch`, or `destroy` for anything else. Every
+step that changes where one pair is assigned (a claim, the assign at
+create, a release, a destroy's release) runs one at a time under that
+pair's lock, so a claim of a pair whose release is still unassigning it
+waits for it. Each claim and release is one `addressPair.claim` or
+`addressPair.release` audit row (target `<name> <machine>`), hourly state
+rather than a settings edit.
+
 ### mason address
 
 ```
@@ -3516,6 +3648,9 @@ mason address list [--available] [--json]
 mason address candidates [--account <id>] [--json]
 mason address import <name>... [--account <id>] [--json]
 mason address remove <name>
+mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] …
+mason machine address claim <id> [<name>] [--json]
+mason machine address release <id>
 ```
 
 Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
@@ -3523,5 +3658,11 @@ control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
 MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
 and a `Skipped <name>: <reason>` line for each skipped name, `import`
 prints `Added <name> (<ip>, <region>)` for each name, and `remove` prints
-`Removed <name>`. `--json` prints the answer as it is. A refusal exits 1
+`Removed <name>`. `mason machine create --address-pair-name <name>` sends
+`addressPair` and `addressPairName`; `mason machine address claim` prints
+`Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from
+<id>`. `mason machine list` shows each machine's `FLAGS` (its capability
+words, joined by commas, or `-`) and `ADDRESS` (its pair, or `-`), and
+`mason machine show` an `address: <name> (<ip>)` line after
+`capabilities`. `--json` prints the answer as it is. A refusal exits 1
 with `HTTP <status>: <error>`.
