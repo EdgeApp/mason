@@ -1095,10 +1095,10 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
   private async pass(): Promise<void> {
     if (this.stopped) return
     if (this.accounts().length === 0) {
-      // No pool, but other spend (test machines, test storage) still draws
-      // on the one budget: its warning shows without a pool. Nothing
-      // spending this month is $0 spent, so an earlier month's warning or
-      // failure goes.
+      // No pool, but other spend (test machines and their snapshots, test
+      // storage) still draws on the one budget: its warning shows without a
+      // pool. Nothing spending this month is $0 spent, so an earlier
+      // month's warning or failure goes.
       if (this.options.spend?.spends() === true) await this.measure()
       else {
         this.spent = undefined
