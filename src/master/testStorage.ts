@@ -19,6 +19,7 @@ import {
   type SpaceCredentials,
 } from './cloud/spaces.js'
 import type { MasterDatabase } from './database.js'
+import type { SpendRow, SpendSource } from './machines/spend.js'
 import { creatorLimitedRole } from './keys.js'
 import { allow, can } from './permissions.js'
 import { Forbidden, type Actor, type Role } from './roles.js'
@@ -1152,24 +1153,53 @@ export class TestStorage {
    * alive. A deleted Space stops counting at `deleted_at`.
    */
   spendBetween(start: number, end: number): number {
+    return this.spendRows(start, end).reduce((sum, row) => sum + row.dollars, 0)
+  }
+
+  /**
+   * Test storage's source of cloud spend, beside the pools' and test
+   * machines': one row per Space, charged to its owner.
+   */
+  spendSource(): SpendSource {
+    return {
+      kind: 'testStorage',
+      spends: (start): boolean =>
+        this.db
+          .prepare(
+            'SELECT 1 FROM test_storage WHERE bytes>0 AND (deleted_at IS NULL OR deleted_at>?) LIMIT 1',
+          )
+          .get(start) != null,
+      rows: async (start, end): Promise<SpendRow[]> =>
+        await Promise.resolve(this.spendRows(start, end)),
+    }
+  }
+
+  private spendRows(start: number, end: number): SpendRow[] {
     const month = monthLength(start)
-    let total = 0
-    for (const row of this.db
-      .prepare(
-        'SELECT bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
-      )
-      .all(end, start) as Array<{
-      bytes: number
-      created_at: number
-      deleted_at: number | null
-    }>) {
+    return (
+      this.db
+        .prepare(
+          'SELECT name,owner,bytes,created_at,deleted_at FROM test_storage WHERE bytes>0 AND created_at<? AND (deleted_at IS NULL OR deleted_at>?) ORDER BY name',
+        )
+        .all(end, start) as Array<{
+        name: string
+        owner: string
+        bytes: number
+        created_at: number
+        deleted_at: number | null
+      }>
+    ).map((row) => {
       const share =
         (Math.min(row.deleted_at ?? end, end) -
           Math.max(row.created_at, start)) /
         month
-      total += (Math.max(0, share) * row.bytes * SPACES_GB_MONTH) / 2 ** 30
-    }
-    return total
+      return {
+        kind: 'testStorage',
+        owner: row.owner,
+        item: row.name,
+        dollars: (Math.max(0, share) * row.bytes * SPACES_GB_MONTH) / 2 ** 30,
+      }
+    })
   }
 
   /** Spaces whose teardown has failed ten times or more, for the master's notices. */
