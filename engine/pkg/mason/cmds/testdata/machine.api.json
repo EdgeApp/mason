@@ -1431,7 +1431,11 @@
           "dollars": 0.0045
         }
       ],
-      "total": 0.1645
+      "total": 0.1645,
+      "snapshots": {
+        "count": 2,
+        "dollars": 0.0123
+      }
     }
   },
   "spendProject": {
@@ -1456,7 +1460,11 @@
           "dollars": 0.00893
         }
       ],
-      "total": 0.44643
+      "total": 0.44643,
+      "snapshots": {
+        "count": 1,
+        "dollars": 0.144
+      }
     }
   },
   "restore": {

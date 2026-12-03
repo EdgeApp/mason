@@ -157,7 +157,16 @@ export function testMachinesApi(master: Master): Router {
       const by = field(req, 'by') ?? 'key'
       if (by !== 'key' && by !== 'project')
         throw new Error('by is key or project')
-      return await master.testMachines.spend(actor, by, field(req, 'month'))
+      const spend = await master.testMachines.spend(
+        actor,
+        by,
+        field(req, 'month'),
+      )
+      // Snapshot storage is the instance's: one line, the same for everyone.
+      return {
+        ...spend,
+        snapshots: await master.testSnapshots.spendLine(spend.month),
+      }
     }),
   )
   router.post(
