@@ -71,7 +71,6 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
-import type { CloudProvider } from './cloud/digitalocean.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
   fixtureProviderFrom,
