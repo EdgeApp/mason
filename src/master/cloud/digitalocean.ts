@@ -565,4 +565,127 @@ export class DigitalOcean implements CloudProvider {
     for (const firewall of firewalls.filter((entry) => entry.name === name))
       await this.call('DELETE', `/firewalls/${firewall.id}`)
   }
+
+  /** Managed OpenSearch's offer: regions, versions and each layout's sizes. */
+  async databaseOptions(): Promise<DatabaseOptions> {
+    const { options } = await this.call<{
+      options: { opensearch?: Partial<DatabaseOptions> }
+    }>('GET', '/databases/options')
+    const opensearch = options.opensearch ?? {}
+    return {
+      regions: opensearch.regions ?? [],
+      versions: opensearch.versions ?? [],
+      layouts: opensearch.layouts ?? [],
+    }
+  }
+
+  /** Creates a database cluster; it starts `creating`. */
+  async createDatabase(spec: DatabaseSpec): Promise<ManagedDatabase> {
+    const { database } = await this.call<{ database: RawDatabase }>(
+      'POST',
+      '/databases',
+      spec,
+    )
+    return managedDatabase(database)
+  }
+
+  /** A database cluster's state and connection. */
+  async database(id: string): Promise<ManagedDatabase> {
+    const { database } = await this.call<{ database: RawDatabase }>(
+      'GET',
+      `/databases/${encodeURIComponent(id)}`,
+    )
+    return managedDatabase(database)
+  }
+
+  /** Limits a database cluster's trusted sources to these IPv4 addresses. */
+  async databaseFirewall(id: string, addresses: string[]): Promise<void> {
+    await this.call('PUT', `/databases/${encodeURIComponent(id)}/firewall`, {
+      rules: addresses.map((value) => ({ type: 'ip_addr', value })),
+    })
+  }
+
+  /** The PEM of a database cluster's CA; undefined when it has none. */
+  async databaseCa(id: string): Promise<string | undefined> {
+    try {
+      const { ca } = await this.call<{ ca?: { certificate?: string } }>(
+        'GET',
+        `/databases/${encodeURIComponent(id)}/ca`,
+      )
+      if (ca?.certificate == null || ca.certificate === '') return undefined
+      return Buffer.from(ca.certificate, 'base64').toString('utf8')
+    } catch (error) {
+      if (error instanceof ProviderError && error.kind === 'missing')
+        return undefined
+      throw error
+    }
+  }
+
+  /** Deletes a database cluster; one already gone counts as deleted. */
+  async deleteDatabase(id: string): Promise<void> {
+    try {
+      await this.call('DELETE', `/databases/${encodeURIComponent(id)}`)
+    } catch (error) {
+      if (!(error instanceof ProviderError && error.kind === 'missing'))
+        throw error
+    }
+  }
+}
+
+/** `GET /databases/options`' `options.opensearch`. */
+export interface DatabaseOptions {
+  regions: string[]
+  versions: string[]
+  layouts: Array<{ num_nodes: number; sizes: string[] }>
+}
+
+/** `POST /databases`' body. */
+export interface DatabaseSpec {
+  name: string
+  engine: 'opensearch'
+  version: string
+  region: string
+  size: string
+  num_nodes: number
+  tags: string[]
+}
+
+/** A Managed Database cluster as Mason reads it. */
+export interface ManagedDatabase {
+  id: string
+  name: string
+  /** `creating`, `online`, `resizing`, `migrating` or `forking`. */
+  status: string
+  connection?: { host: string; port: number; user: string; password: string }
+}
+
+interface RawDatabase {
+  id: string
+  name: string
+  status: string
+  connection?: {
+    host?: string
+    port?: number
+    user?: string
+    password?: string
+  }
+}
+
+function managedDatabase(raw: RawDatabase): ManagedDatabase {
+  const c = raw.connection
+  return {
+    id: String(raw.id),
+    name: raw.name,
+    status: raw.status,
+    ...(c?.host == null || c.host === '' || c.port == null
+      ? {}
+      : {
+          connection: {
+            host: c.host,
+            port: Number(c.port),
+            user: c.user ?? '',
+            password: c.password ?? '',
+          },
+        }),
+  }
 }
