@@ -5,6 +5,10 @@ import { screen } from '@testing-library/react'
 import type { AppleSigning } from '../../shared/api/admin.js'
 import type { CloudAccountView } from '../../shared/api/cloud.js'
 import type {
+  OpenSearchStatus,
+  ProvisionedCluster,
+} from '../../shared/api/logShipping.js'
+import type {
   ApiKey,
   ClusterSetting,
   GithubSetting,
@@ -45,6 +49,8 @@ export const NODE_TYPES = '/api/v2/settings/nodeTypes'
 export const CLOUD = '/api/v2/settings/cloud'
 export const STORAGE = '/api/v2/storage'
 export const ACCOUNTS = '/api/v2/cloud/accounts'
+export const LOG_SHIPPING = '/api/v2/settings/logShipping'
+export const LOGS_STATUS = '/api/v2/logs/opensearch'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -295,6 +301,34 @@ export const accountsFixture = (): CloudAccountView[] => [
   },
 ]
 
+/** The log store's status: the local store, an empty queue. */
+export const logsStatus = (
+  fields: Partial<OpenSearchStatus> = {},
+): OpenSearchStatus => ({
+  store: 'local',
+  queue: { rows: 0, bytes: 0, boundBytes: 1_073_741_824, droppedSystem: 0 },
+  rejected: 0,
+  retentionDays: 30,
+  retention: 'master',
+  systemSource: 'link',
+  ...fields,
+})
+
+/** A cluster Mason created on DigitalOcean. */
+export const provisionedCluster = (
+  fields: Partial<ProvisionedCluster> = {},
+): ProvisionedCluster => ({
+  account: 'do-main',
+  databaseId: '9cc10173-e9ea-4176-9dbc-a4cee4c4ff30',
+  name: 'mason-logs-master00',
+  region: 'nyc3',
+  size: 'db-s-1vcpu-2gb',
+  version: '2',
+  state: 'online',
+  createdAt: NOW - 5 * 60_000,
+  ...fields,
+})
+
 /** Every area's answer. */
 export const settingsReplies = (): Record<string, Reply> => ({
   [SIGNING]: signingFixture(),
@@ -308,6 +342,15 @@ export const settingsReplies = (): Record<string, Reply> => ({
   [CLOUD]: { monthlyBudget: 200, pools: [] },
   [STORAGE]: storageFixture(),
   [ACCOUNTS]: accountsFixture(),
+  [LOG_SHIPPING]: {
+    store: 'local',
+    password: { set: false },
+    indexPrefix: 'mason',
+    retentionDays: 30,
+    tailMb: 4,
+    queueMb: 1024,
+  },
+  [LOGS_STATUS]: logsStatus(),
 })
 
 /** A role's session without some of its permissions. */
