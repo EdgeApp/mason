@@ -9,6 +9,8 @@ import {
   type Catalog,
   type FirewallRule,
   type SpacesGrant,
+  type ARecord,
+  type ReservedIp,
 } from '../master/cloud/digitalocean.js'
 import { PAIRING_FILE } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
@@ -355,5 +357,93 @@ export class FakeCloud implements CloudProvider {
   /** Stops every machine still running. */
   async close(): Promise<void> {
     for (const machine of this.machines.values()) await machine.node?.close()
+  }
+  /** The account's reserved IPs, by address. */
+  readonly reservedIpList = new Map<string, ReservedIp>()
+  /** Mason's reserved-IP calls, in order: `assign <ip> <droplet>`, `unassign <ip>`, `read <ip>`. */
+  readonly ipCalls: string[] = []
+  /** Adds a reserved IP to the account, on no droplet. */
+  addReservedIp(ip: string, region: string): void {
+    this.reservedIpList.set(ip, { ip, region, locked: false })
+  }
+  /** Assigns an IP as someone outside Mason would. */
+  assignOutside(ip: string, droplet: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) entry.dropletId = droplet
+  }
+  /** Unassigns an IP as someone outside Mason would. */
+  unassignOutside(ip: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  /** Deletes a reserved IP as someone outside Mason would. */
+  removeReservedIp(ip: string): void {
+    this.reservedIpList.delete(ip)
+  }
+  async reservedIps(): Promise<ReservedIp[]> {
+    return [...this.reservedIpList.values()].map((entry) => ({ ...entry }))
+  }
+  async reservedIp(ip: string): Promise<ReservedIp | undefined> {
+    this.ipCalls.push(`read ${ip}`)
+    const entry = this.reservedIpList.get(ip)
+    return entry == null ? undefined : { ...entry }
+  }
+  async assignReservedIp(ip: string, dropletId: string): Promise<void> {
+    this.ipCalls.push(`assign ${ip} ${dropletId}`)
+    const entry = this.reservedIpList.get(ip)
+    if (entry == null)
+      throw new ProviderError(`Fake has no reserved IP ${ip}`, 'missing')
+    entry.dropletId = dropletId
+  }
+  /**
+   * Like DigitalOcean's: waits out an outside action holding the IP, then
+   * posts nothing (records no `unassign`) for an IP gone, on no droplet, or
+   * on another droplet than `fromDroplet` (when given).
+   */
+  async unassignReservedIp(ip: string, fromDroplet?: string): Promise<void> {
+    const lock = this.ipLocks.get(ip)
+    if (lock != null) await lock
+    const current = this.reservedIpList.get(ip)
+    if (
+      current == null ||
+      current.dropletId == null ||
+      (fromDroplet != null && current.dropletId !== fromDroplet)
+    )
+      return
+    this.ipCalls.push(`unassign ${ip}`)
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  /** IPs an outside action holds, each with the promise its end resolves. */
+  private readonly ipLocks = new Map<string, Promise<void>>()
+  /**
+   * Starts an action on an IP as someone outside Mason would: the IP reads
+   * locked, on the droplet it is on, until the function returned is
+   * called, which ends the action with the IP on `droplet` (on none when
+   * undefined).
+   */
+  lockIp(ip: string): (droplet?: string) => void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) entry.locked = true
+    let release!: () => void
+    this.ipLocks.set(ip, new Promise<void>((resolve) => (release = resolve)))
+    return (droplet) => {
+      const current = this.reservedIpList.get(ip)
+      if (current != null) {
+        current.locked = false
+        if (droplet == null) delete current.dropletId
+        else current.dropletId = droplet
+      }
+      this.ipLocks.delete(ip)
+      release()
+    }
+  }
+  async aRecords(domain: string): Promise<ARecord[]> {
+    return (this.dns.get(domain) ?? []).map((record) => ({
+      id: record.id,
+      name: record.name === '@' ? domain : `${record.name}.${domain}`,
+      label: record.name,
+      data: record.data,
+    }))
   }
 }

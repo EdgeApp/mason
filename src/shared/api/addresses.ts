@@ -1,0 +1,130 @@
+import {
+  asArray,
+  asBoolean,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asValue,
+} from 'cleaners'
+
+/**
+ * `GET /api/v2/addresses[?available=1]`, master only (`testMachines.lease`):
+ * the pool of DNS/IP address pairs and where each one is. `POST` imports
+ * pairs and `DELETE /api/v2/addresses/:name` removes one
+ * (`testMachines.manage`).
+ */
+export const ADDRESSES_PATH = '/api/v2/addresses'
+/** `GET /api/v2/addresses/candidates[?account=<id>]` (`testMachines.manage`). */
+export const ADDRESS_CANDIDATES_PATH = '/api/v2/addresses/candidates'
+/** `DELETE /api/v2/addresses/:name`. */
+export const addressPath = (name: string): string =>
+  `${ADDRESSES_PATH}/${encodeURIComponent(name)}`
+
+/**
+ * Where a pool pair is: on nothing (`free`), held for a machine being made or
+ * a claim in progress (`pending`), on a Mason test machine (`assigned`), on a
+ * droplet outside Mason (`outside`), or unusable (`invalid`).
+ */
+export type AddressPairState =
+  | 'free'
+  | 'pending'
+  | 'assigned'
+  | 'outside'
+  | 'invalid'
+
+/** One pool pair, as the listing answers it. */
+export interface AddressPair {
+  /** The full DNS name. */
+  name: string
+  ip: string
+  /** The DigitalOcean cloud account the reserved IP is in. */
+  account: string
+  region: string
+  state: AddressPairState
+  /** The test machine holding it (`pending` and `assigned`). */
+  machine?: string
+  /** When it was assigned to that machine. */
+  assignedAt?: number
+  /** Why it is `invalid`. */
+  reason?: string
+}
+
+/** What the listing (and an import) answers. */
+export interface AddressPairs {
+  pairs: AddressPair[]
+}
+
+/** Who holds a candidate's reserved IP now: nobody, a Mason test machine, or a droplet outside Mason. */
+export type AddressHeld = 'free' | 'mason' | 'outside'
+
+/** An A record of one of the account's domains whose address is one of its reserved IPs. */
+export interface AddressCandidate {
+  name: string
+  ip: string
+  region: string
+  domain: string
+  /** The name is in the pool. */
+  inPool: boolean
+  held: AddressHeld
+}
+
+/** What `GET /api/v2/addresses/candidates` answers. */
+export interface AddressCandidates {
+  account: string
+  candidates: AddressCandidate[]
+  /** Names on a reserved IP that cannot join the pool, and why. */
+  skipped: Array<{ name: string; reason: string }>
+}
+
+/** `POST /api/v2/addresses`: the names to import, all or none. */
+export interface AddressImportRequest {
+  /** The DigitalOcean account; may be left out when there is only one. */
+  account?: string
+  names: string[]
+}
+
+/** What `DELETE /api/v2/addresses/:name` answers. */
+export interface AddressRemoved {
+  removed: string
+}
+
+export const asAddressPairState = asValue(
+  'free',
+  'pending',
+  'assigned',
+  'outside',
+  'invalid',
+)
+
+export const asAddressPairs = asObject<AddressPairs>({
+  pairs: asArray(
+    asObject({
+      name: asString,
+      ip: asString,
+      account: asString,
+      region: asString,
+      state: asAddressPairState,
+      machine: asOptional(asString),
+      assignedAt: asOptional(asNumber),
+      reason: asOptional(asString),
+    }),
+  ),
+})
+
+export const asAddressCandidates = asObject<AddressCandidates>({
+  account: asString,
+  candidates: asArray(
+    asObject({
+      name: asString,
+      ip: asString,
+      region: asString,
+      domain: asString,
+      inPool: asBoolean,
+      held: asValue('free', 'mason', 'outside'),
+    }),
+  ),
+  skipped: asArray(asObject({ name: asString, reason: asString })),
+})
+
+export const asAddressRemoved = asObject<AddressRemoved>({ removed: asString })
