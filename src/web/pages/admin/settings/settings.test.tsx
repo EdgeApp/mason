@@ -76,6 +76,7 @@ describe('Settings', () => {
         '#cloud',
         '#deviceFarm',
         '#nodeTypes',
+        '#logs',
       ],
     )
     assert.equal(links[0]!.getAttribute('aria-current'), 'true')
@@ -89,6 +90,7 @@ describe('Settings', () => {
       'signIn',
       'cloud',
       'nodeTypes',
+      'logs',
     ])
       assert.ok(document.getElementById(id), id)
     // The cards come in the index's order: Cluster right after Host.
@@ -98,6 +100,11 @@ describe('Settings', () => {
         .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
       ['host', 'cluster', 'storage'],
     )
+    // Logs is the last card, right after Node types.
+    const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
+      (section) => section.id,
+    )
+    assert.deepEqual(cards.slice(-2), ['nodeTypes', 'logs'])
     fireEvent.click(links[2]!)
     assert.equal(links[2]!.getAttribute('aria-current'), 'true')
     assert.equal(links[0]!.getAttribute('aria-current'), null)
