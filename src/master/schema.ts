@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 38
+export const MASTER_SCHEMA = 39
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -866,6 +866,31 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
     ) STRICT;
     CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`),
+  // 39: test machines, asked for by platform, and their init scripts'
+  // output. Rows are never deleted, so an id is never reused. Replaying an
+  // older schema number finds the tables already made.
+  (db): void =>
+    db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_machine_output (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;`),
 ]
 
 /**
