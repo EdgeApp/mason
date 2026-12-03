@@ -28,7 +28,7 @@ import {
 } from './pools.js'
 import { DatabaseSync } from 'node:sqlite'
 import { MasterDatabase } from '../database.js'
-import { CloudSpend } from '../machines/spend.js'
+import { CloudSpend, monthEnd } from '../machines/spend.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -40,7 +40,6 @@ import {
   type DeviceFarmMaster,
 } from '../../test/deviceFarmMaster.js'
 import { fakeCloudPushes } from '../../test/fakeEngine.js'
-import { monthEnd } from './deviceFarm.js'
 import { inventoryPlatform } from '../updates.js'
 
 // API responses are read field by field in assertions.
