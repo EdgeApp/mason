@@ -65,7 +65,7 @@ import {
 import { MeshMember, savedMeshName } from './mesh.js'
 import { TestDevicesNode } from './testDevicesConfig.js'
 import { recordSeed } from './testDevicesSeed.js'
-import type { DiscoveredDevice } from '../shared/api/testDevices.js'
+import type { DiscoveredDevice, WdaBuilt } from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -390,10 +390,13 @@ export async function startNode(
     // Where its discovery reports go: the master's link, or in process on a master.
     let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
       false
+    // Where a WebDriverAgent build's end goes, the same way.
+    let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
     const testDevicesNode = new TestDevicesNode({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
       report: (devices): boolean => reportTo(devices),
+      built: (event): boolean => builtTo(event),
       log,
     })
     cleanup.push(() => testDevicesNode.stop())
@@ -785,6 +788,12 @@ export async function startNode(
         current.event('testDevices.discovered', { devices })
         return true
       }
+      builtTo = (event): boolean => {
+        const current = nodeLinks.current()
+        if (current == null || current.closed) return false
+        current.event('testDevices.wdaBuilt', event)
+        return true
+      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
@@ -831,12 +840,18 @@ export async function startNode(
           running.nodeDevices.discovered(identity.fingerprint, { devices })
           return true
         }
+        builtTo = (event): boolean => {
+          running.wda.built(identity.fingerprint, event)
+          return true
+        }
         void running.nodeDevices
           .attachLocal({
             apply: async (config) => await testDevicesNode.apply(config),
             seed: async () => await testDevicesNode.seedAnswer(),
             endLeases: async (devices) =>
               await testDevicesNode.endLeases(devices),
+            wdaBuild: async (request) =>
+              await testDevicesNode.wdaBuild(request),
           })
           .catch((error: unknown) =>
             log(

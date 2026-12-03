@@ -3,9 +3,12 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
@@ -14,6 +17,8 @@ import type {
   DiscoveredDevice,
   TestDevicesConfig,
   TestDevicesSeed,
+  WdaBuildRequest,
+  WdaBuilt,
 } from '../shared/api/testDevices.js'
 import {
   fakeEndedLeases,
@@ -25,8 +30,16 @@ import { EngineSupervisor } from './engine.js'
 import {
   adbDirectory,
   ownDevices,
+  findXctestrun,
+  parseXcodeMajor,
+  runXcodebuild,
   seedConfig,
+  signWdaTargets,
   TestDevicesNode,
+  wdaBuildArguments,
+  wdaCacheName,
+  wdaProject,
+  type WdaBuildTools,
 } from './testDevicesConfig.js'
 import { removedMarker, testDevicesDir } from './testDevicesSeed.js'
 
@@ -95,6 +108,8 @@ async function harness(
     start?: boolean
     seed?: TestDevicesSeed
     before?: (h: { dir: string; home: string }) => void
+    built?: (event: WdaBuilt) => boolean
+    wda?: WdaBuildTools
   } = {},
 ): Promise<Harness> {
   const dir = root(`td-${name}-`)
@@ -137,6 +152,8 @@ async function harness(
     },
     discoveryMs: 100,
     firstListingMs: 2000,
+    ...(options.built == null ? {} : { built: options.built }),
+    ...(options.wda == null ? {} : { wda: options.wda }),
   })
   holder.node = node
   const h = { dir, home, engine, node, reports, lines, linked }
@@ -609,5 +626,636 @@ describe("A node's device configuration", function () {
     node.start()
     node.clear()
     assert(existsSync(removedMarker(dir)))
+  })
+})
+
+const TEAM = 'ABCDE12345'
+const BUNDLE = 'abcde12345.mason.wda'
+const SHA1 = 'A1B2C3D4E5F60718293A4B5C6D7E8F9012345678'
+const LOGIN = '/Users/tester/Library/Keychains/login.keychain-db'
+const PROFILE_UUID = '12345678-1234-1234-1234-123456789abc'
+
+/** A `project.pbxproj` (as `plutil -convert json` leaves it) with both targets and another. */
+function fixtureProject(): Record<string, unknown> {
+  const configuration = (settings: Record<string, unknown>): unknown => ({
+    isa: 'XCBuildConfiguration',
+    buildSettings: settings,
+    name: 'Debug',
+  })
+  return {
+    archiveVersion: '1',
+    objects: {
+      T1: {
+        isa: 'PBXNativeTarget',
+        name: 'WebDriverAgentRunner',
+        buildConfigurationList: 'L1',
+      },
+      L1: { isa: 'XCConfigurationList', buildConfigurations: ['C1', 'C2'] },
+      C1: configuration({
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.WebDriverAgentRunner',
+        'CODE_SIGN_IDENTITY[sdk=appletvos*]': 'iPhone Developer',
+      }),
+      C2: configuration({
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.WebDriverAgentRunner',
+      }),
+      T2: {
+        isa: 'PBXNativeTarget',
+        name: 'WebDriverAgentLib',
+        buildConfigurationList: 'L2',
+      },
+      L2: { isa: 'XCConfigurationList', buildConfigurations: ['C3'] },
+      C3: configuration({
+        'CODE_SIGN_IDENTITY[sdk=iphoneos*]': 'iPhone Developer',
+        PROVISIONING_PROFILE_SPECIFIER: '',
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.WebDriverAgentLib',
+      }),
+      T3: {
+        isa: 'PBXNativeTarget',
+        name: 'IntegrationApp',
+        buildConfigurationList: 'L3',
+      },
+      L3: { isa: 'XCConfigurationList', buildConfigurations: ['C4'] },
+      C4: configuration({ PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.App' }),
+      C5: { isa: 'PBXFileReference', path: 'x.m' },
+    },
+  }
+}
+
+/** The engine's WebDriverAgent project, beside its binary's `bin` directory. */
+function writeProject(dir: string): string {
+  const project = path.join(dir, 'drivers', 'ios', 'WebDriverAgent')
+  mkdirSync(path.join(project, 'WebDriverAgent.xcodeproj'), {
+    recursive: true,
+  })
+  mkdirSync(path.join(project, '.git'), { recursive: true })
+  writeFileSync(path.join(project, '.git', 'HEAD'), 'ref: x\n')
+  writeFileSync(path.join(project, 'README.md'), 'WebDriverAgent\n')
+  writeFileSync(
+    path.join(project, 'WebDriverAgent.xcodeproj', 'project.pbxproj'),
+    JSON.stringify(fixtureProject()),
+  )
+  return project
+}
+
+interface FakeTools {
+  tools: WdaBuildTools
+  /** Every `security`, `openssl` and `plutil` call. */
+  calls: Array<{ file: string; args: string[] }>
+  /** Every `xcodebuild` build's arguments. */
+  builds: string[][]
+  /** The user search list as the fake `security` keeps it. */
+  list: () => string[]
+  seen: Array<{ project: Record<string, unknown>; profiles: string[] }>
+}
+
+function fakeTools(
+  userHome: string,
+  options: {
+    xcodeVersion?: string
+    fail?: string
+    hold?: Promise<void>
+    platform?: NodeJS.Platform
+  } = {},
+): FakeTools {
+  const calls: FakeTools['calls'] = []
+  const builds: string[][] = []
+  const seen: FakeTools['seen'] = []
+  let list = [LOGIN]
+  const profileDirs = [
+    path.join(
+      userHome,
+      'Library',
+      'Developer',
+      'Xcode',
+      'UserData',
+      'Provisioning Profiles',
+    ),
+    path.join(userHome, 'Library', 'MobileDevice', 'Provisioning Profiles'),
+  ]
+  return {
+    calls,
+    builds,
+    seen,
+    list: () => list,
+    tools: {
+      platform: options.platform ?? 'darwin',
+      userHome,
+      run: async (file, args): Promise<string> => {
+        calls.push({ file, args: [...args] })
+        if (path.basename(file) !== 'security') return ''
+        switch (args[0]) {
+          case 'list-keychains':
+            if (args.includes('-s')) {
+              list = args.slice(args.indexOf('-s') + 1)
+              return ''
+            }
+            return list.map((entry) => `    "${entry}"`).join('\n') + '\n'
+          case 'create-keychain':
+            writeFileSync(args.at(-1)!, 'keychain')
+            return ''
+          case 'find-identity':
+            return `  1) ${SHA1} "Apple Development: Fake (XYZ)"\n`
+          case 'delete-keychain':
+            rmSync(args.at(-1)!, { force: true })
+            return ''
+          default:
+            return ''
+        }
+      },
+      xcodebuild: async (args): Promise<string> => {
+        if (args[0] === '-version')
+          return options.xcodeVersion ?? 'Xcode 26.6\nBuild version 17E100\n'
+        builds.push(args)
+        const projectFile = path.join(
+          args[args.indexOf('-project') + 1]!,
+          'project.pbxproj',
+        )
+        seen.push({
+          project: json(projectFile),
+          profiles: profileDirs.flatMap((dir) =>
+            existsSync(dir)
+              ? readdirSync(dir).map((name) => path.join(dir, name))
+              : [],
+          ),
+        })
+        await options.hold
+        if (options.fail != null) throw new Error(options.fail)
+        const derivedData = args[args.indexOf('-derivedDataPath') + 1]!
+        mkdirSync(path.join(derivedData, 'Build', 'Products'), {
+          recursive: true,
+        })
+        writeFileSync(
+          path.join(derivedData, 'Build', 'Products', 'x.xctestrun'),
+          `run ${args[args.indexOf('-destination') + 1]!}`,
+        )
+        return ''
+      },
+    },
+  }
+}
+
+const wdaRequest = (buildId = 'b1'): WdaBuildRequest => ({
+  buildId,
+  teamId: TEAM,
+  bundleId: BUNDLE,
+  certificate:
+    '-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----',
+  privateKey:
+    '-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----',
+  sha1: SHA1,
+  profile: {
+    bundleId: `${BUNDLE}.xctrunner`,
+    name: `Mason Development ${BUNDLE}.xctrunner 20261202`,
+    uuid: PROFILE_UUID,
+    content: Buffer.from('fake profile').toString('base64'),
+  },
+  profileDigest: '0'.repeat(64),
+})
+
+const PHONES = [
+  { id: 'UDID-1', platform: 'ios', kind: 'device', osVersion: '18.6' },
+  { id: 'UDID-2', platform: 'ios', kind: 'device', osVersion: '18.6' },
+  { id: 'IPAD-3', platform: 'ios', kind: 'device', osVersion: '17.5' },
+  { id: 'UDID-4', platform: 'ios', kind: 'device', osVersion: '16.0' },
+  { id: 'sim-5', platform: 'ios', kind: 'simulator', osVersion: '18.6' },
+  { id: 'pixel-6', platform: 'android', kind: 'device', osVersion: '15' },
+]
+
+/** A node sharing every phone above but UDID-4, with the fake tools. */
+async function wdaHarness(
+  name: string,
+  options: Parameters<typeof fakeTools>[1] = {},
+): Promise<{
+  h: Harness
+  fake: FakeTools
+  events: WdaBuilt[]
+  project: string
+  userHome: string
+}> {
+  const events: WdaBuilt[] = []
+  const holder: { fake?: FakeTools; project?: string; userHome?: string } = {}
+  const h = await harness(name, {
+    before: ({ dir, home }) => {
+      holder.project = writeProject(dir)
+      holder.userHome = path.join(dir, 'user')
+      holder.fake = fakeTools(holder.userHome, options)
+      setFakeAdminListing(home, { devices: PHONES })
+    },
+    built: (event): boolean => {
+      events.push(event)
+      return true
+    },
+    wda: {
+      // Filled in by `before`, which runs first.
+      get platform() {
+        return holder.fake!.tools.platform
+      },
+      run: async (file, args, o) =>
+        await holder.fake!.tools.run!(file, args, o),
+      xcodebuild: async (args, log) =>
+        await holder.fake!.tools.xcodebuild!(args, log),
+      get userHome() {
+        return holder.userHome
+      },
+    } as WdaBuildTools,
+  })
+  await h.node.apply(
+    config(1, {
+      devices: PHONES.filter((phone) => phone.id !== 'UDID-4').map((phone) => ({
+        id: phone.id,
+        offered: true,
+      })),
+    }),
+  )
+  return {
+    h,
+    fake: holder.fake!,
+    events,
+    project: holder.project!,
+    userHome: holder.userHome!,
+  }
+}
+
+const settingsOf = (
+  project: Record<string, unknown>,
+  configuration: string,
+): Record<string, unknown> =>
+  (
+    project.objects as Record<
+      string,
+      { buildSettings: Record<string, unknown> }
+    >
+  )[configuration]!.buildSettings
+
+describe("A node's WebDriverAgent build", function () {
+  this.timeout(60_000)
+
+  it('builds from a copy of the engine’s project, signed per target, into the engine’s cache, once per iOS version, with exactly the engine’s arguments', async () => {
+    const elsewhere = root('wda-runner-home-')
+    const previous = process.env.MAESTRO_RUNNER_HOME
+    process.env.MAESTRO_RUNNER_HOME = elsewhere
+    try {
+      const { h, fake, events, project, userHome } = await wdaHarness('wda')
+      const pbxproj = path.join(
+        project,
+        'WebDriverAgent.xcodeproj',
+        'project.pbxproj',
+      )
+      const original = readFileSync(pbxproj)
+      const answer = await h.node.wdaBuild(wdaRequest())
+      assert.deepEqual(answer, { buildId: 'b1', started: true })
+      await h.node.wdaIdle()
+      // The engine's own project, never the variable's, and never edited.
+      assert(
+        h.lines.some((line) =>
+          line.includes(`copied the engine's project ${project} to `),
+        ),
+      )
+      assert.deepEqual(readFileSync(pbxproj), original)
+      // One build per iOS version of the shared iPhones: not the unshared
+      // one, the simulator or the Pixel.
+      const keychain = fake.calls
+        .find((call) => call.args[0] === 'create-keychain')!
+        .args.at(-1)!
+      assert(keychain.startsWith(path.join(h.dir, 'tmp', 'wda-')))
+      const cache = (version: string): string =>
+        path.join(
+          h.home,
+          'cache',
+          'wda-builds',
+          `device-ios${version}-team${TEAM}-bundle${BUNDLE}`,
+        )
+      assert.equal(fake.builds.length, 2)
+      const copy = fake.builds[0]![2]!
+      assert(copy.startsWith(path.join(h.dir, 'tmp', 'wda-')))
+      assert(copy.endsWith('/WebDriverAgent/WebDriverAgent.xcodeproj'))
+      assert.deepEqual(fake.builds, [
+        [
+          'build-for-testing',
+          '-project',
+          copy,
+          '-scheme',
+          'WebDriverAgentRunner',
+          '-destination',
+          'platform=iOS,id=IPAD-3',
+          '-derivedDataPath',
+          path.join(cache('17.5'), 'DerivedData'),
+          `OTHER_CODE_SIGN_FLAGS=--keychain ${keychain}`,
+          'COMPILER_INDEX_STORE_ENABLE=NO',
+        ],
+        [
+          'build-for-testing',
+          '-project',
+          copy,
+          '-scheme',
+          'WebDriverAgentRunner',
+          '-destination',
+          'platform=iOS,id=UDID-1',
+          '-derivedDataPath',
+          path.join(cache('18.6'), 'DerivedData'),
+          `OTHER_CODE_SIGN_FLAGS=--keychain ${keychain}`,
+          'COMPILER_INDEX_STORE_ENABLE=NO',
+        ],
+      ])
+      // The copy, as xcodebuild saw it: the runner signed with the profile
+      // and bundle id, the framework with no profile, others untouched.
+      const signed = fake.seen[0]!.project
+      for (const id of ['C1', 'C2'])
+        assert.deepEqual(settingsOf(signed, id), {
+          PRODUCT_BUNDLE_IDENTIFIER: BUNDLE,
+          CODE_SIGN_STYLE: 'Manual',
+          DEVELOPMENT_TEAM: TEAM,
+          CODE_SIGN_IDENTITY: 'Apple Development',
+          PROVISIONING_PROFILE_SPECIFIER: `Mason Development ${BUNDLE}.xctrunner 20261202`,
+        })
+      assert.deepEqual(settingsOf(signed, 'C3'), {
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.WebDriverAgentLib',
+        CODE_SIGN_STYLE: 'Manual',
+        DEVELOPMENT_TEAM: TEAM,
+        CODE_SIGN_IDENTITY: 'Apple Development',
+      })
+      assert.deepEqual(settingsOf(signed, 'C4'), {
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.facebook.App',
+      })
+      assert.deepEqual(
+        fake.calls
+          .filter((call) => path.basename(call.file) === 'plutil')
+          .map((call) => call.args.slice(0, 2)),
+        [
+          ['-convert', 'json'],
+          ['-convert', 'xml1'],
+        ],
+      )
+      // The profile was installed for the build, by its UUID, and removed.
+      assert.equal(fake.seen[0]!.profiles.length, 2)
+      for (const file of fake.seen[0]!.profiles) {
+        assert(file.endsWith(`${PROFILE_UUID}.mobileprovision`))
+        assert(file.startsWith(userHome))
+        assert(!existsSync(file))
+      }
+      // The builds are where the engine looks, stamped as built here.
+      for (const version of ['17.5', '18.6']) {
+        const found = findXctestrun(path.join(cache(version), 'DerivedData'))
+        assert.equal(
+          found,
+          path.join(
+            cache(version),
+            'DerivedData',
+            'Build',
+            'Products',
+            'x.xctestrun',
+          ),
+        )
+        assert(existsSync(path.join(cache(version), '.built-here')))
+      }
+      assert.equal(events.length, 1)
+      assert.equal(events[0]!.buildId, 'b1')
+      assert.equal(events[0]!.error, undefined)
+      assert.deepEqual(
+        events[0]!.builds!.map((build) => build.osVersion),
+        ['17.5', '18.6'],
+      )
+      for (const build of events[0]!.builds!)
+        assert.match(build.digest, /^[0-9a-f]{64}$/)
+      // The keychain: created, used, taken off the list and deleted; the
+      // list is as before, and only list-keychains named the login keychain.
+      assert.deepEqual(fake.list(), [LOGIN])
+      assert(
+        fake.calls.some(
+          (call) =>
+            call.args[0] === 'delete-keychain' && call.args[1] === keychain,
+        ),
+      )
+      assert(
+        fake.calls
+          .filter((call) =>
+            call.args.some((arg) => arg.includes('login.keychain')),
+          )
+          .every((call) => call.args[0] === 'list-keychains'),
+      )
+      assert(!existsSync(keychain))
+      // Nothing of the build is left in the scratch directory.
+      assert.deepEqual(
+        readdirSync(path.join(h.dir, 'tmp')).filter((entry) =>
+          entry.startsWith('wda-'),
+        ),
+        [],
+      )
+      assert(
+        h.lines.some((line) => line.includes('removed the build keychain')),
+      )
+    } finally {
+      if (previous == null) delete process.env.MAESTRO_RUNNER_HOME
+      else process.env.MAESTRO_RUNNER_HOME = previous
+    }
+  })
+
+  it('on Xcode 27 raises the deployment target; a failed build sends xcodebuild’s last lines and leaves nothing behind', async () => {
+    const xcode27 = await wdaHarness('wda27', {
+      xcodeVersion: 'Xcode 27.0\nBuild version 18A1\n',
+    })
+    await xcode27.h.node.wdaBuild(wdaRequest())
+    await xcode27.h.node.wdaIdle()
+    for (const args of xcode27.fake.builds)
+      assert.equal(args.at(-1), 'IPHONEOS_DEPLOYMENT_TARGET=15.0')
+    const failing = await wdaHarness('wdafail', {
+      fail: 'xcodebuild failed (exit 65):\nerror: one\nerror: two',
+    })
+    await failing.h.node.wdaBuild(wdaRequest('b2'))
+    await failing.h.node.wdaIdle()
+    assert.equal(failing.events.length, 1)
+    assert.equal(failing.events[0]!.buildId, 'b2')
+    assert.equal(failing.events[0]!.builds, undefined)
+    assert.match(failing.events[0]!.error!, /error: one\nerror: two/)
+    assert.deepEqual(failing.fake.list(), [LOGIN])
+    for (const file of failing.fake.seen[0]!.profiles) assert(!existsSync(file))
+    assert.deepEqual(
+      readdirSync(path.join(failing.h.dir, 'tmp')).filter((entry) =>
+        entry.startsWith('wda-'),
+      ),
+      [],
+    )
+    // A missing project fails before any keychain is made.
+    const missing = await wdaHarness('wdamissing')
+    rmSync(missing.project, { recursive: true })
+    await missing.h.node.wdaBuild(wdaRequest('b3'))
+    await missing.h.node.wdaIdle()
+    assert.match(
+      missing.events[0]!.error!,
+      /The engine's WebDriverAgent project was not found at .*drivers\/ios\/WebDriverAgent/,
+    )
+    assert.equal(missing.fake.calls.length, 0)
+    // The master away: the end is logged.
+    const away = await wdaHarness('wdaaway')
+    const node = new TestDevicesNode({
+      dir: away.h.dir,
+      engine: (): EngineSupervisor => away.h.engine,
+      report: (): boolean => true,
+      built: (): boolean => false,
+      log: (line): void => {
+        away.h.lines.push(line)
+      },
+      wda: away.fake.tools,
+    })
+    await node.wdaBuild(wdaRequest('b4'))
+    await node.wdaIdle()
+    node.stop()
+    assert(away.h.lines.some((line) => /the master is away/.test(line)))
+  })
+
+  it('answers started: false while a build runs, on a node that is not a Mac, with no engine or no shared iPhone', async () => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const busy = await wdaHarness('wdabusy', { hold })
+    assert.equal(
+      (await busy.h.node.wdaBuild(wdaRequest('first'))).started,
+      true,
+    )
+    assert.deepEqual(await busy.h.node.wdaBuild(wdaRequest('second')), {
+      buildId: 'second',
+      started: false,
+      error: 'A WebDriverAgent build is already running on w',
+    })
+    release()
+    await busy.h.node.wdaIdle()
+    assert.deepEqual(
+      busy.events.map((event) => event.buildId),
+      ['first'],
+    )
+    const linux = await wdaHarness('wdalinux', { platform: 'linux' })
+    assert.deepEqual(await linux.h.node.wdaBuild(wdaRequest()), {
+      buildId: 'b1',
+      started: false,
+      error: 'WebDriverAgent builds on macOS only, and w is not a Mac',
+    })
+    // Nothing shared but the Pixel.
+    await linux.h.node.apply(
+      config(2, { devices: [{ id: 'pixel-6', offered: true }] }),
+    )
+    const pixelOnly = new TestDevicesNode({
+      dir: linux.h.dir,
+      engine: (): EngineSupervisor => linux.h.engine,
+      report: (): boolean => true,
+      log: (): void => {},
+      wda: { ...linux.fake.tools, platform: 'darwin' },
+    })
+    assert.match(
+      (await pixelOnly.wdaBuild(wdaRequest())).error!,
+      /shares no iPhone it can see/,
+    )
+    pixelOnly.stop()
+    const noEngine = new TestDevicesNode({
+      dir: linux.h.dir,
+      engine: (): undefined => undefined,
+      report: (): boolean => true,
+      log: (): void => {},
+      wda: { platform: 'darwin' },
+    })
+    assert.match(
+      (await noEngine.wdaBuild(wdaRequest())).error!,
+      /runs no engine/,
+    )
+    noEngine.stop()
+    // Through the link methods, as the master asks.
+    const methods = linux.h.node.methods()
+    assert.equal(
+      (
+        (await methods.requests!['testDevices.wdaBuild']!(
+          wdaRequest('linked'),
+          undefined as never,
+        )) as { started: boolean }
+      ).started,
+      false,
+    )
+  })
+
+  it('finds the engine’s project from its binary’s real path, never MAESTRO_RUNNER_HOME, and refuses a binary outside a bin directory', () => {
+    const dir = root('wda-project-')
+    mkdirSync(path.join(dir, 'release', 'bin'), { recursive: true })
+    writeFileSync(path.join(dir, 'release', 'bin', 'mason-engine'), '')
+    mkdirSync(path.join(dir, 'links'), { recursive: true })
+    symlinkSync(
+      path.join(dir, 'release', 'bin', 'mason-engine'),
+      path.join(dir, 'links', 'mason-engine'),
+    )
+    assert.equal(
+      wdaProject(path.join(dir, 'links', 'mason-engine')),
+      path.join(dir, 'release', 'drivers', 'ios', 'WebDriverAgent'),
+    )
+    writeFileSync(path.join(dir, 'links', 'plain-engine'), '')
+    assert.throws(() => wdaProject(path.join(dir, 'links', 'plain-engine')), {
+      message: `The engine's WebDriverAgent project was not found: ${path.join(dir, 'links', 'plain-engine')} is not in a bin directory`,
+    })
+    // A path that does not exist is judged as written.
+    assert.equal(
+      wdaProject('/nowhere/bin/mason-engine'),
+      '/nowhere/drivers/ios/WebDriverAgent',
+    )
+    assert.equal(
+      wdaCacheName('18.6', TEAM, BUNDLE),
+      `device-ios18.6-team${TEAM}-bundle${BUNDLE}`,
+    )
+    assert.equal(parseXcodeMajor('Xcode 26.6\nBuild version 17E100'), 26)
+    assert.equal(parseXcodeMajor('Build version 1\nXcode 27.0'), 27)
+    assert.equal(parseXcodeMajor('Xcode beta'), 0)
+    assert.equal(parseXcodeMajor(''), 0)
+    const base = {
+      project: '/p/WebDriverAgent.xcodeproj',
+      udid: 'U',
+      derivedData: '/d',
+      keychain: '/k',
+    }
+    assert(
+      !wdaBuildArguments({ ...base, xcodeMajor: 0 }).some((arg) =>
+        arg.startsWith('IPHONEOS_DEPLOYMENT_TARGET'),
+      ),
+    )
+    assert.equal(
+      wdaBuildArguments({ ...base, xcodeMajor: 27 }).at(-1),
+      'IPHONEOS_DEPLOYMENT_TARGET=15.0',
+    )
+    assert.equal(findXctestrun(path.join(dir, 'none')), undefined)
+    assert.throws(
+      () =>
+        signWdaTargets(
+          { objects: {} },
+          { team: TEAM, bundleId: BUNDLE, profileName: 'p' },
+        ),
+      /no WebDriverAgentRunner target/,
+    )
+  })
+
+  it('runs xcodebuild with its output in the build log, and a failure carries the last lines', async () => {
+    const dir = root('wda-xcodebuild-')
+    const bin = path.join(dir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(
+      path.join(bin, 'xcodebuild'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "-version" ]; then echo "Xcode 26.6"; exit 0; fi',
+        'echo "building $*"',
+        'if [ "$1" = "fail" ]; then echo "error: it broke" >&2; exit 65; fi',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    const previous = process.env.PATH
+    process.env.PATH = `${bin}:${previous ?? ''}`
+    try {
+      assert.match(await runXcodebuild(['-version']), /Xcode 26\.6/)
+      const log = path.join(dir, 'build.log')
+      assert.equal(await runXcodebuild(['build-for-testing'], log), '')
+      assert.match(readFileSync(log, 'utf8'), /building build-for-testing/)
+      assert.equal(mode(log), 0o600)
+      await assert.rejects(runXcodebuild(['fail'], log), {
+        message: 'xcodebuild failed (exit 65):\nbuilding fail\nerror: it broke',
+      })
+      await assert.rejects(runXcodebuild(['fail']))
+    } finally {
+      process.env.PATH = previous
+    }
   })
 })

@@ -100,7 +100,11 @@ export interface DiscoveredDeviceView extends DiscoveredDevice {
   shared: boolean
 }
 
-/** WebDriverAgent's signing for a node that shares an iPhone (later milestones fill it). */
+/**
+ * WebDriverAgent's signing for a node that shares a physical iPhone or
+ * iPad: the master's team, its profile's expiry, the node's builds (one
+ * per shared iOS version) and where the build is.
+ */
 export interface WdaStatus {
   team?: string
   profileExpires?: number
@@ -195,6 +199,75 @@ export interface PushedSecrets {
   shaping?: Record<string, string>
   ai?: { jev?: string; anthropic?: string }
 }
+
+/** `POST /api/v2/nodes/:fingerprint/wda/build`: build WebDriverAgent again ("Build again"). */
+export const wdaBuildPath = (fingerprint: string): string =>
+  `/api/v2/nodes/${encodeURIComponent(fingerprint)}/wda/build`
+
+/**
+ * `testDevices.wdaBuild` (master → a macOS node): the master's development
+ * identity and the runner's profile, to build WebDriverAgent with. The
+ * node answers at once; the build's end is the `testDevices.wdaBuilt` event.
+ */
+export interface WdaBuildRequest {
+  buildId: string
+  teamId: string
+  /** `<prefix>.mason.wda`; the runner is `<bundleId>.xctrunner`. */
+  bundleId: string
+  /** The development certificate and its private key, PEM. */
+  certificate: string
+  privateKey: string
+  sha1: string
+  /** The `<bundleId>.xctrunner` development profile. */
+  profile: { bundleId: string; name: string; uuid: string; content: string }
+  profileDigest: string
+}
+
+/** `testDevices.wdaBuild`'s answer: the build started, or why not. */
+export interface WdaBuildAnswer {
+  buildId: string
+  started: boolean
+  error?: string
+}
+
+/** `testDevices.wdaBuilt` (node → master): a build ended, with its builds or its error. */
+export interface WdaBuilt {
+  buildId: string
+  builds?: Array<{ osVersion: string; digest: string }>
+  error?: string
+  at: number
+}
+
+export const asWdaBuildRequest = asObject<WdaBuildRequest>({
+  buildId: asString,
+  teamId: asString,
+  bundleId: asString,
+  certificate: asString,
+  privateKey: asString,
+  sha1: asString,
+  profile: asObject({
+    bundleId: asString,
+    name: asString,
+    uuid: asString,
+    content: asString,
+  }),
+  profileDigest: asString,
+})
+
+export const asWdaBuildAnswer = asObject<WdaBuildAnswer>({
+  buildId: asString,
+  started: asBoolean,
+  error: asOptional(asString),
+})
+
+export const asWdaBuilt = asObject<WdaBuilt>({
+  buildId: asString,
+  builds: asOptional(
+    asArray(asObject({ osVersion: asString, digest: asString })),
+  ),
+  error: asOptional(asString),
+  at: asNumber,
+})
 
 /** `testDevices.config` (master → node): a node's whole configuration. */
 export interface TestDevicesConfig {

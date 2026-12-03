@@ -1,13 +1,21 @@
+import { execFile, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
+  closeSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import {
   asArray,
@@ -30,7 +38,19 @@ import {
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSeedAnswer,
+  asWdaBuildRequest,
+  type WdaBuildAnswer,
+  type WdaBuildRequest,
+  type WdaBuilt,
 } from '../shared/api/testDevices.js'
+import {
+  createStageKeychain,
+  removeStageKeychain,
+  runCommand,
+  stageKeychainPath,
+  type Command,
+} from '../worker/apple/keychain.js'
+import { installProfiles, removeProfiles } from '../worker/apple/profiles.js'
 import type { EngineSupervisor } from './engine.js'
 import {
   isDirectory,
@@ -154,6 +174,7 @@ export class TestDevicesNode {
   private stopped = false
   private applying: Promise<unknown> = Promise.resolve()
   private readyWaiters: Array<() => void> = []
+  private wdaRunning: Promise<void> | undefined
   constructor(
     private readonly options: {
       /** The node's data directory. */
@@ -164,6 +185,10 @@ export class TestDevicesNode {
       log: (line: string) => void
       discoveryMs?: number
       firstListingMs?: number
+      /** Sends `testDevices.wdaBuilt` to the master; false while it cannot. */
+      built?: (event: WdaBuilt) => boolean
+      /** The tools the WebDriverAgent build runs, and where. */
+      wda?: WdaBuildTools
     },
   ) {
     this.state = this.readState()
@@ -202,6 +227,7 @@ export class TestDevicesNode {
             asObject({ devices: asArray(asString) })(params).devices,
           ),
         'testDevices.seed': async () => await this.seedAnswer(),
+        'testDevices.wdaBuild': async (params) => await this.wdaBuild(params),
       },
       events: {},
       streams: {},
@@ -484,6 +510,190 @@ export class TestDevicesNode {
     return this.options.engine()?.name ?? 'this node'
   }
 
+  /**
+   * `testDevices.wdaBuild`: starts building WebDriverAgent with the
+   * master's identity and profile, once per iOS version of the shared
+   * iPhones, and answers at once; the build's end is the
+   * `testDevices.wdaBuilt` event. A build already running, a node that is
+   * not a Mac, or one with no engine or shared iPhone answers `started:
+   * false`.
+   */
+  async wdaBuild(params: unknown): Promise<WdaBuildAnswer> {
+    const request = asWdaBuildRequest(params)
+    const refuse = (error: string): WdaBuildAnswer => ({
+      buildId: request.buildId,
+      started: false,
+      error,
+    })
+    if ((this.options.wda?.platform ?? process.platform) !== 'darwin')
+      return refuse(
+        `WebDriverAgent builds on macOS only, and ${this.nodeLabel()} is not a Mac`,
+      )
+    if (this.wdaRunning != null)
+      return refuse(
+        `A WebDriverAgent build is already running on ${this.nodeLabel()}`,
+      )
+    const engine = this.options.engine()
+    const binary = engine?.binaryPath
+    if (engine == null || binary == null)
+      return refuse(`${this.nodeLabel()} runs no engine`)
+    let project: string
+    try {
+      project = wdaProject(binary)
+    } catch (error) {
+      return refuse((error as Error).message)
+    }
+    const offered = new Set(
+      (this.state?.devices ?? [])
+        .filter((device) => device.offered)
+        .map((device) => device.id),
+    )
+    // One shared iPhone per iOS version: the build is per version.
+    const versions = new Map<string, string>()
+    for (const device of (await this.ownDevices()) ?? [])
+      if (
+        device.platform === 'ios' &&
+        device.kind === 'device' &&
+        offered.has(device.id) &&
+        device.osVersion != null &&
+        !versions.has(device.osVersion)
+      )
+        versions.set(device.osVersion, device.id)
+    if (versions.size === 0)
+      return refuse(`${this.nodeLabel()} shares no iPhone it can see`)
+    if (this.wdaRunning != null)
+      return refuse(
+        `A WebDriverAgent build is already running on ${this.nodeLabel()}`,
+      )
+    const run = this.buildWda(request, project, engine.home, [
+      ...versions,
+    ]).finally(() => {
+      this.wdaRunning = undefined
+    })
+    this.wdaRunning = run
+    return { buildId: request.buildId, started: true }
+  }
+
+  /** Waits for a WebDriverAgent build that is running, if one is. */
+  async wdaIdle(): Promise<void> {
+    await this.wdaRunning
+  }
+
+  private async buildWda(
+    request: WdaBuildRequest,
+    project: string,
+    engineHome: string,
+    versions: Array<[string, string]>,
+  ): Promise<void> {
+    const tools = this.options.wda ?? {}
+    const run = tools.run ?? runCommand
+    const xcodebuild = tools.xcodebuild ?? runXcodebuild
+    const log = this.options.log
+    const scratchRoot = path.join(this.options.dir, 'tmp')
+    mkdirSync(scratchRoot, { recursive: true, mode: 0o700 })
+    const scratch = mkdtempSync(path.join(scratchRoot, 'wda-'))
+    let keychain: string | undefined
+    let profiles: string[] = []
+    let event: WdaBuilt
+    try {
+      const copy = path.join(scratch, 'WebDriverAgent')
+      if (!existsSync(path.join(project, 'WebDriverAgent.xcodeproj')))
+        throw new Error(
+          `The engine's WebDriverAgent project was not found at ${project}`,
+        )
+      cpSync(project, copy, {
+        recursive: true,
+        filter: (source) => path.basename(source) !== '.git',
+      })
+      log(`WebDriverAgent: copied the engine's project ${project} to ${copy}`)
+      await signWdaProject(
+        copy,
+        {
+          team: request.teamId,
+          bundleId: request.bundleId,
+          profileName: request.profile.name,
+        },
+        run,
+      )
+      const keychainPath = stageKeychainPath(scratch, 'wda')
+      await createStageKeychain(
+        keychainPath,
+        {
+          certificate: request.certificate,
+          privateKey: request.privateKey,
+          sha1: request.sha1,
+        },
+        run,
+      )
+      keychain = keychainPath
+      // The key is in the keychain now; this process forgets it.
+      request.privateKey = ''
+      profiles = installProfiles(
+        { profiles: [request.profile], platform: 'ios' },
+        tools.userHome ?? homedir(),
+      )
+      log(
+        `WebDriverAgent: building in the keychain ${keychainPath}, with the profile ${request.profile.name}`,
+      )
+      const xcodeMajor = parseXcodeMajor(
+        await xcodebuild(['-version']).catch(() => ''),
+      )
+      const builds: Array<{ osVersion: string; digest: string }> = []
+      for (const [osVersion, udid] of versions) {
+        const buildDir = path.join(
+          engineHome,
+          'cache',
+          'wda-builds',
+          wdaCacheName(osVersion, request.teamId, request.bundleId),
+        )
+        const derivedData = path.join(buildDir, 'DerivedData')
+        mkdirSync(buildDir, { recursive: true })
+        await xcodebuild(
+          wdaBuildArguments({
+            project: path.join(copy, 'WebDriverAgent.xcodeproj'),
+            udid,
+            derivedData,
+            keychain: keychainPath,
+            xcodeMajor,
+          }),
+          path.join(scratch, `build-ios${osVersion}.log`),
+        )
+        const xctestrun = findXctestrun(derivedData)
+        if (xctestrun == null)
+          throw new Error(
+            `xcodebuild made no .xctestrun under ${derivedData}/Build/Products`,
+          )
+        writeFileSync(path.join(buildDir, '.built-here'), '')
+        builds.push({
+          osVersion,
+          digest: createHash('sha256')
+            .update(readFileSync(xctestrun))
+            .digest('hex'),
+        })
+        log(`WebDriverAgent: built for iOS ${osVersion} in ${buildDir}`)
+      }
+      event = { buildId: request.buildId, builds, at: Date.now() }
+    } catch (error) {
+      event = {
+        buildId: request.buildId,
+        error: (error as Error)?.message ?? String(error),
+        at: Date.now(),
+      }
+      log(`WebDriverAgent: the build failed: ${event.error}`)
+    } finally {
+      request.privateKey = ''
+      if (keychain != null)
+        await removeStageKeychain(keychain, run).catch(() => undefined)
+      removeProfiles(profiles)
+      rmSync(scratch, { recursive: true, force: true })
+      log(
+        'WebDriverAgent: removed the build keychain, the installed profile and the project copy',
+      )
+    }
+    if (this.options.built?.(event) !== true)
+      log('WebDriverAgent: the master is away; it did not hear the build end')
+  }
+
   /** The engine's own devices (no cloud device, no mesh peer's), as the master is told of them. */
   async ownDevices(): Promise<DiscoveredDevice[] | undefined> {
     const engine = this.options.engine()
@@ -756,4 +966,233 @@ export function ownDevices(
     })
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+}
+
+/** The tools a WebDriverAgent build runs, and where; each replaceable in tests. */
+export interface WdaBuildTools {
+  /** `process.platform` by default: only a Mac builds. */
+  platform?: NodeJS.Platform
+  /** `security`, `openssl` and `plutil`. */
+  run?: Command
+  /** `xcodebuild`: its output to `log` (rejecting with the last lines), or answered for `-version`. */
+  xcodebuild?: (args: string[], log?: string) => Promise<string>
+  /** The home whose profile folders Xcode reads: the node user's. */
+  userHome?: string
+}
+
+/**
+ * The engine's own WebDriverAgent project: `<engine home>/drivers/ios/
+ * WebDriverAgent`, the engine's home being its binary's real path's
+ * grandparent (`GetHome()` without `MAESTRO_RUNNER_HOME`, which masond
+ * never passes the engine).
+ */
+export function wdaProject(binary: string): string {
+  let real: string
+  try {
+    real = realpathSync(binary)
+  } catch {
+    real = path.resolve(binary)
+  }
+  if (path.basename(path.dirname(real)) !== 'bin')
+    throw new Error(
+      `The engine's WebDriverAgent project was not found: ${binary} is not in a bin directory`,
+    )
+  return path.join(
+    path.dirname(path.dirname(real)),
+    'drivers',
+    'ios',
+    'WebDriverAgent',
+  )
+}
+
+/** The engine's cache directory for a real device's build, as `wdaBuildCacheName` names it. */
+export function wdaCacheName(
+  osVersion: string,
+  team: string,
+  bundleId: string,
+): string {
+  return `device-ios${osVersion}-team${team}-bundle${bundleId}`
+}
+
+/** `xcodebuild -version`'s major version, as the engine's `parseXcodeMajor`; 0 when unreadable. */
+export function parseXcodeMajor(out: string): number {
+  for (const line of out.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('Xcode ')) continue
+    const major = Number(trimmed.slice(6).split('.')[0]!.trim())
+    return Number.isInteger(major) ? major : 0
+  }
+  return 0
+}
+
+/** The oldest iOS Xcode 27 builds for (the engine's `wdaMinDeploymentTarget`). */
+export const WDA_MIN_DEPLOYMENT_TARGET = '15.0'
+
+/**
+ * `xcodebuild build-for-testing` for one iOS version, as the engine's
+ * `buildArguments` without `-allowProvisioningUpdates` or any signing
+ * setting (the project copy is signed per target), and the keychain the
+ * identity is in.
+ */
+export function wdaBuildArguments(input: {
+  project: string
+  udid: string
+  derivedData: string
+  keychain: string
+  xcodeMajor: number
+}): string[] {
+  return [
+    'build-for-testing',
+    '-project',
+    input.project,
+    '-scheme',
+    'WebDriverAgentRunner',
+    '-destination',
+    `platform=iOS,id=${input.udid}`,
+    '-derivedDataPath',
+    input.derivedData,
+    `OTHER_CODE_SIGN_FLAGS=--keychain ${input.keychain}`,
+    'COMPILER_INDEX_STORE_ENABLE=NO',
+    ...(input.xcodeMajor >= 27
+      ? [`IPHONEOS_DEPLOYMENT_TARGET=${WDA_MIN_DEPLOYMENT_TARGET}`]
+      : []),
+  ]
+}
+
+/** The `.xctestrun` the engine's `findXctestrun` finds in a build's DerivedData, if any. */
+export function findXctestrun(derivedData: string): string | undefined {
+  const products = path.join(derivedData, 'Build', 'Products')
+  let names: string[]
+  try {
+    names = readdirSync(products)
+  } catch {
+    return undefined
+  }
+  const found = names.filter((name) => name.endsWith('.xctestrun')).sort()[0]
+  return found == null ? undefined : path.join(products, found)
+}
+
+// A parsed project.pbxproj, read field by field.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Pbxproj = { objects: Record<string, any> }
+
+/**
+ * Signs WebDriverAgent's targets in a parsed `project.pbxproj`: the
+ * runner with the team, the development identity, the profile and the
+ * bundle id; the framework with the team and identity and no profile
+ * (Xcode refuses a profile on a framework, which is why a command-line
+ * setting, reaching every target, cannot do this). Answers the targets it
+ * signed.
+ */
+export function signWdaTargets(
+  project: Pbxproj,
+  signing: { team: string; bundleId: string; profileName: string },
+): string[] {
+  const signed: string[] = []
+  for (const target of Object.values(project.objects)) {
+    if (target?.isa !== 'PBXNativeTarget') continue
+    const runner = target.name === 'WebDriverAgentRunner'
+    if (!runner && target.name !== 'WebDriverAgentLib') continue
+    const list = project.objects[target.buildConfigurationList]
+    for (const id of (list?.buildConfigurations ?? []) as string[]) {
+      const configuration = project.objects[id]
+      if (configuration == null) continue
+      const settings = (configuration.buildSettings ??= {}) as Record<
+        string,
+        unknown
+      >
+      // An SDK-conditional identity or profile would win over these.
+      for (const key of Object.keys(settings))
+        if (
+          /^(CODE_SIGN_IDENTITY|DEVELOPMENT_TEAM|PROVISIONING_PROFILE(_SPECIFIER)?|CODE_SIGN_STYLE)\[/.test(
+            key,
+          )
+        )
+          delete settings[key]
+      settings.CODE_SIGN_STYLE = 'Manual'
+      settings.DEVELOPMENT_TEAM = signing.team
+      settings.CODE_SIGN_IDENTITY = 'Apple Development'
+      delete settings.PROVISIONING_PROFILE
+      if (runner) {
+        settings.PROVISIONING_PROFILE_SPECIFIER = signing.profileName
+        settings.PRODUCT_BUNDLE_IDENTIFIER = signing.bundleId
+      } else delete settings.PROVISIONING_PROFILE_SPECIFIER
+    }
+    signed.push(target.name as string)
+  }
+  if (!signed.includes('WebDriverAgentRunner'))
+    throw new Error(
+      'The WebDriverAgent project has no WebDriverAgentRunner target',
+    )
+  return signed.sort()
+}
+
+/**
+ * Signs the project copy: `plutil -convert json`, the targets signed,
+ * then `plutil -convert xml1`, which Xcode reads.
+ */
+export async function signWdaProject(
+  copy: string,
+  signing: { team: string; bundleId: string; profileName: string },
+  run: Command,
+): Promise<void> {
+  const file = path.join(copy, 'WebDriverAgent.xcodeproj', 'project.pbxproj')
+  await run('/usr/bin/plutil', ['-convert', 'json', file])
+  const project = JSON.parse(readFileSync(file, 'utf8')) as Pbxproj
+  signWdaTargets(project, signing)
+  writeFileSync(file, JSON.stringify(project))
+  await run('/usr/bin/plutil', ['-convert', 'xml1', file])
+}
+
+/** The last lines of a log file. */
+function tail(file: string, lines: number): string {
+  try {
+    return readFileSync(file, 'utf8')
+      .trimEnd()
+      .split('\n')
+      .slice(-lines)
+      .join('\n')
+  } catch {
+    return ''
+  }
+}
+
+/** Runs `xcodebuild`: with a log, its output goes there and a failure carries its last lines. */
+export async function runXcodebuild(
+  args: string[],
+  log?: string,
+): Promise<string> {
+  if (log == null)
+    return await new Promise((resolve, reject) => {
+      execFile(
+        'xcodebuild',
+        args,
+        { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+        (error, stdout) => {
+          if (error != null) reject(error)
+          else resolve(stdout)
+        },
+      )
+    })
+  const fd = openSync(log, 'w', 0o600)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn('xcodebuild', args, {
+        stdio: ['ignore', fd, fd],
+      })
+      child.on('error', reject)
+      child.on('exit', (code, signal) => {
+        if (code === 0) resolve()
+        else
+          reject(
+            new Error(
+              `xcodebuild failed (${signal ?? `exit ${String(code)}`}):\n${tail(log, 20)}`,
+            ),
+          )
+      })
+    })
+  } finally {
+    closeSync(fd)
+  }
+  return ''
 }

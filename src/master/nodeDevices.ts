@@ -25,6 +25,8 @@ import {
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSetting,
+  type WdaBuildRequest,
+  type WdaStatus,
 } from '../shared/api/testDevices.js'
 import { version as masonVersion } from '../version.js'
 import {
@@ -58,6 +60,8 @@ export interface LocalTestDevices {
   apply(config: TestDevicesConfig): Promise<unknown>
   seed(): Promise<unknown>
   endLeases(devices: string[]): Promise<unknown>
+  /** Builds WebDriverAgent for the engine's shared iPhones (`testDevices.wdaBuild`). */
+  wdaBuild?(request: WdaBuildRequest): Promise<unknown>
 }
 
 /** A request a manager may correct: 400, or 404 / 409 by `status`. */
@@ -384,6 +388,8 @@ export class NodeDevices {
   private readonly retries = new Map<string, NodeJS.Timeout>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly reports = new Map<string, DiscoveredDevice[]>()
+  /** Each node's physical iPhones and iPads as last reported, kept while one is briefly away. */
+  private readonly iphones = new Map<string, Map<string, DiscoveredDevice>>()
   /** Nodes whose seed was settled on their current link: pushes may go. */
   private readonly ready = new Set<string>()
   private listening = false
@@ -397,10 +403,14 @@ export class NodeDevices {
       fingerprint: string
       /** The master's own name and mesh name, for its view. */
       own: () => { name: string; meshName?: string }
-      /** WebDriverAgent's team and bundle id for a node (a later milestone). */
+      /** WebDriverAgent's team and bundle id for a node that shares an iPhone. */
       wda?: (
         fingerprint: string,
       ) => { teamId: string; bundleId?: string } | undefined
+      /** WebDriverAgent's status for a node's view. */
+      wdaStatus?: (fingerprint: string) => WdaStatus | undefined
+      /** A node applied a push: WebDriverAgent's signing follows it. */
+      pushed?: (fingerprint: string) => void
       log: (line: string) => void
     },
   ) {}
@@ -447,7 +457,43 @@ export class NodeDevices {
     this.applied.delete(fingerprint)
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
+    this.iphones.delete(fingerprint)
     this.ready.delete(fingerprint)
+  }
+
+  /** The master's own engine's WebDriverAgent build, when it runs one that can build. */
+  localWdaBuild():
+    | ((request: WdaBuildRequest) => Promise<unknown>)
+    | undefined {
+    const local = this.local
+    if (local?.wdaBuild == null) return undefined
+    return async (request) => await local.wdaBuild!(request)
+  }
+
+  /**
+   * The physical iPhones and iPads a node shares (offered), as its reports
+   * showed them: those WebDriverAgent is built for.
+   */
+  sharedIphones(fingerprint: string): DiscoveredDevice[] {
+    const seen = this.iphones.get(fingerprint)
+    if (seen == null || seen.size === 0) return []
+    const offered = new Set(
+      this.rows(fingerprint)
+        .filter((row) => row.unshare_after_lease === 0)
+        .map((row) => row.device),
+    )
+    return [...seen.values()]
+      .filter((device) => offered.has(device.id))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  }
+
+  private iphoneShape(fingerprint: string): string {
+    return JSON.stringify(
+      this.sharedIphones(fingerprint).map((device) => [
+        device.id,
+        device.osVersion ?? '',
+      ]),
+    )
   }
 
   /** The master's own engine: its seed is adopted, then it gets its configuration. */
@@ -810,6 +856,7 @@ export class NodeDevices {
         at: answer.appliedAt,
         ...(answer.warning == null ? {} : { error: answer.warning }),
       })
+      this.options.pushed?.(fingerprint)
     } catch (error) {
       if (error instanceof LinkError && error.code === 'not_allowed') {
         const version = this.options.registry.get(fingerprint)?.version ?? '?'
@@ -840,7 +887,15 @@ export class NodeDevices {
     )
       .filter((device): device is DiscoveredDevice => device != null)
       .slice(0, 1000)
+    const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
+    const seen = this.iphones.get(fingerprint) ?? new Map()
+    for (const device of devices)
+      if (device.platform === 'ios' && device.kind === 'device')
+        seen.set(device.id, device)
+    this.iphones.set(fingerprint, seen)
+    // A shared iPhone appeared or changed its iOS: the push names the team.
+    if (this.iphoneShape(fingerprint) !== before) this.schedulePush(fingerprint)
     const waiting = this.rows(fingerprint).filter(
       (row) => row.unshare_after_lease === 1,
     )
@@ -965,6 +1020,7 @@ export class NodeDevices {
     const engine = this.engineSettings(fingerprint)
     const notice = this.notices.get(fingerprint)
     const applied = this.applied.get(fingerprint) ?? null
+    const wda = this.options.wdaStatus?.(fingerprint)
     return {
       node,
       shared: rows.map((row) => this.deviceView(row)),
@@ -981,6 +1037,7 @@ export class NodeDevices {
         !this.ready.has(fingerprint) ||
         (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0),
       ...(notice == null ? {} : { notice }),
+      ...(wda == null ? {} : { wda }),
     }
   }
 

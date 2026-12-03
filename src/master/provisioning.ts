@@ -145,7 +145,7 @@ export class Provisioning {
       }
       this.setStatus(device.id, 'processing')
       try {
-        for (const team of teams) await this.register(team, device)
+        for (const team of teams) await this.registerDevice(team, device)
         registered.push({
           id: device.id,
           projects: projects.map((entry) => entry.project),
@@ -226,16 +226,22 @@ export class Provisioning {
     return attempts
   }
 
-  /** Registers the device with a team unless Apple already has it. */
-  private async register(
+  /**
+   * Registers a device with a team unless Apple already has it; true when
+   * it registered it. Test devices' WebDriverAgent signing uses it too.
+   */
+  async registerDevice(
     team: string,
     device: { udid: string; product: string; name: string | null },
-  ): Promise<void> {
-    const connect = this.options.apple.connect(team)!
+  ): Promise<boolean> {
+    const connect = this.options.apple.connect(team)
+    if (connect == null)
+      throw new Error(`Team ${team} has no App Store Connect key`)
     const known = await connect.all<{ udid: string }>(
       `/v1/devices?filter[udid]=${encodeURIComponent(device.udid)}`,
     )
-    if (known.some((entry) => entry.attributes.udid === device.udid)) return
+    if (known.some((entry) => entry.attributes.udid === device.udid))
+      return false
     await connect.request('POST', '/v1/devices', {
       data: {
         type: 'devices',
@@ -248,6 +254,7 @@ export class Provisioning {
         },
       },
     })
+    return true
   }
 
   /**
