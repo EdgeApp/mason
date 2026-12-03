@@ -13,6 +13,8 @@ import {
   testSpacePath,
 } from './index.js'
 import { asString } from 'cleaners'
+import { readFileSync } from 'node:fs'
+import { DEVICE_FARM_BOUNDS } from './settings.js'
 
 describe('The shared contract’s cleaners', () => {
   it('reads a record, a stage’s matrix and a registration’s end, and refuses what is not one', () => {
@@ -104,5 +106,40 @@ describe('The shared contract’s cleaners', () => {
     delete secretless.secretAccessKey
     assert.throws(() => asTestSpaceCreated(secretless))
     assert.equal(testSpacePath('a space'), '/api/v2/test-storage/a%20space')
+  })
+})
+
+describe('Device Farm’s limit bounds', () => {
+  it('are the ones the engine checks its push against', () => {
+    const go = readFileSync('engine/pkg/masonengine/devicefarm.go', 'utf8')
+    const pair = (names: string): number[] => {
+      const line = go.match(
+        new RegExp(
+          `^\\s*${names}\\s*=\\s*([\\d_]+)(?:,\\s*([\\d_]+))?\\s*$`,
+          'm',
+        ),
+      )
+      assert(line != null, `${names} in devicefarm.go`)
+      return line
+        .slice(1)
+        .filter((value) => value != null)
+        .map((value) => Number(value.replaceAll('_', '')))
+    }
+    const bounds = DEVICE_FARM_BOUNDS
+    assert.deepEqual(pair('maxDeviceFarmDevices'), [bounds.maxDevices.max])
+    assert.equal(bounds.maxDevices.min, 0)
+    assert.deepEqual(pair('minIdleReleaseSec, maxIdleReleaseSec'), [
+      bounds.idleReleaseMinutes.min * 60,
+      bounds.idleReleaseMinutes.max * 60,
+    ])
+    assert.deepEqual(pair('minSessionMinutes, maxSessionMinutes'), [
+      bounds.sessionMinutes.min,
+      bounds.sessionMinutes.max,
+    ])
+    // The engine refuses a negative maxDevices, as the master does.
+    assert.match(
+      go,
+      /b\.MaxDevices < 0 \|\| b\.MaxDevices > maxDeviceFarmDevices/,
+    )
   })
 })

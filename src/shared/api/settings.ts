@@ -5,6 +5,8 @@
 import {
   asArray,
   asBoolean,
+  asEither,
+  asNull,
   asNumber,
   asObject,
   asOptional,
@@ -56,6 +58,8 @@ export const nodeTypePath = (type: string): string =>
   `/api/v2/settings/nodeTypes/${encodeURIComponent(type)}`
 /** `PUT /api/v2/settings/cloud/budget`: the one monthly cloud budget (pools, test machines, test storage). */
 export const CLOUD_BUDGET_SETTING_PATH = '/api/v2/settings/cloud/budget'
+/** `GET|PUT /api/v2/settings/cloud/deviceFarm`: Device Farm's account and limits. */
+export const DEVICE_FARM_SETTING_PATH = '/api/v2/settings/cloud/deviceFarm'
 
 /** `GET /api/v2/storage`: the storage setting and every location. */
 export const STORAGE_PATH = '/api/v2/storage'
@@ -223,6 +227,100 @@ export interface NodeType {
 /** The `cloud` area, as the budget card reads it. */
 export interface CloudSetting {
   monthlyBudget?: number
+}
+
+/** One `aws` account's Device Farm limits. */
+export interface DeviceFarmLimits {
+  /** Cloud devices held at once, 0–20; 0 keeps the account and launches nothing. */
+  maxDevices: number
+  /** A lease's default and longest idle release, 1–150 minutes. */
+  idleReleaseMinutes: number
+  /** The longest session, 5–150 minutes (Device Farm's own limit is 150). */
+  sessionMinutes: number
+  /** Dollars a device minute, 0–10 (metered remote access is 0.17). */
+  pricePerMinute: number
+  /** Dollars of Device Farm a month on this account, 0–100000; null: no own cap. */
+  monthlyBudget: number | null
+}
+
+/** A Device Farm limit's bounds: from `min` to `max`, whole or not. */
+export interface DeviceFarmBound {
+  min: number
+  max: number
+  whole: boolean
+}
+
+/**
+ * Each limit's bounds, which the master checks and the Settings card
+ * offers; `monthlyBudget` may also be null. The engine checks its push
+ * against the same numbers (`engine/pkg/masonengine/devicefarm.go`, with
+ * `idleReleaseMinutes` in seconds), which `api.test.ts` compares.
+ */
+export const DEVICE_FARM_BOUNDS: Readonly<
+  Record<keyof DeviceFarmLimits, Readonly<DeviceFarmBound>>
+> = Object.freeze({
+  maxDevices: { min: 0, max: 20, whole: true },
+  idleReleaseMinutes: { min: 1, max: 150, whole: true },
+  sessionMinutes: { min: 5, max: 150, whole: true },
+  pricePerMinute: { min: 0, max: 10, whole: false },
+  monthlyBudget: { min: 0, max: 100_000, whole: false },
+})
+
+/** `cloud.deviceFarm`: the `aws` account that serves Device Farm, and each account's limits. */
+export interface DeviceFarmSetting {
+  /** The `aws` account that serves Device Farm; null: Device Farm is off. */
+  account: string | null
+  /** By `aws` account id; an account with no entry uses the defaults. */
+  limits: Record<string, DeviceFarmLimits>
+}
+
+/** `PUT /api/v2/settings/cloud/deviceFarm`'s body. */
+export interface DeviceFarmChange {
+  /** Absent: unchanged. */
+  account?: string | null
+  /** By account id: the fields given replace those of its entry (or of the defaults); null removes the entry. */
+  limits?: Record<string, Partial<DeviceFarmLimits> | null>
+}
+
+/** This month's Device Farm use: dollars, minutes, sessions and those running. */
+export interface DeviceFarmMonthView {
+  dollars: number
+  minutes: number
+  sessions: number
+  running: number
+}
+
+/** The master's engine as Device Farm sees it, or why it could not be read. */
+export type DeviceFarmEngineView =
+  | {
+      configured: boolean
+      /** The key id's last four characters, after "…". */
+      accessKeyId?: string
+      project?: string
+      maxDevices?: number
+      held: number
+      budget: { open: boolean; reason?: string }
+    }
+  | { error: string }
+
+/** `GET /api/v2/settings/cloud/deviceFarm`'s answer. */
+export interface DeviceFarmView {
+  setting: DeviceFarmSetting
+  /** Every `aws` account, in the accounts' order. */
+  accounts: Array<{
+    id: string
+    name: string
+    /** The one `setting.account` names. */
+    active: boolean
+    /** Its entry, or the defaults. */
+    limits: DeviceFarmLimits
+    /** True when it has no entry. */
+    defaults: boolean
+    month: DeviceFarmMonthView
+  }>
+  engine: DeviceFarmEngineView
+  /** This month's Device Farm spend, all accounts. */
+  month: DeviceFarmMonthView
 }
 
 /** One place builds are stored. */
@@ -403,6 +501,50 @@ export const asNodeTypeSettings: Cleaner<Record<string, NodeType>> =
 
 export const asCloudSetting = asObject<CloudSetting>({
   monthlyBudget: asOptional(asNumber),
+})
+
+export const asDeviceFarmLimits = asObject<DeviceFarmLimits>({
+  maxDevices: asNumber,
+  idleReleaseMinutes: asNumber,
+  sessionMinutes: asNumber,
+  pricePerMinute: asNumber,
+  monthlyBudget: asEither(asNumber, asNull),
+})
+
+const asDeviceFarmMonthView = asObject<DeviceFarmMonthView>({
+  dollars: asNumber,
+  minutes: asNumber,
+  sessions: asNumber,
+  running: asNumber,
+})
+
+export const asDeviceFarmView = asObject<DeviceFarmView>({
+  setting: asObject({
+    account: asEither(asString, asNull),
+    limits: asRecord(asDeviceFarmLimits),
+  }),
+  accounts: asArray(
+    asObject({
+      id: asString,
+      name: asString,
+      active: asBoolean,
+      limits: asDeviceFarmLimits,
+      defaults: asBoolean,
+      month: asDeviceFarmMonthView,
+    }),
+  ),
+  engine: asEither(
+    asObject({ error: asString }),
+    asObject({
+      configured: asBoolean,
+      accessKeyId: asOptional(asString),
+      project: asOptional(asString),
+      maxDevices: asOptional(asNumber),
+      held: asNumber,
+      budget: asObject({ open: asBoolean, reason: asOptional(asString) }),
+    }),
+  ),
+  month: asDeviceFarmMonthView,
 })
 
 export const asStorageLocation = asObject<StorageLocation>({

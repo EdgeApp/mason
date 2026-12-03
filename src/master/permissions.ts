@@ -64,8 +64,8 @@ export const policy = {
   'testDevices.lease': 'developer',
   /** End another principal's lease or reservation. */
   'testDevices.manage': 'manager',
-  /** Lease devices from cloud providers. */
-  'testDevices.cloud': 'manager',
+  /** Lease devices from cloud providers, within the cloud budget. */
+  'testDevices.cloud': 'developer',
   /** Run shell commands on a test device. */
   'testDevices.shell': 'admin',
   /** Lease test machines. */

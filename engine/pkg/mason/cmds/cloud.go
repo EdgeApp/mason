@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/urfave/cli/v2"
@@ -15,20 +17,26 @@ const cloudUsage = `mason cloud accounts list [--json] | add --provider <digital
    mason cloud accounts add --provider aws --name <n> [--id <id>] --access-key-id <id> [--region <r>] [--project <name|arn>] --key-stdin
    mason cloud hosts list [--json] | add --file <json> | reconcile <name> | remove <name>
    mason cloud nodes list [--json] | add --file <json> | reconcile <name> | remove <name>
+   mason cloud devicefarm [--json] | set --account <id>|--off
+   mason cloud devicefarm limits <account id> [--max-devices N] [--idle-release-minutes N] [--session-minutes N]
+      [--price-per-minute X] [--monthly-budget X|--no-monthly-budget] [--clear]
    (each with --target <name> or --data <dir>)`
 
 // cloudLine is the one-line usage a usage error prints.
-const cloudLine = "mason cloud accounts list [--json] | add … --key-stdin | check <id> | remove <id>, or mason cloud hosts|nodes list [--json] | add --file <json> | reconcile <name> | remove <name>"
+const cloudLine = "mason cloud accounts list [--json] | add … --key-stdin | check <id> | remove <id>, mason cloud hosts|nodes list [--json] | add --file <json> | reconcile <name> | remove <name>, or mason cloud devicefarm [--json] | set --account <id>|--off | limits <account id> …"
 
 func cloudCommand(version string) *cli.Command {
-	return command("cloud", "Manage a master's cloud accounts, cloud hosts and permanent cloud nodes", cloudUsage+`
+	return command("cloud", "Manage a master's cloud accounts, cloud hosts, permanent cloud nodes and Device Farm", cloudUsage+`
 
 Over HTTPS (--target, else the default) or a local master's control
 socket (--data). accounts add reads the account's key from stdin and
 never prints it, and takes no key on the command line; an AWS account's
 key is its secret access key. accounts check exits 1 unless the provider
 accepts the key; hosts and nodes reconcile exit 1 when the machine is in
-error. remove destroys the machine.`, func(c *cli.Context, argv []string) error {
+error. remove destroys the machine. devicefarm shows the AWS account that
+serves Device Farm, each AWS account's limits and spend this month, and
+the master's engine; set chooses the account (--off stops Device Farm),
+and limits changes one account's (--clear: back to the defaults).`, func(c *cli.Context, argv []string) error {
 		return cloud(envOf(c, version), argv)
 	})
 }
@@ -47,14 +55,22 @@ func cloud(env Env, argv []string) error {
 	if len(argv) > 2 {
 		rest = argv[2:]
 	}
+	// `mason cloud devicefarm` shows; its flags may follow at once.
+	if group == "devicefarm" && strings.HasPrefix(action, "--") {
+		action, rest = "", argv[1:]
+	}
 	if group == "accounts" && slices.Contains(rest, "--key") {
 		return usagef("--key is not taken: a secret never goes on a command line; pipe it to --key-stdin")
 	}
-	a, err := parseArgs(rest, valued("--provider", "--name", "--id", "--file", "--access-key-id", "--region", "--project"), []string{"--json", "--key-stdin"})
+	a, err := parseArgs(rest, valued("--provider", "--name", "--id", "--file", "--access-key-id", "--region", "--project",
+		"--account", "--max-devices", "--idle-release-minutes", "--session-minutes", "--price-per-minute", "--monthly-budget"),
+		[]string{"--json", "--key-stdin", "--off", "--clear", "--no-monthly-budget"})
 	if err != nil {
 		return err
 	}
 	switch group {
+	case "devicefarm":
+		return deviceFarm(env, action, a)
 	case "hosts", "nodes":
 		return cloudHosts(env, group, action, a)
 	case "accounts":
@@ -345,4 +361,201 @@ func printHostResult(env Env, word, name string, answer raw) error {
 		return cli.Exit("", 1)
 	}
 	return nil
+}
+
+// deviceFarmUsage is `mason cloud devicefarm`'s usage line.
+const deviceFarmUsage = "usage: mason cloud devicefarm [--json] | set --account <id>|--off | limits <account id> [--max-devices N] [--idle-release-minutes N] [--session-minutes N] [--price-per-minute X] [--monthly-budget X|--no-monthly-budget] [--clear]"
+
+// deviceFarmPath is GET and PUT /api/v2/settings/cloud/deviceFarm.
+const deviceFarmPath = "/api/v2/settings/cloud/deviceFarm"
+
+// deviceFarmLimitFlags are limits' number flags, by the field each sets.
+var deviceFarmLimitFlags = []struct {
+	flag, field string
+	whole       bool
+}{
+	{"--max-devices", "maxDevices", true},
+	{"--idle-release-minutes", "idleReleaseMinutes", true},
+	{"--session-minutes", "sessionMinutes", true},
+	{"--price-per-minute", "pricePerMinute", false},
+	{"--monthly-budget", "monthlyBudget", false},
+}
+
+// deviceFarm is `mason cloud devicefarm`: show, set and limits.
+func deviceFarm(env Env, action string, a *args) error {
+	var change map[string]any
+	switch {
+	case action == "" && len(a.positional) == 0:
+		if a.flags["--off"] || a.flags["--clear"] || a.flags["--no-monthly-budget"] || len(a.values["--account"]) > 0 {
+			return usagef("%s", deviceFarmUsage)
+		}
+		for _, f := range deviceFarmLimitFlags {
+			if len(a.values[f.flag]) > 0 {
+				return usagef("%s", deviceFarmUsage)
+			}
+		}
+	case action == "set" && len(a.positional) == 0:
+		account, err := a.single("--account")
+		if err != nil {
+			return err
+		}
+		if (account == "") == !a.flags["--off"] {
+			return usagef("usage: mason cloud devicefarm set --account <id>|--off")
+		}
+		if a.flags["--off"] {
+			change = map[string]any{"account": nil}
+		} else {
+			change = map[string]any{"account": account}
+		}
+	case action == "limits" && len(a.positional) == 1:
+		id := a.positional[0]
+		entry := map[string]any{}
+		for _, f := range deviceFarmLimitFlags {
+			v, err := a.single(f.flag)
+			if err != nil {
+				return err
+			}
+			if v == "" {
+				continue
+			}
+			var n any
+			if f.whole {
+				var i int
+				if _, err := fmt.Sscanf(v, "%d", &i); err != nil || fmt.Sprint(i) != v {
+					return usagef("%s is a whole number", f.flag)
+				}
+				n = i
+			} else {
+				// ParseFloat takes the whole value: "1,000" or "0.17usd" is
+				// refused rather than read as 1 or 0.17.
+				x, err := strconv.ParseFloat(v, 64)
+				if err != nil || math.IsNaN(x) || math.IsInf(x, 0) {
+					return usagef("%s is a number", f.flag)
+				}
+				n = x
+			}
+			entry[f.field] = n
+		}
+		if a.flags["--no-monthly-budget"] {
+			if _, given := entry["monthlyBudget"]; given {
+				return usagef("--monthly-budget and --no-monthly-budget exclude each other")
+			}
+			entry["monthlyBudget"] = nil
+		}
+		switch {
+		case a.flags["--clear"] && len(entry) > 0:
+			return usagef("--clear takes no other limit: it puts the account back on the defaults")
+		case a.flags["--clear"]:
+			change = map[string]any{"limits": map[string]any{id: nil}}
+		case len(entry) == 0:
+			return usagef("usage: mason cloud devicefarm limits <account id> [--max-devices N] [--idle-release-minutes N] [--session-minutes N] [--price-per-minute X] [--monthly-budget X|--no-monthly-budget] [--clear]")
+		default:
+			change = map[string]any{"limits": map[string]any{id: entry}}
+		}
+	default:
+		return usagef("%s", deviceFarmUsage)
+	}
+	r, err := connect(env, a)
+	if err != nil {
+		return err
+	}
+	var answer raw
+	if change == nil {
+		err = r.call("cloud.deviceFarm.get", nil, "GET", deviceFarmPath, nil, &answer)
+	} else {
+		err = r.call("cloud.deviceFarm.set", map[string]any{"value": change}, "PUT", deviceFarmPath, change, &answer)
+	}
+	if err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printCompact(env.Stdout, answer)
+	}
+	return printDeviceFarm(env.Stdout, answer)
+}
+
+// deviceFarmMonth is one account's, or every account's, month.
+type deviceFarmMonth struct {
+	Dollars, Minutes  float64
+	Sessions, Running int
+}
+
+func (m deviceFarmMonth) String() string {
+	s := fmt.Sprintf("$%s, %s min, %d session", toFixed(m.Dollars, 2), toFixed(m.Minutes, 1), m.Sessions)
+	if m.Sessions != 1 {
+		s += "s"
+	}
+	if m.Running > 0 {
+		s += fmt.Sprintf(", %d running", m.Running)
+	}
+	return s
+}
+
+// printDeviceFarm writes the Device Farm view: the active account, the
+// master's engine, each AWS account's limits and month, and the total.
+func printDeviceFarm(w io.Writer, answer raw) error {
+	var view struct {
+		Setting  struct{ Account *string }
+		Accounts []struct {
+			ID, Name         string
+			Active, Defaults bool
+			Limits           struct {
+				MaxDevices, IdleReleaseMinutes, SessionMinutes int
+				PricePerMinute                                 float64
+				MonthlyBudget                                  *float64
+			}
+			Month deviceFarmMonth
+		}
+		Engine struct {
+			Error      *string
+			Configured bool
+			MaxDevices int
+			Held       int
+			Budget     *struct {
+				Open   bool
+				Reason string
+			}
+		}
+		Month deviceFarmMonth
+	}
+	if err := json.Unmarshal(answer, &view); err != nil {
+		return fmt.Errorf("the Device Farm answer is not an object: %w", err)
+	}
+	if view.Setting.Account == nil {
+		fmt.Fprintln(w, "Device Farm: off")
+	} else {
+		fmt.Fprintf(w, "Device Farm: account %s\n", *view.Setting.Account)
+	}
+	switch e := view.Engine; {
+	case e.Error != nil:
+		fmt.Fprintf(w, "Engine: %s\n", *e.Error)
+	case !e.Configured:
+		fmt.Fprintln(w, "Engine: not set up on the master's engine")
+	default:
+		fmt.Fprintf(w, "Engine: Running on the master's engine, %d of %d held\n", e.Held, e.MaxDevices)
+		if e.Budget != nil && !e.Budget.Open {
+			fmt.Fprintf(w, "Budget: closed: %s\n", e.Budget.Reason)
+		} else {
+			fmt.Fprintln(w, "Budget: open")
+		}
+	}
+	for _, acc := range view.Accounts {
+		state := ""
+		if acc.Active {
+			state = "  active"
+		}
+		if acc.Defaults {
+			state += "  defaults"
+		}
+		l := acc.Limits
+		capText, month := "no monthly cap", acc.Month.String()
+		if l.MonthlyBudget != nil {
+			capText = "cap $" + toFixed(*l.MonthlyBudget, 2)
+			month += " of $" + toFixed(*l.MonthlyBudget, 2)
+		}
+		fmt.Fprintf(w, "%s  %s%s  max %d devices, idle release %d min, sessions %d min, $%s/min, %s  this month: %s\n",
+			acc.ID, acc.Name, state, l.MaxDevices, l.IdleReleaseMinutes, l.SessionMinutes, toFixed(l.PricePerMinute, 2), capText, month)
+	}
+	_, err := fmt.Fprintf(w, "This month: %s\n", view.Month.String())
+	return err
 }

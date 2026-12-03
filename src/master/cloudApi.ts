@@ -8,6 +8,7 @@ import {
   NotFound,
 } from './api.js'
 import { MissingAccount } from './cloud/accounts.js'
+import { DeviceFarmConflict } from './cloud/deviceFarm.js'
 import {
   DEFAULT_MONTHLY_BUDGET,
   type CloudSetting,
@@ -95,8 +96,15 @@ export function cloudApi(master: Master): Router {
     json(async (req, res) => {
       allow(actorOf(res), 'settings.read')
       const id = String(req.params.id)
-      if (master.cloudAccounts.get(id) == null)
-        throw new NotFound(`No cloud account named ${id}`)
+      const account = master.cloudAccounts.get(id)
+      if (account == null) throw new NotFound(`No cloud account named ${id}`)
+      // An aws account's catalog is Device Farm's models, from the master's engine.
+      if (account.provider === 'aws')
+        return await master.deviceFarm.catalog(id).catch((error: unknown) => {
+          throw error instanceof DeviceFarmConflict
+            ? new Conflict(error.message)
+            : error
+        })
       const catalog = await master.pools.catalog(id)
       if (catalog == null)
         throw new Error(
@@ -132,6 +140,7 @@ export function cloudApi(master: Master): Router {
             .filter((row) => kinds.length === 0 || kinds.includes(row.kind))
             .reduce((sum, row) => sum + row.dollars, 0) * 1e6,
         ) / 1e6
+      const deviceFarm = master.deviceFarm.month()
       return {
         monthly: Number(
           ((master.settings.value('cloud') ?? {}) as { monthlyBudget?: number })
@@ -143,6 +152,7 @@ export function cloudApi(master: Master): Router {
         testMachines: dollars('testMachines', 'testSnapshots'),
         // The address pool's reserved IPs: reported, not under the budget.
         addressPairs: master.addressPairs.monthDollars(now),
+        deviceFarm,
       }
     }),
   )

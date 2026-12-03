@@ -1,0 +1,172 @@
+{
+  "argv": [
+    "cloud",
+    "devicefarm",
+    "limits",
+    "df",
+    "--no-monthly-budget"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.deviceFarm.set",
+      "args": {
+        "value": {
+          "limits": {
+            "df": {
+              "monthlyBudget": null
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "setting": {
+        "account": "df",
+        "limits": {
+          "df": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 2,
+            "sessionMinutes": 10,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          }
+        }
+      },
+      "accounts": [
+        {
+          "id": "df",
+          "name": "Device Farm",
+          "active": true,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 2,
+            "sessionMinutes": 10,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          },
+          "defaults": false,
+          "month": {
+            "dollars": 0.51,
+            "minutes": 3,
+            "sessions": 1,
+            "running": 0
+          }
+        },
+        {
+          "id": "df2",
+          "name": "Second farm",
+          "active": false,
+          "limits": {
+            "maxDevices": 2,
+            "idleReleaseMinutes": 10,
+            "sessionMinutes": 150,
+            "pricePerMinute": 0.17,
+            "monthlyBudget": null
+          },
+          "defaults": true,
+          "month": {
+            "dollars": 0,
+            "minutes": 0,
+            "sessions": 0,
+            "running": 0
+          }
+        }
+      ],
+      "engine": {
+        "configured": false,
+        "held": 0,
+        "budget": {
+          "open": true
+        }
+      },
+      "month": {
+        "dollars": 0.51,
+        "minutes": 3,
+        "sessions": 1,
+        "running": 0
+      }
+    }
+  },
+  "api": [
+    {
+      "method": "PUT",
+      "path": "/api/v2/settings/cloud/deviceFarm",
+      "body": {
+        "limits": {
+          "df": {
+            "monthlyBudget": null
+          }
+        }
+      },
+      "status": 200,
+      "answer": {
+        "setting": {
+          "account": "df",
+          "limits": {
+            "df": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 2,
+              "sessionMinutes": 10,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            }
+          }
+        },
+        "accounts": [
+          {
+            "id": "df",
+            "name": "Device Farm",
+            "active": true,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 2,
+              "sessionMinutes": 10,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            },
+            "defaults": false,
+            "month": {
+              "dollars": 0.51,
+              "minutes": 3,
+              "sessions": 1,
+              "running": 0
+            }
+          },
+          {
+            "id": "df2",
+            "name": "Second farm",
+            "active": false,
+            "limits": {
+              "maxDevices": 2,
+              "idleReleaseMinutes": 10,
+              "sessionMinutes": 150,
+              "pricePerMinute": 0.17,
+              "monthlyBudget": null
+            },
+            "defaults": true,
+            "month": {
+              "dollars": 0,
+              "minutes": 0,
+              "sessions": 0,
+              "running": 0
+            }
+          }
+        ],
+        "engine": {
+          "configured": false,
+          "held": 0,
+          "budget": {
+            "open": true
+          }
+        },
+        "month": {
+          "dollars": 0.51,
+          "minutes": 3,
+          "sessions": 1,
+          "running": 0
+        }
+      }
+    }
+  ]
+}
