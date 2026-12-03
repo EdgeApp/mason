@@ -15,7 +15,12 @@ import {
   text,
   toasted,
 } from '../../../test/settings.js'
-import { graceHours, graceSentence } from './cluster.js'
+import {
+  certHours,
+  certSentence,
+  graceHours,
+  graceSentence,
+} from './cluster.js'
 import { nowText } from './github.js'
 import { hostSentence } from './host.js'
 
@@ -344,6 +349,47 @@ describe('Settings → Cluster', () => {
     assert.equal(within(cluster).queryByRole('form'), null)
   })
 
+  it('reads how long SSH certificates last, 24 hours with none stored, and an administrator sets it from 24 to 720', async () => {
+    const save = held(200, { offlineGraceHours: 72, sshCertHours: 48 })
+    const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('SSH certificates last 24 hours')
+    within(cluster).getByText('Offline grace: 72 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    const field = within(cluster).getByLabelText(/SSH certificate hours/)
+    assert.equal((field as HTMLInputElement).value, '24')
+    for (const wrong of ['23', '721', '30.5', '']) {
+      type(cluster, /SSH certificate hours/, wrong)
+      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      within(cluster).getByText('Enter whole hours from 24 to 720.')
+    }
+    assert.equal(save.bodies.length, 0)
+    type(cluster, /SSH certificate hours/, '48')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await requested(app, `PUT ${CLUSTER}`)
+    app.node.set(CLUSTER, { offlineGraceHours: 72, sshCertHours: 48 })
+    await act(async () => save.release())
+    await toasted('Cluster saved')
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 72, sshCertHours: 48 }])
+    await within(cluster).findByText('SSH certificates last 48 hours')
+  })
+
+  it('sends stored certificate hours back with the grace', async () => {
+    const save = held(200, { offlineGraceHours: 5, sshCertHours: 96 })
+    const app = openSettings({
+      [CLUSTER]: { offlineGraceHours: 72, sshCertHours: 96 },
+      [`PUT ${CLUSTER}`]: save.reply,
+    })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('SSH certificates last 96 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    type(cluster, /Offline grace hours/, '5')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await requested(app, `PUT ${CLUSTER}`)
+    await act(async () => save.release())
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 5, sshCertHours: 96 }])
+  })
+
   it('says the grace and checks typed hours', () => {
     assert.equal(
       graceSentence({ offlineGraceHours: 72 }),
@@ -353,6 +399,14 @@ describe('Settings → Cluster', () => {
       graceSentence({ offlineGraceHours: 1 }),
       'Offline grace: 1 hour',
     )
+    assert.equal(
+      certSentence({ offlineGraceHours: 72 }),
+      'SSH certificates last 24 hours',
+    )
+    assert.equal(certHours('24'), 24)
+    assert.equal(certHours(' 720 '), 720)
+    assert.equal(certHours('23'), undefined)
+    assert.equal(certHours('x'), undefined)
     assert.equal(graceHours(' 720 '), 720)
     assert.equal(graceHours('1'), 1)
     assert.equal(graceHours('0'), undefined)

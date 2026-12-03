@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite'
 import type { MasterDatabase } from './database.js'
 import { allow, type Action } from './permissions.js'
 import type { Actor } from './roles.js'
@@ -156,4 +157,26 @@ export function keepSecret(
     return previous
   }
   return clean(input)
+}
+
+/**
+ * The master's own write of an area it owns (the SSH CA): one upsert into
+ * `settings` and its `<area>.create` audit row, on the database handle it
+ * is given (a backup's snapshot copy, then the live database), with no
+ * `validate` and no permission check. `Settings.set`, the API's only write
+ * path, still refuses such an area.
+ */
+export function storeSetting(
+  db: DatabaseSync,
+  name: string,
+  value: SettingValue,
+  actor: Actor,
+  now: number = Date.now(),
+): void {
+  db.prepare(
+    'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by',
+  ).run(name, JSON.stringify(value), now, actor.label)
+  db.prepare(
+    'INSERT INTO audit(actor,action,target,at,via) VALUES(?,?,?,?,?)',
+  ).run(actor.accountId ?? null, `${name}.create`, name, now, actor.label)
 }

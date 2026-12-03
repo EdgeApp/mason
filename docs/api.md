@@ -3368,3 +3368,153 @@ ready
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
 for `destroyed`) and `mason machine spend [--by key|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do.
+
+### SSH certificates
+
+Every client reaches a test machine only through the master's SSH relay,
+and the relay takes only an OpenSSH user certificate its CA signed. An API
+key buys one for a machine.
+
+**`POST /api/v2/test-machines/:id/ssh-certificate`** (`testMachines.lease`,
+with access to the machine) takes `{publicKey}`, an `ssh-ed25519` public key
+line, and answers a certificate for that key:
+`ssh-ed25519-cert-v01@openssh.com`, type user, key id `<key label>/<id>`,
+one principal (the machine id), valid from five minutes ago for the
+`cluster` setting's `sshCertHours` (24 when none is stored), with
+`permit-pty` and `permit-port-forwarding`. The answer also names the user
+to log in as (the machine id) and the relay's host key to pin. Each issue
+has the next serial and is in the audit log as `ssh.certificate`.
+
+- 403 without the permission (before anything else is read), and 403 `SSH
+  certificates are for API keys` for a signed-in person's session.
+- 404 `No test machine <id>` for a machine the key may not reach, whether or
+  not it exists; 409 unless the machine is `ready` or `init-failed`; 400
+  for anything but an ed25519 key.
+- The master makes its CA and the relay's host key on the first request.
+  With backups configured they are saved only once a backup holding them
+  is pushed; a failed push saves nothing and answers 502 with the reason.
+  Without backups the CA is made at once, unbacked: the master's notices
+  say `The SSH CA is not backed up: configure backups in Settings →
+  Backups`, and each answer carries the same sentence as `warning`.
+
+```ts
+import type { TestMachineSshCertificate } from "@mason/api";
+
+export const certificate: TestMachineSshCertificate = {
+  certificate:
+    "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAx… key:3f2a9c1d/tm-abcdefghij",
+  serial: 12,
+  validAfter: 1764676500000,
+  validBefore: 1764762900000,
+  user: "tm-abcdefghij",
+  relayHostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI… mason relay",
+};
+```
+
+At every connection the relay checks the certificate against its CA, its
+principal against the user, its window, and its serial (issued for this
+machine and this key, not revoked). Then it checks that the machine is
+`ready` or `init-failed`, that the key is neither revoked nor expired, and
+that it still holds `testMachines.lease` as the machine's owner, or
+`testMachines.manage`. Its creator's current role cuts what it may do, as
+for every request. Any failure is OpenSSH's `Permission denied
+(publickey)`, whether or not the machine exists. No password, no
+keyboard-interactive and no bare key is accepted.
+
+A session's certificate is checked only when it connects: a session that
+outlives it runs on. Destroying the machine, revoking the key, and a role
+change, disable or removal of its creator end its open sessions at once.
+
+The relay bridges shells and commands (with a pty, window changes, signals
+and exit status), `sftp`, and local forwarding (`direct-tcpip`) to the
+machine. It passes on only `LANG`, `LC_*` and `TERM`, and refuses remote
+forwarding, agent and X11 forwarding. Each session is in the audit log as
+`ssh.session` with `via` `<transport> <key label>` (`websocket key:…`), and
+its end, with its byte and forward counts, in the master's log.
+
+### The SSH WebSocket
+
+**`GET /api/v2/ssh/:id`** with `Upgrade: websocket` and `Authorization:
+Bearer <key>` carries one SSH connection to the relay in binary frames,
+end to end: the master's web listener sees only ciphertext. Before the
+upgrade it answers, with a one-line `text/plain` body, 401 without a key
+(a browser session is not one), 403 without `testMachines.lease`, and 404
+`No test machine <id>` for a machine the key may not reach. The username
+must be the machine id. The socket pings every 25 s. `mason ssh --proxy`
+dials it; nothing else needs to.
+
+### The cluster.sshCertHours and sshCa settings
+
+The `cluster` setting (`signIn.change`) gains `sshCertHours`, 24 to 720:
+how long a certificate lasts. It is stored only once a write names it, and
+a write that leaves it out keeps the stored value, so an older client's
+grace-only write never drops it. Settings → Cluster shows `SSH certificates
+last <n> hours` under the grace, with a field in its form.
+
+The `sshCa` area holds the CA and the relay's host key: `publicKey` and
+`hostPublicKey` read back, the private keys never. Only the master writes
+it; `PUT /api/v2/settings/sshCa` is refused with `The master makes its SSH
+CA`. It is in every backup like every other area.
+
+### mason ssh, mason scp and mason ssh-config
+
+`mason ssh <id> [--forward <local>:<remote>]… [-- <command>…]` runs the
+system OpenSSH `ssh` as the machine's user, with every byte through the
+target's relay: its `ProxyCommand` is `mason ssh --proxy`. Before it runs,
+it makes sure it holds a certificate: `~/.mason/ssh/id_ed25519` is made once
+(0600), and a certificate is traded for it with the API key the command
+resolves (`--key-file`, else the target's stored key) and kept in
+`~/.mason/ssh/certs/<target>/<key tag>/<id>-cert.pub`, where the key tag is
+the first 16 hex digits of the key's SHA-256. A certificate belongs to the
+key that bought it: another `--key-file` trades for itself, and a
+certificate is traded again when less than an hour of it is left. The
+relay's host key is pinned in `~/.mason/ssh/known_hosts` as
+`mason-relay-<target>` (an origin given with `--url` is named
+`url-<host>-<port>`). Every path handed to OpenSSH is absolute, built from
+the home directory mason runs with, so `$HOME` set elsewhere still finds
+the store. It exits with ssh's status. `--forward` forwards a local port to
+the machine's `127.0.0.1:<remote>` (with no command, nothing else runs).
+
+```sh
+mason ssh tm-abcdefghij -- uname -sr
+mason ssh --forward 8080:8080 tm-abcdefghij
+```
+
+`mason scp <src> <dst>` runs `scp` with the same options; one side is
+`<id>:<path>`.
+
+`mason ssh --proxy <id>` copies stdin and stdout to the pinned WebSocket
+`/api/v2/ssh/<id>` and writes nothing else to stdout; a refused upgrade is
+one line on stderr, `mason: <target> refused the SSH connection: <status>
+<body>`, and exit 1. `mason ssh --ensure-cert <id>` prints the
+certificate's path, or why it has none on stderr, and always exits 0. Only
+`mason` is needed for these two; `mason ssh` and `mason scp` need OpenSSH 8
+or later.
+
+`mason ssh-config [--target t] [--key-file f]` prints a block to `Include`
+in `~/.ssh/config`, so `ssh`, `scp`, `rsync -e ssh` and anything else that
+runs OpenSSH reach `tm-*` machines through the relay:
+
+```
+Match host tm-* exec "/usr/local/bin/mason ssh --ensure-cert --target prod --key-tag 5bc78443d3a23f9e %n"
+  User %n
+  ProxyCommand /usr/local/bin/mason ssh --proxy --target prod --key-tag 5bc78443d3a23f9e %n
+  IdentityFile /home/me/.mason/ssh/id_ed25519
+  CertificateFile /home/me/.mason/ssh/certs/prod/5bc78443d3a23f9e/%n-cert.pub
+  IdentitiesOnly yes
+  UserKnownHostsFile /home/me/.mason/ssh/known_hosts
+  HostKeyAlias mason-relay-prod
+```
+
+The block names the key it was printed for: if the target's stored key
+changes, `--ensure-cert` and `--proxy` say `mason: the key for <t> changed
+since mason ssh-config printed this block; print it again`, and the block
+connects as no other key. `User %n` takes `%` tokens only from OpenSSH
+10.2. With an older `ssh` (Ubuntu 24.04 has 9.6) the block leaves `User`
+out and starts with `# OpenSSH before 10.2: name the user, ssh <id>@<id>`,
+which stderr says too: there, write `ssh <id>@<id>` and `scp <file>
+<id>@<id>:<path>`. `mason ssh` and `mason scp` work with both.
+
+A Node `ssh2` client reaches a machine the same way: run `mason ssh
+--ensure-cert` for the certificate, spawn `mason ssh --proxy` as the
+socket, and authenticate with the store's key offering that certificate.
