@@ -1577,7 +1577,7 @@
       "state": "ready",
       "purpose": "e3",
       "labels": [
-        "masonhub-masonHubSnapshots"
+        "ci"
       ],
       "owner": "key:k1",
       "createdAt": 1796031000000,
