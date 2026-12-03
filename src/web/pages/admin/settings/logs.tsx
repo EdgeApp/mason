@@ -768,16 +768,19 @@ export function LogsCard({
           Delete cluster
         </Button>
       )}
-      {store === 'local' && (cluster == null || cluster.state === 'failed') && (
-        <Button
-          variant="tinted"
-          size="sm"
-          icon="add"
-          onClick={() => setCreating(true)}
-        >
-          Create on DigitalOcean
-        </Button>
-      )}
+      {store === 'local' &&
+        // A failed cluster that was created is deleted before another create.
+        (cluster == null ||
+          (cluster.state === 'failed' && cluster.databaseId === '')) && (
+          <Button
+            variant="tinted"
+            size="sm"
+            icon="add"
+            onClick={() => setCreating(true)}
+          >
+            Create on DigitalOcean
+          </Button>
+        )}
     </div>
   ) : (
     <span className="m-t-subhead m-tertiary">Administrators change this</span>

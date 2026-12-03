@@ -341,7 +341,7 @@ describe('Settings → Logs', () => {
     assert.equal(within(logs).queryByRole('progressbar'), null)
   })
 
-  it('shows a cluster being created, online, or failed with its message', async () => {
+  it('shows a cluster being created, online, or failed with its message; Create again only when the failed one was never created', async () => {
     for (const [cluster, words] of [
       [
         provisionedCluster({
@@ -357,10 +357,19 @@ describe('Settings → Logs', () => {
       [
         provisionedCluster({
           state: 'failed',
+          databaseId: '',
           error:
             'DigitalOcean POST /databases: 422 You have reached the database cluster limit for your account',
         }),
         'DigitalOcean cluster mason-logs-master00 in nyc3: DigitalOcean POST /databases: 422 You have reached the database cluster limit for your account',
+      ],
+      [
+        provisionedCluster({
+          state: 'failed',
+          error:
+            'mason-logs-master00 is still not online after 45 minutes; the cluster is left in your DigitalOcean account',
+        }),
+        'DigitalOcean cluster mason-logs-master00 in nyc3: mason-logs-master00 is still not online after 45 minutes; the cluster is left in your DigitalOcean account',
       ],
     ] as const) {
       openSettings({ [LOGS_STATUS]: logsStatus({ provisioned: cluster }) })
@@ -368,12 +377,17 @@ describe('Settings → Logs', () => {
       const line = logs.querySelector('[data-logs="cluster"]')!
       assert.equal(text(line.querySelector('p')), words)
       assert.equal(text(line.querySelector('.m-status')), cluster.state)
-      // Create again only after a failure.
+      // Create again only after a failure that left no cluster in the
+      // account; one that did is deleted first.
       assert.equal(
         within(logs).queryByRole('button', {
           name: 'Create on DigitalOcean',
         }) != null,
-        cluster.state === 'failed',
+        cluster.state === 'failed' && cluster.databaseId === '',
+      )
+      assert.notEqual(
+        within(logs).queryByRole('button', { name: 'Delete cluster' }),
+        null,
       )
       cleanup()
     }
