@@ -3396,6 +3396,163 @@ export const env: DeviceCommandRecord = {
 };
 ```
 
+### OpenSearch
+
+The master keeps device-command records, SSH sessions and (while shipping
+is on) every node's system lines in its own `logs.sqlite` for 30 days. An
+administrator can move them to an OpenSearch cluster instead: Mason then
+writes them there, reads `/api/v2/logs/…` from there, and keeps only a
+short local tail on each node. With OpenSearch connected, every
+`/api/v2/logs/…` read keeps its route, permission, filters and answer;
+querying OpenSearch directly is an addition.
+
+**Connecting.** The `logShipping` settings area (`GET|PUT
+/api/v2/settings/logShipping`, or `mason settings set logShipping --file
+<json>`) holds the store and the connection. Managers read it; only
+administrators write it. A write is a patch: a field left out keeps what is
+stored, and `null` clears it. `password` is write-only (read as `{set:
+true}`; `{keep: true}` keeps it). Setting `store: 'opensearch'`, or changing
+the URL, username, password, CA or prefix while it is set, first reads `GET
+/` with them and is refused with OpenSearch's reason ("OpenSearch refused
+the credentials", "Mason needs OpenSearch 2.0 or later …", "OpenSearch is
+unreachable: …"). Basic authentication only; the URL is `https://host:port`
+with no user info or path. A cluster with a private CA takes its PEM in
+`caCertificate`, which Mason trusts for that cluster alone. The area is
+audited and in the encrypted backup, credentials included. `endpoints` is
+accepted only on a master started with `--test-endpoints`.
+
+```ts
+import type { LogShippingSetting } from "@mason/api";
+
+export const logShipping: LogShippingSetting = {
+  store: "opensearch",
+  url: "https://opensearch.example.com:25060",
+  username: "doadmin",
+  password: { keep: true },
+  indexPrefix: "mason",
+  retentionDays: 45,
+  tailMb: 4,
+  queueMb: 1024,
+};
+```
+
+**What is indexed.** Each record goes to a daily index named for its stream
+and its UTC day, under its own id, so a record delivered twice replaces
+itself: `<prefix>-device-commands-YYYY.MM.DD`,
+`<prefix>-ssh-YYYY.MM.DD` and `<prefix>-system-YYYY.MM.DD`. A row that can
+never be indexed (OpenSearch refuses it as malformed, its id is empty or
+over 512 bytes, or a device command's record id is not its row's id) is
+dropped, counted in the status (`rejected`) and kept in
+`<prefix>-rejected-YYYY.MM.DD` with the reason; it is not retried, and it
+never holds back the rows behind it. Malformed means a 400 item of a
+document-level type (`mapper_parsing_exception`, an immense term's
+`illegal_argument_exception`, a parse error). A write is retried when the
+store fails: OpenSearch unreachable, Mason's credentials refused, or any
+other failed item, such as a daily index the cluster cannot create at its
+shard limit (`validation_exception`) or a closed index, also when it fails
+the copy in `<prefix>-rejected-*`. Mason installs an index
+template for each and redacts nothing of its own: it stores the records as
+the log service makes them. Two masters writing to one cluster need
+different prefixes.
+
+**Retention.** OpenSearch keeps records `retentionDays` days (30 to 365,
+default 30); the local store always keeps 30. When the cluster has Index
+State Management, the templates attach the policy `<prefix>-logs`, which
+deletes an index one day past the retention; the master's hourly prune also
+deletes every daily index past it, so the retention holds on a cluster
+without ISM. A change of `retentionDays` updates the policy.
+
+**Switching.** Connecting installs the templates and the policy, copies the
+local store's last 30 days in (new records wait in the send queue while it
+copies), switches the store and the system-line source, turns system-line
+shipping on for every node, and empties the local tables. A master restart
+mid-copy resumes where it stopped. A failed step is retried after 5, 10, 20
+… 300 s, and the master's notices name it. Setting `store: 'local'`
+disconnects: new records stay on the master again, the local tables start
+empty, and OpenSearch keeps its history. A new password or CA takes effect
+on the next write, with no switch.
+
+**The send queue.** Records wait in the master's queue until OpenSearch has
+accepted every row of a batch; an outage leaves them queued. The queue is
+bounded at `queueMb` MiB (64 to 65536, default 1024): past it, system lines
+are dropped first and counted, records are never dropped, and nodes hold
+theirs until it has room. When writes or health probes have failed for 5
+minutes, the master's notices say "OpenSearch is unreachable since …".
+
+**The short local tail.** While shipping is on, each node's engine rotates
+its `daemon.log` at half of `tailMb` (1 to 64, default 4), keeping one
+previous file, and masond trims its own service log to its last `tailMb`
+MiB.
+
+**Create on DigitalOcean.** With a DigitalOcean account under Cloud
+whose key an administrator entered (`adminKeyed`), an administrator can
+have Mason create the cluster:
+`POST /api/v2/logs/opensearch/provision` creates a one-node Managed
+OpenSearch cluster `mason-logs-<the master id's first 8 characters>` (tags
+`mason`, `mason-logs`) in the region and size given, at the newest version
+DigitalOcean lists unless one is given, and answers 202 with
+`{provisioned}` in state `creating`; a create DigitalOcean refuses answers
+400 with its reason.
+Mason reads it every 30 s; once it is `online`, Mason limits its trusted
+sources to the master's public IPv4 address, saves its URL, user and
+password (and its CA when TLS needs it) into `logShipping`, and connects,
+which starts the switch. A master restart while it is being created resumes
+the wait; at start and hourly, a changed master address updates the trusted
+source. While it is being created, a `logShipping` write that connects
+another cluster by hand is refused: delete the cluster first. A create
+DigitalOcean refuses is `failed` with its reason ("DigitalOcean POST
+/databases: 422 …") and made no cluster, so a new create is allowed. A
+cluster that failed after it was created (not online after 45 minutes, or
+online but not connected by then) is `failed` with the reason and left in
+the DigitalOcean account: a new create answers 409 until Delete cluster
+deletes it. The cluster is billed to the DigitalOcean account and is not
+counted in `cloud.monthlyBudget`. Whoever holds the account holds the
+cluster and every record in it, so an account whose key no administrator
+entered is never used: the options, the create and Delete cluster answer
+409 ("An administrator must re-enter the key of account …"), and the wait
+of a cluster being created ends `failed` with that reason. A key replaced
+while the cluster is made gets it deleted again, unrecorded.
+
+**Delete cluster.** `DELETE /api/v2/logs/opensearch/provisioned` with
+`{confirm: <the cluster's name>}` deletes a cluster Mason created, with
+every record in it, and clears `provisioned` and the connection fields that
+pointed at it. It is refused while the logs are kept in that cluster
+(disconnect first). A cluster an administrator connected by hand can only
+be disconnected.
+
+| Route                                        | Body or query                                               | Answer                                                                                                                                                                                                                                                   | Permission      |
+| -------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `GET /api/v2/logs/opensearch`                | —                                                           | `OpenSearchStatus`: the store, the cluster, the switch, the queue, `provisioned`                                                                                                                                                                         | `settings.read` |
+| `POST /api/v2/logs/opensearch/check`         | `{url, username, password \| {keep: true}, caCertificate?}` | `{ok, version, clusterName, health, ism}`, or 400 with the reason                                                                                                                                                                                        | administrator   |
+| `GET /api/v2/logs/opensearch/options`        | `?account=<id>`                                             | `OpenSearchOptions`: `{account, regions, versions, sizes}`; 409 for an account no administrator keyed                                                                                                                                                    | administrator   |
+| `POST /api/v2/logs/opensearch/provision`     | `{account, region, size, version?}`                         | 202 `{provisioned}`; 409 when one exists, when a failed one is still in the DigitalOcean account (delete it first), when the logs are in OpenSearch, or for an account no administrator keyed; 400 with DigitalOcean's reason when it refuses the create | administrator   |
+| `DELETE /api/v2/logs/opensearch/provisioned` | `{confirm: <cluster name>}`                                 | 204; 400 on a wrong name; 404 with none; 409 while connected to it, or when no administrator keyed its account                                                                                                                                           | administrator   |
+
+These routes are the master's only.
+
+```ts
+import type { OpenSearchStatus } from "@mason/api";
+
+export const creating: OpenSearchStatus = {
+  store: "local",
+  queue: { rows: 0, bytes: 0, boundBytes: 1073741824, droppedSystem: 0 },
+  rejected: 0,
+  provisioned: {
+    account: "do",
+    databaseId: "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30",
+    name: "mason-logs-3f2a91c0",
+    region: "nyc3",
+    size: "db-s-1vcpu-2gb",
+    version: "2",
+    state: "creating",
+    createdAt: 1796385600000,
+  },
+  retentionDays: 30,
+  retention: "master",
+  systemSource: "link",
+};
+```
+
 ## 19. Test storage
 
 `/api/v2/test-storage` makes private DigitalOcean Spaces for tests, each
