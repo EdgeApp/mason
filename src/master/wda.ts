@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import express, { Router } from 'express'
 import { asMaybe } from 'cleaners'
 import { LinkError, type Link } from '../link/link.js'
+import { AppleApiError } from '../apple/connect.js'
 import type { AppleService } from '../apple/service.js'
 import {
   asWdaBuildAnswer,
@@ -54,7 +55,9 @@ interface NodeWda {
  * then asks the node to build WebDriverAgent with them
  * (`testDevices.wdaBuild`, answered at once) and follows the build to its
  * `testDevices.wdaBuilt` event. It checks again every six hours and when
- * the shared iPhones change; a new profile is a new build.
+ * the shared iPhones change; a new profile is a new build. Each check asks
+ * Apple whether the certificate and the profile are still there (revoked
+ * or deleted by hand, or by another master), and makes new ones when not.
  */
 export class WdaSigning {
   private readonly nodes = new Map<string, NodeWda>()
@@ -67,7 +70,10 @@ export class WdaSigning {
   constructor(
     private readonly options: {
       master: MasterDatabase
-      apple: Pick<AppleService, 'certificates' | 'profiles' | 'teams'>
+      apple: Pick<
+        AppleService,
+        'certificates' | 'profiles' | 'teams' | 'connect'
+      >
       provisioning: {
         registerDevice(
           team: string,
@@ -199,6 +205,44 @@ export class WdaSigning {
     }
   }
 
+  /**
+   * Marks the WebDriverAgent profile deleted when Apple no longer has it
+   * (or holds it as invalid), so `ensure` makes a new one.
+   */
+  private async forgetDeletedProfile(
+    team: string,
+    bundleId: string,
+  ): Promise<void> {
+    const db = this.options.master.db
+    const row = db
+      .prepare(
+        "SELECT id,apple_id,name FROM apple_profiles WHERE team_id=? AND bundle_id=? AND distribution='development' AND platform='ios' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get(team, bundleId) as
+      | { id: number; apple_id: string | null; name: string }
+      | undefined
+    const connect = this.options.apple.connect(team)
+    if (row?.apple_id == null || connect == null) return
+    let gone: boolean
+    try {
+      const found = await connect.request<{
+        data?: { attributes?: { profileState?: string } }
+      }>('GET', `/v1/profiles/${encodeURIComponent(row.apple_id)}`)
+      gone = found?.data?.attributes?.profileState === 'INVALID'
+    } catch (error) {
+      if (!(error instanceof AppleApiError && error.status === 404)) throw error
+      gone = true
+    }
+    if (!gone) return
+    db.prepare('UPDATE apple_profiles SET deleted_at=? WHERE id=?').run(
+      this.options.master.now(),
+      row.id,
+    )
+    this.options.log(
+      `WebDriverAgent: the profile ${row.name} is no longer valid at Apple; making a new one`,
+    )
+  }
+
   private set(fingerprint: string, state: NodeWda): void {
     const previous = this.nodes.get(fingerprint)
     if (previous != null && previous.timer !== state.timer)
@@ -282,6 +326,10 @@ export class WdaSigning {
             : `WebDriverAgent: ${device.id} is already registered with team ${team}; skipped`,
         )
       }
+      // The local rows say only what this master made: Apple may have
+      // revoked the certificate or deleted the profile since.
+      await apple.certificates.sync(team)
+      await this.forgetDeletedProfile(team, `${bundleId}.xctrunner`)
       const existing = apple.certificates.current(team, 'development')
       certificate =
         existing ?? (await apple.certificates.create(team, 'development'))

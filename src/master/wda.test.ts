@@ -458,6 +458,51 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     )
   })
 
+  it('notices a certificate revoked or a profile deleted at Apple, and makes a new one at the next check', async () => {
+    const u = await unit({ renewMs: 60 * 60 * 1000 })
+    u.macOS.set('mldsa65:w', true)
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    const first = link.builds()[0]!
+    const certificates = u.appleCalls('POST', '/v1/certificates')
+    const profiles = u.appleCalls('POST', '/v1/profiles')
+    // The profile deleted at Apple: a new profile, the same certificate.
+    u.apple.profiles.clear()
+    u.wda.renew()
+    await until(() => link.builds().length === 2, 20_000, 'a second build')
+    const second = link.builds()[1]!
+    assert.equal(u.appleCalls('POST', '/v1/profiles'), profiles + 1)
+    assert.equal(u.appleCalls('POST', '/v1/certificates'), certificates)
+    assert.equal(second.sha1, first.sha1)
+    assert.notEqual(second.profile.uuid, first.profile.uuid)
+    assert(
+      u.logs.some((line) => /is no longer valid at Apple/.test(line)),
+      u.logs.join('\n'),
+    )
+    // Unchanged at Apple: the renewal builds nothing.
+    u.wda.built('mldsa65:w', {
+      buildId: second.buildId,
+      builds: [{ osVersion: '18.6', digest: 'a'.repeat(64) }],
+      at: 1,
+    })
+    u.wda.renew()
+    await u.wda.check('mldsa65:w')
+    assert.equal(link.builds().length, 2)
+    // The certificate revoked at Apple: a new certificate, and a new profile with it.
+    u.apple.certificates.clear()
+    u.wda.renew()
+    await until(() => link.builds().length === 3, 20_000, 'a third build')
+    const third = link.builds()[2]!
+    assert.equal(u.appleCalls('POST', '/v1/certificates'), certificates + 1)
+    assert.notEqual(third.sha1, first.sha1)
+    assert.notEqual(third.profile.uuid, second.profile.uuid)
+    assert.equal(
+      u.service.certificates.current(TEAM, 'development')?.sha1,
+      third.sha1,
+    )
+  })
+
   it('is needsTeam with several teams and no choice, and builds with the team chosen; the only team is the default', async () => {
     const u = await unit({ teams: 2 })
     u.macOS.set('mldsa65:w', true)
