@@ -1339,11 +1339,8 @@ export async function work(ctx: Stage) {
       }),
     )
     try {
-      const pools = master.pools as unknown as {
-        provider(account: string): unknown
-      }
-      assert.equal(pools.provider('df'), undefined)
-      assert.notEqual(pools.provider('do'), undefined)
+      assert.equal(master.pools.providerOf('df'), undefined)
+      assert.notEqual(master.pools.providerOf('do'), undefined)
       tokens.length = 0
       const firewalls = cloud.firewalls.length
       await master.pools.tick()
