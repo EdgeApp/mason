@@ -18,6 +18,7 @@ import {
 import { localOperator } from '../roles.js'
 import {
   MachineRefusal,
+  type MachineAddresses,
   type MachineRow,
   type TestMachinesOptions,
 } from './machines.js'
@@ -2838,6 +2839,107 @@ const providerSnapshot = (r: Rig, id: string, name: string): void => {
 
 describe('Snapshot expiry, the reaper and spend', function () {
   this.timeout(60_000)
+
+  it('narrows a create from a snapshot with an address pair to its regions with a free pair, holds the pair beside the snapshot’s use, and rolls the hold back when the snapshot is gone at the insert', async () => {
+    let free = ['nyc3']
+    const holds: string[] = []
+    let r!: Rig
+    const pending = (): number =>
+      (
+        r.relay.database.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM address_assignments WHERE state='pending'",
+          )
+          .get() as { n: number }
+      ).n
+    // The address pool as create sees it: a free pair only in `free`.
+    const addresses: MachineAddresses = {
+      filter: (request) =>
+        request.addressPair === true
+          ? {
+              holds: (_provider, offer): boolean => free.includes(offer.region),
+              refusal: (platform): string =>
+                `No free address pair for ${platform}`,
+            }
+          : undefined,
+      hold: (id): void => {
+        holds.push(id)
+        r.relay.database.db
+          .prepare(
+            "INSERT INTO address_assignments(name,ip,account,machine,state,claimed_by,via,created_at) VALUES('pair-1.example.com','203.0.113.10','do-test',?,'pending','key:k1','create',1)",
+          )
+          .run(id)
+      },
+      attach: async (): Promise<void> => await Promise.resolve(),
+      initEnv: (): undefined => undefined,
+      pairOf: (): undefined => undefined,
+    }
+    r = rig({ addresses: () => addresses })
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-pair')
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
+      .run(JSON.stringify(['sfo3', 'nyc3']), s)
+    // Without a pair, the snapshot's first region the catalog lists.
+    const plain = await r.snapshots.resolveFrom(s, {
+      ...from(s),
+      labels: [],
+    } as never)
+    assert.equal(plain.resolved.offer.region, 'sfo3')
+    // With one, its region that has a free pair, held in the insert.
+    const made = await r.relay.machines.create(
+      r.lease.actor,
+      from('e3-pair', { addressPair: true }),
+    )
+    assert.equal(machineRow(r, made.id).region, 'nyc3')
+    assert.equal(machineRow(r, made.id).from_snapshot, s)
+    assert.deepEqual(holds, [made.id])
+    assert.equal(pending(), 1)
+    // No region of the snapshot with a free pair: 422 with the pool's
+    // sentence, and nothing held or written.
+    free = []
+    const machines = (): number =>
+      (
+        r.relay.database.db
+          .prepare('SELECT COUNT(*) AS n FROM test_machines')
+          .get() as { n: number }
+      ).n
+    const count = machines()
+    await rejects(
+      r.relay.machines.create(
+        r.lease.actor,
+        from('e3-pair', { addressPair: true }),
+      ),
+      MachineRefusal,
+      /^No free address pair for ubuntu 24\.04/,
+    )
+    assert.equal(machines(), count)
+    assert.deepEqual(holds, [made.id])
+    // The snapshot deleted while the catalog is asked: the insert holds the
+    // pair, then the snapshot's use throws, and the hold rolls back with
+    // the machine's row.
+    free = ['nyc3']
+    const t = await snapshotOf(r, a, 'e3-pair2')
+    let release!: () => void
+    r.doTest.gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const asked = r.doTest.asked
+    const creating = r.relay.machines.create(
+      r.lease.actor,
+      from('e3-pair2', { addressPair: true }),
+    )
+    await r.relay.until(() => r.doTest.asked === asked + 1, 'the catalog asked')
+    r.cloud.failDeleteSnapshot = 'other'
+    assert.equal(r.snapshots.delete(r.other.actor, t).state, 'deleting')
+    release()
+    await rejects(creating, Conflict, `Snapshot ${t} is deleting`)
+    assert.equal(holds.length, 2)
+    assert.equal(pending(), 1)
+    assert.equal(machines(), count)
+    r.cloud.failDeleteSnapshot = undefined
+    r.doTest.gate = undefined
+  })
 
   it('deletes an expired available snapshot as ttl; a requested delete is request; an expired failed one is left', async () => {
     const r = rig()
