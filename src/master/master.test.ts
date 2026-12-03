@@ -1258,17 +1258,18 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('brings a Snapshots-lane database at 39 and a Mesh-lane database at 38 up to 42 with every table, keeping their rows', () => {
+  it('brings a Snapshots-lane database at 39, a Mesh-lane one at 38 and a Cloud-lane one at 39 up to the current schema with every table, keeping their rows', () => {
     const tableNames = (db: DatabaseSync): string[] =>
       (
         db
           .prepare(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('test_storage','test_machines','test_machine_output','ssh_certificates','address_assignments','mesh_ca','mesh_certificates','test_snapshots','test_restores') ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('test_storage','test_machines','test_machine_output','ssh_certificates','address_assignments','mesh_ca','mesh_certificates','test_snapshots','test_restores','device_farm_sessions') ORDER BY name",
           )
           .all() as Json[]
       ).map((row) => row.name as string)
     const every = [
       'address_assignments',
+      'device_farm_sessions',
       'mesh_ca',
       'mesh_certificates',
       'ssh_certificates',
@@ -1358,8 +1359,30 @@ describe('Master database, setup and import', function () {
       ),
     )
     mesh.close()
-  })
 
+    // A Cloud-lane build's 39: the mesh and Device Farm's sessions, and
+    // none of Storage's, Machines', Pairs' or Snapshots' tables.
+    const cloudFile = path.join(root, 'lane-cloud-39.sqlite')
+    const cloudMade = new MasterDatabase(new DatabaseSync(cloudFile))
+    cloudMade.db.exec(`
+      DROP TABLE test_restores; DROP TABLE test_snapshots;
+      DROP TABLE test_machine_output; DROP TABLE test_machines;
+      DROP TABLE ssh_certificates; DROP TABLE address_assignments;
+      DROP TABLE test_storage;
+      INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES('arn:lane','df','df-1','Google Pixel 8','ANDROID',1,0.17);
+      UPDATE meta SET value='39' WHERE key='master_schema';`)
+    cloudMade.db.close()
+    const cloud = new DatabaseSync(cloudFile)
+    new MasterDatabase(cloud)
+    assert.equal(schemaOf(cloud), String(MASTER_SCHEMA))
+    assert.deepEqual(tableNames(cloud), every)
+    assert.deepEqual(meshColumns(cloud), ['mesh_name', 'mesh_port'])
+    assert.equal(
+      (cloud.prepare('SELECT ref FROM device_farm_sessions').get() as Json).ref,
+      'arn:lane',
+    )
+    cloud.close()
+  })
   it('migration 43 adds device_farm_sessions, and replaying it keeps the rows', () => {
     const file = path.join(root, 'migration-43.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
