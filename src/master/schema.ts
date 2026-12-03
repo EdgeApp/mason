@@ -901,10 +901,11 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_pair
       ON address_assignments(name) WHERE state IN ('pending','assigned','outside','gone');
     CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_machine
-      ON address_assignments(machine) WHERE state IN ('pending','assigned');`),
+      ON address_assignments(machine) WHERE state IN ('pending','assigned');`)
+  },
 ]
 
-/** Migration 38's test Spaces table and index, which 39 replays. */
+/** Migration 38's test Spaces table and index, which 39 and 40 replay. */
 function createTestStorage(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS test_storage (
