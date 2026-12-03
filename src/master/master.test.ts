@@ -1065,8 +1065,9 @@ describe('Master database, setup and import', function () {
         "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('mldsa65:old','','','worker','192.0.2.9',9310,'Renamed label',1)",
       )
       .run()
-    // Back to schema 40: no mesh tables, no mesh columns.
+    // Back to schema 40: no mesh tables, no mesh columns (and none of 44's).
     made.db.exec(`
+      DROP TABLE node_devices; DROP TABLE node_engines;
       DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
       ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
       UPDATE meta SET value='40' WHERE key='master_schema';`)
@@ -1444,6 +1445,76 @@ describe('Master database, setup and import', function () {
           .prepare('SELECT count(*) AS n FROM device_farm_sessions')
           .get() as Json
       ).n,
+      1,
+    )
+    db.close()
+  })
+
+  it('migration 44 adds node_devices and node_engines on a P5 database with nodes and mesh rows, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-44.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,mesh_name,mesh_port)
+        VALUES('mldsa65:w','','','worker','192.0.2.9',9310,'w',1,'w',9330);
+      INSERT INTO mesh_certificates(serial,node_fingerprint,mesh_name,public_key,not_before,not_after,issued_at)
+        VALUES('5ab','mldsa65:w','w','pk',1,2,1);
+      DROP TABLE node_devices; DROP TABLE node_engines;
+      UPDATE meta SET value='43' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 44)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as {
+          value: string
+        }
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    db.prepare(
+      "INSERT INTO node_devices(node,device,created_at,updated_at) VALUES('mldsa65:w','mock-1',1,1)",
+    ).run()
+    db.prepare(
+      "INSERT INTO node_engines(node,settings,updated_at) VALUES('mldsa65:w','{}',1)",
+    ).run()
+    // No reference to nodes: a row under a fingerprint nodes has not.
+    db.prepare(
+      "INSERT INTO node_devices(node,device,created_at,updated_at) VALUES('mldsa65:master','mac',1,1)",
+    ).run()
+    assert.deepEqual(
+      {
+        ...(db
+          .prepare(
+            "SELECT name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease FROM node_devices WHERE device='mock-1'",
+          )
+          .get() as Json),
+      },
+      {
+        name: null,
+        description: '',
+        capabilities: null,
+        shaping: null,
+        lease_max_seconds: null,
+        unshare_after_lease: 0,
+      },
+    )
+    // The P5 rows are untouched, and a second run keeps what is there.
+    db.exec("UPDATE meta SET value='43' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM node_devices').get() as Json).n,
+      2,
+    )
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM node_engines').get() as Json).n,
+      1,
+    )
+    assert.equal(
+      (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
+        .n,
       1,
     )
     db.close()

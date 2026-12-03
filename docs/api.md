@@ -1764,6 +1764,8 @@ a cloud host was made in needs `hosts.change`. The areas:
 | `cloudAccounts` | `{ "accounts": [{ "id", "name", "provider", "key" }] }`. The [Cloud accounts](#cloud-accounts) routes change one at a time.                                                                                                                                                                                     |
 | `apple`         | `{ "appleId", "teams": { "<team ID>": { "name", "issuerId", "keyId", "privateKey" } } }`: the Apple ID for Xcode downloads, and an App Store Connect key per team (`issuerId` a UUID, `keyId` ten characters, `privateKey` the `.p8` contents). A field left out keeps what is stored; `null` clears `appleId`. |
 | `buildNumbers`  | `{ "countBase": 0 }`, 0–9999.                                                                                                                                                                                                                                                                                   |
+| `testDevices`   | The [engine settings](#engine-settings) every node gets: `leaseMaxMinutes`, `reservationLeadHours`, `appleTeam`, `aiChecks` …; changing it needs `testDevices.manage`.                                                                                                                                          |
+| `testSecrets`   | The write-only [test secrets](#test-secrets) nodes use; changing it needs `testDevices.manage`.                                                                                                                                                                                                                 |
 
 ### Sign-in methods
 
@@ -3552,6 +3554,171 @@ export const creating: OpenSearchStatus = {
   systemSource: "link",
 };
 ```
+
+### Node device configuration
+
+The master holds every node's device configuration: which of its devices
+a node shares, and how. A device a node's engine finds is not shared until
+a manager adds it, and a node needs no configuration of its own. Each
+node is named by its fingerprint (a mesh rename keeps its configuration);
+the master's own fingerprint configures the master's own engine, whether or
+not it runs a worker beside it.
+
+Each shared device has its engine's local id (a serial, a UDID, an AVD, or
+`mac` for the node's own screen), and optionally a `name` (1–64
+characters; without one the device keeps the name its engine found), a
+`description` (up to 500 characters), `capabilities` (a JSON object up to
+16 KB), traffic `shaping` (both calls, as the engine's `config.json` takes
+them; a `{{secret:NAME}}` must name a [test secret](#test-secrets)) and a
+`leaseMaxSeconds` (60 up to the cluster's maximum; a value above it that
+the device already holds, seeded or set before the maximum was lowered, is
+kept, and the push caps it). `mac` takes only a name and a description.
+
+| Method and path                                                  | What it does                                                                           |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `GET /api/v2/nodes/:fingerprint/devices`                         | The node's configuration, its discovered devices beside it, and what the node applied. |
+| `PUT /api/v2/nodes/:fingerprint/devices`                         | Replaces the whole configuration: `{ "devices": [ … ], "engine"?: { "adbPath"? } }`.   |
+| `PUT /api/v2/nodes/:fingerprint/devices/:id`                     | Adds or changes one shared device.                                                     |
+| `DELETE /api/v2/nodes/:fingerprint/devices/:id[?endLeases=true]` | Unshares one device.                                                                   |
+
+Every route needs `testDevices.manage` (managers and administrators; a key
+with a permission list needs it listed: `This key's permission list does
+not include testDevices.manage`). An unknown or removed fingerprint is 404
+`No node has that fingerprint`. Every change writes an audit row
+(`testDevices.config`) and is backed up within the debounce.
+`GET /api/v2/nodes` counts each node's shared devices in `sharedDevices`.
+
+```ts
+import type { NodeDevicesView } from "@mason/api";
+
+export const view: NodeDevicesView = {
+  node: {
+    fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+    name: "bench-mac",
+    meshName: "bravo",
+    role: "worker",
+    connected: true,
+    version: "2.0.0",
+  },
+  shared: [
+    {
+      id: "<serial>",
+      name: "Pixel 8",
+      description: "Bench, left shelf",
+      capabilities: { camera: true },
+      leaseMaxSeconds: 3600,
+      unshareAfterLease: false,
+      createdAt: 1793450000000,
+      updatedAt: 1793450000000,
+    },
+  ],
+  discovered: [
+    {
+      id: "<serial>",
+      name: "Pixel 8",
+      platform: "android",
+      kind: "device",
+      shared: true,
+    },
+    {
+      id: "<udid>",
+      name: "iPhone",
+      platform: "ios",
+      kind: "device",
+      shared: false,
+    },
+  ],
+  engine: { adbPath: "/opt/android/platform-tools/adb" },
+  applied: { revision: 4, at: 1793450000200 },
+  pending: false,
+};
+```
+
+**What a node receives.** The master pushes a node its whole configuration
+over its link when the node connects and within 200 ms of every change: its
+devices, the [engine settings](#engine-settings), its adb path and only
+the [test secrets](#test-secrets) it uses. masond writes it into its
+engine's `config.json` (a cache, at mode 0600), and the engine shares
+exactly those devices, under their names, within a second, with no restart.
+`applied` is what the node answered for its last configuration, with
+`error` when it could not apply it; `pending` is true while a change waits
+for the node. A node one minor release behind cannot take a configuration:
+`notice` says `This node runs Mason <version>; its configuration applies
+after it is upgraded`. A changed adb path restarts the node's engine once,
+with the path's directory first on its `PATH`.
+
+**Unsharing a leased device.** Leases on devices that stay shared are never
+touched. A device unshared while it is leased or reserved stops being
+offered, but its holder keeps it until the lease or reservation ends; the
+master then deletes its row (`unshareAfterLease` is `true` meanwhile).
+`?endLeases=true` ends its leases at once and unshares it.
+
+**Local edits and the master away.** A hand edit of a node's `config.json`
+lasts until its next start or the next push. A node whose master is away
+keeps its last configuration and keeps sharing it; leases go on. Mason's
+engine has no local config API: `/v1/config/devices` is 404 on it.
+
+**An upgraded node keeps its sharing.** At its first start of this release a
+node reads the devices this computer's maestro-d hub shared (the hub's
+`daemon.json` start arguments, else its LaunchAgent: `--share-device`,
+`--share-tv`, per-device `--lease-max DEVICE=DURATION`, and the devices of
+its `config.json`; an older `network.json` only gives those devices their
+shaping calls), or, for a node of an earlier Mason 2.0, every local device
+it shared. Its engine shares the same devices from its first start, and at
+its first link up the master takes them as the node's configuration, with
+an audit row `testDevices.seed`, unless a manager configured the node
+first. The node answers the same seed until the master's first push
+reaches it, so an answer lost with its link is asked again; the seed's
+install hosts join the cluster's and reach every node. A device's
+`--lease-max` above the cluster's maximum is kept as it was (the push caps
+it), and a save of the node keeps it. A hub-wide `--lease-max`, `--reservation-lead`,
+`--allow-remote-shell` and the hub's AI keys are not taken (the master logs
+them); they are the cluster's `testDevices` settings and test secrets. A
+shaping call that carries a credential as written keeps working; the Nodes
+tab asks to move it to Test secrets (`literalCredential`).
+
+### Engine settings
+
+The `testDevices` settings area holds what every node's engine is
+configured with, pushed with each configuration:
+
+| Field                   | Meaning                                                                                            |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `leaseMaxMinutes`       | The longest lease, 1–10080 (default 480).                                                          |
+| `reservationLeadHours`  | How far ahead a reservation may start, 1–720 (default 24).                                         |
+| `appleTeam`             | The Apple team (a team of the `apple` area) WebDriverAgent is signed with.                         |
+| `wdaBundlePrefix`       | WebDriverAgent's bundle id prefix (reverse DNS); the team's id, lowercased, when unset.            |
+| `aiChecks`              | Whether nodes get the AI-check keys (default `false`).                                             |
+| `aiMaxBudgetUsdPerCall` | The most one AI check may spend (not negative).                                                    |
+| `installAppHosts`       | The hosts a URL `installApp` may download from: host names without scheme, port, path or wildcard. |
+
+The only per-node engine setting is its adb path, in its configuration.
+Changing the area needs `settings.change` and `testDevices.manage`.
+
+### Test secrets
+
+The `testSecrets` settings area holds the secrets nodes use: each node's
+screen credentials (`screens`, by fingerprint: `vncPassword`,
+`macosPassword`, `macosUser`), the named secrets shaping calls use
+(`shaping`, `NAME` of `A-Z`, `0-9` and `_`) and the AI-check keys (`ai`:
+`jev`, `anthropic`). It is write-only: a read shows each value as
+`{ "set": true }`, and a write keeps a stored value with `{ "keep": true }`.
+Changing it needs `testDevices.manage`. A shaping secret a device still
+names cannot be removed: `Secret <NAME> is used by <node>/<device>`.
+Removing a node drops its `screens` entry; a write that only keeps the
+passwords of a screen with none stored (from a page open before the
+removal) drops that entry and applies the rest.
+
+A node gets only what it uses: its own screen's credentials while its
+screen (`mac`) is shared, the shaping secrets its devices' calls name, and
+the AI keys while `aiChecks` is on. It keeps them under its data directory
+at mode 0600, apart from `config.json` (which names them and holds none),
+and deletes them when it is removed. Neither area reaches the host.
+
+`GET /api/v2/principals?sub=account:1,key:<id>` (master and host,
+`testDevices.read`) names lease holders: an account by its name, a key by
+its name on the master and as `key <id>` on the host; one it does not know
+is answered as given.
 
 ## 19. Test storage
 
