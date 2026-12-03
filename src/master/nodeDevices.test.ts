@@ -956,6 +956,15 @@ describe('Node device configuration on the master', function () {
       JSON.parse(
         readFileSync(path.join(home(name), 'config.json'), 'utf8'),
       ) as Record<string, unknown>
+    /**
+     * How many devices a node's `config.json` shares, for polling: undefined
+     * until the node first writes the file (its seed at its engine's first
+     * READY, or the master's first push).
+     */
+    const shared = (name: string): number | undefined =>
+      existsSync(path.join(home(name), 'config.json'))
+        ? (config(name).hubDevices as unknown[]).length
+        : undefined
 
     it('GET shows discovered and shared side by side to a manager; 403 to a developer and to a key without testDevices.manage', async () => {
       const fp = c.fingerprint('w1')
@@ -1042,11 +1051,7 @@ describe('Node device configuration on the master', function () {
         keys.manager,
       )
       assert.equal(put.status, 200, put.text)
-      await c.until(
-        () => (config('w1').hubDevices as unknown[]).length === 1 || undefined,
-        5000,
-        'the push',
-      )
+      await c.until(() => shared('w1') === 1 || undefined, 5000, 'the push')
       assert.deepEqual(config('w1').hubDevices, [
         {
           id: 'mock-1',
@@ -1089,7 +1094,7 @@ describe('Node device configuration on the master', function () {
       )
       assert.equal(whole.status, 200, whole.text)
       await c.until(
-        () => (config('w1').hubDevices as unknown[]).length === 2 || undefined,
+        () => shared('w1') === 2 || undefined,
         5000,
         'the whole push',
       )
@@ -1116,11 +1121,7 @@ describe('Node device configuration on the master', function () {
       )
       assert.equal(put.status, 200, put.text)
       assert.equal(put.json.node.role, 'host')
-      await c.until(
-        () => (config('h').hubDevices as unknown[]).length === 1 || undefined,
-        5000,
-        'the host push',
-      )
+      await c.until(() => shared('h') === 1 || undefined, 5000, 'the host push')
     })
 
     it("the master's own fingerprint configures its engine in process, with its adb path, and its seed was asked once", async () => {
@@ -1345,11 +1346,7 @@ describe('Node device configuration on the master', function () {
         .all()
         .map((row) => ({ ...row }))
       assert.deepEqual(audit, [{ target: fp, via: `node:${fp}` }])
-      await c.until(
-        () => (config(name).hubDevices as unknown[]).length === 2 || undefined,
-        5000,
-        'the push',
-      )
+      await c.until(() => shared(name) === 2 || undefined, 5000, 'the push')
       await c.stopWorker(name)
     })
   })
