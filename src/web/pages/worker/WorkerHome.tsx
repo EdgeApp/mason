@@ -36,7 +36,8 @@ export const workerPageTiming = { refreshMs: 10_000 }
 export const GRACE_OVER =
   'Master unreachable for longer than the offline grace; this worker refuses sign-ins until its master answers'
 
-const asHubName = asObject({ name: asString })
+/** The engine's `GET /v1/hub` answer: the hub's status under `hub`, its name among it. */
+const asHubName = asObject({ hub: asObject({ name: asString }) })
 
 /** One read's answer, or why it failed. */
 type Read<T> = { data: T } | { error: ApiError } | undefined
@@ -306,7 +307,7 @@ export function WorkerHome({
             if (live)
               setDevices({
                 data: listed.devices.filter(
-                  (device) => nodeOf(device) === hub.name,
+                  (device) => nodeOf(device) === hub.hub.name,
                 ),
               })
             return true

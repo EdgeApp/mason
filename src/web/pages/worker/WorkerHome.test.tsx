@@ -72,7 +72,10 @@ function open(
     },
     '/api/v2/worker/master': master(),
     '/api/v2/worker/runs': { current: [], recent: [] },
-    '/api/v2/test-devices/hub': { name: 'w1', version: '4.1.0' },
+    '/api/v2/test-devices/hub': {
+      ok: true,
+      hub: { name: 'w1', version: '4.1.0' },
+    },
     '/api/v2/test-devices/devices': {
       devices: [
         device('pixel@w1', {
