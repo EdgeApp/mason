@@ -1072,13 +1072,19 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await d.visible('their latest builds and runs')
       // The web app's sidebar, at /: Projects & apps is current.
       await d.script(
-        `const items = [...document.querySelectorAll('.m-sidebar nav[aria-label="Destinations"] a')].map((a) => a.getAttribute('href') + (a.getAttribute('aria-current') === 'page' ? '*' : '')).join(); if (items !== ${JSON.stringify(['/projects*', '/artifacts', '/apps', '/devices'].join())}) throw new Error('The sidebar is ' + items + ' on ' + location.pathname); if (location.pathname !== '/') throw new Error('Home is ' + location.pathname)`,
+        `const items = [...document.querySelectorAll('.m-sidebar nav[aria-label="Destinations"] a')].map((a) => a.getAttribute('href') + (a.getAttribute('aria-current') === 'page' ? '*' : '')).join(); if (items !== ${JSON.stringify(['/projects*', '/artifacts', '/apps', '/devices', '/test-devices'].join())}) throw new Error('The sidebar is ' + items + ' on ' + location.pathname); if (location.pathname !== '/') throw new Error('Home is ' + location.pathname)`,
       )
       await d.shot('master-home-developer-after.png')
       await d.tap('.m-sidebar a[href="/apps"]')
       await d.visible('Choose an app to browse recent builds')
       await heading(d, 'Install apps')
-      await menu(d, false, ['/projects', '/artifacts', '/apps*', '/devices'])
+      await menu(d, false, [
+        '/projects',
+        '/artifacts',
+        '/apps*',
+        '/devices',
+        '/test-devices',
+      ])
     } finally {
       await d.close()
     }
