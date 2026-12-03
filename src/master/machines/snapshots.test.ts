@@ -2867,9 +2867,14 @@ describe('Snapshot expiry, the reaper and spend', function () {
         holds.push(id)
         box
           .rig!.relay.database.db.prepare(
-            "INSERT INTO address_assignments(name,ip,account,machine,state,claimed_by,via,created_at) VALUES('pair-1.example.com','203.0.113.10','do-test',?,'pending','key:k1','create',1)",
+            "INSERT INTO address_assignments(name,ip,account,machine,state,claimed_by,via,created_at) VALUES(?,?,'do-test',?,'pending','key:k1','create',1)",
           )
-          .run(id)
+          // A pair of its own each time: one open row per pair.
+          .run(
+            `pair-${holds.length}.example.com`,
+            `203.0.113.${10 + holds.length}`,
+            id,
+          )
       },
       attach: async (): Promise<void> => await Promise.resolve(),
       initEnv: (): undefined => undefined,
