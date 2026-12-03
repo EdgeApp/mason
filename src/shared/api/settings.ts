@@ -153,6 +153,8 @@ export interface HostSetting {
 /** The `cluster` area: how long nodes act on their copies without the master. */
 export interface ClusterSetting {
   offlineGraceHours: number
+  /** How long an SSH certificate for a test machine lasts, 24–720 hours; 24 when none is stored. */
+  sshCertHours?: number
 }
 
 /** The `master` area: the master's own public origin. */
@@ -288,6 +290,7 @@ export const asKeyPermissions = asObject<KeyPermissions>({
 
 export const asClusterSetting = asObject<ClusterSetting>({
   offlineGraceHours: asOptional(asNumber, 72),
+  sshCertHours: asOptional(asNumber),
 })
 
 export const asAppleSession = asObject<AppleSession>({
