@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import type { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import ssh2, { type Client as SshClient } from 'ssh2'
 import {
@@ -23,6 +24,7 @@ import { CloudSpend } from '../master/machines/spend.js'
 import { OnwardConnections } from '../master/relay/onward.js'
 import { sshKeyPair } from '../master/relay/onward.js'
 import type { RelayRecords, SessionRecord } from '../master/relay/records.js'
+import { OutboundReaches } from '../master/relay/outbound.js'
 import { SshRelay } from '../master/relay/relay.js'
 import {
   SshCa,
@@ -41,6 +43,10 @@ const { Client, utils } = ssh2
 export class FakeMachines implements MachineProvider {
   name = 'fixture'
   readonly machines = new Map<string, FakeMachine>()
+  /** Each machine's user data, by id. */
+  readonly userData = new Map<string, string>()
+  /** How the master reaches the machines this provider makes. */
+  reach: 'inbound' | 'outbound' = 'inbound'
   readonly destroyed: string[] = []
   platforms = async (): Promise<PlatformCatalog> =>
     await Promise.resolve({
@@ -61,7 +67,7 @@ export class FakeMachines implements MachineProvider {
             addressPair: false,
             snapshot: false,
           },
-          reach: 'inbound' as const,
+          reach: this.reach,
         },
       ],
     })
@@ -70,13 +76,15 @@ export class FakeMachines implements MachineProvider {
     await machine.start()
     machine.bootstrap(spec.userData)
     this.machines.set(spec.name, machine)
+    this.userData.set(spec.name, spec.userData)
     return {
       id: spec.name,
       name: spec.name,
       status: 'active',
       tags: spec.tags,
-      address: '127.0.0.1',
-      port: machine.port,
+      ...(this.reach === 'inbound'
+        ? { address: '127.0.0.1', port: machine.port }
+        : {}),
     }
   }
   get = async (): Promise<undefined> => await Promise.resolve(undefined)
@@ -165,6 +173,7 @@ export class RelayRig {
   readonly provider = new FakeMachines()
   readonly backups = new FakeBackups()
   readonly onward = new OnwardConnections()
+  readonly reaches = new OutboundReaches()
   readonly machines: TestMachines
   readonly ca: SshCa
   readonly records: Recorded
@@ -190,6 +199,12 @@ export class RelayRig {
       onward: this.onward,
       masterId: 'm0',
       retryMs: 20,
+      outbound: (): { origin: string; pin: string } => ({
+        origin: 'https://127.0.0.1:1',
+        pin: 'sha256//rig',
+      }),
+      outboundStream: async (id): Promise<Duplex> =>
+        await Promise.resolve(this.reaches.take(id)),
       log: (line): void => {
         this.logs.push(line)
       },
@@ -207,10 +222,13 @@ export class RelayRig {
       machines: this.machines,
       ca: this.ca,
       records: this.records,
+      away: (machine): string | undefined =>
+        this.reaches.away(this.machines.row(machine)),
       log: (line): void => {
         this.logs.push(line)
       },
     })
+    this.reaches.attach(this.machines)
   }
 
   /** A key of a role, with an optional permission list. */
@@ -329,6 +347,8 @@ export class RelayRig {
     for (const client of this.clients) client.end()
     this.relay.stop()
     await this.machines.stop()
+    this.reaches.removeAllListeners()
+    this.reaches.close()
     for (const machine of this.provider.machines.values()) await machine.close()
   }
 }
