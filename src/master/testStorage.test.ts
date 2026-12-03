@@ -95,7 +95,7 @@ describe('Test storage', function () {
       accounts: () => accounts,
       provider: (id) =>
         accounts.some((entry) => entry.id === id) ? cloud : undefined,
-      budgetRefusal: async () => {
+      budgetRefusal: async (): Promise<string | undefined> => {
         await Promise.resolve()
         if (budgetError != null) throw budgetError
         return budget
