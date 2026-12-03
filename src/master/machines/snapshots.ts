@@ -1373,12 +1373,15 @@ export class TestSnapshots implements SnapshotUse {
     }
   }
 
-  /** Whether a snapshot was stored at any time since `since`: the pools' other spend. */
+  /**
+   * Whether a snapshot was stored, with a size, after `since`: the rows
+   * `spendSource().rows` bills, as its `spends` answers it.
+   */
   storedSince(since: number): boolean {
     return (
       this.db
         .prepare(
-          'SELECT 1 FROM test_snapshots WHERE completed_at IS NOT NULL AND (deleted_at IS NULL OR deleted_at>=?) LIMIT 1',
+          'SELECT 1 FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND (deleted_at IS NULL OR deleted_at>?) LIMIT 1',
         )
         .get(since) != null
     )
