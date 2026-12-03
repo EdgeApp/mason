@@ -56,6 +56,8 @@ export class ProviderError extends Error {
       | 'other',
     /** The provider's own error code, when it gives one. */
     readonly code?: string,
+    /** The HTTP status the provider answered, when it answered one. */
+    readonly status?: number,
   ) {
     super(message)
   }
@@ -117,7 +119,44 @@ export interface CloudProvider {
   deleteSpacesKey?(id: string): Promise<void>
   /** The platforms test machines can be made on, with each region's capabilities. */
   platforms?(): Promise<PlatformCatalog>
+  /** The account's reserved IPs, every page. */
+  reservedIps?(): Promise<ReservedIp[]>
+  /** One reserved IP; undefined when the account has no such IP. */
+  reservedIp?(ip: string): Promise<ReservedIp | undefined>
+  /** Assigns a reserved IP to a droplet and waits until it is done. */
+  assignReservedIp?(ip: string, dropletId: string): Promise<void>
+  /**
+   * Unassigns a reserved IP and waits; an IP on no droplet, or none at all,
+   * is done, and so is one that, once no action holds it, is on another
+   * droplet than `fromDroplet` (when given).
+   */
+  unassignReservedIp?(ip: string, fromDroplet?: string): Promise<void>
+  /** Every A record of a domain, every page. */
+  aRecords?(domain: string): Promise<ARecord[]>
 }
+
+/** A reserved IP: its region, the droplet it is on, and whether an action holds it. */
+export interface ReservedIp {
+  ip: string
+  region: string
+  dropletId?: string
+  /** An action on it is in progress. */
+  locked: boolean
+}
+
+/** An A record of a domain: `name` is the full name, `label` the provider's relative one (`@` for the domain). */
+export interface ARecord {
+  id: string
+  name: string
+  label: string
+  data: string
+}
+
+/**
+ * A reserved IPv4 that is on no droplet, dollars a month: DigitalOcean
+ * bills it by the hour up to this cap. An assigned one costs nothing.
+ */
+export const RESERVED_IP_MONTH = 5
 
 /** A Spaces key's right on a bucket; an empty bucket with fullaccess is every bucket. */
 export interface SpacesGrant {
@@ -150,6 +189,19 @@ interface Droplet {
 
 /** How long the catalog pages are kept: ten minutes. */
 const PAGES_MS = 600_000
+
+/** How often a reserved IP's action is polled, and how long it may take. */
+const RESERVED_IP_POLL_MS = 2000
+const RESERVED_IP_ACTION_MS = 90_000
+/** How long an assign DigitalOcean refuses with 422 is asked again. */
+const RESERVED_IP_SETTLE_MS = 300_000
+
+interface ReservedIpBody {
+  ip: string
+  region?: { slug?: string }
+  droplet?: { id: number } | null
+  locked?: boolean
+}
 
 export class DigitalOcean implements CloudProvider {
   private prices: Map<string, number> | undefined
@@ -191,14 +243,16 @@ export class DigitalOcean implements CloudProvider {
     if (response.ok) return parsed as T
     const message =
       `DigitalOcean ${method} ${route.split('?')[0]}: ${response.status} ${parsed.message ?? ''}`.trim()
-    if (response.status === 401 || response.status === 403)
-      throw new ProviderError(message, 'auth')
-    if (response.status === 404) throw new ProviderError(message, 'missing')
-    if (response.status === 429) throw new ProviderError(message, 'rate')
-    if (response.status === 422 && /limit|quota/i.test(parsed.message ?? ''))
-      throw new ProviderError(message, 'quota')
-    if (response.status >= 500) throw new ProviderError(message, 'unavailable')
-    throw new ProviderError(message, 'other')
+    const status = response.status
+    const refusal = (kind: ProviderError['kind']): ProviderError =>
+      new ProviderError(message, kind, undefined, status)
+    if (status === 401 || status === 403) throw refusal('auth')
+    if (status === 404) throw refusal('missing')
+    if (status === 429) throw refusal('rate')
+    if (status === 422 && /limit|quota/i.test(parsed.message ?? ''))
+      throw refusal('quota')
+    if (status >= 500) throw refusal('unavailable')
+    throw refusal('other')
   }
 
   private machine(droplet: Droplet): ProviderMachine {
@@ -610,5 +664,166 @@ export class DigitalOcean implements CloudProvider {
     }>('GET', '/firewalls?per_page=200')
     for (const firewall of firewalls.filter((entry) => entry.name === name))
       await this.call('DELETE', `/firewalls/${firewall.id}`)
+  }
+  private reservedIpOf(body: ReservedIpBody): ReservedIp {
+    return {
+      ip: body.ip,
+      region: body.region?.slug ?? '',
+      ...(body.droplet == null ? {} : { dropletId: String(body.droplet.id) }),
+      locked: body.locked === true,
+    }
+  }
+
+  async reservedIps(): Promise<ReservedIp[]> {
+    const out: ReservedIp[] = []
+    for (let page = 1; ; page++) {
+      const { reserved_ips, links } = await this.call<{
+        reserved_ips: ReservedIpBody[]
+        links?: { pages?: { next?: string } }
+      }>('GET', `/reserved_ips?per_page=200&page=${page}`)
+      out.push(...reserved_ips.map((ip) => this.reservedIpOf(ip)))
+      if (links?.pages?.next == null) return out
+    }
+  }
+
+  async reservedIp(ip: string): Promise<ReservedIp | undefined> {
+    try {
+      const { reserved_ip } = await this.call<{ reserved_ip: ReservedIpBody }>(
+        'GET',
+        `/reserved_ips/${encodeURIComponent(ip)}`,
+      )
+      return this.reservedIpOf(reserved_ip)
+    } catch (error) {
+      if (error instanceof ProviderError && error.kind === 'missing')
+        return undefined
+      throw error
+    }
+  }
+
+  /**
+   * Runs an action on a reserved IP: waits while another action holds it,
+   * then posts this one and polls it to `completed`, all within 90 s. An
+   * assign DigitalOcean answers 422 (a droplet still settling) is posted
+   * again every 2 s for up to 5 minutes from the first try, and the 90 s
+   * start again from the last refusal. `skip` says, from the IP as it is,
+   * that there is nothing to do.
+   */
+  private async reservedIpAction(
+    ip: string,
+    body: { type: 'assign'; droplet_id: number } | { type: 'unassign' },
+    skip: (current: ReservedIp | undefined) => boolean,
+  ): Promise<void> {
+    let deadline = this.now() + RESERVED_IP_ACTION_MS
+    const settleBy = this.now() + RESERVED_IP_SETTLE_MS
+    const late = (): ProviderError =>
+      new ProviderError(
+        `DigitalOcean ${body.type} of reserved IP ${ip} did not finish in 90 s`,
+        'other',
+      )
+    let action: { id: number; status: string }
+    for (;;) {
+      for (;;) {
+        const current = await this.reservedIp(ip)
+        if (skip(current)) return
+        if (current == null)
+          throw new ProviderError(
+            `DigitalOcean has no reserved IP ${ip}`,
+            'missing',
+          )
+        if (!current.locked) break
+        if (this.now() >= deadline) throw late()
+        await this.wait(RESERVED_IP_POLL_MS)
+      }
+      try {
+        action = (
+          await this.call<{ action: { id: number; status: string } }>(
+            'POST',
+            `/reserved_ips/${encodeURIComponent(ip)}/actions`,
+            body,
+          )
+        ).action
+        break
+      } catch (error) {
+        if (!(error instanceof ProviderError)) throw error
+        if (error.kind === 'missing' && skip(undefined)) return
+        // A droplet just made refuses an assign (422, unprocessable) until
+        // its own create has settled, which can take well over 90 s.
+        if (
+          body.type === 'assign' &&
+          error.kind === 'other' &&
+          error.status === 422 &&
+          this.now() < settleBy
+        ) {
+          await this.wait(RESERVED_IP_POLL_MS)
+          deadline = this.now() + RESERVED_IP_ACTION_MS
+          continue
+        }
+        throw error
+      }
+    }
+    for (;;) {
+      if (action.status === 'completed') return
+      // The reserved-IP actions API answers a failed action as `error`
+      // (an unassign while the droplet is being deleted, say).
+      if (action.status === 'errored' || action.status === 'error')
+        throw new ProviderError(
+          `DigitalOcean ${body.type} of reserved IP ${ip} failed`,
+          'other',
+        )
+      if (this.now() >= deadline) throw late()
+      await this.wait(RESERVED_IP_POLL_MS)
+      action = (
+        await this.call<{ action: { id: number; status: string } }>(
+          'GET',
+          `/reserved_ips/${encodeURIComponent(ip)}/actions/${action.id}`,
+        )
+      ).action
+    }
+  }
+
+  async assignReservedIp(ip: string, dropletId: string): Promise<void> {
+    await this.reservedIpAction(
+      ip,
+      { type: 'assign', droplet_id: Number(dropletId) },
+      (current) =>
+        current != null && !current.locked && current.dropletId === dropletId,
+    )
+  }
+
+  async unassignReservedIp(ip: string, fromDroplet?: string): Promise<void> {
+    // The unassign takes the IP off whichever droplet holds it, so the
+    // droplet is checked on the read after any lock clears: an IP moved
+    // meanwhile to another droplet stays there.
+    await this.reservedIpAction(
+      ip,
+      { type: 'unassign' },
+      (current) =>
+        current == null ||
+        (!current.locked &&
+          (current.dropletId == null ||
+            (fromDroplet != null && current.dropletId !== fromDroplet))),
+    )
+  }
+
+  async aRecords(domain: string): Promise<ARecord[]> {
+    const out: ARecord[] = []
+    for (let page = 1; ; page++) {
+      const { domain_records, links } = await this.call<{
+        domain_records: Array<{ id: number; name: string; data: string }>
+        links?: { pages?: { next?: string } }
+      }>(
+        'GET',
+        `/domains/${encodeURIComponent(domain)}/records?type=A&per_page=200&page=${page}`,
+      )
+      out.push(
+        ...domain_records.map((record) => ({
+          id: String(record.id),
+          name: record.name === '@' ? domain : `${record.name}.${domain}`,
+          label: record.name,
+          data: record.data,
+        })),
+      )
+      if (links?.pages?.next == null) return out
+    }
   }
 }
