@@ -251,13 +251,15 @@ until it has been idle for an hour:
   tagged with its pools and deletes any it has no record of, so a crash cannot
   leak machines or snapshots.
 - **Monthly budget.** Cloud spend is capped at **$200 per calendar month**
-  across all pools (an administrator can change the cap). The master counts
-  machine running time at each size's price plus snapshot storage, since the
-  provider account also pays for other machines. At 80% it warns
-  administrators on the master. At the cap it creates no new machines:
-  running stages finish, idle machines retire, and stages that need a cloud
-  type wait with the reason "monthly cloud budget reached" until the next
-  month or a raised cap.
+  across pools, test machines and test storage (an administrator can change
+  the cap). The master counts pool machine running time at each size's price
+  plus snapshot storage, test machines' hours at theirs, and test Spaces'
+  stored bytes, since the provider account also pays for other machines. At
+  80% it warns administrators on the master. At the cap pools create no new
+  machines: running stages finish, idle machines retire, and stages that need
+  a cloud type wait with the reason "monthly cloud budget reached" until the
+  next month or a raised cap. Test machine and test Space creates are then
+  refused (409), or refused 503 while part of the spend cannot be read.
 - A pool can also run on **NoMac** (Apple silicon Macs with Xcode, by the
   minute): the master starts a NoMac Mac, installs Mason on it for the user,
   runs the worker as a NoMac service, and reaches it through NoMac's SSH
