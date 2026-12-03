@@ -58,6 +58,8 @@ export const BUDGET = '/api/v2/cloud/budget'
 export const DF_CATALOG = '/api/v2/cloud/accounts/df/catalog'
 export const LOG_SHIPPING = '/api/v2/settings/logShipping'
 export const LOGS_STATUS = '/api/v2/logs/opensearch'
+export const TEST_DEVICES = '/api/v2/settings/testDevices'
+export const TEST_SECRETS = '/api/v2/settings/testSecrets'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -449,6 +451,13 @@ export const settingsReplies = (): Record<string, Reply> => ({
     queueMb: 1024,
   },
   [LOGS_STATUS]: logsStatus(),
+  [TEST_DEVICES]: {
+    leaseMaxMinutes: 480,
+    reservationLeadHours: 24,
+    aiChecks: false,
+    installAppHosts: [],
+  },
+  [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
 })
 
 /** A role's session without some of its permissions. */

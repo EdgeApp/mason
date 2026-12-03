@@ -1267,7 +1267,7 @@ func (m *Mesh) reservationLead() time.Duration {
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
-		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, WebAddr: m.self.WebAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
+		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
 		ReservationLeadSec: int(m.reservationLead() / time.Second)}
 	counts := m.deviceCounts(ctx)
 	m.mu.Lock()

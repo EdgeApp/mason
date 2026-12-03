@@ -200,25 +200,6 @@ jobs:
           test "$(node -p "require('@edge.app/mason/package.json').bin.mason")" = bin/mason.js
           node node_modules/@edge.app/mason/bin/mason.js --version
 
-  engine-dashboard:
-    name: Engine hub dashboard
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: engine/web/package-lock.json
-      - name: Dashboard tests with coverage
-        working-directory: engine/web
-        run: npm ci --no-audit --no-fund && npm run coverage
-      # The committed bundle must match its sources.
-      - name: Dashboard bundle is current
-        run: make -C engine web-check
-
   engine-windows:
     name: Engine file locks on Windows
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository

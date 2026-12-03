@@ -1161,28 +1161,6 @@ func (rt *router) listDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// PollPublicDevices returns the public peer listing, including linked peers
-// with an empty pool. It never sends a lease credential or a caller's headers.
-// A peer's answer younger than half of CacheFor is reused, so a dashboard's
-// poll shares a request with the listings around it, and a poll every CacheFor
-// still shows a peer's change by the next one.
-func (m *Mesh) PollPublicDevices(ctx context.Context) (daemon.DevicesResult, map[string]string) {
-	results := m.fanoutWithLease(ctx, "/v1/devices", "scope=local", "", "", m.cfg.CacheFor/2)
-	var out daemon.DevicesResult
-	m.mergePeerDevices(&out, results)
-	// Remember the machine from its hello even with no shared devices
-	// and after a link drops. Older peers identify it in device rows.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	machines := make(map[string]string, len(m.peers))
-	for name, peer := range m.peers {
-		if !peer.stopped {
-			machines[name] = peer.machine
-		}
-	}
-	return out, machines
-}
-
 func (m *Mesh) mergePeerDevices(out *daemon.DevicesResult, results []fanoutResult) {
 	for _, res := range results {
 		var devs daemon.DevicesResult

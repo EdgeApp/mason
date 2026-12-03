@@ -3578,7 +3578,9 @@ kept, and the push caps it). `mac` takes only a name and a description.
 Every route needs `testDevices.manage` (managers and administrators; a key
 with a permission list needs it listed: `This key's permission list does
 not include testDevices.manage`). An unknown or removed fingerprint is 404
-`No node has that fingerprint`. Every change writes an audit row
+`No node has that fingerprint`. `master` in place of a fingerprint names
+the master's own engine, for a caller that does not know the master's
+fingerprint (the Test devices page). Every change writes an audit row
 (`testDevices.config`) and is backed up within the debounce.
 `GET /api/v2/nodes` counts each node's shared devices in `sharedDevices`.
 
@@ -3779,6 +3781,62 @@ lost track of (its link dropped, or the master restarted) refuses a new one
 naming the running build, and the master follows that build to its end,
 then checks again. The certificate and profile are checked again every six
 hours; a new profile is a new build.
+
+### Pages
+
+**Test devices** (`/test-devices`, on the master and the host, for
+`testDevices.read`: everyone signed in) replaces maestro-d 4.0's dashboard.
+Its tabs are a list (`testDevicesTabs` in
+`src/web/pages/testDevices/tabs.ts`) that other code appends to; each names
+the nodes it shows on and the permission it needs, and `?tab=<id>` picks
+one (an unknown or hidden one shows the first).
+
+- **Devices** (master and host): every shared device with its type, its
+  node, its current lease (the holder's name, the label, the time left) and
+  its upcoming reservations, as cards on a narrow screen. It reads
+  `GET /api/v2/test-devices/devices` and `…/leases` and follows `…/events`,
+  reading the table every 5 s while the events stream is down. With
+  `testDevices.lease` a person leases a free device (a duration and a
+  label), releases their own lease and views its screen; with
+  `testDevices.manage` they end another's lease after a confirmation naming
+  the holder. The viewer plays `GET …/devices/<id>/stream` with the lease's
+  `X-Maestro-Lease` through Media Source Extensions, a `blob:` URL the
+  shell's policy allows (`media-src blob:`, the shell only). A worker's
+  devices link to its own page ("Open node", through a
+  [device ticket](#device-tickets)).
+- **Nodes** (master, `testDevices.manage`): the master's own engine and
+  every node, each with its shared count, whether it applied its
+  configuration (`Applied`, `Waiting for <node>`, or the node's error) and
+  WebDriverAgent's status; its editor shows the devices the node found
+  beside the ones it shares, and saves with one
+  `PUT /api/v2/nodes/:fingerprint/devices`.
+
+Settings gains two sections for `testDevices.manage`: **Test devices**
+([engine settings](#engine-settings)) and **Test secrets**
+([test secrets](#test-secrets), shown only as set or not set).
+
+| Method and path                | What it does                                                               |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| `GET /api/v2/principals?sub=…` | Lease holders' names (see [Lease holders](#lease-holders)).                |
+| `GET /api/v2/device-workers`   | The workers "Open node" reaches: `testDevices.read`; the host forwards it. |
+
+`GET /api/v2/device-workers` lists each worker a device ticket opens:
+connected, with a mesh name and a web address it reported, and not the
+master's in-process co-worker. A device whose id ends `@<meshName>` belongs
+to that worker. Through the host it is forwarded to the master under the
+person's session, and answers 503 while the master is away.
+
+```ts
+import type { DeviceWorker } from "@mason/api";
+
+export const workers: DeviceWorker[] = [
+  {
+    meshName: "bravo",
+    fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+    name: "bench-mac",
+  },
+];
+```
 
 ## 19. Test storage
 

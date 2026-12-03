@@ -1,0 +1,16 @@
+/* The Test devices page (src/web/pages/testDevices). */
+.m-testdevices__identity { display: flex; align-items: center; gap: var(--m-space-3); min-width: 0; }
+.m-testdevices__glyph { flex: none; display: inline-grid; place-items: center; width: 2rem; height: 2rem; border-radius: var(--m-radius-md); background: var(--m-fill); color: var(--m-text-secondary); }
+.m-testdevices__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.m-testdevices__text code { font-size: 0.75rem; color: var(--m-text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 14rem; }
+.m-testdevices__lease { display: flex; flex-direction: column; gap: 2px; }
+.m-testdevices__upcoming { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--m-space-2); }
+.m-testdevices__actions { flex-wrap: wrap; }
+.m-testdevices__cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.m-testdevices__card { display: flex; flex-direction: column; gap: var(--m-space-4); padding: var(--m-space-4) var(--m-space-5); border-top: 1px solid var(--m-border-subtle); }
+.m-testdevices__card:first-child { border-top: 0; }
+.m-testdevices__card .m-testdevices__actions { justify-content: flex-start; }
+.m-testdevices__editor { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--m-space-6); align-items: start; }
+.m-testdevices__viewer { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-3); }
+.m-testdevices__viewer video { max-width: 100%; max-height: 70vh; background: #000; border-radius: var(--m-radius-md); }
+.m-testdevices__viewer-error { color: var(--m-danger-solid); margin: 0; }

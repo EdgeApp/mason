@@ -10,5 +10,9 @@ export const masterContentSecurityPolicy = contentSecurityPolicy.replace(
   "script-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'",
 )
-/** The React app's shell: the base policy, plus the password worker. */
-export const shellContentSecurityPolicy = `${contentSecurityPolicy}; worker-src 'self'`
+/**
+ * The React app's shell: the base policy, plus the password worker and the
+ * Test devices viewer's `MediaSource`, which a `<video>` plays as a `blob:`
+ * URL.
+ */
+export const shellContentSecurityPolicy = `${contentSecurityPolicy}; worker-src 'self'; media-src blob:`

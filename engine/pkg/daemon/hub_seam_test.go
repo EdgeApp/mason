@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -128,7 +127,7 @@ func TestHubSeam(t *testing.T) {
 }
 
 // A hub whose Start fails on its lease journal stops Run before the
-// dashboard, the socket or the TCP listener opens.
+// socket or the TCP listener opens.
 func TestServer_RunStopsOnHubStartError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -158,15 +157,10 @@ func TestServer_RunStopsOnHubStartError(t *testing.T) {
 			}
 			addr := ln.Addr().String()
 			_ = ln.Close()
-			opened := false
-			s := New(Config{Name: "hub", HubProcess: true, Hub: NewTestHub(), HTTPAddr: addr, Token: "tok", ReportsDir: t.TempDir(),
-				OpenWeb: func() (WebListener, error) { opened = true; return nil, errors.New("dashboard opened") }}, Deps{})
+			s := New(Config{Name: "hub", HubProcess: true, Hub: NewTestHub(), HTTPAddr: addr, Token: "tok", ReportsDir: t.TempDir()}, Deps{})
 			err = s.Run(context.Background())
 			if err == nil || !strings.Contains(err.Error(), journal) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("run: %v", err)
-			}
-			if opened {
-				t.Fatal("the dashboard opened")
 			}
 			again, err := net.Listen("tcp", addr)
 			if err != nil {

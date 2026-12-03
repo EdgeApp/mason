@@ -103,7 +103,7 @@ test-coverage-check:
 COVER_BASE?=origin/master
 # The server and command tests drive one another through the package boundary.
 # Instrument this group together so those calls count in the package they exercise.
-COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/hubweb/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/... ./pkg/masonengine/... ./pkg/audit/...
+COVER_SHARED_PKGS=./cmd/... ./pkg/daemon/... ./pkg/hubd/... ./pkg/cli/... ./pkg/hub/... ./pkg/fsage/... ./pkg/version/... ./pkg/mason/... ./pkg/masonengine/... ./pkg/audit/...
 COVER_PKGS=$(COVER_SHARED_PKGS) ./pkg/aicheck/... ./pkg/core/... ./pkg/rfb/... ./pkg/driver/computer/... ./pkg/cloudprov/... ./pkg/devicefarm/... ./pkg/execbound/... ./pkg/simulator/... ./pkg/emulator/... ./pkg/executor/... ./pkg/driver/wda/... ./pkg/driver/devicelab_ios/... ./pkg/driver/xcodecache/... ./pkg/driver/browser/... ./pkg/uiautomator2/... ./pkg/maestro/... ./pkg/tracelog/... ./pkg/report/... ./pkg/capture/... ./pkg/driver/mock/... ./pkg/driver/uiautomator2/... ./pkg/driver/devicelab/... ./pkg/device/... ./pkg/netshape/... ./pkg/flow/... ./tools/covchanged/... ./internal/testhome/... ./tools/testisolation/... ./pkg/logger/...
 cover-changed:
 	@rm -rf .cover && mkdir -p .cover/bin
@@ -193,11 +193,3 @@ validate:
 release: clean build-all
 	@echo "Release builds created:"
 	@ls -la $(BINARY_NAME)-*
-
-# Rebuild or verify the self-contained dashboard after installing web/package-lock.json.
-.PHONY: web web-check
-web:
-	node web/scripts/bundle.mjs
-
-web-check:
-	node web/scripts/bundle.mjs --check
