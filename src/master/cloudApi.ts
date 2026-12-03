@@ -124,7 +124,8 @@ export function cloudApi(master: Master): Router {
     json(async (_req, res): Promise<CloudBudget> => {
       allow(actorOf(res), 'settings.read')
       const notice = master.pools.notice()
-      const rows = await master.cloudSpend.month(master.database.now())
+      const now = master.database.now()
+      const rows = await master.cloudSpend.month(now)
       const dollars = (kind?: string): number =>
         Math.round(
           rows
