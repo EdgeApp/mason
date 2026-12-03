@@ -1,4 +1,5 @@
 import {
+  asArray,
   asBoolean,
   asNumber,
   asObject,
@@ -13,6 +14,12 @@ export const LOG_SHIPPING_SETTING_PATH = '/api/v2/settings/logShipping'
 export const OPENSEARCH_STATUS_PATH = '/api/v2/logs/opensearch'
 /** `POST /api/v2/logs/opensearch/check`: tries a connection without saving it. */
 export const OPENSEARCH_CHECK_PATH = '/api/v2/logs/opensearch/check'
+/** `GET /api/v2/logs/opensearch/options?account=<id>`: what DigitalOcean offers. */
+export const OPENSEARCH_OPTIONS_PATH = '/api/v2/logs/opensearch/options'
+/** `POST /api/v2/logs/opensearch/provision`: Create on DigitalOcean. */
+export const OPENSEARCH_PROVISION_PATH = '/api/v2/logs/opensearch/provision'
+/** `DELETE /api/v2/logs/opensearch/provisioned`: Delete cluster. */
+export const OPENSEARCH_PROVISIONED_PATH = '/api/v2/logs/opensearch/provisioned'
 
 /** A Managed OpenSearch cluster Mason created on DigitalOcean. */
 export interface ProvisionedCluster {
@@ -28,6 +35,8 @@ export interface ProvisionedCluster {
   createdAt: number
   /** The master's public IPv4 address the cluster's firewall trusts. */
   trustedAddress?: string
+  /** `https://<host>:<port>`, once it is online. */
+  url?: string
   /** Why it failed, when it did. */
   error?: string
 }
@@ -153,6 +162,7 @@ export const asProvisionedCluster = asObject<ProvisionedCluster>({
   state: asValue('creating', 'online', 'failed'),
   createdAt: asNumber,
   trustedAddress: asOptional(asString),
+  url: asOptional(asString),
   error: asOptional(asString),
 })
 
@@ -201,4 +211,46 @@ export const asOpenSearchCheckResult = asObject<OpenSearchCheckResult>({
   clusterName: asString,
   health: asHealth,
   ism: asBoolean,
+})
+
+/** What DigitalOcean offers a Managed OpenSearch cluster of one node. */
+export interface OpenSearchOptions {
+  account: string
+  regions: string[]
+  /** Major versions 2 and later, oldest first. */
+  versions: string[]
+  /** The one-node layout's size slugs. */
+  sizes: string[]
+}
+
+/** The body of `POST /api/v2/logs/opensearch/provision`. */
+export interface OpenSearchProvision {
+  /** A DigitalOcean account's id in `cloudAccounts`. */
+  account: string
+  region: string
+  size: string
+  /** Default: the newest DigitalOcean lists. */
+  version?: string
+}
+
+/** What `POST /api/v2/logs/opensearch/provision` answers: the cluster being created. */
+export interface ProvisionStatus {
+  provisioned: ProvisionedCluster
+}
+
+/** The body of `DELETE /api/v2/logs/opensearch/provisioned`. */
+export interface OpenSearchDeleteCluster {
+  /** The cluster's name, typed by the administrator. */
+  confirm: string
+}
+
+export const asOpenSearchOptions = asObject<OpenSearchOptions>({
+  account: asString,
+  regions: asArray(asString),
+  versions: asArray(asString),
+  sizes: asArray(asString),
+})
+
+export const asProvisionStatus = asObject<ProvisionStatus>({
+  provisioned: asProvisionedCluster,
 })
