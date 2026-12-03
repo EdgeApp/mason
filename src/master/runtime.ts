@@ -887,9 +887,6 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
-      // Test storage's stored bytes count against the one cloud budget.
-      storageSpend: (start, end): number =>
-        this.testStorage.spendBetween(start, end),
       hasCloudAccount: (): boolean => this.cloudAccounts.all().length > 0,
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
@@ -1072,6 +1069,8 @@ export class Master {
         : { tickMs: options.testStorage.tickMs }),
       log: options.log ?? ((line): void => console.log(line)),
     })
+    // Test storage's stored bytes count against the one cloud budget.
+    this.cloudSpend.register(this.testStorage.spendSource())
     this.updates = new Updates(
       this.registry,
       this.releases,
