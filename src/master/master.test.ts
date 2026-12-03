@@ -966,10 +966,93 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert.equal(MASTER_SCHEMA, 39)
+    assert(MASTER_SCHEMA >= 39)
     // Replaying it, as a database rewound to an older schema does, keeps the tables.
     db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
     new MasterDatabase(db)
+    db.close()
+  })
+
+  it('migration 40 adds address_assignments with one open row per pair and one open claim per machine, and test_storage where 39 did not', () => {
+    const file = path.join(root, 'migration-40.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      DROP TABLE address_assignments;
+      DROP TABLE test_storage;
+      UPDATE meta SET value='39' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    new MasterDatabase(db)
+    assert.deepEqual(
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE tbl_name='address_assignments' ORDER BY name",
+          )
+          .all() as Json[]
+      ).map((row) => row.name),
+      [
+        'address_assignments',
+        'address_assignments_open_machine',
+        'address_assignments_open_pair',
+      ],
+    )
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      '40',
+    )
+    assert.equal(MASTER_SCHEMA, 40)
+    // A Pairs-lane database at 39 had no test_storage: 40 makes it.
+    assert.notEqual(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='index' AND name='test_storage_state'",
+        )
+        .get(),
+      undefined,
+    )
+    const insert = db.prepare(
+      "INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at) VALUES(?,?,'do-a',?,?,?,'key:k1','request',1)",
+    )
+    insert.run('pair-1.example.com', '203.0.113.10', 'tm-a', '1', 'assigned')
+    // A second open row for the pair, or a second claim for the machine, is refused.
+    assert.throws(
+      () =>
+        insert.run('pair-1.example.com', '203.0.113.10', null, '2', 'outside'),
+      /UNIQUE/,
+    )
+    assert.throws(
+      () =>
+        insert.run(
+          'pair-2.example.com',
+          '203.0.113.11',
+          'tm-a',
+          '1',
+          'pending',
+        ),
+      /UNIQUE/,
+    )
+    // Closed rows are many; an outside row has no machine.
+    insert.run('pair-2.example.com', '203.0.113.11', null, '3', 'outside')
+    insert.run('pair-1.example.com', '203.0.113.10', 'tm-a', '1', 'released')
+    insert.run('pair-1.example.com', '203.0.113.10', 'tm-a', '1', 'released')
+    assert.throws(
+      () =>
+        insert.run('pair-3.example.com', '203.0.113.12', 'tm-b', '4', 'held'),
+      /CHECK/,
+    )
+    // Replaying it keeps the table and its rows.
+    db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
+    new MasterDatabase(db)
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) n FROM address_assignments').get() as Json)
+        .n,
+      4,
+    )
     db.close()
   })
 
