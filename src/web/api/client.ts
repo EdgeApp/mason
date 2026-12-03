@@ -1,7 +1,14 @@
 // The web app's only way to its node's JSON API. Every answer goes through
 // the shared contract's cleaner (src/shared/api), so an answer the app does
 // not understand is a ContractError rather than garbage on the page.
-import { asMaybe, asNull, type Cleaner } from 'cleaners'
+import {
+  asMaybe,
+  asNull,
+  asObject,
+  asOptional,
+  asString,
+  type Cleaner,
+} from 'cleaners'
 import type { ArgonParameters } from '../../auth/passwordProtocol.js'
 import {
   asErrorBody,
@@ -22,9 +29,45 @@ export class ApiError extends Error {
     readonly status: number,
     message: string,
     readonly retryAt?: number,
+    /** The device engine's error code (`CAPTURE_UNAVAILABLE`), for an answer it gave. */
+    readonly code?: string,
   ) {
     super(message)
   }
+}
+
+/** The device engine's failure: `{ok: false, error: {code, message, details}}`. */
+const asEngineFailure = asObject({
+  error: asObject({
+    code: asOptional(asString),
+    message: asString,
+    details: asOptional(asObject({ reason: asOptional(asString) })),
+  }),
+})
+
+/** A refusal's error, from Mason's `{error}` body or the device engine's. */
+function refusal(response: Response, value: unknown): ApiError {
+  const reason = asMaybe(asErrorBody)(value)
+  if (reason != null)
+    return new ApiError(response.status, reason.error, reason.retryAt)
+  const engine = asMaybe(asEngineFailure)(value)?.error
+  if (engine != null) {
+    const why = engine.details?.reason
+    return new ApiError(
+      response.status,
+      why == null || engine.message.includes(why)
+        ? engine.message
+        : `${engine.message}: ${why}`,
+      undefined,
+      engine.code,
+    )
+  }
+  return new ApiError(
+    response.status,
+    response.statusText === ''
+      ? `The request failed (${response.status})`
+      : response.statusText,
+  )
 }
 
 /** An answer that does not match the shared contract: the node and the app disagree. */
@@ -54,6 +97,8 @@ export interface RequestOptions {
   /** Whether a non-`GET` sends the session's CSRF proof; sign-in has none yet. */
   csrf?: boolean
   signal?: AbortSignal
+  /** More headers: the device engine's `X-Maestro-Lease`. */
+  headers?: Record<string, string>
 }
 
 /**
@@ -194,6 +239,37 @@ export class ApiClient {
     this.csrf = undefined
   }
 
+  /**
+   * A `GET` whose body the caller reads as it arrives (server-sent events,
+   * a screen stream): the response once it is OK, else its refusal.
+   */
+  async stream(
+    path: string,
+    options: { headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<Response> {
+    let response: Response
+    try {
+      response = await this.fetch(path, {
+        method: 'GET',
+        headers: options.headers ?? {},
+        credentials: 'same-origin',
+        ...(options.signal == null ? {} : { signal: options.signal }),
+      })
+    } catch (error) {
+      if (options.signal?.aborted === true) throw error
+      throw new ApiError(0, 'Mason could not be reached; try again shortly')
+    }
+    if (response.ok) return response
+    const text = await response.text().catch(() => '')
+    let value: unknown
+    try {
+      value = text === '' ? undefined : JSON.parse(text)
+    } catch {
+      value = undefined
+    }
+    throw refusal(response, value)
+  }
+
   async request<T>(
     method: Method,
     path: string,
@@ -214,7 +290,10 @@ export class ApiClient {
     options: RequestOptions,
     retry: boolean,
   ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' }
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...options.headers,
+    }
     const proven = method !== 'GET' && options.csrf !== false
     if (proven) {
       this.csrf ??= (
@@ -258,19 +337,12 @@ export class ApiClient {
               : this.options.signIn(),
           )
       }
-      const reason = asMaybe(asErrorBody)(value)
-      if (proven && response.status === 403 && reason?.error === STALE_PROOF) {
+      const error = refusal(response, value)
+      if (proven && response.status === 403 && error.message === STALE_PROOF) {
         this.csrf = undefined
         if (retry) return await this.send(method, path, cleaner, options, false)
       }
-      throw new ApiError(
-        response.status,
-        reason?.error ??
-          (response.statusText === ''
-            ? `The request failed (${response.status})`
-            : response.statusText),
-        reason?.retryAt,
-      )
+      throw error
     }
     try {
       return cleaner(value)

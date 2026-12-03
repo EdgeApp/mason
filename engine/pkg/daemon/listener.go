@@ -257,7 +257,7 @@ func listenUnixSocket(path string, callerDir bool) (net.Listener, error) {
 
 // readyLine is the startup line: READY socket=… http=… pid=… as before,
 // and with a front socket and no TCP listener READY socket=… front=… pid=….
-func readyLine(sock, httpAddr, front string, pid int, webNote string) string {
+func readyLine(sock, httpAddr, front string, pid int) string {
 	line := "READY socket=" + sock
 	if front == "" || httpAddr != "" {
 		line += " http=" + httpAddr
@@ -265,5 +265,5 @@ func readyLine(sock, httpAddr, front string, pid int, webNote string) string {
 	if front != "" {
 		line += " front=" + front
 	}
-	return fmt.Sprintf("%s pid=%d%s", line, pid, webNote)
+	return fmt.Sprintf("%s pid=%d", line, pid)
 }

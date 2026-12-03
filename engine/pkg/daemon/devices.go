@@ -97,7 +97,7 @@ func (r *Registry) List(platform string) []DeviceInfo {
 }
 
 // ListDiscovered applies the current registry records to a discovery result.
-// The dashboard can reflect a lease or attachment while the next scan runs.
+// A listing can reflect a lease or attachment while the next scan runs.
 func (r *Registry) ListDiscovered(platform string, live []DeviceInfo) []DeviceInfo {
 	created := loadCreated()
 	r.mu.Lock()

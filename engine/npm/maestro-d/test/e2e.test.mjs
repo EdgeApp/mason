@@ -642,7 +642,7 @@ describe('leases', () => {
   before(() => {
     const hubDevices = ['mock-h1', 'mock-h2', 'mock-unlisted'].map(id => ({ id }))
     fs.writeFileSync(path.join(process.env.MAESTRO_D_HOME, 'config.json'), JSON.stringify({ hubDevices }), { mode: 0o600 })
-    const out = execFileSync(hubBin, ['start', '--web-port', '0', '--name', hubName, '--no-mdns', '--listen', '127.0.0.1:0', '--token', token, '--peer-token', 'lease-peer', '--json'], {
+    const out = execFileSync(hubBin, ['start', '--name', hubName, '--no-mdns', '--listen', '127.0.0.1:0', '--token', token, '--peer-token', 'lease-peer', '--json'], {
       env: { ...process.env, MAESTRO_D_MOCK_DEVICES: 'mock-h1,mock-h2' },
     })
     addr = JSON.parse(out.toString()).daemon.httpAddr
@@ -663,7 +663,7 @@ describe('leases', () => {
       const home = path.join(tmp, name)
       fs.mkdirSync(home, { mode: 0o700 })
       fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ hubDevices: devices.map(id => ({ id })) }), { mode: 0o600 })
-      const env = { ...process.env, MAESTRO_D_HOME: home, MAESTRO_D_HUB_WEB_PORT: '0', MAESTRO_D_MOCK_DEVICES: devices.join(',') }
+      const env = { ...process.env, MAESTRO_D_HOME: home, MAESTRO_D_MOCK_DEVICES: devices.join(',') }
       const result = execFileSync(hubBin, ['start', '--name', name, '--no-mdns', '--listen', '127.0.0.1:0',
         '--token', token, '--peer-token', 'socket-peer', ...(peer ? ['--peer', peer] : []), '--json'], { env })
       t.after(() => execFileSync(hubBin, ['stop'], { env }))
@@ -1026,7 +1026,7 @@ test('devices() lists both leased devices after their owner unshares them across
     const config = path.join(home, 'config.json')
     const write = (ids) => fs.writeFileSync(config, JSON.stringify({ hubDevices: ids.map(id => ({ id })) }), { mode: 0o600 })
     write(devices)
-    const result = execFileSync(hubBin, ['start', '--web-port', '0', '--name', name, '--no-mdns', '--listen', '127.0.0.1:0',
+    const result = execFileSync(hubBin, ['start', '--name', name, '--no-mdns', '--listen', '127.0.0.1:0',
       '--token', token, '--peer-token', 'js-listing-peer', ...(peer ? ['--peer', peer] : []), '--json'], { env })
     t.after(() => execFileSync(hubBin, ['stop'], { env }))
     return { address: JSON.parse(result).daemon.httpAddr, write }
@@ -1085,7 +1085,7 @@ test('local config methods use the recorded socket in each long home; TCP config
   async function start(name) {
     const home = path.join(tmp, 'socket-fallback-'.repeat(7), name)
     fs.mkdirSync(home, { recursive: true, mode: 0o700 })
-    const { daemon: info } = JSON.parse(cli(home, 'start', '--web-port', '0', '--name', name, '--no-mdns', '--listen', '127.0.0.1:0',
+    const { daemon: info } = JSON.parse(cli(home, 'start', '--name', name, '--no-mdns', '--listen', '127.0.0.1:0',
       '--token', token, '--peer-token', 'config-peer', '--json'))
     try {
       assert.ok(!info.socketPath.startsWith(home + path.sep), 'expected a fallback socket outside the long home')
@@ -1160,8 +1160,20 @@ test('a local hub shutdown preserves the held device; a refused TCP shutdown lea
   const savedHome = process.env.MAESTRO_D_HOME
   process.env.MAESTRO_D_HOME = home
   const env = { ...process.env, MAESTRO_D_MOCK_DEVICES: 'mock-restart' }
-  const start = (addr = '127.0.0.1:0') => JSON.parse(execFileSync(hubBin, ['start', '--web-port', '0', '--name', 'js-restore', '--listen', addr,
-    '--token', 'js-restore', '--peer-token', 'peers', '--no-mdns', '--json'], { env })).daemon
+  const start = (addr = '127.0.0.1:0') => JSON.parse(execFileSync(hubBin, ['start', '--name', 'js-restore', '--listen', addr,
+    '--token', 'js-restore', '--peer-token', 'peers', '--no-mdns', '--json'], { env, stdio: ['ignore', 'pipe', 'pipe'] })).daemon
+  // The stopped hub's listener can take a moment to leave the port: the
+  // restart on the same address retries its bind until the port is free.
+  const restart = async addr => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return start(addr)
+      } catch (e) {
+        if (attempt >= 50 || !/address already in use|EADDRINUSE/i.test(`${e.stdout ?? ''}${e.stderr ?? ''}`)) throw e
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+    }
+  }
   t.after(() => {
     process.env.MAESTRO_D_HOME = savedHome
     execFileSync(hubBin, ['stop', '--end-leases'], { env })
@@ -1172,7 +1184,7 @@ test('a local hub shutdown preserves the held device; a refused TCP shutdown lea
   const before = { ...device.lease }
   await local.shutdown()
   assert.ok(JSON.parse(fs.readFileSync(path.join(home, 'leases.json'))).leases.some(l => l.id === before.id))
-  start(info.httpAddr)
+  await restart(info.httpAddr)
   assert.equal((await device.tapOn('working again')).ok, true)
   assert.equal(device.lease.id, before.id)
   assert.equal(device.lease.expiresAt, before.expiresAt)

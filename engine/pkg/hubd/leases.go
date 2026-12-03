@@ -987,12 +987,6 @@ func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.Dev
 	return s.visible(devs, daemon.CallerFrom(r.Context()).Remote, r.Header.Get(daemon.HeaderLease))
 }
 
-// PublicDevices projects a discovery result with the same sharing policy as
-// an uncredentialed remote listing, using the latest local leases and records.
-func (s *Server) PublicDevices(discovered []daemon.DeviceInfo) []daemon.DeviceInfo {
-	return s.visible(s.Registry().ListDiscovered("", discovered), true, "")
-}
-
 func (s *Server) visible(devs []daemon.DeviceInfo, remote bool, credential string) []daemon.DeviceInfo {
 	out := make([]daemon.DeviceInfo, 0, len(devs))
 	cfg := s.DeviceConfig()

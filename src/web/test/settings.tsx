@@ -45,6 +45,8 @@ export const NODE_TYPES = '/api/v2/settings/nodeTypes'
 export const CLOUD = '/api/v2/settings/cloud'
 export const STORAGE = '/api/v2/storage'
 export const ACCOUNTS = '/api/v2/cloud/accounts'
+export const TEST_DEVICES = '/api/v2/settings/testDevices'
+export const TEST_SECRETS = '/api/v2/settings/testSecrets'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -308,6 +310,13 @@ export const settingsReplies = (): Record<string, Reply> => ({
   [CLOUD]: { monthlyBudget: 200, pools: [] },
   [STORAGE]: storageFixture(),
   [ACCOUNTS]: accountsFixture(),
+  [TEST_DEVICES]: {
+    leaseMaxMinutes: 480,
+    reservationLeadHours: 24,
+    aiChecks: false,
+    installAppHosts: [],
+  },
+  [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
 })
 
 /** A role's session without some of its permissions. */

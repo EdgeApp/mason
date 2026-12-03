@@ -105,8 +105,15 @@ export function asForwardRequest(value: unknown): ForwardRequest {
   }
 }
 
-/** Run reads a host session may make: a run's logs. Live updates come over the host's live stream. */
-const RUN_READS = [/^\/api\/v2\/runs\/[^/]+\/logs$/]
+/**
+ * Reads a host session may make: a run's logs (live updates come over the
+ * host's live stream), and the workers the Test devices page's "Open node"
+ * links reach, which only the master knows.
+ */
+const RUN_READS = [
+  /^\/api\/v2\/runs\/[^/]+\/logs$/,
+  /^\/api\/v2\/device-workers$/,
+]
 
 /** Whether a host session may make this request: one of the four run actions. */
 export function isRunAction(method: string, target: string): boolean {

@@ -355,8 +355,6 @@ describe('hub mode', () => {
       hubBin,
       [
         'start',
-        '--web-port',
-        '0',
         '--name',
         `hub-${name}`,
         '--listen',

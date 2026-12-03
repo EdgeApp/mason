@@ -232,12 +232,12 @@ func TestE2E_MasonEngineServe(t *testing.T) {
 	if code != 0 || !strings.Contains(help, "serve") || !strings.Contains(help, "version") {
 		t.Fatalf("--help: %d %s", code, help)
 	}
-	for _, gone := range []string{"start", "service", "web-port", "stop"} {
+	for _, gone := range []string{"start", "service", "stop"} {
 		if strings.Contains(help, gone) {
 			t.Errorf("--help names %q:\n%s", gone, help)
 		}
 	}
-	if out, _, code := e.run("serve", "--help"); code != 0 || strings.Contains(out, "web-port") || strings.Contains(out, "--token") || strings.Contains(out, "--listen") {
+	if out, _, code := e.run("serve", "--help"); code != 0 || strings.Contains(out, "--token") || strings.Contains(out, "--listen") {
 		t.Errorf("serve --help: %d %s", code, out)
 	}
 
@@ -290,7 +290,7 @@ func TestE2E_MasonEngineServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var info map[string]any
-	if err := json.Unmarshal(raw, &info); err != nil || info["httpAddr"] != nil || info["webAddr"] != nil || info["frontSocket"] != e.frontSocket() {
+	if err := json.Unmarshal(raw, &info); err != nil || info["httpAddr"] != nil || info["frontSocket"] != e.frontSocket() {
 		t.Fatalf("daemon.json: %s", raw)
 	}
 	if lsof, err := exec.LookPath("lsof"); err == nil {
