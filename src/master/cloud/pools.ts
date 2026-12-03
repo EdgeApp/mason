@@ -345,10 +345,12 @@ export class Pools {
     return `${TAG}-${this.options.masterId}`
   }
 
-  /** The provider of a cloud account, while the account has a key. */
-  private provider(
-    account: string | null | undefined,
-  ): CloudProvider | undefined {
+  /**
+   * The provider of a cloud account, while the account has a key: one
+   * instance per key, which test machines share. DigitalOcean's measures
+   * its page cache with the master's clock.
+   */
+  providerOf(account: string | null | undefined): CloudProvider | undefined {
     if (account == null) return undefined
     const token = this.options.accountKey(account)
     if (token == null) return undefined
@@ -361,7 +363,8 @@ export class Pools {
           ? new NoMac(token, { ...nomac, sshKey: nomac.sshKey })
           : (
               this.options.provider ??
-              ((value: string): CloudProvider => new DigitalOcean(value))
+              ((value: string): CloudProvider =>
+                new DigitalOcean(value, undefined, undefined, () => this.now()))
             )(token)
       this.providers.set(token, provider)
     }
@@ -416,7 +419,7 @@ export class Pools {
   }
 
   /** The provider a pool machine was made with, by its node's fingerprint. */
-  providerOf(fingerprint: string): string | undefined {
+  providerKindOf(fingerprint: string): string | undefined {
     const row = this.db
       .prepare(
         "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
@@ -532,7 +535,7 @@ export class Pools {
       destroyed_at: number | null
     }>) {
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.provider(
+      const provider = this.providerOf(
         row.account ?? this.pool(row.pool)?.account,
       )
       if (provider == null) continue
@@ -601,7 +604,7 @@ export class Pools {
       return { reason: backoff.reason, serving: false }
     const budget = this.budgetReason()
     if (budget != null) return { reason: budget, serving: false }
-    if (this.provider(pool.account) == null)
+    if (this.providerOf(pool.account) == null)
       return {
         reason: `The ${pool.name} pool's cloud account ${pool.account} is gone: add it on the Cloud page`,
         serving: false,
@@ -657,7 +660,7 @@ export class Pools {
       )
       .get(session) as MachineRow | undefined
     const provider =
-      row == null ? undefined : this.provider(this.accountOf(row))
+      row == null ? undefined : this.providerOf(this.accountOf(row))
     if (!(provider instanceof NoMac))
       throw new Error(`No NoMac machine for ${host}`)
     return await provider.tunnel(session, port)
@@ -717,7 +720,7 @@ export class Pools {
     { at: number; catalog: Catalog }
   >()
   async catalog(account: string): Promise<Catalog | undefined> {
-    const provider = this.provider(account)
+    const provider = this.providerOf(account)
     if (provider?.catalog == null) return undefined
     const cached = this.catalogs.get(account)
     if (cached != null && this.now() - cached.at < 600_000)
@@ -775,7 +778,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
   }
 
   private async create(pool: PoolSetting, installer: Installer): Promise<void> {
-    const provider = this.provider(pool.account)
+    const provider = this.providerOf(pool.account)
     if (provider == null) return
     const now = this.now()
     const id = Number(
@@ -979,7 +982,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
    * previous snapshot.
    */
   async retire(row: MachineRow, why: string): Promise<void> {
-    const provider = this.provider(this.accountOf(row))
+    const provider = this.providerOf(this.accountOf(row))
     if (
       provider == null ||
       row.provider_id == null ||
@@ -1093,13 +1096,13 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     if (accounts.length === 0) return
     const overBudget = this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {
-      const provider = this.provider(account)
+      const provider = this.providerOf(account)
       if (provider != null) await this.firewall(account, provider)
     }
     for (const row of this.machines()) {
       if (this.stopped) return
       if (row.state === 'creating') continue
-      const provider = this.provider(this.accountOf(row))
+      const provider = this.providerOf(this.accountOf(row))
       if (provider == null) continue
       if (row.state === 'pairing') {
         await this.pair(row, provider)
@@ -1157,7 +1160,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     let machines = 0
     let snapshots = 0
     for (const account of this.accounts()) {
-      const provider = this.provider(account)
+      const provider = this.providerOf(account)
       if (provider == null) continue
       const rows = this.machines().filter(
         (row) => this.accountOf(row) === account,

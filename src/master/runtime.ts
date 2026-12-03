@@ -72,6 +72,11 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
+import { MachineProviders } from './machines/providers.js'
+import {
+  testMachinesArea,
+  type TestMachinesSetting,
+} from './machines/settings.js'
 import {
   cloudAccountsArea,
   CloudAccounts,
@@ -284,6 +289,8 @@ export class Master {
   /** The workers' key replicas: `worker.sync`, and pushes on change. */
   readonly workerAuth: WorkerAuth
   readonly pools: Pools
+  /** The providers test machines are made in, in order. */
+  readonly machineProviders: MachineProviders
   readonly cloudAccounts: CloudAccounts
   readonly cloudHosts: CloudHosts
   /** Makes DigitalOcean Spaces and their keys, for hosts and for storage. */
@@ -614,6 +621,17 @@ export class Master {
       'testStorage',
       testStorageArea(() => this.cloudAccounts.all()),
     )
+    this.settings.register(
+      'testMachines',
+      testMachinesArea(() => this.cloudAccounts.all()),
+    )
+    this.machineProviders = new MachineProviders({
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      providerOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+    })
     this.storageLocations = new StorageLocations(this.database, this.settings)
     // Every Space new builds go to becomes a storage location that stays.
     this.settings.register('storage', {
@@ -1445,7 +1463,7 @@ export class Master {
     if (node == null) return undefined
     const provider = node.host.startsWith('nomac:')
       ? 'nomac'
-      : (this.pools.providerOf(fingerprint) ??
+      : (this.pools.providerKindOf(fingerprint) ??
         this.cloudHosts.providerOf(fingerprint))
     return providerLabel(node.name, provider)
   }

@@ -157,5 +157,6 @@ func Commands(version string) []*cli.Command {
 		hostCommand(version),
 		backupCommand(version),
 		storageCommand(version),
+		machineCommand(version),
 	}
 }
