@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type {
   TestMachine,
+  TestMachineSpendSnapshots,
   TestMachineState,
   TestSnapshot,
   TestSnapshotMode,
@@ -12,6 +13,7 @@ import {
   isPendingEvent,
   isTransient,
   ProviderError,
+  SNAPSHOT_GB_MONTH,
   type CloudProvider,
   type ProviderSnapshot,
 } from '../cloud/digitalocean.js'
@@ -29,6 +31,7 @@ import {
 import {
   HELD,
   MachineRefusal,
+  masterActor,
   type MachineRequest,
   type MachineRow,
   type ResumeOutcome,
@@ -47,7 +50,15 @@ import {
   MAX_SNAPSHOT_TTL_HOURS,
   type TestMachinesSetting,
 } from './settings.js'
-import type { CloudSpend } from './spend.js'
+import type { ReapSource } from './reaper.js'
+import {
+  hoursWithin,
+  monthEnd,
+  monthStart,
+  type CloudSpend,
+  type SpendRow,
+  type SpendSource,
+} from './spend.js'
 import { parseRange } from './versions.js'
 
 /** One `test_snapshots` row. */
@@ -207,6 +218,9 @@ const POWER_ON = ['power_on', 'power_cycle', 'reboot']
 /** How long a droplet may still report `active` after its power-off completed, polled every 5 s. */
 const OFF_SETTLE_MS = 60_000
 
+/** Failed provider deletes after which each retry names the snapshot in the log. */
+const DELETE_ATTEMPTS_LOGGED = 10
+
 /**
  * Snapshots of test machines, a shared resource of the Mason instance:
  * records, unique names, the sliding expiry, taking and deleting them,
@@ -220,6 +234,8 @@ export class TestSnapshots implements SnapshotUse {
   private readonly tasks = new Set<Promise<void>>()
   /** Provider deletes running, by snapshot id. */
   private readonly deletes = new Map<string, Promise<void>>()
+  /** The orphan pass's previous listing: `<account> <provider id>`. */
+  private previousOrphans = new Set<string>()
 
   constructor(private readonly options: TestSnapshotsOptions) {
     options.machines.useSnapshots(this)
@@ -1157,6 +1173,215 @@ export class TestSnapshots implements SnapshotUse {
         `Snapshot ${id} could not be deleted: ${(error as Error).message}`,
       )
     }
+  }
+
+  /**
+   * The reaper's sources, registered after the machines': `retry` (a
+   * `deleting` snapshot no delete is running for), `ttl` (an `available`
+   * snapshot past its expiry and not in use; each use renews the expiry,
+   * so this ends only snapshots nobody used for their TTL) and `orphan`
+   * (this master's provider snapshots, in the accounts the rows name, with
+   * no `creating`, `available` or `deleting` row, once two listings a tick
+   * apart both show them). Snapshots have no owner, so there is no owner
+   * pass.
+   */
+  reapSources(): Array<ReapSource<never>> {
+    const retry: ReapSource<string> = {
+      kind: 'testSnapshots retry',
+      due: (): string[] =>
+        (
+          this.db
+            .prepare("SELECT id FROM test_snapshots WHERE state='deleting'")
+            .all() as Array<{ id: string }>
+        )
+          .map((row) => row.id)
+          .filter((id) => !this.deletes.has(id)),
+      reap: async (id): Promise<void> => {
+        await this.startDelete(id)
+        const row = this.row(id)!
+        if (
+          row.state === 'deleting' &&
+          row.delete_attempts >= DELETE_ATTEMPTS_LOGGED
+        )
+          this.log(
+            `Snapshot ${id} (${row.provider_name}) is still not deleted after ${row.delete_attempts} attempts; delete it at the provider by hand`,
+          )
+      },
+    }
+    const ttl: ReapSource<string> = {
+      kind: 'testSnapshots ttl',
+      due: (now): string[] =>
+        (
+          this.db
+            .prepare(
+              "SELECT id FROM test_snapshots WHERE state='available' AND expires_at<=?",
+            )
+            .all(now) as Array<{ id: string }>
+        )
+          .map((row) => row.id)
+          .filter((id) => this.user(id) == null),
+      reap: async (id): Promise<void> => {
+        // Checked again and written `deleting` in one transaction, so a use
+        // that renewed the expiry or took the snapshot meanwhile wins.
+        const due = this.options.database.transaction((): boolean => {
+          const row = this.row(id)
+          if (
+            row?.state !== 'available' ||
+            row.expires_at > this.now() ||
+            this.user(id) != null
+          )
+            return false
+          this.db
+            .prepare(
+              "UPDATE test_snapshots SET state='deleting', deleted_via='ttl' WHERE id=?",
+            )
+            .run(id)
+          this.options.database.audit(
+            masterActor('reaper ttl'),
+            'testSnapshot.delete',
+            id,
+          )
+          return true
+        })
+        if (due) await this.startDelete(id)
+      },
+    }
+    const orphan: ReapSource<{
+      account: string
+      cloud: CloudProvider
+      id: string
+      name: string
+    }> = {
+      kind: 'testSnapshots orphan',
+      due: async () => {
+        const accounts = (
+          this.db
+            .prepare(
+              'SELECT DISTINCT account FROM test_snapshots WHERE account IS NOT NULL ORDER BY account',
+            )
+            .all() as Array<{ account: string }>
+        ).map((row) => row.account)
+        const prefix = `mason-tm-${this.options.masterId}-`
+        const found = new Map<
+          string,
+          { account: string; cloud: CloudProvider; id: string; name: string }
+        >()
+        for (const account of accounts) {
+          const cloud = this.options.cloudOf(account)
+          if (cloud == null) continue
+          for (const snapshot of await cloud.snapshots()) {
+            if (!snapshot.name.startsWith(prefix)) continue
+            // A creating row, even one a restart left open, keeps its name.
+            const kept = this.db
+              .prepare(
+                "SELECT 1 FROM test_snapshots WHERE provider_name=? AND state IN ('creating','available','deleting')",
+              )
+              .get(snapshot.name)
+            if (kept != null) continue
+            found.set(`${account} ${snapshot.id}`, {
+              account,
+              cloud,
+              id: snapshot.id,
+              name: snapshot.name,
+            })
+          }
+        }
+        const due = [...found.entries()]
+          .filter(([key]) => this.previousOrphans.has(key))
+          .map(([, item]) => item)
+        this.previousOrphans = new Set(found.keys())
+        return due
+      },
+      reap: async (item): Promise<void> => {
+        await item.cloud.deleteSnapshot(item.id)
+        this.options.database.audit(
+          masterActor('reaper orphan'),
+          'testSnapshot.delete',
+          item.name,
+        )
+        this.log(
+          `Deleted orphan snapshot ${item.name} (digitalocean ${item.account} ${item.id})`,
+        )
+      },
+    }
+    return [retry, ttl, orphan] as unknown as Array<ReapSource<never>>
+  }
+
+  /**
+   * Snapshot storage, billed to the Mason instance as a whole: one row per
+   * snapshot alive in the span, from `completed_at` (when it has a size)
+   * to `deleted_at`, at its size × `SNAPSHOT_GB_MONTH` × its share of the
+   * month's hours. No row has a key or a project.
+   */
+  spendSource(): SpendSource {
+    return {
+      kind: 'testSnapshots',
+      // So the pools' pass reads the budget with no pool while snapshots
+      // are stored this month (landed P10 asks each source, not a hook).
+      spends: (start): boolean => this.storedSince(start),
+      rows: (start, end): Promise<SpendRow[]> => {
+        const monthHours = (monthEnd(start) - monthStart(start)) / 3_600_000
+        return Promise.resolve(
+          (
+            this.db
+              .prepare(
+                'SELECT id,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+              )
+              .all(end, start) as Array<{
+              id: string
+              size_gb: number
+              completed_at: number
+              deleted_at: number | null
+            }>
+          ).map((row) => {
+            const hours = hoursWithin(
+              row.completed_at,
+              row.deleted_at ?? end,
+              start,
+              end,
+            )
+            return {
+              kind: 'testSnapshots',
+              owner: 'instance',
+              hours,
+              dollars: (row.size_gb * SNAPSHOT_GB_MONTH * hours) / monthHours,
+              item: row.id,
+            }
+          }),
+        )
+      },
+    }
+  }
+
+  /**
+   * The spend answer's instance-wide line for a month (`YYYY-MM`, UTC, up
+   * to now): the snapshots alive in it and their storage, the same for
+   * every caller.
+   */
+  async spendLine(month: string): Promise<TestMachineSpendSnapshots> {
+    const match = /^(\d{4})-(\d{2})$/.exec(month)
+    if (match == null) throw new Error('month is YYYY-MM')
+    const start = Date.UTC(Number(match[1]), Number(match[2]) - 1)
+    const end = Math.min(monthEnd(start), Math.max(this.now(), start))
+    const rows = (await this.spendSource().rows(start, end)).filter(
+      (row) => (row.hours ?? 0) > 0,
+    )
+    return {
+      count: rows.length,
+      dollars:
+        Math.round(rows.reduce((sum, row) => sum + row.dollars, 0) * 1e6) / 1e6,
+    }
+  }
+
+  /** Whether a snapshot was stored at any time since `since`: the pools' other spend. */
+  storedSince(since: number): boolean {
+    return (
+      this.db
+        .prepare(
+          'SELECT 1 FROM test_snapshots WHERE completed_at IS NOT NULL AND (deleted_at IS NULL OR deleted_at>=?) LIMIT 1',
+        )
+        .get(since) != null
+    )
   }
 
   /**

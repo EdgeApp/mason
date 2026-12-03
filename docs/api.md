@@ -3510,7 +3510,10 @@ show them.
 machine's hours alive in the month times its hourly price, summed by the
 key (owner) or project (`none` until a run names one). A
 `testMachines.manage` holder sees every machine; anyone else only their
-own. Nothing is refused on these totals.
+own. Nothing is refused on these totals. Beside the rows and their
+`total`, `snapshots` is one instance-wide line: the snapshots of test
+machines stored in the month and their storage (see [section
+20](#20-snapshots-of-test-machines)), the same in every answer.
 
 ```ts
 import type { TestMachineSpend } from "@mason/api";
@@ -3520,13 +3523,15 @@ export const spend: TestMachineSpend = {
   by: "key",
   rows: [{ key: "key:3f2a9c1d", machines: 3, hours: 5.5, dollars: 0.196 }],
   total: 0.196,
+  snapshots: { count: 2, dollars: 0.0123 },
 };
 ```
 
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
-across pools, test machines and test storage), `testMachines` (their
-share), and `addressPairs` (the address pool's dollars, outside `spent` and
-the budget; §21). The Nodes page's Cloud pools card reads `This month:
+across pools, test machines and their snapshots, and test storage),
+`testMachines` (the test machines' share, their snapshots' storage
+included), and `addressPairs` (the address pool's dollars, outside `spent`
+and the budget; §21). The Nodes page's Cloud pools card reads `This month:
 $<spent> of $<monthly>, test machines $<x>.` The budget warnings (80% and
 spent) show in the master's notices whether or not it has a pool.
 
@@ -3590,7 +3595,9 @@ ready
 `mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
 for `destroyed`) and `mason machine spend [--by key|project] [--month
-YYYY-MM] [--json]` read and end machines as the routes above do.
+YYYY-MM] [--json]` read and end machines as the routes above do. `spend`
+prints its rows and `Total $<dollars> for <month>`, then the instance-wide
+`snapshots  <count> $<dollars>` line.
 
 ### SSH certificates
 
@@ -4309,7 +4316,8 @@ export const snapshot: TestSnapshot = {
 ```
 
 `state` is `creating`, `available`, `failed` (with `reason`), `deleting` or
-`deleted` (with `deletedVia`, `request`). `regions`, `sizeGb` and
+`deleted` (with `deletedVia`: `request` for a `DELETE`, `ttl` for the
+reaper). `regions`, `sizeGb` and
 `minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
 machine state before the hold; `ttlHours` is the TTL in force.
 
@@ -4458,6 +4466,44 @@ export const request: TestMachineRequest = {
 - **Audit.** `testMachine.create` with the machine as target, and
   `testSnapshot.use` with the snapshot as target, each with the caller's
   label as `via`.
+
+### Expiry, the reaper and spend
+
+A snapshot's TTL is its `ttlHours`, else `testMachines.snapshotTtlHours`
+(168 by default), at most 720 hours. Taking it, a restore from it and a
+machine made from it each set its `expiresAt` to now plus that TTL, so the
+TTL measures the time since the snapshot was last used: a shared snapshot
+in use stays, one nobody uses expires. Reading and listing do not renew it.
+
+The master's reaper (every 30 s) deletes:
+
+- **expired snapshots**: an `available` snapshot past its `expiresAt`, and
+  not in use (a restore running from it, or a machine being made from it),
+  becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
+  is `testSnapshot.delete` with `via` `reaper ttl`. A `failed` snapshot
+  holds no disk and is left as it is.
+- **failed deletes**: a `deleting` snapshot whose provider delete failed is
+  tried again each tick; after 10 failed attempts the master's log names it
+  on each tick.
+- **orphans**: DigitalOcean snapshots named `mason-tm-<master>-…`, in the
+  accounts snapshots were taken in, that no `creating`, `available` or
+  `deleting` snapshot names, once two listings a tick apart both show them
+  (audit `testSnapshot.delete`, the provider's name as target, `via`
+  `reaper orphan`). A snapshot still being taken, also one a restart left
+  open, is never an orphan. The pools' snapshots (`mason-pool-…`) are not
+  touched.
+
+Snapshots have no owner: revoking the key that took one, or disabling its
+account, deletes nothing.
+
+Snapshot storage is billed to the Mason instance as a whole: each
+snapshot costs its `sizeGb` × $0.06 a month, from when it became
+`available` until it is `deleted`, counted in `cloud.monthlyBudget` with
+the pools and test machines. A snapshot is refused once that budget is
+spent; a restore costs nothing and is not. `GET
+/api/v2/test-machines/spend` answers the month's snapshots as one
+`snapshots: {count, dollars}` line beside the per-key or per-project rows,
+and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
 
 ### mason machine snapshot and mason snapshot
 
