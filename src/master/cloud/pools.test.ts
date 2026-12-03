@@ -1129,19 +1129,13 @@ export async function work(ctx: Stage) {
     } finally {
       db.prepare("DELETE FROM test_storage WHERE name='spend-check'").run()
     }
-    // A spent budget, once a pass has seen it, refuses a create and writes no row.
+    // A spent budget, read when the create asks, refuses it and writes no row.
     const cloudSetting = master.settings.value('cloud') as Json
     await master.settings.set(admin, 'cloud', {
       ...cloudSetting,
       monthlyBudget: 0,
     })
     try {
-      offset += 1000
-      await wait(
-        () => master.pools.budgetRefusal() != null,
-        10_000,
-        'the pass to see the budget',
-      )
       await assert.rejects(
         master.testStorage.create(
           { role: 'admin', accountId: 1, label: 'account:1' },
@@ -1201,9 +1195,9 @@ export async function work(ctx: Stage) {
       )
       offset += 1000
       await wait(
-        () => master.pools.budgetRefusal() === refused,
+        () => master.pools.notice() === refused,
         10_000,
-        'the pass to see test storage’s spend',
+        'the pools’ pass to see test storage’s spend',
       )
       await assert.rejects(
         master.testMachines.create(owner, {
@@ -1219,7 +1213,7 @@ export async function work(ctx: Stage) {
       db.prepare("DELETE FROM test_storage WHERE name='one-budget'").run()
       offset += 1000
       await wait(
-        () => master.pools.budgetRefusal() == null,
+        () => master.pools.notice() !== refused,
         10_000,
         'the pass to see the Space gone',
       )
@@ -1237,9 +1231,9 @@ export async function work(ctx: Stage) {
       )
       offset += 1000
       await wait(
-        () => master.pools.budgetRefusal() === refused,
+        () => master.pools.notice() === refused,
         10_000,
-        'the pass to see the test machine’s spend',
+        'the pools’ pass to see the test machine’s spend',
       )
       await assert.rejects(
         master.testStorage.create(owner, {
