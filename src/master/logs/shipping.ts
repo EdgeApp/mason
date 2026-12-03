@@ -217,6 +217,49 @@ async function verifyConnection(
   }
 }
 
+/** The fields that name the connection `validate` tries. */
+const CONNECTION_FIELDS = [
+  'store',
+  'url',
+  'username',
+  'password',
+  'caCertificate',
+  'indexPrefix',
+]
+
+/** What a validated value was built from: the stored value then, and the fields given. */
+export interface ShippingBase {
+  previous: SettingValue | undefined
+  given: string[]
+}
+
+/**
+ * Rebases a validated value onto the value stored when it is written (the
+ * area's `check`): a field it left out that changed meanwhile takes the new
+ * value; a field it set that changed meanwhile, or any connection field
+ * once it set one (its connection was tried against the old one), refuses
+ * the write.
+ */
+export function rebaseShipping(
+  value: SettingValue,
+  base: ShippingBase,
+  current: SettingValue | undefined,
+): void {
+  const before = storedShipping(base.previous) as unknown as SettingValue
+  const now = storedShipping(current) as unknown as SettingValue
+  const given = new Set(base.given)
+  const connection = CONNECTION_FIELDS.some((field) => given.has(field))
+  for (const field of FIELDS) {
+    if (JSON.stringify(before[field]) === JSON.stringify(now[field])) continue
+    if (given.has(field) || (connection && CONNECTION_FIELDS.includes(field)))
+      throw new Error(
+        'The log shipping settings changed while this change was checked: reload them and try again',
+      )
+    if (now[field] === undefined) delete value[field]
+    else value[field] = now[field]
+  }
+}
+
 export interface ValidateOptions {
   testEndpoints: boolean
   client?: OpenSearchClientOptions
@@ -559,6 +602,8 @@ export class LogShipping {
   private stopped = false
   /** The actor behind each validated value, for the audit of what it starts. */
   private readonly actors = new WeakMap<object, Actor>()
+  /** What each validated value was built from, for the area's check. */
+  private readonly bases = new WeakMap<object, ShippingBase>()
   private readonly timers: ShippingTimers
   private readonly now: () => number
   private readonly log: (line: string) => void
@@ -601,7 +646,17 @@ export class LogShipping {
             : { client: this.options.client }),
         })
         this.actors.set(value, context.actor)
+        this.bases.set(value, {
+          previous,
+          given: Object.keys(input as object),
+        })
         return value
+      },
+      // validate awaits the cluster: what was stored meanwhile (the
+      // Provisioner's saves, another administrator's) is not overwritten.
+      check: (value, current): void => {
+        const base = this.bases.get(value)
+        if (base != null) rebaseShipping(value, base, current)
       },
       changed: (value): void => {
         void this.apply(value, this.actors.get(value) ?? localOperator)

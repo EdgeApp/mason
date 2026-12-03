@@ -1417,6 +1417,36 @@ describe('The logShipping settings area', function () {
     assert.equal(settings.value('logShipping')!.password, fake.password)
   })
 
+  it('a write whose check was awaited keeps what was saved meanwhile, or refuses when it set the same field or another connection field changed', async () => {
+    await shipping.saveProvisioned(admin, provisioned)
+    fake.delayMs = 200
+    try {
+      // Delete cluster and a retention change land during the connection's check.
+      const connecting = settings.set(admin, 'logShipping', connect())
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await shipping.saveProvisioned(admin, null)
+      await settings.set(admin, 'logShipping', { retentionDays: 50 })
+      await connecting
+      const stored = settings.value('logShipping')!
+      assert.equal(stored.provisioned, undefined, 'not restored')
+      assert.equal(stored.retentionDays, 50)
+      assert.equal(stored.store, 'opensearch')
+      // Another connection field saved meanwhile refuses the write.
+      await settings.set(admin, 'logShipping', { store: 'local' })
+      const again = settings.set(
+        admin,
+        'logShipping',
+        connect({ password: fake.password }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await settings.set(admin, 'logShipping', { indexPrefix: 'other' })
+      await assert.rejects(again, /changed while this change was checked/)
+      assert.equal(settings.value('logShipping')!.store, 'local')
+    } finally {
+      fake.delayMs = 0
+    }
+  })
+
   it('the check: version, health and ISM, or the reason', async () => {
     const result = await checkConnection({
       url: fake.url,
