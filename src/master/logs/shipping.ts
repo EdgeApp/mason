@@ -134,7 +134,8 @@ const asCaCertificate = (value: unknown): string => {
   } catch {
     throw new Error('caCertificate is not a PEM certificate')
   }
-  return value
+  // Trimmed, so the same certificate compares equal however it was sent.
+  return value.trim()
 }
 
 const asEndpoint = (value: unknown, name: string): string => {

@@ -1231,7 +1231,7 @@ describe('The logShipping settings area', function () {
     assert.equal(settings.value('logShipping')!.store, 'local')
   })
 
-  it('makes no cluster call for the local store or a change of retentionDays, tailMb or queueMb alone', async () => {
+  it('makes no cluster call for the local store or a change of retentionDays, tailMb or queueMb alone, or for the same CA sent without its last newline', async () => {
     fake.requests.length = 0
     await settings.set(admin, 'logShipping', {
       store: 'local',
@@ -1240,13 +1240,24 @@ describe('The logShipping settings area', function () {
       password: 'p',
     })
     assert.equal(fake.requests.length, 0)
-    await settings.set(admin, 'logShipping', connect())
+    // DigitalOcean's CA ends with a newline; the card sends it trimmed.
+    await settings.set(
+      admin,
+      'logShipping',
+      connect({ caCertificate: `${fake.ca.trim()}\n` }),
+    )
+    assert.equal(settings.value('logShipping')!.caCertificate, fake.ca.trim())
     const calls = fake.requests.length
     assert(calls > 0)
     await settings.set(admin, 'logShipping', {
       retentionDays: 45,
       tailMb: 8,
       queueMb: 2048,
+    })
+    await settings.set(admin, 'logShipping', {
+      ...connect({ password: { keep: true } }),
+      caCertificate: fake.ca.trim(),
+      retentionDays: 60,
     })
     assert.equal(fake.requests.length, calls)
   })
