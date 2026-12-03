@@ -165,6 +165,9 @@ class FakeApi {
             sizes: [
               {
                 slug: 's-1vcpu-1gb',
+                vcpus: 1,
+                memory: 1024,
+                disk: 25,
                 price_hourly: 0.00893,
                 price_monthly: 6,
                 description: 'Basic',
@@ -467,6 +470,69 @@ describe('DigitalOcean provider', () => {
           request.path === '/v2/images?type=distribution&per_page=200&page=1',
       ),
     )
+  })
+
+  it('keeps the catalog pages ten minutes, shared by catalog() and platforms(), and asks again after a failure', async () => {
+    let clock = 1_000_000
+    const shared = new DigitalOcean(
+      'dop_v1_token',
+      api.base,
+      async () => undefined,
+      () => clock,
+    )
+    const asked = (): number =>
+      api.requests.filter(
+        (request) => request.path === '/v2/regions?per_page=200&page=1',
+      ).length
+    const first = asked()
+    const [catalog, platforms] = await Promise.all([
+      shared.catalog(),
+      shared.platforms(),
+    ])
+    assert.equal(asked() - first, 1)
+    assert.deepEqual(catalog.images, [
+      { slug: 'ubuntu-24-04-x64', name: 'Ubuntu 24.04 (LTS) x64' },
+    ])
+    assert.deepEqual(platforms, {
+      offers: [
+        {
+          os: 'ubuntu',
+          version: '24.04',
+          arch: 'x64',
+          lts: true,
+          image: 'ubuntu-24-04-x64',
+          region: 'sfo3',
+          sizes: [
+            {
+              slug: 's-1vcpu-1gb',
+              cores: 1,
+              memoryGb: 1,
+              diskGb: 25,
+              priceHourly: 0.00893,
+            },
+          ],
+          capabilities: { publicIp: true, addressPair: true, snapshot: true },
+          reach: 'inbound',
+        },
+      ],
+      skipped: 1,
+    })
+    clock += 599_999
+    await shared.platforms()
+    assert.equal(asked() - first, 1)
+    clock += 2
+    await shared.catalog()
+    assert.equal(asked() - first, 2)
+    // A failure is not kept: the next call asks again.
+    clock += 600_000
+    api.fail = { status: 503, message: 'down' }
+    await assert.rejects(
+      shared.platforms(),
+      (error: unknown) =>
+        error instanceof ProviderError && error.kind === 'unavailable',
+    )
+    await shared.platforms()
+    assert.equal(asked() - first, 4)
   })
 
   it('U5.1 lists domains and makes, changes and deletes A records; deletes a firewall by name', async () => {

@@ -15,8 +15,12 @@ import { startNode } from '../../node/serve.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import { quietMac } from '../../test/fakeMac.js'
-import { ProviderError } from './digitalocean.js'
-import { refusalBackoff } from './pools.js'
+import {
+  DigitalOcean,
+  ProviderError,
+  type CloudProvider,
+} from './digitalocean.js'
+import { Pools, refusalBackoff, type PoolsOptions } from './pools.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
@@ -1296,5 +1300,53 @@ export async function work(ctx: Stage) {
       await c.close()
       await cloud.close()
     }
+  })
+})
+
+describe('Pools.providerOf', () => {
+  const options = (extra: Partial<PoolsOptions> = {}): PoolsOptions =>
+    ({
+      master: { now: () => 4242 },
+      registry: {},
+      setting: () => undefined,
+      accountKey: (account: string) =>
+        account === 'none' ? undefined : `token-${account}`,
+      busy: () => false,
+      masterId: 'abc',
+      ...extra,
+    }) as unknown as PoolsOptions
+
+  it('builds DigitalOcean with the master’s clock, one instance per key', () => {
+    const pools = new Pools(options())
+    const provider = pools.providerOf('a')
+    assert(provider instanceof DigitalOcean)
+    assert.equal((provider as unknown as { now: () => number }).now(), 4242)
+    assert.equal(pools.providerOf('a'), provider)
+    assert.notEqual(pools.providerOf('b'), provider)
+    assert.equal(pools.providerOf('none'), undefined)
+    assert.equal(pools.providerOf(null), undefined)
+  })
+
+  it('answers the instance the pools themselves use', async () => {
+    let made = 0
+    let catalogs = 0
+    const fake = {
+      catalog: async () => {
+        catalogs++
+        return { regions: [], sizes: [], images: [] }
+      },
+    } as unknown as CloudProvider
+    const pools = new Pools(
+      options({
+        provider: () => {
+          made++
+          return fake
+        },
+      }),
+    )
+    assert.equal(pools.providerOf('a'), fake)
+    await pools.catalog('a')
+    assert.equal(made, 1)
+    assert.equal(catalogs, 1)
   })
 })
