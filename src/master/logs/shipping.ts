@@ -1221,8 +1221,11 @@ export class LogShipping {
         }
         if (this.cluster.version == null) {
           const info = await target.client.info()
-          this.cluster.version = info.version
-          this.cluster.ism = await target.client.ismAvailable()
+          const ism = await target.client.ismAvailable()
+          // Another target may have been installed meanwhile, with its own.
+          if (probed() !== target) return
+          if (this.target === target && this.cluster.version == null)
+            this.cluster = { ...this.cluster, version: info.version, ism }
         }
       }
       this.outcome('probe', true)

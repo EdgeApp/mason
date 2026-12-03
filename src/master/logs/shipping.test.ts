@@ -26,6 +26,7 @@ import { MasterDatabase } from '../database.js'
 import { localOperator, type Actor } from '../roles.js'
 import { Settings, type SettingValue } from '../settings.js'
 import { detachedLogHost, type LogFlags } from './host.js'
+import { OpenSearchClient, type OpenSearchInfo } from './openSearch/client.js'
 import { OpenSearchLogStore } from './openSearch/openSearchStore.js'
 import {
   checkConnection,
@@ -890,6 +891,61 @@ describe('LogShipping', function () {
     await host.current().write([systemRow('w1:masond:1:3')])
     assert.equal(fake.docs('c-system-*').length, 1)
     assert.equal(fake.docs('b-system-*').length, 0)
+  })
+
+  it('a probe that ends after another cluster was connected leaves that cluster’s version and ISM alone', async () => {
+    const other = new FakeOpenSearch({ version: '2.19.8', ism: false })
+    await other.start()
+    const info = Object.getOwnPropertyDescriptor(
+      OpenSearchClient.prototype,
+      'info',
+    )!
+    try {
+      value = connection()
+      await shipping.start()
+      await shipping.idle()
+      // After a restart the first probe reads the version again; the first
+      // cluster's answer waits until the second one is connected.
+      await shipping.stop()
+      let waiting = false
+      let answered = false
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      OpenSearchClient.prototype.info = async function (
+        this: OpenSearchClient,
+      ): Promise<OpenSearchInfo> {
+        const answer = await (info.value as OpenSearchClient['info']).call(this)
+        if (answer.version === fake.version) {
+          waiting = true
+          await held
+          answered = true
+        }
+        return answer
+      }
+      shipping = make()
+      await shipping.start()
+      await until(() => waiting, 'the probe reads the version')
+      value = connection({
+        url: other.url,
+        username: other.username,
+        password: other.password,
+        caCertificate: other.ca,
+      })
+      await shipping.apply(value, admin)
+      await shipping.idle()
+      assert.equal(shipping.status().connection?.version, '2.19.8')
+      release()
+      await until(() => answered, 'the probe has its answer')
+      await new Promise((resolve) => setImmediate(resolve))
+      await shipping.probeOnce()
+      assert.equal(shipping.status().connection?.version, '2.19.8')
+      assert.equal(shipping.status().connection?.ism, false)
+    } finally {
+      Object.defineProperty(OpenSearchClient.prototype, 'info', info)
+      await other.close()
+    }
   })
 
   it('a switch cancelled during its copy resumes the drain on the store in use', async () => {
