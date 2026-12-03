@@ -901,6 +901,7 @@ describe('Snapshots of test machines', function () {
     // The budget: after the provider refusal, before busy.
     r.spend.register({
       kind: 'pools',
+      spends: (): boolean => true,
       rows: async (): Promise<SpendRow[]> =>
         await Promise.resolve([
           { kind: 'pools', owner: 'pools', dollars: 200 },
@@ -937,6 +938,7 @@ describe('Snapshots of test machines', function () {
     let gate = new Promise<void>((resolve) => (release = resolve))
     r.spend.register({
       kind: 'gate',
+      spends: (): boolean => true,
       rows: async (): Promise<SpendRow[]> => {
         waiting++
         await gate
