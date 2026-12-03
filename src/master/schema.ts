@@ -886,7 +886,8 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // never deleted. At most one open row per pair, and at most one open claim
   // per machine.
   // It also makes 38's test_storage: a database a Pairs-lane build took to
-  // 39 has address_assignments there and no test_storage.
+  // 39 has address_assignments there and no test_storage, and one a
+  // Snapshots-lane build took to 39 has neither.
   (db): void => {
     createTestStorage(db)
     createAddressAssignments(db)
@@ -920,17 +921,11 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // widen a CHECK, so `test_machines` is rebuilt with its rows (and
   // `test_machine_output` with it, to move its reference). Snapshots and
   // restores keep the provider's action id, so a restarted master resumes
-  // the action. Rows are never deleted, so ids are never reused. It also
-  // makes 38's test_storage and 40's address_assignments: a database a
-  // Snapshots-lane build took to 39 has neither (40 makes them too).
-  (db): void => {
-    createTestStorage(db)
-    createAddressAssignments(db)
-    migrateTestSnapshots(db)
-  },
+  // the action. Rows are never deleted, so ids are never reused.
+  (db): void => migrateTestSnapshots(db),
 ]
 
-/** Migration 40's address pair assignments and their indexes, which 42 replays. */
+/** Migration 40's address pair assignments and their indexes. */
 function createAddressAssignments(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS address_assignments (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL,
@@ -947,7 +942,7 @@ function createAddressAssignments(db: DatabaseSync): void {
       ON address_assignments(machine) WHERE state IN ('pending','assigned');`)
 }
 
-/** Migration 38's test Spaces table and index, which 39, 40 and 42 replay. */
+/** Migration 38's test Spaces table and index, which 39 and 40 replay. */
 function createTestStorage(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS test_storage (
@@ -974,7 +969,7 @@ function createTestStorage(db: DatabaseSync): void {
 }
 
 /**
- * Migration 39, in the migration's transaction with foreign keys on.
+ * Migration 42, in the migration's transaction with foreign keys on.
  * Replaying it on a database that already has `from_snapshot` rebuilds
  * nothing.
  */
@@ -982,7 +977,7 @@ function migrateTestSnapshots(db: DatabaseSync): void {
   const columns = db.prepare('PRAGMA table_info(test_machines)').all()
   if (!columns.some((column) => column.name === 'from_snapshot'))
     db.exec(`
-    ALTER TABLE test_machines RENAME TO test_machines_38;
+    ALTER TABLE test_machines RENAME TO test_machines_old;
     CREATE TABLE test_machines (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
       purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
@@ -999,16 +994,16 @@ function migrateTestSnapshots(db: DatabaseSync): void {
       destroyed_at INTEGER, from_snapshot TEXT
     ) STRICT;
     INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at)
-      SELECT id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at FROM test_machines_38;
-    CREATE TABLE test_machine_output_39 (
+      SELECT id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at FROM test_machines_old;
+    CREATE TABLE test_machine_output_new (
       machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
       at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
     ) STRICT;
-    INSERT INTO test_machine_output_39(machine,seq,at,data)
+    INSERT INTO test_machine_output_new(machine,seq,at,data)
       SELECT machine,seq,at,data FROM test_machine_output;
     DROP TABLE test_machine_output;
-    DROP TABLE test_machines_38;
-    ALTER TABLE test_machine_output_39 RENAME TO test_machine_output;`)
+    DROP TABLE test_machines_old;
+    ALTER TABLE test_machine_output_new RENAME TO test_machine_output;`)
   db.exec(`
     CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
     CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
