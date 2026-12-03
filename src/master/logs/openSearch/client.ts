@@ -431,12 +431,17 @@ export class OpenSearchClient {
     }))
   }
 
-  /** Deletes the named indices, fifty to a request. */
+  /**
+   * Deletes the named indices, fifty to a request. One already gone (ISM
+   * deleted it meanwhile) is skipped, not a failure of the whole request.
+   */
   async deleteIndices(names: string[]): Promise<void> {
     for (let i = 0; i < names.length; i += 50) {
-      await this.request('DELETE', `/${names.slice(i, i + 50).join(',')}`, {
-        allow: [404],
-      })
+      await this.request(
+        'DELETE',
+        `/${names.slice(i, i + 50).join(',')}?ignore_unavailable=true`,
+        { allow: [404] },
+      )
     }
   }
 

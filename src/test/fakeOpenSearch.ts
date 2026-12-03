@@ -445,6 +445,23 @@ export class FakeOpenSearch {
           })),
       )
     } else if ((m = /^DELETE \/([^_/][^/]*)$/.exec(route))) {
+      // As OpenSearch: one missing concrete name fails the whole request,
+      // unless ignore_unavailable=true.
+      const missing = m[1]!
+        .split(',')
+        .find((name) => !name.includes('*') && !this.indices.has(name))
+      if (
+        missing != null &&
+        url.searchParams.get('ignore_unavailable') !== 'true'
+      ) {
+        this.error(
+          res,
+          404,
+          'index_not_found_exception',
+          `no such index [${missing}]`,
+        )
+        return
+      }
       const re = patternRegex(m[1]!)
       for (const name of this.indexNames())
         if (re.test(name)) this.indices.delete(name)

@@ -258,7 +258,8 @@ describe('OpenSearchClient', () => {
       { index: 't-b-2026.01.01', docsCount: 1 },
       { index: 't-b-2026.01.02', docsCount: 1 },
     ])
-    await client.deleteIndices(['t-b-2026.01.01'])
+    // One name already gone does not keep the others.
+    await client.deleteIndices(['t-b-gone', 't-b-2026.01.01'])
     assert.deepEqual(fake.indexNames(), ['t-b-2026.01.02'])
     const result = await client.search<{ id: string }>(['t-b-*', 'none-*'], {
       size: 5,
