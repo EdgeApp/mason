@@ -156,9 +156,7 @@ can share one device session.
   hubs across networks join with `--peer HOST`; each passes its peers on, so
   the mesh fills from one seed. Connect to any hub: `device list` shows every
   hub's devices as `<id>@<hub>`, and a command for another hub's device is
-  forwarded to it. Open `https://HOST:9400/` for the live, read-only table
-  of devices, current holders and upcoming reservations. The page requires
-  no login. `maestro-d-hub status` shows peer links and RTTs, and
+  forwarded to it. `maestro-d-hub status` shows peer links and RTTs, and
   `maestro-d-hub service install` runs the hub as a macOS LaunchAgent. See
   [docs/daemon/hub.md](docs/daemon/hub.md).
 - **Machine-readable failure.** One error table shared by all three interfaces:

@@ -33,6 +33,7 @@ import { branchKey } from '../catalog/platform.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { digest } from '../store.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { fakeEngineBinary } from '../test/fakeEngine.js'
 import { seedSecret } from '../test/secrets.js'
 import { localOperator } from './roles.js'
 
@@ -202,6 +203,13 @@ export const SCREENS: Screen[] = [
   // An administrator on the master.
   { name: 'dashboard', path: '/projects', as: 'admin', node: 'master' },
   { name: 'artifacts', path: '/artifacts', as: 'admin', node: 'master' },
+  { name: 'test-devices', path: '/test-devices', as: 'admin', node: 'master' },
+  {
+    name: 'test-devices-nodes',
+    path: '/test-devices?tab=nodes',
+    as: 'admin',
+    node: 'master',
+  },
   {
     name: 'artifacts-run',
     path: '/artifacts?run={run.succeeded}',
@@ -368,6 +376,12 @@ export const SCREENS: Screen[] = [
   },
   { name: 'devices', path: '/devices', as: 'tester', node: 'host' },
   {
+    name: 'host-test-devices',
+    path: '/test-devices',
+    as: 'tester',
+    node: 'host',
+  },
+  {
     name: 'device-registered',
     path: '/devices/complete/{device.token}',
     as: 'tester',
@@ -529,6 +543,8 @@ describe('Every Mason screen at three widths', function () {
     c = await cluster(path.join(root, 'cluster'), {
       coWorker: true,
       workers: [{ name: 'mac-mini-1', type: 'mac', setup: false }],
+      // A device engine on each node, for the Test devices page's table.
+      engine: { binary: fakeEngineBinary(path.join(root, 'bin')) },
     })
     host = await c.startHost('host')
     const master = c.master.master!

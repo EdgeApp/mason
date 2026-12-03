@@ -32,7 +32,6 @@ reloads edits while running. Run one hub per host. Local daemons accept
 - The config API uses the local hub socket. TCP callers receive `FORBIDDEN`. See [Device config](docs/daemon/config.md) and [REST](docs/daemon/rest.md).
 - Lease or reserve a device with `maestro-d lease` or `maestro-d reserve`. Use `maestro-d test flow.yaml --target-hub=HOST --device ID@HUB` to execute the flow on its owner.
 - Active local-device leases retain their IDs and expiry across hub restarts. The one-shot CLI and JS device reattach once automatically. Use `maestro-d-hub stop --end-leases` to end active leases.
-- Open `https://HOST:9400/` to see the mesh's shared devices, holders and upcoming reservations live. It is read-only and requires no login. See [Hubs](docs/daemon/hub.md).
 
 ## What problem upstream maestro-runner solves
 

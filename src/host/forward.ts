@@ -106,8 +106,8 @@ async function relay(
 /**
  * Forwards `/api/jobs`, `/api/queue` and `/api/v2/…` to the master over its
  * link (`api.forward`). An API-key request carries its bearer token and the
- * master authenticates it; a signed-in host session may only read run logs
- * and a pending `mason login`, and make the run actions — request, cancel,
+ * master authenticates it; a signed-in host session may only read run logs,
+ * the device workers and a pending `mason login`, and make the run actions — request, cancel,
  * restart, approve —, change its own record, or approve or deny a `mason
  * login`, with its CSRF proof, and the master is told its account and
  * permission version. A `mason login` start and poll go with no caller.
@@ -154,7 +154,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           ) {
             res.status(403).json({
               error:
-                'A host session may only read run logs, request, cancel, restart or approve runs, change its own account, or approve a mason login',
+                'A host session may only read run logs and device workers, request, cancel, restart or approve runs, change its own account, or approve a mason login',
             })
             return
           }

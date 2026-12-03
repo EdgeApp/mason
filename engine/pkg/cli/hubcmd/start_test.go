@@ -2,7 +2,6 @@ package hubcmd
 
 import (
 	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,23 +11,11 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
-func TestHubWebPort(t *testing.T) {
+// A hub serves no dashboard: start and status print no dashboard line and
+// the READY line carries no web note.
+func TestHubStartPrintsNoDashboard(t *testing.T) {
 	t.Setenv(daemon.EnvHome, t.TempDir())
-	t.Setenv("MAESTRO_D_HUB_WEB_PORT", "9876")
-	flags := []string{"--name", "bench", "--token", "test", "--peer-token", "peer", "--no-mdns", "--listen", "127.0.0.1:0", "--foreground"}
-	if p := hubFlags(t, flags...).hub.webPort; p == nil || *p != 9876 {
-		t.Fatal("environment did not set web port")
-	}
-	for _, invalid := range []string{"-1", "65536"} {
-		o := hubFlags(t, append(flags, "--web-port", invalid)...)
-		if _, _, err := checkHubFlags(o); err == nil || !strings.Contains(err.Error(), "--web-port") {
-			t.Fatal(invalid, err)
-		}
-	}
-	o := hubFlags(t, append(flags, "--web-port", "0")...)
-	if p := o.hub.webPort; p == nil || *p != 0 {
-		t.Fatal("explicit zero did not override environment")
-	}
+	o := hubFlags(t, "--name", "bench", "--token", "test", "--peer-token", "peer", "--no-mdns", "--listen", "127.0.0.1:0", "--foreground")
 	log := filepath.Join(t.TempDir(), "stdout")
 	out, err := os.Create(log)
 	if err != nil {
@@ -68,11 +55,6 @@ func TestHubWebPort(t *testing.T) {
 			t.Error(ctx.Err())
 		}
 	}()
-	addr := client.Info.WebAddr
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" || port == "0" || port == "9400" {
-		t.Fatal(addr, err)
-	}
 	if err := runHubStatus(ctx, &daemonOpts{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -80,23 +62,9 @@ func TestHubWebPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(log)
-	if err != nil || !strings.Contains(string(body), "web=https://"+addr) || strings.Count(string(body), "dashboard https://"+daemon.MachineName()+":"+port+"/") != 2 {
-		t.Fatalf("port %s; %s; %v", port, body, err)
-	}
-}
-
-func TestHubDefaultWebPortOccupied(t *testing.T) {
-	t.Setenv(daemon.EnvHome, t.TempDir())
-	t.Setenv("MAESTRO_D_HUB_WEB_PORT", "")
-	occupied, err := net.Listen("tcp", ":9400")
-	if err != nil {
-		t.Skipf("cannot reserve default port for occupied-port test: %v", err)
-	}
-	defer occupied.Close()
-	o := hubFlags(t, "--token", "test", "--peer-token", "peer", "--no-mdns", "--listen", "127.0.0.1:0", "--foreground")
-	err = runHubStart(t.Context(), o, nil)
-	requireCode(t, err, daemon.CodeUsage, 2)
-	if !strings.Contains(err.Error(), "--web-port 9400") {
-		t.Fatal(err)
+	text := string(body)
+	if err != nil || !strings.Contains(text, "READY socket=") || strings.Contains(text, " web=") || strings.Contains(text, "dashboard") ||
+		!strings.Contains(text, "hub bench: ") || !strings.Contains(text, `hub "bench" running`) {
+		t.Fatalf("%s; %v", body, err)
 	}
 }

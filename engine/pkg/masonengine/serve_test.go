@@ -327,13 +327,13 @@ func TestServe_SocketsAndPrincipals(t *testing.T) {
 	if a := e.front("DELETE", "/v1/leases/"+lease["id"].(string), nil); a.status != 200 {
 		t.Fatalf("selector release: %+v", a)
 	}
-	// daemon.json: both sockets, no TCP and no page.
+	// daemon.json: both sockets and no TCP.
 	raw, err := os.ReadFile(filepath.Join(e.opts.Home, "hub", "run", "daemon.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var info map[string]any
-	if err := json.Unmarshal(raw, &info); err != nil || info["frontSocket"] != e.opts.FrontSocket || info["socketPath"] != e.opts.AdminSocket || info["httpAddr"] != nil || info["webAddr"] != nil {
+	if err := json.Unmarshal(raw, &info); err != nil || info["frontSocket"] != e.opts.FrontSocket || info["socketPath"] != e.opts.AdminSocket || info["httpAddr"] != nil {
 		t.Fatalf("daemon.json %s", raw)
 	}
 	if _, err := os.Stat(filepath.Join(e.opts.Home, "cache")); err != nil {
