@@ -235,11 +235,36 @@ export interface ShippingBase {
 }
 
 /**
+ * While a cluster Mason is creating waits to come online, the connection is
+ * the one it saves then: connecting another cluster by hand is refused (an
+ * administrator deletes the cluster first), and the cluster's own save does
+ * not replace a cluster the logs are already kept in.
+ */
+function refuseWhileCreating(
+  store: StoredShipping['store'],
+  url: string | undefined,
+  stored: StoredShipping,
+  provisioner: boolean,
+): void {
+  const cluster = stored.provisioned
+  if (cluster?.state !== 'creating' || store !== 'opensearch') return
+  if (stored.store === 'opensearch' && url === stored.url) return
+  if (!provisioner)
+    throw new Error(
+      `${cluster.name} is being created on DigitalOcean and is connected once it is online: delete it (Delete cluster) to connect another cluster`,
+    )
+  if (stored.store === 'opensearch')
+    throw new Error(
+      `The logs are kept in OpenSearch at ${stored.url}: ${cluster.name} is not connected over it`,
+    )
+}
+
+/**
  * Rebases a validated value onto the value stored when it is written (the
  * area's `check`): a field it left out that changed meanwhile takes the new
  * value; a field it set that changed meanwhile, or any connection field
  * once it set one (its connection was tried against the old one), refuses
- * the write.
+ * the write, and so does a hand connection once a create began meanwhile.
  */
 export function rebaseShipping(
   value: SettingValue,
@@ -259,6 +284,13 @@ export function rebaseShipping(
     if (now[field] === undefined) delete value[field]
     else value[field] = now[field]
   }
+  const after = storedShipping(value)
+  refuseWhileCreating(
+    after.store,
+    after.url,
+    storedShipping(current),
+    given.has('provisioned'),
+  )
 }
 
 export interface ValidateOptions {
@@ -381,6 +413,7 @@ export async function validateShipping(
           }),
     }
   })
+  refuseWhileCreating(store, url, prev, body[PROVISIONER] === true)
   if (
     store === 'opensearch' &&
     (url == null || username == null || password == null)

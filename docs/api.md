@@ -3146,10 +3146,15 @@ sources to the master's public IPv4 address, saves its URL, user and
 password (and its CA when TLS needs it) into `logShipping`, and connects,
 which starts the switch. A master restart while it is being created resumes
 the wait; at start and hourly, a changed master address updates the trusted
-source. A cluster not online after 45 minutes, or one DigitalOcean refuses,
-is `failed` with the reason ("DigitalOcean POST /databases: 422 …"), and a
-new create is then allowed. The cluster is billed to the DigitalOcean account
-and is not counted in `cloud.monthlyBudget`.
+source. While it is being created, a `logShipping` write that connects
+another cluster by hand is refused: delete the cluster first. A create
+DigitalOcean refuses is `failed` with its reason ("DigitalOcean POST
+/databases: 422 …") and made no cluster, so a new create is allowed. A
+cluster that failed after it was created (not online after 45 minutes, or
+online but not connected by then) is `failed` with the reason and left in
+the DigitalOcean account: a new create answers 409 until Delete cluster
+deletes it. The cluster is billed to the DigitalOcean account and is not
+counted in `cloud.monthlyBudget`.
 
 **Delete cluster.** `DELETE /api/v2/logs/opensearch/provisioned` with
 `{confirm: <the cluster's name>}` deletes a cluster Mason created, with
@@ -3158,13 +3163,13 @@ pointed at it. It is refused while the logs are kept in that cluster
 (disconnect first). A cluster an administrator connected by hand can only
 be disconnected.
 
-| Route                                        | Body or query                                               | Answer                                                                                                                            | Permission      |
-| -------------------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| `GET /api/v2/logs/opensearch`                | —                                                           | `OpenSearchStatus`: the store, the cluster, the switch, the queue, `provisioned`                                                  | `settings.read` |
-| `POST /api/v2/logs/opensearch/check`         | `{url, username, password \| {keep: true}, caCertificate?}` | `{ok, version, clusterName, health, ism}`, or 400 with the reason                                                                 | administrator   |
-| `GET /api/v2/logs/opensearch/options`        | `?account=<id>`                                             | `OpenSearchOptions`: `{account, regions, versions, sizes}`                                                                        | administrator   |
-| `POST /api/v2/logs/opensearch/provision`     | `{account, region, size, version?}`                         | 202 `{provisioned}`; 409 when one exists or the logs are in OpenSearch; 400 with DigitalOcean's reason when it refuses the create | administrator   |
-| `DELETE /api/v2/logs/opensearch/provisioned` | `{confirm: <cluster name>}`                                 | 204; 400 on a wrong name; 404 with none; 409 while connected to it                                                                | administrator   |
+| Route                                        | Body or query                                               | Answer                                                                                                                                                                                                            | Permission      |
+| -------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `GET /api/v2/logs/opensearch`                | —                                                           | `OpenSearchStatus`: the store, the cluster, the switch, the queue, `provisioned`                                                                                                                                  | `settings.read` |
+| `POST /api/v2/logs/opensearch/check`         | `{url, username, password \| {keep: true}, caCertificate?}` | `{ok, version, clusterName, health, ism}`, or 400 with the reason                                                                                                                                                 | administrator   |
+| `GET /api/v2/logs/opensearch/options`        | `?account=<id>`                                             | `OpenSearchOptions`: `{account, regions, versions, sizes}`                                                                                                                                                        | administrator   |
+| `POST /api/v2/logs/opensearch/provision`     | `{account, region, size, version?}`                         | 202 `{provisioned}`; 409 when one exists, when a failed one is still in the DigitalOcean account (delete it first), or when the logs are in OpenSearch; 400 with DigitalOcean's reason when it refuses the create | administrator   |
+| `DELETE /api/v2/logs/opensearch/provisioned` | `{confirm: <cluster name>}`                                 | 204; 400 on a wrong name; 404 with none; 409 while connected to it                                                                                                                                                | administrator   |
 
 These routes are the master's only.
 

@@ -1281,7 +1281,10 @@ describe('The logShipping settings area', function () {
       /needs a URL/,
     )
     await settings.set(admin, 'logShipping', { store: 'local' })
-    assert.deepEqual(settings.value('logShipping'), { ...full, store: 'local' })
+    assert.deepEqual(settings.value('logShipping'), {
+      ...full,
+      store: 'local',
+    })
     await settings.set(admin, 'logShipping', {
       url: null,
       username: null,
@@ -1484,8 +1487,75 @@ describe('The logShipping settings area', function () {
     assert.equal(settings.value('logShipping')!.password, fake.password)
   })
 
-  it('a write whose check was awaited keeps what was saved meanwhile, or refuses when it set the same field or another connection field changed', async () => {
+  it('while a cluster Mason is creating, connecting another by hand is refused, also when the create landed during its check; the cluster’s own save connects it but does not replace a connected cluster', async () => {
     await shipping.saveProvisioned(admin, provisioned)
+    await assert.rejects(
+      settings.set(admin, 'logShipping', connect()),
+      /mason-logs-abcdef12 is being created on DigitalOcean .*Delete cluster/,
+    )
+    assert.equal(settings.value('logShipping')!.store, 'local')
+    // Other fields are written; the cluster's save connects it.
+    await settings.set(admin, 'logShipping', { retentionDays: 40 })
+    const online = {
+      ...provisioned,
+      state: 'online' as const,
+      trustedAddress: '203.0.113.7',
+      url: fake.url,
+    }
+    await shipping.saveProvisioned(localOperator, online, connect())
+    assert.equal(settings.value('logShipping')!.store, 'opensearch')
+    assert.equal(settings.value('logShipping')!.retentionDays, 40)
+    // A create that lands while a hand connection is checked refuses it.
+    await shipping.saveProvisioned(admin, null, { store: 'local' })
+    fake.delayMs = 200
+    try {
+      const connecting = settings.set(admin, 'logShipping', connect())
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await shipping.saveProvisioned(admin, provisioned)
+      await assert.rejects(connecting, /is being created on DigitalOcean/)
+      assert.equal(settings.value('logShipping')!.store, 'local')
+    } finally {
+      fake.delayMs = 0
+    }
+    // Logs already kept in another cluster while one is creating (stored
+    // before this refusal): the cluster's save does not replace it.
+    const elsewhere = 'https://logs.example.test:9200'
+    database.db.prepare('UPDATE settings SET value=? WHERE area=?').run(
+      JSON.stringify({
+        ...settings.value('logShipping'),
+        store: 'opensearch',
+        url: elsewhere,
+        username: 'mason',
+        password: 'hand-entered',
+      }),
+      'logShipping',
+    )
+    await assert.rejects(
+      shipping.saveProvisioned(localOperator, online, connect()),
+      /The logs are kept in OpenSearch at https:\/\/logs\.example\.test:9200: mason-logs-abcdef12 is not connected/,
+    )
+    assert.equal(settings.value('logShipping')!.url, elsewhere)
+    // Its failure is still saved.
+    await shipping.saveProvisioned(localOperator, {
+      ...provisioned,
+      state: 'failed',
+      error: 'still not online',
+    })
+    assert.equal(settings.value('logShipping')!.url, elsewhere)
+    assert.equal(
+      (settings.value('logShipping')!.provisioned as { state: string }).state,
+      'failed',
+    )
+  })
+
+  it('a write whose check was awaited keeps what was saved meanwhile, or refuses when it set the same field or another connection field changed', async () => {
+    // A failed create's record: a hand connection is allowed beside it.
+    await shipping.saveProvisioned(admin, {
+      ...provisioned,
+      databaseId: '',
+      state: 'failed',
+      error: 'DigitalOcean POST /databases: 422',
+    })
     fake.delayMs = 200
     try {
       // Delete cluster and a retention change land during the connection's check.
