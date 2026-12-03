@@ -259,7 +259,7 @@ describe('Provisioner: Create on DigitalOcean and Delete cluster', function () {
     assert.equal(stored.url, cluster.url)
     assert.equal(stored.username, cluster.username)
     assert.equal(stored.password, cluster.password)
-    assert.equal(stored.caCertificate, cluster.ca)
+    assert.equal(stored.caCertificate, cluster.ca.trim())
     // The CA is read only after the system's roots failed.
     const id = created.databaseId
     assert.deepEqual(requests().slice(-4), [
