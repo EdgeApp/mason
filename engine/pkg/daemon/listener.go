@@ -57,6 +57,12 @@ type Principal struct {
 	// IssuedAt and Expires are Unix seconds.
 	IssuedAt int64 `json:"iat"`
 	Expires  int64 `json:"exp"`
+	// Addr is the client's address as masond saw it (no port), and Label
+	// the client's label (X-Mason-Client-Label, cleaned as a lease label);
+	// both are recorded with the client's device steps, and both may be
+	// empty.
+	Addr  string `json:"addr,omitempty"`
+	Label string `json:"label,omitempty"`
 }
 
 // The test-device permissions a principal may carry. Only shell and
@@ -109,6 +115,9 @@ type ForwardedPrincipal struct {
 	Role  string   `json:"role"`
 	Perms []string `json:"perms"`
 	Entry string   `json:"entry"`
+	// Addr and Label are the principal's, for the owning node's records.
+	Addr  string `json:"addr,omitempty"`
+	Label string `json:"label,omitempty"`
 }
 
 // Forward is p as the entry node entry forwards it.
@@ -116,7 +125,7 @@ func (p *Principal) Forward(entry string) *ForwardedPrincipal {
 	if p == nil {
 		return nil
 	}
-	return &ForwardedPrincipal{Sub: p.Sub, Role: p.Role, Perms: append([]string{}, p.Perms...), Entry: entry}
+	return &ForwardedPrincipal{Sub: p.Sub, Role: p.Role, Perms: append([]string{}, p.Perms...), Entry: entry, Addr: p.Addr, Label: p.Label}
 }
 
 type forwardedKey struct{}
@@ -158,7 +167,7 @@ func meshCaller(r *http.Request, clientOutputs bool) *http.Request {
 	if fp == nil {
 		return r.WithContext(withCaller(r.Context(), Caller{Remote: true, Addr: r.RemoteAddr, ClientOutputs: clientOutputs}))
 	}
-	p := &Principal{Sub: fp.Sub, Role: fp.Role, Perms: knownPerms(fp.Perms), Node: fp.Entry}
+	p := &Principal{Sub: fp.Sub, Role: fp.Role, Perms: knownPerms(fp.Perms), Node: fp.Entry, Addr: fp.Addr, Label: LeaseLabel(fp.Label)}
 	if id := r.Header.Get(HeaderRequestID); id != "" && !strings.HasPrefix(id, p.Sub+"/") {
 		r.Header.Set(HeaderRequestID, p.Sub+"/"+id)
 	}

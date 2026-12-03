@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -130,4 +131,42 @@ func TestListener_HubClusterAndForwarding(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// The principal's address and label cross the mesh: Forward copies them,
+// the owner's meshCaller keeps them (the label cleaned as a lease label),
+// a peer frame without them still decodes, and the owner's record carries
+// the entry node.
+func TestListener_MeshPrincipalAddrAndLabel(t *testing.T) {
+	p := &Principal{Sub: "key:7", Role: "developer", Perms: []string{PermTestDevicesRead}, Node: "a", Addr: "192.0.2.10", Label: "e3"}
+	fp := p.Forward("a")
+	if fp.Addr != "192.0.2.10" || fp.Label != "e3" || fp.Entry != "a" {
+		t.Fatalf("forward: %+v", fp)
+	}
+	data, _ := json.Marshal(fp)
+	var back ForwardedPrincipal
+	if err := json.Unmarshal(data, &back); err != nil || back.Addr != fp.Addr || back.Label != fp.Label {
+		t.Fatalf("round trip %s: %+v %v", data, back, err)
+	}
+	var old ForwardedPrincipal
+	if err := json.Unmarshal([]byte(`{"sub":"key:7","role":"developer","perms":["testDevices.read"],"entry":"a"}`), &old); err != nil ||
+		old.Addr != "" || old.Label != "" || old.Sub != "key:7" {
+		t.Fatalf("a frame without the fields: %+v %v", old, err)
+	}
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	mesh := env.s.MeshHandler()
+	fp.Label = "\x07 e3 \n"
+	req := httptest.NewRequest(http.MethodPost, "/v1/devices/mock-1/commands/back", nil)
+	req = req.WithContext(WithForwardedPrincipal(req.Context(), fp))
+	rec := httptest.NewRecorder()
+	mesh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mesh back: %d %s", rec.Code, rec.Body)
+	}
+	recs := env.sink.all()
+	if len(recs) != 1 || recs[0].EntryNode != "a" || recs[0].Node != "n1" || recs[0].ClientLabel != "e3" ||
+		recs[0].ClientAddress != "192.0.2.10" || recs[0].Principal != "key:7" {
+		t.Fatalf("records: %+v", recs)
+	}
 }

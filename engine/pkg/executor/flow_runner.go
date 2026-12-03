@@ -49,6 +49,11 @@ type FlowRunner struct {
 	undo sessionUndo
 	// maestro-d: the running startSampler samplers (devicesteps.go)
 	samplers *samplerSet
+	// maestro-d: the call's step recorder, nil when none (steprecord.go);
+	// recordedByCaller tells executeNestedStep that executeLocked records
+	// the step it is about to run.
+	stepRec          *callRecorder
+	recordedByCaller bool
 }
 
 // Run executes the flow and returns the result.
@@ -367,6 +372,7 @@ func (fr *FlowRunner) runWithScript(script *ScriptEngine) FlowResult {
 // Returns status, error message, and duration in milliseconds.
 func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, string, int64) {
 	stepStart := time.Now()
+	recArgs := fr.stepRec.asWritten(step) // maestro-d: the step as written (steprecord.go)
 
 	logger.Debug("Executing step %d: %s", idx, step.Describe())
 
@@ -653,6 +659,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		fr.flowWriter.CommandEnd(idx, status, element, errorInfo, artifacts)
 	}
 
+	fr.stepRec.record(fr.depth, fr.script, step, recArgs, result, stepStart) // maestro-d
 	return status, errorMsg, stepDuration
 }
 
@@ -1561,6 +1568,14 @@ func (fr *FlowRunner) enrichTimeoutError(result *core.CommandResult) *core.Comma
 func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	start := time.Now()
 	var result *core.CommandResult
+	// maestro-d: record this step unless executeLocked records it; the
+	// steps nested inside it still record (steprecord.go).
+	byCaller := fr.recordedByCaller
+	fr.recordedByCaller = false
+	var recArgs map[string]any
+	if !byCaller {
+		recArgs = fr.stepRec.asWritten(step)
+	}
 
 	// For nested compound steps, we need to track their sub-commands separately
 	var nestedSubCommands []report.Command
@@ -1789,6 +1804,9 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 
 	fr.subCommands = append(fr.subCommands, cmd)
 
+	if !byCaller {
+		fr.stepRec.record(fr.depth, fr.script, step, recArgs, result, start) // maestro-d
+	}
 	return result
 }
 
