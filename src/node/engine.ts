@@ -99,6 +99,8 @@ export interface EngineOptions {
   masonVersion?: string
   /** Called at each READY, after the engine runs; masond pushes the cluster from here. */
   onReady?: () => void
+  /** `--audit-dir`: where the engine spools its audit records (masond passes `<data>/engine/audit`). */
+  auditDir?: string
 }
 
 /** The environment variables the engine gets from masond; nothing else, so no secret reaches it. */
@@ -301,6 +303,7 @@ export class EngineSupervisor {
   private readonly meshListen: string | undefined
   private readonly masonVersion: string | undefined
   private readonly onReady: (() => void) | undefined
+  private readonly auditDir: string | undefined
 
   constructor(
     dir: string,
@@ -322,6 +325,7 @@ export class EngineSupervisor {
     this.meshListen = options.meshListen
     this.masonVersion = options.masonVersion
     this.onReady = options.onReady
+    this.auditDir = options.auditDir
   }
 
   status(): EngineStatus {
@@ -478,6 +482,10 @@ export class EngineSupervisor {
     const { dir, admin, front, key } = this.paths
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
+    if (this.auditDir != null) {
+      mkdirSync(this.auditDir, { recursive: true, mode: 0o700 })
+      chmodSync(this.auditDir, 0o700)
+    }
     for (const socket of [admin, front])
       if (path.dirname(socket) !== dir) privateDirectory(path.dirname(socket))
     this.key = randomBytes(32)
@@ -524,6 +532,7 @@ export class EngineSupervisor {
       ...(this.masonVersion == null
         ? []
         : ['--mason-version', this.masonVersion]),
+      ...(this.auditDir == null ? [] : ['--audit-dir', this.auditDir]),
     ]
     let child: ChildProcess
     try {

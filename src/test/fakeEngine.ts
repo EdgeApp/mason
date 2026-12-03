@@ -39,6 +39,13 @@ import { fileURLToPath } from 'node:url'
  * `GET /v1/devices/<id>/stream` with a first `video/mp4` chunk and then
  * holds it open (a request that closes early is recorded). Any other
  * request is answered with the size and SHA-256 of the body it sent.
+ *
+ * The admin socket answers `GET /v1/audit` as the engine does, typed
+ * `application/vnd.mason.audit+json`: the records a test handed it
+ * (`addFakeAuditRecords`) after `after`, or `{records: [], last}` once
+ * `wait` seconds pass with none; and `POST /v1/audit/ack`, recorded
+ * (`fakeAuditAcks`). `setFakeAuditMode` makes the reads answer 404 or 503,
+ * or drop the connection.
  */
 export interface FakeEngineSpec {
   mode?: string
@@ -315,6 +322,107 @@ function clusterPush(
   })
 }
 
+/** The content type the engine answers `GET /v1/audit` with. */
+export const AUDIT_CONTENT_TYPE = 'application/vnd.mason.audit+json'
+
+const auditFile = (home: string, name: string): string =>
+  path.join(home, `fake-engine-audit${name}`)
+
+/** Hands the fake engine in `home` records to answer `GET /v1/audit` with; each needs its `seq` and `id`. */
+export function addFakeAuditRecords(
+  home: string,
+  records: Array<Record<string, unknown> & { seq: number; id: string }>,
+): void {
+  mkdirSync(home, { recursive: true })
+  appendFileSync(
+    auditFile(home, '.jsonl'),
+    records.map((record) => JSON.stringify(record) + '\n').join(''),
+  )
+}
+
+/** How the fake engine in `home` answers audit reads: `404`, `503`, `drop`, or as the engine (undefined). */
+export function setFakeAuditMode(
+  home: string,
+  mode: '404' | '503' | 'drop' | undefined,
+): void {
+  if (mode == null) rmSync(auditFile(home, '-mode'), { force: true })
+  else {
+    mkdirSync(home, { recursive: true })
+    writeFileSync(auditFile(home, '-mode'), mode)
+  }
+}
+
+/** The seqs `POST /v1/audit/ack` got, in order. */
+export function fakeAuditAcks(home: string): number[] {
+  const file = auditFile(home, '-acks.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => (JSON.parse(line) as { seq: number }).seq)
+}
+
+function auditRecords(home: string): Array<{ seq: number }> {
+  const file = auditFile(home, '.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as { seq: number })
+}
+
+/** The admin socket's `GET /v1/audit` and `POST /v1/audit/ack`. */
+function audit(home: string, req: IncomingMessage, res: ServerResponse): void {
+  const url = new URL(req.url ?? '/', 'http://engine')
+  if (req.method === 'POST' && url.pathname === '/v1/audit/ack') {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as {
+        seq?: unknown
+      }
+      appendFileSync(
+        auditFile(home, '-acks.jsonl'),
+        JSON.stringify({ seq: body.seq }) + '\n',
+      )
+      res
+        .writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ ok: true }))
+    })
+    return
+  }
+  const mode = existsSync(auditFile(home, '-mode'))
+    ? readFileSync(auditFile(home, '-mode'), 'utf8')
+    : undefined
+  if (mode === 'drop') {
+    req.socket.destroy()
+    return
+  }
+  if (mode === '404' || mode === '503') {
+    res
+      .writeHead(Number(mode), { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ ok: false }))
+    return
+  }
+  const after = Number(url.searchParams.get('after') ?? 0)
+  const limit = Number(url.searchParams.get('limit') ?? 1000)
+  const deadline = Date.now() + Number(url.searchParams.get('wait') ?? 0) * 1000
+  const answer = (): void => {
+    if (res.destroyed) return
+    const all = auditRecords(home)
+    const newer = all.filter((record) => record.seq > after).slice(0, limit)
+    if (newer.length === 0 && Date.now() < deadline) {
+      setTimeout(answer, 50)
+      return
+    }
+    const last = all.reduce((most, record) => Math.max(most, record.seq), 0)
+    res
+      .writeHead(200, { 'Content-Type': AUDIT_CONTENT_TYPE })
+      .end(JSON.stringify({ records: newer, last }))
+  }
+  answer()
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')
@@ -411,6 +519,10 @@ async function serve(argv: string[]): Promise<void> {
     await listen(admin, (req, res) => {
       if (req.method === 'PUT' && req.url === '/v1/hub/cluster') {
         clusterPush(home, req, res)
+        return
+      }
+      if (/^\/v1\/audit(\/ack)?(\?|$)/.test(req.url ?? '')) {
+        audit(home, req, res)
         return
       }
       // The admin listing a rename's preview reads: its devices, as the

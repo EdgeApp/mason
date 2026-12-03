@@ -1,0 +1,553 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import path from 'node:path'
+import { describe, it } from 'mocha'
+import { Link, LinkError, type MethodTable } from '../../link/link.js'
+import { memoryPair } from '../../link/wire.js'
+import type { EngineClock } from '../../node/engine.js'
+import { memoryLogsDb } from '../../node/logsDb.js'
+import { LogOutbox } from '../../node/logOutbox.js'
+import {
+  addFakeAuditRecords,
+  fakeAuditAcks,
+  fakeEngineBinary,
+  fakeEngineStarts,
+} from '../../test/fakeEngine.js'
+import { cluster } from '../../test/cluster.js'
+import {
+  DRAIN_MAX_BACKOFF_MS,
+  LogDrain,
+  LogIngest,
+  LogService,
+  PRUNE_EVERY_MS,
+  type LogRegistry,
+} from './ingest.js'
+import { LocalLogStore } from './localStore.js'
+import { LogReadError, type LogStore, type SystemLogSource } from './store.js'
+import type { OutboxRow } from './types.js'
+
+const root = (name: string): string =>
+  mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
+
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r))
+}
+
+/** A clock whose timers fire only when the test moves it on. */
+class FakeClock implements EngineClock {
+  at = 0
+  timers: Array<{ at: number; run: () => void }> = []
+  now(): number {
+    return this.at
+  }
+  setTimeout(run: () => void, ms: number): unknown {
+    const timer = { at: this.at + ms, run }
+    this.timers.push(timer)
+    return timer
+  }
+  clearTimeout(handle: unknown): void {
+    this.timers = this.timers.filter((timer) => timer !== handle)
+  }
+  async advance(ms: number): Promise<void> {
+    const end = this.at + ms
+    for (;;) {
+      await settle()
+      const due = this.timers
+        .filter((timer) => timer.at <= end)
+        .sort((a, b) => a.at - b.at)[0]
+      if (due == null) break
+      this.timers = this.timers.filter((timer) => timer !== due)
+      this.at = due.at
+      due.run()
+    }
+    this.at = end
+    await settle()
+  }
+}
+
+/** A registry of paired nodes, by fingerprint, whose links the test makes. */
+class FakeRegistry extends EventEmitter implements LogRegistry {
+  nodes = new Map<string, { role: string; link?: Link }>()
+  get(fingerprint: string): { role: string } | undefined {
+    return this.nodes.get(fingerprint)
+  }
+  link(fingerprint: string): Link | undefined {
+    return this.nodes.get(fingerprint)?.link
+  }
+  list(): Array<{ fingerprint: string }> {
+    return [...this.nodes.keys()].map((fingerprint) => ({ fingerprint }))
+  }
+}
+
+/** A master link to a node, and the node's end with its own methods. */
+function pair(
+  role: 'worker' | 'host',
+  fingerprint: string,
+  masterMethods: MethodTable,
+  nodeMethods: MethodTable = {},
+): { master: Link; node: Link } {
+  const [a, b] = memoryPair()
+  const master = new Link(a, {
+    localRole: 'master',
+    peerRole: role,
+    dialer: true,
+    methods: masterMethods,
+    peer: { fingerprint, version: 'test' },
+  })
+  const node = new Link(b, {
+    localRole: role,
+    peerRole: 'master',
+    dialer: false,
+    methods: nodeMethods,
+  })
+  return { master, node }
+}
+
+const record = (
+  id: string,
+  at = Date.now(),
+): Record<string, unknown> & { id: string } => ({
+  id,
+  at: new Date(at).toISOString(),
+  node: 'w1',
+  deviceId: 'mock-1@w1',
+  deviceModel: '',
+  platform: 'mock',
+  principal: 'key:7',
+  kind: 'command',
+  name: 'tapOn',
+  argsRedacted: { text: 'Login' },
+  result: 'ok',
+  durationMs: 3,
+})
+
+const rowOf = (seq: number, id: string): OutboxRow => ({
+  seq,
+  stream: 'device_command',
+  id,
+  at: Date.now(),
+  data: JSON.stringify(record(id)),
+})
+
+describe('The master’s logs: ingest, drain and service', function () {
+  this.timeout(30_000)
+
+  it('logs.deliver stores a batch once by id and acks it; a redelivery adds nothing; a node not paired is refused', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    registry.nodes.set('fp-w1', { role: 'worker' })
+    registry.nodes.set('fp-h1', { role: 'host' })
+    const ingest = new LogIngest({ outbox, registry })
+    const methods: MethodTable = {
+      requests: {
+        'logs.deliver': (params, link) => ingest.deliver(params, link),
+      },
+    }
+    const w1 = pair('worker', 'fp-w1', methods)
+    const batch = [rowOf(4, 'a'), rowOf(5, 'b')]
+    assert.deepEqual(await w1.node.request('logs.deliver', { rows: batch }), {
+      acked: 5,
+    })
+    assert.equal(outbox.count(), 2)
+    assert.deepEqual(await w1.node.request('logs.deliver', { rows: batch }), {
+      acked: 5,
+    })
+    assert.equal(outbox.count(), 2)
+    // A row that is not an outbox row is dropped, and still acknowledged.
+    assert.deepEqual(
+      await w1.node.request('logs.deliver', {
+        rows: [rowOf(6, 'c'), { seq: 7, stream: 'bogus', id: 'x' }, null],
+      }),
+      { acked: 6 },
+    )
+    assert.equal(ingest.rejected, 2)
+    await assert.rejects(
+      w1.node.request('logs.deliver', {}),
+      /logs.deliver needs rows/,
+    )
+    // A host delivers too; a removed node, or a role that does not match, is refused.
+    const h1 = pair('host', 'fp-h1', methods)
+    assert.deepEqual(
+      await h1.node.request('logs.deliver', { rows: [rowOf(1, 'h')] }),
+      { acked: 1 },
+    )
+    const gone = pair('worker', 'fp-gone', methods)
+    const refusal = await gone.node
+      .request('logs.deliver', { rows: [rowOf(1, 'z')] })
+      .catch((error: unknown) => error)
+    assert(refusal instanceof LinkError)
+    assert.equal(refusal.code, 'refused')
+    const posing = pair('worker', 'fp-h1', methods)
+    await assert.rejects(
+      posing.node.request('logs.deliver', { rows: [rowOf(2, 'y')] }),
+      /paired worker or host/,
+    )
+    assert.equal(outbox.count(), 4)
+  })
+
+  it('the drain writes to the store and deletes; a rejecting store leaves the rows and retries 1, 2, 4 … 60 s', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const clock = new FakeClock()
+    const written: string[][] = []
+    let fail = 0
+    const store: LogStore = {
+      kind: 'opensearch',
+      write: async (rows) => {
+        if (fail > 0) {
+          fail--
+          throw new Error('cluster red')
+        }
+        written.push(rows.map((row) => row.id))
+      },
+      deviceCommands: async () => ({ records: [] }),
+      sshSessions: async () => ({ records: [] }),
+      prune: async () => 0,
+      status: async () => ({
+        store: 'opensearch',
+        retentionDays: 30,
+        counts: { deviceCommands: 0, sshSessions: 0 },
+      }),
+      close: async () => undefined,
+    }
+    const lines: string[] = []
+    const drain = new LogDrain({
+      outbox,
+      store: (): LogStore => store,
+      log: (line): void => void lines.push(line),
+      clock,
+    })
+    drain.start()
+    drain.start()
+    outbox.enqueue([0, 1, 2].map((n) => ({ ...rowOf(n, `r${n}`) })))
+    await drain.settled()
+    await settle()
+    assert.deepEqual(written, [['r0', 'r1', 'r2']])
+    assert.equal(outbox.count(), 0)
+    assert.equal(drain.moved, 3)
+    // A failing store: rows stay; tries at 1, 2, 4 … 60 s.
+    fail = 8
+    outbox.enqueue([{ ...rowOf(9, 'r9') }])
+    await drain.settled()
+    await settle()
+    assert.equal(outbox.count(), 1)
+    assert.deepEqual(lines, [
+      'log store: cluster red; the records stay in the outbox',
+    ])
+    const tries: number[] = []
+    for (const wait of [1000, 2000, 4000, 8000, 16000, 32000, 60000]) {
+      // New rows do not hurry a backed-off drain.
+      outbox.enqueue([{ ...rowOf(100 + wait, `n${wait}`) }])
+      await clock.advance(wait - 1)
+      tries.push(fail)
+      await clock.advance(1)
+    }
+    assert.deepEqual(tries, [7, 6, 5, 4, 3, 2, 1])
+    assert.equal(DRAIN_MAX_BACKOFF_MS, 60_000)
+    await clock.advance(60_000)
+    assert.equal(outbox.count(), 0)
+    assert.equal(lines.at(-1), 'log store: writing again')
+    // With rows held by a turn, a row replaced meanwhile stays.
+    let release!: () => void
+    const held: LogStore = {
+      ...store,
+      write: async () => await new Promise<void>((r) => (release = r)),
+    }
+    const outbox2 = new LogOutbox(memoryLogsDb('master'))
+    const drain2 = new LogDrain({
+      outbox: outbox2,
+      store: (): LogStore => held,
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    outbox2.upsertSession({
+      stream: 'ssh_session',
+      id: 's1',
+      at: 1,
+      data: '{"start":1}',
+    })
+    drain2.start()
+    await settle()
+    outbox2.upsertSession({
+      stream: 'ssh_session',
+      id: 's1',
+      at: 1,
+      data: '{"end":2}',
+    })
+    release()
+    await settle()
+    assert.deepEqual(
+      outbox2.batch().map((row) => row.data),
+      ['{"end":2}'],
+    )
+    release()
+    await drain2.stop()
+    await drain.stop()
+  })
+
+  it('the local store and the outbox commit together: the drain moves the rows in one transaction', async () => {
+    const db = memoryLogsDb('master')
+    const outbox = new LogOutbox(db)
+    const registry = new FakeRegistry()
+    const service = new LogService(outbox, {
+      registry,
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    service.start()
+    outbox.enqueue([{ ...rowOf(1, 'spool:1') }])
+    await service.drain.settled()
+    assert.equal(outbox.count(), 0)
+    const page = await service.activeStore().deviceCommands({ limit: 5 })
+    assert.deepEqual(
+      page.records.map((r) => r.id),
+      ['spool:1'],
+    )
+    await service.stop()
+  })
+
+  it('the service swaps stores and system sources, tells nodes the shipping flag, and prunes at start and hourly', async () => {
+    const now = Date.parse('2026-12-02T12:00:00.000Z')
+    const db = memoryLogsDb('master')
+    const outbox = new LogOutbox(db)
+    const registry = new FakeRegistry()
+    const clock = new FakeClock()
+    const lines: string[] = []
+    const service = new LogService(outbox, {
+      registry,
+      log: (line): void => void lines.push(line),
+      now: (): number => now,
+      clock,
+      drainTickMs: 10 * PRUNE_EVERY_MS,
+    })
+    assert(service.activeStore() instanceof LocalLogStore)
+    // System lines: none without a source, then the source's answer and statuses.
+    await assert.rejects(
+      service.systemLines({ node: 'w1', limit: 5 }),
+      (error: unknown) => error instanceof LogReadError && error.status === 503,
+    )
+    const source: SystemLogSource = {
+      kind: 'opensearch',
+      lines: async (query) => {
+        if (query.node === 'nowhere')
+          throw new LogReadError(404, 'unknown node nowhere')
+        return { records: [], next: 'n' }
+      },
+    }
+    service.useSystemSource(source)
+    assert.equal(service.systemSourceKind(), 'opensearch')
+    assert.deepEqual(await service.systemLines({ node: 'w1', limit: 5 }), {
+      records: [],
+      next: 'n',
+    })
+    await assert.rejects(
+      service.systemLines({ node: 'nowhere', limit: 5 }),
+      /unknown node/,
+    )
+    // Shipping: every linked node now, and each one at its link up; the
+    // master's own capture is told too.
+    const own: boolean[] = []
+    service.onShipping((on) => own.push(on))
+    const configured: unknown[] = []
+    const events: MethodTable = {
+      events: {
+        'logs.configure': (params): void => {
+          configured.push(params)
+        },
+      },
+    }
+    const a = pair('worker', 'fp-a', service.methods(), events)
+    registry.nodes.set('fp-a', { role: 'worker', link: a.master })
+    registry.nodes.set('fp-b', { role: 'host' })
+    service.start()
+    service.start()
+    registry.emit('connected', 'fp-a', a.master)
+    await settle()
+    assert.deepEqual(configured, [{ system: false }])
+    assert.equal(service.shipsSystemLines(), false)
+    service.setShipping(true)
+    await settle()
+    assert.deepEqual(configured, [{ system: false }, { system: true }])
+    // A closed link is skipped.
+    a.master.close()
+    registry.emit('connected', 'fp-a', a.master)
+    service.setShipping(false)
+    assert.deepEqual(own, [true, false])
+    // Prune: at start, then every hour, the store and outbox rows over 30 days.
+    const day = 24 * 60 * 60 * 1000
+    const store = service.activeStore() as LocalLogStore
+    db.prepare(
+      `INSERT INTO device_commands(id,at,node,device_id,device_model,platform,principal,kind,name,args,result,duration_ms)
+       VALUES ('old',?,'w1','d@w1','','mock','key:1','command','tapOn','{}','ok',1)`,
+    ).run(now - 31 * day)
+    await clock.advance(PRUNE_EVERY_MS - 1)
+    assert.equal((await store.status()).counts.deviceCommands, 1)
+    await clock.advance(1)
+    assert.equal((await store.status()).counts.deviceCommands, 0)
+    // Outbox rows over 30 days go too.
+    const idle = new LogService(new LogOutbox(memoryLogsDb('master')), {
+      registry: new FakeRegistry(),
+      log: (): void => undefined,
+      now: (): number => now,
+    })
+    idle.outbox.enqueue([
+      { stream: 'system', id: 'stale', at: now - 31 * day, data: '{}' },
+      { stream: 'system', id: 'fresh', at: now - day, data: '{}' },
+    ])
+    assert.equal(await idle.prune(), 1)
+    assert.equal(idle.outbox.count(), 1)
+    // A prune that fails is logged, and the next hour comes anyway.
+    const broken: LogStore = {
+      ...store,
+      kind: 'local',
+      write: async () => undefined,
+      deviceCommands: store.deviceCommands.bind(store),
+      sshSessions: store.sshSessions.bind(store),
+      status: store.status.bind(store),
+      close: store.close.bind(store),
+      prune: async () => {
+        throw new Error('disk full')
+      },
+    }
+    service.useStore(broken)
+    assert.equal(service.activeStore(), broken)
+    await clock.advance(PRUNE_EVERY_MS)
+    assert.deepEqual(lines, ['log prune: disk full'])
+    await service.stop()
+    assert.equal(clock.timers.length, 0)
+    assert.equal(registry.listenerCount('connected'), 0)
+  })
+
+  describe('over real links, with fake engines', function () {
+    this.timeout(180_000)
+
+    it('worker and master records reach the store once, across a dropped link and a worker restart; shipping system lines is off until the master asks', async () => {
+      const dir = root('logs-cluster-')
+      const binary = fakeEngineBinary(path.join(dir, 'bin'))
+      const c = await cluster(path.join(dir, 'cluster'), {
+        engine: { binary },
+        workers: [{ name: 'w1' }],
+      })
+      try {
+        const master = c.master.master!
+        const home = (name: string): string =>
+          path.join(dir, 'cluster', `${name}-daemon`)
+        await c.until(
+          () =>
+            c.master.engine?.status().state === 'running' &&
+            c.workers.get('w1')!.engine?.status().state === 'running',
+          30_000,
+          'engines',
+        )
+        // Each engine got its audit directory.
+        for (const [name, node] of [
+          ['master', c.master],
+          ['w1', c.workers.get('w1')!],
+        ] as const) {
+          const argv = fakeEngineStarts(home(name)).at(-1)!.argv
+          assert.equal(
+            argv[argv.indexOf('--audit-dir') + 1],
+            path.join(node.dir, 'engine', 'audit'),
+            name,
+          )
+        }
+        const stored = async (): Promise<string[]> =>
+          (
+            await master.logs.activeStore().deviceCommands({ limit: 1000 })
+          ).records.map((r) => r.id)
+        const waitStored = async (n: number, label: string): Promise<void> => {
+          const deadline = Date.now() + 20_000
+          while ((await stored()).length < n) {
+            if (Date.now() > deadline)
+              throw new Error(`${label}: ${(await stored()).length} of ${n}`)
+            await new Promise((r) => setTimeout(r, 50))
+          }
+        }
+        let seq = 0
+        const add = (name: string, count: number): void =>
+          addFakeAuditRecords(
+            home(name),
+            Array.from({ length: count }, () => {
+              seq++
+              return { ...record(`${name}-spool:${seq}`), seq }
+            }),
+          )
+        add('w1', 2)
+        add('master', 1)
+        await waitStored(3, 'first records')
+        const w1 = c.workers.get('w1')!
+        await c.until(() => w1.logOutbox.count() === 0, 10_000, 'w1 outbox')
+        assert(fakeAuditAcks(home('w1')).length > 0)
+        // The master away: the worker keeps its records, and sends them once it is back.
+        await c.drop('w1', 50, async () => {
+          add('w1', 10)
+          await c.until(
+            () => w1.logOutbox.count() === 10,
+            10_000,
+            'w1 outbox holds ten',
+          )
+        })
+        await waitStored(13, 'after the drop')
+        // The worker restarted: its pump starts from its stored mark.
+        await c.stopWorker('w1')
+        add('w1', 5)
+        await c.startWorker({ name: 'w1' })
+        await waitStored(18, 'after the restart')
+        const ids = await stored()
+        assert.equal(new Set(ids).size, ids.length)
+        assert.equal(ids.length, 18)
+        // Shipping is off: no system rows reached the master.
+        assert.equal(
+          (master.logs.activeStore() as LocalLogStore).droppedSystem,
+          0,
+        )
+        const restarted = c.workers.get('w1')!
+        assert.equal(restarted.systemLog.enabled(), false)
+        master.logs.setShipping(true)
+        await c.until(
+          () => restarted.systemLog.enabled(),
+          10_000,
+          'shipping on',
+        )
+        assert.equal(c.master.systemLog.enabled(), true)
+        // A new line in the worker's engine log is shipped and acknowledged.
+        const delivered = restarted.logForwarder!.delivered
+        const daemonLog = path.join(home('w1'), 'hub', 'run', 'daemon.log')
+        mkdirSync(path.dirname(daemonLog), { recursive: true })
+        appendFileSync(daemonLog, '10:00:00.000000 [INFO] shipped\n')
+        await c.until(
+          () =>
+            restarted.logForwarder!.delivered > delivered &&
+            restarted.logOutbox.count() === 0,
+          20_000,
+          'w1 shipped its engine line',
+        )
+        await c.until(
+          () => (master.logs.activeStore() as LocalLogStore).droppedSystem > 0,
+          20_000,
+          'a system line delivered',
+        )
+        master.logs.setShipping(false)
+        await c.until(
+          () => !restarted.systemLog.enabled(),
+          10_000,
+          'shipping off',
+        )
+        // The merged method tables keep every existing method.
+        const tables = (
+          master.registry as unknown as {
+            options: { methods: (role: 'worker' | 'host') => MethodTable }
+          }
+        ).options
+        const worker = Object.keys(tables.methods('worker').requests ?? {})
+        const host = Object.keys(tables.methods('host').requests ?? {})
+        for (const name of ['stage.report', 'stage.result', 'worker.sync'])
+          assert(worker.includes(name), name)
+        assert(host.includes('host.sync'))
+        assert(worker.includes('logs.deliver') && host.includes('logs.deliver'))
+      } finally {
+        await c.close()
+      }
+    })
+  })
+})

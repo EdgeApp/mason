@@ -13,6 +13,7 @@ import {
 import { createServer as createHttpsServer } from 'node:https'
 import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
 import { isLegacyCommand, retiredCommand, run } from '../cli.js'
@@ -527,6 +528,82 @@ describe('Configuration-free nodes', function () {
       startNode({ role: 'worker', coWorker: true, data: path.join(root, 'x') }),
       /only for a master/,
     )
+  })
+
+  it('keeps logs.sqlite beside each role’s database, owner-only, and says when its outbox is over its bound', async () => {
+    // The databases a role lists are unchanged: logs.sqlite is not one of them.
+    assert.deepEqual(databaseFiles('master'), ['master.sqlite'])
+    assert.deepEqual(databaseFiles('host'), ['host-cache.sqlite'])
+    const logTables = [
+      'device_commands',
+      'ssh_sessions',
+      'log_outbox',
+      'log_meta',
+    ]
+    const tablesIn = (file: string): string[] => {
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        return (
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .all() as Array<{ name: string }>
+        ).map((row) => row.name)
+      } finally {
+        db.close()
+      }
+    }
+    for (const [role, database, tables] of [
+      ['master', 'master.sqlite', logTables],
+      ['worker', 'worker.sqlite', ['log_outbox', 'log_meta']],
+      ['host', 'host-cache.sqlite', ['log_outbox', 'log_meta']],
+    ] as const) {
+      const data = path.join(root, `logs-${role}`)
+      const node = await startNode(
+        {
+          role,
+          data,
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+          logOutboxBound: 10,
+        },
+        () => undefined,
+      )
+      try {
+        const file = path.join(data, 'logs.sqlite')
+        assert.equal(statSync(file).mode & 0o777, 0o600, role)
+        assert.deepEqual(
+          tablesIn(file)
+            .filter((name) => !name.startsWith('sqlite_'))
+            .sort(),
+          [...tables].sort(),
+          role,
+        )
+        if (existsSync(path.join(data, database)))
+          assert.deepEqual(
+            tablesIn(path.join(data, database)).filter((name) =>
+              logTables.includes(name),
+            ),
+            [],
+            database,
+          )
+        const before = node.status().notices ?? []
+        assert(!before.some((notice) => notice.startsWith('log outbox')))
+        node.logOutbox.enqueue([
+          { stream: 'device_command', id: 'big', at: 1, data: 'x'.repeat(20) },
+        ])
+        // The master's own outbox has no bound.
+        assert.deepEqual(
+          node.status().notices ?? [],
+          role === 'master'
+            ? before
+            : [...before, 'log outbox over its bound with 0 MB of records'],
+          role,
+        )
+      } finally {
+        await node.close()
+      }
+    }
   })
 
   it('refuses a second process on a data directory and frees it after a failed start', async () => {
