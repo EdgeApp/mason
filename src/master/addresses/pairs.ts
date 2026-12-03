@@ -11,6 +11,7 @@ import {
 import type { MasterDatabase } from '../database.js'
 import type { OfferFilter } from '../machines/catalog.js'
 import {
+  HELD,
   MachineRefusal,
   type MachineAddresses,
   type MachineRequest,
@@ -103,8 +104,11 @@ const masterActor = (label: string): Actor => ({ role: 'admin', label })
 /** The states a machine can take a pair in. */
 const CLAIMABLE = ['initializing', 'ready', 'init-failed']
 
-/** A machine that is not being torn down. */
-const LIVE = ['creating', ...CLAIMABLE]
+/**
+ * A machine that is not being torn down: held for a snapshot or a restore
+ * it still exists, and so does any reserved IP on its droplet.
+ */
+const LIVE: string[] = ['creating', ...CLAIMABLE, ...HELD]
 
 /** How often the reaper's tick reconciles the pool: once a minute at most. */
 export const RECONCILE_MS = 60_000
