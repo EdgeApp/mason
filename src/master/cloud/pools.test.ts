@@ -1146,7 +1146,11 @@ export async function work(ctx: Stage) {
         'the pass to see test storage’s spend',
       )
       await assert.rejects(
-        master.testMachines.create(owner, { platform: { os: 'ubuntu' } }),
+        master.testMachines.create(owner, {
+          platform: { os: 'ubuntu' },
+          ttlMinutes: 60,
+          purpose: 'one budget',
+        }),
         { message: refused },
       )
       let read = await readBudget()
