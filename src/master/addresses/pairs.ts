@@ -1,3 +1,4 @@
+import type { EventEmitter } from 'node:events'
 import type { CloudAccount } from '../cloud/accounts.js'
 import {
   ProviderError,
@@ -6,15 +7,25 @@ import {
   type ReservedIp,
 } from '../cloud/digitalocean.js'
 import type { MasterDatabase } from '../database.js'
+import type { OfferFilter } from '../machines/catalog.js'
+import {
+  MachineRefusal,
+  type MachineAddresses,
+  type MachineRequest,
+  type MachineRow,
+} from '../machines/machines.js'
+import type { MachineProvider, PlatformOffer } from '../machines/providers.js'
 import type { Actor } from '../roles.js'
 import type { Settings } from '../settings.js'
 import { storedPairs, type StoredAddressPair } from './settings.js'
 import type {
   AddressCandidate,
   AddressCandidates,
+  AddressClaim,
   AddressHeld,
   AddressPair,
   AddressPairs as AddressPairsAnswer,
+  AddressReleased,
   AddressRemoved,
 } from '../../shared/api/index.js'
 
@@ -66,11 +77,39 @@ export interface AddressPairsOptions {
   accounts: () => CloudAccount[]
   /** An account's provider; undefined for an account with no key. */
   providerOf: (account: string) => CloudProvider | undefined
+  log?: (line: string) => void
 }
+
+/** A provider that can read, assign and unassign reserved IPs. */
+type ReservedIps = Required<
+  Pick<CloudProvider, 'reservedIp' | 'assignReservedIp' | 'unassignReservedIp'>
+>
+
+/** The master's own actors, as its audit rows name them. */
+const masterActor = (label: string): Actor => ({ role: 'admin', label })
+
+/** The states a machine can take a pair in. */
+const CLAIMABLE = ['initializing', 'ready', 'init-failed']
+
+/** A machine that is not being torn down. */
+const LIVE = ['creating', ...CLAIMABLE]
 
 /** Orders by name. */
 const byName = (a: { name: string }, b: { name: string }): number =>
   a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+
+/**
+ * Why a destroyed machine's pair was released, from the machine's
+ * `reason`: `ttl`, `stuck`, `create-failed` or `host-key-mismatch` by
+ * prefix, else `destroy` (a request, or an init failure's reason that
+ * destroy keeps).
+ */
+export function releaseVia(reason: string | null): ReleaseVia {
+  if (reason === 'ttl') return 'ttl'
+  for (const word of ['stuck', 'create-failed', 'host-key-mismatch'] as const)
+    if (reason?.startsWith(word) === true) return word
+  return 'destroy'
+}
 
 /** What a live read of an account found: the candidates, and each one's record. */
 interface LiveRead extends AddressCandidates {
@@ -89,14 +128,71 @@ const OPEN = "state IN ('pending','assigned','outside','gone')"
  * where each pair is lives in `address_assignments`, and what makes a pair
  * unusable (`invalid`) is a finding kept in memory.
  */
-export class AddressPairs {
+export class AddressPairs implements MachineAddresses {
   /** Pairs that cannot be used, and why. */
   private readonly findings = new Map<string, string>()
+  /** Each pair's lock: the tail of the work queued on it. */
+  private readonly locks = new Map<string, Promise<void>>()
+  /** Work that writes after a request or an event, until it settles. */
+  private readonly tasks = new Set<Promise<void>>()
+  private stopped = false
 
   constructor(private readonly options: AddressPairsOptions) {}
 
   private get db(): MasterDatabase['db'] {
     return this.options.database.db
+  }
+  private now(): number {
+    return this.options.database.now()
+  }
+  private log(line: string): void {
+    ;(this.options.log ?? console.log)(line)
+  }
+
+  /**
+   * Runs `body` holding one pair's lock: every step that reads or changes
+   * where a pair is assigned runs under it, one at a time, in order.
+   */
+  private async locked<T>(name: string, body: () => Promise<T>): Promise<T> {
+    const before = this.locks.get(name)
+    let done!: () => void
+    const mine = new Promise<void>((resolve) => (done = resolve))
+    const tail = (before ?? Promise.resolve()).then(async () => await mine)
+    this.locks.set(name, tail)
+    try {
+      await before
+      return await body()
+    } finally {
+      done()
+      if (this.locks.get(name) === tail) this.locks.delete(name)
+    }
+  }
+
+  /** Whether a pair's lock is held: a claim, release or destroy in flight. */
+  lockHeld(name: string): boolean {
+    return this.locks.has(name)
+  }
+
+  /**
+   * Runs work that writes, kept until it settles so `stop()` can wait for
+   * it; refused once the pool is stopping.
+   */
+  private async track<T>(work: () => Promise<T>): Promise<T> {
+    if (this.stopped) throw new AddressRefusal(503, 'The master is stopping')
+    const task = work()
+    const settled = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.tasks.add(settled)
+    void settled.finally(() => this.tasks.delete(settled))
+    return await task
+  }
+
+  /** Refuses new work, then waits for every tracked piece of work to end. */
+  async stop(): Promise<void> {
+    this.stopped = true
+    while (this.tasks.size > 0) await Promise.all([...this.tasks])
   }
 
   /** The pool, as stored: by name. */
@@ -440,5 +536,476 @@ export class AddressPairs {
       if (open?.state === 'outside' || open?.state === 'gone')
         this.close(open.id, 'reconcile')
     })
+  }
+
+  /** A pool pair by name. */
+  private pair(name: string): StoredAddressPair | undefined {
+    return this.pool().find((pair) => pair.name === name)
+  }
+
+  /** A pair's state, as the listing answers it. */
+  private stateOf(pair: StoredAddressPair): AddressPair['state'] {
+    return this.view(pair).state
+  }
+
+  /** The regions where the pool has a pair that is not `invalid` in an account. */
+  usableRegions(account: string): Set<string> {
+    return this.regionsWhere(account, (state) => state !== 'invalid')
+  }
+
+  /** The regions of an account's pool pairs whose state passes `test`. */
+  private regionsWhere(
+    account: string,
+    test: (state: AddressPair['state']) => boolean,
+  ): Set<string> {
+    return new Set(
+      this.pool()
+        .filter((pair) => pair.account === account && test(this.stateOf(pair)))
+        .map((pair) => pair.region),
+    )
+  }
+
+  /** The first `free` pair, by name, in an account and region. */
+  private firstFree(
+    account: string,
+    region: string,
+  ): StoredAddressPair | undefined {
+    return this.pool().find(
+      (pair) =>
+        pair.account === account &&
+        pair.region === region &&
+        this.stateOf(pair) === 'free',
+    )
+  }
+
+  /** A machine's open claim: `pending` or `assigned`. */
+  claimOf(machine: string): AssignmentRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM address_assignments WHERE machine=? AND state IN ('pending','assigned')",
+      )
+      .get(machine) as AssignmentRow | undefined
+  }
+
+  private machineRow(id: string): MachineRow | undefined {
+    return this.db.prepare('SELECT * FROM test_machines WHERE id=?').get(id) as
+      | MachineRow
+      | undefined
+  }
+
+  /** An account's provider, able to assign reserved IPs. */
+  private cloud(account: string): ReservedIps {
+    const provider = this.options.providerOf(account)
+    if (
+      provider?.reservedIp == null ||
+      provider.assignReservedIp == null ||
+      provider.unassignReservedIp == null
+    )
+      throw new ProviderError(
+        `Account ${account} cannot assign reserved IPs`,
+        'other',
+      )
+    return provider as ReservedIps
+  }
+
+  /** Writes a pair's `pending` row for a machine. */
+  private pending(
+    pair: StoredAddressPair,
+    machine: string,
+    actor: Actor,
+    via: 'request' | 'create',
+  ): void {
+    this.db
+      .prepare(
+        "INSERT INTO address_assignments(name,ip,account,machine,droplet,state,claimed_by,via,created_at) VALUES(?,?,?,?,NULL,'pending',?,?,?)",
+      )
+      .run(
+        pair.name,
+        pair.ip,
+        pair.account,
+        machine,
+        actor.label,
+        via,
+        this.now(),
+      )
+  }
+
+  /**
+   * Under the pair's lock, with its `pending` row written: reads the IP
+   * from DigitalOcean now, refuses one on another droplet (the row
+   * `released` with `failed` and the pair marked `outside`), assigns it to
+   * the droplet unless it is there already, and records the claim. Answers
+   * when it was assigned. An IP still on the droplet of a Mason machine
+   * being torn down is not refused: that machine's release has closed its
+   * claim, and the assign moves the IP (DigitalOcean's 422 while that
+   * droplet settles is asked again).
+   */
+  private async assign(
+    row: AssignmentRow,
+    droplet: string,
+    actor: Actor,
+  ): Promise<number> {
+    const cloud = this.cloud(row.account)
+    const live = await cloud.reservedIp(row.ip)
+    const elsewhere = live?.dropletId
+    if (elsewhere != null && elsewhere !== droplet) {
+      const holder = this.dropletMachine(row.account, elsewhere)
+      if (holder == null || LIVE.includes(holder.state)) {
+        this.options.database.transaction(() => {
+          this.close(row.id, 'failed')
+          this.markOutside(row.name, elsewhere, actor)
+        })
+        throw new AddressRefusal(
+          409,
+          `Address pair ${row.name} is assigned outside Mason`,
+        )
+      }
+    }
+    if (elsewhere !== droplet) await cloud.assignReservedIp(row.ip, droplet)
+    const at = this.now()
+    this.options.database.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE address_assignments SET state='assigned', droplet=?, assigned_at=? WHERE id=?",
+        )
+        .run(droplet, at, row.id)
+      this.options.database.audit(
+        actor,
+        'addressPair.claim',
+        `${row.name} ${row.machine}`,
+      )
+    })
+    return at
+  }
+
+  /**
+   * Why a machine cannot take a pair now (a 404 or 409), or the pair it
+   * takes: the named one, else the first free one in its account and region.
+   */
+  private claimable(
+    machine: MachineRow,
+    name: string | undefined,
+  ): StoredAddressPair {
+    const id = machine.id
+    if (!CLAIMABLE.includes(machine.state))
+      throw new AddressRefusal(409, `Machine ${id} is ${machine.state}`)
+    const account = machine.account
+    if (
+      machine.provider !== 'digitalocean' ||
+      account == null ||
+      machine.provider_id == null ||
+      !this.pool().some(
+        (pair) => pair.account === account && pair.region === machine.region,
+      )
+    )
+      throw new AddressRefusal(409, `Machine ${id} cannot take an address pair`)
+    const open = this.claimOf(id)
+    if (open != null)
+      throw new AddressRefusal(409, `Machine ${id} already has ${open.name}`)
+    if (name == null) {
+      const free = this.firstFree(account, machine.region)
+      if (free == null)
+        throw new AddressRefusal(
+          409,
+          `No free address pair in ${machine.region}`,
+        )
+      return free
+    }
+    const pair = this.pair(name)
+    if (pair == null) throw new AddressRefusal(404, `No address pair ${name}`)
+    if (pair.account !== account)
+      throw new AddressRefusal(
+        409,
+        `Address pair ${name} belongs to account ${pair.account}; machine ${id} to ${account}`,
+      )
+    if (pair.region !== machine.region)
+      throw new AddressRefusal(
+        409,
+        `Address pair ${name} is in ${pair.region}; machine ${id} is in ${machine.region}`,
+      )
+    const state = this.stateOf(pair)
+    if (state !== 'free')
+      throw new AddressRefusal(409, `Address pair ${name} is ${state}`)
+    return pair
+  }
+
+  /**
+   * `POST /api/v2/test-machines/:id/address`: assigns a pool pair to a live
+   * machine the actor may reach (the route checks access) and records it.
+   */
+  async claim(
+    actor: Actor,
+    id: string,
+    name: string | undefined,
+  ): Promise<AddressClaim> {
+    return await this.track(async () => {
+      // A named pair is checked under its lock, so a claim of a pair whose
+      // release is in flight waits for it; with no name, the first free one,
+      // picked again when another took it before its lock was had.
+      for (;;) {
+        const answer = await this.claimOnce(actor, id, name)
+        if (answer != null) return answer
+      }
+    })
+  }
+
+  /** One try of `claim`: undefined when no name was given and the pair picked was taken meanwhile. */
+  private async claimOnce(
+    actor: Actor,
+    id: string,
+    name: string | undefined,
+  ): Promise<AddressClaim | undefined> {
+    const first = this.machineRow(id)
+    if (first == null) throw new AddressRefusal(404, `No test machine ${id}`)
+    const chosen = name ?? this.claimable(first, undefined).name
+    return await this.locked(chosen, async () => {
+      const machine = this.machineRow(id)!
+      const pair = this.claimable(machine, name)
+      if (pair.name !== chosen) return undefined
+      this.pending(pair, id, actor, 'request')
+      const row = this.claimOf(id)!
+      let assignedAt: number
+      try {
+        assignedAt = await this.assign(row, machine.provider_id!, actor)
+      } catch (error) {
+        if (error instanceof AddressRefusal) throw error
+        if (this.claimOf(id)?.state === 'pending') this.close(row.id, 'failed')
+        if (error instanceof ProviderError)
+          throw new AddressRefusal(502, error.message)
+        throw error
+      }
+      return {
+        name: pair.name,
+        ip: pair.ip,
+        region: pair.region,
+        machine: id,
+        assignedAt,
+      }
+    })
+  }
+
+  /**
+   * `DELETE /api/v2/test-machines/:id/address`: unassigns the machine's pair
+   * at DigitalOcean, only while DigitalOcean still has it on the machine's
+   * droplet, and closes its claim. An IP moved elsewhere is left where it
+   * is.
+   */
+  async release(actor: Actor, id: string): Promise<AddressReleased> {
+    return await this.track(async () => {
+      const open = this.claimOf(id)
+      if (open == null)
+        throw new AddressRefusal(404, `Machine ${id} has no address pair`)
+      return await this.locked(open.name, async () => {
+        const row = this.claimOf(id)
+        if (row == null)
+          throw new AddressRefusal(404, `Machine ${id} has no address pair`)
+        if (row.state === 'assigned')
+          try {
+            await this.unassignFromDroplet(row)
+          } catch (error) {
+            if (error instanceof ProviderError)
+              throw new AddressRefusal(502, error.message)
+            throw error
+          }
+        this.options.database.transaction(() => {
+          this.close(row.id, 'request')
+          this.options.database.audit(
+            actor,
+            'addressPair.release',
+            `${row.name} ${id}`,
+          )
+        })
+        return { released: row.name }
+      })
+    })
+  }
+
+  /**
+   * Listens for test machines' teardowns: each one's pair is released
+   * without holding the teardown up.
+   */
+  listen(machines: EventEmitter): void {
+    machines.on('destroying', (id: string) => {
+      if (this.claimOf(id) == null) return
+      this.track(async () => {
+        await this.destroyed(id)
+      }).catch((error: unknown) =>
+        this.log(
+          `The address pair of test machine ${id} was not released: ${(error as Error).message}`,
+        ),
+      )
+    })
+  }
+
+  /**
+   * Unassigns a claim's IP only while DigitalOcean still has it on the
+   * claim's droplet: the unassign takes the IP off whichever droplet holds
+   * it, so one moved outside Mason is never taken off its new droplet. The
+   * unassign checks the droplet again once any action holding the IP (a
+   * move under way) has finished.
+   */
+  private async unassignFromDroplet(row: AssignmentRow): Promise<void> {
+    if (row.droplet == null) return
+    const cloud = this.cloud(row.account)
+    const live = await cloud.reservedIp(row.ip)
+    if (live?.dropletId === row.droplet)
+      await cloud.unassignReservedIp(row.ip, row.droplet)
+  }
+
+  /**
+   * A machine's teardown started: under its pair's lock, an assigned IP
+   * still on the machine's droplet is unassigned (best effort: DigitalOcean
+   * also drops it with the droplet) and the claim is closed with the word
+   * the machine's reason gives.
+   */
+  private async destroyed(id: string): Promise<void> {
+    const open = this.claimOf(id)
+    if (open == null) return
+    await this.locked(open.name, async () => {
+      const row = this.claimOf(id)
+      if (row == null) return
+      const via = releaseVia(this.machineRow(id)?.reason ?? null)
+      if (row.state === 'assigned')
+        try {
+          await this.unassignFromDroplet(row)
+        } catch (error) {
+          this.log(
+            `Address pair ${row.name} could not be unassigned from test machine ${id}; DigitalOcean drops it with the droplet: ${(error as Error).message}`,
+          )
+        }
+      this.options.database.transaction(() => {
+        this.close(row.id, via)
+        this.options.database.audit(
+          masterActor(`master ${via}`),
+          'addressPair.release',
+          `${row.name} ${id}`,
+        )
+      })
+    })
+  }
+
+  /** The filter a request with a pair resolves through (`MachineAddresses`). */
+  filter(request: MachineRequest): OfferFilter | undefined {
+    if (request.addressPair !== true) return undefined
+    const refusal = (platform: string): string =>
+      `No free address pair in a region that offers ${platform}`
+    const name = request.addressPairName
+    if (name == null) {
+      // Each account's regions with a free pair, read once per request.
+      const free = new Map<string, Set<string>>()
+      const freeIn = (account: string): Set<string> => {
+        let regions = free.get(account)
+        if (regions == null) {
+          regions = this.regionsWhere(account, (state) => state === 'free')
+          free.set(account, regions)
+        }
+        return regions
+      }
+      return {
+        holds: (provider, offer): boolean =>
+          provider.name === 'digitalocean' &&
+          provider.account != null &&
+          freeIn(provider.account).has(offer.region),
+        refusal,
+      }
+    }
+    const pair = this.pair(name)
+    if (pair == null) throw new MachineRefusal(422, `No address pair ${name}`)
+    const state = this.stateOf(pair)
+    if (state !== 'free')
+      throw new MachineRefusal(422, `Address pair ${name} is ${state}`)
+    return {
+      holds: (provider, offer): boolean =>
+        provider.name === 'digitalocean' &&
+        provider.account === pair.account &&
+        offer.region === pair.region,
+      refusal,
+    }
+  }
+
+  /**
+   * Holds a pair for a machine being made, inside its create transaction:
+   * the named one, else the first free one in the offer's account and
+   * region. None free now is a 422 and nothing is written.
+   */
+  hold(
+    id: string,
+    request: MachineRequest,
+    provider: MachineProvider,
+    offer: PlatformOffer,
+    actor: Actor,
+  ): void {
+    const account = provider.account
+    const name = request.addressPairName
+    const pair =
+      name != null
+        ? this.pair(name)
+        : account == null
+          ? undefined
+          : this.firstFree(account, offer.region)
+    if (name != null) {
+      const state = pair == null ? undefined : this.stateOf(pair)
+      if (pair == null) throw new MachineRefusal(422, `No address pair ${name}`)
+      if (state !== 'free')
+        throw new MachineRefusal(422, `Address pair ${name} is ${state}`)
+    }
+    if (
+      pair == null ||
+      pair.account !== account ||
+      pair.region !== offer.region
+    )
+      throw new MachineRefusal(
+        422,
+        `No free address pair in a region that offers ${offer.os} ${offer.version}`,
+      )
+    this.pending(pair, id, actor, 'create')
+  }
+
+  /**
+   * Assigns a machine's held pair once its address is known; an assigned
+   * one is left as it is. Throws the sentence the machine is destroyed
+   * with when it cannot.
+   */
+  async attach(id: string): Promise<void> {
+    const open = this.claimOf(id)
+    if (open?.state !== 'pending') return
+    await this.track(async () => {
+      await this.locked(open.name, async () => {
+        const row = this.claimOf(id)
+        if (row?.state !== 'pending') return
+        const droplet = this.machineRow(id)?.provider_id
+        if (droplet == null)
+          throw new Error(
+            `test machine ${id} has no droplet to assign ${row.name} to`,
+          )
+        await this.assign(row, droplet, masterActor('master create'))
+      })
+    })
+  }
+
+  /** The init script's `MASON_ADDRESS_NAME` and `MASON_ADDRESS_IP`. */
+  initEnv(id: string): Record<string, string> | undefined {
+    const pair = this.pairOf(id)
+    return pair == null
+      ? undefined
+      : { MASON_ADDRESS_NAME: pair.name, MASON_ADDRESS_IP: pair.ip }
+  }
+
+  /** The pair a machine holds, pending or assigned. */
+  pairOf(id: string): { name: string; ip: string } | undefined {
+    const row = this.claimOf(id)
+    return row == null ? undefined : { name: row.name, ip: row.ip }
+  }
+
+  /** The Mason test machine on a droplet of an account, the latest one. */
+  private dropletMachine(
+    account: string,
+    droplet: string,
+  ): MachineRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM test_machines WHERE provider='digitalocean' AND account=? AND provider_id=? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(account, droplet) as MachineRow | undefined
   }
 }

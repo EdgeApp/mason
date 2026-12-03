@@ -140,6 +140,17 @@ export interface PlatformRequest {
 /** A request no offer satisfies: 422, with the reason that cut the last candidate. */
 export class NoPlatform extends Error {}
 
+/**
+ * A further test an offer must pass, after the capability flags: the
+ * address pool's, which keeps the offers whose account and region have a
+ * free pair. `refusal` is the 422 sentence when none is left, given the
+ * platform (`ubuntu 24.04`).
+ */
+export interface OfferFilter {
+  holds(provider: MachineProvider, offer: PlatformOffer): boolean
+  refusal(platform: string): string
+}
+
 /** The platform a request resolved to: the offer, the provider and the size. */
 export interface Resolved {
   provider: MachineProvider
@@ -158,12 +169,14 @@ const requestText = (request: PlatformRequest): string =>
  * version is in range and, for `lts`, is LTS; the newest version; among
  * its offers whose region has every capability the request sets, the
  * cheapest size meeting the minimums, ties going to the `regions` order,
- * then the provider order, then the provider's own region order.
+ * then the provider order, then the provider's own region order. `accept`,
+ * when given, narrows the offers after the capability flags.
  */
 export function resolve(
   request: PlatformRequest,
   gathered: Pick<GatheredOffers, 'answered'>,
   regions: string[] = [],
+  accept?: OfferFilter,
 ): Resolved {
   const range = parseRange(request.version)
   const arch = request.arch ?? 'x64'
@@ -194,6 +207,12 @@ export function resolve(
     offers = offers.filter(({ offer }) => offer.capabilities[flag])
     if (offers.length === 0)
       throw new NoPlatform(`No region offers ${flag} for ${named}`)
+  }
+  if (accept != null) {
+    offers = offers.filter(({ provider, offer }) =>
+      accept.holds(provider, offer),
+    )
+    if (offers.length === 0) throw new NoPlatform(accept.refusal(named))
   }
   let sizes = offers.flatMap((entry) =>
     entry.offer.sizes.map((size) => ({ ...entry, size })),

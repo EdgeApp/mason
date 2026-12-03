@@ -80,6 +80,7 @@ import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { addressPairsArea } from './addresses/settings.js'
+import { withAddressPairs } from './addresses/capabilities.js'
 import { CloudSpend, monthStart } from './machines/spend.js'
 import { OnwardConnections } from './relay/onward.js'
 import { auditRecords, type RelayRecords } from './relay/records.js'
@@ -702,6 +703,8 @@ export class Master {
         this.settings.value('testMachines') as TestMachinesSetting | undefined,
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
+      wrap: (provider): MachineProvider =>
+        withAddressPairs(provider, this.addressPairs),
     })
     this.settings.register('addressPairs', addressPairsArea)
     this.addressPairs = new AddressPairs({
@@ -710,6 +713,7 @@ export class Master {
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       providerOf: (account): CloudProvider | undefined =>
         this.pools.providerOf(account),
+      log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.storageLocations = new StorageLocations(this.database, this.settings)
     // Every Space new builds go to becomes a storage location that stays.
@@ -936,8 +940,10 @@ export class Master {
       }),
       outboundStream: async (id): Promise<Duplex> =>
         await Promise.resolve(this.reaches.take(id)),
+      addresses: (): AddressPairs => this.addressPairs,
       ...options.testMachines?.timings,
     })
+    this.addressPairs.listen(this.testMachines)
     this.cloudSpend.register(this.testMachines.spendSource())
     this.relay = new SshRelay({
       database: this.database,
@@ -1419,6 +1425,8 @@ export class Master {
     await this.reaper.stop()
     this.relay.stop()
     await this.testMachines.stop()
+    // The last teardowns' pair releases are written before the backup.
+    await this.addressPairs.stop()
     // The links end after the database may have closed: nothing records it.
     this.reaches.removeAllListeners()
     this.reaches.close()

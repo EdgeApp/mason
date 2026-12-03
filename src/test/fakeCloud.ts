@@ -380,6 +380,23 @@ export class FakeCloud implements CloudProvider {
   removeReservedIp(ip: string): void {
     this.reservedIpList.delete(ip)
   }
+  /** Calls held open, by kind, until their release is called. */
+  private readonly ipHolds = new Map<string, Promise<void>>()
+  /**
+   * Holds the next `assign` or `unassign` call open (after it is recorded,
+   * before it acts) until the function returned is called.
+   */
+  holdIp(call: 'assign' | 'unassign'): () => void {
+    let release!: () => void
+    this.ipHolds.set(call, new Promise<void>((resolve) => (release = resolve)))
+    return () => release()
+  }
+  private async ipHeld(call: string): Promise<void> {
+    const hold = this.ipHolds.get(call)
+    if (hold == null) return
+    this.ipHolds.delete(call)
+    await hold
+  }
   async reservedIps(): Promise<ReservedIp[]> {
     return [...this.reservedIpList.values()].map((entry) => ({ ...entry }))
   }
@@ -390,6 +407,7 @@ export class FakeCloud implements CloudProvider {
   }
   async assignReservedIp(ip: string, dropletId: string): Promise<void> {
     this.ipCalls.push(`assign ${ip} ${dropletId}`)
+    await this.ipHeld('assign')
     const entry = this.reservedIpList.get(ip)
     if (entry == null)
       throw new ProviderError(`Fake has no reserved IP ${ip}`, 'missing')
@@ -411,6 +429,7 @@ export class FakeCloud implements CloudProvider {
     )
       return
     this.ipCalls.push(`unassign ${ip}`)
+    await this.ipHeld('unassign')
     const entry = this.reservedIpList.get(ip)
     if (entry != null) delete entry.dropletId
   }

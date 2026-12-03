@@ -19,16 +19,18 @@ import (
 )
 
 const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
-   mason machine create <os>@<range> --ttl <duration> [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--snapshot] [--no-wait] [--json]
+   mason machine create <os>@<range> --ttl <duration> [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--snapshot] [--no-wait] [--json]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
    mason machine logs <id> [--follow]
    mason machine destroy <id>
    mason machine spend [--by key|project] [--month YYYY-MM] [--json]
+   mason machine address claim <id> [<name>] [--json]
+   mason machine address release <id>
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // machineLine is the one-line usage a usage error prints.
-const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM]"
+const machineLine = "mason machine platforms [<os>@<range>] | create <os>@<range> --ttl <duration> | list [--all] | show <id> | logs <id> [--follow] | destroy <id> | spend [--by key|project] [--month YYYY-MM] | address claim <id> [<name>] | address release <id>"
 
 func machineCommand(version string) *cli.Command {
 	return command("machine", "Ask a master for test machines by platform", machineUsage+`
@@ -55,6 +57,14 @@ list shows your machines (--all: every machine), show one machine, logs its
 init output (--follow until the script ends), destroy ends a machine and
 waits until it is destroyed, and spend sums a month's spend (UTC; this month
 by default) by key or by project.
+--address-pair gives the machine one of the master's DNS/IP address pairs
+(mason address), in a region that has a free one; --address-pair-name
+names the pair. The pair's reserved IP is assigned once the machine is up,
+before its init script, which runs with MASON_ADDRESS_NAME and
+MASON_ADDRESS_IP. address claim assigns a free pair (the one named, else
+the first in the machine's region) to a live machine, and address release
+takes it off; destroying a machine releases its pair. list shows each
+machine's capability flags and pair, and show its pair.
 Over HTTPS only (--target, else MASON_TARGET, else the builds default): a
 control socket is refused.`, func(c *cli.Context, argv []string) error {
 		return machine(envOf(c, version), argv)
@@ -156,7 +166,7 @@ func machine(env Env, argv []string) error {
 			return machinePlatformsCommand(env, a)
 		}
 	case "create":
-		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init"),
+		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot", "--no-wait"})
 		if err != nil {
 			return err
@@ -188,6 +198,28 @@ func machine(env Env, argv []string) error {
 		}
 		if len(a.positional) == 0 {
 			return machineSpend(env, a)
+		}
+	case "address":
+		if len(rest) == 0 {
+			break
+		}
+		switch rest[0] {
+		case "claim":
+			a, err := parseArgs(rest[1:], valued(), []string{"--json"})
+			if err != nil {
+				return err
+			}
+			if len(a.positional) == 1 || len(a.positional) == 2 {
+				return machineAddressClaim(env, a)
+			}
+		case "release":
+			a, err := parseArgs(rest[1:], valued(), nil)
+			if err != nil {
+				return err
+			}
+			if len(a.positional) == 1 {
+				return machineAddressRelease(env, a)
+			}
 		}
 	}
 	return machineUsageError()
@@ -347,6 +379,14 @@ type machineRequest struct {
 	PublicIP    bool     `json:"publicIp,omitempty"`
 	AddressPair bool     `json:"addressPair,omitempty"`
 	Snapshot    bool     `json:"snapshot,omitempty"`
+	// AddressPairName names the pair; it implies AddressPair.
+	AddressPairName string `json:"addressPairName,omitempty"`
+}
+
+// machinePair is the address pair a machine holds.
+type machinePair struct {
+	Name string `json:"name"`
+	IP   string `json:"ip"`
 }
 
 // testMachine is a test machine as every route answers it (TestMachine).
@@ -363,6 +403,7 @@ type testMachine struct {
 	Region       string              `json:"region"`
 	Provider     string              `json:"provider"`
 	Capabilities machineCapabilities `json:"capabilities"`
+	AddressPair  *machinePair        `json:"addressPair"`
 	State        string              `json:"state"`
 	Reason       string              `json:"reason"`
 	Purpose      string              `json:"purpose"`
@@ -479,7 +520,7 @@ func machineCreate(env Env, a *args) error {
 		versions = "*"
 	}
 	body.Platform.OS, body.Platform.Version, body.Platform.LTS = osName, versions, a.flags["--lts"]
-	v, err := a.singles("--ttl", "--arch", "--purpose", "--init")
+	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name")
 	if err != nil {
 		return err
 	}
@@ -512,6 +553,9 @@ func machineCreate(env Env, a *args) error {
 		body.InitScript = &s
 	}
 	body.PublicIP, body.AddressPair, body.Snapshot = a.flags["--public-ip"], a.flags["--address-pair"], a.flags["--snapshot"]
+	if v[4] != "" {
+		body.AddressPair, body.AddressPairName = true, v[4]
+	}
 	r, err := machineRemote(env, a)
 	if err != nil {
 		return err
@@ -623,9 +667,15 @@ func machineList(env Env, a *args) error {
 		return err
 	}
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tPLATFORM\tSTATE\tREGION\tPROVIDER\tEXPIRES\tPURPOSE")
+	fmt.Fprintln(w, "ID\tPLATFORM\tSTATE\tREGION\tPROVIDER\tEXPIRES\tFLAGS\tADDRESS\tPURPOSE")
 	for _, m := range machines {
-		fmt.Fprintf(w, "%s\t%s %s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Platform.OS, m.Platform.Version, m.State, m.Region, m.Provider, machineTime(m.ExpiresAt), m.Purpose)
+		address := "-"
+		if m.AddressPair != nil {
+			address = m.AddressPair.Name
+		}
+		// The flags are one cell: the words joined by commas.
+		flags := strings.ReplaceAll(m.Capabilities.words(), " ", ",")
+		fmt.Fprintf(w, "%s\t%s %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Platform.OS, m.Platform.Version, m.State, m.Region, m.Provider, machineTime(m.ExpiresAt), flags, address, m.Purpose)
 	}
 	return w.Flush()
 }
@@ -655,6 +705,9 @@ func machineShow(env Env, a *args) error {
 	field("region", m.Region)
 	field("provider", m.Provider)
 	field("capabilities", m.Capabilities.words())
+	if m.AddressPair != nil {
+		field("address", fmt.Sprintf("%s (%s)", m.AddressPair.Name, m.AddressPair.IP))
+	}
 	field("state", m.State)
 	if m.Reason != "" {
 		field("reason", m.Reason)
@@ -786,5 +839,51 @@ func machineSpend(env Env, a *args) error {
 		return err
 	}
 	_, err = fmt.Fprintf(env.Stdout, "Total $%.4f for %s\n", s.Total, s.Month)
+	return err
+}
+
+// machineAddressClaim is mason machine address claim.
+func machineAddressClaim(env Env, a *args) error {
+	r, err := machineRemote(env, a)
+	if err != nil {
+		return err
+	}
+	id, body := a.positional[0], map[string]string{}
+	if len(a.positional) == 2 {
+		body["name"] = a.positional[1]
+	}
+	var answer raw
+	if err := machineCall(env, r, "POST", machinePath(id, "/address"), body, &answer); err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printCompact(env.Stdout, answer)
+	}
+	var claim struct {
+		Name    string `json:"name"`
+		IP      string `json:"ip"`
+		Machine string `json:"machine"`
+	}
+	if err := json.Unmarshal(answer, &claim); err != nil {
+		return fmt.Errorf("the claim answer is not the JSON expected: %w", err)
+	}
+	_, err = fmt.Fprintf(env.Stdout, "Assigned %s (%s) to %s\n", claim.Name, claim.IP, claim.Machine)
+	return err
+}
+
+// machineAddressRelease is mason machine address release.
+func machineAddressRelease(env Env, a *args) error {
+	r, err := machineRemote(env, a)
+	if err != nil {
+		return err
+	}
+	id := a.positional[0]
+	var answer struct {
+		Released string `json:"released"`
+	}
+	if err := machineCall(env, r, "DELETE", machinePath(id, "/address"), nil, &answer); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(env.Stdout, "Released %s from %s\n", answer.Released, id)
 	return err
 }
