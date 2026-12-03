@@ -339,6 +339,11 @@ export class EngineSupervisor {
     }
   }
 
+  /** The engine binary it runs, once looked up (`start`). */
+  get binaryPath(): string | undefined {
+    return this.binary
+  }
+
   /** The principal key of the running engine, which signs its front socket's requests. */
   principalKey(): Buffer | undefined {
     return this.state === 'running' ? this.key : undefined

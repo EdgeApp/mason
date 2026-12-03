@@ -3220,3 +3220,69 @@ and deletes them when it is removed. Neither area reaches the host.
 `testDevices.read`) names lease holders: an account by its name, a key by
 its name on the master and as `key <id>` on the host; one it does not know
 is answered as given.
+
+### WebDriverAgent signing
+
+A physical iPhone or iPad runs WebDriverAgent signed with the master's
+Apple team, so no node needs a signing identity of its own. The team is
+`testDevices.appleTeam`, or the `apple` area's only team when it is unset;
+with several teams and no choice the node's `wda` status is `needsTeam`
+(`Choose a team for test devices`) and nothing is built. The bundle id is
+`<prefix>.mason.wda`, the prefix being `testDevices.wdaBundlePrefix` or the
+team's id, lowercased; the runner Xcode makes is
+`<prefix>.mason.wda.xctrunner`.
+
+When a node shares an iPhone, its push names the team (`engine.wda`), and
+its engine uses that team and bundle id for every iOS attach, whatever team
+a caller sends. After that push the master, through App Store Connect:
+
+1. registers each shared iPhone's UDID with the team, unless it is already
+   registered;
+2. keeps a current development certificate with its private key, creating
+   one when the team has none;
+3. reads the team's devices again and keeps a development profile for
+   `<prefix>.mason.wda.xctrunner` covering them, made again when the
+   devices, the certificate or the capabilities change or it expires within
+   14 days.
+
+It then sends the node `testDevices.wdaBuild` with the certificate, its key
+and the profile. A macOS node answers at once and builds in the
+background: a throwaway keychain under its scratch directory (on the search
+list only for the build), the profile installed, a copy of its engine's
+WebDriverAgent project signed per target (the runner with the profile and
+bundle id, the framework with the team and no profile), and `xcodebuild
+build-for-testing` once per iOS version of its shared iPhones into the
+engine's cache, where the engine finds it. The keychain, the profile and
+the copy are removed afterwards, and the node keeps no identity. Its
+`testDevices.wdaBuilt` event ends the build.
+
+The node's `wda` status in `GET /api/v2/nodes/:fingerprint/devices`:
+
+```ts
+import type { WdaStatus } from "@mason/api";
+
+export const wda: WdaStatus = {
+  team: "ABCDE12345",
+  profileExpires: 1825000000000,
+  builds: [{ osVersion: "18.6", digest: "9f2c…" }],
+  state: "ready",
+};
+```
+
+`state` is `building` from the node's answer, `ready` or `failed` (with its
+`error`, xcodebuild's last lines for a failed build) from the build's end,
+and `failed` with `The build on <node> did not finish` when no end comes
+within 30 minutes or the node's link drops. It is `pending` when no build
+was started since the master started (the node is offline, or has not been
+pushed yet). A failed build is tried again at the next push, and
+`POST /api/v2/nodes/:fingerprint/wda/build` (`testDevices.manage`; `master`
+names the master's own engine), the Nodes tab editor's "Build again", is
+`building` at once and builds again whatever the profile, after a check
+that is running unless that check sent a build; while the node is building
+it changes nothing. A node runs one build at a time: a check that finds a
+new build due (a newly shared iPhone, a new profile) while one runs sends
+it when the running build ends. A node still running a build the master
+lost track of (its link dropped, or the master restarted) refuses a new one
+naming the running build, and the master follows that build to its end,
+then checks again. The certificate and profile are checked again every six
+hours; a new profile is a new build.

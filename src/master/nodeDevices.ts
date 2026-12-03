@@ -25,6 +25,8 @@ import {
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSetting,
+  type WdaBuildRequest,
+  type WdaStatus,
 } from '../shared/api/testDevices.js'
 import { version as masonVersion } from '../version.js'
 import {
@@ -52,12 +54,16 @@ import {
 export const PUSH_DEBOUNCE_MS = 200
 /** The wait before a node whose seed could not be read is asked again. */
 export const SEED_RETRY_MS = 10_000
+/** How long a shared iPhone missing from a node's reports still counts as shared (a cable replugged, a reboot). */
+export const IPHONE_GONE_MS = 15 * 60 * 1000
 
 /** The master's own engine, configured in process (P5's `IN_PROCESS` rule). */
 export interface LocalTestDevices {
   apply(config: TestDevicesConfig): Promise<unknown>
   seed(): Promise<unknown>
   endLeases(devices: string[]): Promise<unknown>
+  /** Builds WebDriverAgent for the engine's shared iPhones (`testDevices.wdaBuild`). */
+  wdaBuild?(request: WdaBuildRequest): Promise<unknown>
 }
 
 /** A request a manager may correct: 400, or 404 / 409 by `status`. */
@@ -391,6 +397,16 @@ export class NodeDevices {
   private readonly retries = new Map<string, NodeJS.Timeout>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly reports = new Map<string, DiscoveredDevice[]>()
+  /**
+   * Each node's physical iPhones and iPads as last reported, kept while one
+   * is briefly away: `missingSince` is when a report first left it out, and
+   * it is dropped `IPHONE_GONE_MS` later.
+   */
+  private readonly iphones = new Map<
+    string,
+    Map<string, { device: DiscoveredDevice; missingSince?: number }>
+  >()
+  private readonly iphoneTimers = new Map<string, NodeJS.Timeout>()
   /** Nodes whose seed was settled on their current link: pushes may go. */
   private readonly ready = new Set<string>()
   private listening = false
@@ -404,11 +420,17 @@ export class NodeDevices {
       fingerprint: string
       /** The master's own name and mesh name, for its view. */
       own: () => { name: string; meshName?: string }
-      /** WebDriverAgent's team and bundle id for a node (a later milestone). */
+      /** WebDriverAgent's team and bundle id for a node that shares an iPhone. */
       wda?: (
         fingerprint: string,
       ) => { teamId: string; bundleId?: string } | undefined
+      /** WebDriverAgent's status for a node's view. */
+      wdaStatus?: (fingerprint: string) => WdaStatus | undefined
+      /** A node applied a push: WebDriverAgent's signing follows it. */
+      pushed?: (fingerprint: string) => void
       log: (line: string) => void
+      /** `IPHONE_GONE_MS`; a test shortens it. */
+      iphoneGoneMs?: number
     },
   ) {}
 
@@ -439,10 +461,15 @@ export class NodeDevices {
 
   stop(): void {
     this.stopped = true
-    for (const timer of [...this.timers.values(), ...this.retries.values()])
+    for (const timer of [
+      ...this.timers.values(),
+      ...this.retries.values(),
+      ...this.iphoneTimers.values(),
+    ])
       clearTimeout(timer)
     this.timers.clear()
     this.retries.clear()
+    this.iphoneTimers.clear()
   }
 
   private forget(fingerprint: string): void {
@@ -454,7 +481,80 @@ export class NodeDevices {
     this.applied.delete(fingerprint)
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
+    this.iphones.delete(fingerprint)
+    clearTimeout(this.iphoneTimers.get(fingerprint))
+    this.iphoneTimers.delete(fingerprint)
     this.ready.delete(fingerprint)
+  }
+
+  /** The master's own engine's WebDriverAgent build, when it runs one that can build. */
+  localWdaBuild():
+    | ((request: WdaBuildRequest) => Promise<unknown>)
+    | undefined {
+    const local = this.local
+    if (local?.wdaBuild == null) return undefined
+    return async (request) => await local.wdaBuild!(request)
+  }
+
+  /**
+   * The physical iPhones and iPads a node shares (offered), as its reports
+   * showed them: those WebDriverAgent is built for. One missing from the
+   * reports stays for `IPHONE_GONE_MS` (a cable replugged, a reboot), then
+   * is dropped (unplugged for good).
+   */
+  sharedIphones(fingerprint: string): DiscoveredDevice[] {
+    const seen = this.iphones.get(fingerprint)
+    if (seen == null || seen.size === 0) return []
+    const offered = new Set(
+      this.rows(fingerprint)
+        .filter((row) => row.unshare_after_lease === 0)
+        .map((row) => row.device),
+    )
+    return [...seen.values()]
+      .map((entry) => entry.device)
+      .filter((device) => offered.has(device.id))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  }
+
+  private get iphoneGoneMs(): number {
+    return this.options.iphoneGoneMs ?? IPHONE_GONE_MS
+  }
+
+  /**
+   * Drops the iPhones missing for `IPHONE_GONE_MS`, schedules a push when
+   * the shared iPhones are no longer `before` (the push names the team, and
+   * WebDriverAgent's check follows it), and wakes again when the next
+   * missing one is due to go.
+   */
+  private iphonesChanged(fingerprint: string, before: string): void {
+    const seen = this.iphones.get(fingerprint)
+    const gone = this.now() - this.iphoneGoneMs
+    let next: number | undefined
+    for (const [id, entry] of seen ?? []) {
+      if (entry.missingSince == null) continue
+      if (entry.missingSince <= gone) seen!.delete(id)
+      else next = Math.min(next ?? Infinity, entry.missingSince - gone)
+    }
+    const shape = this.iphoneShape(fingerprint)
+    if (shape !== before) this.schedulePush(fingerprint)
+    clearTimeout(this.iphoneTimers.get(fingerprint))
+    this.iphoneTimers.delete(fingerprint)
+    if (next == null || this.stopped) return
+    const timer = setTimeout(() => {
+      this.iphoneTimers.delete(fingerprint)
+      this.iphonesChanged(fingerprint, shape)
+    }, next + 1)
+    timer.unref()
+    this.iphoneTimers.set(fingerprint, timer)
+  }
+
+  private iphoneShape(fingerprint: string): string {
+    return JSON.stringify(
+      this.sharedIphones(fingerprint).map((device) => [
+        device.id,
+        device.osVersion ?? '',
+      ]),
+    )
   }
 
   /** The master's own engine: its seed is adopted, then it gets its configuration. */
@@ -824,6 +924,7 @@ export class NodeDevices {
         at: answer.appliedAt,
         ...(answer.warning == null ? {} : { error: answer.warning }),
       })
+      this.options.pushed?.(fingerprint)
     } catch (error) {
       if (error instanceof LinkError && error.code === 'not_allowed') {
         const version = this.options.registry.get(fingerprint)?.version ?? '?'
@@ -854,7 +955,24 @@ export class NodeDevices {
     )
       .filter((device): device is DiscoveredDevice => device != null)
       .slice(0, 1000)
+    const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
+    const seen =
+      this.iphones.get(fingerprint) ??
+      new Map<string, { device: DiscoveredDevice; missingSince?: number }>()
+    const now = this.now()
+    const reported = new Set<string>()
+    for (const device of devices)
+      if (device.platform === 'ios' && device.kind === 'device') {
+        seen.set(device.id, { device })
+        reported.add(device.id)
+      }
+    for (const [id, entry] of seen)
+      if (!reported.has(id) && entry.missingSince == null)
+        seen.set(id, { ...entry, missingSince: now })
+    this.iphones.set(fingerprint, seen)
+    // A shared iPhone appeared, changed its iOS or is gone: the push names the team.
+    this.iphonesChanged(fingerprint, before)
     const waiting = this.rows(fingerprint).filter(
       (row) => row.unshare_after_lease === 1,
     )
@@ -979,6 +1097,7 @@ export class NodeDevices {
     const engine = this.engineSettings(fingerprint)
     const notice = this.notices.get(fingerprint)
     const applied = this.applied.get(fingerprint) ?? null
+    const wda = this.options.wdaStatus?.(fingerprint)
     return {
       node,
       shared: rows.map((row) => this.deviceView(row)),
@@ -995,6 +1114,7 @@ export class NodeDevices {
         !this.ready.has(fingerprint) ||
         (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0),
       ...(notice == null ? {} : { notice }),
+      ...(wda == null ? {} : { wda }),
     }
   }
 
