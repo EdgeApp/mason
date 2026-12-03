@@ -21,6 +21,8 @@ type recordedAddresses struct {
 	ListEmpty         exchange `json:"listEmpty"`
 	ImportBoth        exchange `json:"importBoth"`
 	ListHeld          exchange `json:"listHeld"`
+	SpendMonth        exchange `json:"spendMonth"`
+	SpendBadMonth     exchange `json:"spendBadMonth"`
 }
 
 func loadAddresses(t *testing.T) recordedAddresses {
@@ -179,6 +181,8 @@ func TestAddressUsage(t *testing.T) {
 		{"address", "remove"},
 		{"address", "remove", "a", "b"},
 		{"address", "remove", "--json", "a"},
+		{"address", "spend", "x"},
+		{"address", "spend", "--month"},
 	} {
 		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
 			t.Errorf("%v: %v", argv, err)
@@ -187,6 +191,7 @@ func TestAddressUsage(t *testing.T) {
 	for _, argv := range [][]string{
 		{"address", "candidates", "--account", "a", "--account", "b"},
 		{"address", "import", "x", "--account", "a", "--account", "b"},
+		{"address", "spend", "--month", "2026-10", "--month", "2026-11"},
 	} {
 		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 || !strings.Contains(err.Error(), "may be given once") {
 			t.Errorf("%v: %v", argv, err)
@@ -201,6 +206,7 @@ func TestAddressUsage(t *testing.T) {
 		{"address", "candidates"},
 		{"address", "import", "x"},
 		{"address", "remove", "x"},
+		{"address", "spend"},
 	} {
 		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, append(argv, "--data", t.TempDir())...)
 		if exitCode(err) != 2 || !strings.Contains(err.Error(), "mason address needs an HTTPS target") {
@@ -215,9 +221,47 @@ func TestAddressUsage(t *testing.T) {
 
 func TestAddressHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "address", "--help")
-	for _, sub := range []string{"list [--available]", "candidates [--account <id>]", "import <name>...", "remove <name>"} {
+	for _, sub := range []string{"list [--available]", "candidates [--account <id>]", "import <name>...", "remove <name>", "spend [--month YYYY-MM]"} {
 		if err != nil || !strings.Contains(out, "mason address "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
+	}
+}
+
+func TestAddressSpend(t *testing.T) {
+	rec := loadAddresses(t)
+	thisMonth := rec.SpendMonth
+	thisMonth.Path = "/api/v2/addresses/spend"
+	m := newMachinesAPI(t, rec.SpendMonth, thisMonth, rec.SpendBadMonth)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "spend", "--month", "2026-10"}, m.args()...)...)
+	want := "NAME                IP            ACCOUNT  UNASSIGNED  ASSIGNED  OUTSIDE  GONE   DOLLARS\n" +
+		"pair-1.example.com  203.0.113.10  do-test  504.00h     240.00h   0.00h    0.00h  $3.7500\n" +
+		"pair-2.example.com  203.0.113.11  do-test  384.00h     0.00h     24.00h   0.00h  $2.8571\n" +
+		"Total for 2026-10: $6.6071 (not counted against the cloud budget)\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("spend = %q, %q, %v", out, errOut, err)
+	}
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, m.args()...)...); err != nil || out != want {
+		t.Errorf("spend this month = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "spend", "--month", "2026-10", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.SpendMonth.Answer) {
+		t.Errorf("spend --json = %q, %v", out, err)
+	}
+	_, _, err = runMachine(machineEnv(t), append([]string{"address", "spend", "--month", "2026-13"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 400: month is YYYY-MM" {
+		t.Errorf("a bad month: %v", err)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "GET /api/v2/addresses/spend?month=2026-10 GET /api/v2/addresses/spend GET /api/v2/addresses/spend?month=2026-10 GET /api/v2/addresses/spend?month=2026-13" {
+		t.Errorf("requests = %v", got)
+	}
+	empty := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/spend", Status: 200,
+		Answer: json.RawMessage(`{"month":"2026-12","pairs":[],"total":0}`)})
+	if out, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, empty.args()...)...); err != nil || out != "No address pairs in 2026-12\n" {
+		t.Errorf("empty = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/spend", Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("a list is not the answer: %v", err)
 	}
 }

@@ -111,7 +111,7 @@ describe('Master web API: administration, Install apps and Devices', function ()
         asCloudBudget,
         (await get('/api/v2/cloud/budget', as('manager'))).json,
       ),
-      { monthly: 200, spent: 0, testMachines: 0 },
+      { monthly: 200, spent: 0, testMachines: 0, addressPairs: 0 },
     )
     await master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: [

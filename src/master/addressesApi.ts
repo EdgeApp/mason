@@ -13,6 +13,7 @@ import type {
   AddressPairs,
   AddressReleased,
   AddressRemoved,
+  AddressSpend,
 } from '../shared/api/index.js'
 
 /** A query field given once, as text, or undefined. */
@@ -33,8 +34,8 @@ const refusals: ErrorRequestHandler = (error, req, res, next) => {
 }
 
 /**
- * `/api/v2/addresses`: the pool of DNS/IP address pairs. Listing needs
- * `testMachines.lease`; candidates, import and removal need
+ * `/api/v2/addresses`: the pool of DNS/IP address pairs. Listing and spend
+ * need `testMachines.lease`; candidates, import and removal need
  * `testMachines.manage`. `/api/v2/test-machines/:id/address` claims and
  * releases a machine's pair (`testMachines.lease`, on a machine the caller
  * may reach). Every route checks its permission before it reads the body,
@@ -49,11 +50,24 @@ export function addressesApi(master: Master): Router {
     if (res.locals.actor != null) next()
     else signedIn(req, res, next)
   })
+  // The routes answer once the start pass has settled the pool.
+  const reconciled: express.RequestHandler = (_req, _res, next) => {
+    master.addressPairs.ready().then(() => next(), next)
+  }
+  router.use('/api/v2/addresses', reconciled)
+  router.use('/api/v2/test-machines/:id/address', reconciled)
   router.get(
     '/api/v2/addresses/candidates',
     json(async (req, res): Promise<AddressCandidates> => {
       allow(actorOf(res), 'testMachines.manage')
       return await master.addressPairs.candidates(field(req, 'account'))
+    }),
+  )
+  router.get(
+    '/api/v2/addresses/spend',
+    json((req, res): AddressSpend => {
+      allow(actorOf(res), 'testMachines.lease')
+      return master.addressPairs.spend(field(req, 'month'))
     }),
   )
   router.get(

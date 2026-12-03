@@ -72,6 +72,11 @@ export interface CloudBudget {
   spent?: number
   /** The test machines' share of `spent`. */
   testMachines?: number
+  /**
+   * This month's dollars for the address pool's unassigned reserved IPs,
+   * outside `spent` and the budget.
+   */
+  addressPairs?: number
 }
 
 /** What Settings → Apple shows. */
@@ -157,6 +162,7 @@ export const asCloudBudget = asObject<CloudBudget>({
   notice: asOptional(asString),
   spent: asOptional(asNumber),
   testMachines: asOptional(asNumber),
+  addressPairs: asOptional(asNumber),
 })
 
 export const asCloudDomains = asArray(asString)

@@ -1,5 +1,5 @@
 {
-  "comment": "The address routes' answers, in this order, for do-test, a DigitalOcean account (the only one) whose reserved IPs are 203.0.113.10 in nyc3 (on no droplet) and 203.0.113.11 in sfo3 (on droplet 501, no Mason machine), and whose domain example.com has the A records pair-1 -> 203.0.113.10, pair-2 -> 203.0.113.11, www -> 198.51.100.5, and twice -> 203.0.113.10 and 198.51.100.6. Before listHeld, pair-1.example.com is assigned to tm-abcdefghij at 1796032800000 and pair-2.example.com is on droplet 501 (outside). addressesApi.test.ts checks each answer against the routes.",
+  "comment": "The address routes' answers, in this order, for do-test, a DigitalOcean account (the only one) whose reserved IPs are 203.0.113.10 in nyc3 (on no droplet) and 203.0.113.11 in sfo3 (on droplet 501, no Mason machine), and whose domain example.com has the A records pair-1 -> 203.0.113.10, pair-2 -> 203.0.113.11, www -> 198.51.100.5, and twice -> 203.0.113.10 and 198.51.100.6. Before listHeld, pair-1.example.com is assigned to tm-abcdefghij at 1796032800000 and pair-2.example.com is on droplet 501 (outside). Before spendMonth, pair-1.example.com joined the pool on 2026-10-01 and pair-2.example.com on 2026-10-15, pair-1.example.com was on tm-abcdefghij from 2026-10-02 to 2026-10-12, and pair-2.example.com on droplet 501 from 2026-10-20 to 2026-10-21. addressesApi.test.ts checks each answer against the routes.",
   "candidates": {
     "method": "GET",
     "path": "/api/v2/addresses/candidates",
@@ -207,6 +207,45 @@
           "state": "outside"
         }
       ]
+    }
+  },
+  "spendMonth": {
+    "method": "GET",
+    "path": "/api/v2/addresses/spend?month=2026-10",
+    "status": 200,
+    "answer": {
+      "month": "2026-10",
+      "pairs": [
+        {
+          "name": "pair-1.example.com",
+          "ip": "203.0.113.10",
+          "account": "do-test",
+          "unassignedHours": 504,
+          "assignedHours": 240,
+          "outsideHours": 0,
+          "goneHours": 0,
+          "dollars": 3.75
+        },
+        {
+          "name": "pair-2.example.com",
+          "ip": "203.0.113.11",
+          "account": "do-test",
+          "unassignedHours": 384,
+          "assignedHours": 0,
+          "outsideHours": 24,
+          "goneHours": 0,
+          "dollars": 2.857143
+        }
+      ],
+      "total": 6.607143
+    }
+  },
+  "spendBadMonth": {
+    "method": "GET",
+    "path": "/api/v2/addresses/spend?month=2026-13",
+    "status": 400,
+    "answer": {
+      "error": "month is YYYY-MM"
     }
   }
 }
