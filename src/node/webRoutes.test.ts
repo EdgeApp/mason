@@ -108,11 +108,14 @@ describe('The React app on a node', () => {
     )
   })
 
-  it('lets the shell start the password worker, and nothing compile WebAssembly but the worker', () => {
+  it('lets the shell start the password worker and play the viewer’s blob: media, and nothing compile WebAssembly but the worker', () => {
     assert.equal(
       shellContentSecurityPolicy,
-      `${contentSecurityPolicy}; worker-src 'self'`,
+      `${contentSecurityPolicy}; worker-src 'self'; media-src blob:`,
     )
+    // Only the shell plays media: no other policy names it.
+    assert(!contentSecurityPolicy.includes('media-src'))
+    assert(!masterContentSecurityPolicy.includes('media-src'))
     assert.doesNotMatch(shellContentSecurityPolicy, /wasm-unsafe-eval/)
   })
 

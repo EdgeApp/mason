@@ -1,15 +1,16 @@
 // Settings, on the master for managers and administrators
 // (screen-10-settings, screen-10b-settings-more): a section index beside the
 // cards — Apple ID and signing, API keys, GitHub, Host, Cluster, Storage,
-// Sign-in, Cloud budget, Device Farm, Node types, Logs — and links to the other
-// administration pages. Each card reads its own area and shows its own
-// loading, empty and error states. Everyone here reads; settings.change
-// edits GitHub, storage, the budget, Device Farm and node types, and reads
-// the host, the cluster's offline grace and the log store; administrators
-// (signIn.change) also change the host, the offline grace, the master
-// address, the sign-in methods and where the logs are kept; apple.change
-// signs the Apple ID in and sets signing up; keys.* create and revoke API
-// keys, a key's permissions narrowed to fewer than its role's.
+// Sign-in, Cloud budget, Device Farm, Node types, Logs, Test devices, Test
+// secrets — and links to the other administration pages. Each card reads its
+// own area and shows its own loading, empty and error states.
+// testDevices.manage edits Test devices and Test secrets. Everyone here reads;
+// settings.change edits GitHub, storage, the budget, Device Farm and node
+// types, and reads the host, the cluster's offline grace and the log store;
+// administrators (signIn.change) also change the host, the offline grace, the
+// master address, the sign-in methods and where the logs are kept;
+// apple.change signs the Apple ID in and sets signing up; keys.* create and
+// revoke API keys, a key's permissions narrowed to fewer than its role's.
 import { useState, type JSX } from 'react'
 import { asHostSetting, settingsPath } from '../../../../shared/api/settings.js'
 import type { Permission } from '../../../../shared/permissions.js'
@@ -28,6 +29,8 @@ import { KeysCard } from './keys.js'
 import { LogsCard } from './logs.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import { SignInCard } from './signIn.js'
+import { TestDevicesCard } from './testDevices.js'
+import { TestSecretsCard } from './testSecrets.js'
 
 /** The sections, in the order the cards come. */
 const SECTIONS: ReadonlyArray<{
@@ -47,6 +50,8 @@ const SECTIONS: ReadonlyArray<{
   { id: 'deviceFarm', label: 'Device Farm', needs: 'settings.change' },
   { id: 'nodeTypes', label: 'Node types', needs: 'settings.change' },
   { id: 'logs', label: 'Logs', needs: 'settings.change' },
+  { id: 'testDevices', label: 'Test devices', needs: 'testDevices.manage' },
+  { id: 'testSecrets', label: 'Test secrets', needs: 'testDevices.manage' },
 ]
 
 const RELATED: ReadonlyArray<{ to: string; label: string; icon: IconName }> = [
@@ -133,6 +138,12 @@ export function SettingsPage(): JSX.Element {
               <DeviceFarmCard />
               <NodeTypesCard />
               <LogsCard admin={admin} />
+            </>
+          )}
+          {may('testDevices.manage') && (
+            <>
+              <TestDevicesCard />
+              <TestSecretsCard />
             </>
           )}
         </div>

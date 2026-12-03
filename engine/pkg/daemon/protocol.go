@@ -783,7 +783,6 @@ type Info struct {
 	// FrontSocket is Mason's engine's front socket (listener.go).
 	FrontSocket string   `json:"frontSocket,omitempty"`
 	HTTPAddr    string   `json:"httpAddr,omitempty"`
-	WebAddr     string   `json:"webAddr,omitempty"`
 	StartedAt   string   `json:"startedAt"`
 	StartArgs   []string `json:"startArgs,omitempty"`
 	RunDir      string   `json:"runDir"`
