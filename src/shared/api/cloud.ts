@@ -82,7 +82,39 @@ export interface CloudCatalog {
   images: Array<{ slug: string; name: string }>
 }
 
+/** What `GET …/catalog` answers for the `aws` account Device Farm uses: the models the master's engine can launch. */
+export interface DeviceFarmCatalog {
+  models: Array<{
+    /** `df:<platform>:<slug>:<os>`. */
+    id: string
+    arn: string
+    platform: string
+    name: string
+    osVersion: string
+    formFactor?: string
+    manufacturer?: string
+    availability?: string
+    available: boolean
+  }>
+}
+
 export const asCloudProviderName = asValue('digitalocean', 'nomac', 'aws')
+
+export const asDeviceFarmCatalog = asObject<DeviceFarmCatalog>({
+  models: asArray(
+    asObject({
+      id: asString,
+      arn: asString,
+      platform: asString,
+      name: asString,
+      osVersion: asString,
+      formFactor: asOptional(asString),
+      manufacturer: asOptional(asString),
+      availability: asOptional(asString),
+      available: asBoolean,
+    }),
+  ),
+})
 
 export const asCloudAccountCheck = asObject<CloudAccountCheck>({
   state: asValue('ok', 'refused', 'timeout', 'unavailable', 'error'),

@@ -1,6 +1,8 @@
 import {
   asArray,
   asBoolean,
+  asEither,
+  asNull,
   asNumber,
   asObject,
   asOptional,
@@ -66,10 +68,22 @@ export interface NodeView {
 /** Who removes a node a person may not remove from the Nodes page. */
 export type NodeManager = 'master' | 'pool' | 'cloud'
 
+/** One account's (or every account's) Device Farm use this month. */
+export interface DeviceFarmMonth {
+  /** Dollars: closed sessions at their price, running ones for their minutes so far. */
+  dollars: number
+  minutes: number
+  sessions: number
+  /** Sessions still running. */
+  running: number
+}
+
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
-  /** Dollars a month the pools, test machines and test storage may spend together. */
+  /** Dollars a month the pools, test machines, test storage and Device Farm may spend together. */
   monthly: number
+  /** Dollars spent this month: the pools' machines and snapshots, and Device Farm. */
+  spent?: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
   /** Dollars spent this month across pools, test machines and their snapshots, and test storage. */
@@ -81,6 +95,16 @@ export interface CloudBudget {
    * outside `spent` and the budget.
    */
   addressPairs?: number
+  /** This month's Device Farm share, in all and by `aws` account. */
+  deviceFarm?: DeviceFarmMonth & {
+    byAccount: Record<
+      string,
+      DeviceFarmMonth & {
+        /** The account's own monthly Device Farm cap; null: none. */
+        monthlyBudget: number | null
+      }
+    >
+  }
 }
 
 /** What Settings → Apple shows. */
@@ -163,12 +187,32 @@ export const asNodeView = asObject<NodeView>({
 })
 export const asNodeViews = asArray(asNodeView)
 
+const deviceFarmMonthShape = {
+  dollars: asNumber,
+  minutes: asNumber,
+  sessions: asNumber,
+  running: asNumber,
+}
+export const asDeviceFarmMonth = asObject<DeviceFarmMonth>(deviceFarmMonthShape)
+
 export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
+  spent: asOptional(asNumber),
   notice: asOptional(asString),
   spent: asOptional(asNumber),
   testMachines: asOptional(asNumber),
   addressPairs: asOptional(asNumber),
+  deviceFarm: asOptional(
+    asObject({
+      ...deviceFarmMonthShape,
+      byAccount: asRecord(
+        asObject({
+          ...deviceFarmMonthShape,
+          monthlyBudget: asEither(asNumber, asNull),
+        }),
+      ),
+    }),
+  ),
 })
 
 export const asCloudDomains = asArray(asString)

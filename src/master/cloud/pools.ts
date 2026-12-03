@@ -16,6 +16,7 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import { asDeviceFarmSetting, type DeviceFarmSetting } from './deviceFarm.js'
 import { compareSemver } from '../../release/install.js'
 import {
   hoursWithin,
@@ -46,9 +47,11 @@ export interface PoolSetting {
 }
 
 export interface CloudSetting {
-  /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage). */
+  /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage, Device Farm). */
   monthlyBudget: number
   pools: PoolSetting[]
+  /** The `aws` account that serves Device Farm, and each account's limits. */
+  deviceFarm?: DeviceFarmSetting
 }
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -162,7 +165,7 @@ export function providerLabel(name: string, provider?: string): string {
 
 export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
   return {
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
       if (value.token != null)
         throw new Error(
@@ -183,7 +186,18 @@ export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
           throw new Error(`Pool ${pool.name} is listed twice`)
         names.add(pool.name)
       }
-      return { monthlyBudget: budget, pools }
+      // A value without deviceFarm keeps the stored one.
+      const deviceFarm = asDeviceFarmSetting(
+        value.deviceFarm === undefined
+          ? (previous as { deviceFarm?: unknown } | undefined)?.deviceFarm
+          : value.deviceFarm,
+        known,
+      )
+      return {
+        monthlyBudget: budget,
+        pools,
+        deviceFarm,
+      } as unknown as SettingValue
     },
   }
 }
@@ -261,6 +275,8 @@ export interface PoolsOptions {
   spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
+  /** After each pass, with the month's spend known: Device Farm's budget gate. */
+  afterPass?: () => void
   log?: (line: string) => void
 }
 
@@ -524,7 +540,11 @@ export class Pools {
     await this.ticking
   }
 
-  /** This month's spend: machine time at each size's price, plus snapshot storage. */
+  /**
+   * This month's spend: machine time at each size's price, snapshot
+   * storage, and Device Farm's sessions (running ones for their minutes so
+   * far).
+   */
   async spend(now = this.now()): Promise<number> {
     const rows = await this.spendRows(
       monthStart(now),
@@ -605,7 +625,15 @@ export class Pools {
   private spent: { at: number; dollars: number } | undefined
   /** Why the last pass could not read the spend; the budget stays closed until one can. */
   private spendFailure: string | undefined
-  private budgetReason(): string | undefined {
+  /** The month's spend as the last pass found it. */
+  spentDollars(): number | undefined {
+    return this.spent?.dollars
+  }
+  /**
+   * Why the one budget is closed, as of the last pass: spent, or not read.
+   * Device Farm's gate reads it too.
+   */
+  budgetReason(): string | undefined {
     if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
@@ -1117,6 +1145,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       )
       .finally(() => {
         this.ticking = undefined
+        if (!this.stopped) this.options.afterPass?.()
       }))
   }
 

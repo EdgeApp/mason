@@ -400,6 +400,8 @@ export async function startNode(
     // The device engine starts before the web listener and, as cleanup runs
     // in reverse, stops after it.
     let engine: EngineSupervisor | undefined
+    // A master's Device Farm is pushed to its own engine at each READY.
+    let deviceFarmReady: (() => void) | undefined
     // The engine joins the cluster mesh on its mesh port, at the link
     // listener's address (a master's web address), under its saved name.
     const meshPort = options.meshPort ?? defaultPorts.mesh
@@ -422,6 +424,7 @@ export async function startNode(
           onReady: (): void => {
             options.engine?.onReady?.()
             meshMember.ready()
+            deviceFarmReady?.()
           },
         },
         log,
@@ -824,6 +827,12 @@ export async function startNode(
         certificate: (): string | undefined => meshMember.saved()?.certificate,
         listing: async () => await engineListing(engine),
       })
+      // Only the master's own engine holds Device Farm's credentials: they
+      // cross its admin socket at every READY and change, never a file.
+      if (engine != null) {
+        running.deviceFarm.attach(engine)
+        deviceFarmReady = (): void => running.deviceFarm.ready()
+      }
       if (options.coWorker) {
         const [masterWire, workerWire] = memoryPair()
         const methods = workerMethods()

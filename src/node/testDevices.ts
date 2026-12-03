@@ -117,6 +117,8 @@ const REFUSED = [
   /^viewer(\/|$)/,
   // The cluster is masond's to push, on the admin socket.
   /^hub\/cluster$/,
+  // Device Farm is masond's to push, on the admin socket.
+  /^cloud(\/|$)/,
 ]
 
 function notFound(res: express.Response): void {

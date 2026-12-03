@@ -14,7 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { request } from 'node:http'
+import { request, type ClientRequest } from 'node:http'
 import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
 import path from 'node:path'
@@ -113,6 +113,9 @@ export const ENGINE_ENV = [
   'MAESTRO_D_MOCK_DEVICES',
   'MAESTRO_D_MOCK_DEVICE_PROPS',
   'MASON_ENGINE_DISCOVERY',
+  // Device Farm's endpoint and short timings, for its fake; unset in production.
+  'MAESTRO_D_DEVICEFARM_ENDPOINT',
+  'MAESTRO_D_TEST_FAST_CLOUD',
 ] as const
 
 export const READY_TIMEOUT_MS = 30_000
@@ -130,6 +133,42 @@ export function failedExit(line: string): string {
   return reason.startsWith('code=HUB_RUNNING ')
     ? `${reason}: give each masond node on this computer its own MASON_DAEMON_HOME`
     : reason
+}
+
+/** How long a dropped event stream waits before it connects again. */
+export const EVENTS_RETRY_MS = 1000
+
+/** One engine event, as `GET /v1/events` sends it. */
+export interface EngineEvent {
+  seq?: number
+  time?: string
+  type: string
+  device?: string
+  message?: string
+  deviceMinutes?: { metered: number; total: number; estimated?: boolean }
+  cloud?: {
+    provider: string
+    /** The account whose credentials launched the session, when the engine had one. */
+    account?: string
+    ref: string
+    model?: string
+    platform?: string
+    holder?: string
+    startedAt?: string
+    releasePending?: boolean
+  }
+}
+
+/** One follower of the engine's own events. */
+interface EventFollower {
+  onEvent: (event: EngineEvent) => void
+  /** The engine process its position is in. */
+  pid: number | undefined
+  /** The last event id read from that process. */
+  last: string | undefined
+  request: ClientRequest | undefined
+  retry: unknown
+  stopped: boolean
 }
 
 /** A start that said `FAILED` and has not exited this long after is stopped. */
@@ -316,6 +355,7 @@ export class EngineSupervisor {
   private readonly meshListen: string | undefined
   private readonly masonVersion: string | undefined
   private readonly onReady: (() => void) | undefined
+  private readonly followers = new Set<EventFollower>()
 
   constructor(
     dir: string,
@@ -375,6 +415,7 @@ export class EngineSupervisor {
     this.stopping = true
     for (const timer of this.timers) this.clock.clearTimeout(timer)
     this.timers.clear()
+    for (const follower of this.followers) follower.request?.destroy()
     if (this.child != null) {
       this.terminate(this.child)
       await this.exited
@@ -453,6 +494,98 @@ export class EngineSupervisor {
       })
       req.end(body)
     })
+  }
+
+  /**
+   * Follows this hub's own events, `GET /v1/events?scope=local` on the
+   * admin socket: numbered and resumable, unlike the mesh's merged stream.
+   * Each new engine process is read from `after=0` (its event numbers
+   * start again at 1); a stream that drops is resumed with `Last-Event-ID`
+   * within the same process. Returns the stop.
+   */
+  events(onEvent: (event: EngineEvent) => void): () => void {
+    const follower: EventFollower = {
+      onEvent,
+      pid: undefined,
+      last: undefined,
+      request: undefined,
+      retry: undefined,
+      stopped: false,
+    }
+    this.followers.add(follower)
+    this.follow(follower)
+    return (): void => {
+      follower.stopped = true
+      this.clock.clearTimeout(follower.retry)
+      this.timers.delete(follower.retry)
+      follower.request?.destroy()
+      this.followers.delete(follower)
+    }
+  }
+
+  private follow(follower: EventFollower): void {
+    if (follower.stopped || follower.request != null || this.stopping) return
+    const pid = this.pid
+    if (this.state !== 'running' || pid == null) return
+    if (follower.pid !== pid) {
+      follower.pid = pid
+      follower.last = undefined
+    }
+    const resume = follower.last
+    let rest = ''
+    const done = (): void => {
+      if (follower.request !== req) return
+      follower.request = undefined
+      if (follower.stopped || this.stopping) return
+      follower.retry = this.after(EVENTS_RETRY_MS, () => this.follow(follower))
+    }
+    const req = request(
+      {
+        socketPath: this.paths.admin,
+        method: 'GET',
+        path:
+          resume == null
+            ? '/v1/events?scope=local&after=0'
+            : '/v1/events?scope=local',
+        headers: resume == null ? {} : { 'Last-Event-ID': resume },
+      },
+      (res) => {
+        res.setEncoding('utf8')
+        if (res.statusCode !== 200) {
+          res.resume()
+          res.on('end', done)
+          return
+        }
+        res.on('data', (chunk: string) => {
+          rest += chunk
+          let end: number
+          while ((end = rest.indexOf('\n\n')) >= 0) {
+            const block = rest.slice(0, end)
+            rest = rest.slice(end + 2)
+            let id: string | undefined
+            let data = ''
+            for (const line of block.split('\n'))
+              if (line.startsWith('id: ')) id = line.slice(4)
+              else if (line.startsWith('data: ')) data += line.slice(6)
+            if (data === '') continue
+            if (id != null && follower.pid === pid) follower.last = id
+            try {
+              follower.onEvent(JSON.parse(data) as EngineEvent)
+            } catch (error) {
+              this.log(
+                `engine: an event was not read: ${(error as Error).message}`,
+              )
+            }
+          }
+        })
+        res.on('end', done)
+        res.on('close', done)
+        res.on('error', done)
+      },
+    )
+    follower.request = req
+    req.on('error', done)
+    req.end()
   }
 
   private after(ms: number, run: () => void): unknown {
@@ -603,6 +736,14 @@ export class EngineSupervisor {
           this.log(`engine: running (PID ${child.pid ?? '?'})`)
           this.scheduleHealth(child)
           this.onReady?.()
+          // A new process: each follower reads it from its start.
+          for (const follower of this.followers) {
+            follower.request?.destroy()
+            follower.request = undefined
+            this.clock.clearTimeout(follower.retry)
+            this.timers.delete(follower.retry)
+            this.follow(follower)
+          }
           return
         }
         if (!ready && !failed && line.startsWith('FAILED ')) {
