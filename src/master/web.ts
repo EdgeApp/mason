@@ -9,6 +9,7 @@ import { cloudHostsApi } from './cloudHostsApi.js'
 import { storageApi } from './storageApi.js'
 import { testStorageApi } from './testStorageApi.js'
 import { testMachinesApi } from './testMachinesApi.js'
+import { addressesApi } from './addressesApi.js'
 import { appleApi } from '../apple/api.js'
 import { masterPages } from './pages.js'
 import { invitationRoutes } from './invitations.js'
@@ -115,6 +116,8 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(cloudApi(master))
   // Before masterApi: its 8 MB body parser reads an init script first.
   app.use(testMachinesApi(master))
+  // Before masterApi, whose /api/v2 catch-all answers 404.
+  app.use(addressesApi(master))
   app.use(appleApi(master))
   // Before the wizard's and the projects' routes: its larger body limit parses first.
   app.use(secretsApi(master))
