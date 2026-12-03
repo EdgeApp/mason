@@ -37,12 +37,13 @@ export const testDevicesTabs: TestDevicesTab[] = [devicesTab, nodesTab]
 
 /** The tabs a viewer sees on a node, in order. */
 export const visibleTabs = (
-  node: 'master' | 'host',
+  node: 'master' | 'host' | 'worker',
   permissions: readonly Permission[],
   tabs: readonly TestDevicesTab[] = testDevicesTabs,
 ): TestDevicesTab[] =>
   tabs.filter(
     (tab) =>
+      node !== 'worker' &&
       tab.profiles.includes(node) &&
       (tab.permission == null || permissions.includes(tab.permission)),
   )

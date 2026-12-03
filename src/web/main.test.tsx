@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { ApiClient } from './api/client.js'
+import { LiveClient } from './live/LiveClient.js'
 import { App, basenameFor, Root, start, WEB_BASENAME } from './main.js'
 import { fakeNode, nodeInfo, shellReplies, until } from './test/render.js'
 
@@ -118,5 +119,77 @@ describe('The web app entry', () => {
       level: 1,
       name: 'Set up this master',
     })
+  })
+
+  it('renders a worker’s own page in every state, never the host’s screens or the signed-in shell', async () => {
+    for (const state of [
+      'ok',
+      'waitingForMaster',
+      'offlineGraceOver',
+    ] as const) {
+      const node = fakeNode({
+        '/api/v2/node': {
+          role: 'worker',
+          version: '0.9.0',
+          state,
+          cli: { oldest: '0.9.0' },
+        },
+        '/api/v2/session': {
+          accountId: 7,
+          name: 'Devon',
+          role: 'developer',
+          csrf: 'proof',
+          permissions: [],
+          emails: [],
+          sub: 'account:7',
+        },
+        '/api/v2/worker/master': {
+          connected: state === 'ok',
+          state,
+        },
+        '/api/v2/worker/runs': { current: [], recent: [] },
+      })
+      const client = new ApiClient({ signIn: '/', fetch: node.fetch })
+      let sockets = 0
+      const live = new LiveClient('wss://worker.test/live', {
+        open: (): never => {
+          sockets++
+          throw new Error('no socket on a worker')
+        },
+        setTimeout: (): undefined => undefined,
+        clearTimeout: (): undefined => undefined,
+      })
+      const told: string[] = []
+      render(
+        <Root
+          client={client}
+          live={live}
+          onNode={(info) => told.push(info.role)}
+        />,
+      )
+      await screen.findByRole('heading', { level: 1, name: 'This worker' })
+      screen.getByText('v0.9.0')
+      assert.deepEqual(told, ['worker'])
+      assert.equal(screen.queryByText('Mason could not be reached'), null)
+      assert.equal(
+        screen.queryByRole('heading', {
+          name: 'This host is waiting for its master',
+        }),
+        null,
+      )
+      assert.equal(document.querySelector('.m-app, .m-shell-loading'), null)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      for (const path of [
+        '/api/v2/status',
+        '/api/v2/notifications',
+        '/api/v2/search',
+      ])
+        assert(
+          !node.requests.some((line) => line.split(' ')[1]!.startsWith(path)),
+          `${state}: ${path} was read`,
+        )
+      assert.equal(sockets, 0)
+      cleanup()
+    }
   })
 })

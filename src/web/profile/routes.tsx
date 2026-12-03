@@ -43,7 +43,7 @@ import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
 import { TestDevicesPage } from '../pages/testDevices/TestDevices.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
-import { useProfile } from './NodeProfile.js'
+import { useProfile, type NodeProfile } from './NodeProfile.js'
 
 type Params = Readonly<Partial<Record<string, string>>>
 
@@ -313,8 +313,10 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
 ]
 
 /** The pages a node registers. */
-export const routesFor = (node: 'master' | 'host'): PageRoute[] =>
-  PAGE_ROUTES.filter((route) => node === 'master' || !route.masterOnly)
+export const routesFor = (node: NodeProfile['role']): PageRoute[] =>
+  node === 'worker'
+    ? []
+    : PAGE_ROUTES.filter((route) => node === 'master' || !route.masterOnly)
 
 /** One page: the 403 when the viewer's session lacks its permission. */
 function RoutePage({ route }: { route: PageRoute }): JSX.Element {

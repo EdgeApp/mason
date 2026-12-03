@@ -2937,8 +2937,11 @@ worker in the master's process (`masond master --worker`) has no listener
 of its own: the master's 9300 serves its engine.
 
 The listener serves `GET /api/v2/node` and `GET /ticket`, which need no
-credential, `/api/v2/test-devices` and `GET /api/v2/session`; every other
-path is 404 `Not found`. There is no web page yet. An API key
+credential; the worker's page (`/`, the web app's shell under `/_web` and
+its assets, see [Pages](#pages)), `/api/v2/test-devices`,
+`GET /api/v2/worker/master`, `GET /api/v2/worker/runs` and
+`GET /api/v2/session`. Any other page a browser asks for is the shell with
+404, and any other path is 404 `Not found`. An API key
 (`Authorization: Bearer`) may use test devices with the permissions above,
 and so may a person signed in at the host or the master, through a device
 ticket (Device tickets, below). The worker decides each key and session
@@ -3056,8 +3059,9 @@ session.
   `Origin` on the `Host` it was sent to) and sends the session's proof in
   `x-mason-csrf`, as on the host, else 403 `Invalid request proof`. Sessions and tickets
   follow the same offline grace as keys. `GET /api/v2/session` on the
-  worker answers a session's `sub`, `role`, `permissions` and `csrf`, and
-  401 otherwise.
+  worker answers a session's `SessionInfo` (`accountId`, `name` from the
+  worker's copy of the accounts, `role`, `permissions`, `csrf` and empty
+  `emails`) with its `sub`, and 401 otherwise.
 - **A browser without a credential** (one that accepts `text/html`) is
   sent to the host's `/device-ticket`, with this worker's fingerprint as
   `node` and the path it asked for as `next`; to the master's when the
@@ -3815,10 +3819,26 @@ Settings gains two sections for `testDevices.manage`: **Test devices**
 ([engine settings](#engine-settings)) and **Test secrets**
 ([test secrets](#test-secrets), shown only as set or not set).
 
-| Method and path                | What it does                                                               |
-| ------------------------------ | -------------------------------------------------------------------------- |
-| `GET /api/v2/principals?sub=…` | Lease holders' names (see [Lease holders](#lease-holders)).                |
-| `GET /api/v2/device-workers`   | The workers "Open node" reaches: `testDevices.read`; the host forwards it. |
+**A worker's page** (`/` on the worker's listener) is read-only, reached
+through "Open node" and a device ticket; a browser with no session is sent
+to sign in on the host (or the master) and comes back. It shows the
+worker's own devices with their lease state (its engine's devices, kept to
+ids ending `@<its engine's name>`; "This worker runs no device engine"
+without one, "The device engine is <state>" until it runs), the master it
+is paired to with its name, address, whether the link is up and when it
+last answered ("Master unreachable since <time>" while the link is down
+within the offline grace), and the stages it runs and the newest 20 it ran,
+for those who may read runs. Past the grace the page says the worker
+refuses sign-ins until its master answers. It reads everything every 10 s
+and opens no live socket; the worker serves no status, notifications,
+search or navigation.
+
+| Method and path                | What it does                                                                                           |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `GET /api/v2/principals?sub=…` | Lease holders' names (see [Lease holders](#lease-holders)).                                            |
+| `GET /api/v2/device-workers`   | The workers "Open node" reaches: `testDevices.read`; the host forwards it.                             |
+| `GET /api/v2/worker/master`    | On a worker: its master, the link's state and the last contact: `testDevices.read`.                    |
+| `GET /api/v2/worker/runs`      | On a worker: the stages it runs and the newest 20 it reported: `runs.read`, a scoped key its own only. |
 
 `GET /api/v2/device-workers` lists each worker a device ticket opens:
 connected, with a mesh name and a web address it reported, and not the
@@ -3836,6 +3856,55 @@ export const workers: DeviceWorker[] = [
     name: "bench-mac",
   },
 ];
+```
+
+
+`GET /api/v2/worker/master` answers the master's web origin as the
+worker's copy of the settings holds it (the `master` setting's, else the
+`host` setting's; both left out until one is set), `connected` while the
+link is up, `lastSeen` (milliseconds) and the worker's `state`.
+`GET /api/v2/worker/runs` follows the master's rule for runs: `runs.read`
+(developers and up; a tester, or a key whose list lacks it, is 403 with the
+master's sentences), and a key scoped to projects or branches sees only the
+runs they cover. Its runs are stages: a job's setup run is never listed.
+Recent runs are kept in the worker's `worker.sqlite` (`recent_runs`, the
+newest 20).
+
+```ts
+import type { WorkerMaster, WorkerRuns } from "@mason/api";
+
+export const master: WorkerMaster = {
+  name: "mason.example.com",
+  address: "https://mason.example.com",
+  connected: true,
+  lastSeen: 1796310289414,
+  state: "ok",
+};
+
+export const runs: WorkerRuns = {
+  current: [
+    {
+      key: "8f14e45f/build/1",
+      project: "pages",
+      branch: "master",
+      runId: "8f14e45f",
+      stage: "build",
+      started: 1796310280000,
+    },
+  ],
+  recent: [
+    {
+      key: "c9f0f895/build/1",
+      project: "pages",
+      branch: "master",
+      runId: "c9f0f895",
+      stage: "build",
+      started: 1796310100000,
+      result: "succeeded",
+      finished: 1796310160000,
+    },
+  ],
+};
 ```
 
 ## 19. Test storage

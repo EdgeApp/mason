@@ -12,11 +12,14 @@ export function BareShell({
   children,
   wide = false,
   centred = false,
+  account,
 }: {
   children: ReactNode
   wide?: boolean
   /** A full-page state, centred on the screen. */
   centred?: boolean
+  /** The signed-in account's name, at the end of the bar (the worker's page). */
+  account?: string
 }): JSX.Element {
   const profile = useProfile()
   return (
@@ -31,6 +34,9 @@ export function BareShell({
         />
         <strong>Mason</strong>
         {profile.version !== '' && <Chip kind="mono">v{profile.version}</Chip>}
+        {account != null && (
+          <span className="m-bare__account m-secondary">{account}</span>
+        )}
       </header>
       <main
         className={cx(

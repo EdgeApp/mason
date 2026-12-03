@@ -649,6 +649,8 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-bare__top { display: flex; align-items: center; gap: var(--m-space-3); padding: var(--m-space-5) var(--m-space-7); }
 .m-bare__top img { border-radius: var(--m-radius-sm); }
 .m-bare__top strong { font-size: 1.0625rem; }
+.m-worker__link { align-self: flex-start; }
+.m-bare__account { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .m-bare__main { flex: 1; width: 100%; max-width: 28rem; margin: 0 auto; padding: var(--m-space-8) var(--m-space-5) var(--m-space-10); display: flex; flex-direction: column; gap: var(--m-space-6); container-type: inline-size; container-name: main; }
 .m-bare__main--wide { max-width: 44rem; }
 .m-or { display: flex; align-items: center; gap: var(--m-space-4); color: var(--m-text-tertiary); font-size: 0.8125rem; }
