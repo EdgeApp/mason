@@ -1,0 +1,53 @@
+{
+  "comment": "Client labels and what daemon.LeaseLabel makes of them: control characters dropped, spaces trimmed, cut at 64 code points. The Go engine test and masond's TypeScript clientLabel both check these pairs.",
+  "labels": [
+    {
+      "in": "plain",
+      "out": "plain"
+    },
+    {
+      "in": "  padded\t",
+      "out": "padded"
+    },
+    {
+      "in": "a\u0000b\u007fc\u0085d\u009fe",
+      "out": "abcde"
+    },
+    {
+      "in": "\u00a0nbsp\u3000",
+      "out": "nbsp"
+    },
+    {
+      "in": "\u2028line\u2029",
+      "out": "line"
+    },
+    {
+      "in": "\ufeffbom",
+      "out": "\ufeffbom"
+    },
+    {
+      "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "out": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "in": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d\ude00b",
+      "out": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d\ude00"
+    },
+    {
+      "in": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b",
+      "out": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "
+    },
+    {
+      "in": "Caf\u00e9 \u2615",
+      "out": "Caf\u00e9 \u2615"
+    },
+    {
+      "in": "",
+      "out": ""
+    },
+    {
+      "in": "   \t\n",
+      "out": ""
+    }
+  ]
+}
