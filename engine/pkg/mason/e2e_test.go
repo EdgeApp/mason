@@ -701,3 +701,111 @@ func TestE2E_MasonSsh(t *testing.T) {
 		t.Errorf("ran %v", ran)
 	}
 }
+
+// TestE2E_MasonMachineAgent runs the built mason machine-agent against a
+// master stand-in: it dials the reach path with the pin and the reach token,
+// connects the link to a local listener standing in for sshd, dials again
+// when the master ends the link (after the backoff, as the link was short),
+// and exits 0 on SIGTERM.
+func TestE2E_MasonMachineAgent(t *testing.T) {
+	e := newBinE2E(t)
+	links := make(chan net.Conn, 4)
+	var mu sync.Mutex
+	var seen []string
+	master := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		seen = append(seen, req.URL.Path+" "+req.Header.Get("Authorization"))
+		mu.Unlock()
+		if req.Header.Get("Authorization") != "Bearer reach-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		c, err := websocket.Accept(w, req, nil)
+		if err != nil {
+			return
+		}
+		links <- websocket.NetConn(context.Background(), c, websocket.MessageBinary)
+	}))
+	t.Cleanup(master.Close)
+	sum := sha256.Sum256(master.Certificate().RawSubjectPublicKeyInfo)
+	pin := "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
+	sshd, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sshd.Close() })
+	go func() {
+		for {
+			c, err := sshd.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.WriteString(c, "SSH-2.0-OpenSSH_stand-in\r\n")
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	config := filepath.Join(e.dir, "reach.json")
+	doc := fmt.Sprintf(`{"origin":%q,"pin":%q,"id":"tm-e2eagent0","token":"reach-token"}`, master.URL, pin)
+	if err := os.WriteFile(config, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(e.bin, "machine-agent", "--config", config, "--sshd", sshd.Addr().String())
+	cmd.Env = e.env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	next := func() net.Conn {
+		t.Helper()
+		select {
+		case c := <-links:
+			return c
+		case <-time.After(20 * time.Second):
+			t.Fatalf("no link; stderr %q", stderr.String())
+		}
+		return nil
+	}
+	exchange := func(c net.Conn) {
+		t.Helper()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(c, "SSH-2.0-master\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		want := "SSH-2.0-OpenSSH_stand-in\r\nSSH-2.0-master\r\n"
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != want {
+			t.Fatalf("through the agent: %q %v", got, err)
+		}
+	}
+	link := next()
+	exchange(link)
+	// The master ends the link under the 5 s floor: the agent is back after
+	// its first backoff, 1 s, not at once.
+	start := time.Now()
+	link.Close()
+	link = next()
+	if d := time.Since(start); d < 900*time.Millisecond || d > 10*time.Second {
+		t.Errorf("redialled after %s, want about 1 s", d)
+	}
+	exchange(link)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("after SIGTERM: %v; stderr %q", err, stderr.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, s := range seen {
+		if s != "/api/v2/test-machines/tm-e2eagent0/reach Bearer reach-token" {
+			t.Errorf("request %q", s)
+		}
+	}
+	if strings.Contains(stderr.String(), "reach-token") || !strings.Contains(stderr.String(), "tm-e2eagent0 is connected to "+master.URL) {
+		t.Errorf("stderr %q", stderr.String())
+	}
+}

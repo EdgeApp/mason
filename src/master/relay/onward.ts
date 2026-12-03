@@ -104,7 +104,13 @@ export class OnwardConnections {
       target.reach.kind === 'outbound' ? await target.reach.stream() : undefined
     return await new Promise<Shared>((resolve, reject) => {
       let ready = false
-      const closed = new Promise<void>((done) => client.once('close', done))
+      // An outbound link is spent with its connection: the agent redials.
+      const closed = new Promise<void>((done) =>
+        client.once('close', () => {
+          sock?.destroy()
+          done()
+        }),
+      )
       client.once('ready', () => {
         ready = true
         resolve({

@@ -27,6 +27,7 @@ import {
   OUTPUT_BYTES,
   OUTPUT_CUT,
   TestMachines,
+  undialable,
   type MachineRow,
   type TestMachinesOptions,
 } from './machines.js'
@@ -591,6 +592,54 @@ describe('Test machines', function () {
           .n,
         0,
       )
+    })
+
+    it('refuses an outbound machine with 502 when its agent has no https origin to dial', async () => {
+      assert.equal(undialable('https://mason.example.test:9300'), undefined)
+      assert.equal(undialable('https://10.0.0.1:19401'), undefined)
+      const cases: Array<[string | undefined, string]> = [
+        [undefined, 'the master knows no origin for it'],
+        ['', 'the master knows no origin for it'],
+        ['not a url', 'not a url is not an origin'],
+        ['http://mason:9300', 'http://mason:9300 is not an https origin'],
+        [
+          'https://0.0.0.0:9300',
+          'https://0.0.0.0:9300 names no host a machine can reach',
+        ],
+        [
+          'https://[::]:9300',
+          'https://[::]:9300 names no host a machine can reach',
+        ],
+      ]
+      for (const [origin, why] of cases) {
+        const r = await rig(
+          origin == null
+            ? {}
+            : {
+                outbound: (): { origin: string; pin: string } => ({
+                  origin,
+                  pin: '',
+                }),
+              },
+        )
+        r.provider.offers = [offer({ reach: 'outbound' })]
+        await assert.rejects(r.machines.create(lease, body()), (error) => {
+          assert(error instanceof MachineRefusal)
+          assert.equal(error.status, 502)
+          assert.equal(
+            error.message,
+            `An outbound machine's agent cannot dial the master: ${why}`,
+          )
+          return true
+        })
+        assert.equal(r.provider.creates.length, 0)
+        assert.equal(
+          r.database.db
+            .prepare('SELECT count(*) AS n FROM test_machines')
+            .get()!.n,
+          0,
+        )
+      }
     })
   })
 

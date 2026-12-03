@@ -18,7 +18,8 @@ import { memoryPair } from '../link/wire.js'
 import { HostLinks } from '../master/hosts.js'
 import { serveLive, type LiveViewer } from '../master/live.js'
 import { certKey } from '../master/relay/sshCert.js'
-import { acceptForwardedSsh, isSshPath } from '../master/relay/websocket.js'
+import { liveOthers } from '../master/relay/outbound.js'
+import { acceptForwardedSsh } from '../master/relay/websocket.js'
 import { RelayRig } from '../test/relayRig.js'
 import { certAuth, run } from '../test/ssh2ProxyClient.js'
 import { closeFor, serveHostSsh, type HostSshOptions } from './sshForward.js'
@@ -505,7 +506,7 @@ describe('The host’s SSH WebSocket over ssh.forward', function () {
         }),
         valid: (): boolean => true,
       }),
-      { others: isSshPath },
+      { others: liveOthers(false) },
     )
     const port = Number(new URL(rig.url).port)
     try {
@@ -515,6 +516,11 @@ describe('The host’s SSH WebSocket over ssh.forward', function () {
         401,
       )
       assert.match(await rawUpgrade(port, '/other'), /^HTTP\/1\.1 404 /)
+      // A host has no outbound reach: its path is refused, not left open.
+      assert.match(
+        await rawUpgrade(port, '/api/v2/test-machines/tm-aaaaaaaaaa/reach'),
+        /^HTTP\/1\.1 404 /,
+      )
     } finally {
       live.close()
     }

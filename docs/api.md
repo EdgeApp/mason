@@ -3247,7 +3247,10 @@ the id to `/etc/mason-machine`, and writes
 `KbdInteractiveAuthentication no` and `PermitRootLogin prohibit-password`.
 The machine is named by its id and tagged `mason-tm`, `mason-tm-<master>`
 and its labels. Then the master reaches it over SSH as root, checking the
-host key against the one it made.
+host key against the one it made. A machine the master cannot dial (an
+outbound reach, below) dials the master instead: its script also writes
+`/etc/mason/reach.json` and starts the `mason-machine-agent` unit, and the
+machine stays `creating` until the agent has connected.
 
 **States.**
 
@@ -3470,6 +3473,41 @@ as `mason: <target> closed the SSH connection: <reason>`; a link that
 drops mid-session closes it with 1012 and the 503's sentence. A host
 waiting for its master answers 503 `This Mason host is waiting for its
 master.`.
+
+### The outbound reach and mason machine-agent
+
+Some machines cannot be dialled: a VM on a private network, a computer
+behind NAT. Their provider offers them with an outbound reach, and the
+machine opens the master's onward connection itself. The first-boot script
+writes `/etc/mason/reach.json` (0600: the master's origin and certificate
+pin, the machine's id, and a reach token, of which the master keeps only
+the SHA-256) and enables the `mason-machine-agent` systemd unit, which runs
+`mason machine-agent --config /etc/mason/reach.json`; the provider puts
+`mason` on the machine.
+
+**`GET /api/v2/test-machines/:id/reach`** with `Upgrade: websocket` and
+`Authorization: Bearer <reach token>` is the agent's link. The token is
+compared in fixed time; a missing or wrong token, an unknown id and a
+machine with an inbound reach are all 401 `The reach token is not valid for
+<id>`, and a machine being or already destroyed is 410. The link carries the
+bytes of the machine's local sshd in binary frames, and the master's onward
+SSH connection runs over it, so the machine never listens to anyone but
+`127.0.0.1`. That one connection carries every client session and stays
+open between them (with an SSH keepalive every 30 s). A second link from the
+same machine replaces the first, ending its sessions; destroying the
+machine ends the link.
+
+While no agent is connected, a client's SSH connection is refused, and the
+relay's banner says `machine <id> is not connected`, which `mason ssh`
+prints; a `ready` machine's `reason` says the same until the agent is back.
+Sessions open when the link drops end with it.
+
+`mason machine-agent --config <file> [--sshd <host:port>]` keeps the link up:
+it dials the origin pinned to the certificate, connects the link to sshd
+(`127.0.0.1:22` by default) once the master speaks, and dials again at
+once when an accepted link that lived 5 s or more ends; a dial that fails,
+or a link that ended sooner, is tried again after 1 s, doubling to 30 s. Its log (the journal, through the unit) never holds
+the token. It exits 0 on `SIGTERM`.
 
 ### The cluster.sshCertHours and sshCa settings
 
