@@ -57,6 +57,8 @@ export interface NodeView {
   meshName?: string | null
   /** Its engine's mesh port, as it reported it; null until it does. */
   meshPort?: number | null
+  /** The devices its configuration shares (Test devices). */
+  sharedDevices?: number
   /**
    * Who removes it, when not a person: the master's own worker (`master`),
    * a cloud pool that retires its machine (`pool`), or Cloud, which made it
@@ -184,6 +186,7 @@ export const asNodeView = asObject<NodeView>({
   inventory: asUnknown,
   meshName: asOptional(asString),
   meshPort: asOptional(asNumber),
+  sharedDevices: asOptional(asNumber),
   managedBy: asOptional(asValue('master', 'pool', 'cloud')),
 })
 export const asNodeViews = asArray(asNodeView)

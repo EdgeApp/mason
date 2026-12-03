@@ -158,6 +158,9 @@ import { LinkSystemLogSource } from './logs/systemSource.js'
 import type { SystemLogTail } from '../node/systemLog.js'
 import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
+import { hostname } from 'node:os'
+import { NodeDevices } from './nodeDevices.js'
+import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
 const sshUtils = ssh2.utils
 
@@ -409,6 +412,8 @@ export class Master {
   private readonly linkLogSource: LinkSystemLogSource
   /** Where log records are kept: the local store or OpenSearch, and the switch between them. */
   readonly logShipping: LogShipping
+  /** Every node's device configuration, its push and the first-boot seed. */
+  readonly nodeDevices: NodeDevices
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -461,7 +466,10 @@ export class Master {
                 this.workerAuth.methods(),
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
-          mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
+          mergeMethods(
+            this.nodeDevices.methods(),
+            mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
+          ),
         ),
       ...(options.heartbeatMs == null
         ? {}
@@ -913,6 +921,39 @@ export class Master {
     this.settings.register('logShipping', this.logShipping.area())
     // Every writer into the master's outbox follows the send queue's bound.
     this.logs.bound = this.logShipping.bound
+    this.nodeDevices = new NodeDevices({
+      master: this.database,
+      registry: this.registry,
+      settings: this.settings,
+      fingerprint: identity.fingerprint,
+      own: (): { name: string; meshName?: string } => {
+        const meshName = this.meshCa.row()?.masterName
+        return {
+          name: meshName ?? hostname(),
+          ...(meshName == null ? {} : { meshName }),
+        }
+      },
+      log: (line): void => (options.log ?? console.log)(line),
+    })
+    // The engine settings and the test secrets reach nodes in their pushes.
+    this.settings.register(
+      'testDevices',
+      testDevicesArea({
+        teams: () => this.appleSigning.teams(),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
+    this.settings.register(
+      'testSecrets',
+      testSecretsArea({
+        usedBy: (name) => this.nodeDevices.usedBy(name),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),
@@ -1374,6 +1415,7 @@ export class Master {
     // and each member's at its link up.
     this.mesh.listen()
     this.mesh.start()
+    this.nodeDevices.listen()
     void this.meshCa.ensure()
     // Records drain into the store, and what is 30 days old goes, now and hourly.
     this.logs.start()
@@ -1721,6 +1763,7 @@ export class Master {
     await this.logs.stop()
     clearInterval(this.logShippingTimer)
     await this.logShipping.stop()
+    this.nodeDevices.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()

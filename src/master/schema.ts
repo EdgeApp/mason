@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 43
+export const MASTER_SCHEMA = 44
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -922,6 +922,25 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       estimated INTEGER NOT NULL DEFAULT 0,
       price_per_minute REAL NOT NULL
     ) STRICT;`),
+  // 44: each node's device configuration, the master's own engine's under
+  // the master's fingerprint: the devices it shares (a device with no row
+  // is not shared) and its engine's own settings. Neither references
+  // `nodes`: a master with no co-worker has no row there for its engine.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS node_devices (
+      node TEXT NOT NULL, device TEXT NOT NULL, name TEXT,
+      description TEXT NOT NULL DEFAULT '', capabilities TEXT, shaping TEXT,
+      lease_max_seconds INTEGER,
+      unshare_after_lease INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (node, device)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS node_engines (
+      node TEXT PRIMARY KEY, settings TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) STRICT;`)
+  },
 ]
 
 /**

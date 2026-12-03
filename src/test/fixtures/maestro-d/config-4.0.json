@@ -1,0 +1,9 @@
+{
+  "hubDevices": [
+    {
+      "id": "mock-1",
+      "description": "Bench phone A",
+      "capabilities": { "camera": true }
+    }
+  ]
+}

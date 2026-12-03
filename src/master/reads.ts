@@ -95,6 +95,7 @@ export function nodeViews(master: Master): NodeView[] {
       ...master.nodeDetails(node.fingerprint),
       status: workerStatus(master, node),
       ...(stage == null ? {} : { stage }),
+      sharedDevices: master.nodeDevices.sharedCount(node.fingerprint),
     } as NodeView
   })
 }
