@@ -133,6 +133,7 @@ export interface NodeOptions {
     | 'syncPageBytes'
     | 'pageHoldMs'
     | 'backupTimers'
+    | 'testMachines'
   >
   pollMs?: number
   /**

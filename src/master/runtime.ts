@@ -66,13 +66,22 @@ import {
 import { RuntimeStore } from './runtimes.js'
 import {
   cloudArea,
+  DEFAULT_MONTHLY_BUDGET,
   Pools,
   providerLabel,
   type CloudSetting,
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
-import { MachineProviders } from './machines/providers.js'
+import { MachineProviders, type MachineProvider } from './machines/providers.js'
+import {
+  fixtureProviderFrom,
+  type FixtureProvider,
+} from './machines/fixtureProvider.js'
+import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
+import { Reaper, reaperTick } from './machines/reaper.js'
+import { CloudSpend } from './machines/spend.js'
+import { OnwardConnections } from './relay/onward.js'
 import {
   testMachinesArea,
   type TestMachinesSetting,
@@ -202,6 +211,15 @@ export interface MasterOptions {
   }
   /** Test storage's reaper interval, for tests. */
   testStorage?: { tickMs?: number }
+  /** Test-machine internals for tests: a fixture provider, timings, the reaper's tick. */
+  testMachines?: {
+    fixture?: MachineProvider
+    timings?: Pick<
+      TestMachinesOptions,
+      'retryMs' | 'stuckMs' | 'initTimeoutMs' | 'sleep'
+    >
+    reaperMs?: number
+  }
   /** How the master checks cloud accounts: a fake provider API in tests. */
   cloudAccounts?: Pick<
     CloudAccountsOptions,
@@ -291,6 +309,15 @@ export class Master {
   readonly pools: Pools
   /** The providers test machines are made in, in order. */
   readonly machineProviders: MachineProviders
+  /** Every source of cloud spend, under one monthly budget. */
+  readonly cloudSpend: CloudSpend
+  readonly testMachines: TestMachines
+  /** Ends machines past their TTL, stuck ones and orphans. */
+  readonly reaper: Reaper
+  /** The master's onward SSH connections to test machines. */
+  readonly onward: OnwardConnections
+  /** The fixture provider, on a `--test-endpoints` master given `MASON_TEST_MACHINES`. */
+  private readonly fixtureProvider: MachineProvider | undefined
   readonly cloudAccounts: CloudAccounts
   readonly cloudHosts: CloudHosts
   /** Makes DigitalOcean Spaces and their keys, for hosts and for storage. */
@@ -609,6 +636,14 @@ export class Master {
             .map((pool) => `pool ${pool.name}`),
           ...this.cloudHosts.usedBy(id),
           ...this.testStorage.usedBy(id),
+          ...this.testMachines.usedBy(id),
+          ...((
+            this.settings.value('testMachines') as
+              | TestMachinesSetting
+              | undefined
+          )?.accounts?.includes(id) === true
+            ? ['the testMachines setting']
+            : []),
         ],
         (id) => this.cloudHosts.list().some((row) => row.account === id),
       ),
@@ -625,7 +660,22 @@ export class Master {
       'testMachines',
       testMachinesArea(() => this.cloudAccounts.all()),
     )
+    this.fixtureProvider =
+      options.testMachines?.fixture ??
+      fixtureProviderFrom(
+        options.testEndpoints === true,
+        process.env,
+        (): string[] =>
+          (
+            this.database.db
+              .prepare(
+                "SELECT provider_id FROM test_machines WHERE provider='fixture' AND provider_id IS NOT NULL AND state<>'destroyed'",
+              )
+              .all() as Array<{ provider_id: string }>
+          ).map((row) => row.provider_id),
+      )
     this.machineProviders = new MachineProviders({
+      fixture: (): MachineProvider | undefined => this.fixtureProvider,
       accounts: (): CloudAccount[] => this.cloudAccounts.all(),
       setting: (): TestMachinesSetting | undefined =>
         this.settings.value('testMachines') as TestMachinesSetting | undefined,
@@ -784,9 +834,14 @@ export class Master {
       .digest('hex')
       .slice(0, 10)
     this.masterId = masterId
+    this.cloudSpend = new CloudSpend({
+      now: (): number => this.database.now(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.pools = new Pools({
       master: this.database,
       masterId,
+      spend: this.cloudSpend,
       registry: this.registry,
       setting: (): CloudSetting | undefined =>
         this.settings.value('cloud') as CloudSetting | undefined,
@@ -816,6 +871,40 @@ export class Master {
           nomacKey(this.database),
       },
     })
+    this.cloudSpend.register(this.pools.spendSource())
+    this.onward = new OnwardConnections()
+    this.testMachines = new TestMachines({
+      database: this.database,
+      providers: this.machineProviders,
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      budget: (): number =>
+        (this.settings.value('cloud') as CloudSetting | undefined)
+          ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,
+      spend: this.cloudSpend,
+      onward: this.onward,
+      masterId,
+      log: (line): void => (this.options.log ?? console.log)(line),
+      // An outbound entry's agent dials the origin its fixture names.
+      outbound: (offer): { origin: string; pin: string } => ({
+        origin:
+          (this.fixtureProvider as FixtureProvider | undefined)?.masterOrigin?.(
+            offer.entry ?? '',
+          ) ?? '',
+        pin: '',
+      }),
+      ...options.testMachines?.timings,
+    })
+    this.cloudSpend.register(this.testMachines.spendSource())
+    this.reaper = new Reaper({
+      now: (): number => this.database.now(),
+      tickMs:
+        options.testMachines?.reaperMs ??
+        reaperTick(options.testEndpoints === true),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    for (const source of this.testMachines.reapSources())
+      this.reaper.register(source)
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>
         this.apple.ready()
@@ -979,6 +1068,8 @@ export class Master {
     this.hosts.start()
     this.workerAuth.start()
     this.pools.start()
+    this.testMachines.start()
+    this.reaper.start()
     this.cloudHosts.start()
     this.testStorage.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.
@@ -1321,6 +1412,8 @@ export class Master {
     this.hosts.stop()
     this.workerAuth.stop()
     clearInterval(this.expiry)
+    await this.reaper.stop()
+    await this.testMachines.stop()
     await this.pools.stop()
     await this.cloudHosts.stop()
     await this.testStorage.stop()

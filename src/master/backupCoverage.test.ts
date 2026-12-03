@@ -115,6 +115,8 @@ const HOURLY = [
   'stashes',
   'worker_inventory',
   'xcode_mirrors',
+  'test_machines',
+  'test_machine_output',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']
@@ -1248,6 +1250,44 @@ describe('Backup coverage of the 1.x master schema', function () {
           },
           { actor: null, target: 'coverage-restored missing', via: 'reaper' },
         )
+      } finally {
+        restored.db.close()
+      }
+    })
+
+    it('U13.22p a restore keeps test machines and their init output', async () => {
+      await quiet()
+      const master = c.master.master!
+      const db = master.database.db
+      // Written by hand, as the fixture's: no account, so no reaper listing.
+      db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,init_sha256,init_exit,created_at,expires_at,destroyed_at)
+         VALUES('tm-aaaaaaaaaa','key:k1','backup','["ci"]','{}','ubuntu','24.04','x64','fixture',NULL,'fixture','vm',2,4,20,0,'{}','inbound','ssh-ed25519 AAAA','k','destroyed','ttl',?,3,?,?,?)`,
+      ).run(
+        'a'.repeat(64),
+        clock - 7_200_000,
+        clock - 3_600_000,
+        clock - 3_600_000,
+      )
+      db.prepare(
+        "INSERT INTO test_machine_output(machine,seq,at,data) VALUES('tm-aaaaaaaaaa',1,?,'one\n'),('tm-aaaaaaaaaa',2,?,'two\n')",
+      ).run(clock - 7_000_000, clock - 6_900_000)
+      const status = await master.backups.backup()
+      assert.equal(status.backedUp, true, JSON.stringify(status))
+      const target = path.join(c.root, 'restored-machines.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-machines-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target))
+      try {
+        for (const table of ['test_machines', 'test_machine_output']) {
+          assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
+          assert(rowsOf(restored.db, table).length > 0, table)
+        }
       } finally {
         restored.db.close()
       }

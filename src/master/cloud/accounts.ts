@@ -67,7 +67,8 @@ export function accountId(name: string, taken: string[]): string {
 
 /**
  * The `cloudAccounts` settings area. `usedBy` names what refers to an
- * account (pools, hosts), so an account in use cannot be removed.
+ * account (pools, hosts, test machines not yet destroyed), so an account in
+ * use cannot be removed.
  */
 export function cloudAccountsArea(
   usedBy: (id: string) => string[],
@@ -89,6 +90,18 @@ export function cloudAccountsArea(
       )
         throw new Forbidden(
           `Account ${old.id} makes the host; only an administrator changes it`,
+        )
+    }
+  }
+  /** An account removed, or moved to another provider, while something uses it. */
+  const inUse = (accounts: CloudAccount[], stored: CloudAccount[]): void => {
+    for (const old of stored) {
+      const kept = accounts.find((account) => account.id === old.id)
+      if (kept != null && kept.provider === old.provider) continue
+      const users = usedBy(old.id)
+      if (users.length > 0)
+        throw new Error(
+          `Account ${old.id} is used by ${users.join(', ')}; change or remove ${users.length === 1 ? 'it' : 'them'} first`,
         )
     }
   }
@@ -166,24 +179,16 @@ export function cloudAccountsArea(
         ids.add(account.id)
       }
       guard(accounts, stored, context.actor)
-      for (const old of stored) {
-        const kept = accounts.find((account) => account.id === old.id)
-        if (kept != null && kept.provider === old.provider) continue
-        const users = usedBy(old.id)
-        if (users.length > 0)
-          throw new Error(
-            `Account ${old.id} is used by ${users.join(', ')}; change or remove ${users.length === 1 ? 'it' : 'them'} first`,
-          )
-      }
+      inUse(accounts, stored)
       return { accounts }
     },
-    // Again as the value is written: a host may have been recorded meanwhile.
+    // Again as the value is written: a host or a test machine may have
+    // been recorded meanwhile.
     check: (value, current, actor): void => {
-      guard(
-        (value as unknown as CloudAccountsSetting).accounts,
-        storedAccounts(current),
-        actor,
-      )
+      const accounts = (value as unknown as CloudAccountsSetting).accounts
+      const stored = storedAccounts(current)
+      guard(accounts, stored, actor)
+      inUse(accounts, stored)
     },
     // Each account's key is a secret one level down.
     redact: (value): SettingValue => ({

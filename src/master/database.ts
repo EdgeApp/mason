@@ -13,6 +13,7 @@ export const NOT_EDITS: readonly string[] = [
   'project.discover',
   'apple.resend',
   'apple.code',
+  'testMachine.',
 ]
 
 const isEdit = (action: string): boolean =>
