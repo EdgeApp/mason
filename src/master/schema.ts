@@ -843,35 +843,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // secret. Deleted rows are kept for the month's spend and the record.
   // `made` is 1 once the create found the name free and sent its PUT: only
   // then may a teardown delete a bucket of that name.
-  (db): void =>
-    db.exec(`
-    CREATE TABLE IF NOT EXISTS test_storage (
-      name TEXT PRIMARY KEY,
-      account TEXT NOT NULL,
-      region TEXT NOT NULL,
-      endpoint TEXT NOT NULL,
-      key_id TEXT,
-      owner TEXT NOT NULL,
-      owner_label TEXT NOT NULL,
-      state TEXT NOT NULL CHECK(state IN ('creating','ready','deleting','deleted')),
-      error TEXT,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      next_attempt_at INTEGER,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL,
-      deleted_at INTEGER,
-      delete_reason TEXT CHECK(delete_reason IN ('deleted','expired','ownerGone','abandoned','missing','failedCreate')),
-      bytes INTEGER NOT NULL DEFAULT 0,
-      measured_at INTEGER,
-      made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`),
+  (db): void => createTestStorage(db),
   // 39: test machines, asked for by platform, and their init scripts'
   // output; the SSH certificates the relay issued for them (configuration:
   // `machine` is the id as text, with no foreign key into the hourly
   // machines). Rows are never deleted, so an id is never reused. Replaying
-  // an older schema number finds the tables already made.
-  (db): void =>
+  // an older schema number finds the tables already made. It also makes
+  // 38's test_storage: a database a Machines-lane build took to 38 has
+  // test_machines there and no test_storage.
+  (db): void => {
+    createTestStorage(db)
     db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
       purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
@@ -897,8 +878,35 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       serial INTEGER PRIMARY KEY, machine TEXT NOT NULL, principal TEXT NOT NULL,
       key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
       valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
-    ) STRICT;`),
+    ) STRICT;`)
+  },
 ]
+
+/** Migration 38's test Spaces table and index, which 39 replays. */
+function createTestStorage(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS test_storage (
+      name TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      region TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      key_id TEXT,
+      owner TEXT NOT NULL,
+      owner_label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('creating','ready','deleting','deleted')),
+      error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      delete_reason TEXT CHECK(delete_reason IN ('deleted','expired','ownerGone','abandoned','missing','failedCreate')),
+      bytes INTEGER NOT NULL DEFAULT 0,
+      measured_at INTEGER,
+      made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`)
+}
 
 /**
  * Migration 37: `api_keys.permissions` (NULL: no list), and the `host`
