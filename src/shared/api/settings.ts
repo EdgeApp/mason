@@ -51,7 +51,7 @@ export const signInMethodPath = (id: string): string =>
 /** `PUT|DELETE /api/v2/settings/nodeTypes/:type`. */
 export const nodeTypePath = (type: string): string =>
   `/api/v2/settings/nodeTypes/${encodeURIComponent(type)}`
-/** `PUT /api/v2/settings/cloud/budget`: the pools' monthly budget. */
+/** `PUT /api/v2/settings/cloud/budget`: the one monthly cloud budget (pools, test machines, test storage). */
 export const CLOUD_BUDGET_SETTING_PATH = '/api/v2/settings/cloud/budget'
 
 /** `GET /api/v2/storage`: the storage setting and every location. */

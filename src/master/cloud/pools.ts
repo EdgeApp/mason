@@ -46,7 +46,7 @@ export interface PoolSetting {
 }
 
 export interface CloudSetting {
-  /** Dollars per calendar month across all pools. */
+  /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage). */
   monthlyBudget: number
   pools: PoolSetting[]
 }
@@ -139,7 +139,7 @@ export function refusalBackoff(error: unknown): number {
  * The `cloud` settings area: the monthly budget and the pools, each naming
  * one of `accounts`. Provider keys live in cloud accounts, not here.
  */
-/** The cloud pools' monthly budget in dollars when none is set. */
+/** The one monthly cloud budget in dollars when none is set. */
 export const DEFAULT_MONTHLY_BUDGET = 200
 
 export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
