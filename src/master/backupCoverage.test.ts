@@ -2020,7 +2020,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22r a master connected to OpenSearch backs up its logShipping area, password included; the restore has it, and the snapshot no log table', async () => {
+    it('U13.23b a master connected to OpenSearch backs up its logShipping area, password included; the restore has it, and the snapshot no log table', async () => {
       const master = c.master.master!
       const fake = new FakeOpenSearch()
       await fake.start()
