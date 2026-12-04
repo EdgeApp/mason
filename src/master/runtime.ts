@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ControlHandler } from '../node/control.js'
 import type { Identity } from '../node/identity.js'
 import type { Link, MethodTable, Stream } from '../link/link.js'
+import { parseAddress } from '../link/network.js'
 import type {
   DiscoveredDevice,
   WdaBuildRequest,
@@ -2149,11 +2150,20 @@ export class Master {
         this.projects.remove(actor, String(args.slug ?? ''))
         return null
       },
-      'nodes.add': async (args) =>
-        await this.registry.add(
-          String(args.address ?? ''),
-          String(args.key ?? ''),
-        ),
+      'nodes.add': async (args): Promise<NodeRecord> => {
+        const address = String(args.address ?? '')
+        // As over the API: a node behind a test machine pairs only through
+        // a live machine the caller may reach.
+        let machine: string | undefined
+        try {
+          machine = relayed(parseAddress(address))
+        } catch {
+          // The pairing itself reports an address that does not parse.
+        }
+        if (machine != null && !this.relay.reaches(actor, machine))
+          throw new Error(`No test machine ${machine}`)
+        return await this.registry.add(address, String(args.key ?? ''))
+      },
       'nodes.list': () => this.registry.list(),
       'cluster.check': async () => await clusterCheck(this),
       'mesh.status': (): MeshStatus => this.mesh.status(),

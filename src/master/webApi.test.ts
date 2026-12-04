@@ -16,6 +16,7 @@ import {
   type Role,
 } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { insertMachine } from '../test/addressRig.js'
 import { proofLog } from '../test/proofLog.js'
 import { repository, version } from '../version.js'
 import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
@@ -184,7 +185,9 @@ describe('Master web API: node and session', function () {
 
   it('GET /api/v2/mesh shows the CA, the members and the revoked serials to nodes.read, never a key; a tester gets 403', async () => {
     const admin = master().keys.create(localOperator, { role: 'admin' }).token
-    const tester = master().keys.create(localOperator, { role: 'tester' }).token
+    const tester = master().keys.create(localOperator, {
+      role: 'tester',
+    }).token
     const shown = await request(c.master, 'GET', '/api/v2/mesh', {
       authorization: `Bearer ${admin}`,
     })
@@ -232,6 +235,68 @@ describe('Master web API: node and session', function () {
       )
     } finally {
       db.prepare("DELETE FROM nodes WHERE fingerprint='mldsa65:u411'").run()
+    }
+  })
+
+  it('POST /api/v2/nodes at machine:<id> needs that machine as an SSH session does: a manager pairing another person’s machine, or one that is not live, is refused before any forward', async () => {
+    const manager = master().keys.create(localOperator, { role: 'manager' })
+    const admin = master().keys.create(localOperator, { role: 'admin' }).token
+    const db = master().database.db
+    insertMachine(db, 'tm-theirs2345', 'a', 'd1', 'ready', 'key:someone')
+    insertMachine(db, 'tm-ownedby234', 'a', 'd2', 'ready', `key:${manager.id}`)
+    insertMachine(
+      db,
+      'tm-creating23',
+      'a',
+      'd3',
+      'creating',
+      `key:${manager.id}`,
+    )
+    const relay = master().relay
+    const forward = relay.forward.bind(relay)
+    const forwarded: string[] = []
+    relay.forward = async (machine: string): Promise<never> => {
+      forwarded.push(machine)
+      throw new Error('no machine in this test')
+    }
+    // A well-formed key, so only the gate stands before the forward.
+    const pairingKey = `mason1:mldsa65:${'A'.repeat(43)}.${'B'.repeat(43)}.${'C'.repeat(43)}`
+    const pair = async (
+      machine: string,
+      key: string,
+    ): Promise<{ status: number; json: { error?: string } }> =>
+      await c.api(
+        'POST',
+        '/api/v2/nodes',
+        { address: `machine:${machine}:19816`, key: pairingKey },
+        key,
+      )
+    try {
+      for (const machine of [
+        'tm-theirs2345',
+        'tm-creating23',
+        'tm-unknown234',
+      ]) {
+        const refused = await pair(machine, manager.token)
+        assert.equal(refused.status, 404, JSON.stringify(refused.json))
+        assert.equal(refused.json.error, `No test machine ${machine}`)
+      }
+      assert.deepEqual(forwarded, [])
+      // Its own live machine, or any for an administrator, is dialed.
+      for (const [machine, key] of [
+        ['tm-ownedby234', manager.token],
+        ['tm-theirs2345', admin],
+      ] as const) {
+        const reply = await pair(machine, key)
+        assert.notEqual(reply.status, 404, JSON.stringify(reply.json))
+        assert.notEqual(reply.status, 201, JSON.stringify(reply.json))
+      }
+      assert.deepEqual(forwarded, ['tm-ownedby234', 'tm-theirs2345'])
+    } finally {
+      relay.forward = forward
+      db.prepare(
+        "DELETE FROM test_machines WHERE id IN ('tm-theirs2345','tm-ownedby234','tm-creating23')",
+      ).run()
     }
   })
 
