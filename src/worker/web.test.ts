@@ -5,7 +5,6 @@ import {
   randomBytes,
   type KeyObject,
 } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
@@ -21,6 +20,7 @@ import {
 } from '../master/deviceTickets.js'
 import { localOperator } from '../master/roles.js'
 import { nodeName } from '../node/engine.js'
+import { savedMeshName } from '../node/mesh.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { signPrincipal, type Principal } from '../node/principal.js'
 import { asWorkerNodeInfo } from '../shared/api/index.js'
@@ -29,6 +29,7 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import {
   fakeEngineBinary,
   fakeEngineRequests,
+  fakeEngineRunsAs,
   FAKE_ENGINE_VERSION,
 } from '../test/fakeEngine.js'
 import { version } from '../version.js'
@@ -216,28 +217,19 @@ describe('a worker’s own listener', function () {
       keys.set(name, { token: made.token, id: made.id })
     }
     worker = await c.startWorker({ name: 'w1' })
-    // Running under its mesh name: an engine that started before the
-    // node's mesh update is restarted under that name. The supervisor
-    // takes the new name at once and still reads running until the old
-    // engine exits, so the running process itself must carry the name.
+    // The master's mesh update renames the engine, which restarts it: wait
+    // for the engine's running child to be the one started under its mesh
+    // name (the engine's name changes before the old child exits), so no
+    // test meets that restart.
     await c.until(
-      () => {
-        const name = worker.mesh.saved()?.name
-        const status = worker.engine?.status()
-        if (name == null || status?.state !== 'running' || status.pid == null)
-          return false
-        let args: string
-        try {
-          args = execFileSync('ps', ['-o', 'args=', '-p', String(status.pid)], {
-            encoding: 'utf8',
-          })
-        } catch {
-          return false
-        }
-        return args.split(/\s+/).join(' ').includes(` --name ${name} `)
-      },
+      () =>
+        fakeEngineRunsAs(
+          home(),
+          worker.engine,
+          savedMeshName(path.join(dir, 'w1')),
+        ),
       30_000,
-      'the engine under its mesh name',
+      'the engine running under its mesh name',
     )
     // The version comes from a separate `mason-engine --version`.
     await c.until(() => worker.engine?.status().version != null)
