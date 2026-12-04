@@ -1279,7 +1279,12 @@ describe('Test devices viewer playback', () => {
                 code: 3,
               }
               broken.video.fire('error')
-              controller.enqueue(new Uint8Array(ftyp))
+              // The error ended the read, so a chunk after it has nowhere to go.
+              try {
+                controller.enqueue(new Uint8Array(ftyp))
+              } catch {
+                // closed
+              }
             }, 20)
           },
         }),
@@ -1288,6 +1293,40 @@ describe('Test devices viewer playback', () => {
       stop.signal,
     )
     await assert.rejects(playing, /playback failed: decode/)
+  })
+
+  it('reports a media error at once while the stream sends nothing', async () => {
+    const still = fakes()
+    const playing = play(
+      still.video,
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.enqueue(new Uint8Array(ftyp))
+            // The screen is still: no chunk follows the error.
+            setTimeout(() => {
+              ;(still.video as { error: unknown }).error = {
+                message: 'decode',
+                code: 3,
+              }
+              still.video.fire('error')
+            }, 20)
+          },
+        }),
+      ),
+      'video/mp4',
+      new AbortController().signal,
+    )
+    const outcome = await Promise.race([
+      playing.then(
+        () => 'ended',
+        (error: Error) => error.message,
+      ),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve('still waiting'), 1000),
+      ),
+    ])
+    assert.equal(outcome, 'playback failed: decode')
   })
 })
 

@@ -184,8 +184,12 @@ export async function play(
   const source = media.create()
   const url = media.url(source)
   let failed = ''
+  // Ends the read under way once the body is being read, so a failure is
+  // reported at once and not at the next chunk (a still screen sends none).
+  let cancel = (): void => undefined
   const fail = (why: string): void => {
     if (failed === '') failed = why
+    cancel()
   }
   const onError = (): void =>
     fail(
@@ -248,7 +252,7 @@ export async function play(
     const retimer = makeRetimer((box) => queue.push(box))
     const reader = response.body!.getReader()
     // Closing ends the read under way, whatever the body does with the abort.
-    const cancel = (): void => void reader.cancel().catch(() => undefined)
+    cancel = (): void => void reader.cancel().catch(() => undefined)
     signal.addEventListener('abort', cancel, { once: true })
     void video.play?.()?.catch?.(() => undefined)
     try {
