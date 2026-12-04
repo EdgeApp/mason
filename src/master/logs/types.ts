@@ -48,9 +48,13 @@ export interface LogsDelivered {
   acked: number
 }
 
-/** `logs.configure`, master → node: whether the node ships its system-log lines. */
+/**
+ * `logs.configure`, master → node: whether the node ships its system-log
+ * lines, and (P8) the short local tail it keeps while they ship.
+ */
 export interface LogsConfigure {
   system: boolean
+  tailMb?: number
 }
 
 /** The link methods' names. */

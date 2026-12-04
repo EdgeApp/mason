@@ -1111,6 +1111,43 @@ describe('LogShipping', function () {
     host.total.removed(1, big.length)
     assert.deepEqual(shipping.notices(), [])
   })
+
+  it('a start that throws puts the local store back and lets the drain run; a start on the local store tells the nodes to ship nothing, with the tail size', async () => {
+    value = connection({ store: 'local' })
+    const set = host.meta.set.bind(host.meta)
+    let fail = true
+    host.meta.set = (key, next): void => {
+      if (fail) {
+        fail = false
+        throw new Error('database is locked')
+      }
+      set(key, next)
+    }
+    const broken = make()
+    await broken.start()
+    assert.equal(host.held(), false)
+    assert.equal(host.current().kind, 'local')
+    await broken.stop()
+    host.meta.set = set
+    host.events.length = 0
+    const plain = make()
+    await plain.start()
+    assert(
+      host.events.includes('configureNodes {"system":false,"tailMb":4}'),
+      host.events.join(', '),
+    )
+    assert.equal(host.held(), false)
+    await plain.stop()
+  })
+
+  it('a start toward a cluster it cannot reach yet lets the local drain run while the switch installs', async () => {
+    value = connection({ url: 'https://127.0.0.1:1' })
+    const unreachable = make()
+    await unreachable.start()
+    assert.equal(host.held(), false)
+    assert.equal(host.current().kind, 'local')
+    await unreachable.stop()
+  })
 })
 
 describe('LogShipping on the detached host', function () {
