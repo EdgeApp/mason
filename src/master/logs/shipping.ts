@@ -757,14 +757,34 @@ export class LogShipping {
 
   private async startNow(): Promise<void> {
     if (this.stopped) return
-    const value = this.value()
+    try {
+      await this.startOn(this.value())
+    } catch (error) {
+      // A start that fails leaves the local store in use and its drain
+      // running: nothing else would ever resume it.
+      if (this.active == null) {
+        this.host.useStore(this.host.local())
+        this.host.useSystemSource(this.host.linkSource())
+        this.host.resume()
+      }
+      throw error
+    }
+  }
+
+  private async startOn(value: StoredShipping): Promise<void> {
     if (value.store !== 'opensearch') {
       this.host.meta.set(SWITCH_META, undefined)
+      // Every node hears the flags at start, so one still trimming from a
+      // shipping period stops; the drain runs on the local store.
+      this.setFlags({ system: false, tailMb: value.tailMb })
       this.host.resume()
       return
     }
     const target = this.tryBuild(value)
-    if (target == null) return
+    if (target == null) {
+      this.setFlags({ system: false, tailMb: value.tailMb })
+      return
+    }
     this.target = target
     const record = this.record()
     const same =
@@ -779,7 +799,11 @@ export class LogShipping {
       return
     }
     if (same && record.phase === 'clear') this.swapCalls(value)
-    this.launch(same ? record : this.newRecord(target), localOperator)
+    const launched = same ? record : this.newRecord(target)
+    // Before the copy the local store is still the one in use: its drain
+    // runs, as a live connect leaves it (the copy pauses it).
+    if (launched.phase === 'install') this.host.resume()
+    this.launch(launched, localOperator)
   }
 
   /** Waits for the queued work and the switch under way. */

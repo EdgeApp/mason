@@ -1,9 +1,11 @@
 import { LinkError, type Link, type MethodTable } from '../link/link.js'
+import type { LocalTail } from './localTail.js'
 import {
   BATCH_BYTES,
   LOGS_CONFIGURE,
   LOGS_DELIVER,
   LOGS_TAIL,
+  type LogsConfigure,
   type LogsDelivered,
 } from '../master/logs/types.js'
 import { systemClock, type EngineClock } from './engine.js'
@@ -149,8 +151,8 @@ export class LogForwarder {
 export function logNodeMethods(options: {
   capture?: SystemLogCapture
   tail?: SystemLogTail
-  /** The short local tail kept while logs are shipped (P8), given `tailMb`. */
-  localTail?: { apply(flags: { system: boolean; tailMb: number }): void }
+  /** The short local tail kept while logs are shipped (P8). */
+  localTail?: Pick<LocalTail, 'apply'>
 }): MethodTable {
   return {
     requests: {
@@ -162,13 +164,14 @@ export function logNodeMethods(options: {
     },
     events: {
       [LOGS_CONFIGURE]: (params): void => {
-        const { system, tailMb } = (params ?? {}) as {
-          system?: unknown
-          tailMb?: unknown
-        }
+        const { system, tailMb } = (params ?? {}) as Partial<LogsConfigure>
         options.capture?.setEnabled(system === true)
+        // The tail follows the flags; with shipping off its size does not
+        // matter, so a master that sends none still stops a node's trimming.
         if (typeof tailMb === 'number')
           options.localTail?.apply({ system: system === true, tailMb })
+        else if (system !== true)
+          options.localTail?.apply({ system: false, tailMb: 0 })
       },
     },
   }
