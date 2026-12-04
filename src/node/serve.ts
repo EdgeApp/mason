@@ -587,6 +587,14 @@ export async function startNode(
               : { redialBaseMs: options.redialBaseMs }),
             onConfigured: (): void => clearSetupCode(dir),
             testEndpoints: options.testEndpoints === true,
+            // The master's own lines (resource events among them) are
+            // printed as before and kept as the node's system log: in its
+            // ring, and captured for shipping.
+            log: (line: string): void => {
+              console.log(line)
+              ring.push(line)
+              capture?.line(line)
+            },
             linkLog: log,
             ...options.masterOptions,
             scratch: privateScratch(dir),
