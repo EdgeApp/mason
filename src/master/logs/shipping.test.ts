@@ -1042,7 +1042,8 @@ describe('LogShipping', function () {
     value = connection()
     await shipping.apply(value, admin)
     await until(() => timers.held.length === 1, 'the copy waits')
-    assert.equal(host.held(), true)
+    // The local store is still in use: its drain runs in the copy's backoff.
+    assert.equal(host.held(), false)
     fake.itemStatus = undefined
     // Another prefix whose install keeps failing.
     fake.failNext.push({ status: 503 })
