@@ -947,6 +947,9 @@ export class NodeDevices {
         return
       }
       if (error instanceof LinkError && error.code === 'closed') return
+      // Any other answer comes from a node that takes the push: the
+      // older-node notice gives way to the error.
+      this.notices.delete(fingerprint)
       this.applied.set(fingerprint, {
         revision,
         at: this.now(),

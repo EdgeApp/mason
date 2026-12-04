@@ -630,6 +630,40 @@ describe('Node device configuration on the master', function () {
       assert.equal(audits(), 1)
     })
 
+    it('an upgraded node whose first push fails: the older-node notice gives way to the error', async () => {
+      const u = unit()
+      await u.connect('mldsa65:old', (method) => {
+        throw new LinkError(`${method} is not allowed`, 'not_allowed')
+      })
+      assert.equal(
+        u.devices.view('mldsa65:old').notice,
+        'This node runs Mason 2.0.0; its configuration applies after it is upgraded',
+      )
+      // Upgraded, its engine is not up yet when the push arrives.
+      await u.connect('mldsa65:old', (method) => {
+        if (method === 'testDevices.seed') return { seed: null }
+        throw new Error('This node runs no device engine')
+      })
+      const view = u.devices.view('mldsa65:old')
+      assert.equal(view.notice, undefined)
+      assert.equal(view.applied?.error, 'This node runs no device engine')
+      assert.equal(view.pending, false)
+      // A link that closed mid-push proves nothing: the notice stands.
+      await u.connect('mldsa65:old2', (method) => {
+        throw new LinkError(`${method} is not allowed`, 'not_allowed')
+      })
+      await u.connect('mldsa65:old2', (method) => {
+        if (method === 'testDevices.seed') return { seed: null }
+        throw new LinkError('closed', 'closed')
+      })
+      assert.equal(
+        u.devices.view('mldsa65:old2').notice,
+        'This node runs Mason 2.0.0; its configuration applies after it is upgraded',
+      )
+      assert.equal(u.devices.view('mldsa65:old2').applied, null)
+      u.devices.stop()
+    })
+
     it('adopts a node’s seed once: rows, one audit row, the install hosts joined, then the same devices pushed', async () => {
       const u = unit()
       await u.settings.set(localOperator, 'testDevices', {
