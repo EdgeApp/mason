@@ -393,12 +393,20 @@ export class WdaSigning {
         `WebDriverAgent: the profile ${profile.name} (${profile.uuid}) signs ${bundleId}.xctrunner`,
       )
     } catch (error) {
-      this.fail(
-        fingerprint,
-        shape,
-        team,
-        `Signing WebDriverAgent with team ${team} failed: ${(error as Error)?.message ?? String(error)}`,
-      )
+      const message = `Signing WebDriverAgent with team ${team} failed: ${(error as Error)?.message ?? String(error)}`
+      const running = this.nodes.get(fingerprint)
+      if (running?.status.state === 'building' && running.buildId != null) {
+        // A renewal or "Build again" while the node builds: the build
+        // runs on, followed to its end; Apple is asked again after it.
+        this.options.log(`WebDriverAgent: ${name}: ${message}`)
+        running.after = {
+          ...running.after,
+          ...(how.renew === true ? { renew: true } : {}),
+          ...(how.force === true ? { force: true } : {}),
+        }
+        return
+      }
+      this.fail(fingerprint, shape, team, message)
       return
     }
     const profileDigest = sha256(profile.content)
