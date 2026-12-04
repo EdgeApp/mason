@@ -8,7 +8,12 @@ import type {
   SystemLogLine,
 } from './types.js'
 
-export type { LogStoreStatus } from './types.js'
+// The reads' filters live in types.ts; P8's store and tests import them from here.
+export type {
+  DeviceCommandQuery,
+  LogStoreStatus,
+  SshSessionQuery,
+} from './types.js'
 
 /** A page of records, newest first; `next` is the cursor of the page after it, absent on the last. */
 export interface Page<T> {
