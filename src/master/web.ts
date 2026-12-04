@@ -132,10 +132,11 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(buildsApi(master))
   // `mason login`: its start and poll have no caller yet.
   app.use(cliLoginRoutes(master))
+  // Before logsApi, whose /api/v2/logs prefix authenticates every request
+  // under it: these routes authenticate once, on their own.
+  app.use(openSearchApi(master))
   // The audit log, ahead of masterApi's /api/v2 catch-all.
   app.use(logsApi({ logs: master.logs, authenticate: authenticate(master) }))
-  // Before masterApi, which answers every other /api/v2 request 404.
-  app.use(openSearchApi(master))
   app.use(
     masterApi({
       keys: master.keys,
