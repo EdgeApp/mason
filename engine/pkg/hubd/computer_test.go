@@ -111,8 +111,32 @@ func TestConfigured_ComputerSharedWhenListed(t *testing.T) {
 		t.Fatalf("kind selector leased %s", l.Device)
 	}
 	_, _ = env.remote.ReleaseLease(ctx, l.ID)
-	// The platform is still refused for any other device.
+	// The CLI's form, `maestro-d lease --kind computer` or `--name mac`
+	// with the default attach: the selector with the attach, where the
+	// device is chosen before the computer rule is applied.
+	for _, sel := range []daemon.LeaseSelector{{Kind: "computer"}, {Name: "mac"}, {Name: "Lab screen"}, {Platform: "macos"}} {
+		res := env.lease(env.remote, daemon.LeaseRequest{Select: &sel, TTLSec: 60, Attach: &daemon.AttachConfig{Platform: "macos"}})
+		if res.Lease.Device != "mac" || res.Device == nil || !res.Device.Attached {
+			t.Fatalf("selector %+v with the attach: lease %+v device %+v", sel, res.Lease, res.Device)
+		}
+		if _, err := env.remote.Command(ctx, "mac", "tapOn", "x", true); err != nil {
+			t.Fatalf("selector %+v: %v", sel, err)
+		}
+		if _, err := env.remote.ReleaseLease(ctx, res.Lease.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The platform is still refused for any other device, by id and by a
+	// selector that lands elsewhere; the refused selector lease is gone.
 	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "macos"}})
+	wantErrCode(t, err, daemon.CodeForbidden)
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Name: "mock-1"}, Attach: &daemon.AttachConfig{Platform: "macos"}})
+	wantErrCode(t, err, daemon.CodeForbidden)
+	if leases, _ := env.remote.Leases(ctx); len(leases) != 0 {
+		t.Fatalf("leases after the refused attach: %+v", leases)
+	}
+	// The other attach rules refuse before any device is chosen.
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Kind: "computer"}, Attach: &daemon.AttachConfig{Platform: "macos", OutputDir: "/tmp/out"}})
 	wantErrCode(t, err, daemon.CodeForbidden)
 
 	// Unlisted: not shared.
@@ -128,4 +152,7 @@ func TestConfigured_ComputerSharedWhenListed(t *testing.T) {
 	wantErrCode(t, err, daemon.CodeDeviceNotFound)
 	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "mac", Attach: &daemon.AttachConfig{Platform: "macos"}})
 	wantErrCode(t, err, daemon.CodeForbidden)
+	// A selector with the attach finds no computer to land on.
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Kind: "computer"}, Attach: &daemon.AttachConfig{Platform: "macos"}})
+	wantErrCode(t, err, daemon.CodeDeviceNotFound)
 }
