@@ -477,6 +477,7 @@ export async function startNode(
       drop: (): boolean => queueGate?.decide('system', 'master') === 'drop',
       daemonLog: (): string | undefined =>
         engine == null ? undefined : daemonLogPath(engine.home),
+      log,
     })
     capture = systemLog
     cleanup.push(() => {
