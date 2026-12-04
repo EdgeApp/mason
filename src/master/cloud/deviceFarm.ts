@@ -173,6 +173,8 @@ interface SessionRow {
   total_minutes: number | null
   estimated: number
   price_per_minute: number
+  /** The account's session length when it began; none on a row from before migration 45. */
+  session_minutes: number | null
 }
 
 /** One spend row, in the shape of a cloud spend source. */
@@ -190,8 +192,9 @@ const minutesBetween = (from: number, to: number): number =>
 
 /**
  * A row's minutes and dollars: a running one counts its minutes so far, up
- * to its account's session length (`limit`), since Device Farm stops a
- * session there. A row left open (a missed release) so stops growing.
+ * to its own session length (else its account's current one, `limit`),
+ * since Device Farm stops a session at the length it started with. A row
+ * left open (a missed release) so stops growing.
  */
 function cost(
   row: SessionRow,
@@ -200,7 +203,10 @@ function cost(
 ): { minutes: number; dollars: number } {
   const minutes =
     row.released_at == null
-      ? Math.min(minutesBetween(row.started_at, now), limit)
+      ? Math.min(
+          minutesBetween(row.started_at, now),
+          row.session_minutes ?? limit,
+        )
       : (row.metered_minutes ?? row.total_minutes ?? 0)
   return { minutes, dollars: minutes * row.price_per_minute }
 }
@@ -208,8 +214,9 @@ function cost(
 /**
  * Device Farm's spend from the ledger: each session started in a month,
  * priced at its own price per minute. `now` prices running sessions, each
- * for at most its account's `sessionMinutes` (Device Farm's longest, 150,
- * when not given).
+ * for at most its own session length; a row from before migration 45 has
+ * none and takes its account's `sessionMinutes` (Device Farm's longest,
+ * 150, when not given).
  */
 export function deviceFarmSpend(
   db: DatabaseSync,
@@ -341,9 +348,10 @@ export class DeviceFarmLedger {
         ? cloud.account
         : (this.options.account() ?? 'unknown')
     const started = cloud.startedAt == null ? NaN : Date.parse(cloud.startedAt)
+    const limits = deviceFarmLimits(this.options.setting(), account)
     this.db
       .prepare(
-        'INSERT INTO device_farm_sessions(ref,account,device,model,platform,holder,started_at,price_per_minute) VALUES(?,?,?,?,?,?,?,?)',
+        'INSERT INTO device_farm_sessions(ref,account,device,model,platform,holder,started_at,price_per_minute,session_minutes) VALUES(?,?,?,?,?,?,?,?,?)',
       )
       .run(
         cloud.ref,
@@ -353,7 +361,8 @@ export class DeviceFarmLedger {
         cloud.platform ?? 'unknown',
         cloud.holder ?? null,
         Number.isNaN(started) ? this.at(event) : started,
-        deviceFarmLimits(this.options.setting(), account).pricePerMinute,
+        limits.pricePerMinute,
+        limits.sessionMinutes,
       )
   }
 
@@ -420,10 +429,10 @@ export class DeviceFarmLedger {
   /**
    * Settles open rows from the engine's session listing: an ended session
    * takes its minutes from there (else its time up to this pass, at most
-   * its account's session length, as estimated); one the listing lacks,
-   * older than its account's session length plus ten minutes, is closed at
-   * its end as estimated. A listed session the ledger never saw adds no
-   * row.
+   * its own session length, as estimated); one the listing lacks, older
+   * than its session length plus ten minutes, is closed at its end as
+   * estimated. A row from before migration 45 uses its account's current
+   * length. A listed session the ledger never saw adds no row.
    */
   reconcile(sessions: SessionSummary[]): number {
     const listed = new Map(sessions.map((entry) => [entry.ref, entry]))
@@ -433,10 +442,9 @@ export class DeviceFarmLedger {
       .prepare('SELECT * FROM device_farm_sessions WHERE released_at IS NULL')
       .all() as unknown as SessionRow[]) {
       const session = listed.get(row.ref)
-      const length = deviceFarmLimits(
-        this.options.setting(),
-        row.account,
-      ).sessionMinutes
+      const length =
+        row.session_minutes ??
+        deviceFarmLimits(this.options.setting(), row.account).sessionMinutes
       if (session != null) {
         if (RUNNING.has(session.status)) continue
         // It ended at some point before this pass, and no later than its

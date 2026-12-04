@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 44
+export const MASTER_SCHEMA = 45
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -940,6 +940,17 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       node TEXT PRIMARY KEY, settings TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     ) STRICT;`)
+  },
+  // 45: each Device Farm session's own session length, its account's when
+  // it began; a row from before has none and is priced under the
+  // account's current one.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(device_farm_sessions)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'session_minutes'))
+      db.exec(
+        'ALTER TABLE device_farm_sessions ADD COLUMN session_minutes REAL',
+      )
   },
 ]
 

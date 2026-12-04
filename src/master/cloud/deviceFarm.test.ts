@@ -1202,11 +1202,9 @@ describe('Device Farm: the ledger', function () {
     )
     const range = [monthStart(f.now()), monthEnd(f.now())] as const
     const db = f.master.database.db
-    assert.equal(
-      deviceFarmSpend(db, f.now, () => 30).month(...range).minutes,
-      30,
-    )
-    assert.equal(deviceFarmSpend(db, f.now).month(...range).minutes, 150)
+    // The row keeps the 30 it began with, whatever the caller's length.
+    assert.equal(row(f, 'arn:stale000').session_minutes, 30)
+    assert.equal(deviceFarmSpend(db, f.now).month(...range).minutes, 30)
     assert.equal(f.master.deviceFarm.month().minutes, 30)
     f.advance(24 * 60 * MINUTE)
     assert.equal(f.master.deviceFarm.month().minutes, 30, 'it stops growing')
@@ -1221,6 +1219,80 @@ describe('Device Farm: the ledger', function () {
         stale.estimated,
       ],
       [30 * MINUTE, 30, 1],
+    )
+  })
+
+  it('U5.1 a session is priced and closed under the session length it began with, not its account’s raised one', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 60 } } })
+    const { ledger } = f.master.deviceFarm
+    for (const ref of ['arn:sixty000', 'arn:sixty001'])
+      ledger.apply(
+        event(
+          'device.created',
+          ref,
+          {},
+          { startedAt: new Date(f.now() - 100 * MINUTE).toISOString() },
+        ),
+      )
+    assert.equal(row(f, 'arn:sixty000').session_minutes, 60)
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 150 } } })
+    const range = [monthStart(f.now()), monthEnd(f.now())] as const
+    const db = f.master.database.db
+    // On the base the account's 150 applied: 100 minutes so far.
+    assert.equal(f.master.deviceFarm.month().minutes, 120)
+    assert.deepEqual(
+      deviceFarmSpend(db, f.now, () => 150)
+        .rows(...range)
+        .map((entry) => entry.minutes),
+      [60, 60],
+    )
+    // Not listed and older than 60 + 10 minutes: closed at its own 60;
+    // listed as ended without minutes: bounded by its own 60 too.
+    assert.equal(
+      ledger.reconcile([{ ref: 'arn:sixty001', status: 'COMPLETED' }]),
+      2,
+    )
+    const closed = row(f, 'arn:sixty000')
+    assert.deepEqual(
+      [
+        closed.released_at - closed.started_at,
+        closed.metered_minutes,
+        closed.estimated,
+      ],
+      [60 * MINUTE, 60, 1],
+    )
+    assert.equal(row(f, 'arn:sixty001').metered_minutes, 60)
+  })
+
+  it('U5.2 a row from before migration 45, with no session length, is priced and closed under its account’s current one', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 60 } } })
+    const { ledger } = f.master.deviceFarm
+    ledger.apply(
+      event(
+        'device.created',
+        'arn:before00',
+        {},
+        { startedAt: new Date(f.now() - 95 * MINUTE).toISOString() },
+      ),
+    )
+    const db = f.master.database.db
+    db.prepare(
+      "UPDATE device_farm_sessions SET session_minutes=NULL WHERE ref='arn:before00'",
+    ).run()
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 90 } } })
+    assert.equal(f.master.deviceFarm.month().minutes, 90)
+    // 95 minutes old: inside 90 + 10, so still open.
+    assert.equal(ledger.reconcile([]), 0)
+    f.advance(10 * MINUTE)
+    assert.equal(ledger.reconcile([]), 1)
+    const closed = row(f, 'arn:before00')
+    assert.deepEqual(
+      [closed.released_at - closed.started_at, closed.metered_minutes],
+      [90 * MINUTE, 90],
     )
   })
 
