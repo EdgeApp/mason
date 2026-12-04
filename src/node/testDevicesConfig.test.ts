@@ -21,6 +21,7 @@ import type {
   WdaBuilt,
 } from '../shared/api/testDevices.js'
 import {
+  fakeAdminRequests,
   fakeEndedLeases,
   fakeEngineBinary,
   fakeEngineStarts,
@@ -619,6 +620,49 @@ describe("A node's device configuration", function () {
         [],
       ).devices,
       [],
+    )
+  })
+
+  it('a shareLocal seed waits for the listing to settle: a device listed on the second poll is shared too', async () => {
+    const h = await harness('seed-settle', {
+      seed: {
+        source: 'mason',
+        shareLocal: true,
+        devices: [],
+        installAppHosts: [],
+        skipped: [],
+      },
+      before: ({ home }) =>
+        setFakeAdminListing(home, { devices: [{ id: 'w-1@${name}' }] }),
+    })
+    // The first listing has one device; the next one (an emulator still
+    // booting, an iPhone still enumerating) adds another.
+    await until(
+      () =>
+        fakeAdminRequests(h.home).some(
+          (request) =>
+            request.method === 'GET' && request.url === '/v1/devices',
+        ) || undefined,
+      10_000,
+      'the first listing',
+    )
+    setFakeAdminListing(h.home, {
+      devices: [{ id: 'w-1@${name}' }, { id: 'w-2@${name}' }],
+    })
+    const state = path.join(testDevicesDir(h.dir), 'state.json')
+    await until(() => existsSync(state), 10_000, 'revision 0')
+    assert.equal(json(state).revision, 0)
+    assert.deepEqual(json(path.join(h.home, 'config.json')).hubDevices, [
+      { id: 'w-1' },
+      { id: 'w-2' },
+    ])
+    assert.deepEqual((await h.node.seedAnswer()).devices, [
+      { id: 'w-1' },
+      { id: 'w-2' },
+    ])
+    assert(
+      h.lines.some((line) => line.includes('shared 2 device(s)')),
+      h.lines.join('\n'),
     )
   })
 
