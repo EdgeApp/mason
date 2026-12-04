@@ -3,10 +3,14 @@ import { chmodSync, existsSync, lstatSync, rmSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
-import { asArray, asObject, asOptional, asString, asValue } from 'cleaners'
+import { asArray, asObject, asOptional, asString } from 'cleaners'
 import { privateDirectory } from '../config.js'
 import type { MethodTable } from '../link/link.js'
-import type { MeshUpdate } from '../shared/api/mesh.js'
+import {
+  asMeshRelayParams,
+  type MeshLinkKind,
+  type MeshUpdate,
+} from '../shared/api/mesh.js'
 import { controlSocketPath } from './control.js'
 import { readPrivate, writePrivate } from './dataDir.js'
 import type { EngineSupervisor } from './engine.js'
@@ -64,23 +68,14 @@ function readMeshState(dir: string): MeshUpdate | undefined {
 export const meshRelaySocket = (dir: string): string =>
   controlSocketPath(path.join(dir, 'mesh'), 'relay')
 
-/** Which mesh link a relayed connection carries. */
-export type MeshRelayKind = 'control' | 'bulk'
-
 /** Opens a relayed link's stream through the master. */
 export type MeshRelayOpen = (
   peer: string,
-  kind: MeshRelayKind,
+  kind: MeshLinkKind,
 ) => Promise<Duplex>
 
 /** The longest first line a relay socket connection may send. */
 export const MAX_RELAY_LINE = 256
-
-/** The first line of a relay socket connection: the peer, and the link's kind. */
-const asRelayLine = asObject({
-  peer: asString,
-  kind: asOptional(asValue('control', 'bulk'), 'control'),
-})
 
 /** The hint `masond status` adds when the engine could not bind its mesh port. */
 export const MESH_PORT_HINT =
@@ -196,9 +191,11 @@ export class MeshMember {
         socket.destroy()
         return
       }
-      let line: { peer: string; kind: MeshRelayKind }
+      let line: { peer: string; kind: MeshLinkKind }
       try {
-        line = asRelayLine(JSON.parse(buffer.subarray(0, end).toString('utf8')))
+        line = asMeshRelayParams(
+          JSON.parse(buffer.subarray(0, end).toString('utf8')),
+        )
       } catch {
         this.options.log('mesh: a relay socket connection sent no peer line')
         socket.destroy()

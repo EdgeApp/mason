@@ -19,7 +19,7 @@ import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { beforeEach, describe, it } from 'mocha'
 import { streamPair } from '../master/relay/relay.js'
-import type { MeshUpdate } from '../shared/api/mesh.js'
+import type { MeshLinkKind, MeshUpdate } from '../shared/api/mesh.js'
 import { controlSocketPath } from './control.js'
 import {
   fakeClusterPushes,
@@ -38,7 +38,6 @@ import {
   MeshMember,
   MESH_PORT_HINT,
   savedMeshName,
-  type MeshRelayKind,
 } from './mesh.js'
 import {
   defaultPorts,
@@ -160,11 +159,11 @@ describe('The node’s member of the cluster mesh', function () {
   async function relayMember(dir: string): Promise<{
     member: MeshMember
     socket: string
-    opened: Array<[string, MeshRelayKind]>
+    opened: Array<[string, MeshLinkKind]>
     refuse: { next: boolean }
     logged: string[]
   }> {
-    const opened: Array<[string, MeshRelayKind]> = []
+    const opened: Array<[string, MeshLinkKind]> = []
     const refuse = { next: false }
     const logged: string[] = []
     const member = new MeshMember({

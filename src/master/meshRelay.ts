@@ -1,6 +1,5 @@
 import { connect } from 'node:net'
 import type { Duplex } from 'node:stream'
-import { asObject, asOptional, asString, asValue } from 'cleaners'
 import {
   streamDuplex,
   type Link,
@@ -10,15 +9,7 @@ import {
 import { streamPair } from './relay/relay.js'
 import { IN_PROCESS, type NodeRecord } from './nodes.js'
 import { relayed } from './mesh.js'
-
-/** Which mesh link a relay stream carries: a control link, or a bulk link or probe. */
-export type MeshLinkKind = 'control' | 'bulk'
-
-/** `mesh.relay`'s params: the peer to reach, by its mesh name, and the link's kind. */
-export const asMeshRelayParams = asObject({
-  peer: asString,
-  kind: asOptional(asValue('control', 'bulk'), 'control'),
-})
+import { asMeshRelayParams, type MeshLinkKind } from '../shared/api/mesh.js'
 
 /** A refused `mesh.relay`: the reason is the stream's abort and the master's log line. */
 export class MeshRelayRefusal extends Error {}
