@@ -1,5 +1,7 @@
 # The maestro-d daemon
 
+Mason 2.0 replaces standalone maestro-d: see [docs/migrating-to-mason.md](../../../docs/migrating-to-mason.md).
+
 maestro-d is [maestro-runner](https://github.com/devicelab-dev/maestro-runner)
 plus a persistent background process. maestro-runner runs a YAML flow file from
 start to finish: it opens a driver on the device, executes the steps, writes a
