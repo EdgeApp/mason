@@ -171,6 +171,38 @@ describe('The SSH WebSocket', function () {
     assert.equal(await closed, 1003)
   })
 
+  it('ends the session when the client’s socket closes without an SSH disconnect, as a client process that exits does', async () => {
+    const { r, url } = await rig()
+    const lease = r.key('manager', ['testMachines.lease'])
+    const id = await r.machine(lease.actor)
+    const pair = sshKeyPair()
+    const issued = await r.ca.issue({
+      actor: lease.actor,
+      machine: id,
+      publicKey: pair.public,
+      hours: 24,
+    })
+    const opened = await upgrade(`${url}/api/v2/ssh/${id}`, {
+      authorization: `Bearer ${lease.token}`,
+    })
+    const client = new Client()
+    client.on('error', () => undefined)
+    await new Promise<void>((resolve, reject) => {
+      client.once('ready', () => resolve())
+      client.once('error', reject)
+      client.connect({
+        sock: opened.stream!,
+        username: id,
+        authHandler: certAuth(id, certKey(pair.private, issued.certificate)),
+      })
+    })
+    assert.equal((await run(client, 'echo bye')).stdout, 'bye\n')
+    // The socket goes away under the SSH session: no disconnect message.
+    opened.ws!.terminate()
+    await r.until(() => r.records.ends.length === 1, 'the session end', 5000)
+    assert(r.records.ends[0]!.bytesOut > 0)
+  })
+
   it('pings every interval and drops a client that misses two', async () => {
     const { r, url } = await rig(30)
     const lease = r.key('manager', ['testMachines.lease'])
