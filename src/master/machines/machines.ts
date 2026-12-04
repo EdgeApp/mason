@@ -663,7 +663,8 @@ export class TestMachines extends EventEmitter {
   /**
    * Makes a machine: checks the request, the budget and the resolution
    * (over every provider, or with `fromSnapshot` over the snapshot's own
-   * account and regions), writes the row `creating` and answers it; the
+   * account and regions), reserves the resolved size's first hour against
+   * the budget, writes the row `creating` and answers it; the
    * provider, the onward connection and the init script run in the
    * background.
    */
@@ -674,18 +675,8 @@ export class TestMachines extends EventEmitter {
       setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
     )
     const budget = this.options.budget()
-    let spent: number
-    try {
-      spent = await this.options.spend.total()
-    } catch (error) {
-      // A spend that cannot be read may be past the budget: refuse.
-      throw new MachineRefusal(
-        503,
-        `The monthly cloud budget cannot be checked: ${(error as Error).message}`,
-      )
-    }
-    if (spent >= budget)
-      throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    // Before any provider is asked: a spent or unreadable budget refuses.
+    await this.options.spend.checkBudget(budget, 'testMachines', 0)
     // The address pool's filter, for a request with a pair: a named pair
     // that is unknown or not free is refused here, before any provider is
     // asked; it narrows either resolution to regions with a free pair.
@@ -702,19 +693,34 @@ export class TestMachines extends EventEmitter {
         accept,
       ))
     } else resolved = await this.resolveRequest(request, accept)
-    // Re-checked after the last await, with nothing awaited before the
-    // insert: a create that ran across stop() writes no row.
-    if (this.stopped)
-      throw new Conflict(
-        'The master is stopping; make the machine once it is back',
-      )
-    return this.insert(
-      actor,
-      request,
-      resolved,
-      snapshot,
-      accept == null ? undefined : addresses,
+    // The first hour at the resolved size's price, held for a fixed two
+    // minutes: concurrent creates are checked one at a time, so the ones
+    // past the budget are refused. The hold is no hand-off to the row's
+    // own spend, which prorates its minutes: while it lasts the full hour
+    // is counted on top of them, an over-count that fails closed.
+    const reservation = await this.options.spend.checkBudget(
+      budget,
+      'testMachines',
+      resolved.size.priceHourly,
     )
+    try {
+      // Re-checked after the last await, with nothing awaited before the
+      // insert: a create that ran across stop() writes no row.
+      if (this.stopped)
+        throw new Conflict(
+          'The master is stopping; make the machine once it is back',
+        )
+      return this.insert(
+        actor,
+        request,
+        resolved,
+        snapshot,
+        accept == null ? undefined : addresses,
+      )
+    } catch (error) {
+      reservation.release()
+      throw error
+    }
   }
 
   /** P10's resolution of a request over every provider's offers. */

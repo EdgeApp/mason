@@ -108,6 +108,14 @@ describe('The fixture provider', () => {
         /is inbound and has no address/,
       ],
       [[{ ...entries(root)[0], bootstrap: [] }], /has no bootstrap command/],
+      [
+        [{ ...entries(root)[0], priceHourly: -1 }],
+        /vm-a's priceHourly is a number of dollars/,
+      ],
+      [
+        [{ ...entries(root)[0], priceHourly: '1' }],
+        /vm-a's priceHourly is a number of dollars/,
+      ],
     ]
     for (const [value, sentence] of cases) {
       const file = path.join(root, 'bad.json')
@@ -138,7 +146,7 @@ describe('The fixture provider', () => {
         ['vm-b', 'debian', '12', 'outbound', undefined, true, 2],
       ],
     )
-    assert.equal(await provider.priceHourly(), 0)
+    assert.equal(await provider.priceHourly('vm-a'), 0)
     assert.deepEqual(await provider.list(), [])
     assert.equal(provider.masterOrigin('vm-b'), 'https://10.0.0.1:19401')
     const spec = {
@@ -278,6 +286,65 @@ describe('The fixture provider', () => {
     assert.equal(machines.row(inbound.id)!.reach, 'inbound')
     await machines.destroy(localOperator, inbound.id)
     await machines.destroy(localOperator, outbound.id)
+    await machines.stop()
+  })
+  it('U3.11 answers an entry’s priceHourly as its size’s price, and a create reserves its first hour; without one, 0 and no reservation', async () => {
+    const root = dir()
+    const [a, b] = entries(root)
+    const provider = new FixtureProvider([{ ...a!, priceHourly: 1 }, b!])
+    const { offers } = await provider.platforms()
+    assert.deepEqual(
+      offers.map((offer) => [offer.entry, offer.sizes[0]!.priceHourly]),
+      [
+        ['vm-a', 1],
+        ['vm-b', 0],
+      ],
+    )
+    assert.equal(await provider.priceHourly('vm-a'), 1)
+    assert.equal(await provider.priceHourly('vm-b'), 0)
+    assert.equal(await provider.priceHourly('no-such-entry'), 0)
+    const database = new MasterDatabase(new DatabaseSync(':memory:'))
+    const spend = new CloudSpend({ now: Date.now })
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        fixture: (): FixtureProvider => provider,
+        accounts: (): [] => [],
+        setting: (): undefined => undefined,
+        providerOf: (): undefined => undefined,
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend,
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+      outbound: (offer): { origin: string; pin: string } => ({
+        origin: provider.masterOrigin(offer.entry!)!,
+        pin: 'sha256/pin',
+      }),
+      retryMs: 60_000,
+    })
+    spend.register(machines.spendSource())
+    const pending = async (): Promise<number[]> =>
+      (await spend.month())
+        .filter((row) => row.kind === 'pending')
+        .map((row) => row.dollars)
+    const priced = await machines.create(localOperator, {
+      platform: { os: 'ubuntu' },
+      ttlMinutes: 10,
+      purpose: 'priced',
+    })
+    assert.equal(machines.row(priced.id)!.price_hourly, 1)
+    assert.deepEqual(await pending(), [1])
+    const free = await machines.create(localOperator, {
+      platform: { os: 'debian', version: '12' },
+      ttlMinutes: 10,
+      purpose: 'free',
+    })
+    assert.equal(machines.row(free.id)!.price_hourly, 0)
+    assert.deepEqual(await pending(), [1])
+    await machines.destroy(localOperator, priced.id)
+    await machines.destroy(localOperator, free.id)
     await machines.stop()
   })
 })

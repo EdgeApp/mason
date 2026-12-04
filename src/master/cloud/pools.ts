@@ -19,6 +19,8 @@ import { SETUP_LABEL } from '../../pipeline/graph.js'
 import { asDeviceFarmSetting, type DeviceFarmSetting } from './deviceFarm.js'
 import { compareSemver } from '../../release/install.js'
 import {
+  budgetSpent,
+  budgetUnreadable,
   hoursWithin,
   monthEnd,
   monthStart,
@@ -637,8 +639,9 @@ export class Pools {
     if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
-    if (this.spent != null && this.spent.dollars >= budget)
-      return `The monthly cloud budget of $${budget} is spent`
+    // A $0 budget is spent before any pass has read the spend.
+    if (budget === 0 || (this.spent != null && this.spent.dollars >= budget))
+      return budgetSpent(budget)
     return undefined
   }
   /** The budget warning, for the master's notices. */
@@ -1163,7 +1166,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       this.spent = { at: this.now(), dollars }
       this.spendFailure = undefined
     } catch (error) {
-      const reason = `The monthly cloud budget cannot be checked: ${(error as Error).message}`
+      const reason = budgetUnreadable((error as Error).message)
       if (reason !== this.spendFailure) this.log(reason)
       this.spendFailure = reason
     }
