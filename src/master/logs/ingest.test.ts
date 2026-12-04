@@ -824,7 +824,7 @@ describe('The master’s logs as LogShipping’s host (logServiceHost)', functio
     const decisions: string[] = []
     service.bound = {
       atBound: (): boolean => full,
-      decide: (stream, origin) => {
+      decide: (stream, origin): 'drop' | 'refuse' => {
         decisions.push(`${stream} ${origin}`)
         return stream === 'system' ? 'drop' : 'refuse'
       },
