@@ -462,6 +462,49 @@ describe('LogShipping', function () {
     assert.deepEqual(shipping.notices(), [])
   })
 
+  it('a copy that fails after its first page copies the records the drain added in the backoff, so the clear loses none', async () => {
+    seed(300, 10, 0)
+    timers.hold = true
+    let written = 0
+    fake.itemStatus = (): number | undefined =>
+      ++written > 100 ? 503 : undefined
+    await shipping.start()
+    value = connection()
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'the first retry wait')
+    assert.equal(shipping.status().switch?.copied, 0)
+    assert.equal(docs('device-commands'), 100)
+
+    // The drain runs in the backoff: today's records, newer than the
+    // copy's first page, reach the local store.
+    assert.equal(host.held(), false)
+    const fresh = generate('n', clock, {
+      records: 5,
+      days: 1,
+      sessions: 1,
+      system: 0,
+      nodes: 2,
+      pagedDevice: 0,
+      malformed: 0,
+    })
+    host.enqueue([...fresh.commands, ...fresh.sessionEnds])
+    await host.drainOnce()
+    assert.equal((await local.status()).counts.deviceCommands, 305)
+
+    fake.itemStatus = undefined
+    timers.held.shift()!()
+    await shipping.idle()
+    assert.equal(statuses.at(-1)?.phase, 'done')
+    assert(host.events.includes('clearLocal'))
+    assert.equal((await local.status()).counts.deviceCommands, 0)
+    const ids = new Set(fake.docs('mason-device-commands-*').map((d) => d.id))
+    for (const row of fresh.commands) assert(ids.has(row.id), row.id)
+    assert(
+      fake.docs('mason-ssh-*').some((d) => d.id === fresh.sessionEnds[0]!.id),
+    )
+    assert.equal(docs('device-commands'), 305)
+  })
+
   it('a copy into a cluster that cannot create the day’s index (400 validation_exception) never advances, swaps or clears the local store', async () => {
     seed(300, 10, 0)
     timers.hold = true
