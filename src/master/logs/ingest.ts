@@ -16,6 +16,7 @@ import {
   type OutboxRow,
   type OutboxStream,
   type SystemLogLine,
+  type LogsConfigure,
 } from './types.js'
 
 /** How often the drain looks at the outbox, besides when rows arrive. */
@@ -101,6 +102,15 @@ function spoolOf(id: string): string | undefined {
  * and keeps it while it is paired. So a node cannot pass its rows off as
  * another's, nor take ids another spool will use.
  */
+/** What a writer into the master's outbox asks of the send queue's bound (P8's QueueBound). */
+export interface QueueGate {
+  atBound(): boolean
+  decide(
+    stream: OutboxRow['stream'],
+    origin: 'node' | 'master',
+  ): 'accept' | 'drop' | 'refuse' | 'hold'
+}
+
 export class LogIngest {
   /** Rows that were not outbox rows, dropped. */
   rejected = 0
@@ -113,6 +123,8 @@ export class LogIngest {
       registry: LogRegistry
       /** The mesh's members, the master first; none checks no `node`. */
       members?: () => LogMember[]
+      /** The send queue's bound (P8's QueueBound), once LogShipping has one. */
+      bound?: () => QueueGate | undefined
       log?: (line: string) => void
     },
   ) {}
@@ -160,6 +172,18 @@ export class LogIngest {
         at: row.at,
         data: row.data,
       })
+    }
+    // At the send queue's bound (LogShipping's): system lines are dropped,
+    // counted and acked; a batch with records is refused whole, and the node
+    // keeps it and sends it again (its forwarder retries a failed request).
+    const bound = this.options.bound?.()
+    if (bound?.atBound() === true && entries.length > 0) {
+      if (entries.some((entry) => entry.stream !== 'system'))
+        throw new LinkError(
+          "The master's log send queue is at its bound; send again later",
+        )
+      for (const entry of entries) bound.decide(entry.stream, 'node')
+      return { acked }
     }
     // Enqueued in its own transaction: the drain it wakes may run at once.
     outbox.enqueue(entries)
@@ -365,6 +389,8 @@ export class LogService {
   readonly drain: LogDrain
   /** The local store over `logs.sqlite`, the store whenever OpenSearch is not in use. */
   readonly local: LocalLogStore
+  /** The send queue's bound every writer into the outbox follows; LogShipping sets it. */
+  bound: QueueGate | undefined
   private store: LogStore
   private systemSource: SystemLogSource | undefined
   private shipping = false
@@ -399,6 +425,7 @@ export class LogService {
     this.ingest = new LogIngest({
       outbox: this.outbox,
       registry: options.registry,
+      bound: (): QueueGate | undefined => this.bound,
       log: options.log,
       ...(options.members == null ? {} : { members: options.members }),
     })
@@ -516,10 +543,11 @@ export class LogService {
   private configure(link: Link): void {
     if (link.closed) return
     try {
-      link.event(LOGS_CONFIGURE, {
+      const configure: LogsConfigure = {
         system: this.shipping,
         ...(this.tailMb == null ? {} : { tailMb: this.tailMb }),
-      })
+      }
+      link.event(LOGS_CONFIGURE, configure)
     } catch {
       // A link closing meanwhile is configured again at its next link up.
     }

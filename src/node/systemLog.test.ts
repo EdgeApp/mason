@@ -74,6 +74,24 @@ describe('SystemLogCapture', () => {
     )
   })
 
+  it('on the master at the send queue’s bound, drops its own lines (the bound counts them) and writes them again once under it', () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    let full = true
+    const capture = new SystemLogCapture({
+      outbox,
+      node: (): string => 'm',
+      role: 'master',
+      clock: new ManualClock(),
+      drop: (): boolean => full,
+    })
+    capture.setEnabled(true)
+    capture.line('dropped at the bound')
+    assert.equal(outbox.count(), 0)
+    full = false
+    capture.line('kept')
+    assert.equal(outbox.count(), 1)
+  })
+
   it('is off by default; on, masond lines and new daemon.log lines become system rows; off stops it', () => {
     const home = root()
     const file = daemonLogPath(home)
