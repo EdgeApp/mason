@@ -184,11 +184,20 @@ export class SshRelay {
     } catch {
       return undefined
     }
+    return this.reaches(actor, machine) ? actor : undefined
+  }
+
+  /**
+   * Whether an actor may reach a machine through the relay: the machine is
+   * live, and the actor leases it as its owner or manages every machine.
+   * An SSH session and a node paired at `machine:<id>` both need it.
+   */
+  reaches(actor: Actor, machine: string): boolean {
     const row = this.options.machines.row(machine)
     if (row == null || (row.state !== 'ready' && row.state !== 'init-failed'))
-      return undefined
+      return false
     const leases = can(actor, 'testMachines.lease') && row.owner === actor.label
-    return leases || can(actor, 'testMachines.manage') ? actor : undefined
+    return leases || can(actor, 'testMachines.manage')
   }
 
   /**

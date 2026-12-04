@@ -6,7 +6,7 @@ import express, {
 } from 'express'
 import { LinkError } from '../link/link.js'
 import { HandshakeRefused } from '../link/handshake.js'
-import { PinMismatch } from '../link/network.js'
+import { parseAddress, PinMismatch } from '../link/network.js'
 import { MasterKeys } from './keys.js'
 import { cookie } from '../auth/routes.js'
 import {
@@ -47,7 +47,7 @@ import {
   type MeshStatus,
 } from '../shared/api/mesh.js'
 import { BudgetRefusal } from './machines/spend.js'
-import { MeshRefusal } from './mesh.js'
+import { MeshRefusal, relayed } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { Settings, UnknownArea } from './settings.js'
@@ -68,6 +68,13 @@ export interface ApiContext {
   registry: NodeRegistry
   /** What the master knows about a node beyond its record: inventory and update state. */
   nodeDetails?: (fingerprint: string) => Record<string, unknown>
+  /**
+   * Whether an actor may reach a test machine through the SSH relay (it is
+   * live, and theirs or they manage every machine): pairing a node at
+   * `machine:<id>` needs it, as an SSH session does. Without it, no
+   * `machine:` address pairs.
+   */
+  relayReaches?: (actor: Actor, machine: string) => boolean
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
   nodes?: () => unknown[]
   /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
@@ -90,6 +97,16 @@ export interface ApiContext {
     signIn(actor: Actor, appleId: unknown, password: unknown): Promise<unknown>
     code(actor: Actor, code: unknown): Promise<unknown>
     resend(actor: Actor): Promise<unknown>
+  }
+}
+
+/** The test machine a node address is dialed through, if it names one. */
+function relayedMachine(address: string): string | undefined {
+  try {
+    return relayed(parseAddress(address))
+  } catch {
+    // The pairing itself reports an address that does not parse.
+    return undefined
   }
 }
 
@@ -515,6 +532,15 @@ export function masterApi(context: ApiContext): Router {
       if (typeof body.address !== 'string' || typeof body.key !== 'string')
         throw new Error('Expected {address, key}')
       const assignment = nodeAssignment(body, true)
+      // A node behind a test machine is dialed through that machine, so
+      // pairing one needs the machine: refused, before any dial, like an
+      // unknown machine.
+      const machine = relayedMachine(body.address)
+      if (
+        machine != null &&
+        context.relayReaches?.(actorOf(res), machine) !== true
+      )
+        throw new NotFound(`No test machine ${machine}`)
       // A host takes only a name, so a worker's fields pair only a worker.
       const workerOnly = setsWorkerFields(assignment)
       try {
