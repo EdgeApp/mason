@@ -456,10 +456,23 @@ function dollars(amount: number): string {
   return `$${amount > 0 && amount < 0.01 ? amount.toFixed(4) : amount.toFixed(2)}`
 }
 
-/** The budget sentence: this month's spend and the test machines' share, when the master answers them. */
+/**
+ * The budget sentence: this month's spend and each kind's share the master
+ * answers, and what creates hold while a reservation is live.
+ */
 function budgetLine(money: CloudBudget): string {
   if (money.spent == null) return ` Monthly budget: $${money.monthly}.`
-  return ` This month: ${dollars(money.spent)} of $${money.monthly}, test machines ${dollars(money.testMachines ?? 0)}.`
+  const shares = [
+    ['pools', money.pools],
+    ['test machines', money.testMachines],
+    ['test storage', money.testStorage],
+    ['Device Farm', money.deviceFarm?.dollars],
+  ]
+    .filter((share): share is [string, number] => share[1] != null)
+    .map(([name, amount]) => `${name} ${dollars(amount)}`)
+  if (money.pending != null && money.pending > 0)
+    shares.push(`pending ${dollars(money.pending)}`)
+  return ` This month: ${dollars(money.spent)} of $${money.monthly}${shares.length === 0 ? '' : `: ${shares.join(', ')}`}.`
 }
 
 /** The Cloud pools card: the budget, every pool, and Add a pool per account. */
