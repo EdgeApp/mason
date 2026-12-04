@@ -941,3 +941,107 @@ func TestCluster_RevokingANodeClosesItsBulkLink(t *testing.T) {
 		}
 	}
 }
+
+// G4.2: cluster links through the relay. A node that reaches its peer only
+// through the relay links over TLS 1.3, one link, and forwards its
+// principals; then two nodes that both reach each other only through
+// relays link once, and screenshots and screen streams between them take
+// bulk links through the relays.
+func TestCluster_RelayedLinks(t *testing.T) {
+	ca := hubtest.NewClusterCA(t)
+	ra, rb := startTestRelay(t), startTestRelay(t)
+	a := startClusterHub(t, ca, "a", testDevices("a-"), withTransport(ViaRelay, Relay{Socket: ra.sock}))
+	b := startClusterHub(t, ca, "b", testDevices("b-"), withTransport(ViaRelay, Relay{Socket: rb.sock}))
+	a.bind()
+	b.bind()
+	ra.route(b)
+	rb.route(a)
+
+	// a reaches b through its relay; b has no address for a.
+	b.mustSet([]ClusterPeer{{Name: "a", Version: testMasonVersion}})
+	a.mustSet([]ClusterPeer{relayedPeer(b)})
+	l := waitLinked(t, a.testHub, "b")
+	waitLinked(t, b.testHub, "a")
+	if !l.outbound || MeshName(l.peerCert) != "b" || SerialText(l.peerCert) != b.leaf.Serial {
+		t.Fatalf("a's link to b: outbound %t, certificate %v", l.outbound, l.peerCert)
+	}
+	if ra.dials("b", "control") != 1 || ra.tls13Replies() == 0 {
+		t.Fatalf("relay: %d control dials, %d TLS 1.3 answers", ra.dials("b", "control"), ra.tls13Replies())
+	}
+	if p, _ := a.peerStatus(t, "b"); p.State != "linked" || p.Via != ViaRelay || p.Direction != "outbound" {
+		t.Fatalf("a's view of b: %+v", p)
+	}
+	if p, _ := b.peerStatus(t, "a"); p.State != "linked" || p.Direction != "inbound" {
+		t.Fatalf("b's view of a: %+v", p)
+	}
+	t.Logf("a links b through the relay: one control dial, TLS 1.3, b's certificate %s", SerialText(l.peerCert))
+	read := principalHeader("key:1", "testDevices.read")
+	for _, c := range []struct {
+		h    *clusterHub
+		want string
+	}{{a, "b-1@b"}, {b, "a-1@a"}} {
+		if code, body := c.h.front(t, "GET", "/v1/devices", read, nil); code != 200 || !strings.Contains(string(body), c.want) {
+			t.Fatalf("listing at %s: %d %s", c.h.name, code, body)
+		}
+	}
+	seven := principalHeader("key:7", "testDevices.read", "testDevices.lease")
+	code, body := a.front(t, "POST", "/v1/leases", seven, map[string]any{"device": "b-1@b", "holder": "relayed",
+		"attach": map[string]any{"platform": "mock"}})
+	var la leaseAnswer
+	decodeJSON(t, body, &la)
+	if code != 200 || la.Lease.Holder != "key:7" || !strings.HasSuffix(la.Lease.ID, "@b") {
+		t.Fatalf("lease across the relay: %d %s", code, body)
+	}
+	if code, body := b.front(t, "GET", "/v1/leases", read, nil); code != 200 || !strings.Contains(string(body), `"holder": "key:7"`) {
+		t.Fatalf("b's leases: %d %s", code, body)
+	}
+	t.Logf("each lists the other's devices; a lease on b-1@b from a is held by the forwarded principal key:7")
+
+	// Both relayed: each lists the other via relay at the placeholder.
+	b.mustSet([]ClusterPeer{relayedPeer(a)})
+	a.mustSet([]ClusterPeer{relayedPeer(b)})
+	waitFor(t, "one link for the pair, a's", func() bool {
+		x, e := a.mesh.link("b")
+		y, f := b.mesh.link("a")
+		return e == nil && f == nil && x.outbound && !y.outbound
+	})
+	var lb *Link
+	waitFor(t, "b's probe of a through its relay", func() bool {
+		x, e := b.mesh.link("a")
+		lb = x
+		return e == nil && x.dialable.Load()
+	})
+	if lb.address() != relayedPeer(a).Addr || rb.dials("a", "bulk") == 0 {
+		t.Fatalf("b's link to a at %q, relayed bulk dials %d", lb.address(), rb.dials("a", "bulk"))
+	}
+	t.Logf("both relayed: one link (a dialed), b probed a through its relay at %s", lb.address())
+
+	// A screenshot from a of b's device, and a screen stream from b of
+	// a's device, each on a bulk link through the relays.
+	before := ra.dials("b", "bulk")
+	code, body = a.front(t, "GET", "/v1/devices/b-1@b/screenshot", seven, nil, daemon.HeaderLease, la.Lease.ID)
+	if code != 200 || len(body) == 0 {
+		t.Fatalf("screenshot through the relay: %d %s", code, body)
+	}
+	waitLogged(t, a.testHub, "bulk link to b for GET /v1/devices/b-1@b/screenshot")
+	if ra.dials("b", "bulk") <= before {
+		t.Fatal("the screenshot dialed no bulk link through a's relay")
+	}
+	t.Logf("a screenshot of b-1@b from a: %d, %d bytes, on a bulk link through a's relay", code, len(body))
+	before = rb.dials("a", "bulk")
+	code, body = b.front(t, "GET", "/v1/devices/a-1@a/stream", seven, nil)
+	if codeIn(body) == daemon.CodePeerUnavailable {
+		t.Fatalf("stream refused: %d %s", code, body)
+	}
+	waitLogged(t, b.testHub, "bulk link to a for GET /v1/devices/a-1@a/stream")
+	if rb.dials("a", "bulk") <= before {
+		t.Fatal("the stream dialed no bulk link through b's relay")
+	}
+	code, body = a.front(t, "GET", "/v1/devices/b-1@b/stream", seven, nil)
+	if codeIn(body) == daemon.CodePeerUnavailable {
+		t.Fatalf("stream from a refused: %d %s", code, body)
+	}
+	waitLogged(t, a.testHub, "bulk link to b for GET /v1/devices/b-1@b/stream")
+	t.Logf("screen streams both ways run on bulk links through the relays (bulk dials: a's relay %d, b's %d)",
+		ra.dials("b", "bulk"), rb.dials("a", "bulk"))
+}

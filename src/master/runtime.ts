@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ControlHandler } from '../node/control.js'
 import type { Identity } from '../node/identity.js'
 import type { Link, MethodTable, Stream } from '../link/link.js'
+import { parseAddress } from '../link/network.js'
 import type {
   DiscoveredDevice,
   WdaBuildRequest,
@@ -26,7 +27,7 @@ import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Backups, type BackupSetting, type BackupTimers } from './backup.js'
-import { IN_PROCESS, NodeRegistry } from './nodes.js'
+import { IN_PROCESS, NodeRegistry, type NodeRecord } from './nodes.js'
 import type { NodeManager } from '../shared/api/admin.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
@@ -154,7 +155,8 @@ import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
 import { MeshCa } from './meshCa.js'
-import { ClusterMesh, MeshRefusal } from './mesh.js'
+import { ClusterMesh, MeshRefusal, relayed } from './mesh.js'
+import { MeshRelay, meshRelayMethods } from './meshRelay.js'
 import type {
   MeshMemberView,
   MeshRenamePreview,
@@ -197,6 +199,8 @@ export interface MasterOptions {
   dir?: string
   /** The port of the master's own engine's mesh listener (`--mesh-port`); none without an engine. */
   meshPort?: number
+  /** The address that listener is bound to, when it is one address; the relay reaches it on loopback otherwise. */
+  meshHost?: string
   /** Push attempts before a backup fails. */
   backupAttempts?: number
   /** The timers scheduled backups wait on; tests capture them to drive the master's fake clock. */
@@ -408,6 +412,8 @@ export class Master {
   readonly sshCa: SshCa
   /** The SSH relay every client reaches a test machine through. */
   readonly relay: SshRelay
+  /** The cluster mesh's links that pass through the master: to and from test machines no peer can dial. */
+  readonly meshRelay: MeshRelay
   /** The links outbound machines' agents open to the master. */
   readonly reaches = new OutboundReaches()
   /** The master's own web listener, once it listens: its origin and certificate pin. */
@@ -479,11 +485,17 @@ export class Master {
         : { transport: options.providerFetch }),
     })
     this.registry = new NodeRegistry(db, identity, {
-      // A NoMac Mac is reached through NoMac's SSH gateway.
-      transport: (host, port): (() => Promise<Duplex>) | undefined =>
-        host.startsWith('nomac:')
-          ? async (): Promise<Duplex> => await this.pools.tunnel(host, port)
-          : undefined,
+      // A NoMac Mac is reached through NoMac's SSH gateway, a test machine
+      // no peer can dial through the SSH relay.
+      transport: (host, port): (() => Promise<Duplex>) | undefined => {
+        if (host.startsWith('nomac:'))
+          return async (): Promise<Duplex> =>
+            await this.pools.tunnel(host, port)
+        const machine = relayed({ host })
+        return machine == null
+          ? undefined
+          : async (): Promise<Duplex> => await this.relay.forward(machine, port)
+      },
       methods: (role): MethodTable =>
         mergeMethods(
           role === 'worker'
@@ -497,7 +509,10 @@ export class Master {
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
           mergeMethods(
             mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
-            mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
+            mergeMethods(
+              mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
+              meshRelayMethods(this),
+            ),
           ),
         ),
       ...(options.heartbeatMs == null
@@ -1271,6 +1286,17 @@ export class Master {
       log: (line): void => (this.options.log ?? console.log)(line),
     })
     this.reaches.attach(this.testMachines)
+    this.meshRelay = new MeshRelay({
+      nodes: (): NodeRecord[] => this.registry.list(),
+      masterName: (): string | undefined => this.meshCa.row()?.masterName,
+      forward: async (machine, port): Promise<Duplex> =>
+        await this.relay.forward(machine, port),
+      machines: this.testMachines,
+      ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
+      ...(options.meshHost == null ? {} : { meshHost: options.meshHost }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      now: this.database.now,
+    })
     this.reaper = new Reaper({
       now: (): number => this.database.now(),
       tickMs:
@@ -1847,6 +1873,7 @@ export class Master {
     // before the database closes: no snapshot task writes after it.
     await this.testSnapshots.stop()
     this.relay.stop()
+    this.meshRelay.stop()
     await this.testMachines.stop()
     // The last teardowns' pair releases are written before the backup.
     await this.addressPairs.stop()
@@ -2224,11 +2251,20 @@ export class Master {
         this.projects.remove(actor, String(args.slug ?? ''))
         return null
       },
-      'nodes.add': async (args) =>
-        await this.registry.add(
-          String(args.address ?? ''),
-          String(args.key ?? ''),
-        ),
+      'nodes.add': async (args): Promise<NodeRecord> => {
+        const address = String(args.address ?? '')
+        // As over the API: a node behind a test machine pairs only through
+        // a live machine the caller may reach.
+        let machine: string | undefined
+        try {
+          machine = relayed(parseAddress(address))
+        } catch {
+          // The pairing itself reports an address that does not parse.
+        }
+        if (machine != null && !this.relay.reaches(actor, machine))
+          throw new Error(`No test machine ${machine}`)
+        return await this.registry.add(address, String(args.key ?? ''))
+      },
       'nodes.list': () => this.registry.list(),
       'cluster.check': async () => await clusterCheck(this),
       'mesh.status': (): MeshStatus => this.mesh.status(),

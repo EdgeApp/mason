@@ -813,6 +813,9 @@ func (m *Mesh) dialCluster(cp ClusterPeer, bulk bool) (*Link, error) {
 	defer hc.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.DialTimeout)
 	defer cancel()
+	// http.Transport hands the request's context to DialTLSContext: a
+	// transport that names the kind of link (Relay) reads it there.
+	ctx = withBulkDial(ctx, bulk)
 	h := http.Header{}
 	h.Set(headerHub, m.cfg.Name)
 	h.Set(headerHubInstance, m.instance)
