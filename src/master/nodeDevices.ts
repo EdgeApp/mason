@@ -100,6 +100,8 @@ interface EngineSettings {
 
 const CONTROL = /[\u0000-\u001f\u007f]/
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+/** The most JSON a device's capabilities hold, seeded or edited. */
+const CAPABILITIES_MAX_JSON = 16 * 1024
 const DIRECTIONS = ['download', 'upload', 'both']
 const VALUE_PLACEHOLDERS = [
   'mbit',
@@ -786,8 +788,14 @@ export class NodeDevices {
         entry.capabilities != null &&
         typeof entry.capabilities === 'object' &&
         !Array.isArray(entry.capabilities)
-      )
-        device.capabilities = entry.capabilities
+      ) {
+        if (JSON.stringify(entry.capabilities).length <= CAPABILITIES_MAX_JSON)
+          device.capabilities = entry.capabilities
+        else
+          this.options.log(
+            `testDevices: the seeded capabilities of ${id} were dropped: over ${CAPABILITIES_MAX_JSON / 1024} KB of JSON`,
+          )
+      }
       if (entry.shaping != null)
         try {
           // A seeded call keeps a literal credential as written.
@@ -1207,9 +1215,9 @@ export class NodeDevices {
         throw new NodeDevicesRefusal(
           "A device's capabilities are a JSON object",
         )
-      if (JSON.stringify(value.capabilities).length > 16 * 1024)
+      if (JSON.stringify(value.capabilities).length > CAPABILITIES_MAX_JSON)
         throw new NodeDevicesRefusal(
-          "A device's capabilities are at most 16 KB of JSON",
+          `A device's capabilities are at most ${CAPABILITIES_MAX_JSON / 1024} KB of JSON`,
         )
       out.capabilities = value.capabilities as Record<string, unknown>
     }

@@ -752,6 +752,55 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
+    it('drops a seeded device’s capabilities over 16 KB, so the node saves afterwards', async () => {
+      const u = unit()
+      await u.connect('mldsa65:h', (method, params) =>
+        method === 'testDevices.seed'
+          ? {
+              seed: {
+                source: 'maestro-d',
+                shareLocal: false,
+                devices: [
+                  { id: 'host-1', capabilities: { big: 'x'.repeat(17000) } },
+                  { id: 'host-2', capabilities: { camera: true } },
+                ],
+                installAppHosts: [],
+                skipped: [],
+              },
+            }
+          : { revision: (params as TestDevicesConfig).revision, appliedAt: 1 },
+      )
+      const view = u.devices.view('mldsa65:h')
+      assert.deepEqual(
+        view.shared.map((device) => [device.id, device.capabilities]),
+        [
+          ['host-1', undefined],
+          ['host-2', { camera: true }],
+        ],
+      )
+      assert(
+        u.logs.some((line) =>
+          line.includes(
+            'the seeded capabilities of host-1 were dropped: over 16 KB',
+          ),
+        ),
+      )
+      // A save of the whole node, as the editor sends it, passes.
+      const saved = u.devices.replace(manager, 'mldsa65:h', {
+        devices: view.shared.map((device) => ({
+          id: device.id,
+          ...(device.capabilities == null
+            ? {}
+            : { capabilities: device.capabilities }),
+        })),
+      })
+      assert.deepEqual(
+        saved.shared.map((device) => device.id),
+        ['host-1', 'host-2'],
+      )
+      u.devices.stop()
+    })
+
     it('a seed that adds install hosts reaches every node, not only the seeded one', async () => {
       const u = unit()
       const other = await u.connect('mldsa65:other')
