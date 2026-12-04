@@ -298,7 +298,7 @@ export class LocalLogStore implements LogStore {
         const gone = Number(
           this.db
             .prepare(
-              `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} LIMIT ${CLEAR_BATCH})`,
+              `DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} LIMIT ${CLEAR_BATCH})`,
             )
             .run().changes,
         )
