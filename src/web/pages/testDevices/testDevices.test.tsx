@@ -9,6 +9,7 @@ import {
   sessionFor,
   shellReplies,
   until,
+  where,
   type Harness,
   type Reply,
 } from '../../test/render.js'
@@ -194,6 +195,38 @@ const table = async (): Promise<HTMLElement> =>
 const row = (id: string): HTMLElement =>
   document.querySelector<HTMLElement>(`[data-device="${id}"]`)!
 
+/** A device-commands reply that keeps the addresses it was read at. */
+function commandsReply(): { reply: Reply; reads: string[] } {
+  const reads: string[] = []
+  return {
+    reads,
+    reply: (url: string): Response => {
+      reads.push(url)
+      return new Response(
+        JSON.stringify({
+          records: [
+            {
+              id: 's1:1',
+              at: new Date().toISOString(),
+              node: 'w1',
+              deviceId: 'a-1@w1',
+              deviceModel: 'Pixel 8',
+              platform: 'android',
+              principal: 'key:k1',
+              kind: 'command',
+              name: 'tapOn',
+              argsRedacted: { text: 'Login' },
+              result: 'ok',
+              durationMs: 5,
+            },
+          ],
+        }),
+        { status: 200 },
+      )
+    },
+  }
+}
+
 const tabNames = (): string[] =>
   [
     ...(screen
@@ -203,7 +236,7 @@ const tabNames = (): string[] =>
 
 describe('Test devices', () => {
   describe('tabs', () => {
-    it('shows a tester Devices only, and a manager on the master Devices and Nodes', async () => {
+    it('U6.1 shows a tester Devices only, and a manager on the master Devices, Nodes and Test commands', async () => {
       open('tester')
       await table()
       assert.deepEqual(tabNames(), [])
@@ -213,21 +246,108 @@ describe('Test devices', () => {
         '/api/v2/nodes/master/devices': nodeView(),
       })
       await table()
-      assert.deepEqual(tabNames(), ['Devices', 'Nodes'])
+      assert.deepEqual(tabNames(), ['Devices', 'Nodes', 'Test commands'])
       const current = screen
         .getByRole('navigation', { name: 'Test devices' })
         .querySelector('[aria-current="page"]')
       assert.equal(current?.textContent, 'Devices')
     })
 
-    it('never shows Nodes on the host, even to a manager', async () => {
+    it('U6.1 never shows Nodes on the host, even to a manager: Devices and Test commands', async () => {
       open('manager', 'host', {}, '/test-devices?tab=nodes')
       await table()
-      assert.deepEqual(tabNames(), [])
+      assert.deepEqual(tabNames(), ['Devices', 'Test commands'])
       assert.deepEqual(
         visibleTabs('host', sessionFor('admin').permissions).map((t) => t.id),
-        ['devices'],
+        ['devices', 'commands'],
       )
+      for (const role of ['tester', 'developer'] as const)
+        assert.deepEqual(
+          visibleTabs('host', sessionFor(role).permissions).map((t) => t.id),
+          ['devices'],
+          role,
+        )
+      assert.deepEqual(
+        visibleTabs('worker', sessionFor('admin').permissions),
+        [],
+      )
+    })
+
+    it('U6.2 links a row to its Test commands for a reader of the audit log, and the tab reads that device’s', async () => {
+      const read = commandsReply()
+      open('manager', 'master', {
+        '/api/v2/logs/device-commands': read.reply,
+      })
+      await table()
+      const link = within(row('a-1@w1')).getByRole('link', {
+        name: 'Commands on Pixel 8',
+      })
+      assert.equal(
+        link.getAttribute('href'),
+        '/test-devices?tab=commands&device=a-1%40w1',
+      )
+      fireEvent.click(link)
+      await screen.findByText('tapOn')
+      assert.equal(
+        read.reads[0],
+        '/api/v2/logs/device-commands?device=a-1%40w1',
+      )
+      const current = screen
+        .getByRole('navigation', { name: 'Test devices' })
+        .querySelector('[aria-current="page"]')
+      assert.equal(current?.textContent, 'Test commands')
+      cleanup()
+      open('tester')
+      await table()
+      assert.equal(
+        within(row('a-1@w1')).queryByRole('link', { name: /^Commands/ }),
+        null,
+      )
+      assert.deepEqual(tabNames(), [])
+    })
+
+    it('U6.3 shows every record on the commands tab with no device', async () => {
+      const read = commandsReply()
+      open(
+        'manager',
+        'host',
+        { '/api/v2/logs/device-commands': read.reply },
+        '/test-devices?tab=commands',
+      )
+      await screen.findByText('tapOn')
+      assert.deepEqual(read.reads, ['/api/v2/logs/device-commands'])
+      screen.getByRole('region', { name: 'Test commands' })
+    })
+
+    it('U6.4 keeps device and node from the commands tab to Devices and back', async () => {
+      const read = commandsReply()
+      open(
+        'manager',
+        'master',
+        { '/api/v2/logs/device-commands': read.reply, '/api/v2/nodes': [] },
+        '/test-devices?tab=commands&device=a-1%40w1&node=w1',
+      )
+      await screen.findByText('tapOn')
+      const tab = (name: string): HTMLElement =>
+        within(
+          screen.getByRole('navigation', { name: 'Test devices' }),
+        ).getByRole('link', { name })
+      assert.equal(
+        tab('Devices').getAttribute('href'),
+        '/test-devices?tab=devices&device=a-1%40w1&node=w1',
+      )
+      fireEvent.click(tab('Devices'))
+      await table()
+      assert.equal(
+        where.path,
+        '/test-devices?tab=devices&device=a-1%40w1&node=w1',
+      )
+      fireEvent.click(tab('Test commands'))
+      await until(() => read.reads.length > 1, 'the commands tab again')
+      assert.deepEqual(read.reads, [
+        '/api/v2/logs/device-commands?device=a-1%40w1&node=w1',
+        '/api/v2/logs/device-commands?device=a-1%40w1&node=w1',
+      ])
     })
 
     it('falls back to the first tab for an unknown or hidden one', async () => {
@@ -240,16 +360,16 @@ describe('Test devices', () => {
 
     it('selects a tab with ?tab=, and shows a tab appended to the list with no other change', async () => {
       const extra: TestDevicesTab = {
-        id: 'commands',
-        label: 'Test commands',
+        id: 'extra',
+        label: 'Extra',
         profiles: ['master', 'host'],
         Component: () => <p>The commands tab</p>,
       }
       testDevicesTabs.push(extra)
       try {
-        open('tester', 'host', {}, '/test-devices?tab=commands')
+        open('tester', 'host', {}, '/test-devices?tab=extra')
         await screen.findByText('The commands tab')
-        assert.deepEqual(tabNames(), ['Devices', 'Test commands'])
+        assert.deepEqual(tabNames(), ['Devices', 'Extra'])
         fireEvent.click(
           within(
             screen.getByRole('navigation', { name: 'Test devices' }),

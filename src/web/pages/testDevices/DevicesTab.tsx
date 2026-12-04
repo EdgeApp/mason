@@ -7,6 +7,7 @@
 // opens a worker's own page through a device ticket.
 import { useCallback, useId, useMemo, useState, type JSX } from 'react'
 import { asNull } from 'cleaners'
+import { Link } from 'react-router'
 import {
   asDeviceWorkers,
   asEngineDevices,
@@ -204,6 +205,8 @@ function Upcoming({
 interface Acts {
   lease: boolean
   manage: boolean
+  /** Reads the audit log: the row links to its Test commands. */
+  commands: boolean
   onLease: (device: EngineDevice) => void
   onRelease: (row: Row) => void
   onEnd: (row: Row) => void
@@ -260,6 +263,15 @@ function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
         >
           End lease
         </Button>
+      )}
+      {acts.commands && (
+        <Link
+          className={buttonClass({ variant: 'plain', size: 'sm' })}
+          to={`?tab=commands&device=${encodeURIComponent(device.id)}`}
+          aria-label={`Commands on ${label}`}
+        >
+          Commands
+        </Link>
       )}
       {row.worker != null && (
         <a
@@ -581,6 +593,7 @@ export function DevicesTab(): JSX.Element {
   const acts: Acts = {
     lease: may('testDevices.lease'),
     manage: may('testDevices.manage'),
+    commands: may('audit.read'),
     onLease: setLeasing,
     onRelease: (row) => void end(row, 'Released'),
     onEnd: setEnding,

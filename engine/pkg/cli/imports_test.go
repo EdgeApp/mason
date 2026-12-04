@@ -1,7 +1,11 @@
 package cli
 
 import (
+	"bytes"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -58,5 +62,53 @@ func TestBinaryImports_ZeroconfOnlyInMDNS(t *testing.T) {
 	}
 	if len(importers) != 1 || importers[0] != "github.com/devicelab-dev/maestro-runner/pkg/hub/mdns" {
 		t.Fatalf("zeroconf importers: %v", importers)
+	}
+}
+
+// maestro-d 4.0's dashboard is gone from the repository: no file but the
+// engine's changelog names its package, flag, variable, field, poller or
+// make target, and the coverage lists name no dashboard package while
+// keeping the audit and logger packages. The names are spelled in halves so
+// this test does not match itself.
+func TestDashboardRemoved(t *testing.T) {
+	removed := []string{"hub" + "web", "Web" + "Addr", "web" + "Addr", "web" + "-port",
+		"MAESTRO_D_HUB_" + "WEB_PORT", "PollPublic" + "Devices", "engine-" + "dashboard"}
+	pattern := regexp.MustCompile(`(^|[^A-Za-z0-9_])(` + strings.Join(removed, "|") + `)($|[^A-Za-z0-9_])`)
+	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	cmd.Dir = "../../.."
+	out, err := cmd.Output()
+	if err != nil {
+		t.Skipf("not a git checkout: %v", err)
+	}
+	for _, name := range strings.Split(strings.TrimRight(string(out), "\x00"), "\x00") {
+		if name == "" || name == "engine/CHANGELOG.md" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(cmd.Dir, name))
+		if err != nil || bytes.IndexByte(raw, 0) >= 0 {
+			continue // deleted in the working tree, or binary
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			if pattern.MatchString(line) {
+				t.Errorf("%s:%d names the removed dashboard: %s", name, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+	makefile, err := os.ReadFile("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists := map[string]string{}
+	for _, line := range strings.Split(string(makefile), "\n") {
+		if name, value, ok := strings.Cut(line, "="); ok && (name == "COVER_SHARED_PKGS" || name == "COVER_PKGS") {
+			lists[name] = value
+		}
+	}
+	shared := strings.Fields(lists["COVER_SHARED_PKGS"])
+	if slices.Contains(shared, "./pkg/"+removed[0]+"/...") || !slices.Contains(shared, "./pkg/audit/...") {
+		t.Errorf("COVER_SHARED_PKGS = %q", lists["COVER_SHARED_PKGS"])
+	}
+	if !slices.Contains(strings.Fields(lists["COVER_PKGS"]), "./pkg/logger/...") {
+		t.Errorf("COVER_PKGS = %q", lists["COVER_PKGS"])
 	}
 }
