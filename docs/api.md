@@ -3284,9 +3284,11 @@ export const budget: CloudBudget = {
 };
 ```
 
-`spent` is the pools' machines and snapshots and Device Farm together, as
-of the master's last pass, and `notice` says why pools stop growing, once
-the spend nears or passes the budget.
+`spent` is this month's dollars across pools, test machines and their
+snapshots, test storage and Device Farm, priced when the request is
+answered (Device Farm's share, `deviceFarm`, at the same instant), and
+`notice` says why pools stop growing, once the spend nears or passes the
+budget.
 
 ```sh
 mason device catalog --location cloud --platform android --target lab
@@ -3739,9 +3741,9 @@ export const spend: TestMachineSpend = {
 ```
 
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
-across pools, test machines and their snapshots, and test storage),
-`testMachines` (the test machines' share, their snapshots' storage
-included), and `addressPairs` (the address pool's dollars, outside `spent`
+across pools, test machines and their snapshots, test storage and Device
+Farm, priced when the request is answered), `testMachines` (the test
+machines' share, their snapshots' storage included), and `addressPairs` (the address pool's dollars, outside `spent`
 and the budget; §21). The Nodes page's Cloud pools card reads `This month:
 $<spent> of $<monthly>, test machines $<x>.` The budget warnings (80% and
 spent) show in the master's notices whether or not it has a pool.
