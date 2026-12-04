@@ -136,6 +136,12 @@ export interface MachineRow {
 /** How often the orphan reap lists the providers' accounts. */
 const ORPHAN_LIST_MS = 5 * 60_000
 
+/**
+ * How often the orphan reap also lists every account a row has ever
+ * named, the ones no row has used for a day among them.
+ */
+const ORPHAN_SWEEP_MS = 60 * 60_000
+
 /** The states a machine is alive in. */
 const LIVE: TestMachineState[] = [
   'creating',
@@ -461,10 +467,15 @@ export class TestMachines extends EventEmitter {
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
   private readonly outputBytes = new Map<string, number>()
-  /** Orphans the previous listing found, by `<account> <provider id>`. */
-  private previousOrphans = new Set<string>()
+  /**
+   * Orphans the previous listing of each account found, by
+   * `<account> <provider id>`, with the account.
+   */
+  private previousOrphans = new Map<string, string>()
   /** When the orphan reap last listed the accounts. */
   private orphansListedAt: number | undefined
+  /** When the orphan reap last listed every account (its first look starts the hour). */
+  private orphansSweptAt: number | undefined
   private readonly sleepers = new Set<() => void>()
   private snapshots: SnapshotUse | undefined
 
@@ -1445,14 +1456,25 @@ export class TestMachines extends EventEmitter {
           now - this.orphansListedAt < ORPHAN_LIST_MS
         )
           return []
-        // An account no row has used for a day holds no orphan of this
-        // master's worth a listing on every tick.
+        // An account no row has used for a day is listed only hourly: an
+        // orphan there (a master restored from an older backup, a destroy
+        // the provider reported but never did) is still found, while the
+        // accounts in use are listed every 5 minutes.
+        this.orphansSweptAt ??= now
+        const sweep = now - this.orphansSweptAt >= ORPHAN_SWEEP_MS
+        if (sweep) this.orphansSweptAt = now
         const named = (
-          this.db
-            .prepare(
-              "SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL AND (state<>'destroyed' OR destroyed_at>?)",
-            )
-            .all(now - 24 * 3_600_000) as Array<{ account: string }>
+          (sweep
+            ? this.db
+                .prepare(
+                  'SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL',
+                )
+                .all()
+            : this.db
+                .prepare(
+                  "SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL AND (state<>'destroyed' OR destroyed_at>?)",
+                )
+                .all(now - 24 * 3_600_000)) as Array<{ account: string }>
         ).map((row) => row.account)
         const providers = this.options.providers
           .all()
@@ -1464,7 +1486,12 @@ export class TestMachines extends EventEmitter {
         const tag = `mason-tm-${this.options.masterId}`
         const found = new Map<
           string,
-          { provider: MachineProvider; id: string; name: string }
+          {
+            provider: MachineProvider
+            account: string
+            id: string
+            name: string
+          }
         >()
         for (const provider of providers) {
           for (const machine of await provider.list(tag)) {
@@ -1474,6 +1501,7 @@ export class TestMachines extends EventEmitter {
             if (row != null && row.state === 'destroying') continue
             found.set(`${provider.account} ${machine.id}`, {
               provider,
+              account: provider.account!,
               id: machine.id,
               name: machine.name,
             })
@@ -1482,7 +1510,19 @@ export class TestMachines extends EventEmitter {
         const due = [...found.entries()]
           .filter(([key]) => this.previousOrphans.has(key))
           .map(([, item]) => item)
-        this.previousOrphans = new Set(found.keys())
+        // An account this pass did not list keeps what its last listing
+        // found, so an hourly account's orphan is reaped at its next sweep.
+        const listed = new Set(providers.map((provider) => provider.account))
+        const kept = [...this.previousOrphans].filter(
+          ([, account]) => !listed.has(account),
+        )
+        this.previousOrphans = new Map([
+          ...kept,
+          ...[...found].map(([key, item]): [string, string] => [
+            key,
+            item.account,
+          ]),
+        ])
         return due
       },
       reap: async (item): Promise<void> => {

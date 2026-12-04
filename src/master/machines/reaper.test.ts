@@ -247,6 +247,105 @@ describe('The reaper', () => {
     await machines.stop()
   })
 
+  it('lists every account a row ever named hourly, and reaps an orphan in an account whose last row was destroyed days ago', async () => {
+    const clock = { now: Date.UTC(2026, 11, 2) }
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const listed: string[] = []
+    const destroyed: string[] = []
+    const droplets: Record<string, ProviderMachine[]> = {
+      A: [],
+      C: [{ id: '31', name: 'tm-orphancccc', status: 'active', tags: [] }],
+    }
+    const cloud = (account: string): CloudProvider =>
+      ({
+        list: async () => {
+          listed.push(account)
+          return await Promise.resolve(droplets[account]!)
+        },
+        destroy: async (id: string) => {
+          destroyed.push(`${account} ${id}`)
+          await Promise.resolve()
+        },
+      }) as unknown as CloudProvider
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        accounts: (): CloudAccount[] =>
+          ['A', 'C'].map((id) => ({
+            id,
+            name: id,
+            provider: 'digitalocean',
+            key: 'k',
+          })) as unknown as CloudAccount[],
+        setting: (): undefined => undefined,
+        providerOf: (account): CloudProvider => cloud(account),
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: (): number => clock.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+    })
+    const insert = (
+      id: string,
+      account: string,
+      state: string,
+      destroyedAt: number | null,
+    ): void => {
+      database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,created_at,expires_at,destroyed_at)
+           VALUES(?,'key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean',?,'nyc3','s',1,1,1,0,'{}','inbound','k','k',?,'1',?,?,?)`,
+        )
+        .run(
+          id,
+          account,
+          state,
+          clock.now - 4 * 86_400_000,
+          clock.now + 3_600_000,
+          destroyedAt,
+        )
+    }
+    insert('tm-liveaaaaaa', 'A', 'ready', null)
+    insert('tm-oldccccccc', 'C', 'destroyed', clock.now - 3 * 86_400_000)
+    const orphan = machines
+      .reapSources()
+      .find((source) => source.kind === 'testMachines orphan')!
+    const reaped = async (): Promise<string[]> => {
+      const due = await orphan.due(clock.now)
+      for (const item of due) await orphan.reap(item)
+      return due.map((item) => (item as { name: string }).name)
+    }
+    // The first look and the 5-minute listings: A only.
+    assert.deepEqual(await reaped(), [])
+    for (let i = 0; i < 11; i++) {
+      clock.now += 5 * 60_000
+      assert.deepEqual(await reaped(), [])
+    }
+    assert.deepEqual(listed, Array(12).fill('A'))
+    // An hour after the first look: every account, C's orphan seen once.
+    listed.length = 0
+    clock.now += 5 * 60_000
+    assert.deepEqual(await reaped(), [])
+    assert.deepEqual(listed, ['A', 'C'])
+    // The 5-minute listings between sweeps keep what C's listing found.
+    for (let i = 0; i < 11; i++) {
+      clock.now += 5 * 60_000
+      assert.deepEqual(await reaped(), [])
+    }
+    assert.deepEqual(destroyed, [])
+    // The next sweep sees it again: destroyed.
+    listed.length = 0
+    clock.now += 5 * 60_000
+    assert.deepEqual(await reaped(), ['tm-orphancccc'])
+    assert.deepEqual(listed, ['A', 'C'])
+    assert.deepEqual(destroyed, ['C 31'])
+    await machines.stop()
+  })
+
   it('skips a machine a restore holds past its TTL, and reaps it on the tick after the resume', async () => {
     const clock = { now: Date.UTC(2026, 11, 2) }
     const database = new MasterDatabase(
