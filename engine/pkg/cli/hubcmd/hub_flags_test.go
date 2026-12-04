@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/cli/common"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
@@ -86,6 +87,37 @@ func TestHubStartFlags_EveryFlag(t *testing.T) {
 	// through its environment, never a path or a value on its command line.
 	if slices.Contains(args, "--token-file") || slices.Contains(args, tokenFile) {
 		t.Errorf("child args carry the token file: %q", args)
+	}
+}
+
+// --web-port, which the removed dashboard took, is still accepted (a
+// LaunchAgent installed by an earlier release passes it), acts on nothing,
+// is not re-emitted to the detached child and is kept out of the help.
+func TestHubStartFlags_WebPortIgnored(t *testing.T) {
+	for _, args := range [][]string{
+		{"--web-port", "9400", "--name", "lab-a"},
+		{"--web-port=0", "--name", "lab-a"},
+	} {
+		o := hubFlags(t, args...)
+		if !o.hub.webPortIgnored {
+			t.Errorf("%q: not marked ignored", args)
+		}
+		if o.hub.name != "lab-a" {
+			t.Errorf("%q: name = %q", args, o.hub.name)
+		}
+		if child := hubChildArgs(o); slices.Contains(child, "--web-port") {
+			t.Errorf("%q: child args carry --web-port: %q", args, child)
+		}
+	}
+	t.Setenv(daemon.Env("MAESTRO_D_HUB_WEB_PORT"), "9400")
+	if o := hubFlags(t, "--name", "lab-a"); !o.hub.webPortIgnored {
+		t.Error("MAESTRO_D_HUB_WEB_PORT: not marked ignored")
+	}
+	if help := common.FlagHelp("", hubStartFlags); strings.Contains(help, "web-port") {
+		t.Errorf("help names --web-port:\n%s", help)
+	}
+	if !strings.Contains(common.FlagHelp("", hubStartFlags), "--listen") {
+		t.Error("help lacks --listen")
 	}
 }
 

@@ -21,6 +21,9 @@ func TestLegacyServiceWarning(t *testing.T) {
 	}{
 		{[]string{"/opt/maestro-d", "hub", "start", "--foreground"}, true},
 		{[]string{"/opt/maestro-d-hub", "start", "--foreground"}, false},
+		// Installed by a release with the dashboard: its port is still passed.
+		{[]string{"/opt/maestro-d-hub", "start", "--foreground", "--web-port", "9400"}, true},
+		{[]string{"/opt/maestro-d-hub", "start", "--foreground", "--web-port=9400", "--no-mdns"}, true},
 	} {
 		data, err := plist.Marshal(map[string]any{"ProgramArguments": tc.args}, plist.XMLFormat)
 		if err != nil {

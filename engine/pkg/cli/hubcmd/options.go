@@ -41,6 +41,9 @@ type hubOpts struct {
 	peerCA          string
 	// purge: hub service uninstall --purge.
 	purge bool
+	// webPortIgnored: --web-port or MAESTRO_D_HUB_WEB_PORT was given; the
+	// dashboard they configured is gone, so start notes that it ignores them.
+	webPortIgnored bool
 	// devicefarm: the hub launches AWS Device Farm devices for leases,
 	// with dfOpts' credentials and project, at most cloudMax at once.
 	devicefarm  bool
