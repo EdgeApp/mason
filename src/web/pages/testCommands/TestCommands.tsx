@@ -1,7 +1,8 @@
 // Test commands: one device's (or one node's) device-command records,
-// newest first, kept current while the table is scrolled to its top. PI
-// mounts it as a tab of the Test devices page; TestCommandsPage serves it
-// alone at /test-devices/commands, on the master and the host.
+// newest first, kept current while the table is scrolled to its top. The
+// Test devices page's Test commands tab (TestCommandsTab) shows it;
+// TestCommandsPage serves it alone at /test-devices/commands, on the master
+// and the host, for the addresses that link there.
 import { useEffect, type JSX } from 'react'
 import { asDeviceCommandRecord, logsPath } from '../../../shared/api/logs.js'
 import { useShell } from '../../layout/ShellContext.js'

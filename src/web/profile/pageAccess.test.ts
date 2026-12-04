@@ -8,6 +8,7 @@ import {
   PAGE_ROUTES as SERVER_ROUTES,
   type PageRoute as ServerRoute,
 } from '../../node/webRoutes.js'
+import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
 import { PAGE_ROUTES } from './routes.js'
 
 /** The server's routes by each of their paths. */
@@ -67,6 +68,18 @@ describe('Each page’s access on the server and in the app', () => {
       PAGE_ROUTES.find((route) => route.path === elsewhere)?.permission,
       'devices.register',
     )
+  })
+
+  it('U6.5 keeps /test-devices/commands on both nodes beside the Test devices tab', () => {
+    const page = PAGE_ROUTES.find(
+      (route) => route.path === '/test-devices/commands',
+    )
+    assert.equal(page?.page, TestCommandsPage)
+    assert.deepEqual(
+      [page.permission, page.masterOnly],
+      [server.get('/test-devices/commands')?.permission, false],
+    )
+    assert.equal(server.get('/test-devices/commands')?.masterOnly, undefined)
   })
 
   it('names the least role holding each page’s permission on its 403', () => {

@@ -1,8 +1,8 @@
 // `/test-devices`, on the master and the host: the devices the cluster
 // shares, and on the master each node's device configuration. Its tabs come
 // from `testDevicesTabs` (tabs.ts), filtered by node and permission, as the
-// project page's link tabs with `?tab=<id>`; an unknown or hidden tab shows
-// the first one.
+// project page's link tabs with `?tab=<id>`, which keep the `device` and
+// `node` filters; an unknown or hidden tab shows the first one.
 import type { JSX } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { Page } from '../../layout/Page.js'
@@ -18,6 +18,14 @@ export function TestDevicesPage(): JSX.Element {
   const asked = params.get('tab')
   const current = tabs.find((tab) => tab.id === asked) ?? tabs[0]
   const Current = current?.Component
+  const tabLink = (id: string): string => {
+    const next = new URLSearchParams({ tab: id })
+    for (const kept of ['device', 'node']) {
+      const value = params.get(kept)
+      if (value != null) next.set(kept, value)
+    }
+    return `?${next.toString()}`
+  }
   return (
     <Page
       crumbs={[{ label: 'Test devices' }]}
@@ -30,7 +38,7 @@ export function TestDevicesPage(): JSX.Element {
             <Link
               key={tab.id}
               className="m-tab"
-              to={`?tab=${encodeURIComponent(tab.id)}`}
+              to={tabLink(tab.id)}
               aria-current={tab === current ? 'page' : undefined}
             >
               {tab.label}
