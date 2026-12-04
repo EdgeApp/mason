@@ -893,7 +893,7 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
-    it('unshares: at once when free; after the lease or reservation ends when held; at once when the manager ends the lease', async () => {
+    it('unshares: at once when free; after the lease or reservation ends when held, or once the device is gone; at once when the manager ends the lease', async () => {
       const u = unit()
       const ended: unknown[] = []
       const link = await u.connect('mldsa65:w', (method, params) => {
@@ -964,8 +964,9 @@ describe('Node device configuration on the master', function () {
         { id: 'w-3', lease: { holder: 'account:2', expiresAt: 'y' } },
       ])
       assert.equal(u.devices.view('mldsa65:w').shared.length, 2)
-      // Absent from a report: kept. Free: gone, and pushed.
-      report([{ id: 'w-3' }])
+      // Gone from the report (unplugged, deleted): it holds nothing, so its
+      // row goes, and is pushed. Still held: kept.
+      report([{ id: 'w-2', lease: { holder: 'account:2', expiresAt: 'x' } }])
       view = u.devices.view('mldsa65:w')
       assert.deepEqual(
         view.shared.map((device) => device.id),
@@ -975,7 +976,19 @@ describe('Node device configuration on the master', function () {
       assert.deepEqual(u.pushes(link).at(-1)!.devices, [
         { id: 'w-2', offered: false },
       ])
+      // Free: gone, and pushed.
+      report([{ id: 'w-2' }])
+      assert.deepEqual(u.devices.view('mldsa65:w').shared, [])
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      assert.deepEqual(u.pushes(link).at(-1)!.devices, [])
       // Shared again while waiting: offered again.
+      u.devices.put(manager, 'mldsa65:w', 'w-2', {})
+      report([{ id: 'w-2', lease: { holder: 'account:2', expiresAt: 'x' } }])
+      await u.devices.remove(manager, 'mldsa65:w', 'w-2', false)
+      assert.equal(
+        u.devices.view('mldsa65:w').shared[0]!.unshareAfterLease,
+        true,
+      )
       u.devices.put(manager, 'mldsa65:w', 'w-2', {})
       assert.equal(
         u.devices.view('mldsa65:w').shared[0]!.unshareAfterLease,
