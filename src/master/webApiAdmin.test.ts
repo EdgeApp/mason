@@ -227,6 +227,48 @@ describe('Master web API: administration, Install apps and Devices', function ()
     }
   })
 
+  it('U3.10 GET /api/v2/cloud/budget: every kind’s share, and pending only while a reservation is live', async () => {
+    const runtime = master.master!
+    const read = async (): Promise<ReturnType<typeof asCloudBudget>> =>
+      shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('manager'))).json,
+      )
+    const before = await read()
+    assert.equal(before.pending, undefined)
+    assert.equal(typeof before.pools, 'number')
+    assert.equal(typeof before.testStorage, 'number')
+    assert.notEqual(before.deviceFarm, undefined)
+    let on = true
+    for (const [kind, dollars] of [
+      ['pools', 10],
+      ['testMachines', 5],
+      ['testStorage', 1],
+    ] as const)
+      runtime.cloudSpend.register({
+        kind,
+        spends: (): boolean => on,
+        rows: async () =>
+          await Promise.resolve(on ? [{ kind, owner: kind, dollars }] : []),
+      })
+    const held = runtime.cloudSpend.reserve('testMachines', 3)
+    try {
+      const during = await read()
+      const near = (a: number | undefined, b: number): void =>
+        assert(Math.abs((a ?? NaN) - b) < 1e-4, `${a} is not ${b}`)
+      near(during.pools, before.pools! + 10)
+      near(during.testMachines, before.testMachines! + 5)
+      near(during.testStorage, before.testStorage! + 1)
+      near(during.pending, 3)
+      near(during.spent, before.spent! + 19)
+      held.release()
+      assert.equal((await read()).pending, undefined)
+    } finally {
+      held.release()
+      on = false
+    }
+  })
+
   it('GET /api/v2/apple/signing: the Apple ID, its teams, failures and teams being set up', async () => {
     await matrix('/api/v2/apple/signing', ['manager', 'admin'])
     assert.deepEqual(

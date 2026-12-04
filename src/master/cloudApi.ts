@@ -148,8 +148,14 @@ export function cloudApi(master: Master): Router {
         ),
         ...(notice == null ? {} : { notice }),
         spent: dollars(),
+        pools: dollars('pools'),
         // Test machines and the instance's snapshots of them.
         testMachines: dollars('testMachines', 'testSnapshots'),
+        testStorage: dollars('testStorage'),
+        // Creates' reservations not yet in their own rows.
+        ...(rows.some((row) => row.kind === 'pending')
+          ? { pending: dollars('pending') }
+          : {}),
         // The address pool's reserved IPs: reported, not under the budget.
         addressPairs: master.addressPairs.monthDollars(now),
         deviceFarm,

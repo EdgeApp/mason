@@ -381,7 +381,7 @@ describe('Cloud pools', () => {
     })
     const card = await poolsCard()
     await within(card).findByText(
-      /This month: \$12\.50 of \$200, test machines \$2\.25\./,
+      /This month: \$12\.50 of \$200: test machines \$2\.25\./,
     )
     assert.equal(within(card).queryByText(/Monthly budget: /), null)
     within(card).getByText('Budget $200 / month')
@@ -396,13 +396,41 @@ describe('Cloud pools', () => {
     )
   })
 
+  it('U3.10 names every kind’s share the master answers, and pending only while a reservation is live', async () => {
+    const shares = {
+      monthly: 200,
+      spent: 20.5,
+      pools: 10,
+      testMachines: 5,
+      testStorage: 1.5,
+      deviceFarm: {
+        dollars: 2,
+        minutes: 12,
+        sessions: 2,
+        running: 0,
+        byAccount: {},
+      },
+    }
+    openNodes({ [PATHS.budget]: { ...shares, pending: 2 } })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$20\.50 of \$200: pools \$10\.00, test machines \$5\.00, test storage \$1\.50, Device Farm \$2\.00, pending \$2\.00\.$/,
+    )
+    cleanup()
+    openNodes({ [PATHS.budget]: shares })
+    const after = await poolsCard()
+    await within(after).findByText(
+      /This month: \$20\.50 of \$200: pools \$10\.00, test machines \$5\.00, test storage \$1\.50, Device Farm \$2\.00\.$/,
+    )
+  })
+
   it('reads spend under a cent to a hundredth of a cent, so minutes of a machine never read as none', async () => {
     openNodes({
       [PATHS.budget]: { monthly: 200, spent: 0.000383, testMachines: 0.00002 },
     })
     const card = await poolsCard()
     await within(card).findByText(
-      /This month: \$0\.0004 of \$200, test machines under \$0\.0001\./,
+      /This month: \$0\.0004 of \$200: test machines under \$0\.0001\./,
     )
   })
 
@@ -412,7 +440,7 @@ describe('Cloud pools', () => {
     })
     const card = await poolsCard()
     await within(card).findByText(
-      /This month: \$0\.00 of \$200, test machines \$0\.00\./,
+      /This month: \$0\.00 of \$200: test machines \$0\.00\./,
     )
   })
 
