@@ -42,7 +42,22 @@ describe('The app’s routes', () => {
         '/devices',
         '/devices/complete/:token',
         '/cli/login',
+        '/logs',
+        '/test-devices/commands',
       ],
+    )
+    // The Logs page is the master's; Test commands is on both (M4 of P7).
+    const logs = PAGE_ROUTES.find((route) => route.path === '/logs')!
+    assert.deepEqual(
+      [logs.masterOnly, logs.permission, logs.least],
+      [true, 'audit.read', 'manager'],
+    )
+    const commands = PAGE_ROUTES.find(
+      (route) => route.path === '/test-devices/commands',
+    )!
+    assert.deepEqual(
+      [commands.masterOnly, commands.permission],
+      [false, 'audit.read'],
     )
     // Approve sign-in is on both nodes (M3 of P2).
     const cli = PAGE_ROUTES.find((route) => route.path === '/cli/login')!

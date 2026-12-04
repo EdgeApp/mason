@@ -30,6 +30,7 @@ describe('Navigation per node and role', () => {
         'Distribute:Devices',
         'Cluster:Nodes',
         'Cluster:Cloud',
+        'Cluster:Logs',
         'Admin:People',
         'Admin:Groups',
         'Admin:Settings',
@@ -61,12 +62,33 @@ describe('Navigation per node and role', () => {
     ])
   })
 
+  it('M4 lists Logs last in Cluster for audit.read, on the master only', () => {
+    const cluster = (
+      items: readonly { section: string; label: string }[],
+    ): string[] =>
+      items.filter((e) => e.section === 'Cluster').map((e) => e.label)
+    assert.deepEqual(cluster(NAV), ['Nodes', 'Cloud', 'Logs'])
+    const logs = navItem('logs')!
+    assert.deepEqual(
+      [logs.href, logs.permission, logs.least, logs.masterOnly, logs.icon],
+      ['/logs', 'audit.read', 'manager', true, 'receipt_long'],
+    )
+    // Hidden without audit.read, even with everything else a manager has.
+    const noAudit = permissionsOf('manager').filter((p) => p !== 'audit.read')
+    assert(!navFor('master', noAudit).some((e) => e.key === 'logs'))
+    assert(!labels('master', 'developer').includes('Logs'))
+    // Hidden on the host for a manager, who holds audit.read.
+    assert(permissionsOf('manager').includes('audit.read'))
+    assert(!labels('host', 'manager').includes('Logs'))
+    assert(labels('master', 'manager').includes('Logs'))
+  })
+
   it('groups by section, dropping empty ones', () => {
     assert.deepEqual(
       navSections(navFor('master', permissionsOf('admin'))).map(
         (s) => `${s.section} ${s.items.length}`,
       ),
-      ['Build 2', 'Distribute 2', 'Cluster 2', 'Admin 4'],
+      ['Build 2', 'Distribute 2', 'Cluster 3', 'Admin 4'],
     )
     assert.deepEqual(
       navSections(navFor('host', permissionsOf('tester'))).map(
@@ -89,6 +111,7 @@ describe('Navigation per node and role', () => {
         'Devices',
         'Nodes',
         'Cloud',
+        'Logs',
         'People',
         'Groups',
         'Settings',
@@ -111,6 +134,7 @@ describe('Navigation per node and role', () => {
     const admin2 = tabBar(NAV.slice(4))
     assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Cloud'])
     assert.deepEqual(shorts(admin2.more), [
+      'Logs',
       'People',
       'Groups',
       'Settings',
