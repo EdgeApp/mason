@@ -112,7 +112,8 @@ export interface WdaStatus {
   team?: string
   profileExpires?: number
   builds: Array<{ osVersion: string; digest: string }>
-  state: 'ready' | 'building' | 'failed' | 'needsTeam'
+  /** `pending`: no build was started since the master started (the node is offline, or not pushed yet). */
+  state: 'ready' | 'building' | 'failed' | 'needsTeam' | 'pending'
   error?: string
 }
 
@@ -374,7 +375,7 @@ const asWdaStatus = asObject<WdaStatus>({
   team: asOptional(asString),
   profileExpires: asOptional(asNumber),
   builds: asArray(asObject({ osVersion: asString, digest: asString })),
-  state: asValue('ready', 'building', 'failed', 'needsTeam'),
+  state: asValue('ready', 'building', 'failed', 'needsTeam', 'pending'),
   error: asOptional(asString),
 })
 

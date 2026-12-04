@@ -62,7 +62,8 @@ interface NodeWda {
 export class WdaSigning {
   private readonly nodes = new Map<string, NodeWda>()
   private readonly checking = new Map<string, Promise<void>>()
-  private readonly again = new Set<string>()
+  /** A check asked while one runs: run again after it, forced when any ask was. */
+  private readonly again = new Map<string, { force: boolean }>()
   private readonly registered = new Set<string>()
   private renewal: NodeJS.Timeout | undefined
   private stopped = false
@@ -146,8 +147,10 @@ export class WdaSigning {
             ? 'Add an Apple team with an App Store Connect key in Settings → Apple'
             : 'Choose a team for test devices',
       }
+    // No check has run since the master started (the node is offline,
+    // or has not been pushed yet): nothing is building.
     const state = this.nodes.get(fingerprint)?.status
-    return state ?? { team, builds: [], state: 'building' }
+    return state ?? { team, builds: [], state: 'pending' }
   }
 
   /** Forgets a removed node. */
@@ -174,7 +177,8 @@ export class WdaSigning {
    * node: after each push, on renewal and on "Build again". A node whose
    * team and shared iPhones are those of a build that is running or ready
    * is left alone, unless renewal or `force` asks; a failed one is tried
-   * again.
+   * again. One asked while another runs runs after it, as `force` when any
+   * of those asks was.
    */
   async check(
     fingerprint: string,
@@ -182,7 +186,11 @@ export class WdaSigning {
   ): Promise<void> {
     const running = this.checking.get(fingerprint)
     if (running != null) {
-      if (how.force === true || how.renew === true) this.again.add(fingerprint)
+      if (how.force === true || how.renew === true)
+        this.again.set(fingerprint, {
+          force:
+            how.force === true || this.again.get(fingerprint)?.force === true,
+        })
       return await running
     }
     const run = (async (): Promise<void> => {
@@ -193,8 +201,10 @@ export class WdaSigning {
             `WebDriverAgent signing for ${this.options.node(fingerprint).name} failed: ${(error as Error)?.message ?? String(error)}`,
           )
         })
-        if (!this.again.delete(fingerprint)) break
-        next = { renew: true }
+        const queued = this.again.get(fingerprint)
+        if (queued == null) break
+        this.again.delete(fingerprint)
+        next = queued.force ? { force: true } : { renew: true }
       }
     })()
     this.checking.set(fingerprint, run)
@@ -524,7 +534,35 @@ export class WdaSigning {
     }
   }
 
-  /** `POST /api/v2/nodes/:fingerprint/wda/build` ("Build again"), with `testDevices.manage`. */
+  /**
+   * "Build again": the node's status is building at once, and a check
+   * that builds whatever the profile follows (after one that is running).
+   */
+  buildAgain(fingerprint: string): void {
+    const current = this.nodes.get(fingerprint)
+    const team = this.team()
+    if (team != null) {
+      clearTimeout(current?.timer)
+      const status: WdaStatus = {
+        ...(current?.status ?? { builds: [] }),
+        team,
+        state: 'building',
+      }
+      delete status.error
+      this.nodes.set(fingerprint, {
+        shape: current?.shape ?? '',
+        ...(current?.key == null ? {} : { key: current.key }),
+        status,
+      })
+    }
+    void this.check(fingerprint, { force: true })
+  }
+
+  /**
+   * `POST /api/v2/nodes/:fingerprint/wda/build` ("Build again"), with
+   * `testDevices.manage`; `master` names the master's own engine, as the
+   * devices routes take it.
+   */
   routes(credentials: Credentials): Router {
     const router = Router()
     const route = '/api/v2/nodes/:fingerprint/wda/build'
@@ -537,10 +575,12 @@ export class WdaSigning {
       route,
       json((req, res) => {
         allowRole(actorOf(res), 'testDevices.manage')
-        const fingerprint = String(req.params.fingerprint)
+        const named = String(req.params.fingerprint)
+        const fingerprint =
+          named === 'master' ? this.options.fingerprint : named
         if (this.options.iphones(fingerprint).length === 0)
           throw new NotFound('That node shares no iPhone')
-        void this.check(fingerprint, { force: true })
+        this.buildAgain(fingerprint)
         return { started: true }
       }),
     )

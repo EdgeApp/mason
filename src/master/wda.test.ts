@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, realpathSync } from 'node:fs'
+import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import express from 'express'
 import { afterEach, describe, it } from 'mocha'
 import { appleArea, AppleService } from '../apple/service.js'
 import { LinkError, type Link } from '../link/link.js'
@@ -17,7 +19,8 @@ import { FakeAppleConnect, fakeConnectKey } from '../test/fakeAppleConnect.js'
 import { fakeEngineBinary, setFakeAdminListing } from '../test/fakeEngine.js'
 import { MasterDatabase } from './database.js'
 import type { Jobs } from './jobs.js'
-import { NodeDevices, PUSH_DEBOUNCE_MS } from './nodeDevices.js'
+import { MasterKeys } from './keys.js'
+import { IPHONE_GONE_MS, NodeDevices, PUSH_DEBOUNCE_MS } from './nodeDevices.js'
 import type { NodeRecord, NodeRegistry } from './nodes.js'
 import type { Projects } from './projects.js'
 import { Provisioning } from './provisioning.js'
@@ -737,6 +740,129 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
       at: 1,
     })
     assert.equal(u.devices.view(OWN).wda!.state, 'ready')
+    // "Build again" through the route, with `master` for the master's own
+    // engine: building at once, and built again though nothing changed.
+    const keys = new MasterKeys(u.database)
+    const token = keys.create(localOperator, {
+      role: 'manager',
+      name: 'wda manager',
+    }).token
+    const app = express()
+    app.use(u.wda.routes({ keys }))
+    const server = app.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const { port } = server.address() as AddressInfo
+      const answer = await fetch(
+        `http://127.0.0.1:${port}/api/v2/nodes/master/wda/build`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: '{}',
+        },
+      )
+      assert.deepEqual(
+        [answer.status, await answer.json()],
+        [200, { started: true }],
+      )
+      assert.equal(u.devices.view(OWN).wda!.state, 'building')
+      await until(() => asked.length === 2, 20_000, 'the build again')
+    } finally {
+      server.close()
+    }
+  })
+
+  it('is pending when no check ran since the master started; "Build again" is building at once, and one asked during a running check builds after it', async () => {
+    let gate: Promise<void> | undefined
+    const u = await unit({
+      started: (request) => {
+        const answer = { buildId: request.buildId, started: true }
+        return gate == null ? answer : gate.then(() => answer)
+      },
+    })
+    u.macOS.set('mldsa65:w', true)
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    const event = u.wda.methods().events['testDevices.wdaBuilt']!
+    event(
+      {
+        buildId: link.builds()[0]!.buildId,
+        builds: [{ osVersion: '18.6', digest: 'c'.repeat(64) }],
+        at: 1,
+      },
+      link as unknown as Link,
+    )
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'ready')
+    // A master restart (or a node never pushed since): nothing is building.
+    u.wda.forget('mldsa65:w')
+    assert.deepEqual(u.devices.view('mldsa65:w').wda, {
+      team: TEAM,
+      builds: [],
+      state: 'pending',
+    })
+    await u.wda.check('mldsa65:w')
+    assert.equal(link.builds().length, 2)
+    // "Build again" while a check is held at the node's answer: kept as a
+    // forced build, so it builds again although the profile is the same.
+    let open: () => void = () => {}
+    gate = new Promise((resolve) => {
+      open = resolve
+    })
+    const running = u.wda.check('mldsa65:w', { force: true })
+    await until(() => link.builds().length === 3, 20_000, 'the held build')
+    u.wda.buildAgain('mldsa65:w')
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'building')
+    gate = undefined
+    open()
+    await running
+    assert.equal(link.builds().length, 4)
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'building')
+  })
+
+  it('an iPhone missing from the reports still counts for a while, and is dropped after IPHONE_GONE_MS', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    const pushes = (): number =>
+      link.requests.filter((r) => r.method === 'testDevices.config').length
+    const before = pushes()
+    // Unplugged: still shared within the grace, so nothing is pushed.
+    u.devices.discovered('mldsa65:w', { devices: [] })
+    assert.equal(u.devices.sharedIphones('mldsa65:w').length, 1)
+    await sleep(PUSH_DEBOUNCE_MS * 2)
+    assert.equal(pushes(), before)
+    // Back within the grace: the same iPhone, nothing new.
+    u.clock.now += IPHONE_GONE_MS / 2
+    u.devices.discovered('mldsa65:w', { devices: [iphone(UDID)] })
+    u.devices.discovered('mldsa65:w', { devices: [] })
+    u.clock.now += IPHONE_GONE_MS - 1
+    u.devices.discovered('mldsa65:w', { devices: [] })
+    assert.equal(u.devices.sharedIphones('mldsa65:w').length, 1)
+    await sleep(PUSH_DEBOUNCE_MS * 2)
+    assert.equal(pushes(), before)
+    // Gone for good: dropped at the next report (or its timer), pushed
+    // without engine.wda, and the six-hourly renewal asks neither Apple
+    // nor the node.
+    u.clock.now += 2
+    u.devices.discovered('mldsa65:w', { devices: [] })
+    assert.equal(u.devices.sharedIphones('mldsa65:w').length, 0)
+    await until(() => pushes() > before, 5000, 'the push without the iPhone')
+    const last = link.requests
+      .filter((r) => r.method === 'testDevices.config')
+      .at(-1)!.params as TestDevicesConfig
+    assert.equal(last.engine.wda, undefined)
+    const posts = u.appleCalls('POST', '/v1/devices')
+    u.wda.renew()
+    await sleep(50)
+    assert.equal(link.builds().length, 1)
+    assert.equal(u.appleCalls('POST', '/v1/devices'), posts)
+    assert.equal(u.devices.view('mldsa65:w').wda, undefined)
   })
 
   describe('in a cluster', function () {

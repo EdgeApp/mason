@@ -56,6 +56,8 @@ import {
 export const PUSH_DEBOUNCE_MS = 200
 /** The wait before a node whose seed could not be read is asked again. */
 export const SEED_RETRY_MS = 10_000
+/** How long a shared iPhone missing from a node's reports still counts as shared (a cable replugged, a reboot). */
+export const IPHONE_GONE_MS = 15 * 60 * 1000
 
 /** The master's own engine, configured in process (P5's `IN_PROCESS` rule). */
 export interface LocalTestDevices {
@@ -390,8 +392,16 @@ export class NodeDevices {
   private readonly retries = new Map<string, NodeJS.Timeout>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly reports = new Map<string, DiscoveredDevice[]>()
-  /** Each node's physical iPhones and iPads as last reported, kept while one is briefly away. */
-  private readonly iphones = new Map<string, Map<string, DiscoveredDevice>>()
+  /**
+   * Each node's physical iPhones and iPads as last reported, kept while one
+   * is briefly away: `missingSince` is when a report first left it out, and
+   * it is dropped `IPHONE_GONE_MS` later.
+   */
+  private readonly iphones = new Map<
+    string,
+    Map<string, { device: DiscoveredDevice; missingSince?: number }>
+  >()
+  private readonly iphoneTimers = new Map<string, NodeJS.Timeout>()
   /** Nodes whose seed was settled on their current link: pushes may go. */
   private readonly ready = new Set<string>()
   private listening = false
@@ -416,6 +426,8 @@ export class NodeDevices {
       /** The web address a worker reported, which a device ticket opens. */
       workerWeb?: (fingerprint: string) => { url: string } | undefined
       log: (line: string) => void
+      /** `IPHONE_GONE_MS`; a test shortens it. */
+      iphoneGoneMs?: number
     },
   ) {}
 
@@ -446,10 +458,15 @@ export class NodeDevices {
 
   stop(): void {
     this.stopped = true
-    for (const timer of [...this.timers.values(), ...this.retries.values()])
+    for (const timer of [
+      ...this.timers.values(),
+      ...this.retries.values(),
+      ...this.iphoneTimers.values(),
+    ])
       clearTimeout(timer)
     this.timers.clear()
     this.retries.clear()
+    this.iphoneTimers.clear()
   }
 
   private forget(fingerprint: string): void {
@@ -462,6 +479,8 @@ export class NodeDevices {
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
     this.iphones.delete(fingerprint)
+    clearTimeout(this.iphoneTimers.get(fingerprint))
+    this.iphoneTimers.delete(fingerprint)
     this.ready.delete(fingerprint)
   }
 
@@ -476,7 +495,9 @@ export class NodeDevices {
 
   /**
    * The physical iPhones and iPads a node shares (offered), as its reports
-   * showed them: those WebDriverAgent is built for.
+   * showed them: those WebDriverAgent is built for. One missing from the
+   * reports stays for `IPHONE_GONE_MS` (a cable replugged, a reboot), then
+   * is dropped (unplugged for good).
    */
   sharedIphones(fingerprint: string): DiscoveredDevice[] {
     const seen = this.iphones.get(fingerprint)
@@ -487,8 +508,41 @@ export class NodeDevices {
         .map((row) => row.device),
     )
     return [...seen.values()]
+      .map((entry) => entry.device)
       .filter((device) => offered.has(device.id))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  }
+
+  private get iphoneGoneMs(): number {
+    return this.options.iphoneGoneMs ?? IPHONE_GONE_MS
+  }
+
+  /**
+   * Drops the iPhones missing for `IPHONE_GONE_MS`, schedules a push when
+   * the shared iPhones are no longer `before` (the push names the team, and
+   * WebDriverAgent's check follows it), and wakes again when the next
+   * missing one is due to go.
+   */
+  private iphonesChanged(fingerprint: string, before: string): void {
+    const seen = this.iphones.get(fingerprint)
+    const gone = this.now() - this.iphoneGoneMs
+    let next: number | undefined
+    for (const [id, entry] of seen ?? []) {
+      if (entry.missingSince == null) continue
+      if (entry.missingSince <= gone) seen!.delete(id)
+      else next = Math.min(next ?? Infinity, entry.missingSince - gone)
+    }
+    const shape = this.iphoneShape(fingerprint)
+    if (shape !== before) this.schedulePush(fingerprint)
+    clearTimeout(this.iphoneTimers.get(fingerprint))
+    this.iphoneTimers.delete(fingerprint)
+    if (next == null || this.stopped) return
+    const timer = setTimeout(() => {
+      this.iphoneTimers.delete(fingerprint)
+      this.iphonesChanged(fingerprint, shape)
+    }, next + 1)
+    timer.unref()
+    this.iphoneTimers.set(fingerprint, timer)
   }
 
   private iphoneShape(fingerprint: string): string {
@@ -900,13 +954,22 @@ export class NodeDevices {
       .slice(0, 1000)
     const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
-    const seen = this.iphones.get(fingerprint) ?? new Map()
+    const seen =
+      this.iphones.get(fingerprint) ??
+      new Map<string, { device: DiscoveredDevice; missingSince?: number }>()
+    const now = this.now()
+    const reported = new Set<string>()
     for (const device of devices)
-      if (device.platform === 'ios' && device.kind === 'device')
-        seen.set(device.id, device)
+      if (device.platform === 'ios' && device.kind === 'device') {
+        seen.set(device.id, { device })
+        reported.add(device.id)
+      }
+    for (const [id, entry] of seen)
+      if (!reported.has(id) && entry.missingSince == null)
+        seen.set(id, { ...entry, missingSince: now })
     this.iphones.set(fingerprint, seen)
-    // A shared iPhone appeared or changed its iOS: the push names the team.
-    if (this.iphoneShape(fingerprint) !== before) this.schedulePush(fingerprint)
+    // A shared iPhone appeared, changed its iOS or is gone: the push names the team.
+    this.iphonesChanged(fingerprint, before)
     const waiting = this.rows(fingerprint).filter(
       (row) => row.unshare_after_lease === 1,
     )

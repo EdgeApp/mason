@@ -3275,10 +3275,14 @@ export const wda: WdaStatus = {
 `state` is `building` from the node's answer, `ready` or `failed` (with its
 `error`, xcodebuild's last lines for a failed build) from the build's end,
 and `failed` with `The build on <node> did not finish` when no end comes
-within 30 minutes or the node's link drops. A failed build is tried again
-at the next push, and `POST /api/v2/nodes/:fingerprint/wda/build`
-(`testDevices.manage`) builds again at once. The certificate and profile
-are checked again every six hours; a new profile is a new build.
+within 30 minutes or the node's link drops. It is `pending` when no build
+was started since the master started (the node is offline, or has not been
+pushed yet). A failed build is tried again at the next push, and
+`POST /api/v2/nodes/:fingerprint/wda/build` (`testDevices.manage`; `master`
+names the master's own engine), the Nodes tab editor's "Build again", is
+`building` at once and builds again whatever the profile, after a check
+that is running. The certificate and profile are checked again every six
+hours; a new profile is a new build.
 
 ### Pages
 
