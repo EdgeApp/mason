@@ -243,12 +243,25 @@ describe('OpenSearchLogStore', () => {
     assert.equal(fake.requests.filter((r) => r.path === '/_bulk').length, 1)
   })
 
-  it('OSS3 one 401, 403, 404, 429 or 5xx item rejects the whole write; a network failure rejects; a retry replaces by id', async () => {
+  it('OSS3 one 401, 403, 404, 429 or 5xx item, or a 400 that is not the document’s own, rejects the whole write; a network failure rejects; a retry replaces by id', async () => {
     const rows = [1, 2, 3].map((i) =>
       row('device_command', command(i, NOW), NOW),
     )
-    for (const status of [401, 403, 404, 429, 503]) {
-      fake.itemStatus = (_index, id): number | undefined =>
+    const failures: Array<number | { status: number; type: string }> = [
+      401,
+      403,
+      404,
+      429,
+      503,
+      { status: 400, type: 'validation_exception' },
+      { status: 400, type: 'index_closed_exception' },
+      { status: 400, type: 'some_new_exception' },
+    ]
+    for (const status of failures) {
+      fake.itemStatus = (
+        _index,
+        id,
+      ): number | { status: number; type: string } | undefined =>
         id === 'r:dc:2' ? status : undefined
       await assert.rejects(
         store.write(rows),
@@ -276,7 +289,7 @@ describe('OpenSearchLogStore', () => {
     assert.equal(fake.docs('mason-device-commands-*').length, 3)
   })
 
-  it('OSS4 a 400 item is counted and dropped, kept in -rejected- with its reason, and the rest resolve (D8); only a failed -rejected- request rejects', async () => {
+  it('OSS4 a 400 item is counted and dropped, kept in -rejected- with its reason, and the rest resolve (D8); a failed -rejected- request or a copy item the store fails on rejects', async () => {
     const bad = {
       ...command(2, NOW),
       durationMs: 'slow',
@@ -316,17 +329,31 @@ describe('OpenSearchLogStore', () => {
     )
     assert.equal(store.rejectedRows, 2)
     assert.equal(await store.rejectedCount(), 2)
-    // The copy refused item by item: the row can never be taken, so the
-    // write still resolves and counts it, with no copy kept.
+    // The copy refused for its own values: the row can never be taken, so
+    // the write still resolves and counts it, with no copy kept.
+    fake.itemStatus = (index): number | undefined =>
+      index.startsWith('mason-rejected-') || index.startsWith('mason-device')
+        ? 400
+        : undefined
+    await store.write([row('device_command', command(3, NOW), NOW)])
+    assert.equal(store.rejectedRows, 3)
+    assert.equal(fake.docs('mason-rejected-*').length, 2)
+    // A copy item the store fails on rejects and counts nothing.
     fake.itemStatus = (index): number | undefined =>
       index.startsWith('mason-rejected-')
         ? 500
         : index.startsWith('mason-device')
           ? 400
           : undefined
-    await store.write([row('device_command', command(3, NOW), NOW)])
+    await assert.rejects(
+      store.write([row('device_command', command(5, NOW), NOW)]),
+      (e: unknown) =>
+        e instanceof StoreUnavailable &&
+        /did not index device_command:r:dc:5 in mason-rejected-\* \(500 /.test(
+          e.message,
+        ),
+    )
     assert.equal(store.rejectedRows, 3)
-    assert.equal(fake.docs('mason-rejected-*').length, 2)
     // The -rejected- request itself failing is the store failing: it rejects
     // and counts nothing; the retry writes the batch again and keeps the copy.
     fake.itemStatus = (index): number | undefined => {
@@ -408,6 +435,55 @@ describe('OpenSearchLogStore', () => {
     // The same rows again: the copies replace themselves by id.
     await store.write(rows)
     assert.equal(kept.size, 4)
+  })
+
+  it('OSS4c a new day’s index the cluster cannot create (a 400 validation_exception on every item and on the copy) rejects the write and counts nothing (D8)', async () => {
+    const shardLimit = {
+      status: 400,
+      type: 'validation_exception',
+    }
+    fake.itemStatus = (
+      index,
+    ): number | { status: number; type: string } | undefined =>
+      index.endsWith('-2026.12.02') ? shardLimit : undefined
+    const rows = [
+      row('device_command', command(1, NOW), NOW),
+      row('system', line('w1:engine:a:0', NOW, 'w1'), NOW),
+      {
+        seq: 99,
+        stream: 'system' as const,
+        id: 'w1:masond:1:1',
+        at: NOW,
+        data: 'not json',
+      },
+    ]
+    const before = store.rejectedRows
+    await assert.rejects(
+      store.write(rows),
+      (e: unknown) =>
+        e instanceof StoreUnavailable &&
+        /^OpenSearch cannot take writes: it did not index r:dc:1 \(400 validation_exception/.test(
+          e.message,
+        ),
+    )
+    // Only the copy's own index failing: the row that cannot be sent stays
+    // queued too.
+    await assert.rejects(
+      store.write([rows[2]!]),
+      (e: unknown) =>
+        e instanceof StoreUnavailable &&
+        /did not index system:w1:masond:1:1 in mason-rejected-\*/.test(
+          e.message,
+        ),
+    )
+    assert.equal(store.rejectedRows, before)
+    assert.equal(fake.docs('mason-*').length, 0)
+    // Once the cluster can create the index, the retry writes them.
+    fake.itemStatus = undefined
+    await store.write(rows)
+    assert.equal(fake.docs('mason-device-commands-*').length, 1)
+    assert.equal(fake.docs('mason-system-*').length, 1)
+    assert.equal(store.rejectedRows, before + 1)
   })
 
   it('OSS5 a record older than the retention is skipped; at 90 days it is kept', async () => {

@@ -122,17 +122,42 @@ function rejectedId(row: OutboxRow): string {
 
 const indexed = (item: BulkItem): boolean =>
   item.status === 200 || item.status === 201
+
 /**
- * The store failing, not the row: credentials or a permission refused, an
- * index missing or blocked, OpenSearch busy or failing. Any other 4xx item (a
- * 400 mapping or parse error) is the row's own values.
+ * The error types OpenSearch gives a document for its own values: a field
+ * that does not parse or fit the mapping, a malformed source, an immense term.
  */
-const storeFailure = (item: BulkItem): boolean =>
-  item.status === 401 ||
-  item.status === 403 ||
-  item.status === 404 ||
-  item.status === 429 ||
-  item.status >= 500
+const ROW_ERRORS = new Set([
+  'mapper_parsing_exception',
+  'document_parsing_exception',
+  'strict_dynamic_mapping_exception',
+  'illegal_argument_exception',
+  'x_content_parse_exception',
+  'parse_exception',
+  'json_parse_exception',
+])
+
+/**
+ * Whether a bulk item failed for the document's own values: a 400 of a
+ * document-level type. Any other failure is the store's (credentials, a
+ * permission, an index that is missing, closed, blocked or cannot be created
+ * past the cluster's shard limit, OpenSearch busy or failing), so the write
+ * rejects and the rows stay queued (P7 D8).
+ */
+const refusedForItsValues = (item: BulkItem): boolean =>
+  item.status === 400 && ROW_ERRORS.has(item.error?.type ?? '')
+
+/** A failed item's status, type and reason. */
+const itemText = (item: BulkItem): string =>
+  `${item.status} ${[item.error?.type, item.error?.reason].filter(Boolean).join(': ')}`.trim()
+
+/** The store failed on this item, `where` ('' or ` in <index pattern>`): the write rejects. */
+function storeFailed(item: BulkItem, where: string): StoreUnavailable {
+  const busy = item.status === 429 || item.status >= 500
+  return new StoreUnavailable(
+    `${busy ? 'OpenSearch is unreachable' : 'OpenSearch cannot take writes'}: it did not index ${item._id}${where} (${itemText(item)})`,
+  )
+}
 
 export class OpenSearchLogStore implements LogStore {
   readonly kind = 'opensearch' as const
@@ -157,11 +182,12 @@ export class OpenSearchLogStore implements LogStore {
   /**
    * Indexes the rows under their row ids. Resolves once OpenSearch has
    * accepted every row it can ever take; a row refused for its own values
-   * (a 400 item, an id OpenSearch cannot take, a device command whose
-   * record's id is not the row's) is counted and dropped, and kept in
-   * `<prefix>-rejected-*` (P7 D8, D10). Rejects, leaving the rows in the
-   * outbox, only when the store fails: an outage, credentials refused, a
-   * failed request, or a 401, 403, 404, 429 or 5xx item.
+   * (a 400 item of a document-level type, an id OpenSearch cannot take, a
+   * device command whose record's id is not the row's) is counted and
+   * dropped, and kept in `<prefix>-rejected-*` (P7 D8, D10). Rejects,
+   * leaving the rows in the outbox, only when the store fails: an outage,
+   * credentials refused, a failed request, or any other failed item, such
+   * as a new daily index the cluster cannot create or a closed index.
    */
   async write(rows: OutboxRow[]): Promise<void> {
     const keptFrom = firstKeptDay(this.now(), this.retentionDays())
@@ -215,18 +241,13 @@ export class OpenSearchLogStore implements LogStore {
         throw new StoreUnavailable(
           `OpenSearch answered ${items.length} items for ${valid.length} rows`,
         )
-      const busy = items.find(storeFailure)
-      if (busy != null)
-        throw new StoreUnavailable(
-          `OpenSearch is unreachable: it did not index ${busy._id} (${busy.status} ${busy.error?.type ?? ''})`.trim(),
-        )
+      const failed = items.find(
+        (item) => !indexed(item) && !refusedForItsValues(item),
+      )
+      if (failed != null) throw storeFailed(failed, '')
       items.forEach((item, i) => {
         if (!indexed(item))
-          refused.push({
-            prepared: valid[i]!,
-            reason:
-              `${item.status} ${[item.error?.type, item.error?.reason].filter(Boolean).join(': ')}`.trim(),
-          })
+          refused.push({ prepared: valid[i]!, reason: itemText(item) })
       })
     }
     if (refused.length > 0) await this.reject(refused)
@@ -234,9 +255,9 @@ export class OpenSearchLogStore implements LogStore {
 
   /**
    * Counts refused rows and keeps them in `<prefix>-rejected-*` with the
-   * reason. A failed request rejects, as the store failed (the retry writes
-   * the batch again by id); a copy OpenSearch refuses item by item does
-   * not, as the row itself can never be taken (P7 D8).
+   * reason. A failed request or a copy the store fails on rejects and counts
+   * nothing (the retry writes the batch again by id); a copy refused for its
+   * own values does not, as the row itself can never be taken (P7 D8).
    */
   private async reject(
     refused: Array<{ prepared: Prepared; reason: string }>,
@@ -265,6 +286,11 @@ export class OpenSearchLogStore implements LogStore {
       throw new StoreUnavailable(
         `OpenSearch answered ${items.length} items for ${refused.length} refused rows`,
       )
+    const failed = items.find(
+      (item) => !indexed(item) && !refusedForItsValues(item),
+    )
+    if (failed != null)
+      throw storeFailed(failed, ` in ${this.prefix}-rejected-*`)
     this.rejectedRows += refused.length
   }
 

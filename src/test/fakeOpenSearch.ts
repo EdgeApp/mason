@@ -207,9 +207,16 @@ export class FakeOpenSearch {
   readonly changePolicies: Array<{ indices: string; policyId: string }> = []
   /** Answers the next requests with these statuses, one each, before anything else. */
   failNext: Array<{ status: number; type?: string }> = []
-  /** A status for a bulk item, by index, id and document; undefined indexes it. */
+  /**
+   * A status for a bulk item, by index, id and document, with its error type
+   * when given; undefined indexes it.
+   */
   itemStatus:
-    | ((index: string, id: string, doc: Doc) => number | undefined)
+    | ((
+        index: string,
+        id: string,
+        doc: Doc,
+      ) => number | { status: number; type: string } | undefined)
     | undefined
   /** A policy write refused with this reason, as for an overlapping `ism_template`. */
   refusePolicy: string | undefined
@@ -555,7 +562,9 @@ export class FakeOpenSearch {
         doc,
         action._id,
       )
-      const status = forced ?? (reason == null ? undefined : 400)
+      const status =
+        (typeof forced === 'object' ? forced.status : forced) ??
+        (reason == null ? undefined : 400)
       if (status != null) {
         items.push({
           index: {
@@ -564,11 +573,13 @@ export class FakeOpenSearch {
             status,
             error: {
               type:
-                status === 400
-                  ? 'mapper_parsing_exception'
-                  : status === 429
-                    ? 'es_rejected_execution_exception'
-                    : 'fake_failure',
+                typeof forced === 'object'
+                  ? forced.type
+                  : status === 400
+                    ? 'mapper_parsing_exception'
+                    : status === 429
+                      ? 'es_rejected_execution_exception'
+                      : 'fake_failure',
               reason: reason ?? `failed on purpose with ${status}`,
             },
           },
