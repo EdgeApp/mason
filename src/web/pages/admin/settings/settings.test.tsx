@@ -104,11 +104,16 @@ describe('Settings', () => {
         .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
       ['host', 'cluster', 'storage'],
     )
-    // Logs is the last card, right after Node types.
+    // Logs right after Node types, then Test devices and Test secrets last.
     const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
       (section) => section.id,
     )
-    assert.deepEqual(cards.slice(-2), ['nodeTypes', 'logs'])
+    assert.deepEqual(cards.slice(-4), [
+      'nodeTypes',
+      'logs',
+      'testDevices',
+      'testSecrets',
+    ])
     fireEvent.click(links[2]!)
     assert.equal(links[2]!.getAttribute('aria-current'), 'true')
     assert.equal(links[0]!.getAttribute('aria-current'), null)
