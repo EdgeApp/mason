@@ -3039,3 +3039,27 @@ func TestConfigured_LeaseLimits(t *testing.T) {
 		t.Fatal("maestro-d-hub reads engine.wda")
 	}
 }
+
+// Under configured sharing, a renewal of a device with no Registry record
+// reads its limit with the names the listing gives it: a name-keyed
+// maximum is kept, not replaced by the hub's.
+func TestConfigured_RenewalWithoutRecordKeepsTheDevicesMax(t *testing.T) {
+	ctx := context.Background()
+	env := configuredEnv(t, `{"hubDevices": [{"id": "mock-1"}], "engine": {"leaseMax": "5m"}}`,
+		func(c *daemon.Config) {
+			c.LeaseMaxDevices = []daemon.LeaseMax{{Device: "Mock One", Max: 2 * time.Minute}}
+		})
+	l := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", TTLSec: 120}).Lease
+	if l.MaxSec != 120 {
+		t.Fatalf("granted max %d, want 120", l.MaxSec)
+	}
+	if _, ok := env.s.Registry().Record("mock-1"); ok {
+		t.Fatal("mock-1 has a Registry record")
+	}
+	renewed, err := env.remote.RenewLease(ctx, l.ID, 0)
+	if err != nil || renewed.Lease.MaxSec != 120 {
+		t.Fatalf("renewal without a record: %+v %v", renewed, err)
+	}
+	_, err = env.remote.RenewLease(ctx, l.ID, 300)
+	wantErrCode(t, err, daemon.CodeUsage)
+}

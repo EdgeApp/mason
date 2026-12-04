@@ -1993,13 +1993,20 @@ func (s *Server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	if done, ce := s.CloudBusy(le.device); ce == nil {
 		defer done()
 	}
+	// Under configured sharing the device's live limit applies, looked up
+	// with its names and kind: its Registry record, else the listing. A
+	// device in neither keeps the max its lease was granted with (0): by its
+	// bare id no name- or AVD-keyed limit can match, and the hub's maximum
+	// would replace the device's own.
 	var max time.Duration
 	if s.cfg.ConfiguredSharing {
 		d, ok := s.Registry().Record(le.device)
 		if !ok {
-			d = daemon.DeviceInfo{ID: le.device}
+			d, ok = s.Registry().Lookup(le.device)
 		}
-		max = s.leaseMaxInfo(d)
+		if ok {
+			max = s.leaseMaxInfo(d)
+		}
 	}
 	s.leaseMu.Lock()
 	l, e := s.leases.renew(id, req.TTLSec, max)
