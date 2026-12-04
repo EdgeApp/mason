@@ -19,7 +19,8 @@ each the same `mason` program:
 
 The Masonfile reference, with every option and the stage API, is
 [docs/masonfile.md](docs/masonfile.md). The master's HTTP API is
-[docs/api.md](docs/api.md).
+[docs/api.md](docs/api.md). Moving a maestro-d client to Mason 2.0 is
+[docs/migrating-to-mason.md](docs/migrating-to-mason.md).
 
 Nodes link only to the master. Workers report their stages and logs over
 their link, and the files a stage publishes, saves or fetches travel over it
@@ -432,6 +433,12 @@ distribution database stay: `masond migrate|prune|status|accounts --config
 <file>`, `admin-grant`, `admin-revoke`, `rewrite-teamstation-subjects` and
 `devices-inspect --config <file>` (which backfills device metadata from
 retained IPAs).
+
+Clients of standalone maestro-d (scripts, agents, JavaScript callers and
+end-to-end runners) move to Mason 2.0 as
+[docs/migrating-to-mason.md](docs/migrating-to-mason.md) says: the
+`mason` spelling of each command, signing in to a target, the renamed
+variables and files, the JavaScript client and what Mason 2.0 removed.
 
 ## Licence
 
