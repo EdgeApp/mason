@@ -9,6 +9,7 @@ import type { EngineClock } from '../../node/engine.js'
 import { memoryLogsDb } from '../../node/logsDb.js'
 import { LogOutbox } from '../../node/logOutbox.js'
 import { logNodeMethods } from '../../node/logForwarder.js'
+import type { SystemLogCapture } from '../../node/systemLog.js'
 import {
   addFakeAuditRecords,
   fakeAuditAcks,
@@ -808,5 +809,75 @@ describe('The master’s logs as LogShipping’s host (logServiceHost)', functio
     await settle()
     assert.deepEqual(applied.at(-1), { system: false, tailMb: 8 })
     await service.stop()
+  })
+
+  it('at the send queue’s bound, logs.deliver drops and acks a batch of system lines, refuses one with records, and the outbox keeps a running row count', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    registry.nodes.set('fp-w1', { role: 'worker' })
+    const service = new LogService(outbox, {
+      registry,
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    let full = false
+    const decisions: string[] = []
+    service.bound = {
+      atBound: (): boolean => full,
+      decide: (stream, origin) => {
+        decisions.push(`${stream} ${origin}`)
+        return stream === 'system' ? 'drop' : 'refuse'
+      },
+    }
+    const w1 = pair('worker', 'fp-w1', service.methods())
+    const system = (seq: number): OutboxRow => ({
+      seq,
+      stream: 'system',
+      id: `w1:masond:${seq}`,
+      at: Date.now(),
+      data: JSON.stringify({ id: `w1:masond:${seq}`, node: 'w1', text: 'x' }),
+    })
+    await w1.node.request('logs.deliver', { rows: [rowOf(1, 'spool:1')] })
+    assert.equal(outbox.rows(), 1)
+    full = true
+    assert.deepEqual(
+      await w1.node.request('logs.deliver', { rows: [system(2), system(3)] }),
+      { acked: 3 },
+    )
+    assert.deepEqual(decisions, ['system node', 'system node'])
+    assert.equal(outbox.rows(), 1)
+    await assert.rejects(
+      w1.node.request('logs.deliver', {
+        rows: [system(4), rowOf(5, 'spool:5')],
+      }),
+      /log send queue is at its bound/,
+    )
+    assert.equal(outbox.rows(), 1)
+    full = false
+    await w1.node.request('logs.deliver', { rows: [rowOf(5, 'spool:5')] })
+    assert.equal(outbox.rows(), 2)
+    assert.equal(outbox.rows(), outbox.count())
+    outbox.remove([1])
+    assert.equal(outbox.rows(), outbox.count())
+  })
+
+  it('a node’s logs.configure without tailMb stops its tail when shipping is off, and leaves it alone when on', () => {
+    const applied: unknown[] = []
+    const enabled: boolean[] = []
+    const methods = logNodeMethods({
+      capture: {
+        setEnabled: (on: boolean): void => void enabled.push(on),
+      } as unknown as SystemLogCapture,
+      localTail: { apply: (flags): void => void applied.push(flags) },
+    })
+    const configure = methods.events!['logs.configure']!
+    void configure({ system: false }, undefined as unknown as Link)
+    void configure({ system: true }, undefined as unknown as Link)
+    void configure({ system: true, tailMb: 6 }, undefined as unknown as Link)
+    assert.deepEqual(enabled, [false, true, true])
+    assert.deepEqual(applied, [
+      { system: false, tailMb: 0 },
+      { system: true, tailMb: 6 },
+    ])
   })
 })
