@@ -909,7 +909,7 @@ describe('The master’s logs as LogShipping’s host (logServiceHost)', functio
     const service = new LogService(outbox, {
       registry,
       log: (line): void => void lines.push(line),
-      members: () => [
+      members: (): LogMember[] => [
         { name: 'm', fingerprint: 'fp-m' },
         { name: 'w1', fingerprint: 'fp-w1' },
       ],
