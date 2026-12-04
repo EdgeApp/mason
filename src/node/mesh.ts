@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { asArray, asObject, asOptional, asString } from 'cleaners'
 import { privateDirectory } from '../config.js'
-import type { MethodTable } from '../link/link.js'
+import { bridgeDuplexes, type MethodTable } from '../link/link.js'
 import {
   asMeshRelayParams,
   type MeshLinkKind,
@@ -210,11 +210,9 @@ export class MeshMember {
             return
           }
           if (rest.length > 0) stream.write(rest)
-          stream.on('error', () => socket.destroy())
-          stream.once('close', () => socket.destroy())
-          socket.once('close', () => stream.destroy())
-          socket.pipe(stream)
-          stream.pipe(socket)
+          // Closed once both directions have ended, so the far end's last
+          // bytes (its TLS close_notify) reach the engine.
+          bridgeDuplexes(socket, stream, () => undefined)
           socket.resume()
         },
         (error: unknown) => {

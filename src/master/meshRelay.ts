@@ -1,6 +1,7 @@
 import { connect } from 'node:net'
 import type { Duplex } from 'node:stream'
 import {
+  bridgeDuplexes,
   streamDuplex,
   type Link,
   type MethodTable,
@@ -36,7 +37,7 @@ export interface MeshRelayOptions {
   /** Where the master's own engine listens for the mesh: its port, and its host (loopback by default). */
   meshPort?: number
   meshHost?: string
-  /** How long a TCP far end may take to connect (default `MESH_CONNECT_MS`). */
+  /** How long a far end (a TCP connect, or a relayed peer's forward) may take to open (default `MESH_CONNECT_MS`). */
   connectMs?: number
   log: (line: string) => void
   now?: () => number
@@ -168,7 +169,10 @@ export class MeshRelay {
     if (machine != null) {
       try {
         return {
-          socket: await this.options.forward(machine, node.meshPort),
+          socket: await bounded(
+            this.options.forward(machine, node.meshPort),
+            this.options.connectMs ?? MESH_CONNECT_MS,
+          ),
           machine,
         }
       } catch (error) {
@@ -188,7 +192,7 @@ export class MeshRelay {
     return await tcp(host, port, this.options.connectMs ?? MESH_CONNECT_MS)
   }
 
-  /** Pipes `near` and the far end both ways until either closes, with the open and close lines. */
+  /** Pipes `near` and the far end both ways until both have ended, or either fails, with the open and close lines. */
   private bridge(
     near: Duplex,
     far: Far,
@@ -200,21 +204,7 @@ export class MeshRelay {
     const started = this.now()
     let bytesIn = 0
     let bytesOut = 0
-    let closed = false
-    const open: Open = {
-      machine: far.machine,
-      close: (): void => {
-        if (closed) return
-        closed = true
-        this.open.delete(open)
-        near.destroy()
-        far.socket.destroy()
-        const seconds = Math.round((this.now() - started) / 1000)
-        this.options.log(
-          `${name} closed after ${seconds} s, ${bytesIn} bytes in, ${bytesOut} bytes out`,
-        )
-      },
-    }
+    const open: Open = { machine: far.machine, close: () => undefined }
     this.open.add(open)
     this.options.log(`${name} opened`)
     near.on('data', (chunk: Buffer) => {
@@ -223,12 +213,20 @@ export class MeshRelay {
     far.socket.on('data', (chunk: Buffer) => {
       bytesOut += chunk.length
     })
-    near.pipe(far.socket)
-    far.socket.pipe(near)
-    for (const side of [near, far.socket]) {
-      side.on('error', () => open.close())
-      side.on('close', () => open.close())
-    }
+    // Closed once both directions have ended, so a side's last bytes reach
+    // the other before either is destroyed.
+    open.close = bridgeDuplexes(
+      near,
+      far.socket,
+      () => {
+        this.open.delete(open)
+        const seconds = Math.round((this.now() - started) / 1000)
+        this.options.log(
+          `${name} closed after ${seconds} s, ${bytesIn} bytes in, ${bytesOut} bytes out`,
+        )
+      },
+      this.options.connectMs ?? MESH_CONNECT_MS,
+    )
   }
 
   /** Closes every open stream (the master stops). */
@@ -250,6 +248,36 @@ function readParams(params: unknown): { peer: string; kind: MeshLinkKind } {
 interface Far {
   socket: Duplex
   machine: string | undefined
+}
+
+/**
+ * A far end being opened, refused once it takes longer than `timeoutMs`
+ * (a relayed peer's forward waits on its onward connection, which a
+ * half-dead one answers only when its keepalive gives up); one that opens
+ * after that is closed.
+ */
+async function bounded(
+  opening: Promise<Duplex>,
+  timeoutMs: number,
+): Promise<Duplex> {
+  return await new Promise<Duplex>((resolve, reject) => {
+    let late = false
+    const timer = setTimeout(() => {
+      late = true
+      reject(new Error(`no answer after ${timeoutMs} ms`))
+    }, timeoutMs)
+    opening.then(
+      (socket) => {
+        clearTimeout(timer)
+        if (late) socket.destroy()
+        else resolve(socket)
+      },
+      (error: unknown) => {
+        clearTimeout(timer)
+        reject(error as Error)
+      },
+    )
+  })
 }
 
 /**

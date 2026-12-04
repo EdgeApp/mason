@@ -402,6 +402,83 @@ describe('The master’s mesh relay (mesh.relay)', function () {
     )
   })
 
+  it('a relayed peer whose forward never settles is refused after the connect timeout, with the usual line; a forward that opens after that is closed', async () => {
+    const t = setup({}, members())
+    const late: Array<(socket: Duplex) => void> = []
+    const relay = new MeshRelay({
+      nodes: members,
+      masterName: (): string => 'main',
+      // The onward connection is half dead: the forward answers only when
+      // the test lets it.
+      forward: async (): Promise<Duplex> =>
+        await new Promise<Duplex>((resolve) => late.push(resolve)),
+      machines: t.machines,
+      connectMs: 200,
+      log: (line): void => {
+        t.logged.push(line)
+      },
+    })
+    closers.push(() => relay.stop())
+    const started = Date.now()
+    await assert.rejects(
+      meshRelayOpen({ meshRelay: relay }, 'alpha', 'vee', 'control'),
+      /vee cannot be reached: no answer after 200 ms/,
+    )
+    const waited = Date.now() - started
+    assert(waited < 5_000, `refused after ${waited} ms`)
+    assert.deepEqual(t.logged, [
+      'mesh.relay refused: vee cannot be reached: no answer after 200 ms',
+    ])
+    const [socket] = streamPair()
+    late.shift()!(socket)
+    await until(() => socket.destroyed)
+    assert.equal(t.logged.length, 1)
+  })
+
+  it('the far end’s last bytes before it closes reach the caller, then a clean end, not an abort', async () => {
+    // A peer that writes a tail far larger than the link's window, then
+    // closes: its close comes while most of the tail is still queued.
+    const tail = Buffer.alloc(4 * 1024 * 1024, 0x61)
+    const server = createServer((socket) => {
+      socket.on('error', () => undefined)
+      socket.end(tail)
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    closers.push(() => server.close())
+    const t = setup({}, [
+      ...members(),
+      node({
+        fingerprint: 'mldsa65:t',
+        meshName: 'talker',
+        meshPort: (server.address() as AddressInfo).port,
+      }),
+    ])
+    const { master, member } = memberLink(
+      'mldsa65:a',
+      meshRelayMethods({ meshRelay: t.relay }),
+    )
+    closers.push(() => master.close())
+    const link = open(member, 'mesh.relay', { peer: 'talker' })
+    let received = 0
+    link.on('data', (chunk: Buffer) => {
+      received += chunk.length
+    })
+    await new Promise<void>((resolve, reject) => {
+      link.once('end', () => resolve())
+      link.once('close', () =>
+        reject(new Error(`closed after ${received} bytes, with no end`)),
+      )
+    })
+    assert.equal(received, tail.length)
+    link.end()
+    await until(() => t.logged.length === 2)
+    assert.match(
+      t.logged[1]!,
+      new RegExp(`closed after \\d+ s, 0 bytes in, ${tail.length} bytes out$`),
+    )
+  })
+
   it('U4.8 a machine destroying or held: its open mesh.relay streams close; others stay open', async () => {
     const peer = await echoServer()
     closers.push(() => peer.server.close())

@@ -265,6 +265,51 @@ describe('The node’s member of the cluster mesh', function () {
     rmSync(base, { recursive: true, force: true })
   })
 
+  it('the relay socket hands the engine’s last bytes before its close on to the relay, then ends it cleanly', async () => {
+    const base = realpathSync(mkdtempSync(path.join('/tmp', 'mesh-tail-')))
+    const dir = path.join(base, 'n')
+    // The relay's far end takes what arrives, and ends its own side at once.
+    let received = 0
+    let ended!: () => void
+    const farEnded = new Promise<void>((resolve) => {
+      ended = resolve
+    })
+    let aborted = false
+    const member = new MeshMember({
+      dir,
+      engine: (): undefined => undefined,
+      port: 19390,
+      relay: async (): Promise<Duplex> => {
+        const [near, far] = streamPair()
+        far.on('data', (chunk: Buffer) => {
+          received += chunk.length
+        })
+        far.once('end', () => ended())
+        far.once('close', () => {
+          if (!far.readableEnded) aborted = true
+        })
+        far.on('error', () => undefined)
+        far.end()
+        return near
+      },
+      log: (): void => undefined,
+    })
+    const socket = (await member.listenRelay())!
+    try {
+      // The engine sends far more than the relay takes at once, and closes.
+      const tail = Buffer.alloc(4 * 1024 * 1024, 0x62)
+      const engine = await dial(socket, '{"peer":"bravo","kind":"bulk"}\n')
+      engine.end(tail)
+      await closedBy(engine)
+      await farEnded
+      assert.equal(received, tail.length)
+      assert.equal(aborted, false)
+    } finally {
+      await member.closeRelay()
+    }
+    rmSync(base, { recursive: true, force: true })
+  })
+
   it('U4.9 with a data directory whose relay.sock passes 100 bytes, the socket is controlSocketPath’s /tmp fallback and a connection there opens the relay', async () => {
     const dir = path.join(root, 'd'.repeat(110 - root.length))
     const inside = path.join(dir, 'mesh', 'relay.sock')
