@@ -462,7 +462,7 @@ describe('LogShipping', function () {
     assert.deepEqual(shipping.notices(), [])
   })
 
-  it('a copy that fails after its first page copies the records the drain added in the backoff, so the clear loses none', async () => {
+  it('U1.8 a copy that fails after its first page copies the records the drain added in the backoff, so the clear loses none (the local store in use: the cursor restarts)', async () => {
     seed(300, 10, 0)
     timers.hold = true
     let written = 0
@@ -1075,6 +1075,46 @@ describe('LogShipping', function () {
     } finally {
       await other.close()
     }
+  })
+
+  it('U1.8 a switch from one cluster to another whose copy fails runs the drain on the one in use through the backoff, and keeps the copy’s cursor', async () => {
+    value = connection()
+    await shipping.start()
+    await shipping.idle()
+    const inUse = host.current()
+    assert.equal(inUse.kind, 'opensearch')
+    seed(300, 10, 0)
+    timers.hold = true
+    let written = 0
+    fake.itemStatus = (): number | undefined =>
+      ++written > 100 ? 503 : undefined
+    host.events.length = 0
+    value = { ...value, indexPrefix: 'b' }
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'the first retry wait')
+    assert.match(shipping.status().switch?.error ?? '', /OpenSearch/)
+    assert(host.events.includes('pause'))
+    // The drain runs on the cluster in use, not held through the backoff.
+    assert.equal(host.held(), false, 'the drain runs in the backoff')
+    assert.equal(host.current(), inUse)
+    // It writes nothing the copy reads, so the copy goes on from its page.
+    const saved = JSON.parse(host.meta.get(SWITCH_META)!) as {
+      phase: string
+      copied: number
+      cursor?: { stream: string; before?: string }
+    }
+    assert.equal(saved.phase, 'copy')
+    assert.equal(saved.copied, 100)
+    assert.equal(saved.cursor?.stream, 'device_command')
+    assert.notEqual(saved.cursor?.before, undefined)
+    assert.equal(fake.docs('b-device-commands-*').length, 100)
+    fake.itemStatus = undefined
+    timers.held.shift()!()
+    await until(
+      () => JSON.parse(host.meta.get(SWITCH_META)!).phase === 'done',
+      'B done',
+    )
+    assert.equal(fake.docs('b-device-commands-*').length, 300)
   })
 
   it('a switch cancelled during its copy resumes the drain on the store in use', async () => {

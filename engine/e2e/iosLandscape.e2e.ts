@@ -4,10 +4,10 @@
 // The repository has no TypeScript test setup outside npm/maestro-d, so the
 // script stands alone: Node strips its types (Node 22.18 or later runs a .ts
 // file as is; older 22.x needs --experimental-strip-types), or run it with
-// `npx tsx`. Build the binary and the client first; `make build` installs the
+// `npx tsx`. Build the binary and the client first; `make install-home` installs the
 // binary as ~/.maestro-d/bin/maestro-d:
 //
-//   make build && (cd npm/maestro-d && npm install && npm run build)
+//   make install-home && (cd npm/maestro-d && npm install && npm run build)
 //
 //   MAESTRO_D_DEVICE=<device id> MAESTRO_D_APP=<bundle id> \
 //   [MAESTRO_D_TEAM_ID=<WebDriverAgent signing team, for a physical device>] \

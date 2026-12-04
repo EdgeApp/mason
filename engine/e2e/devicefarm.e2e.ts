@@ -9,7 +9,7 @@
 // and the client into a separate install first (never over the shared
 // ~/.maestro-d):
 //
-//   make build INSTALL_DIR=$HOME/.maestro-d-deviceFarm && (cd npm/maestro-d && npm install && npm run build)
+//   make install-home INSTALL_DIR=$HOME/.maestro-d-deviceFarm && (cd npm/maestro-d && npm install && npm run build)
 //
 //   MAESTRO_D_BIN=$HOME/.maestro-d-deviceFarm/bin/maestro-d MAESTRO_D_HOME=$HOME/.maestro-d-deviceFarm/run \
 //   AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… (or AWS_SHARED_CREDENTIALS_FILE=…) \

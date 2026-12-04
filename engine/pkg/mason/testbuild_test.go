@@ -377,7 +377,10 @@ func removedOn(t *testing.T, sig syscall.Signal) {
 		t.Fatal(err)
 	}
 	// A signal removes it, then passes on: this test's own handler takes
-	// it in place of the default, which would end the test binary.
+	// it in place of the default, which would end the test binary. The
+	// handler sees the signal twice (the test's own kill, then the one
+	// removeOnSignal sends again) and stays registered until both have
+	// arrived, so the second never meets the default action.
 	caught := make(chan os.Signal, 4)
 	signal.Notify(caught, sig)
 	defer signal.Stop(caught)
@@ -396,9 +399,11 @@ func removedOn(t *testing.T, sig syscall.Signal) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	select {
-	case <-caught:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the signal was not passed on")
+	for _, what := range []string{"the test's own signal", "the signal passed on"} {
+		select {
+		case <-caught:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not arrive", what)
+		}
 	}
 }

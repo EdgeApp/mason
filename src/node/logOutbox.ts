@@ -78,10 +78,18 @@ export class LogOutbox {
       return out
     } catch (error) {
       this.db.exec('ROLLBACK')
-      this.size = this.measure()
-      this.held = this.count()
+      this.remeasure()
       throw error
     }
+  }
+
+  /**
+   * Reads the running totals (`rows()`, `bytes()`) back from the table:
+   * after a transaction this outbox did not open rolled its changes back.
+   */
+  remeasure(): void {
+    this.size = this.measure()
+    this.held = this.count()
   }
 
   /** Adds the rows whose ids it does not hold; returns how many it added. */

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { connect } from 'node:net'
 import type { Duplex } from 'node:stream'
@@ -22,6 +23,7 @@ import { liveOthers } from '../master/relay/outbound.js'
 import { acceptForwardedSsh } from '../master/relay/websocket.js'
 import { RelayRig } from '../test/relayRig.js'
 import { certAuth, run } from '../test/ssh2ProxyClient.js'
+import { BEARER } from './live.js'
 import { closeFor, serveHostSsh, type HostSshOptions } from './sshForward.js'
 
 const { Client } = ssh2
@@ -546,6 +548,24 @@ describe('The host’s SSH WebSocket over ssh.forward', function () {
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
+  })
+
+  it('U1.7 takes its bearer pattern from live.ts: one definition in src/host', () => {
+    const dir = new URL('../../src/host/', import.meta.url)
+    const defined = readdirSync(dir)
+      .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
+      .filter((name) =>
+        /^(export )?const BEARER\b/m.test(
+          readFileSync(new URL(name, dir), 'utf8'),
+        ),
+      )
+    assert.deepEqual(defined, ['live.ts'])
+    assert.match(
+      readFileSync(new URL('sshForward.ts', dir), 'utf8'),
+      /^import \{ BEARER \} from '\.\/live\.js'$/m,
+    )
+    assert.ok(BEARER.test(`Bearer ${'a'.repeat(64)}`))
+    assert.ok(!BEARER.test('Bearer nope'))
   })
 
   it('closes with the master’s reason, cut to what a close frame holds', () => {
