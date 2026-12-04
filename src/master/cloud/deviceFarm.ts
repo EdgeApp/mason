@@ -841,7 +841,9 @@ export class DeviceFarm {
   /**
    * Device Farm's source of cloud spend, beside the pools' and test
    * machines': a row per session started in the span, charged to its
-   * holder. It spends while Device Farm is on, or had sessions this month.
+   * holder, a running one priced up to the span's end (the request's now,
+   * for this month). It spends while Device Farm is on, or had sessions this
+   * month.
    */
   spendSource(): SpendSource {
     return {
@@ -855,11 +857,7 @@ export class DeviceFarm {
           .get(start) != null,
       rows: async (start, end): Promise<SpendRow[]> =>
         await Promise.resolve(
-          deviceFarmSpend(
-            this.options.db,
-            this.options.now,
-            this.sessionMinutes,
-          )
+          deviceFarmSpend(this.options.db, () => end, this.sessionMinutes)
             .rows(start, end)
             // A session whose holder is not known is still Device Farm's.
             .map((row) => ({ ...row, owner: row.owner ?? 'deviceFarm' })),
@@ -867,12 +865,14 @@ export class DeviceFarm {
     }
   }
 
-  /** This month's Device Farm share, for `GET /api/v2/cloud/budget`. */
-  month(): NonNullable<CloudBudget['deviceFarm']> {
-    const now = this.options.now()
+  /**
+   * This month's Device Farm share, for `GET /api/v2/cloud/budget`, priced
+   * at `now`: the route passes the instant it prices `spent` at.
+   */
+  month(now = this.options.now()): NonNullable<CloudBudget['deviceFarm']> {
     const spend = deviceFarmSpend(
       this.options.db,
-      this.options.now,
+      () => now,
       this.sessionMinutes,
     )
     const start = monthStart(now)
