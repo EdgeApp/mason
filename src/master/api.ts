@@ -47,6 +47,7 @@ import {
   type MeshRenamePreview,
   type MeshStatus,
 } from '../shared/api/mesh.js'
+import { BudgetRefusal } from './machines/spend.js'
 import { MeshRefusal } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
@@ -244,21 +245,23 @@ export const json =
 export const apiErrors: ErrorRequestHandler = (error, _req, res, _next) => {
   const message = error instanceof Error ? error.message : 'Request failed'
   const status =
-    error instanceof Unauthorized
-      ? 401
-      : error instanceof Forbidden
-        ? 403
-        : error instanceof NotFound || error instanceof UnknownArea
-          ? 404
-          : error instanceof Conflict
-            ? 409
-            : error instanceof HandshakeRefused ||
-                error instanceof PinMismatch ||
-                error instanceof LinkError
-              ? 502
-              : (error as { type?: string }).type === 'entity.too.large'
-                ? 413
-                : 400
+    error instanceof BudgetRefusal
+      ? error.status
+      : error instanceof Unauthorized
+        ? 401
+        : error instanceof Forbidden
+          ? 403
+          : error instanceof NotFound || error instanceof UnknownArea
+            ? 404
+            : error instanceof Conflict
+              ? 409
+              : error instanceof HandshakeRefused ||
+                  error instanceof PinMismatch ||
+                  error instanceof LinkError
+                ? 502
+                : (error as { type?: string }).type === 'entity.too.large'
+                  ? 413
+                  : 400
   res.status(status).json({ error: message })
 }
 

@@ -1689,11 +1689,12 @@ describe('Pools and test machines share one budget', () => {
       spent.pools.notice(),
       'The monthly cloud budget of $100 is spent',
     )
-    // Nothing spent besides pools, and no pool: nothing is read.
+    // Nothing spent besides pools, and no pool: nothing is read, and a $0
+    // budget is spent all the same.
     const idle = make({ monthlyBudget: 0, pools: [] }, 0, false)
     await idle.pools.tick()
     assert.equal(idle.asked(), 0)
-    assert.equal(idle.pools.notice(), undefined)
+    assert.equal(idle.pools.notice(), 'The monthly cloud budget of $0 is spent')
     // A snapshot kept this month is the pools' own spend: it is read.
     idle.master.db
       .prepare(
@@ -1702,6 +1703,20 @@ describe('Pools and test machines share one budget', () => {
       .run(Date.UTC(2026, 10, 1), Date.UTC(2026, 11, 1, 1))
     await idle.pools.tick()
     assert.equal(idle.asked(), 1)
+  })
+
+  it('U3.9 a $0 budget is spent before any pass: budgetReason() and notice() answer the one sentence', () => {
+    const zero = make({ monthlyBudget: 0, pools: [] }, 0, false)
+    assert.equal(
+      zero.pools.budgetReason(),
+      'The monthly cloud budget of $0 is spent',
+    )
+    assert.equal(zero.pools.notice(), 'The monthly cloud budget of $0 is spent')
+    assert.deepEqual(zero.pools.demand('linux-cloud'), undefined)
+    const open = make({ monthlyBudget: 1, pools: [] }, 0, false)
+    assert.equal(open.pools.budgetReason(), undefined)
+    assert.equal(open.pools.notice(), undefined)
+    assert.equal(zero.asked() + open.asked(), 0)
   })
 
   it("drops last month's budget notice when nothing spends this month and there is no pool", async () => {

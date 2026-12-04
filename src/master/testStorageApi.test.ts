@@ -286,6 +286,27 @@ describe('The test storage API', function () {
     } finally {
       down = false
     }
+    // U3.8, U3.13: a spent budget is 409 with the one sentence.
+    const cloudSetting = master().settings.value('cloud')
+    await master().settings.set(localOperator, 'cloud', {
+      monthlyBudget: 0,
+      pools: [],
+    })
+    try {
+      assert.deepEqual(
+        await send('POST', '/api/v2/test-storage', {
+          region: 'sfo3',
+          name: 'api-spent',
+        }),
+        { status: 409, error: 'The monthly cloud budget of $0 is spent' },
+      )
+    } finally {
+      await master().settings.set(
+        localOperator,
+        'cloud',
+        cloudSetting ?? { monthlyBudget: 200, pools: [] },
+      )
+    }
     const large = await asPerson(
       'mona',
       'POST',
