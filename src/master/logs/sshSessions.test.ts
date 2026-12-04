@@ -137,7 +137,7 @@ describe('SshSessionRecorder: SSH sessions into the master’s outbox and store'
     assert.equal(stored!.bytesIn, 1000)
   })
 
-  it('an end made while the drain holds the start in flight survives that turn, and the next writes it', async () => {
+  it('U2.4 an end made while the drain holds the start in flight survives that turn, and the next writes it: one stored row, the end', async () => {
     const db = memoryLogsDb('master')
     const outbox = new LogOutbox(db)
     const local = new LocalLogStore(memoryLogsDb('master'), {

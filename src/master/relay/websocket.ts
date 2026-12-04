@@ -158,7 +158,11 @@ export function serveSsh(
       return
     }
     sockets.upgrade(req, socket, head, (ws) => {
-      options.relay.accept(createWebSocketStream(ws), {
+      const stream = createWebSocketStream(ws)
+      // The stream only ends its reading side when the socket closes, so
+      // the relay would never see the client go: close it with the socket.
+      ws.once('close', () => stream.destroy())
+      options.relay.accept(stream, {
         transport: 'websocket',
         address: req.socket.remoteAddress ?? '',
         machine,
