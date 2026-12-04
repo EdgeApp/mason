@@ -6,6 +6,8 @@
 
 [CLI](docs/daemon/cli.md) · [REST API](docs/daemon/rest.md) · [JavaScript](docs/daemon/js.md) · [Hubs](docs/daemon/hub.md) · [Commands](docs/daemon/commands.md) · [How it works](docs/daemon/README.md)
 
+Mason 2.0 replaces standalone maestro-d: see [docs/migrating-to-mason.md](../docs/migrating-to-mason.md).
+
 </div>
 
 `maestro-d` is [maestro-runner](https://github.com/devicelab-dev/maestro-runner)
