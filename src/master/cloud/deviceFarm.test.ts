@@ -1301,6 +1301,31 @@ describe('Device Farm: the budget and each account’s cap', function () {
       : push.body?.budget
   }
 
+  it('prices its budget share and its spend rows at one instant: the month at now equals the rows up to now, however the clock moves between', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    if (f.now() - monthStart(f.now()) < 60 * MINUTE) f.advance(60 * MINUTE)
+    session('arn:closed01', 'df', 4, 0.5)
+    // A session still running, for its minutes so far.
+    f.master.database.db
+      .prepare(
+        "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES('arn:running1','df','df-2','Pixel','ANDROID',?,1)",
+      )
+      .run(f.now() - 10 * MINUTE)
+    const now = f.now()
+    f.advance(5 * MINUTE)
+    const rows = await f.master.deviceFarm
+      .spendSource()
+      .rows(monthStart(now), now)
+    const share = f.master.deviceFarm.month(now)
+    const total = rows.reduce((sum, row) => sum + row.dollars, 0)
+    assert(
+      Math.abs(total - share.dollars) < 1e-9,
+      `${total} vs ${share.dollars}`,
+    )
+    assert(Math.abs(share.dollars - (2 + 10)) < 1e-9, String(share.dollars))
+    assert.equal(share.running, 1)
+  })
+
   it('an account’s own cap closes its gate alone; another account’s spend does not count; switching pushes the new account’s gate; the instance budget’s sentence wins; the cap never moves the pools', async () => {
     f = await deviceFarmMaster()
     const { master } = f
