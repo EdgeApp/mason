@@ -266,7 +266,7 @@ export function logsApi(master: {
       fields(req.query, [], now())
       return {
         ...(await master.logs.activeStore().status()),
-        outbox: { master: master.logs.outbox.count() },
+        outbox: { master: master.logs.outbox.rows() },
         systemSource: master.logs.systemSourceKind() ?? 'link',
       }
     }),

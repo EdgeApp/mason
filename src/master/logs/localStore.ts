@@ -146,6 +146,9 @@ function isRowError(error: unknown): boolean {
   return typeof code === 'number' && ROW_ERRORS.has(code & 0xff)
 }
 
+/** Rows one statement of `clear` deletes. */
+const CLEAR_BATCH = 5000
+
 /**
  * Device commands and SSH sessions in the master's `logs.sqlite`, kept 30
  * days. A device command is stored once by id; an SSH session's later row
@@ -155,9 +158,6 @@ function isRowError(error: unknown): boolean {
  * counted and dropped on its own, in a savepoint, so it never fails the
  * batch; a failure of the database itself still does.
  */
-/** Rows one statement of `clear` deletes. */
-const CLEAR_BATCH = 5000
-
 export class LocalLogStore implements LogStore {
   readonly kind = 'local' as const
   /** System lines a node shipped with a stale flag, dropped. */
@@ -287,22 +287,24 @@ export class LocalLogStore implements LogStore {
   }
 
   /**
-   * Empties device_commands and ssh_sessions, in batches that let the
-   * master's event loop run between them. Their pages are left free for
-   * SQLite to reuse: a VACUUM would rewrite all of logs.sqlite on the
-   * master's event loop, and needs as much free disk again.
+   * Empties device_commands and ssh_sessions, `batch` rows a statement with
+   * the event loop running between them, and stops between two once
+   * `cancelled()`: rows the drain writes after a disconnect stay. Their
+   * pages are left free for SQLite to reuse: a VACUUM would rewrite all of
+   * logs.sqlite on the master's event loop, and needs as much free disk.
    */
-  async clear(): Promise<void> {
+  async clear(cancelled?: () => boolean, batch = CLEAR_BATCH): Promise<void> {
     for (const table of ['device_commands', 'ssh_sessions'])
       for (;;) {
+        if (cancelled?.() === true) return
         const gone = Number(
           this.db
             .prepare(
-              `DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} LIMIT ${CLEAR_BATCH})`,
+              `DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} LIMIT ?)`,
             )
-            .run().changes,
+            .run(batch).changes,
         )
-        if (gone < CLEAR_BATCH) break
+        if (gone < batch) break
         await new Promise<void>((resolve) => setImmediate(resolve))
       }
   }

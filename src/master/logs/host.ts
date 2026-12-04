@@ -42,12 +42,16 @@ export interface LogHost {
    * through onLogConfigure, not through this (no link hop).
    */
   configureNodes(flags: LogFlags): void
-  /** Empties device_commands and ssh_sessions; their pages stay free for reuse (no VACUUM on the master's loop). */
-  clearLocal(): Promise<void>
+  /**
+   * Empties device_commands and ssh_sessions in batches, stopping between
+   * two once `cancelled()` (a disconnect has put the local store back in
+   * use); their pages stay free for reuse.
+   */
+  clearLocal(cancelled?: () => boolean): Promise<void>
   /**
    * The master's queue: rows and UTF-8 bytes of `data` in its log_outbox,
-   * read from a QueueTotal (a running total seeded once at open), so a call
-   * runs no query.
+   * read from running totals (the outbox's, or a fake's QueueTotal), so a
+   * call runs no query.
    */
   queue(): { rows: number; bytes: number }
   /** Durable state that is not configuration (P7's log_meta). */
@@ -158,7 +162,8 @@ export function logServiceHost(
     resume: (): void => logs.drain.resume(),
     configureNodes: (flags): void =>
       logs.setShipping(flags.system, flags.tailMb),
-    clearLocal: async (): Promise<void> => await logs.local.clear(),
+    clearLocal: async (cancelled): Promise<void> =>
+      await logs.local.clear(cancelled),
     // Both from the outbox's running totals: no query per call.
     queue: (): { rows: number; bytes: number } => ({
       rows: logs.outbox.rows(),

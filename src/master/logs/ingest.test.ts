@@ -880,4 +880,86 @@ describe('The master’s logs as LogShipping’s host (logServiceHost)', functio
       { system: true, tailMb: 6 },
     ])
   })
+
+  it('clear stops between batches once cancelled, and keeps what it has not reached', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const service = new LogService(outbox, {
+      registry: new FakeRegistry(),
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    service.start()
+    outbox.enqueue([1, 2, 3, 4, 5, 6].map((n) => rowOf(n, `spool:${n}`)))
+    await service.drain.settled()
+    assert.equal((await service.local.status()).counts.deviceCommands, 6)
+    let batches = 0
+    await service.local.clear(() => batches++ >= 1, 2)
+    // One batch of two ran; the cancel stopped the rest.
+    assert.equal((await service.local.status()).counts.deviceCommands, 4)
+    await service.local.clear(undefined, 2)
+    assert.equal((await service.local.status()).counts.deviceCommands, 0)
+    await service.stop()
+  })
+
+  it('at the bound, a system batch’s forged rows are still counted and logged as refused', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    registry.nodes.set('fp-w1', { role: 'worker' })
+    const lines: string[] = []
+    const service = new LogService(outbox, {
+      registry,
+      log: (line): void => void lines.push(line),
+      members: () => [
+        { name: 'm', fingerprint: 'fp-m' },
+        { name: 'w1', fingerprint: 'fp-w1' },
+      ],
+      clock: new FakeClock(),
+    })
+    service.bound = {
+      atBound: (): boolean => true,
+      decide: (): 'drop' => 'drop',
+    }
+    const w1 = pair('worker', 'fp-w1', service.methods())
+    const line = (seq: number, node: string): OutboxRow => ({
+      seq,
+      stream: 'system',
+      id: `${node}:masond:${seq}`,
+      at: Date.now(),
+      data: JSON.stringify({ id: `${node}:masond:${seq}`, node, text: 'x' }),
+    })
+    assert.deepEqual(
+      await w1.node.request('logs.deliver', {
+        rows: [line(1, 'w1'), line(2, 'm')],
+      }),
+      { acked: 2 },
+    )
+    assert.equal(service.ingest.refused, 1)
+    assert(
+      lines.some((l) => /refused 1 row/.test(l)),
+      lines.join('\n'),
+    )
+    assert.equal(outbox.rows(), 0)
+  })
+
+  it('logs.configure skips the master’s own co-worker link', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    const service = new LogService(outbox, {
+      registry,
+      log: (): void => undefined,
+      self: (): string => 'fp-self',
+      clock: new FakeClock(),
+    })
+    const got: string[] = []
+    const events = (name: string): MethodTable => ({
+      events: { 'logs.configure': (): void => void got.push(name) },
+    })
+    const self = pair('worker', 'fp-self', service.methods(), events('self'))
+    const other = pair('worker', 'fp-w1', service.methods(), events('w1'))
+    registry.nodes.set('fp-self', { role: 'worker', link: self.master })
+    registry.nodes.set('fp-w1', { role: 'worker', link: other.master })
+    service.setShipping(true, 4)
+    await settle()
+    assert.deepEqual(got, ['w1'])
+  })
 })
