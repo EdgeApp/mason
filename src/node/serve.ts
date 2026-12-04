@@ -769,6 +769,7 @@ export async function startNode(
     const logMethods = logNodeMethods({
       capture: systemLog,
       tail: systemLogTail,
+      ...(localTail == null ? {} : { localTail }),
     })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined

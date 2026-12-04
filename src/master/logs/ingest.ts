@@ -240,6 +240,8 @@ export class LogDrain {
   private running: Promise<void> | undefined
   private again = false
   private stopped = true
+  /** Held by LogShipping while it swaps the store: no turn starts until `resume()`. */
+  private held = false
   private failures = 0
   private unsubscribe: (() => void) | undefined
   /** Rows moved into a store, for tests and status. */
@@ -273,9 +275,29 @@ export class LogDrain {
     await this.running
   }
 
+  /** Holds the drain: no turn starts until `resume()`; one running ends first. */
+  hold(): void {
+    this.held = true
+    this.again = false
+    this.clock.clearTimeout(this.timer)
+  }
+
+  /** Holds the drain and resolves once the turn running, if any, has ended. */
+  async pause(): Promise<void> {
+    this.hold()
+    await this.settled()
+  }
+
+  /** Ends a hold: a turn now. */
+  resume(): void {
+    if (!this.held) return
+    this.held = false
+    this.soon()
+  }
+
   /** A turn now, or right after the one running. */
   soon(): void {
-    if (this.stopped) return
+    if (this.stopped || this.held) return
     if (this.running != null) {
       this.again = true
       return
@@ -283,7 +305,7 @@ export class LogDrain {
     this.clock.clearTimeout(this.timer)
     this.running = this.turn().finally(() => {
       this.running = undefined
-      if (this.stopped) return
+      if (this.stopped || this.held) return
       if (this.again && this.failures === 0) {
         this.again = false
         this.soon()
@@ -305,7 +327,7 @@ export class LogDrain {
 
   private async turn(): Promise<void> {
     const { outbox } = this.options
-    while (!this.stopped) {
+    while (!this.stopped && !this.held) {
       const rows = outbox.batch()
       if (rows.length === 0) return
       const seqs = rows.map((row) => row.seq)
@@ -341,9 +363,13 @@ export class LogDrain {
 export class LogService {
   readonly ingest: LogIngest
   readonly drain: LogDrain
+  /** The local store over `logs.sqlite`, the store whenever OpenSearch is not in use. */
+  readonly local: LocalLogStore
   private store: LogStore
   private systemSource: SystemLogSource | undefined
   private shipping = false
+  /** The short local tail, MiB, the nodes keep while shipping; LogShipping sets it. */
+  private tailMb: number | undefined
   private readonly clock: EngineClock
   private readonly now: () => number
   private pruneTimer: unknown
@@ -368,7 +394,8 @@ export class LogService {
   ) {
     this.now = options.now ?? Date.now
     this.clock = options.clock ?? systemClock
-    this.store = new LocalLogStore(outbox.db, { now: this.now })
+    this.local = new LocalLogStore(outbox.db, { now: this.now })
+    this.store = this.local
     this.ingest = new LogIngest({
       outbox: this.outbox,
       registry: options.registry,
@@ -403,6 +430,11 @@ export class LogService {
     return this.systemSource?.kind
   }
 
+  /** The source system-log reads go to now. */
+  activeSystemSource(): SystemLogSource | undefined {
+    return this.systemSource
+  }
+
   /** The only read path of `GET /api/v2/logs/system`: the active source's page. */
   async systemLines(query: SystemLogQuery): Promise<Page<SystemLogLine>> {
     if (this.systemSource == null)
@@ -420,9 +452,13 @@ export class LogService {
     this.shippingListeners.add(listener)
   }
 
-  /** Tells every linked node, now and at each link up, whether to ship system-log lines. */
-  setShipping(on: boolean): void {
+  /**
+   * Tells every linked node, now and at each link up, whether to ship
+   * system-log lines, and with `tailMb` the short local tail to keep.
+   */
+  setShipping(on: boolean, tailMb?: number): void {
     this.shipping = on
+    if (tailMb != null) this.tailMb = tailMb
     for (const listener of this.shippingListeners) listener(on)
     for (const { fingerprint } of this.options.registry.list()) {
       const link = this.options.registry.link(fingerprint)
@@ -480,7 +516,10 @@ export class LogService {
   private configure(link: Link): void {
     if (link.closed) return
     try {
-      link.event(LOGS_CONFIGURE, { system: this.shipping })
+      link.event(LOGS_CONFIGURE, {
+        system: this.shipping,
+        ...(this.tailMb == null ? {} : { tailMb: this.tailMb }),
+      })
     } catch {
       // A link closing meanwhile is configured again at its next link up.
     }

@@ -8,6 +8,7 @@ import { memoryPair } from '../../link/wire.js'
 import type { EngineClock } from '../../node/engine.js'
 import { memoryLogsDb } from '../../node/logsDb.js'
 import { LogOutbox } from '../../node/logOutbox.js'
+import { logNodeMethods } from '../../node/logForwarder.js'
 import {
   addFakeAuditRecords,
   fakeAuditAcks,
@@ -24,6 +25,7 @@ import {
   type LogMember,
   type LogRegistry,
 } from './ingest.js'
+import { logServiceHost } from './host.js'
 import { LocalLogStore } from './localStore.js'
 import { LogReadError, type LogStore, type SystemLogSource } from './store.js'
 import type { OutboxRow } from './types.js'
@@ -696,5 +698,112 @@ describe('The master’s logs: ingest, drain and service', function () {
         await c.close()
       }
     })
+  })
+})
+
+describe('The master’s logs as LogShipping’s host (logServiceHost)', function () {
+  this.timeout(30_000)
+
+  it('holds the drain until resume, pauses it between turns, swaps the store and source, and keeps LogShipping’s state in log_meta', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const service = new LogService(outbox, {
+      registry: new FakeRegistry(),
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    const link: SystemLogSource = {
+      kind: 'link',
+      lines: async () => await Promise.resolve({ records: [] }),
+    }
+    service.useSystemSource(link)
+    const host = logServiceHost(service, { linkSource: link })
+    // Held from the start: the drain moves nothing until resume().
+    service.start()
+    outbox.enqueue([rowOf(1, 'spool:1')])
+    await service.drain.settled()
+    assert.equal(outbox.count(), 1)
+    assert.deepEqual(host.queue(), { rows: 1, bytes: outbox.bytes() })
+    assert(host.queue().bytes > 0)
+    host.resume()
+    await service.drain.settled()
+    assert.equal(outbox.count(), 0)
+    assert.equal((await service.local.status()).counts.deviceCommands, 1)
+    // Paused: a new row waits; resumed, it is moved.
+    await host.pause()
+    outbox.enqueue([rowOf(2, 'spool:2')])
+    await service.drain.settled()
+    assert.equal(outbox.count(), 1)
+    host.resume()
+    await service.drain.settled()
+    assert.equal(outbox.count(), 0)
+    // The store and the source are the service's.
+    assert.equal(host.current(), service.local)
+    assert.equal(host.local(), service.local)
+    const other: LogStore = { ...service.local, kind: 'opensearch' } as LogStore
+    host.useStore(other)
+    assert.equal(service.activeStore(), other)
+    host.useStore(host.local())
+    const search: SystemLogSource = {
+      kind: 'opensearch',
+      lines: async () => await Promise.resolve({ records: [] }),
+    }
+    host.useSystemSource(search)
+    assert.equal(service.systemSourceKind(), 'opensearch')
+    assert.equal(host.systemSource(), search)
+    assert.equal(host.linkSource(), link)
+    // clearLocal empties the local tables.
+    await host.clearLocal()
+    assert.equal((await service.local.status()).counts.deviceCommands, 0)
+    // LogShipping's state, under shipping: in log_meta; undefined deletes it.
+    host.meta.set('switch', '{"phase":"copy"}')
+    assert.equal(host.meta.get('switch'), '{"phase":"copy"}')
+    assert.equal(outbox.meta('shipping:switch'), '{"phase":"copy"}')
+    host.meta.set('switch', undefined)
+    assert.equal(host.meta.get('switch'), undefined)
+    await service.stop()
+  })
+
+  it('configureNodes tells each linked node, and each at its link up, to ship system lines and the tail to keep', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    const service = new LogService(outbox, {
+      registry,
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    const link: SystemLogSource = {
+      kind: 'link',
+      lines: async () => await Promise.resolve({ records: [] }),
+    }
+    const host = logServiceHost(service, { linkSource: link })
+    const configured: unknown[] = []
+    const applied: unknown[] = []
+    const node = logNodeMethods({
+      localTail: { apply: (flags): void => void applied.push(flags) },
+    })
+    const events: MethodTable = {
+      events: {
+        'logs.configure': (params, from): void => {
+          configured.push(params)
+          void node.events!['logs.configure']!(params, from)
+        },
+      },
+    }
+    const a = pair('worker', 'fp-a', service.methods(), events)
+    registry.nodes.set('fp-a', { role: 'worker', link: a.master })
+    service.start()
+    host.configureNodes({ system: true, tailMb: 8 })
+    await settle()
+    assert.deepEqual(configured, [{ system: true, tailMb: 8 }])
+    assert.deepEqual(applied, [{ system: true, tailMb: 8 }])
+    assert.equal(service.shipsSystemLines(), true)
+    // A link up gets the same flags.
+    registry.emit('connected', 'fp-a', a.master)
+    await settle()
+    assert.deepEqual(configured.at(-1), { system: true, tailMb: 8 })
+    host.configureNodes({ system: false, tailMb: 8 })
+    await settle()
+    assert.deepEqual(applied.at(-1), { system: false, tailMb: 8 })
+    await service.stop()
   })
 })
