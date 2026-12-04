@@ -135,7 +135,7 @@ describe('SystemLogCapture', () => {
         ['engine', 'error', '10:00:02.000000 [ERROR] two'],
       ],
     )
-    assert.match(got[1]!.id, /^w1:engine:\d+-\d+$/)
+    assert.match(got[1]!.id, /^w1:engine:\d+:\d+$/)
     // The partial line waits for its newline.
     appendFileSync(file, ' line\n')
     clock.tick()
@@ -176,7 +176,11 @@ describe('SystemLogCapture', () => {
       lines(outbox).map((line) => line.text),
       ['new'],
     )
-    assert.equal(outbox.meta('daemonLogOffset'), '4')
+    assert.equal(
+      (JSON.parse(outbox.meta('daemonLogFollow')!) as { offset: number })
+        .offset,
+      4,
+    )
     // Replaced by a new file (another inode): read from 0.
     renameSync(file, `${file}.1`)
     writeFileSync(file, 'rotated\n')
@@ -204,6 +208,83 @@ describe('SystemLogCapture', () => {
         .slice(3)
         .map((line) => line.text),
       ['x'.repeat(10), 'after restart'],
+    )
+    again.stop()
+  })
+
+  it('reads across a rotation between two polls with no line lost, and gives no two lines one id, a reused inode included (4.harness-review.1)', () => {
+    const home = root()
+    const file = daemonLogPath(home)
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, 'started\n')
+    const outbox = new LogOutbox(memoryLogsDb('worker'))
+    const clock = new ManualClock()
+    const logged: string[] = []
+    const make = (): SystemLogCapture =>
+      new SystemLogCapture({
+        outbox,
+        node: (): string => 'w1',
+        role: 'worker',
+        daemonLog: (): string => file,
+        clock,
+        log: (message): void => {
+          logged.push(message)
+        },
+      })
+    const capture = make()
+    capture.setEnabled(true)
+    appendFileSync(file, 'a1\n')
+    clock.tick()
+    // Between two polls: a line, the rotation, and the new file's lines.
+    appendFileSync(file, 'a2\n')
+    renameSync(file, `${file}.1`)
+    writeFileSync(file, '-- log rotation 7 1 --\nb1\nb2\n')
+    clock.tick()
+    // Twice between two polls: the middle file is read whole.
+    appendFileSync(file, 'b3\n')
+    renameSync(file, `${file}.1`)
+    writeFileSync(file, '-- log rotation 7 2 --\nc1\n')
+    renameSync(file, `${file}.1`)
+    writeFileSync(file, '-- log rotation 7 3 --\nd1\n')
+    clock.tick()
+    assert.deepEqual(
+      lines(outbox).map((line) => line.text),
+      ['a1', 'a2', 'b1', 'b2', 'b3', 'c1', 'd1'],
+    )
+    assert.deepEqual(logged, [])
+    capture.stop()
+
+    // Stopped, the file is replaced by one the filesystem gives the same
+    // inode, longer than the place kept: read from its start, new ids.
+    writeFileSync(file, `new first line ${'n'.repeat(40)}\nnew second\n`)
+    const again = make()
+    again.setEnabled(true)
+    assert.deepEqual(
+      lines(outbox)
+        .slice(7)
+        .map((line) => line.text),
+      [`new first line ${'n'.repeat(40)}`, 'new second'],
+    )
+    const ids = lines(outbox).map((line) => line.id)
+    assert.equal(new Set(ids).size, ids.length, ids.join(', '))
+    for (const id of ids) assert.match(id, /^w1:engine:\d+:\d+$/)
+
+    // Rotations it could not read are counted and said.
+    appendFileSync(file, 'e1\n')
+    clock.tick()
+    renameSync(file, `${file}.1`)
+    writeFileSync(file, '-- log rotation 7 6 --\nf1\n')
+    clock.tick()
+    assert.deepEqual(
+      lines(outbox)
+        .slice(-2)
+        .map((line) => line.text),
+      ['e1', 'f1'],
+    )
+    assert.equal(logged.length, 1)
+    assert.match(
+      logged[0]!,
+      /rotated 2 more times than the follower could read/,
     )
     again.stop()
   })
