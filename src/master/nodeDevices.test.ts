@@ -595,6 +595,9 @@ describe('Node device configuration on the master', function () {
       // Not asked: an older node has no seed method, so nothing is recorded.
       assert.equal(seedAsked(), undefined)
       assert.equal(audits(), 0)
+      // The notice stands in for the push it cannot take: nothing is pending.
+      assert.equal(u.devices.view('mldsa65:old').pending, false)
+      assert.equal(u.devices.view('mldsa65:old').applied, null)
       // Upgraded, it links up again: its seed is asked now and adopted.
       const upgraded = await u.connect('mldsa65:old', (method, params) =>
         method === 'testDevices.seed'
@@ -618,6 +621,7 @@ describe('Node device configuration on the master', function () {
         ['old-1', 'old-2'],
       )
       assert.equal(u.devices.view('mldsa65:old').notice, undefined)
+      assert.equal(u.devices.view('mldsa65:old').pending, false)
       assert.deepEqual(
         u.pushes(upgraded)[0]!.devices.map((device) => device.id),
         ['old-1', 'old-2'],
