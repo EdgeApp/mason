@@ -1207,6 +1207,9 @@ describe('a worker’s page and its reads', () => {
       project: 'pages',
     })
     linked = someLink
+    // Current on that link, as ReplicaLink marks it after an applied sync:
+    // the node's state is ok only then.
+    replica.setCurrent(true)
     server = createServer(
       workerApp({
         link: () => linked,
@@ -1332,13 +1335,14 @@ describe('a worker’s page and its reads', () => {
     assert.deepEqual(await refused.json(), {
       error: "This key's permission list does not include testDevices.read",
     })
-    // No origin known: the master's name and address are left out.
+    // No origin known: the master's name and address are left out (and,
+    // never synced, it waits for its master).
     const bareDb = new DatabaseSync(':memory:')
     new Journal(bareDb)
     const bare = new AuthReplica(bareDb)
     assert.deepEqual(
       plain(workerMaster({ link: () => someLink, replica: bare })),
-      { connected: true, state: 'ok' },
+      { connected: true, state: 'waitingForMaster' },
     )
   })
 
