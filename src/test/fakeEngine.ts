@@ -102,6 +102,21 @@ export function setFakeAdminListing(
   }
 }
 
+/**
+ * Makes the fake engine's admin socket answer `GET /v1/devices` with
+ * status 200 and this body as it is (an engine whose listing is not
+ * JSON); undefined puts back the listing.
+ */
+export function setFakeAdminListingBody(
+  home: string,
+  body: string | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-admin-devices.raw')
+  if (body == null) rmSync(file, { force: true })
+  else writeFileSync(file, body)
+}
+
 /** The leases ended on a fake engine's admin socket (`DELETE /v1/leases/<id>`), in order. */
 export function fakeEndedLeases(home: string): string[] {
   const file = path.join(home, 'fake-engine-ended.jsonl')
@@ -1018,6 +1033,17 @@ async function serve(argv: string[]): Promise<void> {
         return JSON.parse(
           readFileSync(file, 'utf8').replaceAll('${name}', named),
         ) as unknown[]
+      }
+      const raw = path.join(home, 'fake-engine-admin-devices.raw')
+      if (
+        req.method === 'GET' &&
+        req.url === '/v1/devices' &&
+        existsSync(raw)
+      ) {
+        res
+          .writeHead(200, { 'Content-Type': 'text/html' })
+          .end(readFileSync(raw))
+        return
       }
       const listed = set(req.url === '/v1/leases' ? 'leases' : 'devices')
       if (
