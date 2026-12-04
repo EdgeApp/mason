@@ -776,13 +776,10 @@ export async function startNode(
     )
     outboxNotice.unref()
     cleanup.push(() => clearInterval(outboxNotice))
-    // On a master, its co-worker's link is the master's own process: its
-    // capture follows LogService and its tail LogShipping, not logs.configure.
     const logMethods = logNodeMethods({
+      capture: systemLog,
       tail: systemLogTail,
-      ...(options.role === 'master'
-        ? {}
-        : { capture: systemLog, ...(localTail == null ? {} : { localTail }) }),
+      ...(localTail == null ? {} : { localTail }),
     })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined

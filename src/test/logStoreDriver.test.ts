@@ -605,7 +605,9 @@ describe('logStoreDriver', () => {
     const phases = first.out.filter((l) => l.startsWith('phase '))
     assert.match(
       phases[0]!,
-      /^phase copy copied 0\/520 store local systemSource link drain held$/,
+      // Saved as the install step ends: the local drain still runs until
+      // the copy pauses it.
+      /^phase copy copied 0\/520 store local systemSource link drain running$/,
     )
     assert.match(
       phases.at(-1)!,

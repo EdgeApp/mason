@@ -21,6 +21,10 @@ export function pumpDelay(failures: number): number {
 }
 /** A run of failures is logged at its start, then at most this often. */
 export const PUMP_LOG_EVERY_MS = 60_000
+/** How often a pump held at the send queue's bound looks again. */
+export const HOLD_POLL_MS = 1000
+/** What `poll` answers while held: not a failure. */
+const HELD = '\u0000held'
 
 /** A read's answer: the records as the engine spooled them, the last seq it holds, and its spool's id. */
 interface AuditRead {
@@ -115,6 +119,11 @@ export class AuditPump {
         failure = (error as Error).message
       }
       if (this.stopped) return
+      // Held at the send queue's bound: no failure, a short wait.
+      if (failure === HELD) {
+        await this.sleep(HOLD_POLL_MS)
+        continue
+      }
       if (failure === undefined) {
         if (this.failures > 0) this.options.log('audit pump: reading again')
         this.failures = 0
@@ -144,7 +153,7 @@ export class AuditPump {
     await this.ack()
     if (this.stopped) return undefined
     // The records stay in the engine's spool until the queue has room.
-    if (this.options.hold?.() === true) return ''
+    if (this.options.hold?.() === true) return HELD
     const after = Number(outbox.meta('engineAckedSeq') ?? 0)
     this.polls++
     const answer = await engine.admin(

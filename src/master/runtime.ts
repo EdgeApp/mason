@@ -478,6 +478,7 @@ export class Master {
         registry: this.registry,
         log: (line): void => (this.options.log ?? console.log)(line),
         members: (): MeshMemberView[] => this.mesh.status().members,
+        self: (): string => this.identity.fingerprint,
         now: this.database.now,
       },
     )

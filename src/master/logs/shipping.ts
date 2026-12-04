@@ -774,17 +774,11 @@ export class LogShipping {
   private async startOn(value: StoredShipping): Promise<void> {
     if (value.store !== 'opensearch') {
       this.host.meta.set(SWITCH_META, undefined)
-      // Every node hears the flags at start, so one still trimming from a
-      // shipping period stops; the drain runs on the local store.
-      this.setFlags({ system: false, tailMb: value.tailMb })
       this.host.resume()
       return
     }
     const target = this.tryBuild(value)
-    if (target == null) {
-      this.setFlags({ system: false, tailMb: value.tailMb })
-      return
-    }
+    if (target == null) return
     this.target = target
     const record = this.record()
     const same =
@@ -1112,6 +1106,12 @@ export class LogShipping {
         if (run.record.phase === 'done') break
       } catch (error) {
         if (run.cancelled) break
+        // Until the swap the local store is the one in use: its drain runs
+        // through the backoff, and a retried copy pauses it again.
+        if (this.active == null && run.paused === true) {
+          run.paused = false
+          this.host.resume()
+        }
         run.record.error = connectionMessage(error)
         this.save(run.record)
         this.log(
@@ -1173,7 +1173,7 @@ export class LogShipping {
       return
     }
     if (record.phase === 'clear') {
-      await this.host.clearLocal()
+      await this.host.clearLocal(() => run.cancelled === true)
       if (run.cancelled) return
       record.phase = 'done'
       delete record.error
