@@ -3880,9 +3880,10 @@ hours; a new profile is a new build.
 **Test devices** (`/test-devices`, on the master and the host, for
 `testDevices.read`: everyone signed in) replaces maestro-d 4.0's dashboard.
 Its tabs are a list (`testDevicesTabs` in
-`src/web/pages/testDevices/tabs.ts`) that other code appends to; each names
-the nodes it shows on and the permission it needs, and `?tab=<id>` picks
-one (an unknown or hidden one shows the first).
+`src/web/pages/testDevices/tabs.ts`); each names the nodes it shows on and
+the permission it needs, and `?tab=<id>` picks one (an unknown or hidden
+one shows the first). Moving between tabs keeps the address's `device` and
+`node`.
 
 - **Devices** (master and host): every shared device with its type, its
   node, its current lease (the holder's name, the label, the time left) and
@@ -3896,13 +3897,20 @@ one (an unknown or hidden one shows the first).
   `X-Maestro-Lease` through Media Source Extensions, a `blob:` URL the
   shell's policy allows (`media-src blob:`, the shell only). A worker's
   devices link to its own page ("Open node", through a
-  [device ticket](#device-tickets)).
+  [device ticket](#device-tickets)). With `audit.read` each row also links
+  to its device's Test commands (`?tab=commands&device=<id>`).
 - **Nodes** (master, `testDevices.manage`): the master's own engine and
   every node, each with its shared count, whether it applied its
   configuration (`Applied`, `Waiting for <node>`, or the node's error) and
   WebDriverAgent's status; its editor shows the devices the node found
   beside the ones it shares, and saves with one
   `PUT /api/v2/nodes/:fingerprint/devices`.
+- **Test commands** (master and host, `audit.read`: managers and admins):
+  the device-command records of `GET /api/v2/logs/device-commands`, newest
+  first, filtered by the address's `device` and `node` (every record
+  without them), read again every 5 s while the table is at its top. The
+  host forwards the read to the master. `/test-devices/commands` shows the
+  same table alone, for links made to it.
 
 Settings gains two sections for `testDevices.manage`: **Test devices**
 ([engine settings](#engine-settings)) and **Test secrets**
