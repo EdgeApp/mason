@@ -459,6 +459,33 @@ describe('LogShipping', function () {
     assert.deepEqual(shipping.notices(), [])
   })
 
+  it('a copy into a cluster that cannot create the day’s index (400 validation_exception) never advances, swaps or clears the local store', async () => {
+    seed(300, 10, 0)
+    timers.hold = true
+    fake.itemStatus = (): { status: number; type: string } => ({
+      status: 400,
+      type: 'validation_exception',
+    })
+    await shipping.start()
+    value = connection()
+    await shipping.apply(value, admin)
+    await until(() => timers.held.length === 1, 'the first retry wait')
+    timers.held.shift()!()
+    await until(() => timers.held.length === 1, 'the second retry wait')
+    const status = shipping.status()
+    assert.equal(status.switch?.phase, 'copy')
+    assert.equal(status.switch?.copied, 0)
+    assert.match(
+      status.switch?.error ?? '',
+      /OpenSearch cannot take writes: .*400 validation_exception/,
+    )
+    assert(!host.events.includes('useStore opensearch'))
+    assert(!host.events.includes('clearLocal'))
+    assert.equal(fake.docs('mason-*').length, 0)
+    assert.equal((await local.status()).counts.deviceCommands, 300)
+    fake.itemStatus = undefined
+  })
+
   it('disconnects: the local store and the link source back, shipping off, the OpenSearch store closed, the switch record removed', async () => {
     seed(50, 2, 2)
     value = connection({ tailMb: 8 })
