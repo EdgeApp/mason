@@ -227,7 +227,13 @@ describe('LogShipping', function () {
     const recent = seed()
     const all = (await local.status()).counts
     await shipping.start()
-    assert.deepEqual(host.events, ['resume'])
+    // A local start tells the nodes and the master to ship nothing, then
+    // lets the drain run.
+    assert.deepEqual(host.events, [
+      'configureNodes {"system":false,"tailMb":4}',
+      'onLogConfigure {"system":false,"tailMb":4}',
+      'resume',
+    ])
     host.events.length = 0
     value = connection()
     await shipping.apply(value, admin)
@@ -744,7 +750,9 @@ describe('LogShipping', function () {
     assert.equal((await local.status()).counts.deviceCommands, 0)
     await done.stop()
 
-    // Copy (and install) saved: nothing reaches local before the copy ends.
+    // Copy saved: nothing reaches local before the copy ends. Install saved:
+    // the local store is still the one in use, so its drain runs until the
+    // copy, which takes what it wrote; every row reaches OpenSearch either way.
     for (const phase of ['copy', 'install']) {
       fake.indices.clear()
       local.insert(records(150, 2, 0, clock).commands)
@@ -769,12 +777,13 @@ describe('LogShipping', function () {
       await resumed.start()
       await resumed.idle()
       await until(() => host.total.get().rows === 0, `${phase} drain`)
-      assert(
-        (host.turns as Array<{ store: string }>).every(
-          (t) => t.store === 'opensearch',
-        ),
-        phase,
-      )
+      if (phase === 'copy')
+        assert(
+          (host.turns as Array<{ store: string }>).every(
+            (t) => t.store === 'opensearch',
+          ),
+          phase,
+        )
       assert.equal(docs('device-commands'), present + 3, phase)
       await resumed.stop()
     }
@@ -1080,7 +1089,11 @@ describe('LogShipping', function () {
   it('a stored connection that cannot be built leaves the local store’s drain running, with a notice', async () => {
     value = connection({ url: 'http://127.0.0.1:1' })
     await shipping.start()
-    assert.deepEqual(host.events, ['resume'])
+    assert.deepEqual(host.events, [
+      'resume',
+      'configureNodes {"system":false,"tailMb":4}',
+      'onLogConfigure {"system":false,"tailMb":4}',
+    ])
     assert.equal(host.held(), false)
     assert.equal(host.current().kind, 'local')
     assert(
