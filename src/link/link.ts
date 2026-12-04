@@ -225,6 +225,61 @@ export class Stream extends EventEmitter {
   }
 }
 
+/** How long a bridge's open side may take to write and read its end once the other side has closed cleanly. */
+export const BRIDGE_TAIL_MS = 10_000
+
+/**
+ * Pipes two duplexes both ways until both directions have ended. A side
+ * that ends cleanly hands its last bytes and its end to the other, and the
+ * bridge closes once that one has written them and read its own end (or
+ * after `tailMs`), so the tail (a TLS peer's last frames and its
+ * close_notify) is never cut by a destroy. An error, or a side closing
+ * without ending, closes both at once. `done` is called once, with both
+ * sides destroyed; the answer closes the bridge now.
+ */
+export function bridgeDuplexes(
+  a: Duplex,
+  b: Duplex,
+  done: () => void,
+  tailMs = BRIDGE_TAIL_MS,
+): () => void {
+  let closed = false
+  let tail: NodeJS.Timeout | undefined
+  const close = (): void => {
+    if (closed) return
+    closed = true
+    clearTimeout(tail)
+    a.destroy()
+    b.destroy()
+    done()
+  }
+  let ended = 0
+  for (const [side, other] of [
+    [a, b],
+    [b, a],
+  ] as const) {
+    side.on('error', close)
+    side.once('close', () => {
+      if (!side.readableEnded) {
+        close()
+        return
+      }
+      ended += 1
+      if (ended === 2) {
+        close()
+        return
+      }
+      // Its pipe from the other side is gone: what the other still reads
+      // has nowhere to go, so it is read only to reach its end.
+      other.resume()
+      tail = setTimeout(close, tailMs)
+    })
+  }
+  a.pipe(b)
+  b.pipe(a)
+  return close
+}
+
 /**
  * A link stream as a Node duplex, for code that takes a socket. What the
  * duplex is written goes out paced by the stream's credit; what arrives is

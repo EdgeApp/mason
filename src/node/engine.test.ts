@@ -42,6 +42,7 @@ import { FakeOpenSearch } from '../test/fakeOpenSearch.js'
 import { localOperator } from '../master/roles.js'
 import { parseRoleCommand } from './args.js'
 import { controlSocketPath } from './control.js'
+import { meshRelaySocket } from './mesh.js'
 import {
   ENGINE_ENV,
   EngineSupervisor,
@@ -413,6 +414,8 @@ describe('mason-engine supervision', function () {
         '--name',
         nodeName(),
         '--exit-with-stdin',
+        '--mesh-relay-socket',
+        meshRelaySocket(dir),
       ])
       // It shares only what config.json lists: no --share-local.
       assert(!child.args.includes('--share-local'))
@@ -593,6 +596,39 @@ describe('mason-engine supervision', function () {
   })
 
   describe('the cluster mesh', () => {
+    it('U4.10 passes --mesh-relay-socket with meshRelaySocket(data) on every role: <data>/mesh/relay.sock, the /tmp fallback for a long data directory', () => {
+      for (const role of ['master', 'worker', 'host'])
+        for (const dir of [
+          path.join(root, `relay-${role}`),
+          path.join(root, `relay-${role}-${'x'.repeat(100)}`),
+        ]) {
+          mkdirSync(dir, { recursive: true, mode: 0o700 })
+          const spawn = fakeSpawn()
+          const engine = new EngineSupervisor(
+            dir,
+            {
+              binary: '/opt/mason-engine',
+              spawn,
+              env: {},
+              meshListen: '127.0.0.1:19390',
+            },
+            () => undefined,
+          )
+          engine.start()
+          const args = spawn.children[0]!.args
+          const socket = args[args.indexOf('--mesh-relay-socket') + 1]!
+          assert.equal(socket, meshRelaySocket(dir))
+          if (dir.length < 60)
+            assert.equal(socket, path.join(dir, 'mesh', 'relay.sock'))
+          else
+            assert.match(
+              socket,
+              /\/mason-control-\d+\/[0-9a-f]{24}-relay\.sock$/,
+            )
+          void engine.stop()
+        }
+    })
+
     it('adds --mesh-listen and --mason-version; restartAs stops the engine and starts it at once under the new name, calling onReady at each READY', async () => {
       const spawn = fakeSpawn()
       const clock = new FakeClock()
@@ -613,11 +649,13 @@ describe('mason-engine supervision', function () {
       engine.restartAs('alpha')
       engine.start()
       const first = spawn.children[0]!
-      assert.deepEqual(first.args.slice(-6), [
+      assert.deepEqual(first.args.slice(-8), [
         'alpha',
         '--exit-with-stdin',
         '--mesh-listen',
         '127.0.0.1:19390',
+        '--mesh-relay-socket',
+        meshRelaySocket(path.join(root, 'meshed')),
         '--mason-version',
         '2.1.0',
       ])

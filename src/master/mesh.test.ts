@@ -5,10 +5,11 @@ import { hostname } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
-import { LinkError, type Link } from '../link/link.js'
+import { LinkError, type Link, type MethodTable } from '../link/link.js'
 import { controlRequest } from '../node/control.js'
 import { cutMeshName, MESH_NAME_MAX, nodeName } from '../node/engine.js'
 import { defaultPorts, type RunningNode } from '../node/serve.js'
+import type { Identity } from '../node/identity.js'
 import { newEcKey, spkiBase64, verifyMeshLeaf } from '../node/x509.js'
 import type {
   MeshRenamePreview,
@@ -26,6 +27,7 @@ import {
   MeshRefusal,
   PUSH_DEBOUNCE_MS,
   PRUNE_AFTER_MS,
+  relayed,
   RENEW_CHECK_MINUTES,
 } from './mesh.js'
 import { MeshCa } from './meshCa.js'
@@ -37,8 +39,8 @@ import {
   MASTER_MESH,
   meshMember,
   meshNameTaken,
+  NodeRegistry,
   type NodeRecord,
-  type NodeRegistry,
 } from './nodes.js'
 
 const root = (name: string): string =>
@@ -791,6 +793,177 @@ describe('Cluster mesh pushes', () => {
       ],
     )
     assert(status.members[1]!.certificate != null)
+  })
+
+  it('U4.3 relayed member: via relay on every pair with a relayed end and the placeholder addr in peer lists; direct pairs stay direct; GET /api/v2/mesh shows it via relay with no addr', async () => {
+    const t = await meshOn({ origin: 'https://192.0.2.1:9300', meshPort: 9330 })
+    t.nodes.push(
+      node({
+        fingerprint: 'mldsa65:v',
+        meshName: 'vee',
+        host: 'machine:tm-abcdef2345',
+        port: 19816,
+        meshPort: 19826,
+      }),
+      node({
+        fingerprint: 'mldsa65:v2',
+        meshName: 'vee2',
+        host: 'machine:tm-bcdefg3456',
+        meshPort: 19827,
+      }),
+      node({
+        fingerprint: 'mldsa65:a',
+        meshName: 'alpha',
+        host: '192.0.2.11',
+        meshPort: 9330,
+      }),
+      node({
+        fingerprint: 'mldsa65:mac',
+        meshName: 'mac',
+        host: 'nomac:session-1',
+        meshPort: 9330,
+      }),
+    )
+    const links = new Map<string, FakeLink>()
+    for (const fingerprint of [
+      'mldsa65:v',
+      'mldsa65:v2',
+      'mldsa65:a',
+      'mldsa65:mac',
+    ]) {
+      const link = new FakeLink(() => ({
+        publicKey: spkiBase64(newEcKey().privateKey),
+        port: 9330,
+      }))
+      links.set(fingerprint, link)
+      t.links.set(fingerprint, link as unknown as Link)
+      await t.mesh.linkUp(fingerprint, link as unknown as Link)
+    }
+    const peers = (fingerprint: string): Record<string, [string, string]> =>
+      Object.fromEntries(
+        links
+          .get(fingerprint)!
+          .last()!
+          .peers.map((peer) => [peer.name, [peer.via, peer.addr]]),
+      )
+    // To a direct member: the relayed peers via relay with the placeholder.
+    assert.deepEqual(peers('mldsa65:a'), {
+      main: ['direct', 'https://192.0.2.1:9330'],
+      vee: ['relay', 'https://relay.invalid:19826'],
+      vee2: ['relay', 'https://relay.invalid:19827'],
+      mac: ['direct', ''],
+    })
+    // To a relayed member: every peer via relay, the other relayed one too.
+    assert.deepEqual(peers('mldsa65:v'), {
+      main: ['relay', 'https://192.0.2.1:9330'],
+      vee2: ['relay', 'https://relay.invalid:19827'],
+      alpha: ['relay', 'https://192.0.2.11:9330'],
+      mac: ['relay', ''],
+    })
+    assert.deepEqual(peers('mldsa65:mac'), {
+      main: ['direct', 'https://192.0.2.1:9330'],
+      vee: ['relay', 'https://relay.invalid:19826'],
+      vee2: ['relay', 'https://relay.invalid:19827'],
+      alpha: ['direct', 'https://192.0.2.11:9330'],
+    })
+    // The master's own update follows the same rule.
+    const own = t.mesh.updateFor('main', {
+      certificate: '',
+      serial: '1',
+      notBefore: 0,
+      notAfter: 0,
+    })
+    assert.deepEqual(
+      own.peers.map((peer) => [peer.name, peer.via]),
+      [
+        ['vee', 'relay'],
+        ['vee2', 'relay'],
+        ['alpha', 'direct'],
+        ['mac', 'direct'],
+      ],
+    )
+    const status = t.mesh.status()
+    assert.deepEqual(
+      status.members.map((member) => [member.name, member.via, member.addr]),
+      [
+        ['main', 'direct', 'https://192.0.2.1:9330'],
+        ['vee', 'relay', ''],
+        ['vee2', 'relay', ''],
+        ['alpha', 'direct', 'https://192.0.2.11:9330'],
+        ['mac', 'direct', ''],
+      ],
+    )
+    assert.equal(relayed(t.nodes[0]!), 'tm-abcdef2345')
+    assert.equal(relayed(t.nodes[2]!), undefined)
+  })
+
+  it('U4.4 a relayed node removed: the next push drops it and its certificate is revoked', async () => {
+    const t = await meshOn({ origin: 'https://192.0.2.1:9300', meshPort: 9330 })
+    const registry = new NodeRegistry(
+      t.database.db,
+      { fingerprint: 'mldsa65:mastermaster' } as Identity,
+      { methods: (): MethodTable => ({}), now: (): number => t.clock.now },
+    )
+    const insert = t.database.db.prepare(
+      "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,version,labels,mesh_name,mesh_port) VALUES(?,'','','worker',?,?,?,0,?,'[]',?,?)",
+    )
+    insert.run(
+      'mldsa65:v',
+      'machine:tm-abcdef2345',
+      19816,
+      'v',
+      version,
+      'vee',
+      19826,
+    )
+    insert.run('mldsa65:a', '192.0.2.11', 9310, 'a', version, 'alpha', 9330)
+    const mesh = new ClusterMesh({
+      master: t.database,
+      registry,
+      ca: t.ca,
+      fingerprint: 'mldsa65:mastermaster',
+      graceHours: (): number => 72,
+      origin: (): string => 'https://192.0.2.1:9300',
+      meshPort: 9330,
+      log: (): void => undefined,
+    })
+    const alpha = new FakeLink(() => ({
+      publicKey: spkiBase64(newEcKey().privateKey),
+      port: 9330,
+    }))
+    const vee = new FakeLink(() => ({
+      publicKey: spkiBase64(newEcKey().privateKey),
+      port: 19826,
+    }))
+    const linked = new Map<string, FakeLink>([
+      ['mldsa65:v', vee],
+      ['mldsa65:a', alpha],
+    ])
+    registry.link = (fingerprint): Link | undefined =>
+      linked.get(fingerprint) as unknown as Link | undefined
+    await mesh.linkUp('mldsa65:v', vee as unknown as Link)
+    await mesh.linkUp('mldsa65:a', alpha as unknown as Link)
+    assert.deepEqual(
+      alpha.last()!.peers.map((peer) => [peer.name, peer.via]),
+      [
+        ['main', 'direct'],
+        ['vee', 'relay'],
+      ],
+    )
+    const serial = mesh.latest('mldsa65:v')!.serial
+    registry.remove('mldsa65:v')
+    const shared = mesh.updateFor('alpha', {
+      certificate: '',
+      serial: '1',
+      notBefore: 0,
+      notAfter: 0,
+    })
+    assert.deepEqual(
+      shared.peers.map((peer) => peer.name),
+      ['main'],
+    )
+    assert(shared.revoked.includes(serial))
+    assert.equal(mesh.latest('mldsa65:v'), undefined)
   })
 
   it('a node answering not_allowed is logged once per link and left out of every list until it answers', async () => {
