@@ -1,4 +1,4 @@
-.PHONY: gen gen-check cover-changed build size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
+.PHONY: gen gen-check cover-changed build install-home size clean test test-race test-coverage test-coverage-check test-fuzz bench install check ci fmt imports fumpt staticcheck revive vet errcheck nilaway gosec ineffassign deadcode govulncheck
 
 # Build variables
 # maestro-d is maestro-runner plus the daemon commands. mason-engine is
@@ -14,9 +14,12 @@ BUILD_DATE?=$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 MASON_VERSION?=
 LDFLAGS=-ldflags "-X github.com/devicelab-dev/maestro-runner/pkg/version.Version=${VERSION} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit=${COMMIT} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate=${BUILD_DATE} -X github.com/devicelab-dev/maestro-runner/pkg/mason.Version=${MASON_VERSION}"
 
-# Install directory. maestro-d keeps its own home rather than sharing
-# maestro-runner's, so the two can be installed side by side; the binary
-# resolves <home> as the parent of its bin/ directory.
+# Install directory, read only by install-home, which copies the commands into
+# $(INSTALL_DIR)/bin and the drivers into $(INSTALL_DIR)/drivers. make and
+# make build only compile into this directory and write nothing outside it.
+# maestro-d keeps its own home rather than sharing maestro-runner's, so the two
+# can be installed side by side; the binary resolves <home> as the parent of
+# its bin/ directory.
 INSTALL_DIR?=$(if $(MAESTRO_D_HOME),$(MAESTRO_D_HOME),$(HOME)/.maestro-d)
 
 # Go commands
@@ -42,6 +45,10 @@ gen-check:
 
 build:
 	$(GOBUILD) $(LDFLAGS) -o ./ ./cmd/...
+
+# Copy the built commands and drivers into a maestro-d home. Nothing else
+# reaches this target; name it to install.
+install-home: build
 	@mkdir -p "$(INSTALL_DIR)/bin"
 	@set -e; for cmd in $(COMMANDS); do \
 		cp "$$cmd" "$(INSTALL_DIR)/bin/.$$cmd.new"; \

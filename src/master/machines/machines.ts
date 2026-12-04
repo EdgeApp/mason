@@ -133,6 +133,9 @@ export interface MachineRow {
   destroyed_at: number | null
 }
 
+/** How often the orphan reap lists the providers' accounts. */
+const ORPHAN_LIST_MS = 5 * 60_000
+
 /** The states a machine is alive in. */
 const LIVE: TestMachineState[] = [
   'creating',
@@ -460,6 +463,8 @@ export class TestMachines extends EventEmitter {
   private readonly outputBytes = new Map<string, number>()
   /** Orphans the previous listing found, by `<account> <provider id>`. */
   private previousOrphans = new Set<string>()
+  /** When the orphan reap last listed the accounts. */
+  private orphansListedAt: number | undefined
   private readonly sleepers = new Set<() => void>()
   private snapshots: SnapshotUse | undefined
 
@@ -686,6 +691,12 @@ export class TestMachines extends EventEmitter {
         accept,
       ))
     } else resolved = await this.resolveRequest(request, accept)
+    // Re-checked after the last await, with nothing awaited before the
+    // insert: a create that ran across stop() writes no row.
+    if (this.stopped)
+      throw new Conflict(
+        'The master is stopping; make the machine once it is back',
+      )
     return this.insert(
       actor,
       request,
@@ -901,7 +912,6 @@ export class TestMachines extends EventEmitter {
     }>,
   ): Promise<void> {
     const retryMs = this.options.retryMs ?? 5000
-    const stuckMs = this.options.stuckMs ?? 15 * 60_000
     let attached = false
     if (make != null) {
       // A teardown meanwhile waits until the provider's answer is recorded.
@@ -930,16 +940,10 @@ export class TestMachines extends EventEmitter {
       this.making.delete(id)
     }
     for (;;) {
+      // A machine creating past stuckMs is the reaper's (testMachines
+      // stuck); its destroy ends this loop.
       const row = this.creating(id)
       if (row == null) return
-      if (this.now() - row.created_at >= stuckMs) {
-        await this.destroy(
-          masterActor('reaper stuck'),
-          id,
-          `stuck: ${this.lastFailure.get(id) ?? 'the machine never answered over SSH'}`,
-        )
-        return
-      }
       if (row.reach === 'inbound' && row.address == null) {
         const machine = await provider
           .get(row.provider_id!)
@@ -1362,8 +1366,9 @@ export class TestMachines extends EventEmitter {
   /**
    * The reaper's sources: machines past their TTL, machines stuck
    * creating, teardowns a failure left `destroying`, and orphans: this
-   * master's tagged machines with no live row, in the accounts its rows
-   * name, once two listings a tick apart both show them.
+   * master's tagged machines with no live row, in the accounts a row still
+   * in use or destroyed in the last day names, once two listings both show
+   * them. The accounts are listed at most every 5 minutes.
    */
   reapSources(): Array<ReapSource<never>> {
     const stuckMs = this.options.stuckMs ?? 15 * 60_000
@@ -1428,12 +1433,20 @@ export class TestMachines extends EventEmitter {
     }> = {
       kind: 'testMachines orphan',
       due: async () => {
+        const now = this.now()
+        if (
+          this.orphansListedAt != null &&
+          now - this.orphansListedAt < ORPHAN_LIST_MS
+        )
+          return []
+        // An account no row has used for a day holds no orphan of this
+        // master's worth a listing on every tick.
         const named = (
           this.db
             .prepare(
-              'SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL',
+              "SELECT DISTINCT account FROM test_machines WHERE account IS NOT NULL AND (state<>'destroyed' OR destroyed_at>?)",
             )
-            .all() as Array<{ account: string }>
+            .all(now - 24 * 3_600_000) as Array<{ account: string }>
         ).map((row) => row.account)
         const providers = this.options.providers
           .all()
@@ -1441,6 +1454,7 @@ export class TestMachines extends EventEmitter {
             (provider) =>
               provider.account != null && named.includes(provider.account),
           )
+        if (providers.length > 0) this.orphansListedAt = now
         const tag = `mason-tm-${this.options.masterId}`
         const found = new Map<
           string,
