@@ -325,6 +325,20 @@ describe('The React app on a node', () => {
       const reply = await get(onHost, route, method)
       assert.deepEqual([reply.status, reply.text], [404, 'Not found'], route)
     }
+    // M4: the Logs page on the master only, Test commands on both, each
+    // for audit.read (a manager or an admin), 403 for a developer.
+    role = 'developer'
+    for (const [origin, route] of [
+      [onMaster, '/logs'],
+      [onMaster, '/test-devices/commands'],
+      [onHost, '/test-devices/commands?device=d1%40w1'],
+    ] as const)
+      assert.equal((await get(origin, route)).status, 403, route)
+    role = 'admin'
+    assert.equal((await get(onMaster, '/logs?flow=f1')).status, 200)
+    assert.equal((await get(onHost, '/logs')).status, 404)
+    for (const origin of [onMaster, onHost])
+      assert.equal((await get(origin, '/test-devices/commands')).status, 200)
     // Every page the master serves is in the table once.
     const paths = PAGE_ROUTES.flatMap((route) =>
       Array.isArray(route.path) ? route.path : [route.path],
