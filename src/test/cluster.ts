@@ -169,6 +169,8 @@ export async function cluster(
     coWorker?: boolean
     master?: Partial<NodeOptions>
     masterOptions?: NodeOptions['masterOptions']
+    /** The master node's printer, which its own lines go through; quiet by default. */
+    print?: (line: string) => void
     /**
      * Runs a device engine on the master, every worker and every host, each
      * with its own daemon home `<root>/<name>-daemon` and maestro-d home
@@ -227,7 +229,8 @@ export async function cluster(
       ...options.masterOptions,
     },
   }
-  let master = await startNode(masterOptions, quiet)
+  const masterPrint = options.print ?? quiet
+  let master = await startNode(masterOptions, masterPrint)
   const parameters = clientParameters('0f'.repeat(16), DEFAULT_PASSWORD_COSTS)
   const setup = await createFirstAdmin(
     master.master!.database,
@@ -429,7 +432,7 @@ export async function cluster(
     },
     async restartMaster() {
       await master.close()
-      master = await startNode(masterOptions, quiet)
+      master = await startNode(masterOptions, masterPrint)
       for (const name of workers.keys())
         await until(
           () => master.master!.registry.link(fingerprints.get(name)!),

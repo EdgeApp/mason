@@ -1223,7 +1223,9 @@ export class LogShipping {
         rows = page.records.map(commandRow)
         next = page.next
       } else {
-        const page = await local.sshSessions(query)
+        // Every session the local store keeps: one that started before
+        // `since` and ended after it too (prune's coalesce("end", start)).
+        const page = await local.sshSessions(query, { kept: true })
         rows = page.records.map(sessionRow)
         next = page.next
       }
