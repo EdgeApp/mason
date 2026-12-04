@@ -210,6 +210,31 @@ describe('Master web API: node and session', function () {
     assert.equal(refused.status, 403, refused.text)
   })
 
+  it('U4.11 GET /api/v2/mesh members carry via: relay for a node paired at machine:<id>, with no address', async () => {
+    const admin = master().keys.create(localOperator, { role: 'admin' }).token
+    const db = master().registry.db
+    db.prepare(
+      "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,labels,mesh_name,mesh_port) VALUES('mldsa65:u411','','','worker','machine:tm-abcdef2345',19816,'v',0,'[]','u411',19826)",
+    ).run()
+    try {
+      const shown = await request(c.master, 'GET', '/api/v2/mesh', {
+        authorization: `Bearer ${admin}`,
+      })
+      assert.equal(shown.status, 200, shown.text)
+      const members = (shown.json as MeshStatus).members
+      const relayedMember = members.find((member) => member.name === 'u411')!
+      assert.equal(relayedMember.via, 'relay')
+      assert.equal(relayedMember.addr, '')
+      assert(
+        members
+          .filter((member) => member.name !== 'u411')
+          .every((member) => member.via === 'direct'),
+      )
+    } finally {
+      db.prepare("DELETE FROM nodes WHERE fingerprint='mldsa65:u411'").run()
+    }
+  })
+
   it('GET /api/v2/node answers without a session: role, version, sign-in, state and test endpoints', async () => {
     const plain = await request(c.master, 'GET', '/api/v2/node')
     assert.equal(plain.status, 200, plain.text)

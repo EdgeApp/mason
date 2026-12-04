@@ -20,11 +20,14 @@ export interface MeshMemberView {
   name: string
   role: 'master' | 'worker' | 'host'
   fingerprint: string
-  /** Where its mesh listener is dialed, `https://<host>:<port>`; empty when no member can dial it. */
+  /** Where its mesh listener is dialed, `https://<host>:<port>`; empty when no member can dial it, or it is relayed. */
   addr: string
   /** Its Mason version. */
   version: string
-  /** The transport it is dialed through: `direct`. */
+  /**
+   * The transport it is dialed through: `direct`, or `relay` for a test
+   * machine paired at `machine:<id>`, whose links go through the master.
+   */
   via: string
   /** Its current certificate, when it has one from the current CA. */
   certificate?: MeshCertificateView
@@ -90,9 +93,14 @@ export interface MeshRenamePreview {
 /** One other member, as a node gets it in `mesh.update`. */
 export interface MeshPeer {
   name: string
-  /** `https://<host>:<port>`; empty when no member can dial it. */
+  /**
+   * `https://<host>:<port>`; empty when no member can dial it. A relayed
+   * member's is `https://relay.invalid:<mesh port>`, which the relay
+   * transport ignores.
+   */
   addr: string
   version: string
+  /** `direct`, or `relay` when the receiving node or this peer is relayed: the link goes through the master's `mesh.relay`. */
   via: string
 }
 
