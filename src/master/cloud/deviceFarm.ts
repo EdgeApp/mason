@@ -367,23 +367,42 @@ export class DeviceFarmLedger {
   }
 
   /** Closes an open row at `released` with the minutes given, or its own time as estimated. */
+  /**
+   * Closes a row. Device Farm stops a session at the length it began with,
+   * so a release seen later (a session the engine found orphaned after a
+   * restart) ends there, and its estimated minutes are bounded by it;
+   * metered minutes are Device Farm's own and kept.
+   */
   private close(
     row: SessionRow,
     released: number,
     minutes: EngineEvent['deviceMinutes'],
   ): void {
-    const own = Math.floor(minutesBetween(row.started_at, released) * 10) / 10
+    const length = this.sessionLength(row)
+    const end = Math.min(released, row.started_at + length * 60_000)
+    const own = Math.floor(minutesBetween(row.started_at, end) * 10) / 10
+    const estimated = minutes == null || minutes.estimated === true
+    const bounded = (value: number | undefined): number =>
+      value == null ? own : estimated ? Math.min(value, length) : value
     this.db
       .prepare(
         'UPDATE device_farm_sessions SET released_at=?,metered_minutes=?,total_minutes=?,estimated=? WHERE ref=? AND released_at IS NULL',
       )
       .run(
-        released,
-        minutes?.metered ?? own,
-        minutes?.total ?? own,
-        minutes == null || minutes.estimated === true ? 1 : 0,
+        end,
+        bounded(minutes?.metered),
+        bounded(minutes?.total),
+        estimated ? 1 : 0,
         row.ref,
       )
+  }
+
+  /** A row's own session length, else (from before migration 45) its account's current one. */
+  private sessionLength(row: SessionRow): number {
+    return (
+      row.session_minutes ??
+      deviceFarmLimits(this.options.setting(), row.account).sessionMinutes
+    )
   }
 
   /** One engine event. */
@@ -442,9 +461,7 @@ export class DeviceFarmLedger {
       .prepare('SELECT * FROM device_farm_sessions WHERE released_at IS NULL')
       .all() as unknown as SessionRow[]) {
       const session = listed.get(row.ref)
-      const length =
-        row.session_minutes ??
-        deviceFarmLimits(this.options.setting(), row.account).sessionMinutes
+      const length = this.sessionLength(row)
       if (session != null) {
         if (RUNNING.has(session.status)) continue
         // It ended at some point before this pass, and no later than its

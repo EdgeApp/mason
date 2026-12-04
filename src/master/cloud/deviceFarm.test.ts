@@ -1266,6 +1266,46 @@ describe('Device Farm: the ledger', function () {
     assert.equal(row(f, 'arn:sixty001').metered_minutes, 60)
   })
 
+  it('U5.5 a release seen past a session’s own length (an orphan the engine released after a restart) closes at that length', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 5 } } })
+    const { ledger } = f.master.deviceFarm
+    const started = new Date(f.now() - 16 * MINUTE).toISOString()
+    for (const ref of ['arn:orphan00', 'arn:orphan01', 'arn:orphan02'])
+      ledger.apply(event('device.created', ref, {}, { startedAt: started }))
+    // No minutes, as the engine's orphan release sends: its own 5, not 16.
+    const at = { time: new Date(f.now()).toISOString() }
+    ledger.apply(event('device.released', 'arn:orphan00', at))
+    // Estimated minutes past the length are bounded by it too.
+    ledger.apply(
+      event('device.released', 'arn:orphan01', {
+        ...at,
+        deviceMinutes: { metered: 16, total: 16, estimated: true },
+      }),
+    )
+    // Device Farm's metered minutes are its own: kept.
+    ledger.apply(
+      event('device.released', 'arn:orphan02', {
+        ...at,
+        deviceMinutes: { metered: 4, total: 5 },
+      }),
+    )
+    const closed = (ref: string): unknown[] => {
+      const entry = row(f!, ref)
+      return [
+        entry.released_at - entry.started_at,
+        entry.metered_minutes,
+        entry.total_minutes,
+        entry.estimated,
+      ]
+    }
+    assert.deepEqual(closed('arn:orphan00'), [5 * MINUTE, 5, 5, 1])
+    assert.deepEqual(closed('arn:orphan01'), [5 * MINUTE, 5, 5, 1])
+    assert.deepEqual(closed('arn:orphan02'), [5 * MINUTE, 4, 5, 0])
+    assert.equal(f.master.deviceFarm.month().minutes, 14)
+  })
+
   it('U5.2 a row from before migration 45, with no session length, is priced and closed under its account’s current one', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
