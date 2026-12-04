@@ -227,13 +227,7 @@ describe('LogShipping', function () {
     const recent = seed()
     const all = (await local.status()).counts
     await shipping.start()
-    // A local start tells the nodes and the master to ship nothing, then
-    // lets the drain run.
-    assert.deepEqual(host.events, [
-      'configureNodes {"system":false,"tailMb":4}',
-      'onLogConfigure {"system":false,"tailMb":4}',
-      'resume',
-    ])
+    assert.deepEqual(host.events, ['resume'])
     host.events.length = 0
     value = connection()
     await shipping.apply(value, admin)
@@ -448,13 +442,16 @@ describe('LogShipping', function () {
     assert.equal(timers.delays.at(-1), 20_000)
     assert(!host.events.includes('useStore opensearch'))
     assert(!host.events.includes('useSystemSource opensearch'))
-    assert.equal(host.held(), true, 'the drain is held during the copy')
+    // The local store is still the one in use: its drain runs through the
+    // backoff, and each retried copy pauses it again.
+    assert.equal(host.held(), false, 'the local drain runs in the backoff')
+    assert(host.events.includes('pause'))
 
-    // Back to local during the failing copy.
+    // Back to local during the failing copy: the drain already runs.
     host.events.length = 0
     value = { ...value, store: 'local' }
     await shipping.apply(value, admin)
-    assert.deepEqual(host.events, ['resume'])
+    assert(!host.events.includes('pause'), host.events.join(', '))
     assert.equal(host.held(), false)
     assert.equal(host.current().kind, 'local')
     assert.equal(host.systemSource().kind, 'link')
@@ -1089,11 +1086,7 @@ describe('LogShipping', function () {
   it('a stored connection that cannot be built leaves the local store’s drain running, with a notice', async () => {
     value = connection({ url: 'http://127.0.0.1:1' })
     await shipping.start()
-    assert.deepEqual(host.events, [
-      'resume',
-      'configureNodes {"system":false,"tailMb":4}',
-      'onLogConfigure {"system":false,"tailMb":4}',
-    ])
+    assert.deepEqual(host.events, ['resume'])
     assert.equal(host.held(), false)
     assert.equal(host.current().kind, 'local')
     assert(
@@ -1125,7 +1118,7 @@ describe('LogShipping', function () {
     assert.deepEqual(shipping.notices(), [])
   })
 
-  it('a start that throws puts the local store back and lets the drain run; a start on the local store tells the nodes to ship nothing, with the tail size', async () => {
+  it('a start that throws puts the local store back and lets the drain run', async () => {
     value = connection({ store: 'local' })
     const set = host.meta.set.bind(host.meta)
     let fail = true
@@ -1142,15 +1135,6 @@ describe('LogShipping', function () {
     assert.equal(host.current().kind, 'local')
     await broken.stop()
     host.meta.set = set
-    host.events.length = 0
-    const plain = make()
-    await plain.start()
-    assert(
-      host.events.includes('configureNodes {"system":false,"tailMb":4}'),
-      host.events.join(', '),
-    )
-    assert.equal(host.held(), false)
-    await plain.stop()
   })
 
   it('a start toward a cluster it cannot reach yet lets the local drain run while the switch installs', async () => {

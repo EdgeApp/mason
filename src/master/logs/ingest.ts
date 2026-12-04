@@ -2,6 +2,7 @@ import { LinkError, type Link, type MethodTable } from '../../link/link.js'
 import { systemClock, type EngineClock } from '../../node/engine.js'
 import type { LogOutbox, OutboxEntry } from '../../node/logOutbox.js'
 import { LocalLogStore, retentionCutoff } from './localStore.js'
+import type { QueueBound } from './queueBound.js'
 import {
   LogReadError,
   type LogStore,
@@ -84,6 +85,9 @@ function spoolOf(id: string): string | undefined {
   return colon > 0 ? id.slice(0, colon) : undefined
 }
 
+/** What a writer into the master's outbox asks of the send queue's bound. */
+export type QueueGate = Pick<QueueBound, 'atBound' | 'decide'>
+
 /**
  * `logs.deliver` from a worker or host: the batch goes into the master's
  * own outbox (`INSERT OR IGNORE` by id, in one transaction), and the answer
@@ -102,15 +106,6 @@ function spoolOf(id: string): string | undefined {
  * and keeps it while it is paired. So a node cannot pass its rows off as
  * another's, nor take ids another spool will use.
  */
-/** What a writer into the master's outbox asks of the send queue's bound (P8's QueueBound). */
-export interface QueueGate {
-  atBound(): boolean
-  decide(
-    stream: OutboxRow['stream'],
-    origin: 'node' | 'master',
-  ): 'accept' | 'drop' | 'refuse' | 'hold'
-}
-
 export class LogIngest {
   /** Rows that were not outbox rows, dropped. */
   rejected = 0
@@ -146,6 +141,21 @@ export class LogIngest {
     const rows = (params as { rows?: unknown } | undefined)?.rows
     if (!Array.isArray(rows)) throw new LinkError('logs.deliver needs rows')
     const { outbox } = this.options
+    // At the send queue's bound a batch with records is refused whole before
+    // any row is read: the node keeps it and sends it again (its forwarder
+    // retries a failed request). A batch of system lines is read, then
+    // dropped and acked below.
+    const bound = this.options.bound?.()
+    const atBound = bound?.atBound() === true
+    if (
+      atBound &&
+      rows.some(
+        (row) => (row as { stream?: unknown } | null)?.stream !== 'system',
+      )
+    )
+      throw new LinkError(
+        "The master's log send queue is at its bound; send again later",
+      )
     const owners = new Map<string, string>()
     for (const member of this.options.members?.() ?? [])
       owners.set(member.name, member.fingerprint)
@@ -173,26 +183,19 @@ export class LogIngest {
         data: row.data,
       })
     }
-    // At the send queue's bound (LogShipping's): system lines are dropped,
-    // counted and acked; a batch with records is refused whole, and the node
-    // keeps it and sends it again (its forwarder retries a failed request).
-    const bound = this.options.bound?.()
-    if (bound?.atBound() === true && entries.length > 0) {
-      if (entries.some((entry) => entry.stream !== 'system'))
-        throw new LinkError(
-          "The master's log send queue is at its bound; send again later",
-        )
-      for (const entry of entries) bound.decide(entry.stream, 'node')
-      return { acked }
-    }
-    // Enqueued in its own transaction: the drain it wakes may run at once.
-    outbox.enqueue(entries)
     if (refused > 0) {
       this.refused += refused
       this.options.log?.(
         `logs.deliver: refused ${refused} row${refused === 1 ? '' : 's'} from the ${link.peerRole} ${fingerprint!.slice(0, 16)}: ${reason}`,
       )
     }
+    // At the bound, the batch's system lines are dropped (counted) and acked.
+    if (atBound) {
+      for (const entry of entries) bound!.decide(entry.stream, 'node')
+      return { acked }
+    }
+    // Enqueued in its own transaction: the drain it wakes may run at once.
+    outbox.enqueue(entries)
     return { acked }
   }
 
@@ -413,6 +416,8 @@ export class LogService {
       log: (line: string) => void
       /** The mesh's members, whose names a node's records may not take. */
       members?: () => LogMember[]
+      /** The master's own fingerprint: its co-worker's link gets no logs.configure. */
+      self?: () => string
       now?: () => number
       clock?: EngineClock
       drainTickMs?: number
@@ -541,7 +546,9 @@ export class LogService {
   }
 
   private configure(link: Link): void {
-    if (link.closed) return
+    // The master's co-worker link is the master's own process: its capture
+    // follows onShipping and its tail LogShipping, not logs.configure.
+    if (link.closed || link.peer?.fingerprint === this.options.self?.()) return
     try {
       const configure: LogsConfigure = {
         system: this.shipping,
