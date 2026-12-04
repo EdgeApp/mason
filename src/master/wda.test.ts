@@ -1012,6 +1012,50 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     assert.equal(u.devices.view('mldsa65:w').wda!.state, 'building')
   })
 
+  it('a renewal whose Apple call fails while the node builds leaves the build running, and asks Apple again once it ends', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    const buildId = link.builds()[0]!.buildId
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'building')
+    const sync = u.service.certificates.sync.bind(u.service.certificates)
+    let syncs = 0
+    u.service.certificates.sync = async (): Promise<never> => {
+      throw new Error('App Store Connect is down')
+    }
+    // The six-hourly renewal, per node.
+    await u.wda.check('mldsa65:w', { renew: true })
+    const during = u.devices.view('mldsa65:w').wda!
+    assert.equal(during.state, 'building')
+    assert.equal(during.error, undefined)
+    assert.equal(link.builds().length, 1)
+    assert(
+      u.logs.some((line) =>
+        line.includes(
+          `WebDriverAgent: w: Signing WebDriverAgent with team ${TEAM} failed: App Store Connect is down`,
+        ),
+      ),
+    )
+    // The build's end is still this build's: ready, and the renewal that
+    // failed runs after it.
+    u.service.certificates.sync = async (team): Promise<void> => {
+      syncs++
+      await sync(team)
+    }
+    u.wda.built('mldsa65:w', {
+      buildId,
+      builds: [{ osVersion: '18.6', digest: 'c'.repeat(64) }],
+      at: 1,
+    })
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'ready')
+    await u.wda.check('mldsa65:w')
+    assert.equal(syncs, 1)
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'ready')
+    assert.equal(link.builds().length, 1)
+  })
+
   it('an iPhone shared while a check runs is registered after it, and built for once the running build ends', async () => {
     const u = await unit()
     u.macOS.set('mldsa65:w', true)
