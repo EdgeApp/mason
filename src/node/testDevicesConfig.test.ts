@@ -795,6 +795,8 @@ function fakeTools(
     fail?: string
     hold?: Promise<void>
     platform?: NodeJS.Platform
+    /** The project copy's removal fails with this message. */
+    removeFails?: string
   } = {},
 ): FakeTools {
   const calls: FakeTools['calls'] = []
@@ -820,6 +822,10 @@ function fakeTools(
     tools: {
       platform: options.platform ?? 'darwin',
       userHome,
+      remove: (target): void => {
+        if (options.removeFails != null) throw new Error(options.removeFails)
+        rmSync(target, { recursive: true, force: true })
+      },
       run: async (file, args): Promise<string> => {
         calls.push({ file, args: [...args] })
         if (path.basename(file) !== 'security') return ''
@@ -934,6 +940,9 @@ async function wdaHarness(
         await holder.fake!.tools.run!(file, args, o),
       xcodebuild: async (args, log) =>
         await holder.fake!.tools.xcodebuild!(args, log),
+      remove: (target) => {
+        holder.fake!.tools.remove!(target)
+      },
       get userHome() {
         return holder.userHome
       },
@@ -1181,6 +1190,75 @@ describe("A node's WebDriverAgent build", function () {
     await node.wdaIdle()
     node.stop()
     assert(away.h.lines.some((line) => /the master is away/.test(line)))
+  })
+
+  it('a cleanup that fails after the build is logged, the build’s end still reaches the master, and the node builds again; a build whose end throws is logged, not rejected', async () => {
+    const rejections: unknown[] = []
+    const onRejection = (reason: unknown): void => {
+      rejections.push(reason)
+    }
+    process.on('unhandledRejection', onRejection)
+    try {
+      const held = await wdaHarness('wdaheld', {
+        removeFails: 'EBUSY: resource busy or locked',
+      })
+      await held.h.node.wdaBuild(wdaRequest('b5'))
+      await held.h.node.wdaIdle()
+      assert.equal(held.events.length, 1)
+      assert.equal(held.events[0]!.buildId, 'b5')
+      assert.equal(held.events[0]!.error, undefined)
+      assert.equal(held.events[0]!.builds!.length, 2)
+      assert(
+        held.h.lines.some((line) =>
+          /^WebDriverAgent: removed the build keychain; not removed: the project copy .*wda-[^:]*: EBUSY: resource busy or locked$/.test(
+            line,
+          ),
+        ),
+        held.h.lines.join('\n'),
+      )
+      assert.deepEqual(held.fake.list(), [LOGIN])
+      // The node runs on: the next build starts.
+      assert.deepEqual(await held.h.node.wdaBuild(wdaRequest('b6')), {
+        buildId: 'b6',
+        started: true,
+      })
+      await held.h.node.wdaIdle()
+      assert.equal(held.events.length, 2)
+      // The master's `built` throws: the build's end is logged.
+      const broken = await wdaHarness('wdabroken')
+      const node = new TestDevicesNode({
+        dir: broken.h.dir,
+        engine: (): EngineSupervisor => broken.h.engine,
+        report: (): boolean => true,
+        built: (): boolean => {
+          throw new Error('the link broke')
+        },
+        log: (line): void => {
+          broken.h.lines.push(line)
+        },
+        wda: broken.fake.tools,
+      })
+      assert.equal((await node.wdaBuild(wdaRequest('b7'))).started, true)
+      await node.wdaIdle()
+      assert.equal(
+        (await node.wdaBuild(wdaRequest('b8'))).started,
+        true,
+        'the node builds again',
+      )
+      await node.wdaIdle()
+      node.stop()
+      assert(
+        broken.h.lines.some(
+          (line) =>
+            line ===
+            'WebDriverAgent: the build b7 ended with an error: the link broke',
+        ),
+      )
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      assert.deepEqual(rejections, [])
+    } finally {
+      process.off('unhandledRejection', onRejection)
+    }
   })
 
   it('answers started: false while a build runs, on a node that is not a Mac, with no engine or no shared iPhone', async () => {
