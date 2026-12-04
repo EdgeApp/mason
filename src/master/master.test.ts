@@ -767,7 +767,11 @@ describe('Master database, setup and import', function () {
     db.exec(
       "INSERT INTO accounts(id,name,email,role,created_at) VALUES(7,'Dev','dev@example.test','developer',0)",
     )
-    const dev = { role: 'developer' as const, accountId: 7, label: 'account:7' }
+    const dev = {
+      role: 'developer' as const,
+      accountId: 7,
+      label: 'account:7',
+    }
     // A first change, so the next ones read as changes, not a snapshot.
     database.change('account', 7)
     const start = changes.revision()
@@ -1428,6 +1432,7 @@ describe('Master database, setup and import', function () {
         'total_minutes',
         'estimated',
         'price_per_minute',
+        'session_minutes',
       ],
     )
     db.prepare(
@@ -1524,6 +1529,93 @@ describe('Master database, setup and import', function () {
       1,
     )
     db.close()
+  })
+
+  it('U5.3 migration 45 adds device_farm_sessions.session_minutes to a schema 44 database, keeps its rows, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-45.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 44: the table as 43 made it, with a row.
+    made.db.exec(`
+      DROP TABLE device_farm_sessions;
+      CREATE TABLE device_farm_sessions (
+        ref TEXT PRIMARY KEY, account TEXT NOT NULL, device TEXT NOT NULL,
+        model TEXT NOT NULL, platform TEXT NOT NULL, holder TEXT,
+        started_at INTEGER NOT NULL, released_at INTEGER,
+        metered_minutes REAL, total_minutes REAL,
+        estimated INTEGER NOT NULL DEFAULT 0, price_per_minute REAL NOT NULL
+      ) STRICT;
+      INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute)
+        VALUES('arn:old','df','df-1','Pixel','ANDROID',1,0.17);
+      UPDATE meta SET value='44' WHERE key='master_schema';`)
+    // A backup taken at 44: the snapshot a backup seals is a VACUUM INTO
+    // copy, and a restore puts it back as master.sqlite.
+    const snapshot = path.join(root, 'migration-45-backup.sqlite')
+    made.db.prepare('VACUUM INTO ?').run(snapshot)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert.equal(MASTER_SCHEMA, 45)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      '45',
+    )
+    assert.deepEqual(
+      {
+        ...(db
+          .prepare(
+            "SELECT ref,price_per_minute,session_minutes FROM device_farm_sessions WHERE ref='arn:old'",
+          )
+          .get() as Json),
+      },
+      { ref: 'arn:old', price_per_minute: 0.17, session_minutes: null },
+    )
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute,session_minutes) VALUES('arn:new','df','df-2','Pixel','ANDROID',2,0.17,60)",
+    ).run()
+    // STRICT: a length that is not a number is refused.
+    assert.throws(
+      () =>
+        db
+          .prepare(
+            "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute,session_minutes) VALUES('arn:bad','df','df-3','Pixel','ANDROID',3,0.17,'x')",
+          )
+          .run(),
+      /cannot store TEXT value in REAL column/,
+    )
+    // Replayed (a database rewound to 44): the column and rows stay.
+    db.exec("UPDATE meta SET value='44' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(
+      (
+        db
+          .prepare(
+            'SELECT ref,session_minutes FROM device_farm_sessions ORDER BY ref',
+          )
+          .all() as Json[]
+      ).map((entry) => [entry.ref, entry.session_minutes]),
+      [
+        ['arn:new', 60],
+        ['arn:old', null],
+      ],
+    )
+    db.close()
+    // The restored backup migrates when the master opens it.
+    const restored = new MasterDatabase(new DatabaseSync(snapshot))
+    assert.deepEqual(
+      {
+        ...(restored.db
+          .prepare(
+            "SELECT m.value AS schema,d.ref,d.session_minutes FROM meta m, device_farm_sessions d WHERE m.key='master_schema'",
+          )
+          .get() as Json),
+      },
+      { schema: '45', ref: 'arn:old', session_minutes: null },
+    )
+    restored.db.close()
   })
 
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {

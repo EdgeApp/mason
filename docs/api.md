@@ -2001,10 +2001,14 @@ export const view: DeviceFarmView = {
 four characters, after `…`), or `{ "error" }` when it could not be read.
 Each account's `month` and the total `month` count this calendar month's
 sessions in UTC: closed ones at their billed minutes, running ones for
-their minutes so far, up to the account's session length (Device Farm
-stops a session there, so a row whose release was missed stops growing).
-The hourly reconcile closes such a row at its session length even while
-Device Farm is off.
+their minutes so far, up to the session length the account had when the
+session started (Device Farm stops a session there, so a row whose
+release was missed stops growing; raising `sessionMinutes` later does not
+move it). The hourly reconcile closes such a row at that length even while
+Device Farm is off, and a release that arrives later (a session the
+engine found orphaned after a restart) closes it there too, its estimated
+minutes bounded by the length. A session recorded before Mason stored each session's
+length uses its account's current one.
 
 **The account's cap.** An account with a `monthlyBudget` stops launching
 once its Device Farm spend this month reaches it: a new cloud lease is 409
