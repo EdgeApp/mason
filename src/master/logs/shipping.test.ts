@@ -179,7 +179,8 @@ describe('LogShipping', function () {
     const since = clock - 30 * DAY
     return (
       made.commands.filter((r) => Date.parse(r.at) >= since).length +
-      made.sessions.filter((s) => Date.parse(s.start) >= since).length
+      // A session is kept, and copied, by its end, else its start.
+      made.sessions.filter((s) => Date.parse(s.end ?? s.start) >= since).length
     )
   }
 
@@ -303,6 +304,43 @@ describe('LogShipping', function () {
     await until(() => host.total.get().rows === 0, 'the drain')
     assert(fake.docs('mason-device-commands-*').some((d) => d.id === 'new-1'))
     assert.equal(shipping.status().lastWrite?.ok, true)
+  })
+
+  it('U2.6 the copy writes a session that started 31 days before the switch and ended 2 days before it, and leaves one that ended before the 30 days', async () => {
+    const session = (
+      id: string,
+      startDays: number,
+      endDays: number,
+    ): SshSessionRecord => ({
+      id,
+      node: 'm',
+      principal: 'key:3',
+      machine: 'tm-abcdef2345',
+      transport: 'websocket',
+      start: new Date(clock - startDays * DAY).toISOString(),
+      end: new Date(clock - endDays * DAY).toISOString(),
+      bytesIn: 1,
+      bytesOut: 2,
+      forwards: [],
+    })
+    local.insert(
+      [],
+      [session('long', 31, 2), session('fresh', 1, 1), session('gone', 32, 31)],
+    )
+    await shipping.start()
+    value = connection()
+    await shipping.apply(value, admin)
+    await shipping.idle()
+    assert.equal(shipping.status().switch?.phase, 'done')
+    // The copy reads and writes both sessions the local store keeps (the
+    // base read 'fresh' only, by its start)…
+    assert.equal(statuses.at(-1)!.copied, 2)
+    // …and OpenSearch's store indexes a session by its start's day, so it
+    // keeps only the one whose daily index is within its retention.
+    assert.deepEqual(
+      fake.docs('mason-ssh-*').map((doc) => doc.id),
+      ['fresh'],
+    )
   })
 
   it('resumes a copy from its saved cursor after a restart, with no duplicate', async () => {
