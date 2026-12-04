@@ -67,5 +67,6 @@ export class LogReadError extends Error {
     message: string,
   ) {
     super(message)
+    this.name = 'LogReadError'
   }
 }
