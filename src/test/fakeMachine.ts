@@ -239,7 +239,13 @@ export class FakeMachine {
       detached: true,
     })
     child.stdout.pipe(stream, { end: false })
-    child.stderr.pipe(stream.stderr, { end: false })
+    // The channel ends only once stderr has been written, as sshd does: ssh2
+    // drops stderr still queued when the channel ends.
+    child.stderr.pipe(stream.stderr)
+    stream.stderr.on('error', () => undefined)
+    const stderrWritten = new Promise<void>((resolve) =>
+      stream.stderr.once('finish', resolve),
+    )
     stream.pipe(child.stdin)
     child.stdin.on('error', () => undefined)
     stream.on('close', () => {
@@ -253,7 +259,7 @@ export class FakeMachine {
     child.on('close', (code, signal) => {
       if (code != null) stream.exit(code)
       else stream.exit(signal?.replace(/^SIG/, '') ?? 'KILL', false, '')
-      stream.end()
+      void stderrWritten.then(() => stream.end())
     })
     return child
   }

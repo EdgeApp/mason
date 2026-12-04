@@ -12,6 +12,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
 import { after, afterEach, before, beforeEach, describe, it } from 'mocha'
+import ssh2 from 'ssh2'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
 import {
   clientParameters,
@@ -44,7 +45,7 @@ import {
 import { clusterArea, hostArea } from './hostSettings.js'
 import { localOperator } from './roles.js'
 import { migrateMaster, MASTER_SCHEMA } from './schema.js'
-import type { Master } from './runtime.js'
+import { nomacKey, type Master } from './runtime.js'
 import { clearSetting, keepSecret, Settings } from './settings.js'
 
 let root: string
@@ -3880,5 +3881,80 @@ describe('Snapshots of test machines across a master stop and start', function (
       await c.close()
       for (const machine of provider.machines.values()) await machine.close()
     }
+  })
+})
+
+describe('The master’s NoMac SSH key', function () {
+  const keyRow = (database: MasterDatabase): string =>
+    (
+      database.db
+        .prepare("SELECT value FROM meta WHERE key='nomac_ssh_key'")
+        .get() as { value: string }
+    ).value
+  const parses = (key: { privateKey: string; publicKey: string }): boolean =>
+    !(ssh2.utils.parseKey(key.privateKey) instanceof Error) &&
+    !(ssh2.utils.parseKey(key.publicKey) instanceof Error)
+  const unparsable = {
+    private:
+      '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n',
+    public: 'ssh-ed25519 AAAA mason-master',
+  }
+  const real = ssh2.utils.generateKeyPairSync
+  afterEach(() => {
+    ssh2.utils.generateKeyPairSync = real
+  })
+
+  it('U1.2 never stores an unparsable key, keeps a parsable one, and replaces a stored unparsable one', () => {
+    const top = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'nomac-key-'),
+    )
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(top, 'master.sqlite')),
+    )
+    const logs: string[] = []
+    let calls = 0
+    ssh2.utils.generateKeyPairSync = ((
+      ...args: Parameters<typeof real>
+    ): ReturnType<typeof real> => {
+      calls++
+      return calls === 1
+        ? (unparsable as ReturnType<typeof real>)
+        : real(...args)
+    }) as typeof real
+    const made = nomacKey(database, (line) => logs.push(line))
+    assert.equal(calls, 2)
+    assert.ok(parses(made))
+    assert.deepEqual(JSON.parse(keyRow(database)), made)
+    assert.equal(logs.length, 0)
+
+    // A stored parsable key is read back unchanged, with no keygen call.
+    assert.deepEqual(
+      nomacKey(database, (line) => logs.push(line)),
+      made,
+    )
+    assert.equal(calls, 2)
+
+    // A stored unparsable key, as a master before PI could have kept, is
+    // replaced in the row by a fresh parsable one, once.
+    const old = {
+      privateKey: unparsable.private,
+      publicKey: unparsable.public,
+    }
+    database.db
+      .prepare("UPDATE meta SET value=? WHERE key='nomac_ssh_key'")
+      .run(JSON.stringify(old))
+    const replaced = nomacKey(database, (line) => logs.push(line))
+    assert.ok(parses(replaced))
+    assert.notDeepEqual(replaced, old)
+    assert.notEqual(replaced.publicKey, made.publicKey)
+    assert.deepEqual(JSON.parse(keyRow(database)), replaced)
+    assert.ok(parses(JSON.parse(keyRow(database))))
+    assert.deepEqual(logs, ['NoMac SSH key unreadable; replaced'])
+    assert.deepEqual(
+      nomacKey(database, (line) => logs.push(line)),
+      replaced,
+    )
+    assert.equal(logs.length, 1)
+    database.db.close()
   })
 })

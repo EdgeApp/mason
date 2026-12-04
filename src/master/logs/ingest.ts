@@ -361,7 +361,13 @@ export class LogDrain {
       const store = this.options.store()
       try {
         if (store instanceof LocalLogStore && store.db === outbox.db)
-          store.writeWith(rows, () => outbox.remove(seqs))
+          try {
+            store.writeWith(rows, () => outbox.remove(seqs))
+          } catch (error) {
+            // The store's transaction rolled the removal back with it.
+            outbox.remeasure()
+            throw error
+          }
         else {
           await store.write(rows)
           if (this.stopped) return

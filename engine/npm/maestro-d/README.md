@@ -47,7 +47,7 @@ If you install with `--no-optional`, or run on another platform, put
 
 The platform package carries the device drivers and is the binary's home
 (caches land inside it, as with maestro-runner's own npm package). To reuse
-a `make build` install instead, set `MAESTRO_RUNNER_HOME=$HOME/.maestro-d`
+a `make install-home` install instead, set `MAESTRO_RUNNER_HOME=$HOME/.maestro-d`
 — or point `MAESTRO_D_BIN` at `~/.maestro-d/bin/maestro-d`.
 
 Device prerequisites are maestro-runner's: `adb` for Android, Xcode for iOS

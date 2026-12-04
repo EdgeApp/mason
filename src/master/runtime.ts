@@ -90,7 +90,7 @@ import { AddressPairs } from './addresses/pairs.js'
 import { addressPairsArea } from './addresses/settings.js'
 import { withAddressPairs } from './addresses/capabilities.js'
 import { CloudSpend } from './machines/spend.js'
-import { OnwardConnections } from './relay/onward.js'
+import { OnwardConnections, sshKeyPair } from './relay/onward.js'
 import { auditRecords, type RelayRecords } from './relay/records.js'
 import { SshRelay } from './relay/relay.js'
 import { acceptForwardedSsh } from './relay/websocket.js'
@@ -291,24 +291,40 @@ export interface MasterOptions {
 
 /**
  * The master's SSH key for NoMac Macs, made once and kept in its database,
- * so a restored master reaches the same Macs' gateway as before.
+ * so a restored master reaches the same Macs' gateway as before. Only a key
+ * ssh2 can parse is kept: one it cannot (a master before PI kept the odd
+ * one) could never sign, so it is replaced, and the next session's create
+ * carries the new public half.
  */
-function nomacKey(database: MasterDatabase): {
+export function nomacKey(
+  database: MasterDatabase,
+  log: (line: string) => void,
+): {
   privateKey: string
   publicKey: string
 } {
   const row = database.db
     .prepare("SELECT value FROM meta WHERE key='nomac_ssh_key'")
     .get() as { value: string } | undefined
-  if (row != null)
-    return JSON.parse(row.value) as { privateKey: string; publicKey: string }
-  const pair = sshUtils.generateKeyPairSync('ed25519', {
-    comment: 'mason-master',
-  })
+  if (row != null) {
+    const kept = JSON.parse(row.value) as {
+      privateKey: string
+      publicKey: string
+    }
+    if (
+      !(sshUtils.parseKey(kept.privateKey) instanceof Error) &&
+      !(sshUtils.parseKey(kept.publicKey) instanceof Error)
+    )
+      return kept
+  }
+  const pair = sshKeyPair('mason-master')
   const key = { privateKey: pair.private, publicKey: pair.public }
   database.db
-    .prepare("INSERT INTO meta(key,value) VALUES('nomac_ssh_key',?)")
+    .prepare(
+      "INSERT INTO meta(key,value) VALUES('nomac_ssh_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    )
     .run(JSON.stringify(key))
+  if (row != null) log('NoMac SSH key unreadable; replaced')
   return key
 }
 
@@ -1168,7 +1184,9 @@ export class Master {
       nomac: {
         ...options.cloud?.nomac,
         sshKey: (): { privateKey: string; publicKey: string } =>
-          nomacKey(this.database),
+          nomacKey(this.database, (line) =>
+            (this.options.log ?? console.log)(line),
+          ),
       },
     })
     this.cloudSpend.register(this.pools.spendSource())

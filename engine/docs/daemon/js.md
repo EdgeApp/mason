@@ -280,14 +280,14 @@ nothing until Mason's release takes the engine over.
 
 The library spawns the daemon from, in order, `$MAESTRO_D_BIN`, the
 platform package's `bin/maestro-d`, then `maestro-d` on `PATH`.
-After `make build` in a checkout:
+After `make install-home` in a checkout:
 
 ```sh
 export MAESTRO_D_BIN=$HOME/.maestro-d/bin/maestro-d
 ```
 
 or, to keep the npm binary but reuse the drivers and caches of a `make
-build` install, `export MAESTRO_RUNNER_HOME=$HOME/.maestro-d`.
+install-home` install, `export MAESTRO_RUNNER_HOME=$HOME/.maestro-d`.
 
 ## Development
 

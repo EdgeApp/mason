@@ -2,6 +2,25 @@
 
 How the code is organized and how to extend it.
 
+## Building and installing
+
+`make` and `make build` compile `maestro-d`, `maestro-d-hub`, `mason-engine` and
+`mason` into this directory (`engine/`) and write nothing outside it.
+
+`make install-home` builds, then copies the four binaries into
+`<home>/bin` and `drivers/` into `<home>/`, where `<home>` is `INSTALL_DIR`
+if set, else `$MAESTRO_D_HOME`, else `~/.maestro-d`. It is the only target
+that installs, and no other target reaches it, so name it to install:
+
+```sh
+make install-home INSTALL_DIR=$PWD/.home   # a scratch home for this checkout
+make install-home                          # ~/.maestro-d, the shared install
+```
+
+From the repository root, `make engine-build` stages the same binaries and
+drivers in `dist/engine` instead, and `make engine-make-test` checks (with
+dry runs) that `make` and `make build` here never write outside the checkout.
+
 ## Architecture
 
 ```
