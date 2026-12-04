@@ -34,7 +34,7 @@ import type {
   PlatformOffer,
 } from './providers.js'
 import { Reaper } from './reaper.js'
-import { CloudSpend, type SpendRow } from './spend.js'
+import { BudgetRefusal, CloudSpend, type SpendRow } from './spend.js'
 import type { TestMachinesSetting } from './settings.js'
 
 const HOUR = 3_600_000
@@ -915,21 +915,52 @@ describe('Snapshots of test machines', function () {
     )
     await rejects(
       r.snapshots.take(r.lease.actor, id, {}),
-      Conflict,
+      BudgetRefusal,
       'The monthly cloud budget of $200 is spent',
     )
     const fresh = await machine(r)
     const before = r.snapshots.list().length
     await rejects(
       r.snapshots.take(r.lease.actor, fresh, { mode: 'stop' }),
-      Conflict,
+      BudgetRefusal,
       'The monthly cloud budget of $200 is spent',
     )
     assert.equal(r.snapshots.list().length, before)
     assert.equal(machineState(r, fresh), 'ready')
   })
 
-  it('writes one row for two requests released together after the budget check', async () => {
+  it('U3.7 refuses a snapshot at a spent budget with 409 and the sentence, and with 503 while the spend cannot be read', async () => {
+    const r = rig()
+    const id = await machine(r)
+    r.budget.dollars = 0
+    await assert.rejects(r.snapshots.take(r.lease.actor, id, {}), (error) => {
+      assert(error instanceof BudgetRefusal)
+      assert.equal(error.status, 409)
+      assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+      return true
+    })
+    r.budget.dollars = 200
+    r.spend.register({
+      kind: 'broken',
+      spends: (): boolean => true,
+      rows: async (): Promise<SpendRow[]> =>
+        await Promise.reject(new Error('the meter is down')),
+    })
+    await assert.rejects(r.snapshots.take(r.lease.actor, id, {}), (error) => {
+      assert(error instanceof BudgetRefusal)
+      assert.equal(error.status, 503)
+      assert.equal(
+        error.message,
+        'The monthly cloud budget cannot be checked: The cloud spend of broken (the meter is down) could not be read',
+      )
+      return true
+    })
+    assert.equal(r.snapshots.list({ machine: id }).length, 0)
+    // A $0 check reserves nothing.
+    assert(!(await r.spend.month()).some((row) => row.kind === 'pending'))
+  })
+
+  it('writes one row for two requests that both pass the budget check', async () => {
     const r = rig()
     const id = await machine(r)
     const second = await machine(r)
@@ -958,7 +989,8 @@ describe('Snapshots of test machines', function () {
       settle(r.snapshots.take(r.lease.actor, id, {})),
       settle(r.snapshots.take(r.lease.actor, id, {})),
     ]
-    await r.relay.until(() => waiting === 2, 'both at the budget')
+    // The budget checks run one at a time: the first holds the second.
+    await r.relay.until(() => waiting === 1, 'the first at the budget')
     release()
     const answers = await Promise.all(both)
     assert.equal(answers.filter((answer) => answer.made).length, 1)
@@ -976,7 +1008,7 @@ describe('Snapshots of test machines', function () {
       settle(r.snapshots.take(r.lease.actor, second, { name: 'same' })),
       settle(r.snapshots.take(r.manage.actor, third, { name: 'same' })),
     ]
-    await r.relay.until(() => waiting === 2, 'both at the budget again')
+    await r.relay.until(() => waiting === 1, 'the first at the budget again')
     release()
     const results = await Promise.all(named)
     assert.equal(results.filter((answer) => answer.made).length, 1)
@@ -2694,7 +2726,7 @@ describe('Making a test machine from a snapshot', function () {
     budget.dollars = 0
     await rejects(
       create(s),
-      Conflict,
+      BudgetRefusal,
       'The monthly cloud budget of $0 is spent',
     )
     budget.dollars = 200
@@ -3375,7 +3407,7 @@ describe('Snapshot expiry, the reaper and spend', function () {
     assert((await r.spend.total()) >= 2.9)
     await rejects(
       r.snapshots.take(r.lease.actor, a, {}),
-      Conflict,
+      BudgetRefusal,
       'The monthly cloud budget of $2.9 is spent',
     )
     r.budget.dollars = 3

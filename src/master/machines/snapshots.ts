@@ -408,9 +408,12 @@ export class TestSnapshots implements SnapshotUse {
     const machine = this.options.machines.access(actor, id)
     const request = snapshotRequest(input)
     this.providerFor(machine)
-    const budget = this.options.budget()
-    if ((await this.options.spend.total()) >= budget)
-      throw new Conflict(`The monthly cloud budget of $${budget} is spent`)
+    // A spent budget is 409, one that cannot be read 503; $0 reserves nothing.
+    await this.options.spend.checkBudget(
+      this.options.budget(),
+      'testSnapshots',
+      0,
+    )
     const row = this.options.database.transaction((): SnapshotRow => {
       const current = this.options.machines.row(id)!
       const busy = this.busy(id)
