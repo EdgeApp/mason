@@ -1,5 +1,15 @@
 // The audit log's records, as every hop carries them: the engine's spool,
 // a node's outbox, the link, the master's store and `/api/v2/logs`.
+import {
+  asArray,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asUnknown,
+  asValue,
+  type Cleaner,
+} from 'cleaners'
 
 /** `/api/v2/logs/*`, on the master; a host forwards it. */
 export const LOGS_PATH = '/api/v2/logs'
@@ -93,4 +103,95 @@ export interface LogStoreStatus {
   /** The oldest stored record's time, ISO 8601. */
   oldest?: string
   counts: { deviceCommands: number; sshSessions: number }
+}
+
+/** `GET /api/v2/logs/status`'s answer: the store's status, the master's outbox and the system-log source. */
+export interface LogsStatusView extends LogStoreStatus {
+  outbox: { master: number }
+  systemSource: 'link' | 'opensearch'
+}
+
+const asKind = asValue('command', 'step', 'flow', 'install', 'lease')
+const asResult = asValue('ok', 'failed', 'unsure', 'refused')
+
+/** A device-command record as the web app reads it. */
+export const asDeviceCommandRecord: Cleaner<DeviceCommandRecord> = asObject({
+  id: asString,
+  at: asString,
+  node: asString,
+  entryNode: asOptional(asString),
+  deviceId: asString,
+  deviceModel: asString,
+  platform: asString,
+  leaseId: asOptional(asString),
+  principal: asString,
+  clientLabel: asOptional(asString),
+  clientAddress: asOptional(asString),
+  kind: asKind,
+  name: asString,
+  argsRedacted: asObject(asUnknown),
+  result: asResult,
+  error: asOptional(asString),
+  durationMs: asNumber,
+  flowId: asOptional(asString),
+  costUsd: asOptional(asNumber),
+  spoolDropped: asOptional(asNumber),
+}) as Cleaner<DeviceCommandRecord>
+
+/** An SSH session record as the web app reads it. */
+export const asSshSessionRecord: Cleaner<SshSessionRecord> = asObject({
+  id: asString,
+  node: asString,
+  principal: asString,
+  machine: asString,
+  transport: asValue('websocket', 'host', 'stage', 'local'),
+  address: asOptional(asString),
+  start: asString,
+  end: asOptional(asString),
+  endReason: asOptional(asString),
+  bytesIn: asNumber,
+  bytesOut: asNumber,
+  forwards: asArray(
+    asObject({ host: asString, port: asNumber, bytes: asNumber }),
+  ),
+}) as Cleaner<SshSessionRecord>
+
+/** A system-log line as the web app reads it. */
+export const asSystemLogLine: Cleaner<SystemLogLine> = asObject({
+  id: asString,
+  at: asString,
+  node: asString,
+  role: asValue('master', 'worker', 'host'),
+  source: asValue('masond', 'engine'),
+  level: asOptional(asValue('debug', 'info', 'warn', 'error')),
+  text: asString,
+}) as Cleaner<SystemLogLine>
+
+/** A page of records through a record cleaner. */
+export const asLogPage = <T>(record: Cleaner<T>): Cleaner<LogPage<T>> =>
+  asObject({
+    records: asArray(record),
+    next: asOptional(asString),
+  }) as Cleaner<LogPage<T>>
+
+/** `GET /api/v2/logs/status`'s answer. */
+export const asLogsStatusView: Cleaner<LogsStatusView> = asObject({
+  store: asValue('local', 'opensearch'),
+  retentionDays: asNumber,
+  oldest: asOptional(asString),
+  counts: asObject({ deviceCommands: asNumber, sshSessions: asNumber }),
+  outbox: asObject({ master: asNumber }),
+  systemSource: asValue('link', 'opensearch'),
+}) as Cleaner<LogsStatusView>
+
+/** A `/api/v2/logs/*` route with its query, the empty fields left out. */
+export function logsPath(
+  route: 'device-commands' | 'ssh-sessions' | 'system' | 'status',
+  query: Record<string, string | undefined> = {},
+): string {
+  const params = new URLSearchParams()
+  for (const [name, value] of Object.entries(query))
+    if (value != null && value !== '') params.set(name, value)
+  const search = params.toString()
+  return `${LOGS_PATH}/${route}${search === '' ? '' : `?${search}`}`
 }
