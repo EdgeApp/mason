@@ -1114,6 +1114,78 @@ describe('Device Farm: the ledger', function () {
     )
   })
 
+  it('U1.11 a metered release after reconcile closed the row as estimated replaces its minutes; an estimated one does not', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    await change(f, { account: 'df', limits: { df: { sessionMinutes: 30 } } })
+    const { ledger } = f.master.deviceFarm
+    const ago = (minutes: number): string =>
+      new Date(f!.now() - minutes * MINUTE).toISOString()
+    for (const ref of ['arn:metered0', 'arn:estimate'])
+      ledger.apply(event('device.created', ref, {}, { startedAt: ago(45) }))
+    assert.equal(ledger.reconcile([]), 2)
+    for (const ref of ['arn:metered0', 'arn:estimate'])
+      assert.deepEqual(pick(row(f, ref), ['metered_minutes', 'estimated']), {
+        metered_minutes: 30,
+        estimated: 1,
+      })
+    const closedAt = row(f, 'arn:metered0').released_at
+    ledger.apply(
+      event('device.released', 'arn:metered0', {
+        deviceMinutes: { metered: 12, total: 13 },
+      }),
+    )
+    assert.deepEqual(
+      pick(row(f, 'arn:metered0'), [
+        'metered_minutes',
+        'total_minutes',
+        'estimated',
+        'released_at',
+      ]),
+      {
+        metered_minutes: 12,
+        total_minutes: 13,
+        estimated: 0,
+        released_at: closedAt,
+      },
+    )
+    // Metered once: a later release changes nothing.
+    ledger.apply(
+      event('device.released', 'arn:metered0', {
+        deviceMinutes: { metered: 20, total: 20 },
+      }),
+    )
+    assert.equal(row(f, 'arn:metered0').metered_minutes, 12)
+    // An estimated release does not replace reconcile's estimate.
+    ledger.apply(
+      event('device.released', 'arn:estimate', {
+        deviceMinutes: { metered: 7, total: 7, estimated: true },
+      }),
+    )
+    ledger.apply(event('device.released', 'arn:estimate'))
+    assert.deepEqual(
+      pick(row(f, 'arn:estimate'), ['metered_minutes', 'estimated']),
+      { metered_minutes: 30, estimated: 1 },
+    )
+  })
+
+  it('U1.12 a spend row whose session has no holder is owned by deviceFarm', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    await change(f, { account: 'df' })
+    const { ledger } = f.master.deviceFarm
+    ledger.apply(event('device.created', 'arn:nobody00', {}, {}))
+    ledger.apply(
+      event('device.created', 'arn:somebody', {}, { holder: 'key:k1' }),
+    )
+    const list = deviceFarmSpend(f.master.database.db, f.now).rows(
+      monthStart(f.now()),
+      monthEnd(f.now()),
+    )
+    assert.deepEqual(list.map((entry) => entry.owner).sort(), [
+      'deviceFarm',
+      'key:k1',
+    ])
+  })
+
   it('an open row counts at most its account’s session length, and with Device Farm off the hourly reconcile closes a stale one at it', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     // Far enough into the month for a row 200 minutes old.

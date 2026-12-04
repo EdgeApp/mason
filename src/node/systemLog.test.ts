@@ -212,6 +212,51 @@ describe('SystemLogCapture', () => {
     again.stop()
   })
 
+  it('U1.10 a follower whose read throws is closed, and the next read starts from the state last kept', () => {
+    const home = root()
+    const file = daemonLogPath(home)
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, '')
+    const outbox = new LogOutbox(memoryLogsDb('host'))
+    const clock = new ManualClock()
+    const capture = new SystemLogCapture({
+      outbox,
+      node: (): string => 'h1',
+      role: 'host',
+      daemonLog: (): string => file,
+      clock,
+    })
+    capture.setEnabled(true)
+    appendFileSync(file, 'one\n')
+    capture.readDaemonLog()
+    const kept = outbox.meta('daemonLogFollow')
+    appendFileSync(file, 'two\n')
+    const held = capture as unknown as {
+      follower?: { follow: { read: () => never; close: () => void } }
+    }
+    const follower = held.follower!
+    let closed = 0
+    const close = follower.follow.close.bind(follower.follow)
+    follower.follow.close = (): void => {
+      closed++
+      close()
+    }
+    follower.follow.read = (): never => {
+      throw new Error('EIO: i/o error, read')
+    }
+    assert.throws(() => capture.readDaemonLog(), /EIO/)
+    assert.equal(closed, 1)
+    assert.equal(held.follower, undefined)
+    assert.equal(outbox.meta('daemonLogFollow'), kept)
+    // A new follower from the state kept: "two" once, "one" not again.
+    capture.readDaemonLog()
+    assert.deepEqual(
+      lines(outbox).map((line) => line.text),
+      ['one', 'two'],
+    )
+    capture.stop()
+  })
+
   it('reads across a rotation between two polls with no line lost, and gives no two lines one id, a reused inode included (4.harness-review.1)', () => {
     const home = root()
     const file = daemonLogPath(home)

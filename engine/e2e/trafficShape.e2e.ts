@@ -9,7 +9,7 @@
 // `npx tsx`. Build the binary into the worktree's own install and the
 // client first:
 //
-//   make build INSTALL_DIR=$PWD/.home && (cd npm/maestro-d && npm install && npm run build)
+//   make install-home INSTALL_DIR=$PWD/.home && (cd npm/maestro-d && npm install && npm run build)
 //
 //   MAESTRO_RUNNER_HOME=$PWD/.home MAESTRO_D_HOME=$PWD/.home/dhome \
 //   MAESTRO_D_BIN=$PWD/.home/bin/maestro-d \

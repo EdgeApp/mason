@@ -1831,6 +1831,27 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     })
   }
 
+  it('U11.13 a Device Farm account’s own cap, spent, never moves budgetReason() or the instance budget’s notice', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const { master } = f
+    await master.changeDeviceFarm(admin, {
+      account: 'df',
+      limits: { df: { monthlyBudget: 1 } },
+    })
+    await budget(100)
+    session('arn:capped', 4, 0.5)
+    await master.pools.tick()
+    assert.equal(await master.cloudSpend.total(f.now()), 2)
+    assert.equal(master.pools.budgetReason(), undefined)
+    assert.equal(master.pools.notice(), undefined)
+    assert(
+      !master
+        .notices()
+        .some((notice) => /monthly cloud budget .* is spent/.test(notice)),
+      master.notices().join('; '),
+    )
+  })
+
   it('U11.14 Device Farm dollars join the one cloud spend, a running session for its minutes so far, priced with no pool at all; the 80% notice and budgetReason() count them', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     const { master } = f
@@ -1843,7 +1864,8 @@ describe('Pools and Device Farm in the one cloud budget', function () {
     session('arn:running', 2, 1, true)
     const running = await spent()
     assert(running > 3.9 && running < 4.2, String(running))
-    // No pool and no account a pool uses: the pass prices Device Farm once it is on.
+    // No pool and no account a pool uses: the pass prices this month's
+    // Device Farm sessions, even before Device Farm is on.
     assert.equal(pools.pools().length, 0)
     await pools.tick()
     assert.equal(
