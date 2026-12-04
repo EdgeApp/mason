@@ -363,13 +363,21 @@ func TestMesh_JoinPropagationAndDedupe(t *testing.T) {
 	a := startHub(t, "hub-a", testDevices("a"))
 	b := startHub(t, "hub-b", testDevices("b"), withPeers(a.addr))
 	waitLinked(t, a, "hub-b")
-	// C knows only B, and links A through B's peer list.
+	// B's hello to C lists only the peers B has registered: wait for B's
+	// side of the link too, so A is on the list C gets.
+	waitLinked(t, b, "hub-a")
+	// C knows only B, and A only B: they link through B's peer list. C
+	// learns A from B's hello, but A learns C from the list B broadcasts
+	// once it registers C, which can happen before C reads that hello; then
+	// A's dial can reach C first, and C, already linked, joins nothing. Only
+	// a join from a peer's list creates a dialer to a hub this one was not
+	// given, so one of the two logs it, whichever learned first.
 	c := startHub(t, "hub-c", testDevices("c"), withPeers(b.addr))
 	waitLinked(t, c, "hub-b")
 	waitLinked(t, c, "hub-a")
 	waitLinked(t, a, "hub-c")
-	if c.logged("from a peer's list") == 0 {
-		t.Fatal("no join line")
+	if c.logged("join: hub-a at ")+a.logged("join: hub-c at ") == 0 {
+		t.Fatalf("no join line: a %q, b %q, c %q", a.logLines(), b.logLines(), c.logLines())
 	}
 	res, err := a.client().DeviceList(context.Background(), "")
 	if err != nil || len(res.Devices) != 6 {
@@ -1032,13 +1040,29 @@ func TestMesh_UnixSocketRouting(t *testing.T) {
 // may be that peer's device, so it fails PEER_UNAVAILABLE (retryable) naming
 // the peer, not DEVICE_NOT_FOUND.
 func TestMesh_UnqualifiedIDWithSilentPeer(t *testing.T) {
-	_, b := twoHubs(t, func(c *Config, _ *daemon.Config) {
-		c.FanoutTimeout = time.Nanosecond
-		c.CacheFor = time.Nanosecond
+	a, b := twoHubs(t, func(c *Config, _ *daemon.Config) { c.FanoutTimeout = 200 * time.Millisecond })
+	// A never answers B's device-list fan-out: its handler holds the
+	// request until B gives up on it (or the test ends).
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	a.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/devices" {
+			return false
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+		return true
 	})
+	// No answer of A's cached before the hook may stand in for it.
+	b.mesh.cache.dropAll()
 	code, body := b.do(t, http.MethodGet, "/v1/devices/a1", nil)
 	if code != http.StatusServiceUnavailable || codeIn(body) != daemon.CodePeerUnavailable || !strings.Contains(string(body), "hub-a") {
 		t.Fatalf("silent peer: %d %s", code, body)
+	}
+	if a.count("GET /v1/devices") == 0 {
+		t.Fatal("B never asked A for its devices")
 	}
 	// This hub's own device still resolves locally.
 	if code, body := b.do(t, http.MethodGet, "/v1/devices/b1", nil); code != http.StatusOK {
