@@ -568,8 +568,24 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
-    it('a node one release behind: the older-node sentence and no seed, nothing else', async () => {
+    it('a node one release behind: the older-node sentence and no seed, nothing else; its seed is adopted once it is upgraded', async () => {
       const u = unit()
+      const seedAsked = (): unknown =>
+        JSON.parse(
+          (
+            u.database.db
+              .prepare(
+                "SELECT settings FROM node_engines WHERE node='mldsa65:old'",
+              )
+              .get() as { settings: string } | undefined
+          )?.settings ?? '{}',
+        ).seedAsked
+      const audits = (): number =>
+        (
+          u.database.db.prepare('SELECT count(*) n FROM audit').get() as {
+            n: number
+          }
+        ).n
       await u.connect('mldsa65:old', (method) => {
         throw new LinkError(`${method} is not allowed`, 'not_allowed')
       })
@@ -577,24 +593,38 @@ describe('Node device configuration on the master', function () {
         u.devices.view('mldsa65:old').notice,
         'This node runs Mason 2.0.0; its configuration applies after it is upgraded',
       )
-      assert.equal(
-        (
-          u.database.db
-            .prepare(
-              "SELECT settings FROM node_engines WHERE node='mldsa65:old'",
-            )
-            .get() as { settings: string }
-        ).settings,
-        '{"seedAsked":true}',
+      // Not asked: an older node has no seed method, so nothing is recorded.
+      assert.equal(seedAsked(), undefined)
+      assert.equal(audits(), 0)
+      // Upgraded, it links up again: its seed is asked now and adopted.
+      const upgraded = await u.connect('mldsa65:old', (method, params) =>
+        method === 'testDevices.seed'
+          ? {
+              seed: {
+                source: 'mason',
+                shareLocal: true,
+                devices: [{ id: 'old-1' }, { id: 'old-2' }],
+                installAppHosts: [],
+                skipped: [],
+              },
+            }
+          : { revision: (params as TestDevicesConfig).revision, appliedAt: 1 },
       )
-      assert.equal(
-        (
-          u.database.db.prepare('SELECT count(*) n FROM audit').get() as {
-            n: number
-          }
-        ).n,
-        0,
+      assert.deepEqual(
+        upgraded.requests.map((request) => request.method),
+        ['testDevices.seed', 'testDevices.config'],
       )
+      assert.deepEqual(
+        u.devices.view('mldsa65:old').shared.map((device) => device.id),
+        ['old-1', 'old-2'],
+      )
+      assert.equal(u.devices.view('mldsa65:old').notice, undefined)
+      assert.deepEqual(
+        u.pushes(upgraded)[0]!.devices.map((device) => device.id),
+        ['old-1', 'old-2'],
+      )
+      assert.equal(seedAsked(), true)
+      assert.equal(audits(), 1)
     })
 
     it('adopts a node’s seed once: rows, one audit row, the install hosts joined, then the same devices pushed', async () => {

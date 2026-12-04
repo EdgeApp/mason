@@ -593,15 +593,10 @@ export class NodeDevices {
     this.ready.delete(fingerprint)
     const current = (): boolean =>
       !this.stopped && this.options.registry.link(fingerprint) === link
-    const settled = await this.adoptSeed(fingerprint, async () => {
-      try {
-        return await link.request('testDevices.seed', {})
-      } catch (error) {
-        if (error instanceof LinkError && error.code === 'not_allowed')
-          return { seed: null }
-        throw error
-      }
-    })
+    const settled = await this.adoptSeed(
+      fingerprint,
+      async () => await link.request('testDevices.seed', {}),
+    )
     if (!current()) return
     if (!settled) {
       this.retry(fingerprint, current, async () => {
@@ -672,7 +667,10 @@ export class NodeDevices {
    * and its `node_engines` row has no `seedAsked`. A seed's devices become
    * its rows, with one `testDevices.seed` audit row, and its install hosts
    * join the cluster's. Answers false when the node could not answer, so
-   * nothing is pushed over what it shares.
+   * nothing is pushed over what it shares. A node one release behind has no
+   * `testDevices.seed` (`not_allowed`): nothing is recorded for it, so its
+   * seed is asked at its first link up once it is upgraded; its push answers
+   * the same `not_allowed`, which is the older-node notice.
    */
   async adoptSeed(
     fingerprint: string,
@@ -684,6 +682,8 @@ export class NodeDevices {
     try {
       answer = asSeedAnswer(await ask())
     } catch (error) {
+      if (error instanceof LinkError && error.code === 'not_allowed')
+        return true
       this.options.log(
         `testDevices: could not read the seed of ${fingerprint}: ${(error as Error)?.message ?? String(error)}`,
       )
