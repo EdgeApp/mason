@@ -116,7 +116,9 @@ interface Unit {
   pushes(link: FakeLink): TestDevicesConfig[]
 }
 
-function unit(): Unit {
+function unit(
+  options: { wda?: ConstructorParameters<typeof NodeDevices>[0]['wda'] } = {},
+): Unit {
   const database = new MasterDatabase(
     new DatabaseSync(path.join(root('nd-unit-'), 'master.sqlite')),
   )
@@ -152,6 +154,7 @@ function unit(): Unit {
     log: (line): void => {
       logs.push(line)
     },
+    ...(options.wda == null ? {} : { wda: options.wda }),
   })
   holder.devices = devices
   devices.listen()
@@ -663,6 +666,60 @@ describe('Node device configuration on the master', function () {
       )
       assert.equal(u.devices.view('mldsa65:old2').applied, null)
       u.devices.stop()
+    })
+
+    it('a configuration that cannot be built is the push’s error, the pushes queued behind it run, and nothing rejects', async () => {
+      let failures = 1
+      const u = unit({
+        wda: (): undefined => {
+          if (failures-- > 0)
+            throw new Error('The WebDriverAgent rows are unreadable')
+          return undefined
+        },
+      })
+      const rejections: unknown[] = []
+      const onRejection = (reason: unknown): void => {
+        rejections.push(reason)
+      }
+      process.on('unhandledRejection', onRejection)
+      try {
+        // Link up: the first push cannot build its configuration, the
+        // second (the burst behind it) can.
+        const link = await u.connect('mldsa65:w')
+        const view = u.devices.view('mldsa65:w')
+        assert.equal(view.pending, false)
+        assert.equal(
+          view.applied?.error,
+          'The WebDriverAgent rows are unreadable',
+        )
+        assert.equal(view.applied?.revision, 1)
+        assert.equal(u.pushes(link).length, 0)
+        const chained = Promise.all([
+          u.devices.push('mldsa65:w'),
+          u.devices.push('mldsa65:w'),
+        ])
+        await chained
+        assert.equal(u.pushes(link).length, 2)
+        assert.equal(u.devices.view('mldsa65:w').applied?.error, undefined)
+        assert.equal(u.devices.view('mldsa65:w').applied?.revision, 3)
+        // The debounced push behind a failed one runs too.
+        failures = 1
+        u.devices.schedulePush('mldsa65:w')
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(
+          u.devices.view('mldsa65:w').applied?.error,
+          'The WebDriverAgent rows are unreadable',
+        )
+        u.devices.schedulePush('mldsa65:w')
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, 3)
+        assert.equal(u.devices.view('mldsa65:w').applied?.error, undefined)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        assert.deepEqual(rejections, [])
+      } finally {
+        process.off('unhandledRejection', onRejection)
+        u.devices.stop()
+      }
     })
 
     it('adopts a node’s seed once: rows, one audit row, the install hosts joined, then the same devices pushed', async () => {
