@@ -1,7 +1,7 @@
 # Mason's engine: maestro-d, imported at engine/ with git subtree. These
 # targets drive engine/ from the root and pin the tools they use.
 
-.PHONY: engine-build engine-gen-check engine-vet engine-lint engine-test engine-cover engine-import-test engine-snapshot engine-check
+.PHONY: engine-build engine-make-test engine-gen-check engine-vet engine-lint engine-test engine-cover engine-import-test engine-snapshot engine-check
 
 # The binaries report the engine's own version, not Mason's tags.
 ENGINE_VERSION := $(shell sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' engine/pkg/version/version.go)
@@ -22,11 +22,21 @@ LINT_GOOS ?=
 
 GORELEASER ?= go run github.com/goreleaser/goreleaser/v2@v2.20.3
 
+# engine/Makefile's COMMANDS, read from it so the two never drift.
+ENGINE_COMMANDS := $(shell sed -n 's/^COMMANDS=//p' engine/Makefile)
+
 # The binaries (maestro-d, maestro-d-hub, mason-engine, mason) in
-# dist/engine/bin and the drivers in dist/engine/drivers.
-# Nothing is installed in ~/.maestro-d.
+# dist/engine/bin and the drivers in dist/engine/drivers. engine/'s build
+# only compiles into engine/, and this target stages dist/engine itself, so
+# nothing is installed in ~/.maestro-d.
 engine-build:
-	$(MAKE) -C engine build INSTALL_DIR=$(CURDIR)/dist/engine VERSION=$(ENGINE_VERSION) MASON_VERSION=$(MASON_VERSION)
+	$(MAKE) -C engine build VERSION=$(ENGINE_VERSION) MASON_VERSION=$(MASON_VERSION)
+	@mkdir -p "$(CURDIR)/dist/engine/bin"
+	@set -e; for cmd in $(ENGINE_COMMANDS); do \
+		cp "engine/$$cmd" "$(CURDIR)/dist/engine/bin/.$$cmd.new"; \
+		mv -f "$(CURDIR)/dist/engine/bin/.$$cmd.new" "$(CURDIR)/dist/engine/bin/$$cmd"; \
+	done
+	@if [ -d engine/drivers ]; then cp -r engine/drivers "$(CURDIR)/dist/engine/"; fi
 
 engine-gen-check:
 	$(MAKE) -C engine gen-check
@@ -57,10 +67,15 @@ engine-cover:
 engine-import-test:
 	scripts/engine-import.test.sh
 
+# make and make build in engine/ write nothing outside the checkout, and
+# install-home is the one copy into a maestro-d home (dry runs only).
+engine-make-test:
+	scripts/engine-make.test.sh
+
 # The release pipeline (binaries, archives, checksums) into dist/goreleaser.
 # --snapshot skips announcing, publishing and validation, and the release is
 # disabled, so nothing is published.
 engine-snapshot:
 	$(GORELEASER) release --snapshot --clean
 
-engine-check: engine-gen-check engine-vet engine-lint engine-test engine-import-test
+engine-check: engine-gen-check engine-vet engine-lint engine-test engine-import-test engine-make-test

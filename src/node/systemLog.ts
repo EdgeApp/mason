@@ -135,8 +135,9 @@ export class SystemLogCapture {
         ),
       }
     }
-    const read = this.follower.follow.read()
+    let read: ReturnType<LogFollower['read']>
     try {
+      read = this.follower.follow.read()
       outbox.transaction(() => {
         for (const line of read.lines)
           if (line.text !== '')
