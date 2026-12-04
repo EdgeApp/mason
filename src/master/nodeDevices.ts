@@ -1116,7 +1116,11 @@ export class NodeDevices {
         this.timers.has(fingerprint) ||
         this.inFlight.has(fingerprint) ||
         !this.ready.has(fingerprint) ||
-        (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0),
+        // A node that cannot take the push (the older-node notice) is not
+        // waiting for it: the notice says what happens, and its next push
+        // once it is upgraded clears the notice.
+        (notice == null &&
+          (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0)),
       ...(notice == null ? {} : { notice }),
       ...(wda == null ? {} : { wda }),
     }
