@@ -4,7 +4,7 @@ import ssh2 from 'ssh2'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ControlHandler } from '../node/control.js'
 import type { Identity } from '../node/identity.js'
-import type { MethodTable, Stream } from '../link/link.js'
+import type { Link, MethodTable, Stream } from '../link/link.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
@@ -115,6 +115,8 @@ import type {
 import { memoryLogsDb } from '../node/logsDb.js'
 import { LogOutbox } from '../node/logOutbox.js'
 import { LogService } from './logs/ingest.js'
+import { LinkSystemLogSource } from './logs/systemSource.js'
+import type { SystemLogTail } from '../node/systemLog.js'
 
 const sshUtils = ssh2.utils
 
@@ -147,6 +149,8 @@ export interface MasterOptions {
   log?: (line: string) => void
   /** The outbox in the master's `logs.sqlite`; one in memory when none is given (tests). */
   logOutbox?: LogOutbox
+  /** The master's own system log, which `GET /api/v2/logs/system` reads in process. */
+  systemLogTail?: SystemLogTail
   /** Where the master logs its links' closes; `log` by default. */
   linkLog?: (line: string) => void
   /** How mirrors reach a repository; the GitHub connection otherwise. */
@@ -377,6 +381,17 @@ export class Master {
         members: (): MeshMemberView[] => this.mesh.status().members,
         now: this.database.now,
       },
+    )
+    // System-log reads go to the node itself until a source replaces this one.
+    this.logs.useSystemSource(
+      new LinkSystemLogSource({
+        members: (): MeshMemberView[] => this.mesh.status().members,
+        link: (fingerprint): Link | undefined =>
+          this.registry.link(fingerprint),
+        ...(options.systemLogTail == null
+          ? {}
+          : { local: options.systemLogTail }),
+      }),
     )
     this.projects = new Projects(this.database)
     this.jobs = new Jobs(this.database, this.projects)

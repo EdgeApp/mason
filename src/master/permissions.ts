@@ -72,6 +72,8 @@ export const policy = {
   'testMachines.lease': 'manager',
   /** Configure test machines. */
   'testMachines.manage': 'admin',
+  /** Read the audit log of device commands and SSH sessions, and the nodes' system logs. */
+  'audit.read': 'manager',
 } as const satisfies Record<Permission, Role>
 
 export type Action = Permission

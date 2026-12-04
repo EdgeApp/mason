@@ -54,10 +54,11 @@ describe('The cluster permissions and per-key permission lists', () => {
   })
 
   it('P2 lists the cluster permissions once, in order, each a known permission', () => {
-    assert.deepEqual([...clusterPermissions], NEW)
+    assert.deepEqual([...clusterPermissions], [...NEW, 'audit.read'])
     for (const name of clusterPermissions)
       assert((permissions as readonly string[]).includes(name), name)
     assert(isClusterPermission('testDevices.lease'))
+    assert(isClusterPermission('audit.read'))
     assert(!isClusterPermission('runs.request'))
   })
 
@@ -144,6 +145,40 @@ describe('The cluster permissions and per-key permission lists', () => {
           'testDevices.lease',
         ),
       /Not allowed for the tester role/,
+    )
+  })
+
+  it('P6 audit.read is the last permission, a cluster one, a manager’s and an admin’s, in its own Audit log area', () => {
+    assert.equal(permissions.at(-1), 'audit.read')
+    assert.equal(clusterPermissions.at(-1), 'audit.read')
+    for (const role of roles)
+      assert.equal(
+        permissionsOf(role).includes('audit.read'),
+        role === 'manager' || role === 'admin',
+        role,
+      )
+    assert.deepEqual(permissionAreas.at(-1), {
+      area: 'audit',
+      label: 'Audit log',
+      names: ['audit.read'],
+    })
+    // Scopes do not restrict it; a list without it narrows even a manager.
+    allow(
+      key({ role: 'manager', scopes: { projects: ['p'], branches: [] } }),
+      'audit.read',
+    )
+    const narrowed = key({
+      role: 'manager',
+      permissions: ['testDevices.read', 'testDevices.lease'],
+    })
+    assert.equal(can(narrowed, 'audit.read'), false)
+    assert.throws(
+      () => allow(narrowed, 'audit.read'),
+      /permission list does not include audit\.read/,
+    )
+    assert.throws(
+      () => allow(key({ role: 'developer' }), 'audit.read'),
+      /Not allowed for the developer role/,
     )
   })
 })
