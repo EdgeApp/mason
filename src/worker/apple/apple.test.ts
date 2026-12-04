@@ -11,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
@@ -279,7 +280,12 @@ describe('Apple signing on a worker', function () {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
       // Under a scratch HOME, as the gate runs, the user domain has no default
-      // keychain (and an empty search list): that is a state to keep too.
+      // keychain and an empty search list: states to keep too. security
+      // writes the user search list under ~/Library/Preferences and, when
+      // that is missing, silently keeps none.
+      mkdirSync(path.join(homedir(), 'Library', 'Preferences'), {
+        recursive: true,
+      })
       const defaultKeychain = (): string => {
         try {
           return security(['default-keychain', '-d', 'user'])
