@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url'
 import { privateDirectory } from '../config.js'
 import type { NodeEngineInfo } from '../shared/api/node.js'
 import { controlSocketPath } from './control.js'
+import { meshRelaySocket } from './mesh.js'
 
 /** Where the engine is in its life. */
 export type EngineState =
@@ -361,6 +362,8 @@ export class EngineSupervisor {
   /** The directory masond puts first on the engine's `PATH`. */
   private pathPrefix: string | undefined
   private readonly meshListen: string | undefined
+  /** The masond socket the engine's relay transport dials, `meshRelaySocket(dir)`. */
+  private readonly meshRelay: string
   private readonly masonVersion: string | undefined
   private readonly onReady: (() => void) | undefined
   private readonly followers = new Set<EventFollower>()
@@ -384,6 +387,7 @@ export class EngineSupervisor {
     this.appRoot = options.appRoot ?? defaultAppRoot()
     this.explicitBinary = options.binary
     this.meshListen = options.meshListen
+    this.meshRelay = meshRelaySocket(dir)
     this.masonVersion = options.masonVersion
     this.onReady = options.onReady
     this.auditDir = options.auditDir
@@ -725,6 +729,8 @@ export class EngineSupervisor {
       // It shares what config.json lists: the master's configuration.
       '--exit-with-stdin',
       ...(this.meshListen == null ? [] : ['--mesh-listen', this.meshListen]),
+      '--mesh-relay-socket',
+      this.meshRelay,
       ...(this.masonVersion == null
         ? []
         : ['--mason-version', this.masonVersion]),

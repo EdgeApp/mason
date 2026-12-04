@@ -1323,6 +1323,14 @@ given a worker's fields; 409 when the node is already paired; 502
 when the node does not answer, or its certificate or handshake does not match
 the key.
 
+The address is `host[:port]`, `[v6][:port]`, an `https://` or `wss://` URL,
+or `machine:<id>[:port]` for a test machine (section 20) the master reaches
+only through its SSH relay: the master's link to it is a `direct-tcpip`
+stream to `127.0.0.1:<port>` on the machine, and its mesh links go through
+the master too (The cluster mesh, section 18; Mesh links through the relay,
+section 20). Only a test machine joins this way: `<id>` is its
+`tm-<10 of a-z, 2-7>` id. The port is 9310 when it is left out.
+
 **`PUT /api/v2/nodes/:fingerprint`** takes any of:
 
 | Field            | Value                                                                                                                                |
@@ -3133,6 +3141,17 @@ node's devices.
   cannot be dialed still joins: the other side's link to it carries its
   requests both ways. A screen stream from such a member, which needs a
   link of its own, is `PEER_UNAVAILABLE` with `reason` `peer-not-dialable`.
+- **Test machines through the relay.** A test machine paired at
+  `machine:<id>:<port>` (section 8) is a member no peer can dial. Its
+  links go through the master: every pair with it as one end is
+  `via: "relay"` in the peer list the master sends, the others stay
+  `via: "direct"` and never touch the master. In that list the relayed
+  member's address is the placeholder `https://relay.invalid:<mesh port>`,
+  which the relay transport ignores (the mesh's TLS is pinned to the
+  peer's mesh name); `GET /api/v2/mesh` shows it with `via: "relay"` and
+  an empty `addr`. Two relayed members link to each other through the
+  master, and screen streams and screenshots between them take bulk links
+  the same way. Mesh links through the relay, section 20, says how.
 
 **Certificates.** The master holds the cluster's mesh CA and issues each
 member a mesh certificate for its mesh name. Links use mutual TLS 1.3
@@ -3233,6 +3252,21 @@ export const mesh: MeshStatus = {
       via: "direct",
       certificate: {
         serial: "7766554433221100887766554433221f",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+    {
+      name: "tm-ubuntu",
+      role: "worker",
+      fingerprint: "mldsa65:VGVzdG1hY2hpbmVmaW5nZXJwcmludHNhbXBsZTAwMDA",
+      addr: "",
+      version: "2.1.0",
+      via: "relay",
+      certificate: {
+        serial: "2f3e4d5c6b7a8998a0b1c2d3e4f50617",
         notBefore: 1793449700000,
         notAfter: 1793709200000,
       },
@@ -4613,6 +4647,39 @@ it dials the origin pinned to the certificate, connects the link to sshd
 once when an accepted link that lived 5 s or more ends; a dial that fails,
 or a link that ended sooner, is tried again after 1 s, doubling to 30 s. Its log (the journal, through the unit) never holds
 the token. It exits 0 on `SIGTERM`.
+
+### Mesh links through the relay
+
+A test machine that runs a masond worker joins the cluster mesh through the
+relay: pair it at `machine:<id>:<link port>` (section 8), and its mesh
+links are `via: "relay"` (The cluster mesh, section 18).
+
+- **The stream.** An engine whose peer is listed `via: "relay"` connects to
+  its masond's relay socket (`<data>/mesh/relay.sock`, owner-only, or a
+  socket in `/tmp/mason-control-<uid>` when that path is too long; masond
+  passes it to its engine as `--mesh-relay-socket`) and writes one line,
+  `{"peer": "<mesh name>", "kind": "control"}` (or `"bulk"`). That masond
+  opens the link stream `mesh.relay` with the same `peer` and `kind` on its
+  link to the master; on the master the same opens in process. The master
+  opens the far end: into a relayed peer's machine to its mesh port
+  through the SSH relay, by TCP to a direct peer's mesh address, or to its
+  own engine, and pipes the bytes both ways. They are the mesh's own TLS
+  1.3 between the two mesh certificates: the master and the machine's sshd
+  see ciphertext only.
+- **Control and bulk.** Each control link, bulk link and bulk probe opens
+  its own stream. The master writes one system-log line when a stream
+  opens, `mesh <kind> link <a> → <b> through the relay opened`, and one
+  when it closes, `… closed after <n> s, <in> bytes in, <out> bytes out`,
+  where `<a>` is the dialing member. A relayed link writes no
+  `ssh_sessions` record.
+- **Refusals.** A stream from a node that is not a mesh member, for an
+  unknown peer, for the caller itself, or for a relayed peer whose machine
+  is away or gone is aborted with the reason, and the master logs
+  `mesh.relay refused: <reason>`; the engine's dialer backs off and tries
+  again. A machine being destroyed, or held for a snapshot or restore,
+  closes its relayed links; they link again once it is back.
+- **Only those links.** A pair with no relayed end links directly and
+  never reaches the master.
 
 ### The cluster.sshCertHours and sshCa settings
 

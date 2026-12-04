@@ -7,10 +7,19 @@ import {
   realpathSync,
   statSync,
   writeFileSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
 } from 'node:fs'
+import { once } from 'node:events'
+import { connect, createServer, type Socket } from 'node:net'
 import path from 'node:path'
+import type { Duplex } from 'node:stream'
 import { beforeEach, describe, it } from 'mocha'
+import { streamPair } from '../master/relay/relay.js'
 import type { MeshUpdate } from '../shared/api/mesh.js'
+import { controlSocketPath } from './control.js'
 import {
   fakeClusterPushes,
   fakeEngineBinary,
@@ -22,10 +31,13 @@ import { isolatedEngineEnv } from '../test/cluster.js'
 import type { ServiceSystem } from './service.js'
 import { nodeMain, type MainIO } from './main.js'
 import {
+  MAX_RELAY_LINE,
+  meshRelaySocket,
   meshStatePath,
   MeshMember,
   MESH_PORT_HINT,
   savedMeshName,
+  type MeshRelayKind,
 } from './mesh.js'
 import {
   defaultPorts,
@@ -141,6 +153,215 @@ describe('The node’s member of the cluster mesh', function () {
     root = mkdtempSync(
       path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'node-mesh-'),
     )
+  })
+
+  /** A member serving the relay socket, whose relay echoes `echo:<bytes>` and records each open. */
+  async function relayMember(dir: string): Promise<{
+    member: MeshMember
+    socket: string
+    opened: Array<[string, MeshRelayKind]>
+    refuse: { next: boolean }
+    logged: string[]
+  }> {
+    const opened: Array<[string, MeshRelayKind]> = []
+    const refuse = { next: false }
+    const logged: string[] = []
+    const member = new MeshMember({
+      dir,
+      engine: (): undefined => undefined,
+      port: 19390,
+      relay: async (peer, kind): Promise<Duplex> => {
+        opened.push([peer, kind])
+        if (refuse.next) throw new Error('mesh.relay refused: unknown peer')
+        const [near, far] = streamPair()
+        far.on('data', (chunk: Buffer) => {
+          far.write(Buffer.concat([Buffer.from('echo:'), chunk]))
+        })
+        far.on('error', () => undefined)
+        return near
+      },
+      log: (line): void => {
+        logged.push(line)
+      },
+    })
+    const socket = (await member.listenRelay())!
+    return { member, socket, opened, refuse, logged }
+  }
+
+  /** Connects to a relay socket and sends `first`. */
+  async function dial(socketPath: string, first: string): Promise<Socket> {
+    const socket = connect(socketPath)
+    await once(socket, 'connect')
+    socket.write(first)
+    return socket
+  }
+
+  const closedBy = async (socket: Socket): Promise<void> => {
+    socket.resume()
+    await once(socket, 'close')
+  }
+
+  it('U4.9 the relay socket: a peer line opens one relay with its peer and kind, and pipes; malformed, over-long or refused closes; 0600, a stale one replaced', async () => {
+    const dir = path.join(root, 'n')
+    // A stale socket file from a crashed node is replaced: a socket bound
+    // and closed, its name kept through a hard link (close unlinks it).
+    mkdirSync(path.join(dir, 'mesh'), { recursive: true, mode: 0o700 })
+    const stale = createServer()
+    const kept = path.join(dir, 'mesh', 'kept.sock')
+    stale.listen(path.join(dir, 'mesh', 'old.sock'))
+    await once(stale, 'listening')
+    linkSync(path.join(dir, 'mesh', 'old.sock'), kept)
+    await new Promise((resolve) => stale.close(resolve))
+    renameSync(kept, meshRelaySocket(dir))
+    assert(lstatSync(meshRelaySocket(dir)).isSocket())
+    const t = await relayMember(dir)
+    try {
+      assert.equal(t.socket, path.join(dir, 'mesh', 'relay.sock'))
+      assert(lstatSync(t.socket).isSocket())
+      assert.equal(statSync(t.socket).mode & 0o777, 0o600)
+      // The line and the link's first bytes in one write.
+      const bulk = await dial(t.socket, '{"peer":"bravo","kind":"bulk"}\nhello')
+      const [answer] = (await once(bulk, 'data')) as [Buffer]
+      assert.equal(answer.toString(), 'echo:hello')
+      bulk.write('again')
+      const [second] = (await once(bulk, 'data')) as [Buffer]
+      assert.equal(second.toString(), 'echo:again')
+      bulk.destroy()
+      // No kind is a control link.
+      const control = await dial(t.socket, '{"peer":"charlie"}\n')
+      control.write('x')
+      await once(control, 'data')
+      control.destroy()
+      assert.deepEqual(t.opened, [
+        ['bravo', 'bulk'],
+        ['charlie', 'control'],
+      ])
+      // A malformed line, an unknown kind, an over-long line: closed, no relay.
+      for (const bad of [
+        'not json\n',
+        '{"kind":"bulk"}\n',
+        '{"peer":"bravo","kind":"other"}\n',
+        `{"peer":"${'b'.repeat(MAX_RELAY_LINE)}"}\n`,
+        'x'.repeat(MAX_RELAY_LINE + 1),
+      ])
+        await closedBy(await dial(t.socket, bad))
+      assert.equal(t.opened.length, 2)
+      // A refused open closes the connection, with one line.
+      t.refuse.next = true
+      await closedBy(await dial(t.socket, '{"peer":"delta"}\n'))
+      assert.deepEqual(t.opened.at(-1), ['delta', 'control'])
+      assert(
+        t.logged.some((line) =>
+          line.startsWith('mesh: the relay to delta was refused: '),
+        ),
+      )
+    } finally {
+      await t.member.closeRelay()
+    }
+    assert(!existsSync(t.socket))
+  })
+
+  it('U4.9 with a data directory whose relay.sock passes 100 bytes, the socket is controlSocketPath’s /tmp fallback and a connection there opens the relay', async () => {
+    const dir = path.join(root, 'd'.repeat(110 - root.length))
+    const inside = path.join(dir, 'mesh', 'relay.sock')
+    assert(Buffer.byteLength(inside) > 100)
+    const t = await relayMember(dir)
+    try {
+      assert.equal(t.socket, controlSocketPath(path.join(dir, 'mesh'), 'relay'))
+      assert.equal(t.socket, meshRelaySocket(dir))
+      assert.match(t.socket, /\/mason-control-\d+\/[0-9a-f]{24}-relay\.sock$/)
+      assert.equal(statSync(t.socket).mode & 0o777, 0o600)
+      const socket = await dial(t.socket, '{"peer":"bravo"}\nping')
+      const [answer] = (await once(socket, 'data')) as [Buffer]
+      assert.equal(answer.toString(), 'echo:ping')
+      socket.destroy()
+      assert.deepEqual(t.opened, [['bravo', 'control']])
+    } finally {
+      await t.member.closeRelay()
+    }
+  })
+
+  it('U4.10/U4.12 every role serves its relay socket and passes it to its engine; a worker with no link refuses; the master relays in process', async () => {
+    const workerLines: string[] = []
+    const w = await worker('w', workerLines)
+    const started: RunningNode[] = [w.node]
+    try {
+      const masterLines: string[] = []
+      const nodes: Record<string, { node: RunningNode; home: string }> = {
+        worker: { node: w.node, home: w.home },
+      }
+      for (const role of ['master', 'host'] as const) {
+        const home = path.join(root, `${role}-daemon`)
+        const node = await startNode(
+          {
+            role,
+            data: path.join(root, role),
+            port: 0,
+            ...(role === 'master' ? {} : { linkPort: 0 }),
+            listen: '127.0.0.1',
+            engine: { binary: fakeEngineBinary(path.join(root, 'bin')), home },
+            ...(role === 'master'
+              ? {
+                  masterOptions: {
+                    log: (line: string): void => {
+                      masterLines.push(line)
+                    },
+                  },
+                }
+              : {}),
+          },
+          (): void => undefined,
+        )
+        started.push(node)
+        nodes[role] = { node, home }
+        await until(() => node.engine!.status().state === 'running')
+      }
+      for (const [role, { node, home }] of Object.entries(nodes)) {
+        const argv = fakeEngineStarts(home)[0]!.argv
+        const socket = argv[argv.indexOf('--mesh-relay-socket') + 1]
+        assert.equal(socket, meshRelaySocket(node.dir), role)
+        assert(lstatSync(socket!).isSocket(), role)
+      }
+      // A worker not linked to a master refuses: the connection closes.
+      await closedBy(await dial(meshRelaySocket(w.data), '{"peer":"bravo"}\n'))
+      assert(
+        workerLines.some(
+          (line) =>
+            line ===
+            'mesh: the relay to bravo was refused: The node is not linked to its master',
+        ),
+      )
+      // The master opens its own engine's relay in process: no link, and
+      // the master's own refusal line for a peer it does not know.
+      const master = nodes.master!.node
+      await until(() => master.master!.meshCa.row() != null)
+      await closedBy(
+        await dial(
+          meshRelaySocket(master.dir),
+          '{"peer":"nobody","kind":"bulk"}\n',
+        ),
+      )
+      await until(() =>
+        masterLines.includes('mesh.relay refused: unknown peer nobody'),
+      )
+    } finally {
+      for (const node of started.reverse()) await node.close()
+    }
+    for (const role of ['w', 'master', 'host'])
+      assert(!existsSync(meshRelaySocket(path.join(root, role))), role)
+  })
+
+  it('U4.9 a member without a relay serves no socket', async () => {
+    const dir = path.join(root, 'none')
+    const member = new MeshMember({
+      dir,
+      engine: (): undefined => undefined,
+      port: 19390,
+      log: (): void => undefined,
+    })
+    assert.equal(await member.listenRelay(), undefined)
+    assert(!existsSync(meshRelaySocket(dir)))
+    await member.closeRelay()
   })
 
   it('mesh.key makes <data>/mesh/key.pem 0600 once and answers the same key, the mesh port, and later the held certificate', () => {

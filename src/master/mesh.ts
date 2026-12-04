@@ -40,6 +40,24 @@ export const BACKDATE_MS = 5 * 60_000
 export const PRUNE_AFTER_MS = 24 * 60 * 60_000
 /** The wait before the peer list is pushed, so a burst of changes is pushed once. */
 export const PUSH_DEBOUNCE_MS = 200
+/**
+ * A relayed member's address in the peer list, before its mesh port: it
+ * never resolves (RFC 2606's `.invalid`), and the engine's relay transport
+ * ignores it, but the engine dials, and takes bulk links to, only a peer
+ * with an address.
+ */
+export const RELAY_ADDR = 'https://relay.invalid'
+
+/**
+ * The test machine a node is reached through, for a node paired at
+ * `machine:<id>`: the master dials it, and relays its mesh links, through
+ * the SSH relay.
+ */
+export function relayed(node: Pick<NodeRecord, 'host'>): string | undefined {
+  return node.host.startsWith('machine:')
+    ? node.host.slice('machine:'.length)
+    : undefined
+}
 
 /** The master's own member of the mesh, run in process beside its engine. */
 export interface LocalMember {
@@ -413,6 +431,7 @@ export class ClusterMesh {
    */
   private nodeAddr(node: NodeRecord): string {
     if (node.meshPort == null || node.host.startsWith('nomac:')) return ''
+    if (relayed(node) != null) return `${RELAY_ADDR}:${node.meshPort}`
     const host = node.host.includes(':')
       ? `[${node.host.replace('%', '%25')}]`
       : node.host
@@ -460,7 +479,7 @@ export class ClusterMesh {
         name: node.meshName,
         addr: this.nodeAddr(node),
         version: node.version,
-        via: 'direct',
+        via: relayed(node) == null ? 'direct' : 'relay',
       })),
     ]
   }
@@ -490,17 +509,25 @@ export class ClusterMesh {
     }
   }
 
-  /** A member's `mesh.update`: its name, the CA, its certificate, every other member and the revoked serials. */
+  /**
+   * A member's `mesh.update`: its name, the CA, its certificate, every
+   * other member and the revoked serials. A pair with a relayed end is
+   * linked through the master (`via: relay`); every other pair directly.
+   */
   updateFor(
     meshName: string,
     issued: IssuedCertificate,
     shared: MeshShared = this.shared()!,
   ): MeshUpdate {
+    const self = shared.members.find((node) => node.meshName === meshName)
+    const viaRelay = self != null && relayed(self) != null
     return {
       name: meshName,
       ca: shared.ca,
       certificate: issued.certificate,
-      peers: shared.peers.filter((peer) => peer.name !== meshName),
+      peers: shared.peers
+        .filter((peer) => peer.name !== meshName)
+        .map((peer) => (viaRelay ? { ...peer, via: 'relay' } : peer)),
       revoked: shared.revoked,
     }
   }
@@ -846,13 +873,15 @@ export class ClusterMesh {
       if (node.host === IN_PROCESS || node.meshName == null) continue
       const certificate = this.current(node.fingerprint, ca)
       const refused = meshCompatible(masonVersion, node.version)
+      const viaRelay = relayed(node) != null
       members.push({
         name: node.meshName,
         role: node.role,
         fingerprint: node.fingerprint,
-        addr: this.nodeAddr(node),
+        // The placeholder is the engines' alone; a relayed member has no address.
+        addr: viaRelay ? '' : this.nodeAddr(node),
         version: node.version,
-        via: 'direct',
+        via: viaRelay ? 'relay' : 'direct',
         ...(certificate == null ? {} : { certificate }),
         connected: node.connected,
         meshReady: certificate != null,
