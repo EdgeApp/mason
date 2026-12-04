@@ -461,17 +461,18 @@ deletion.
 
 The root `Makefile` drives the engine:
 
-| Target                    | What it does                                                                                           |
-| ------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `make engine-build`       | `maestro-d` and `maestro-d-hub` in `dist/engine/bin`, the drivers in `dist/engine/drivers`             |
-| `make engine-gen-check`   | checks the generated command tables are current                                                        |
-| `make engine-vet`         | `go vet`                                                                                               |
-| `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                        |
-| `make engine-test`        | the Go suite, with the race detector                                                                   |
-| `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90% |
-| `make engine-import-test` | tests the import lookup behind `engine-cover` on fixture histories                                     |
-| `make engine-snapshot`    | goreleaser's snapshot build for Linux, macOS and Windows into `dist/goreleaser`; nothing is published  |
-| `make engine-check`       | gen-check, vet, lint, test and import-test                                                             |
+| Target                    | What it does                                                                                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `make engine-build`       | `maestro-d`, `maestro-d-hub`, `mason-engine` and `mason` in `dist/engine/bin`, the drivers in `dist/engine/drivers`; nothing in `~/.maestro-d` |
+| `make engine-gen-check`   | checks the generated command tables are current                                                                                                |
+| `make engine-vet`         | `go vet`                                                                                                                                       |
+| `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                                                                |
+| `make engine-test`        | the Go suite, with the race detector                                                                                                           |
+| `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90%                                         |
+| `make engine-import-test` | tests the import lookup behind `engine-cover` on fixture histories                                                                             |
+| `make engine-make-test`   | checks (dry runs) that `make` and `make build` in `engine/` write nothing outside the checkout                                                 |
+| `make engine-snapshot`    | goreleaser's snapshot build for Linux, macOS and Windows into `dist/goreleaser`; nothing is published                                          |
+| `make engine-check`       | gen-check, vet, lint, test, import-test and make-test                                                                                          |
 
 The binaries report the engine's version, `Version` in
 `engine/pkg/version`.

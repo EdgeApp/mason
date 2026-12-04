@@ -22,7 +22,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
-import { NotFound } from '../api.js'
+import { Conflict, NotFound } from '../api.js'
 import { MasterDatabase } from '../database.js'
 import ssh2, { type Client as SshClient } from 'ssh2'
 import {
@@ -198,6 +198,17 @@ async function rig(
   database.edits.add(() => out.edits++)
   rigs.push(out)
   return out
+}
+
+/**
+ * The reaper's stuck source run once, as its tick would: a machine creating
+ * past stuckMs is destroyed by it, never by the bring-up.
+ */
+async function reapStuck(r: Rig): Promise<void> {
+  const stuck = r.machines
+    .reapSources()
+    .find((source) => source.kind === 'testMachines stuck')!
+  for (const item of await stuck.due(r.clock.now)) await stuck.reap(item)
 }
 
 async function until(
@@ -654,6 +665,41 @@ describe('Test machines', function () {
       assert.equal(r.provider.creates.length, 0)
     })
 
+    it('U1.6 writes no row for a create whose budget read runs across stop()', async () => {
+      const r = await rig({ dollars: 5 })
+      let read!: () => void
+      const reading = new Promise<void>((resolve) => (read = resolve))
+      let asked!: () => void
+      const started = new Promise<void>((resolve) => (asked = resolve))
+      r.spend.register({
+        kind: 'held',
+        spends: () => true,
+        rows: async () => {
+          asked()
+          await reading
+          return []
+        },
+      })
+      const creating = r.machines.create(lease, body())
+      await started
+      await r.machines.stop()
+      read()
+      await assert.rejects(creating, (error) => {
+        assert(error instanceof Conflict)
+        assert.equal(
+          error.message,
+          'The master is stopping; make the machine once it is back',
+        )
+        return true
+      })
+      assert.equal(
+        r.database.db.prepare('SELECT count(*) AS n FROM test_machines').get()!
+          .n,
+        0,
+      )
+      assert.equal(r.provider.creates.length, 0)
+    })
+
     it('refuses with 503 while a spend source cannot be read', async () => {
       const r = await rig({ dollars: 5 })
       r.spend.register({
@@ -848,7 +894,10 @@ describe('Test machines', function () {
     })
 
     it('destroys as stuck at 15 minutes when the host key never matches', async () => {
-      const r = await rig({ retryMs: 60_000 })
+      const r: Rig = await rig({
+        retryMs: 60_000,
+        onSleep: () => void reapStuck(r),
+      })
       r.provider.hold = true
       const { id } = await r.machines.create(lease, body())
       await until(() => state(r, id).state === 'destroyed', 'destroyed')
@@ -866,7 +915,10 @@ describe('Test machines', function () {
     })
 
     it('destroys as stuck when nothing answers SSH in 15 minutes, and waits for an address first', async () => {
-      const r = await rig({ retryMs: 120_000 })
+      const r: Rig = await rig({
+        retryMs: 120_000,
+        onSleep: () => void reapStuck(r),
+      })
       r.provider.address = undefined
       r.provider.get = async (): Promise<ProviderMachine> =>
         await Promise.resolve({
@@ -880,6 +932,31 @@ describe('Test machines', function () {
       assert.equal(
         state(r, id).reason,
         'stuck: the provider has not started it',
+      )
+    })
+
+    it('U1.5 leaves a machine stuck creating to the reaper, which destroys it once', async () => {
+      const r = await rig({ retryMs: 60_000 })
+      r.provider.hold = true
+      const { id } = await r.machines.create(lease, body())
+      // The bring-up keeps retrying past stuckMs and destroys nothing.
+      await until(
+        () => r.clock.now - state(r, id).created_at >= 20 * 60_000,
+        'twenty minutes of retries',
+      )
+      assert.equal(state(r, id).state, 'creating')
+      assert.deepEqual(r.provider.destroyed, [])
+      await reapStuck(r)
+      await until(() => state(r, id).state === 'destroyed', 'destroyed')
+      await reapStuck(r)
+      assert.match(state(r, id).reason!, /^stuck: /)
+      assert.deepEqual(r.provider.destroyed, ['p-1'])
+      const vias = r.database.db
+        .prepare("SELECT via FROM audit WHERE action='testMachine.destroy'")
+        .all()
+      assert.deepEqual(
+        vias.map((row) => row.via),
+        ['reaper stuck'],
       )
     })
 
@@ -1558,10 +1635,10 @@ describe('Test machines', function () {
     })
 
     it('releases with the TTL’s and stuck’s words, and an init failure’s DELETE with destroy, without holding the teardown', async () => {
-      const r = await pairedRig({ stuckMs: 60_000 }, [
-        'pair-1.example.com',
-        'pair-2.example.com',
-      ])
+      const r: Paired = await pairedRig(
+        { stuckMs: 60_000, onSleep: () => void reapStuck(r) },
+        ['pair-1.example.com', 'pair-2.example.com'],
+      )
       const ttl = r.machines
         .reapSources()
         .find((source) => source.kind === 'testMachines ttl')!
@@ -1783,7 +1860,10 @@ describe('Test machines', function () {
         r.database.db
           .prepare('UPDATE test_machines SET state=? WHERE id=?')
           .run(held, id)
+        // Two listings, the orphan reap's 5 minutes apart.
+        r.clock.now += 5 * 60_000
         assert.deepEqual(await orphan.due(r.clock.now), [])
+        r.clock.now += 5 * 60_000
         assert.deepEqual(await orphan.due(r.clock.now), [])
       }
       await r.machines.destroy(lease, id)

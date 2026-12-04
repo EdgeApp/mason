@@ -205,7 +205,7 @@ are on the [releases page](https://github.com/EdgeApp/maestro-d/releases) too.
 
 ```sh
 git clone https://github.com/EdgeApp/maestro-d
-cd maestro-d && make build            # installs both binaries in ~/.maestro-d/bin/
+cd maestro-d && make install-home     # builds, then installs the binaries in ~/.maestro-d/bin/
 export PATH="$HOME/.maestro-d/bin:$PATH"
 ```
 

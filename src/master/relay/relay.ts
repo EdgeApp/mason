@@ -138,7 +138,8 @@ export class SshRelay {
 
   /**
    * A `direct-tcpip` stream to `host:port` on the machine, over its onward
-   * connection, for PI's mesh. Refused for a machine that is not live.
+   * connection, for the cluster mesh's links to a machine no peer can dial.
+   * Refused for a machine that is not live.
    */
   async forward(
     machineId: string,
@@ -500,7 +501,20 @@ export class SshRelay {
     })
     server.pipe(onward).on('error', () => undefined)
     onward.pipe(server, { end: false })
-    onward.stderr.pipe(server.stderr, { end: false })
+    // stderr is ended on its own, and the channel only once it has finished:
+    // ssh2 drops what is still queued on stderr (the client's window full)
+    // when the channel ends, which would cut the tail of a failing command.
+    onward.stderr.pipe(server.stderr)
+    server.stderr.on('error', () => undefined)
+    let closed = false
+    let stderrWritten = false
+    const end = (): void => {
+      if (closed && stderrWritten) server.end()
+    }
+    server.stderr.once('finish', () => {
+      stderrWritten = true
+      end()
+    })
     onward.on(
       'exit',
       (
@@ -515,7 +529,8 @@ export class SshRelay {
       },
     )
     onward.on('close', () => {
-      server.end()
+      closed = true
+      end()
     })
     server.on('close', () => onward.close())
   }
