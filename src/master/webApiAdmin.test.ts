@@ -117,7 +117,9 @@ describe('Master web API: administration, Install apps and Devices', function ()
       {
         monthly: 200,
         spent: undefined,
+        pools: 0,
         testMachines: 0,
+        testStorage: 0,
         addressPairs: 0,
         deviceFarm: { ...none, byAccount: {} },
       },
