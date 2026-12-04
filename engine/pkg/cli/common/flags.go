@@ -31,6 +31,9 @@ type Flag[T any] struct {
 	Env     []string
 	Usage   string
 	Value   string // default, shown in help; not applied
+	// Hidden keeps the flag out of the help table: an accepted flag of a
+	// past release that the command no longer acts on.
+	Hidden bool
 	// apply receives the string form ("true"/"false" for bools) once per
 	// occurrence (slices) or once (everything else).
 	Apply func(o *T, v string) error
@@ -87,6 +90,9 @@ func One[T any](f Flag[T]) []Flag[T] { return []Flag[T]{f} }
 func FlagUsage[T any](flags []Flag[T]) string {
 	var b strings.Builder
 	for _, f := range flags {
+		if f.Hidden {
+			continue
+		}
 		names := "--" + f.Name
 		for _, a := range f.Aliases {
 			if len(a) == 1 {
