@@ -4034,3 +4034,37 @@ describe('Relay sessions in the master’s logs', function () {
     }
   })
 })
+
+describe('The master’s own lines in its system log', function () {
+  this.timeout(60_000)
+
+  it('U2.8 a committed resource event’s line is in the master node’s system log, read as any of its lines', async () => {
+    const top = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'resource-lines-'),
+    )
+    const c = await cluster(path.join(top, 'cluster'))
+    try {
+      const master = (): Master => c.master.master!
+      master().database.audit(
+        localOperator,
+        'testStorage.create',
+        'tm-lines-space',
+      )
+      // Not a resource event: no line.
+      master().database.audit(localOperator, 'testMachine.create', 'tm-lines')
+      const end = Date.now() + 10_000
+      let texts: string[] = []
+      while (texts.length === 0 && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        texts = (
+          await c.master.systemLogTail.lines({ q: 'tm-lines', limit: 10 })
+        ).lines.map((line) => line.text)
+      }
+      assert.deepEqual(texts, [
+        `testStorage.create tm-lines-space by ${localOperator.label}`,
+      ])
+    } finally {
+      await c.close()
+    }
+  })
+})
