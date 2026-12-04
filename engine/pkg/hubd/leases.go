@@ -1493,7 +1493,13 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	}
 	caller := daemon.CallerFrom(r.Context())
 	if req.Attach != nil && caller.Remote {
-		if e := checkRemoteAttachTo(req.Attach, s.computerShared(req.Device)); e != nil {
+		// With a selector no device is chosen yet, so whether the attach
+		// may be the computer's is Attach's call, with the device the
+		// selector gets (a remote selector lands on the computer only when
+		// it is shared). The other rules hold whatever the device, and
+		// refuse here, before any device is leased.
+		mayBeComputer := req.Select != nil || s.computerShared(req.Device)
+		if e := checkRemoteAttachTo(req.Attach, mayBeComputer); e != nil {
 			s.LogForbidden(r, e)
 			daemon.WriteError(w, e)
 			return
@@ -1561,6 +1567,9 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 			// never recorded, so its end records nothing.
 			_ = s.endLease(entry, endAttachFailed)
 			s.recordLease(daemon.RecordContextFrom(r), entry, entry.device, audit.LeaseAcquire, nil, audit.ResultFailed, ae.Message)
+			if ae.Code == daemon.CodeForbidden {
+				s.LogForbidden(r, ae)
+			}
 			daemon.WriteError(w, ae)
 			return
 		}
