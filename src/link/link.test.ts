@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createTlsServer } from 'node:tls'
-import type { AddressInfo } from 'node:net'
+import { connect, type AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
@@ -203,6 +203,68 @@ describe('Master-dialed links', function () {
       'x:70000',
     ])
       assert.throws(() => parseAddress(bad))
+  })
+
+  it('U4.1 parses machine:tm-<id>[:port], a test machine reached through the relay, and refuses a malformed id', () => {
+    assert.deepEqual(parseAddress('machine:tm-abcdef2345'), {
+      host: 'machine:tm-abcdef2345',
+      port: 9310,
+    })
+    assert.deepEqual(parseAddress('machine:tm-abcdef2345:9311'), {
+      host: 'machine:tm-abcdef2345',
+      port: 9311,
+    })
+    for (const bad of [
+      'machine:',
+      'machine:tm-abc',
+      'machine:tm-ABCDEF2345',
+      'machine:tm-abcdef2341',
+      'machine:tm-abcdef23456',
+      'machine:xx-abcdef2345',
+      'machine:tm-abcdef2345:0',
+      'machine:tm-abcdef2345:70000',
+    ])
+      assert.throws(() => parseAddress(bad), /Invalid/)
+  })
+
+  it('U4.2 the registry dials a machine: node through relay.forward(id, port) and a nomac: node through pools.tunnel', async () => {
+    const relayedNode = await worker('relayed')
+    const macNode = await worker('mac')
+    const m = await master('m')
+    try {
+      const forwards: Array<[string, number]> = []
+      const tunnels: Array<[string, number]> = []
+      // The fake relay and tunnel reach each worker's link listener on loopback.
+      m.master!.relay.forward = async (machine, port): Promise<Duplex> => {
+        forwards.push([machine, port])
+        return connect({ host: '127.0.0.1', port })
+      }
+      m.master!.pools.tunnel = async (host, port): Promise<Duplex> => {
+        tunnels.push([host, port])
+        return connect({ host: '127.0.0.1', port })
+      }
+      const relayedRecord = await m.registry!.add(
+        `machine:tm-abcdef2345:${relayedNode.link!.port}`,
+        keyOf(relayedNode),
+      )
+      assert.equal(relayedRecord.host, 'machine:tm-abcdef2345')
+      const macRecord = await m.registry!.add(
+        `nomac:ses_mac:${macNode.link!.port}`,
+        keyOf(macNode),
+      )
+      assert.equal(macRecord.host, 'nomac:ses_mac')
+      await until(
+        () =>
+          m.registry!.link(relayedRecord.fingerprint) != null &&
+          m.registry!.link(macRecord.fingerprint) != null,
+      )
+      assert.deepEqual(forwards[0], ['tm-abcdef2345', relayedNode.link!.port])
+      assert.deepEqual(tunnels[0], ['nomac:ses_mac', macNode.link!.port])
+    } finally {
+      await m.close()
+      await macNode.close()
+      await relayedNode.close()
+    }
   })
 
   it('pairs a worker once with its key, sets it up from the master and redials it', async () => {
