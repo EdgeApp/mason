@@ -22,7 +22,8 @@ LINT_GOOS ?=
 
 GORELEASER ?= go run github.com/goreleaser/goreleaser/v2@v2.20.3
 
-ENGINE_COMMANDS := maestro-d maestro-d-hub mason-engine mason
+# engine/Makefile's COMMANDS, read from it so the two never drift.
+ENGINE_COMMANDS := $(shell sed -n 's/^COMMANDS=//p' engine/Makefile)
 
 # The binaries (maestro-d, maestro-d-hub, mason-engine, mason) in
 # dist/engine/bin and the drivers in dist/engine/drivers. engine/'s build

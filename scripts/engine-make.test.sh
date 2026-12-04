@@ -114,6 +114,14 @@ else
   fail "make -n -C engine install-home INSTALL_DIR=$dir does not print the copy: $(cat "$work/install-home")"
 fi
 
+# engine-build stages the same commands engine/Makefile builds.
+dry "$work/engine-build-copy" -C "$root" engine-build
+if grep -qF "for cmd in $commands; do" "$work/engine-build-copy"; then
+  echo "ok: make -n engine-build stages $commands into dist/engine/bin"
+else
+  fail "make -n engine-build does not stage engine/Makefile's COMMANDS ($commands): $(cat "$work/engine-build-copy")"
+fi
+
 # Nothing names install-home but the target itself.
 if grep -nE 'install-home' "$root/engine/Makefile" "$root/Makefile" |
   grep -vE '^[^:]+:[0-9]+:(\.PHONY:|install-home:|#)' >"$work/refs"; then
