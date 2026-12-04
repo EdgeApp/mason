@@ -26,6 +26,7 @@ import {
   fakeEngineBinary,
   fakeEngineStarts,
   setFakeAdminListing,
+  setFakeAdminListingBody,
 } from '../test/fakeEngine.js'
 import { EngineSupervisor } from './engine.js'
 import {
@@ -431,6 +432,31 @@ describe("A node's device configuration", function () {
     await until(() => h.reports.length === 4, 5000, 'the link-up report')
     assert.deepEqual(h.reports[3], [{ id: 'w-3' }])
     assert.deepEqual(ownDevices([{ id: 'a@w@x' }, 'x', { id: '' }], 'w'), [])
+  })
+
+  it('a listing that is not JSON is a skipped report, said once; the node goes on and reports the next listing', async () => {
+    const h = await harness('report-raw', {
+      before: ({ home }) => setFakeAdminListingBody(home, '<html>down</html>'),
+    })
+    const said = (): number =>
+      h.lines.filter((line) => line.includes('device listing is not JSON'))
+        .length
+    await until(() => said() >= 1 || undefined, 10_000, 'the log line')
+    // The first discovery at READY and two more polls: still one line, no report.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(said(), 1, h.lines.join('\n'))
+    assert.equal(h.reports.length, 0)
+    assert.equal(await h.node.ownDevices(), undefined)
+    setFakeAdminListingBody(h.home, undefined)
+    setFakeAdminListing(h.home, { devices: [{ id: 'w-1@${name}' }] })
+    await until(() => h.reports.length === 1, 5000, 'the report after')
+    assert.deepEqual(h.reports[0], [{ id: 'w-1' }])
+    // Unreadable again: said again, once.
+    setFakeAdminListingBody(h.home, 'not json')
+    await until(() => said() === 2 || undefined, 5000, 'the second line')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(said(), 2)
+    assert.equal(h.reports.length, 1)
   })
 
   it('ends only the named device’s leases', async () => {

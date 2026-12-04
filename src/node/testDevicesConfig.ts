@@ -170,6 +170,8 @@ const seconds = (n: number): string => `${Math.round(n)}s`
 export class TestDevicesNode {
   private state: State | undefined
   private lastReport: string | undefined
+  /** The engine's last listing was not JSON: said once, until one is read. */
+  private listingUnreadable = false
   private poll: NodeJS.Timeout | undefined
   private stopped = false
   private applying: Promise<unknown> = Promise.resolve()
@@ -725,21 +727,42 @@ export class TestDevicesNode {
     } catch {
       return undefined
     }
-    const listed = asMaybe(asObject({ devices: asArray(asUnknown) }))(
-      JSON.parse(body) as unknown,
-    )?.devices
+    // A listing that is not JSON is a skipped report, said once, not a crash.
+    let listed: unknown[] | undefined
+    try {
+      listed = asMaybe(asObject({ devices: asArray(asUnknown) }))(
+        JSON.parse(body) as unknown,
+      )?.devices
+    } catch (error) {
+      if (!this.listingUnreadable)
+        this.options.log(
+          `testDevices: the engine's device listing is not JSON: ${(error as Error)?.message ?? String(error)}`,
+        )
+      this.listingUnreadable = true
+      return undefined
+    }
+    this.listingUnreadable = false
     if (listed == null) return undefined
     return ownDevices(listed, engine.name)
   }
 
-  /** Reports the engine's devices when they changed (or always, at link up). */
+  /**
+   * Reports the engine's devices when they changed (or always, at link up).
+   * Never rejects: its callers do not wait for it.
+   */
   private async discover(force: boolean): Promise<void> {
     if (this.stopped) return
-    const devices = await this.ownDevices()
-    if (devices == null) return
-    const text = JSON.stringify(devices)
-    if (!force && text === this.lastReport) return
-    if (this.options.report(devices)) this.lastReport = text
+    try {
+      const devices = await this.ownDevices()
+      if (devices == null) return
+      const text = JSON.stringify(devices)
+      if (!force && text === this.lastReport) return
+      if (this.options.report(devices)) this.lastReport = text
+    } catch (error) {
+      this.options.log(
+        `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
   }
 
   /** The seed's configuration: `--share-device` names matched to ids, every own device for `shareLocal`. */
