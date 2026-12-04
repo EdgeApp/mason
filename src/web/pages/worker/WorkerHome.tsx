@@ -74,7 +74,7 @@ function Devices({
       <ul className="m-list" aria-label="Devices">
         {devices.data.map((device) => {
           const local = device.localId ?? device.id.replace(/@[^@]*$/, '')
-          const leased = device.lease != null && device.lease.startsAt == null
+          const leased = device.lease != null
           return (
             <li className="m-list__row" key={device.id} data-device={device.id}>
               <span className="m-list__main">

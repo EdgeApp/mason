@@ -83,6 +83,7 @@ function open(
           lease: {
             holder: 'account:9',
             label: 'e6',
+            startsAt: '2025-06-01T00:00:00Z',
             expiresAt: '2030-01-01T00:00:00Z',
           },
         }),
@@ -113,8 +114,10 @@ describe('The worker’s page', () => {
     await screen.findByText('Pixel 8')
     screen.getByText('iPhone 13 Pro')
     assert.equal(screen.queryByText('Elsewhere'), null)
-    screen.getByText('Leased: e6')
-    screen.getByText('Free')
+    const row = (id: string): HTMLElement =>
+      document.querySelector(`[data-device="${id}"]`) as HTMLElement
+    within(row('pixel@w1')).getByText('Leased: e6')
+    within(row('iphone@w1')).getByText('Free')
     screen.getByText('Connected')
     screen.getByText('master.example')
     screen.getByText('https://master.example:19501')
