@@ -38,6 +38,10 @@ var hubStartFlags = common.FlagSet(outputFlags, []dflag{
 		func(o *daemonOpts, v string) { o.hub.name = v }),
 	common.StringFlag("listen", "Address of the client and peer listener (default :7433, every interface)", []string{"MAESTRO_D_LISTEN"},
 		func(o *daemonOpts, v string) { o.HTTPAddr = v }),
+	// The removed dashboard's port: a LaunchAgent installed by an earlier
+	// release still passes it, so it is accepted and ignored.
+	ignored(common.StringFlag("web-port", "Ignored: the hub has no dashboard", []string{"MAESTRO_D_HUB_WEB_PORT"},
+		func(o *daemonOpts, v string) { o.hub.webPortIgnored = true })),
 	common.StringFlag("advertise", "HOST:PORT peers are told to dial (default: the address each peer reaches this hub at)", nil,
 		func(o *daemonOpts, v string) { o.hub.advertise = v }),
 	{Name: "peer", Kind: common.Slice, Usage: "A hub to link with, HOST[:PORT] (https:// for TLS); repeatable",
@@ -83,6 +87,12 @@ var hubStartFlags = common.FlagSet(outputFlags, []dflag{
 	common.IntFlag("start-timeout", "Seconds to wait for the detached hub to become ready (default 30)", nil,
 		func(o *daemonOpts, v int) { o.StartTimeout = v }),
 })
+
+// ignored marks a flag of a past release that is accepted but acts on nothing.
+func ignored(f dflag) dflag {
+	f.Hidden = true
+	return f
+}
 
 var hubStopFlags = common.FlagSet(outputFlags, []dflag{
 	common.BoolFlag("end-leases", "End active leases and shut down devices they booted", nil, func(o *daemonOpts, v bool) { o.endLeases = v }),
@@ -362,6 +372,9 @@ func runHubStart(ctx context.Context, o *daemonOpts, args []string) (startErr er
 	}
 	fsage.UnlockFile(probe)
 	warnLegacyService()
+	if o.hub.webPortIgnored {
+		common.Progress("note: --web-port is ignored; the hub has no dashboard (Mason's Test devices page replaces it)")
+	}
 
 	if !o.hub.foreground && ServiceInstalled() {
 		// The service owns the hub process: start it through launchd.
