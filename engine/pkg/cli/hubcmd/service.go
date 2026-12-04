@@ -128,6 +128,12 @@ func warnLegacyService() {
 	if len(a) >= 3 && filepath.Base(a[0]) == "maestro-d" && a[1] == "hub" && a[2] == "start" {
 		common.Progress("legacy LaunchAgent runs maestro-d hub start; update it with maestro-d-hub service install")
 	}
+	for _, arg := range a {
+		if arg == "--web-port" || strings.HasPrefix(arg, "--web-port=") {
+			common.Progress("the LaunchAgent passes --web-port, which the hub ignores; drop it with maestro-d-hub service install")
+			break
+		}
+	}
 }
 
 func serviceUnsupported() error {
