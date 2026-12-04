@@ -682,9 +682,11 @@ export class TestMachines extends EventEmitter {
         accept,
       ))
     } else resolved = await this.resolveRequest(request, accept)
-    // The first hour at the resolved size's price, held for two minutes,
-    // until the row's own metered hours count it: concurrent creates are
-    // checked one at a time, so the ones past the budget are refused.
+    // The first hour at the resolved size's price, held for a fixed two
+    // minutes: concurrent creates are checked one at a time, so the ones
+    // past the budget are refused. The hold is no hand-off to the row's
+    // own spend, which prorates its minutes: while it lasts the full hour
+    // is counted on top of them, an over-count that fails closed.
     const reservation = await this.options.spend.checkBudget(
       budget,
       'testMachines',
