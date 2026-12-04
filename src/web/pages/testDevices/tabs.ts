@@ -1,10 +1,10 @@
-// The Test devices page's tabs: a list other code appends to (P7's Test
-// commands tab is mounted here), each shown on the nodes it names to a
-// viewer holding its permission.
+// The Test devices page's tabs: Devices, Nodes and Test commands, each
+// shown on the nodes it names to a viewer holding its permission.
 import type { ComponentType } from 'react'
 import type { Permission } from '../../../shared/permissions.js'
 import { DevicesTab } from './DevicesTab.js'
 import { NodesTab } from './NodesTab.js'
+import { TestCommandsTab } from './TestCommandsTab.js'
 
 export interface TestDevicesTab {
   /** The `?tab=` value. */
@@ -33,7 +33,20 @@ export const nodesTab: TestDevicesTab = {
   Component: NodesTab,
 }
 
-export const testDevicesTabs: TestDevicesTab[] = [devicesTab, nodesTab]
+/** Test commands: the device-command records, on the master and the host, for readers of the audit log. */
+export const commandsTab: TestDevicesTab = {
+  id: 'commands',
+  label: 'Test commands',
+  permission: 'audit.read',
+  profiles: ['master', 'host'],
+  Component: TestCommandsTab,
+}
+
+export const testDevicesTabs: TestDevicesTab[] = [
+  devicesTab,
+  nodesTab,
+  commandsTab,
+]
 
 /** The tabs a viewer sees on a node, in order. */
 export const visibleTabs = (
