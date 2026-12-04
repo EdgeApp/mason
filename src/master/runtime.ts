@@ -82,7 +82,7 @@ import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { addressPairsArea } from './addresses/settings.js'
 import { withAddressPairs } from './addresses/capabilities.js'
-import { CloudSpend } from './machines/spend.js'
+import { BudgetRefusal, CloudSpend } from './machines/spend.js'
 import { OnwardConnections, sshKeyPair } from './relay/onward.js'
 import {
   auditRecords,
@@ -1300,21 +1300,19 @@ export class Master {
         this.cloudHosts.provider(account),
       spaces: this.spacesOptions,
       // The one budget, read live as a test-machine create reads it.
+      // A spent budget is test storage's 409, one that cannot be read its 503.
       budgetRefusal: async (): Promise<string | undefined> => {
         const budget =
           (this.settings.value('cloud') as CloudSetting | undefined)
             ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
-        let spent: number
         try {
-          spent = await this.cloudSpend.total()
+          await this.cloudSpend.checkBudget(budget, 'testStorage', 0)
+          return undefined
         } catch (error) {
-          throw new TestStorageUnavailable(
-            `The monthly cloud budget cannot be checked: ${(error as Error).message}`,
-          )
+          if (!(error instanceof BudgetRefusal)) throw error
+          if (error.status === 409) return error.message
+          throw new TestStorageUnavailable(error.message)
         }
-        return spent >= budget
-          ? `The monthly cloud budget of $${budget} is spent`
-          : undefined
       },
       ...(options.testStorage?.tickMs == null
         ? {}

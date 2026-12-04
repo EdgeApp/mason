@@ -274,9 +274,23 @@ describe('Apple signing on a worker', function () {
     'U14.5 a stage keychain with the real security tool: appended to the search list and removed, another program’s entry kept, the default keychain untouched',
     async () => {
       const security = (args: string[]): string =>
-        execFileSync('/usr/bin/security', args, { encoding: 'utf8' })
+        execFileSync('/usr/bin/security', args, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      // Under a scratch HOME, as the gate runs, the user domain has no default
+      // keychain (and an empty search list): that is a state to keep too.
+      const defaultKeychain = (): string => {
+        try {
+          return security(['default-keychain', '-d', 'user'])
+        } catch (error) {
+          const stderr = String((error as { stderr?: unknown }).stderr ?? '')
+          if (/default keychain could not be found/i.test(stderr)) return 'none'
+          throw error
+        }
+      }
       const before = parseKeychains(security(['list-keychains', '-d', 'user']))
-      const defaultBefore = security(['default-keychain', '-d', 'user'])
+      const defaultBefore = defaultKeychain()
       const dir = root('keychain-')
       const signing = signingFixture()
       const keychain = stageKeychainPath(dir, 'job/ship/1')
@@ -328,7 +342,7 @@ describe('Apple signing on a worker', function () {
         parseKeychains(security(['list-keychains', '-d', 'user'])),
         before,
       )
-      assert.equal(security(['default-keychain', '-d', 'user']), defaultBefore)
+      assert.equal(defaultKeychain(), defaultBefore)
     },
   )
 

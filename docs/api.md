@@ -1493,7 +1493,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
 | `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                          | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares.                            | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                              | `settings.change` |
@@ -1858,14 +1858,48 @@ area.
 The month's spend counts pool machine time, snapshot storage, test
 machines' time (section 20) and their snapshots (section 22), test
 storage's stored bytes (section 19) at $0.02 per GiB-month, and Device
-Farm's sessions (Device Farm, below). A test machine or test Space create
-reads it when it is asked, and is 409 `The monthly cloud budget of $<n> is
-spent` once it is at or over the budget, or 503 `The monthly cloud budget
-cannot be checked: <why>` when a part of it cannot be read. The pools read
+Farm's sessions (Device Farm, below). A test machine, snapshot or test
+Space create reads it when it is asked, and is 409 `The monthly cloud
+budget of $<n> is spent` once it is at or over the budget, or 503 `The
+monthly cloud budget cannot be checked: <why>` when a part of it cannot be
+read. Creates are checked one at a time. A test machine's create checks
+before any provider is asked, then reserves its first hour at the
+resolved size's price for two minutes, until its own row's hours count
+it: it is refused with the same 409 when that hour would pass the budget,
+so of several concurrent creates only those the budget covers are made.
+A reservation is released at once when the create is refused after it. A
+snapshot and a test Space check with $0 and reserve nothing. Live
+reservations count in the spend the pools read and in
+`GET /api/v2/cloud/budget` as `pending`. A $0 budget is spent from the
+start. The pools read
 it every 15 seconds while there is a pool or anything has spent this month:
 at or over the budget they start no machine and retire idle ones, and
 while it cannot be read they start no machine; Device Farm launches no new
 phone while either holds.
+
+While a $1-an-hour machine's first hour is held, `GET /api/v2/cloud/budget`
+answers each kind's share and the hold:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const reserved: CloudBudget = {
+  monthly: 200,
+  spent: 19.5,
+  pools: 10,
+  testMachines: 5,
+  testStorage: 1.5,
+  pending: 1,
+  addressPairs: 0,
+  deviceFarm: {
+    dollars: 2,
+    minutes: 12,
+    sessions: 2,
+    running: 0,
+    byAccount: {},
+  },
+};
+```
 
 ### Device Farm
 
@@ -3893,11 +3927,14 @@ export const request: TestMachineRequest = {
   host, a larger create gets the host's 413 `The request is over the 512 KB
   a host forwards; send it to the master directly`. Send a large script to
   the master's own target.
-- **The budget.** Test machines, cloud pools and test storage share the
-  one `cloud.monthlyBudget` (section 12). When this month's spend is at
-  or over it, the answer is 409 `The monthly cloud budget of $<n> is
+- **The budget.** Test machines, cloud pools, test storage and Device
+  Farm share the one `cloud.monthlyBudget` (section 12). When this
+  month's spend is at or over it, or the resolved size's first hour
+  would pass it, the answer is 409 `The monthly cloud budget of $<n> is
   spent`; while a part of it cannot be read, 503 `The monthly cloud
-  budget cannot be checked: <why>`.
+  budget cannot be checked: <why>`. The first check comes before any
+  provider is asked; the first hour is reserved for two minutes once the
+  request is resolved (section 12, "Cloud budget").
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
 
@@ -4011,11 +4048,16 @@ export const spend: TestMachineSpend = {
 
 `GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
 across pools, test machines and their snapshots, test storage and Device
-Farm, priced when the request is answered), `testMachines` (the test
-machines' share, their snapshots' storage included), and `addressPairs` (the address pool's dollars, outside `spent`
-and the budget; §21). The Nodes page's Cloud pools card reads `This month:
-$<spent> of $<monthly>, test machines $<x>.` The budget warnings (80% and
-spent) show in the master's notices whether or not it has a pool.
+Farm, and live reservations, priced when the request is answered), each
+kind's share of it: `pools`, `testMachines` (their snapshots' storage
+included), `testStorage` and `deviceFarm`, `pending` (dollars creates
+have reserved and not yet written as their own rows, present only while
+one is held), and `addressPairs` (the address pool's dollars, outside
+`spent` and the budget; §21). The Nodes page's Cloud pools card reads
+`This month: $<spent> of $<monthly>: pools $<a>, test machines $<b>, test
+storage $<c>, Device Farm $<d>.`, with `, pending $<p>` while a
+reservation is held. The budget warnings (80% and spent) show in the
+master's notices whether or not it has a pool.
 
 ### The testMachines setting
 
@@ -4750,7 +4792,8 @@ export const request: TestSnapshotRequest = {
   like `live`.
 - **Refusals**, in this order: the provider (409, above); the budget, when
   this month's cloud spend is at or over `cloud.monthlyBudget` (409 `The
-  monthly cloud budget of $<n> is spent`); a machine busy with another
+  monthly cloud budget of $<n> is spent`) or cannot be read (503 `The
+  monthly cloud budget cannot be checked: <why>`); a machine busy with another
   snapshot or a restore (409 `Test machine <id> is busy: snapshot ts-… is
   being taken`); a machine that is not `ready` or `init-failed` (409 `Test
   machine <id> is <state>`); a taken name (409). Any other body field is 400.

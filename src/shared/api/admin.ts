@@ -80,8 +80,17 @@ export interface CloudBudget {
    * snapshots, test storage, and Device Farm.
    */
   spent?: number
+  /** The pools' share of `spent`: their machines and snapshots. */
+  pools?: number
   /** The test machines' share of `spent`, their snapshots' storage included. */
   testMachines?: number
+  /** Test storage's share of `spent`: its Spaces' stored bytes. */
+  testStorage?: number
+  /**
+   * Dollars creates have reserved and not yet written as their own rows
+   * (a test machine's first hour, two minutes); absent while none is held.
+   */
+  pending?: number
   /**
    * This month's dollars for the address pool's unassigned reserved IPs,
    * outside `spent` and the budget.
@@ -186,7 +195,10 @@ export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
   notice: asOptional(asString),
   spent: asOptional(asNumber),
+  pools: asOptional(asNumber),
   testMachines: asOptional(asNumber),
+  testStorage: asOptional(asNumber),
+  pending: asOptional(asNumber),
   addressPairs: asOptional(asNumber),
   deviceFarm: asOptional(
     asObject({

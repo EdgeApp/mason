@@ -50,7 +50,7 @@ import {
   type PlatformOffer,
 } from './providers.js'
 import type { TestMachinesSetting } from './settings.js'
-import { CloudSpend } from './spend.js'
+import { BudgetRefusal, CloudSpend } from './spend.js'
 
 const lease: Actor = {
   role: 'manager',
@@ -665,6 +665,145 @@ describe('Test machines', function () {
       assert.equal(r.provider.creates.length, 0)
     })
 
+    /** An offer whose one size costs `price` an hour. */
+    const priced = (price: number): PlatformOffer =>
+      offer({
+        sizes: [
+          {
+            slug: 's-1vcpu-1gb',
+            cores: 1,
+            memoryGb: 1,
+            diskGb: 25,
+            priceHourly: price,
+          },
+        ],
+      })
+    const pending = async (r: Rig): Promise<number[]> =>
+      (await r.spend.month())
+        .filter((row) => row.kind === 'pending')
+        .map((row) => row.dollars)
+    const rows = (r: Rig): number =>
+      r.database.db.prepare('SELECT count(*) AS n FROM test_machines').get()!
+        .n as number
+
+    it('U3.4 of two concurrent creates under a $1.01 budget at $1 an hour, one is made and one refused', async () => {
+      const r = await rig({ dollars: 1.01 })
+      r.provider.offers = [priced(1)]
+      const results = await Promise.allSettled([
+        r.machines.create(lease, body()),
+        r.machines.create(lease, body()),
+      ])
+      const made = results.filter((result) => result.status === 'fulfilled')
+      assert.equal(made.length, 1)
+      assert.equal(made[0]!.value.state, 'creating')
+      const refused = results.find((result) => result.status === 'rejected')
+      assert(refused?.reason instanceof BudgetRefusal)
+      assert.equal(refused.reason.status, 409)
+      assert.equal(
+        refused.reason.message,
+        'The monthly cloud budget of $1.01 is spent',
+      )
+      assert.equal(rows(r), 1)
+      // The made machine's first hour is held for two minutes.
+      assert.deepEqual(await pending(r), [1])
+      r.clock.now += 120_000
+      assert.deepEqual(await pending(r), [])
+    })
+
+    it('U3.5 a create refused after its reservation releases it: a refusal in insert() and a failed insert', async () => {
+      const r = await rig({
+        outbound: (): { origin: string; pin: string } => ({
+          origin: '',
+          pin: '',
+        }),
+      })
+      r.provider.offers = [{ ...priced(1), reach: 'outbound' }]
+      await assert.rejects(
+        r.machines.create(lease, body()),
+        (error) => error instanceof MachineRefusal && error.status === 502,
+      )
+      assert.deepEqual(await pending(r), [])
+      assert.equal(await r.spend.total(), 0)
+      r.provider.offers = [priced(1)]
+      r.database.db.exec(
+        "CREATE TRIGGER clash BEFORE INSERT ON test_machines BEGIN SELECT RAISE(ABORT, 'a name clash'); END",
+      )
+      await assert.rejects(r.machines.create(lease, body()), /a name clash/)
+      assert.deepEqual(await pending(r), [])
+      assert.equal(rows(r), 0)
+      assert.equal(r.provider.creates.length, 0)
+    })
+
+    it('U3.6 a create at a spent budget is refused before any provider is asked', async () => {
+      const r = await rig({ dollars: 0 })
+      let asked = 0
+      const platforms = r.provider.platforms
+      r.provider.platforms = async (): Promise<{
+        offers: PlatformOffer[]
+        skipped: number
+      }> => {
+        asked++
+        return await platforms()
+      }
+      await assert.rejects(r.machines.create(lease, body()), (error) => {
+        assert(error instanceof BudgetRefusal)
+        assert.equal(error.status, 409)
+        assert.equal(error.message, 'The monthly cloud budget of $0 is spent')
+        return true
+      })
+      assert.equal(asked, 0)
+      const open = await rig({ dollars: 5 })
+      const openPlatforms = open.provider.platforms
+      open.provider.platforms = async (): Promise<{
+        offers: PlatformOffer[]
+        skipped: number
+      }> => {
+        asked++
+        return await openPlatforms()
+      }
+      await open.machines.create(lease, body())
+      assert.equal(asked, 1)
+    })
+
+    it('U3.12 writes no row and releases the reservation for a create whose reservation check runs across stop()', async () => {
+      const r = await rig({ dollars: 5 })
+      const before = await r.spend.total()
+      let reads = 0
+      let read!: () => void
+      const reading = new Promise<void>((resolve) => (read = resolve))
+      let asked!: () => void
+      const started = new Promise<void>((resolve) => (asked = resolve))
+      r.spend.register({
+        kind: 'held',
+        spends: () => true,
+        rows: async () => {
+          // The first read is the check before resolution; the second the
+          // reservation's.
+          if (++reads === 2) {
+            asked()
+            await reading
+          }
+          return []
+        },
+      })
+      const creating = r.machines.create(lease, body())
+      await started
+      await r.machines.stop()
+      read()
+      await assert.rejects(creating, (error) => {
+        assert(error instanceof Conflict)
+        assert.equal(
+          error.message,
+          'The master is stopping; make the machine once it is back',
+        )
+        return true
+      })
+      assert.equal(rows(r), 0)
+      assert.equal(r.provider.creates.length, 0)
+      assert.deepEqual(await pending(r), [])
+      assert.equal(await r.spend.total(), before)
+    })
+
     it('U1.6 writes no row for a create whose budget read runs across stop()', async () => {
       const r = await rig({ dollars: 5 })
       let read!: () => void
@@ -709,7 +848,7 @@ describe('Test machines', function () {
           await Promise.reject(new Error('DigitalOcean has no size s-old')),
       })
       await assert.rejects(r.machines.create(lease, body()), (error) => {
-        assert(error instanceof MachineRefusal)
+        assert(error instanceof BudgetRefusal)
         assert.equal(error.status, 503)
         assert.equal(
           error.message,
