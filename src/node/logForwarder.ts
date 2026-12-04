@@ -149,6 +149,8 @@ export class LogForwarder {
 export function logNodeMethods(options: {
   capture?: SystemLogCapture
   tail?: SystemLogTail
+  /** The short local tail kept while logs are shipped (P8), given `tailMb`. */
+  localTail?: { apply(flags: { system: boolean; tailMb: number }): void }
 }): MethodTable {
   return {
     requests: {
@@ -160,9 +162,13 @@ export function logNodeMethods(options: {
     },
     events: {
       [LOGS_CONFIGURE]: (params): void => {
-        options.capture?.setEnabled(
-          (params as { system?: unknown } | undefined)?.system === true,
-        )
+        const { system, tailMb } = (params ?? {}) as {
+          system?: unknown
+          tailMb?: unknown
+        }
+        options.capture?.setEnabled(system === true)
+        if (typeof tailMb === 'number')
+          options.localTail?.apply({ system: system === true, tailMb })
       },
     },
   }
