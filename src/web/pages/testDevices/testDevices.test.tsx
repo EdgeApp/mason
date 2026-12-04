@@ -893,6 +893,77 @@ describe('Test devices → Nodes', () => {
     })
   })
 
+  it('says WebDriverAgent is not built yet when no build started, and a save keeps a lease maximum’s seconds while its minutes are unchanged', async () => {
+    let put:
+      | { devices: Array<{ id: string; leaseMaxSeconds?: number }> }
+      | undefined
+    const stored = workerView({
+      shared: [
+        {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          leaseMaxSeconds: 5430,
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      wda: { state: 'pending', builds: [] },
+    })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': stored,
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        put = JSON.parse(String(init.body))
+        return new Response(JSON.stringify(stored))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    await within(sheet).findByText('WebDriverAgent not built yet')
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Build again' }),
+      null,
+    )
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    assert.equal(
+      (within(pixel).getByLabelText(/^Lease maximum/) as HTMLInputElement)
+        .value,
+      '91',
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the PUT')
+    assert.equal(put!.devices[0]!.leaseMaxSeconds, 5430)
+    // Changed minutes are sent as minutes.
+    put = undefined
+    fireEvent.change(within(pixel).getByLabelText(/^Lease maximum/), {
+      target: { value: '30' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the second PUT')
+    assert.equal(put!.devices[0]!.leaseMaxSeconds, 1800)
+  })
+
+  it('builds WebDriverAgent again from a failed node’s editor', async () => {
+    let posted = 0
+    openNodes({
+      'POST /api/v2/nodes/fp-w2/wda/build': () => {
+        posted += 1
+        return new Response(JSON.stringify({ started: true }))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w2' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w2’s test devices',
+    })
+    fireEvent.click(
+      await within(sheet).findByRole('button', { name: 'Build again' }),
+    )
+    await until(() => posted === 1, 'the POST')
+  })
+
   it('unshares in the PUT, and unshares a leased device and ends its lease at once', async () => {
     let put: { devices: Array<{ id: string }> } | undefined
     const deleted: string[] = []

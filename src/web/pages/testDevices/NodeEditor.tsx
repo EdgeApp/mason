@@ -5,8 +5,10 @@
 // listed), and a lease maximum; Unshare drops it (a leased one waits for
 // its lease), and "Unshare and end lease" ends the lease first. The node's
 // own screen (`mac`) and the adb path are here too. Save is one PUT of the
-// whole configuration.
+// whole configuration. "Build again" rebuilds WebDriverAgent for a node
+// whose build failed or is ready.
 import { useState, type JSX } from 'react'
+import { asUnknown } from 'cleaners'
 import {
   asNodeDevicesView,
   asTestSecretsSetting,
@@ -17,6 +19,7 @@ import {
   type DiscoveredDeviceView,
   type NodeDeviceInput,
   type NodeDevicesView,
+  wdaBuildPath,
 } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
 import { useResource } from '../../hooks/useResource.js'
@@ -36,6 +39,8 @@ export interface DraftDevice {
   capabilities: string
   shaping: string
   leaseMaxMinutes: string
+  /** The seconds the row holds, sent back while the minutes shown for them are unchanged. */
+  leaseMaxSeconds?: number
 }
 
 /** The form's devices from a node's view. */
@@ -50,11 +55,16 @@ export function draftOf(view: NodeDevicesView): DraftDevice[] {
         : JSON.stringify(device.capabilities, null, 2),
     shaping:
       device.shaping == null ? '' : JSON.stringify(device.shaping, null, 2),
-    leaseMaxMinutes:
-      device.leaseMaxSeconds == null
-        ? ''
-        : String(Math.round(device.leaseMaxSeconds / 60)),
+    leaseMaxMinutes: minutesOf(device.leaseMaxSeconds),
+    ...(device.leaseMaxSeconds == null
+      ? {}
+      : { leaseMaxSeconds: device.leaseMaxSeconds }),
   }))
+}
+
+/** Seconds as the form's whole minutes; empty for none. */
+function minutesOf(seconds: number | undefined): string {
+  return seconds == null ? '' : String(Math.round(seconds / 60))
 }
 
 /** A JSON object field: the object, none for an empty field, or why it is not one. */
@@ -99,6 +109,12 @@ export function inputOf(devices: readonly DraftDevice[]): {
       if (minutes !== '') {
         if (!/^[0-9]+$/.test(minutes) || Number(minutes) < 1)
           errors[`${device.id}.leaseMax`] = 'Enter whole minutes, 1 or more.'
+        else if (
+          device.leaseMaxSeconds != null &&
+          minutes === minutesOf(device.leaseMaxSeconds)
+        )
+          // Unchanged: the seconds the row holds, not rounded to minutes.
+          entry.leaseMaxSeconds = device.leaseMaxSeconds
         else entry.leaseMaxSeconds = Number(minutes) * 60
       }
     }
@@ -344,8 +360,24 @@ export function NodeEditor({
       setBusy(false)
     }
   }
+  const buildAgain = async (): Promise<void> => {
+    setBusy(true)
+    setFailure(undefined)
+    try {
+      await client.post(wdaBuildPath(fingerprint), asUnknown, {
+        body: {},
+      })
+      toast({ text: 'Building WebDriverAgent again', icon: 'check_circle' })
+      read.reload()
+    } catch (error) {
+      setFailure((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
   const applied = view == null ? undefined : appliedState(view)
   const wda = view == null ? undefined : wdaState(view)
+  const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
   const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
   return (
     <>
@@ -384,6 +416,17 @@ export function NodeEditor({
               )}
               {wda != null && (
                 <StatusPill status={wda.status} label={wda.label} />
+              )}
+              {rebuild && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="refresh"
+                  busy={busy}
+                  onClick={() => void buildAgain()}
+                >
+                  Build again
+                </Button>
               )}
             </div>
             {failure != null && (

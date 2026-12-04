@@ -75,6 +75,8 @@ export function wdaState(view: NodeDevicesView): {
         status: 'attention',
         label: 'WebDriverAgent needs an Apple team (Settings → Test devices)',
       }
+    case 'pending':
+      return { status: 'unchecked', label: 'WebDriverAgent not built yet' }
     default:
       return {
         status: 'error',
