@@ -1107,10 +1107,17 @@ export class LogShipping {
       } catch (error) {
         if (run.cancelled) break
         // Until the swap the local store is the one in use: its drain runs
-        // through the backoff, and a retried copy pauses it again.
+        // through the backoff, and a retried copy pauses it again. The copy's
+        // cursor moves only toward older records, so the retry starts over:
+        // the drain's new records and ended sessions are copied too, and the
+        // records already copied are written again under the same ids.
         if (this.active == null && run.paused === true) {
           run.paused = false
           this.host.resume()
+          if (run.record.phase === 'copy') {
+            run.record.cursor = { stream: 'device_command' }
+            run.record.copied = 0
+          }
         }
         run.record.error = connectionMessage(error)
         this.save(run.record)
