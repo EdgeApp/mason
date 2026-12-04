@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import type { Request } from 'express'
 import { describe, it } from 'mocha'
+import {
+  isHostSessionRequest,
+  isLogRead,
+  isRunRead,
+} from '../master/forward.js'
 import { sessionRequestProven } from './forward.js'
 
 /** A request with these headers, as `req.get` reads them. */
@@ -40,5 +45,37 @@ describe('a host session’s request proof', () => {
     assert.equal(wide.length, csrf.length)
     assert.notEqual(Buffer.byteLength(wide), Buffer.byteLength(csrf))
     assert.equal(sessionRequestProven(request(fromHost), csrf, wide), false)
+  })
+})
+
+describe('the audit-log reads a host session may forward', () => {
+  it('isLogRead matches a GET of the four /api/v2/logs routes, with or without a query, and nothing else', () => {
+    for (const route of [
+      'device-commands',
+      'ssh-sessions',
+      'system',
+      'status',
+    ]) {
+      assert(isLogRead('GET', `/api/v2/logs/${route}`), route)
+      assert(isLogRead('GET', `/api/v2/logs/${route}?limit=5&before=x`), route)
+      assert(isHostSessionRequest('GET', `/api/v2/logs/${route}`), route)
+      for (const method of ['POST', 'PUT', 'DELETE', 'HEAD'])
+        assert(!isLogRead(method, `/api/v2/logs/${route}`), method)
+      assert(!isHostSessionRequest('POST', `/api/v2/logs/${route}`), route)
+    }
+    for (const other of [
+      '/api/v2/logs',
+      '/api/v2/logs/',
+      '/api/v2/logs/other',
+      '/api/v2/logs/status/x',
+      '/api/v2/logs/device-commands/1',
+      '/api/v2/logsx/status',
+      '/api/v2/runs/1/logs',
+      '/api/v2/keys?/api/v2/logs/status',
+    ])
+      assert(!isLogRead('GET', other), other)
+    // The run-log read is unchanged beside it.
+    assert(isRunRead('GET', '/api/v2/runs/r1/logs'))
+    assert(!isLogRead('GET', '/api/v2/runs/r1/logs'))
   })
 })
