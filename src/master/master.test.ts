@@ -4135,6 +4135,13 @@ describe('The master’s own lines in its system log', function () {
       path.join(process.env.MASON_TEST_ROOT!, 'resource-lines-'),
     )
     const c = await cluster(path.join(top, 'cluster'))
+    // The cluster's nodes print through a quiet printer: the master's own
+    // lines go through it too, never straight to the console.
+    const printed: string[] = []
+    const consoleLog = console.log
+    console.log = (...args: unknown[]): void => {
+      printed.push(args.map(String).join(' '))
+    }
     try {
       const master = (): Master => c.master.master!
       master().database.audit(
@@ -4155,7 +4162,12 @@ describe('The master’s own lines in its system log', function () {
       assert.deepEqual(texts, [
         `testStorage.create tm-lines-space by ${localOperator.label}`,
       ])
+      assert.deepEqual(
+        printed.filter((line) => line.includes('tm-lines')),
+        [],
+      )
     } finally {
+      console.log = consoleLog
       await c.close()
     }
   })
