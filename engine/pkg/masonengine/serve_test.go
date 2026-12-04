@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
 	"github.com/devicelab-dev/maestro-runner/pkg/hub"
+	"github.com/devicelab-dev/maestro-runner/pkg/hub/hubtest"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 	"github.com/urfave/cli/v2"
 )
@@ -749,5 +751,85 @@ func TestServe_AuditRecordsLeaveAsSpooled(t *testing.T) {
 	}
 	if a := e.front("GET", "/v1/audit", nil); a.status != 403 {
 		t.Errorf("front audit: %+v", a)
+	}
+}
+
+// G4.5: `mason-engine serve --mesh-relay-socket PATH` registers the relay
+// transport, which dials a peer listed via relay through PATH; without
+// the flag such a peer is not dialed.
+func TestServe_MeshRelaySocket(t *testing.T) {
+	for _, withFlag := range []bool{true, false} {
+		t.Run(fmt.Sprintf("flag=%t", withFlag), func(t *testing.T) {
+			dir := shortTemp(t)
+			t.Setenv(daemon.EnvHome, "")
+			t.Setenv(EnvDiscovery, "mock")
+			t.Cleanup(func() { config.SetCacheDir("") })
+			e := &engine{t: t, dir: dir, key: bytes.Repeat([]byte{7}, KeySize)}
+			if err := os.WriteFile(filepath.Join(dir, "key"), e.key, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e.opts = Options{AdminSocket: filepath.Join(dir, "engine", "admin.sock"), FrontSocket: filepath.Join(dir, "engine", "front.sock"), Name: "scratch"}
+			relay := filepath.Join(dir, "relay.sock")
+			args := []string{"mason-engine", "serve", "--home", filepath.Join(dir, "home"), "--admin-socket", e.opts.AdminSocket,
+				"--front-socket", e.opts.FrontSocket, "--principal-key-file", filepath.Join(dir, "key"), "--name", "scratch",
+				"--mesh-listen", "127.0.0.1:0", "--mason-version", testMason}
+			if withFlag {
+				args = append(args, "--mesh-relay-socket", relay)
+			}
+			deps := func() daemon.Deps { return daemon.Deps{Version: "test"} }
+			app := &cli.App{Name: "mason-engine", Commands: []*cli.Command{Command(deps, deps)}, ExitErrHandler: func(*cli.Context, error) {}}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- app.RunContext(ctx, args) }()
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(15 * time.Second):
+					t.Error("engine did not stop")
+				}
+			})
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				if c, err := net.Dial("unix", e.opts.AdminSocket); err == nil {
+					_ = c.Close()
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("serve exited: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no admin socket")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ca := hubtest.NewClusterCA(t)
+			peer := hub.ClusterPeer{Name: "lab", Addr: "https://relay.invalid:9330", Version: testMason, Via: hub.ViaRelay}
+			if a := e.admin("PUT", "/v1/hub/cluster", clusterBody(ca, ca.Issue(t, "scratch", hubtest.LeafOptions{}), "scratch", peer)); a.status != 200 {
+				t.Fatalf("push: %+v", a)
+			}
+			want := "no transport relay on this node"
+			if withFlag {
+				// Dialed through the relay socket, which is not there.
+				want = "dial unix " + relay
+			}
+			var got string
+			for deadline = time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				for _, p := range e.hubStatus().Peers {
+					if p.Name == "lab" {
+						got = p.Error
+					}
+				}
+				if strings.Contains(got, want) {
+					break
+				}
+			}
+			if !strings.Contains(got, want) {
+				t.Fatalf("lab: %q, want %q", got, want)
+			}
+			t.Logf("--mesh-relay-socket %t: a peer via relay: %q", withFlag, got)
+		})
 	}
 }

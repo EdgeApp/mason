@@ -2,10 +2,12 @@ package masonengine
 
 // End to end: two built mason-engine serve processes in one cluster mesh,
 // with mock devices and a test CA, pushed their clusters over their admin
-// sockets as masond pushes them.
+// sockets as masond pushes them; then (relayed) engines that reach some of
+// their peers only through relay sockets the test serves as masond does.
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -47,13 +50,14 @@ func freePort(t *testing.T) string {
 func (n *meshNode) admin() string { return filepath.Join(n.dir, "engine", "admin.sock") }
 func (n *meshNode) front() string { return filepath.Join(n.dir, "engine", "front.sock") }
 
-// start runs the node's engine as Mason version, waiting for READY.
-func (n *meshNode) start(version string) {
+// start runs the node's engine as Mason version, with extra flags, waiting
+// for READY.
+func (n *meshNode) start(version string, extra ...string) {
 	t := n.e.t
 	t.Helper()
-	args := []string{"serve", "--home", filepath.Join(n.dir, "home"), "--admin-socket", n.admin(), "--front-socket", n.front(),
+	args := append([]string{"serve", "--home", filepath.Join(n.dir, "home"), "--admin-socket", n.admin(), "--front-socket", n.front(),
 		"--principal-key-file", filepath.Join(n.e.dir, "key"), "--name", n.name, "--share-local",
-		"--mesh-listen", n.listen, "--mason-version", version}
+		"--mesh-listen", n.listen, "--mason-version", version}, extra...)
 	cmd := exec.Command(n.e.bin, args...)
 	env := []string{}
 	for _, kv := range n.e.env {
@@ -125,14 +129,20 @@ func (n *meshNode) peerStatus(peer string) map[string]any {
 
 func (n *meshNode) waitPeer(what string, cond func(map[string]any) bool) map[string]any {
 	n.e.t.Helper()
+	return n.waitPeerOf(n.other(), what, cond)
+}
+
+// waitPeerOf waits up to 15 s for n's status of peer to meet cond.
+func (n *meshNode) waitPeerOf(peer, what string, cond func(map[string]any) bool) map[string]any {
+	n.e.t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		if p := n.peerStatus(n.other()); p != nil && cond(p) {
+		if p := n.peerStatus(peer); p != nil && cond(p) {
 			return p
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	n.e.t.Fatalf("%s: %s: %v", n.name, what, n.peerStatus(n.other()))
+	n.e.t.Fatalf("%s: %s: %v", n.name, what, n.peerStatus(peer))
 	return nil
 }
 
@@ -258,4 +268,173 @@ func TestE2E_MasonEngineMesh(t *testing.T) {
 			t.Fatalf("%s holds UDP sockets:\n%s", n.name, held)
 		}
 	}
+
+	t.Run("relayed", func(t *testing.T) {
+		sub := *e
+		sub.t = t
+		meshRelayed(t, &sub, ca)
+	})
+}
+
+// e2eRelays plays each engine's masond relay socket: it reads the peer
+// line and bridges the connection to the named engine's mesh listener, as
+// masond and the master do through mesh.relay.
+type e2eRelays struct {
+	t      *testing.T
+	mu     sync.Mutex
+	routes map[string]string
+	dials  []string
+}
+
+// serve listens at sock as the relay socket of node from.
+func (r *e2eRelays) serve(from, sock string) {
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go r.bridge(from, c)
+		}
+	}()
+}
+
+func (r *e2eRelays) bridge(from string, c net.Conn) {
+	br := bufio.NewReader(c)
+	var hello struct{ Peer, Kind string }
+	line, err := br.ReadBytes('\n')
+	if err == nil {
+		err = json.Unmarshal(line, &hello)
+	}
+	r.mu.Lock()
+	target := r.routes[hello.Peer]
+	r.dials = append(r.dials, from+">"+hello.Peer+" "+hello.Kind)
+	r.mu.Unlock()
+	var far net.Conn
+	if err == nil && target != "" {
+		far, err = net.Dial("tcp", target)
+	}
+	if err != nil || far == nil {
+		_ = c.Close()
+		return
+	}
+	go func() {
+		_, _ = io.Copy(far, br)
+		_ = far.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(c, far)
+		_ = c.Close()
+	}()
+}
+
+// dialed counts the relayed dials from node from to peer of kind.
+func (r *e2eRelays) dialed(from, peer, kind string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, d := range r.dials {
+		if d == from+">"+peer+" "+kind {
+			n++
+		}
+	}
+	return n
+}
+
+// meshRelayed: p and q reach each other directly; r reaches both only
+// through the relay, and so does s, which joins later: r and s link to
+// each other through it too. A lease crosses each relayed link both ways.
+func meshRelayed(t *testing.T, e *serveE2E, ca *hubtest.ClusterCA) {
+	const v = "1.4.2"
+	relays := &e2eRelays{t: t, routes: map[string]string{}}
+	nodes := map[string]*meshNode{}
+	leaves := map[string]hubtest.MeshLeaf{}
+	start := func(name string) *meshNode {
+		n := &meshNode{e: e, name: name, dir: filepath.Join(e.dir, name), listen: freePort(t)}
+		sock := filepath.Join(e.dir, name+"-relay.sock")
+		relays.serve(name, sock)
+		relays.mu.Lock()
+		relays.routes[name] = n.listen
+		relays.mu.Unlock()
+		t.Cleanup(n.stop)
+		n.start(v, "--mesh-relay-socket", sock)
+		nodes[name], leaves[name] = n, ca.Issue(t, name, hubtest.LeafOptions{})
+		return n
+	}
+	direct := func(n *meshNode) hub.ClusterPeer {
+		return hub.ClusterPeer{Name: n.name, Addr: "https://" + n.listen, Version: v, Via: hub.ViaDirect}
+	}
+	relayed := func(n *meshNode) hub.ClusterPeer {
+		return hub.ClusterPeer{Name: n.name, Addr: "https://relay.invalid:9330", Version: v, Via: hub.ViaRelay}
+	}
+	push := func(n *meshNode, peers ...hub.ClusterPeer) {
+		t.Helper()
+		if code, res := e.call(n.admin(), "PUT", "/v1/hub/cluster", "", clusterBody(ca, leaves[n.name], n.name, peers...)); code != 200 {
+			t.Fatalf("push to %s: %d %v", n.name, code, res)
+		}
+	}
+	linked := func(n *meshNode, peer, via string) {
+		t.Helper()
+		n.waitPeerOf(peer, peer+" linked via "+via, func(p map[string]any) bool { return p["state"] == "linked" && p["via"] == via })
+	}
+	read := []string{daemon.PermTestDevicesRead, daemon.PermTestDevicesLease}
+	// leaseAcross leases dev from n's front socket, checks the owner holds
+	// it for the forwarded principal, and releases it.
+	leaseAcross := func(n *meshNode, dev string) {
+		t.Helper()
+		p := n.sign("key:7", read...)
+		code, body := e.call(n.front(), "POST", "/v1/leases", p, map[string]any{"device": dev, "holder": "relayed run"})
+		lease, _ := body["lease"].(map[string]any)
+		if code != 200 || lease["holder"] != "key:7" {
+			t.Fatalf("lease of %s from %s: %d %v", dev, n.name, code, body)
+		}
+		id, _ := lease["id"].(string)
+		_, owner, _ := strings.Cut(dev, "@")
+		if _, body := e.call(nodes[owner].admin(), "GET", "/v1/leases", "", nil); !strings.Contains(fmt.Sprint(body["leases"]), "holder:key:7") {
+			t.Fatalf("%s's leases: %v", owner, body)
+		}
+		if code, body := e.callLease(n.front(), "DELETE", "/v1/leases/"+id, p, id, nil); code != 200 {
+			t.Fatalf("release of %s: %d %v", id, code, body)
+		}
+		t.Logf("%s leased %s across the mesh as key:7 (%s), and released it", n.name, dev, id)
+	}
+
+	p, q, r := start("p"), start("q"), start("r")
+	push(p, direct(q), relayed(r))
+	push(q, direct(p), relayed(r))
+	push(r, relayed(p), relayed(q))
+	linked(p, "q", hub.ViaDirect)
+	linked(p, "r", hub.ViaRelay)
+	linked(q, "r", hub.ViaRelay)
+	linked(r, "p", hub.ViaRelay)
+	linked(r, "q", hub.ViaRelay)
+	if relays.dialed("p", "r", "control")+relays.dialed("r", "p", "control") == 0 || relays.dialed("p", "q", "control") != 0 {
+		t.Fatalf("relayed dials: %v", relays.dials)
+	}
+	leaseAcross(p, "r-1@r")
+	leaseAcross(r, "p-1@p")
+	leaseAcross(q, "r-1@r")
+
+	// s joins, relayed too: r and s link to each other through the relay.
+	s := start("s")
+	push(s, relayed(p), relayed(q), relayed(r))
+	push(p, direct(q), relayed(r), relayed(s))
+	push(q, direct(p), relayed(r), relayed(s))
+	push(r, relayed(p), relayed(q), relayed(s))
+	linked(r, "s", hub.ViaRelay)
+	linked(s, "r", hub.ViaRelay)
+	linked(s, "p", hub.ViaRelay)
+	if relays.dialed("r", "s", "control")+relays.dialed("s", "r", "control") == 0 {
+		t.Fatalf("relayed dials: %v", relays.dials)
+	}
+	leaseAcross(r, "s-1@s")
+	leaseAcross(s, "r-1@r")
+	relays.mu.Lock()
+	t.Logf("relayed dials: %v", relays.dials)
+	relays.mu.Unlock()
 }

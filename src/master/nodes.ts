@@ -158,7 +158,8 @@ export interface NodeRegistryOptions {
   dialTimeoutMs?: number
   /**
    * The stream to a node that is not reached by address (a NoMac Mac, behind
-   * its SSH gateway), by its recorded host; plain TCP otherwise.
+   * its SSH gateway; a `machine:` test machine, through the SSH relay), by
+   * its recorded host; plain TCP otherwise.
    */
   transport?: (
     host: string,

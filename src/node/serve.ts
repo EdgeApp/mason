@@ -4,6 +4,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { hostname, networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { Duplex } from 'node:stream'
 import { asObject, asOptional, asString } from 'cleaners'
 import { hostApp } from '../host/web.js'
 import { hostLive } from '../host/live.js'
@@ -12,6 +13,7 @@ import { HostRuntime, type HostOptions } from '../host/runtime.js'
 import { recordIdentity } from '../master/identity.js'
 import { masterApp } from '../master/web.js'
 import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
+import { meshRelayOpen } from '../master/meshRelay.js'
 import { serveSsh } from '../master/relay/websocket.js'
 import { liveOthers, serveReach } from '../master/relay/outbound.js'
 import {
@@ -50,7 +52,7 @@ import {
 } from './web.js'
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import type { Server as HttpsServer } from 'node:https'
-import { Link, type MethodTable } from '../link/link.js'
+import { Link, streamDuplex, type MethodTable } from '../link/link.js'
 import { Pairing, serveNodeLinks, type NodeLinks } from '../link/nodeSide.js'
 import { requestUpdate } from './update.js'
 import { memoryPair } from '../link/wire.js'
@@ -66,7 +68,7 @@ import {
   type EngineOptions,
   type EngineStatus,
 } from './engine.js'
-import { MeshMember, savedMeshName } from './mesh.js'
+import { MeshMember, savedMeshName, type MeshRelayOpen } from './mesh.js'
 import { openLogsDb } from './logsDb.js'
 import { LogOutbox, OUTBOX_BOUND_BYTES } from './logOutbox.js'
 import { AuditPump } from './auditPump.js'
@@ -451,12 +453,21 @@ export async function startNode(
     // listener's address (a master's web address), under its saved name.
     const meshPort = options.meshPort ?? defaultPorts.mesh
     const meshHost = options.linkListen ?? options.listen ?? ''
+    // A link to a peer listed `via: relay` goes through the master: over
+    // this node's link, or, on the master, in process. Both are assigned
+    // below, once the link and the master exist.
+    let relayOpen: MeshRelayOpen = async () => {
+      throw new Error('The node is not linked to its master')
+    }
     const meshMember = new MeshMember({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
       port: meshPort,
+      relay: async (peer, kind): Promise<Duplex> => await relayOpen(peer, kind),
       log,
     })
+    await meshMember.listenRelay()
+    cleanup.push(async () => await meshMember.closeRelay())
     const logName = (): string =>
       engine?.name ?? savedMeshName(dir) ?? nodeName()
     // The node's own system log, which the master reads over the link.
@@ -603,6 +614,9 @@ export async function startNode(
             systemLogTail,
             // Its engine's mesh listener; a master without an engine has none.
             ...(engine == null ? {} : { meshPort }),
+            ...(engine == null || ['', '0.0.0.0', '::'].includes(meshHost)
+              ? {}
+              : { meshHost }),
             // The master's own process follows LogShipping's flags.
             onLogConfigure: (flags): void => localTail?.apply(flags),
           })
@@ -960,6 +974,12 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
+      relayOpen = async (peer, kind): Promise<Duplex> => {
+        const current = nodeLinks.current()
+        if (current == null)
+          throw new Error('The node is not linked to its master')
+        return streamDuplex(current.openStream('mesh.relay', { peer, kind }))
+      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
@@ -968,6 +988,12 @@ export async function startNode(
       registry = nodes
       const running = master
       cleanup.push(async () => await running.stop())
+      // Its engine's relayed links are opened in process.
+      relayOpen = async (peer, kind): Promise<Duplex> => {
+        const name = running.meshCa.row()?.masterName
+        if (name == null) throw new Error('The mesh has no CA yet')
+        return await meshRelayOpen(running, name, peer, kind)
+      }
       // The master's own engine is a member too, fed in process.
       running.mesh.attachLocal({
         apply: (update): void => {

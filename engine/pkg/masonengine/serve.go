@@ -12,9 +12,11 @@ package masonengine
 // Its mesh runs in cluster mode (cluster.go): masond pushes the cluster's
 // CA, this node's mesh certificate and the peer list to PUT
 // /v1/hub/cluster on the admin socket, and the engine then listens on
-// --mesh-listen for its peers' mutually authenticated links. On the
-// master, masond also pushes Device Farm to PUT /v1/cloud/devicefarm
-// (devicefarm.go).
+// --mesh-listen for its peers' mutually authenticated links. With
+// --mesh-relay-socket it also reaches the peers listed via relay through
+// masond's relay socket (hub.Relay), which carries the link over masond's
+// own link to the master. On the master, masond also pushes Device Farm
+// to PUT /v1/cloud/devicefarm (devicefarm.go).
 
 import (
 	"context"
@@ -59,6 +61,9 @@ type Options struct {
 	// compare.
 	MeshListen   string
 	MasonVersion string
+	// MeshRelaySocket, when set, is masond's relay socket: peers listed
+	// via relay are dialed through it. Without it they are not dialed.
+	MeshRelaySocket string
 	// AuditDir, when set, is the spool of the engine's audit records
 	// (pkg/audit), read and acknowledged on the admin socket. Without it
 	// the engine records nothing.
@@ -98,6 +103,8 @@ key in --principal-key-file; a request without a valid one is refused.
 Nothing listens on TCP until masond pushes this node's cluster mesh to
 PUT /v1/hub/cluster on the admin socket: then the engine listens on
 --mesh-listen for the links of the cluster's other nodes, over mutual TLS.
+With --mesh-relay-socket it dials the peers listed via relay through
+masond's relay socket, which carries the links through the master.
 With --audit-dir the engine records every device step there, its
 secret-named values reduced to their length, until masond reads and
 acknowledges the records on the admin socket (GET /v1/audit).
@@ -116,6 +123,7 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 			&cli.StringFlag{Name: "reservation-lead", Usage: "How far ahead a reservation may start, DURATION (default 24h)"},
 			&cli.StringSliceFlag{Name: "pass-env", Usage: "A variable of this process's environment that sessions may import; repeatable"},
 			&cli.StringFlag{Name: "mesh-listen", Usage: "HOST:PORT of the cluster mesh listener, bound at the first cluster push"},
+			&cli.StringFlag{Name: "mesh-relay-socket", Usage: "PATH of masond's relay socket, through which peers listed via relay are dialed"},
 			&cli.StringFlag{Name: "mason-version", Usage: "masond's Mason version, which cluster peers compare"},
 			&cli.StringFlag{Name: "audit-dir", Usage: "The directory (0700) of the audit spool: a record of every device step, read on the admin socket"},
 		},
@@ -129,7 +137,7 @@ MASON_ENGINE_DISCOVERY=only:<id>,<id> lists only those devices.`,
 				ExitWithStdin: c.Bool("exit-with-stdin"), LeaseMax: c.StringSlice("lease-max"),
 				ReservationLead: c.String("reservation-lead"), PassEnv: c.StringSlice("pass-env"),
 				MeshListen: c.String("mesh-listen"), MasonVersion: c.String("mason-version"),
-				AuditDir: c.String("audit-dir"),
+				MeshRelaySocket: c.String("mesh-relay-socket"), AuditDir: c.String("audit-dir"),
 			}
 			return Serve(c.Context, o, os.Stdin, os.Stdout, func() daemon.Deps {
 				return discoveryDeps(os.Getenv(EnvDiscovery), full, plain)
@@ -238,6 +246,9 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		Logf: func(format string, args ...any) { logger.Info(format, args...) },
 	})
 	mesh.RegisterTransport(hub.ViaDirect, hub.Direct{})
+	if o.MeshRelaySocket != "" {
+		mesh.RegisterTransport(hub.ViaRelay, hub.Relay{Socket: o.MeshRelaySocket})
+	}
 	df := newDeviceFarm(mesh)
 	srv := daemon.New(daemon.Config{
 		HubProcess: true,
