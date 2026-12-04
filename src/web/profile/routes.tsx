@@ -38,6 +38,8 @@ import { BranchPage } from '../pages/catalog/Branch.js'
 import { CompletePage } from '../pages/devices/Complete.js'
 import { DevicesPage } from '../pages/devices/Devices.js'
 import { CliLoginPage } from '../pages/cli/CliLogin.js'
+import { LogsPage } from '../pages/logs/LogsPage.js'
+import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
 import { useProfile } from './NodeProfile.js'
@@ -285,6 +287,22 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
     icon: 'terminal',
     masterOnly: false,
     crumbs: () => [{ label: 'Approve sign-in' }],
+  },
+  destination(
+    'logs',
+    'Device commands, SSH sessions and each node’s system log.',
+    LogsPage,
+  ),
+  {
+    page: TestCommandsPage,
+    path: '/test-devices/commands',
+    title: () => 'Test commands',
+    description: 'The commands test devices ran, newest first.',
+    icon: 'receipt_long',
+    permission: 'audit.read',
+    least: 'manager',
+    masterOnly: false,
+    crumbs: () => [{ label: 'Test commands' }],
   },
 ]
 
