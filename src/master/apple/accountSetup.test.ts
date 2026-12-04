@@ -192,7 +192,9 @@ describe('Apple setup from an Apple ID', () => {
         ),
     )
     assert(!apple.calls.some((call) => call.startsWith('PATCH')))
-    const { setup: other } = harness({ createFails: new Error('network down') })
+    const { setup: other } = harness({
+      createFails: new Error('network down'),
+    })
     await assert.rejects(other.setup(), /network down/)
   })
 
@@ -499,6 +501,8 @@ describe('Apple setup on a master', function () {
   const web = new FakeAppleWebSession()
   const connect = new FakeAppleConnect(connectKey, 'ABCDE12345')
   let c: Cluster
+  // The master's own lines, while a test listens for them.
+  let printed: string[] | undefined
   before(async () => {
     await apple.start()
     await connect.start()
@@ -516,6 +520,7 @@ describe('Apple setup on a master', function () {
         workers: [],
         master: { testEndpoints: true },
         masterOptions: { appleEndpoints: apple.endpoints },
+        print: (line) => printed?.push(line),
       },
     )
     await c.master.master!.settings.set(admin, 'apple', {
@@ -1001,12 +1006,9 @@ describe('Apple setup on a master', function () {
     web.refuse = 401
     web.refusePath = /^\/iris\//
     const from = web.calls.length
-    // The master logs to the console.
+    // The master logs through its node's printer.
     const logs: string[] = []
-    const log = console.log
-    console.log = (line: unknown): void => {
-      logs.push(String(line))
-    }
+    printed = logs
     try {
       await signInTrusted()
       await c.until(
@@ -1020,23 +1022,24 @@ describe('Apple setup on a master', function () {
         'the team setup',
       )
       await new Promise((resolve) => setTimeout(resolve, 300))
+      assert.deepEqual(
+        web.calls.slice(from).filter((call) => call.startsWith('GET /iris/')),
+        ['GET /iris/v1/apiKeys'],
+      )
+      // Said once, not again for each team left.
+      assert.deepEqual(
+        logs.filter((line) => /^Apple setup/.test(line)),
+        [
+          'Apple setup of Example Team (ABCDE12345) failed: The Apple session ended: sign in with the Apple ID again',
+          'Apple setup stopped: the Apple ID session ended',
+        ],
+      )
     } finally {
-      console.log = log
+      // The next tests start from a web that answers, whatever this one did.
+      printed = undefined
+      web.refuse = undefined
+      web.refusePath = undefined
     }
-    assert.deepEqual(
-      web.calls.slice(from).filter((call) => call.startsWith('GET /iris/')),
-      ['GET /iris/v1/apiKeys'],
-    )
-    // Said once, not again for each team left.
-    assert.deepEqual(
-      logs.filter((line) => /^Apple setup/.test(line)),
-      [
-        'Apple setup of Example Team (ABCDE12345) failed: The Apple session ended: sign in with the Apple ID again',
-        'Apple setup stopped: the Apple ID session ended',
-      ],
-    )
-    web.refuse = undefined
-    web.refusePath = undefined
   })
 
   it('U14.14 a capability the API cannot enable goes through the developer site with the signed-in Apple ID’s session; signed out, it names the remedy', async () => {

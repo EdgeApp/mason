@@ -510,19 +510,23 @@ describe('Configuration-free nodes', function () {
       ],
       io,
     )
-    const node = await io.node
-    assert(existsSync(path.join(data, 'worker.sqlite')))
-    assert.equal(node.link, undefined)
-    assert.equal(
-      io.lines[0],
-      'Mason 0.1.0 master with a worker'.replace(
-        '0.1.0',
-        node.status().version,
-      ),
-    )
-    assert.deepEqual(node.status().roles, ['master', 'worker'])
-    io.stop()
-    await done
+    // The node stops even when an assert fails, so the run never hangs.
+    try {
+      const node = await io.node
+      assert(existsSync(path.join(data, 'worker.sqlite')))
+      assert.equal(node.link, undefined)
+      // The master's own lines (its mesh CA among them) may come first.
+      assert(
+        io.lines.includes(
+          `Mason ${node.status().version} master with a worker`,
+        ),
+        io.lines.join('\n'),
+      )
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+    } finally {
+      io.stop()
+      await done
+    }
     const wrong = testIO()
     assert.equal(
       await nodeMain(

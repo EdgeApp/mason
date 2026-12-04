@@ -11,6 +11,8 @@ import {
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer, type AddressInfo } from 'node:net'
 import { after, afterEach, before, beforeEach, describe, it } from 'mocha'
 import ssh2 from 'ssh2'
 import { clientPasswordHash } from '../auth/passwordKdf.js'
@@ -27,6 +29,9 @@ import { deploymentFixture } from '../test/deployment.js'
 import { fakeSigningCertificate } from '../test/fakeAppleConnect.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeMachines } from '../test/relayRig.js'
+import { certAuth, run } from '../test/ssh2ProxyClient.js'
+import { sshKeyPair } from './relay/onward.js'
+import { certKey } from './relay/sshCert.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import { quietMac } from '../test/fakeMac.js'
 import { createFirstAdmin } from '../setup/setup.js'
@@ -3862,5 +3867,216 @@ describe('The master’s NoMac SSH key', function () {
     )
     assert.equal(logs.length, 1)
     database.db.close()
+  })
+})
+
+describe('Relay sessions in the master’s logs', function () {
+  this.timeout(120_000)
+
+  it('U2.2 U2.3 a session through the master’s relay is one ssh_sessions record, read by audit.read at /api/v2/logs/ssh-sessions, open while it runs', async () => {
+    const top = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'relay-sessions-'),
+    )
+    const provider = new FakeMachines()
+    const c = await cluster(path.join(top, 'cluster'), {
+      masterOptions: { testMachines: { fixture: provider } },
+    })
+    const echo = createServer((socket) => socket.pipe(socket))
+    echo.listen(0, '127.0.0.1')
+    await once(echo, 'listening')
+    const echoPort = (echo.address() as AddressInfo).port
+    let client: ssh2.Client | undefined
+    try {
+      const master = (): Master => c.master.master!
+      const made = master().keys.create(localOperator, {
+        name: 'lease',
+        role: 'manager',
+        permissions: ['testMachines.lease'],
+      })
+      const reader = master().keys.create(localOperator, {
+        name: 'reader',
+        role: 'manager',
+      }).token
+      const developer = master().keys.create(localOperator, {
+        name: 'developer',
+        role: 'developer',
+      }).token
+      const created = await c.api(
+        'POST',
+        '/api/v2/test-machines',
+        { platform: { os: 'ubuntu' }, ttlMinutes: 60, purpose: 'sessions' },
+        made.token,
+      )
+      assert.equal(created.status, 201, created.text)
+      const id = created.json.id as string
+      await c.until(
+        () => master().testMachines.row(id)?.state === 'ready',
+        20_000,
+        `${id} ready`,
+      )
+      const pair = sshKeyPair()
+      const issued = await master().sshCa.issue({
+        actor: master().keys.actor(master().keys.get(made.id)!),
+        machine: id,
+        publicKey: pair.public,
+        hours: 1,
+      })
+      client = new ssh2.Client()
+      const connected = client
+      await new Promise<void>((resolve, reject) => {
+        connected.once('ready', () => resolve())
+        connected.once('error', reject)
+        connected.connect({
+          sock: master().relay.connect(id),
+          username: id,
+          authHandler: certAuth(id, certKey(pair.private, issued.certificate)),
+          readyTimeout: 10_000,
+        })
+      })
+      const poll = async (
+        check: () => Promise<Json>,
+        ms: number,
+        label: string,
+      ): Promise<Json> => {
+        const end = Date.now() + ms
+        for (;;) {
+          const found = await check()
+          if (found !== false) return found
+          if (Date.now() > end)
+            throw new Error(`Timed out waiting for ${label}`)
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      }
+      const sessions = async (
+        query: string,
+        key = reader,
+      ): Promise<{ status: number; json: Json }> =>
+        await c.api(
+          'GET',
+          `/api/v2/logs/ssh-sessions?machine=${id}${query}`,
+          undefined,
+          key,
+        )
+      // U2.3: the start row while the session runs.
+      const open = await poll(
+        async () => {
+          const read = await sessions('&open=true')
+          return read.json.records?.length === 1 ? read.json : false
+        },
+        20_000,
+        'the open session',
+      )
+      assert.equal(open.records[0].end, undefined)
+      assert.equal((await sessions('&open=true', developer)).status, 403)
+      assert.equal((await sessions('', developer)).status, 403)
+      assert.equal((await run(connected, 'echo hello')).stdout, 'hello\n')
+      const channel = await new Promise<ssh2.ClientChannel>((resolve, reject) =>
+        connected.forwardOut(
+          '127.0.0.1',
+          1234,
+          '127.0.0.1',
+          echoPort,
+          (error, stream) => (error != null ? reject(error) : resolve(stream)),
+        ),
+      )
+      channel.write('ping')
+      const [data] = (await once(channel, 'data')) as [Buffer]
+      assert.equal(data.toString(), 'ping')
+      channel.end()
+      await once(channel, 'close')
+      connected.end()
+      // U2.2: one row once the session ended, the start replaced by the end.
+      const ended = await poll(
+        async () => {
+          const read = await sessions('')
+          return read.json.records?.[0]?.end != null ? read.json : false
+        },
+        20_000,
+        'the ended session',
+      )
+      assert.equal(ended.records.length, 1)
+      const record = ended.records[0]
+      assert.equal(record.id, open.records[0].id)
+      assert(Date.parse(record.start) < Date.parse(record.end))
+      assert(record.bytesIn > 0)
+      assert(record.bytesOut > 0)
+      assert.equal(record.forwards.length, 1)
+      assert.equal(record.forwards[0].host, '127.0.0.1')
+      assert.equal(record.forwards[0].port, echoPort)
+      assert(record.forwards[0].bytes > 0)
+      assert.equal(
+        record.node,
+        master().meshCa.row()?.masterName ?? master().identity.fingerprint,
+      )
+      assert.equal(record.transport, 'local')
+      assert.equal(record.principal, `key:${made.id}`)
+      assert.equal(
+        master()
+          .logs.local.db.prepare('SELECT count(*) AS n FROM ssh_sessions')
+          .get()!.n,
+        1,
+      )
+      // The audit row stays.
+      assert.deepEqual(
+        master()
+          .database.db.prepare(
+            "SELECT target,via FROM audit WHERE action='ssh.session'",
+          )
+          .all()
+          .map((row) => ({ ...row })),
+        [{ target: id, via: `in-process key:${made.id}` }],
+      )
+    } finally {
+      client?.end()
+      echo.close()
+      await c.close()
+      for (const machine of provider.machines.values()) await machine.close()
+    }
+  })
+})
+
+describe('The master’s own lines in its system log', function () {
+  this.timeout(60_000)
+
+  it('U2.8 a committed resource event’s line is in the master node’s system log, read as any of its lines', async () => {
+    const top = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'resource-lines-'),
+    )
+    const c = await cluster(path.join(top, 'cluster'))
+    // The cluster's nodes print through a quiet printer: the master's own
+    // lines go through it too, never straight to the console.
+    const printed: string[] = []
+    const consoleLog = console.log
+    console.log = (...args: unknown[]): void => {
+      printed.push(args.map(String).join(' '))
+    }
+    try {
+      const master = (): Master => c.master.master!
+      master().database.audit(
+        localOperator,
+        'testStorage.create',
+        'tm-lines-space',
+      )
+      // Not a resource event: no line.
+      master().database.audit(localOperator, 'testMachine.create', 'tm-lines')
+      const end = Date.now() + 10_000
+      let texts: string[] = []
+      while (texts.length === 0 && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        texts = (
+          await c.master.systemLogTail.lines({ q: 'tm-lines', limit: 10 })
+        ).lines.map((line) => line.text)
+      }
+      assert.deepEqual(texts, [
+        `testStorage.create tm-lines-space by ${localOperator.label}`,
+      ])
+      assert.deepEqual(
+        printed.filter((line) => line.includes('tm-lines')),
+        [],
+      )
+    } finally {
+      console.log = consoleLog
+      await c.close()
+    }
   })
 })

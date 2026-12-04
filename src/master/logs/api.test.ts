@@ -15,7 +15,11 @@ import {
   DEFAULT_LIMIT,
   logsApi,
 } from './api.js'
+import { FakeOpenSearch } from '../../test/fakeOpenSearch.js'
 import { LogService, type LogRegistry } from './ingest.js'
+import { OpenSearchClient } from './openSearch/client.js'
+import { OpenSearchLogStore } from './openSearch/openSearchStore.js'
+import { SshSessionRecorder } from './sshSessions.js'
 import {
   LogReadError,
   type SystemLogQuery,
@@ -464,6 +468,13 @@ describe('/api/v2/logs: audit.read, the queries, the cursor and the system-log s
     assert.deepEqual(await ids('machine=mac-2'), ['s2'])
     assert.deepEqual(await ids('since=6m'), ['s2'])
     assert.deepEqual(await ids('until=6m'), ['s1'])
+    // U2.6: since bounds the start, not the end (s1 ended after this time).
+    assert.deepEqual(
+      await ids(
+        `since=${encodeURIComponent(new Date(NOW - 9.5 * MINUTE).toISOString())}`,
+      ),
+      ['s2'],
+    )
     const first = await get('/ssh-sessions?limit=1')
     assert.deepEqual(first.json.records, [sessions()[1]])
     const second = await get(
@@ -585,6 +596,114 @@ describe('/api/v2/logs: audit.read, the queries, the cursor and the system-log s
       })
     } finally {
       await new Promise((resolve) => other.close(resolve))
+    }
+  })
+})
+
+describe('/api/v2/logs/ssh-sessions with OpenSearch in use', function () {
+  this.timeout(30_000)
+
+  it('U2.5 a recorded session drains into mason-ssh-<day> under its id, and the route reads it back', async () => {
+    const fake = new FakeOpenSearch()
+    await fake.start()
+    const service = new LogService(new LogOutbox(memoryLogsDb('master')), {
+      registry,
+      log: (): void => undefined,
+      now: (): number => NOW,
+      drainTickMs: 10,
+    })
+    const store = new OpenSearchLogStore({
+      client: new OpenSearchClient({
+        url: fake.url,
+        username: fake.username,
+        password: fake.password,
+        caCertificate: fake.ca,
+      }),
+      prefix: 'mason',
+      retentionDays: (): number => 30,
+      now: (): number => NOW,
+    })
+    service.useStore(store)
+    const app = express()
+    app.use(
+      logsApi({
+        logs: service,
+        authenticate: (_req, res, next) => {
+          res.locals.actor = {
+            role: 'manager',
+            keyId: 't',
+            label: 'key:t',
+            scopes: { projects: [], branches: [] },
+          } satisfies Actor
+          next()
+        },
+        now: (): number => NOW,
+      }),
+    )
+    const server = app.listen(0, '127.0.0.1')
+    await new Promise((resolve) => server.once('listening', resolve))
+    try {
+      const recorder = new SshSessionRecorder({
+        outbox: service.outbox,
+        node: (): string => 'm',
+      })
+      const session = {
+        id: 'ssh-0123456789ab',
+        principal: 'key:7',
+        machine: 'tm-abcdef2345',
+        transport: 'websocket' as const,
+        address: '192.0.2.20',
+        start: NOW - 2 * MINUTE,
+        bytesIn: 0,
+        bytesOut: 0,
+        forwards: [],
+      }
+      recorder.sessionStart(session)
+      recorder.sessionEnd({
+        ...session,
+        end: NOW - MINUTE,
+        bytesIn: 10,
+        bytesOut: 20,
+        forwards: [{ host: '127.0.0.1', port: 22, bytes: 5 }],
+      })
+      service.drain.start()
+      const end = Date.now() + 10_000
+      while (service.outbox.rows() > 0) {
+        if (Date.now() > end) throw new Error('Timed out: the drain')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      await service.drain.stop()
+      assert.deepEqual(fake.indexNames(), ['mason-ssh-2026.12.02'])
+      const docs = fake.docs('mason-ssh-*')
+      assert.deepEqual(
+        docs.map((doc) => doc.id),
+        ['ssh-0123456789ab'],
+      )
+      const port = (server.address() as AddressInfo).port
+      const response = await fetch(
+        `http://127.0.0.1:${port}/api/v2/logs/ssh-sessions?machine=tm-abcdef2345`,
+      )
+      assert.equal(response.status, 200)
+      const read = (await response.json()) as { records: SshSessionRecord[] }
+      assert.deepEqual(read.records, [
+        {
+          id: 'ssh-0123456789ab',
+          node: 'm',
+          principal: 'key:7',
+          machine: 'tm-abcdef2345',
+          transport: 'websocket',
+          address: '192.0.2.20',
+          start: new Date(NOW - 2 * MINUTE).toISOString(),
+          end: new Date(NOW - MINUTE).toISOString(),
+          bytesIn: 10,
+          bytesOut: 20,
+          forwards: [{ host: '127.0.0.1', port: 22, bytes: 5 }],
+        },
+      ])
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+      await store.close()
+      await fake.close()
     }
   })
 })

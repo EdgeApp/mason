@@ -31,7 +31,16 @@ export interface LogStore {
   /** Resolves once every row is durable in the store; rejects to leave them in the outbox. */
   write(rows: OutboxRow[]): Promise<void>
   deviceCommands(query: DeviceCommandQuery): Promise<Page<DeviceCommandRecord>>
-  sshSessions(query: SshSessionQuery): Promise<Page<SshSessionRecord>>
+  /**
+   * Sessions newest first by start. `since` bounds the start; with `kept`,
+   * the time the store keeps a session by (its end, else its start), so a
+   * read of what the store keeps takes a long session that ended within
+   * it. Only the local store reads `kept`: the switch's copy uses it.
+   */
+  sshSessions(
+    query: SshSessionQuery,
+    options?: { kept?: boolean },
+  ): Promise<Page<SshSessionRecord>>
   /** Deletes what is older than the retention; returns the count. */
   prune(now: number): Promise<number>
   status(): Promise<LogStoreStatus>
