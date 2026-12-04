@@ -225,7 +225,14 @@ export class LocalLogStore implements LogStore {
     return this.page(rows, query.limit, toDeviceCommand, (row) => row.at)
   }
 
-  async sshSessions(query: SshSessionQuery): Promise<Page<SshSessionRecord>> {
+  /**
+   * With `kept`, `since` bounds `coalesce("end", start)`, the time `prune()`
+   * keeps a session by; the cursor and `until` stay on `start`.
+   */
+  async sshSessions(
+    query: SshSessionQuery,
+    options: { kept?: boolean } = {},
+  ): Promise<Page<SshSessionRecord>> {
     const where: string[] = []
     const values: SQLInputValue[] = []
     if (query.principal != null) {
@@ -237,7 +244,17 @@ export class LocalLogStore implements LogStore {
       values.push(query.machine)
     }
     if (query.open === true) where.push('"end" IS NULL')
-    this.timeFilters('start', 'id', query, where, values)
+    if (options.kept === true && query.since != null) {
+      where.push('coalesce("end",start)>=?')
+      values.push(query.since)
+    }
+    this.timeFilters(
+      'start',
+      'id',
+      options.kept === true ? { ...query, since: undefined } : query,
+      where,
+      values,
+    )
     const rows = this.db
       .prepare(
         `SELECT * FROM ssh_sessions ${where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`} ORDER BY start DESC, id DESC LIMIT ?`,

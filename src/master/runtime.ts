@@ -84,7 +84,11 @@ import { addressPairsArea } from './addresses/settings.js'
 import { withAddressPairs } from './addresses/capabilities.js'
 import { CloudSpend } from './machines/spend.js'
 import { OnwardConnections, sshKeyPair } from './relay/onward.js'
-import { auditRecords, type RelayRecords } from './relay/records.js'
+import {
+  auditRecords,
+  relayRecordsOf,
+  type RelayRecords,
+} from './relay/records.js'
 import { SshRelay } from './relay/relay.js'
 import { acceptForwardedSsh } from './relay/websocket.js'
 import { OutboundReaches } from './relay/outbound.js'
@@ -152,6 +156,8 @@ import type {
 import { memoryLogsDb } from '../node/logsDb.js'
 import { LogOutbox } from '../node/logOutbox.js'
 import { LogService } from './logs/ingest.js'
+import { SshSessionRecorder } from './logs/sshSessions.js'
+import { resourceEventLines } from './resourceEvents.js'
 import { LinkSystemLogSource } from './logs/systemSource.js'
 import type { SystemLogTail } from '../node/systemLog.js'
 import { logServiceHost, type LogFlags } from './logs/host.js'
@@ -865,6 +871,12 @@ export class Master {
     this.registry.on('edited', () => {
       this.database.edited()
     })
+    // Test storage, address pairs and snapshots: one system line per committed audit row.
+    this.database.audited.add(
+      resourceEventLines(this.database, (line): void =>
+        (this.options.log ?? console.log)(line),
+      ),
+    )
     this.secrets = new Secrets(this.database, this.backups)
     const meshLog = (line: string): void => {
       ;(options.log ?? console.log)(line)
@@ -1135,8 +1147,15 @@ export class Master {
       ca: this.sshCa,
       records:
         options.testMachines?.relayRecords ??
-        auditRecords(this.database, (line): void =>
-          (this.options.log ?? console.log)(line),
+        relayRecordsOf(
+          auditRecords(this.database, (line): void =>
+            (this.options.log ?? console.log)(line),
+          ),
+          new SshSessionRecorder({
+            outbox: this.logs.outbox,
+            node: (): string =>
+              this.meshCa.row()?.masterName ?? this.identity.fingerprint,
+          }),
         ),
       away: (machine): string | undefined =>
         this.reaches.away(this.testMachines.row(machine)),

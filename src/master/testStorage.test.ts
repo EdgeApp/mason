@@ -14,6 +14,7 @@ import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
 import { People } from './people.js'
 import { Forbidden, localOperator, type Actor, type Role } from './roles.js'
+import { resourceEventLines } from './resourceEvents.js'
 import { Settings } from './settings.js'
 import {
   asTestStorageRequest,
@@ -21,7 +22,6 @@ import {
   testStorageArea,
   TestStorageUnavailable,
   TestStorageUpstream,
-  type TestStorageEvent,
   type TestStorageRow,
 } from './testStorage.js'
 
@@ -45,7 +45,8 @@ describe('Test storage', function () {
   let cloud: FakeCloud
   let accounts: CloudAccount[]
   let setting: Record<string, unknown> | undefined
-  let events: TestStorageEvent[]
+  /** The master's system lines for test storage's audit rows. */
+  let lines: string[]
   let waits: number
   let logs: string[]
   /** While set, a request `holdWhen` matches (a check object's write by default) waits for it. */
@@ -116,7 +117,6 @@ describe('Test storage', function () {
         },
         regions: route.regions ?? ['sfo3'],
       },
-      events: { record: (event) => events.push(event) },
       log: (line) => logs.push(line),
     })
   const create = async (
@@ -159,6 +159,12 @@ describe('Test storage', function () {
     }
   }
 
+  /** Lets the deferred system lines of the audit rows written so far be written. */
+  const settle = async (): Promise<void> => {
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+
   beforeEach(async () => {
     clock = 1_800_000_000_000
     database = new MasterDatabase(new DatabaseSync(':memory:'), () => clock)
@@ -169,7 +175,12 @@ describe('Test storage', function () {
     cloud.spaces = spaces
     accounts = [account('e2e')]
     setting = undefined
-    events = []
+    lines = []
+    database.audited.add(
+      resourceEventLines(database, (line) => {
+        if (line.startsWith('testStorage.')) lines.push(line)
+      }),
+    )
     waits = 0
     logs = []
     hold = undefined
@@ -943,58 +954,47 @@ describe('Test storage', function () {
       assert.match(row('orphaned').error!, /Account e2e cannot reach/)
     })
 
-    it('TS18 events carry the owner and principal, never a key id or secret', async () => {
+    it('U2.8 a create and a delete write one system line per committed audit row, in order, naming no key id or secret', async () => {
       const created = await create(mona, { name: 'evented' })
       storage.delete(mona, 'evented')
       await storage.idle()
-      assert(events.every((event) => event.at === clock))
+      await settle()
+      assert.deepEqual(lines, [
+        `testStorage.create evented by ${mona.label}`,
+        `testStorage.made evented by ${mona.label}`,
+        `testStorage.key evented by ${mona.label}`,
+        `testStorage.ready evented by ${mona.label}`,
+        `testStorage.delete evented by ${mona.label}`,
+        `testStorage.deleted evented deleted by ${mona.label}`,
+      ])
       assert.deepEqual(
-        events.map(({ at: _at, ...event }) => event),
-        [
-          {
-            action: 'create',
-            name: 'evented',
-            region: 'sfo3',
-            owner: mona.label,
-            principal: mona.label,
-          },
-          {
-            action: 'delete',
-            name: 'evented',
-            region: 'sfo3',
-            owner: mona.label,
-            principal: mona.label,
-            reason: 'deleted',
-          },
-        ],
+        lines,
+        audit().map((entry) => `${entry} by ${mona.label}`),
       )
-      const text = JSON.stringify(events)
+      const text = lines.join('\n')
       assert(!text.includes(created.accessKeyId))
       assert(!text.includes(created.secretAccessKey))
-      // A recorder that throws is logged; the create still answers.
-      storage = new TestStorage({
-        master: database,
-        masterId: 'm1',
-        setting: (): typeof setting => setting,
-        accounts: (): CloudAccount[] => accounts,
-        provider: (): FakeCloud => cloud,
-        spaces: {
-          endpoint: (): string => spaces.endpoint,
-          fetch: spaces.fetch,
-          wait: async (): Promise<void> => undefined,
-          regions: ['sfo3'],
-        },
-        events: {
-          record: (): void => {
-            throw new Error('records down')
-          },
-        },
-        log: (line): void => {
-          logs.push(line)
-        },
-      })
-      await create(mona, { name: 'unrecorded' })
-      assert(logs.some((line) => line.includes('records down')))
+    })
+
+    it('U2.8 a failed create writes the lines of the rows it committed, and none of a rolled-back one', async () => {
+      // The made row commits; the key fails, so the create rolls back.
+      cloud.createSpacesKey = async (): Promise<never> => {
+        throw new ProviderError(
+          'DigitalOcean POST /spaces/keys: 500 down',
+          'unavailable',
+        )
+      }
+      await assert.rejects(create(mona, { name: 'unkeyed' }))
+      await settle()
+      assert.deepEqual(
+        lines,
+        audit().map((entry) => `${entry} by ${mona.label}`),
+      )
+      assert.equal(lines[0], `testStorage.create unkeyed by ${mona.label}`)
+      assert.equal(
+        lines.at(-1),
+        `testStorage.deleted unkeyed failedCreate by ${mona.label}`,
+      )
     })
   })
 
@@ -1143,12 +1143,13 @@ describe('Test storage', function () {
     const setupKeys = (prefix: string): string[] =>
       cloud.spacesCalls.filter((call) => call.startsWith(prefix))
 
-    it('TS21 tears down a Space whose TTL has passed, as the reaper, and leaves one that has not', async () => {
+    it('TS21 (U2.8) tears down a Space whose TTL has passed, as the reaper, with its reap and deleted lines, and leaves one that has not', async () => {
       await create(mona, { name: 'old', ttlHours: 1 })
       await create(mona, { name: 'young', ttlHours: 1 })
       set('old', { expires_at: clock - 1 })
       set('young', { expires_at: clock + 1 })
-      events.length = 0
+      await settle()
+      lines.length = 0
       await storage.pass()
       assert.equal(row('old').state, 'deleted')
       assert.equal(row('old').delete_reason, 'expired')
@@ -1163,27 +1164,11 @@ describe('Test storage', function () {
         'testStorage.reap old expired',
         'testStorage.deleted old expired',
       ])
-      assert.deepEqual(
-        events.map(({ at: _at, ...event }) => event),
-        [
-          {
-            action: 'reap',
-            name: 'old',
-            region: 'sfo3',
-            owner: mona.label,
-            principal: 'reaper',
-            reason: 'expired',
-          },
-          {
-            action: 'delete',
-            name: 'old',
-            region: 'sfo3',
-            owner: mona.label,
-            principal: 'reaper',
-            reason: 'expired',
-          },
-        ],
-      )
+      await settle()
+      assert.deepEqual(lines, [
+        'testStorage.reap old expired by reaper',
+        'testStorage.deleted old expired by reaper',
+      ])
       // A minute on, the young one goes too.
       clock += 1
       await storage.pass()

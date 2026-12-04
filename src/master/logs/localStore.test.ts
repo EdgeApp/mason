@@ -345,6 +345,59 @@ describe('LocalLogStore', () => {
     )
   })
 
+  it('U2.6 a kept read bounds since by the end, else the start, as prune does; the plain read still filters on the start', async () => {
+    const db = memoryLogsDb('master')
+    const store = new LocalLogStore(db, { now: (): number => NOW - 2 * DAY })
+    const since = NOW - 30 * DAY
+    await store.write([
+      row(
+        'ssh_session',
+        session('long', {
+          start: new Date(NOW - 31 * DAY).toISOString(),
+          end: new Date(NOW - 2 * DAY).toISOString(),
+        }),
+      ),
+      row(
+        'ssh_session',
+        session('gone', {
+          start: new Date(NOW - 32 * DAY).toISOString(),
+          end: new Date(NOW - 31 * DAY).toISOString(),
+        }),
+      ),
+      row(
+        'ssh_session',
+        session('fresh', { start: new Date(NOW - DAY).toISOString() }),
+      ),
+    ])
+    const ids = (page: { records: SshSessionRecord[] }): string[] =>
+      page.records.map((record) => record.id)
+    assert.deepEqual(ids(await store.sshSessions({ since, limit: 5 })), [
+      'fresh',
+    ])
+    assert.deepEqual(
+      ids(await store.sshSessions({ since, limit: 5 }, { kept: true })),
+      ['fresh', 'long'],
+    )
+    // The cursor pages a kept read by the start, as any read.
+    const first = await store.sshSessions({ since, limit: 1 }, { kept: true })
+    assert.deepEqual(ids(first), ['fresh'])
+    assert.deepEqual(
+      ids(
+        await store.sshSessions(
+          { since, limit: 1, before: first.next! },
+          { kept: true },
+        ),
+      ),
+      ['long'],
+    )
+    // What a kept read takes is what prune keeps.
+    await store.prune(NOW)
+    assert.deepEqual(ids(await store.sshSessions({ limit: 5 })), [
+      'fresh',
+      'long',
+    ])
+  })
+
   it('writeWith runs its step in the store’s transaction, and both roll back together', () => {
     const db = memoryLogsDb('master')
     const store = new LocalLogStore(db, { now: (): number => NOW })
