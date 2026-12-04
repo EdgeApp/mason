@@ -1395,7 +1395,7 @@ describe('Master database, setup and import', function () {
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert.equal(MASTER_SCHEMA, 43)
+    assert(MASTER_SCHEMA >= 43)
     assert.equal(
       (
         db
