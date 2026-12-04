@@ -1262,13 +1262,13 @@ for a key with no scheme, a missing branch, or a `last` in another format.
 
 Workers and the host paired with the master.
 
-| Method and path                             | What it does                                                                                                                                                                                    | Permission                                 |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `GET /api/v2/nodes`                         | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                               |
-| `POST /api/v2/nodes`                        | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change` |
-| `PUT /api/v2/nodes/:fingerprint`            | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                             |
-| `DELETE /api/v2/nodes/:fingerprint`         | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change` |
-| `POST /api/v2/nodes/:fingerprint/mesh-name` | Renames a node's mesh name: the preview, or with `confirm` the rename (The cluster mesh, section 18).                                                                                           | `nodes.change` and `hosts.change`          |
+| Method and path                             | What it does                                                                                                                                                                                    | Permission                                                                                                   |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `GET /api/v2/nodes`                         | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`). | `nodes.read`                                                                                                 |
+| `POST /api/v2/nodes`                        | Pairs a node by its address and pairing key. 201.                                                                                                                                               | `nodes.change`; a host also `hosts.change`; a `machine:` address also its own lease or `testMachines.manage` |
+| `PUT /api/v2/nodes/:fingerprint`            | Sets a node's name, type, labels and slots.                                                                                                                                                     | `nodes.change`                                                                                               |
+| `DELETE /api/v2/nodes/:fingerprint`         | Unpairs a node.                                                                                                                                                                                 | `nodes.change`; a host also `hosts.change`                                                                   |
+| `POST /api/v2/nodes/:fingerprint/mesh-name` | Renames a node's mesh name: the preview, or with `confirm` the rename (The cluster mesh, section 18).                                                                                           | `nodes.change` and `hosts.change`                                                                            |
 
 A node:
 
@@ -1319,7 +1319,8 @@ node is paired with its labels and never carries `setup`; they are checked
 before the node is paired. A host takes only a name: given any other field,
 a host is refused before it pairs and can be paired again. It answers the
 node. 400 for a key that is not a pairing key, a field that fails, or a host
-given a worker's fields; 409 when the node is already paired; 502
+given a worker's fields; 404 `No test machine <id>` for a `machine:` address
+the caller may not reach (below); 409 when the node is already paired; 502
 when the node does not answer, or its certificate or handshake does not match
 the key.
 
@@ -1329,7 +1330,14 @@ only through its SSH relay: the master's link to it is a `direct-tcpip`
 stream to `127.0.0.1:<port>` on the machine, and its mesh links go through
 the master too (The cluster mesh, section 18; Mesh links through the relay,
 section 20). Only a test machine joins this way: `<id>` is its
-`tm-<10 of a-z, 2-7>` id. The port is 9310 when it is left out.
+`tm-<10 of a-z, 2-7>` id. The port is 9310 when it is left out. The machine
+must be live (`ready` or `init-failed`), and the caller must lease it as its
+owner (`testMachines.lease`) or hold `testMachines.manage`, as for an SSH
+session through the relay. Otherwise the pairing is refused before any dial
+with 404 `No test machine <id>`, as for an unknown machine: a machine still
+`creating`, or a colleague's machine paired by someone without
+`testMachines.manage`, is refused this way. The control socket's `nodes.add`
+applies the same rule and fails with the same message.
 
 **`PUT /api/v2/nodes/:fingerprint`** takes any of:
 
