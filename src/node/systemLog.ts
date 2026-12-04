@@ -4,12 +4,13 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type { SystemLogLine } from '../shared/api/logs.js'
 import { systemClock, type EngineClock } from './engine.js'
+import { LogFollower, type FollowState } from './followLog.js'
 import type { LogOutbox } from './logOutbox.js'
 
 const execFileAsync = promisify(execFile)
 
 /** How often a shipping node reads its engine's `daemon.log` for new lines. */
-export const DAEMON_LOG_POLL_MS = 1000
+export const DAEMON_LOG_POLL_MS = LogFollower.INTERVAL_MS
 /** The most of `daemon.log` one read takes. */
 const READ_CHUNK = 1024 * 1024
 
@@ -34,9 +35,11 @@ export function lineLevel(text: string): SystemLogLine['level'] | undefined {
 /**
  * A node's system-log lines into its outbox, while the master asks for them
  * (`logs.configure {system: true}`): each masond line, and each new line of
- * the engine's `daemon.log`, followed by byte offset and inode (kept in
- * `log_meta`) and read from the start again when the file is truncated or
- * replaced. Off, it writes nothing.
+ * the engine's `daemon.log`, followed by `LogFollower` across the engine's
+ * rotations, truncations and restarts (its state kept in `log_meta`). An
+ * engine line's id is the follower's file stamp and offset, so no id
+ * repeats when the engine rotates or the filesystem reuses an inode. Off,
+ * it writes nothing.
  */
 export class SystemLogCapture {
   private on = false
@@ -45,6 +48,8 @@ export class SystemLogCapture {
   private counter = 0
   /** Distinguishes this process's masond lines from an earlier one's. */
   private readonly boot: number
+  /** The follower of `daemon.log` while shipping is on, and the path it follows. */
+  private follower: { path: string; follow: LogFollower } | undefined
 
   constructor(
     private readonly options: {
@@ -61,6 +66,8 @@ export class SystemLogCapture {
        * (counted by the bound). The follower still moves past it.
        */
       drop?: () => boolean
+      /** Says when the follower missed rotated files or skipped bytes of one. */
+      log?: (message: string) => void
     },
   ) {
     this.clock = options.clock ?? systemClock
@@ -78,14 +85,20 @@ export class SystemLogCapture {
     if (!on) {
       this.clock.clearTimeout(this.timer)
       this.timer = undefined
+      this.closeFollower()
       return
     }
     const { outbox } = this.options
     // The first time, only lines written from now on are new.
-    if (this.daemonLog() != null && outbox.meta('daemonLogOffset') == null) {
+    if (this.daemonLog() != null && outbox.meta('daemonLogFollow') == null) {
       const file = this.stat()
-      outbox.setMeta('daemonLogInode', file?.ino ?? 0)
-      outbox.setMeta('daemonLogOffset', file?.size ?? 0)
+      const state: FollowState = {
+        ...(file == null ? {} : { inode: file.ino }),
+        offset: file?.size ?? 0,
+        file: this.clock.now(),
+        gaps: 0,
+      }
+      outbox.setMeta('daemonLogFollow', JSON.stringify(state))
     }
     this.follow()
   }
@@ -110,46 +123,44 @@ export class SystemLogCapture {
     const file = this.daemonLog()
     if (file == null || !this.on) return
     const { outbox } = this.options
-    const stat = this.stat()
-    if (stat == null) return
-    let offset = Number(outbox.meta('daemonLogOffset') ?? 0)
-    if (
-      String(stat.ino) !== outbox.meta('daemonLogInode') ||
-      stat.size < offset
-    ) {
-      offset = 0
-      outbox.setMeta('daemonLogInode', stat.ino)
-      outbox.setMeta('daemonLogOffset', 0)
-    }
-    if (stat.size <= offset) return
-    const length = Math.min(stat.size - offset, READ_CHUNK)
-    const buffer = Buffer.alloc(length)
-    const fd = openSync(file, 'r')
-    let read: number
-    try {
-      read = readSync(fd, buffer, 0, length, offset)
-    } finally {
-      closeSync(fd)
-    }
-    // Only whole lines; the rest waits for its newline.
-    let end = buffer.subarray(0, read).lastIndexOf(0x0a)
-    if (end < 0) {
-      // One line longer than a read is taken as it is.
-      if (read < READ_CHUNK) return
-      end = read - 1
-    }
-    let start = 0
-    outbox.transaction(() => {
-      while (start <= end) {
-        const newline = buffer.indexOf(0x0a, start)
-        const stop = newline < 0 || newline > end ? end + 1 : newline
-        const text = buffer.subarray(start, stop).toString('utf8')
-        if (text !== '')
-          this.write('engine', `${stat.ino}-${offset + start}`, text)
-        start = stop + 1
+    if (this.follower?.path !== file) {
+      this.closeFollower()
+      const saved = outbox.meta('daemonLogFollow')
+      this.follower = {
+        path: file,
+        follow: new LogFollower(
+          file,
+          saved == null ? undefined : (JSON.parse(saved) as FollowState),
+          { now: (): number => this.clock.now(), maxReadBytes: READ_CHUNK },
+        ),
       }
-      outbox.setMeta('daemonLogOffset', offset + end + 1)
-    })
+    }
+    const read = this.follower.follow.read()
+    try {
+      outbox.transaction(() => {
+        for (const line of read.lines)
+          if (line.text !== '')
+            this.write('engine', `${line.file}:${line.offset}`, line.text)
+        outbox.setMeta('daemonLogFollow', JSON.stringify(read.state))
+      })
+    } catch (error) {
+      // Not kept: the next read starts again from the state last kept.
+      this.closeFollower()
+      throw error
+    }
+    if (read.missedFiles > 0)
+      this.options.log?.(
+        `daemon.log rotated ${read.missedFiles} more times than the follower could read; those files' lines were not read`,
+      )
+    if (read.skippedBytes > 0)
+      this.options.log?.(
+        `${read.skippedBytes} bytes of a rotated daemon.log were not read: more was left than one read takes`,
+      )
+  }
+
+  private closeFollower(): void {
+    this.follower?.follow.close()
+    this.follower = undefined
   }
 
   private follow(): void {

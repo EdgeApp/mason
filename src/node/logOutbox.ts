@@ -17,8 +17,8 @@ export type OutboxEntry = Omit<OutboxRow, 'seq'>
 export type LogMetaKey =
   | 'engineAckedSeq'
   | 'engineSpoolId'
-  | 'daemonLogOffset'
-  | 'daemonLogInode'
+  /** `SystemLogCapture`'s `LogFollower` state for `daemon.log`, JSON. */
+  | 'daemonLogFollow'
   | 'droppedSystem'
   | `spoolPeer:${string}`
   /** LogShipping's own durable state on the master (its switch record). */
