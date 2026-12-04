@@ -288,6 +288,64 @@ and a hub token) moves like this:
 - Until the JavaScript client reaches a Mason target (section 6), the
   runner's device calls go through the `mason` command.
 
+## 9. Moving test infrastructure onto Mason
+
+A runner that manages its own DigitalOcean stack droplets, a pool of
+reserved IPs with A records, and a Space and Spaces key per stack can hand
+each of them to Mason. The master buys and reaps them in its own cloud
+accounts, under one budget, and the runner keeps only an API key:
+
+| Runner today | Mason 2.0 |
+| --- | --- |
+| Creates and destroys stack droplets with its own DigitalOcean token | `mason machine create ubuntu@'>=24.04' --ttl 4h --min-cores 4 --init stack.sh`, `mason machine destroy <id>`; the master's reaper destroys a machine whose time is up |
+| SSH with its own keys, or an ssh2 library client | `mason ssh <id> -- <command>`, `mason scp`, `mason ssh-config`; a library client uses `mason ssh --proxy <id>` as its socket |
+| A pool of reserved IPs, each with a permanent A record | An administrator imports the pairs once (`mason address candidates`, `mason address import <name>…`); a stack claims one at create (`--address-pair`, `--address-pair-name <name>`) or later (`mason machine address claim <id> [<name>]`); `mason machine address release <id>` gives it back, and destroy releases it |
+| Freezes a stack and thaws it later | `mason machine snapshot <id> --name <name>`, `mason machine restore <id> <s>`, `mason machine create --from-snapshot <s> --ttl <duration>` |
+| A Space and a scoped Spaces key per stack | `mason storage create --region <r> --ttl <hours> --out <file>` (the key's secret is returned once), `mason storage delete <name>` |
+| Its own spend tracking | One `cloud.monthlyBudget` for pools, machines, snapshots, Spaces and Device Farm, with `mason machine spend`; `mason address spend` reports the pairs' dollars beside it, not counted in it |
+
+A stack's life, with a pair `pair-1.example.com` an administrator has
+imported:
+
+```sh
+mason address list --target docs
+mason storage create --region nyc3 --ttl 4 --out space.json --target docs
+mason machine create ubuntu@'>=24.04' --ttl 4h --address-pair --address-pair-name pair-1.example.com --init stack.sh --target docs
+mason machine list --target docs
+mason ssh <id> --target docs -- hostname
+mason scp stack.sh <id>:/tmp/stack.sh --target docs
+mason machine snapshot <id> --name frozen --ttl 48h --target docs
+mason machine restore <id> frozen --target docs
+mason machine create --from-snapshot frozen --ttl 4h --address-pair --target docs
+mason machine destroy <id> --target docs
+mason storage delete <space> --target docs
+```
+
+The init script runs once as the machine comes up, with the claimed pair in
+`MASON_ADDRESS_NAME` (`pair-1.example.com`) and `MASON_ADDRESS_IP`
+(`203.0.113.10`). `mason ssh-config` prints an OpenSSH block, so plain
+`ssh` and `scp` reach the machines too.
+
+Importing the pairs is an administrator's job, done once. Mason never
+creates or deletes a reserved IP or a DNS record: it imports pairs that
+already exist (a reserved IP with an A record in a domain of one of its
+cloud accounts), and `mason address remove` only forgets one.
+
+```sh
+mason address candidates --target docs
+mason address import pair-1.example.com pair-2.example.com --target docs
+mason address spend --target docs
+```
+
+The runner's key needs `testMachines.lease` and `testStorage.use`;
+importing pairs needs `testMachines.manage`. A Masonfile stage's socket
+(`MASON_SOCKET`) comes after 2.0, so a runner reaches the master over HTTPS
+with its key. See [Test machines and the SSH relay](api.md#20-test-machines-and-the-ssh-relay),
+[Address pairs](api.md#21-address-pairs),
+[Snapshots of test machines](api.md#22-snapshots-of-test-machines),
+[Test storage](api.md#19-test-storage) and the cloud budget under
+[Settings](api.md#12-settings).
+
 ## 10. What Mason 2.0 removed or changed
 
 | Area and change | What a maestro-d 3.4.x client notices | What replaces it |
@@ -312,6 +370,22 @@ and a hub token) moves like this:
 | Device Farm: commands | `devicefarm` is not a `mason` command | `mason cloud devicefarm set --account <id>`, `mason cloud devicefarm set --off`, `mason cloud devicefarm limits <account id>`, `mason lease --location cloud`, `mason devices list --location cloud` |
 | Device Farm: devices | Cloud devices are the master engine's, `df-<8 hex>@<master's mesh name>`, in `us-west-2` only; `testDevices.cloud` is a developer's by default | One `cloud.monthlyBudget` for Device Farm, pools, machines and storage |
 | Machines and storage: new | Test machines, address pairs, snapshots and test Spaces are new; nothing is removed | `mason machine`, `mason ssh`, `mason address`, `mason snapshot`, `mason storage` |
+
+## 11. Parts that land with the cross-lane integration
+
+These parts of Mason 2.0 land with the last integration
+of its branches:
+
+- A node that no peer can dial (behind a NAT or a firewall) links to the
+  mesh through the master's relay, so its devices are reached like any
+  other node's.
+- The relay's SSH sessions are recorded: they appear on the Logs page
+  (`GET /api/v2/logs/ssh-sessions`) and, with OpenSearch connected, there.
+- The Test commands tab sits on the Test devices page, on the master and
+  the host.
+- The creates that read the cloud budget (a test machine, a test Space)
+  reserve their first charge, so two creates at once cannot both pass a
+  budget only one of them fits.
 
 ## 12. What goes at cut-over
 
