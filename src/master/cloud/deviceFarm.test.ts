@@ -1322,7 +1322,9 @@ describe('Device Farm: the budget and each account’s cap', function () {
       Math.abs(total - share.dollars) < 1e-9,
       `${total} vs ${share.dollars}`,
     )
-    assert(Math.abs(share.dollars - (2 + 10)) < 1e-9, String(share.dollars))
+    // $2 closed and about $10 running: the rig's clock also moves while the
+    // session is written, so not to the penny.
+    assert(Math.abs(share.dollars - (2 + 10)) < 0.01, String(share.dollars))
     assert.equal(share.running, 1)
   })
 
