@@ -1,5 +1,7 @@
 // /test-devices/commands, on the master and the host: Test commands alone,
-// filtered by the address's `device` and `node`.
+// filtered by the address's `device` and `node`. The Test devices page shows
+// the same table as its Test commands tab; this route stays for the links
+// made to it.
 import type { JSX } from 'react'
 import { useSearchParams } from 'react-router'
 import { Page } from '../../layout/Page.js'
