@@ -63,7 +63,10 @@ func TestPeerListsAddedConfigDevice(t *testing.T) {
 	if resp.Code != http.StatusCreated {
 		t.Fatalf("local PUT: %d %s", resp.Code, resp.Body)
 	}
-	for deadline := time.Now().Add(2 * time.Second); !hasB2(); time.Sleep(50 * time.Millisecond) {
+	// The cached answer, taken before the PUT, expires within CacheFor;
+	// the next list then asks B afresh, which takes at most FanoutTimeout.
+	wait := a.mesh.cfg.CacheFor + a.mesh.cfg.FanoutTimeout
+	for deadline := time.Now().Add(wait); !hasB2(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("peer did not list b2 after its cached response expired")
 		}
