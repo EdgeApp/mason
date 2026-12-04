@@ -27,6 +27,7 @@ import { cluster } from '../test/cluster.js'
 import {
   FAKE_ENGINE_VERSION,
   fakeEngineBinary,
+  fakeEngineRunsAs,
   fakeEngineStarts,
 } from '../test/fakeEngine.js'
 import { parseRoleCommand } from './args.js'
@@ -1324,6 +1325,8 @@ const wait = setInterval(() => {
         // Each engine runs under its node's mesh name: the master's is its
         // host name's, and the nodes on the same computer took -2 and -3,
         // so their engines restarted once under them.
+        // The engine's name changes before the old child exits: wait for
+        // the running child to be the start under the mesh name.
         for (const [name, node] of [
           ['master', c.master],
           ['w1', c.workers.get('w1')!],
@@ -1331,8 +1334,11 @@ const wait = setInterval(() => {
         ] as const)
           await until(
             () =>
-              node.engine?.status().state === 'running' &&
-              node.mesh.saved()?.name === node.engine.name,
+              fakeEngineRunsAs(
+                path.join(root, 'cluster', `${name}-daemon`),
+                node.engine,
+                node.mesh.saved()?.name,
+              ),
             30_000,
           ).catch((error: unknown) => {
             const state = node.engine?.status()

@@ -20,6 +20,7 @@ import {
 } from '../master/deviceTickets.js'
 import { localOperator } from '../master/roles.js'
 import { nodeName } from '../node/engine.js'
+import { savedMeshName } from '../node/mesh.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { signPrincipal, type Principal } from '../node/principal.js'
 import { asWorkerNodeInfo } from '../shared/api/index.js'
@@ -28,6 +29,7 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import {
   fakeEngineBinary,
   fakeEngineRequests,
+  fakeEngineRunsAs,
   FAKE_ENGINE_VERSION,
 } from '../test/fakeEngine.js'
 import { version } from '../version.js'
@@ -210,7 +212,20 @@ describe('a worker’s own listener', function () {
       keys.set(name, { token: made.token, id: made.id })
     }
     worker = await c.startWorker({ name: 'w1' })
-    await c.until(() => worker.engine?.status().state === 'running')
+    // The master's mesh update renames the engine, which restarts it: wait
+    // for the engine's running child to be the one started under its mesh
+    // name (the engine's name changes before the old child exits), so no
+    // test meets that restart.
+    await c.until(
+      () =>
+        fakeEngineRunsAs(
+          home(),
+          worker.engine,
+          savedMeshName(path.join(dir, 'w1')),
+        ),
+      30_000,
+      'the engine running under its mesh name',
+    )
     // The version comes from a separate `mason-engine --version`.
     await c.until(() => worker.engine?.status().version != null)
     // Its copy of the master's keys arrives with its first sync.
