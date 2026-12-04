@@ -903,9 +903,12 @@ export class NodeDevices {
   /** Pushes now, one push at a time per node; a node that is away waits for its link. */
   async push(fingerprint: string): Promise<void> {
     const previous = this.inFlight.get(fingerprint) ?? Promise.resolve()
-    const next = previous.then(async () => {
+    // The push runs however the one before it ended: a failure there is
+    // that caller's to see, not this push's to skip.
+    const run = async (): Promise<void> => {
       await this.pushNow(fingerprint)
-    })
+    }
+    const next = previous.then(run, run)
     this.inFlight.set(fingerprint, next)
     try {
       await next
@@ -923,8 +926,10 @@ export class NodeDevices {
     if (own && this.local == null) return
     const revision = (this.revisions.get(fingerprint) ?? 0) + 1
     this.revisions.set(fingerprint, revision)
-    const body = this.configFor(fingerprint, revision)
     try {
+      // The configuration is built from the stored rows: one that cannot
+      // be built is the push's error, like an answer that refuses it.
+      const body = this.configFor(fingerprint, revision)
       const answer = asAppliedAnswer(
         own
           ? await this.local!.apply(body)
