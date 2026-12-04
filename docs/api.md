@@ -3102,9 +3102,13 @@ never be indexed (OpenSearch refuses it as malformed, its id is empty or
 over 512 bytes, or a device command's record id is not its row's id) is
 dropped, counted in the status (`rejected`) and kept in
 `<prefix>-rejected-YYYY.MM.DD` with the reason; it is not retried, and it
-never holds back the rows behind it. A write is retried only when the store
-fails: OpenSearch unreachable, Mason's credentials refused, or an item it
-answers 401, 403, 404, 429 or 5xx. Mason installs an index
+never holds back the rows behind it. Malformed means a 400 item of a
+document-level type (`mapper_parsing_exception`, an immense term's
+`illegal_argument_exception`, a parse error). A write is retried when the
+store fails: OpenSearch unreachable, Mason's credentials refused, or any
+other failed item, such as a daily index the cluster cannot create at its
+shard limit (`validation_exception`) or a closed index, also when it fails
+the copy in `<prefix>-rejected-*`. Mason installs an index
 template for each and redacts nothing of its own: it stores the records as
 the log service makes them. Two masters writing to one cluster need
 different prefixes.
