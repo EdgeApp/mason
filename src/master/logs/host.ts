@@ -42,7 +42,7 @@ export interface LogHost {
    * through onLogConfigure, not through this (no link hop).
    */
   configureNodes(flags: LogFlags): void
-  /** Empties device_commands and ssh_sessions and reclaims their space. */
+  /** Empties device_commands and ssh_sessions; their pages stay free for reuse (no VACUUM on the master's loop). */
   clearLocal(): Promise<void>
   /**
    * The master's queue: rows and UTF-8 bytes of `data` in its log_outbox,
@@ -159,9 +159,9 @@ export function logServiceHost(
     configureNodes: (flags): void =>
       logs.setShipping(flags.system, flags.tailMb),
     clearLocal: async (): Promise<void> => await logs.local.clear(),
-    // The row count is a count of the outbox; its bytes are a running total.
+    // Both from the outbox's running totals: no query per call.
     queue: (): { rows: number; bytes: number } => ({
-      rows: logs.outbox.count(),
+      rows: logs.outbox.rows(),
       bytes: logs.outbox.bytes(),
     }),
     meta: {

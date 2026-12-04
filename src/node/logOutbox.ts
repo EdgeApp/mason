@@ -43,6 +43,8 @@ export class LogOutbox {
   private readonly listeners = new Set<() => void>()
   /** Bytes of `data` held, kept as rows come and go; the bound is checked against it. */
   private size: number
+  /** Rows held, kept beside `size`: LogShipping reads the queue without a query. */
+  private held: number
   private readonly bound: number | undefined
 
   constructor(
@@ -54,6 +56,7 @@ export class LogOutbox {
   ) {
     this.bound = options.boundBytes
     this.size = this.measure()
+    this.held = this.count()
   }
 
   /** Calls `listener` after each write that added a row. */
@@ -76,6 +79,7 @@ export class LogOutbox {
     } catch (error) {
       this.db.exec('ROLLBACK')
       this.size = this.measure()
+      this.held = this.count()
       throw error
     }
   }
@@ -94,6 +98,7 @@ export class LogOutbox {
         )
         if (changes > 0) {
           added += changes
+          this.held += changes
           this.size += Buffer.byteLength(entry.data)
         }
       }
@@ -116,6 +121,7 @@ export class LogOutbox {
       this.db
         .prepare('INSERT INTO log_outbox(stream,id,at,data) VALUES (?,?,?,?)')
         .run(entry.stream, entry.id, entry.at, entry.data)
+      this.held += 1
       this.size += Buffer.byteLength(entry.data)
     })
     this.notify()
@@ -177,6 +183,11 @@ export class LogOutbox {
     return this.size
   }
 
+  /** Rows pending, from the running count: no query. */
+  rows(): number {
+    return this.held
+  }
+
   meta(key: LogMetaKey): string | undefined {
     const row = this.db
       .prepare('SELECT value FROM log_meta WHERE key=?')
@@ -223,6 +234,7 @@ export class LogOutbox {
       )
       .all(value) as Array<{ n: number }>
     for (const row of gone) this.size -= Number(row.n)
+    this.held -= gone.length
     return gone.length
   }
 
@@ -238,6 +250,7 @@ export class LogOutbox {
         .all() as Array<{ n: number }>
       if (gone.length === 0) break
       for (const row of gone) this.size -= Number(row.n)
+      this.held -= gone.length
       dropped += gone.length
     }
     if (dropped > 0)
