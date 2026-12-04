@@ -707,7 +707,7 @@ describe('The test-machine routes', function () {
     )
   })
 
-  it('refuses a create while the monthly budget is spent', async () => {
+  it('U3.13 refuses a create while the monthly budget is spent (409) or cannot be read (503)', async () => {
     const master = c.master.master!
     await master.settings.set(localOperator, 'cloud', {
       monthlyBudget: 0,
@@ -725,6 +725,26 @@ describe('The test-machine routes', function () {
         monthlyBudget: 200,
         pools: [],
       })
+    }
+    let down = true
+    master.cloudSpend.register({
+      kind: 'broken',
+      spends: (): boolean => down,
+      rows: async () => {
+        await Promise.resolve()
+        if (down) throw new Error('the meter is down')
+        return []
+      },
+    })
+    try {
+      const unread = await api('POST', '/api/v2/test-machines', create)
+      assert.equal(unread.status, 503)
+      assert.equal(
+        unread.json.error,
+        'The monthly cloud budget cannot be checked: The cloud spend of broken (the meter is down) could not be read',
+      )
+    } finally {
+      down = false
     }
   })
 

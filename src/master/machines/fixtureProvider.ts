@@ -32,6 +32,8 @@ export interface FixtureEntry {
   bootstrap: string[]
   /** Run when the machine is destroyed, to make the entry fresh again. */
   reset?: string[]
+  /** Its size's dollars an hour, so a create reserves without a cloud; default 0. */
+  priceHourly?: number
 }
 
 /** The fixture provider's region and its one size per entry. */
@@ -74,6 +76,17 @@ export function readFixtureFile(file: string): FixtureEntry[] {
       throw new Error(`${file}: ${entry.name} is inbound and has no address`)
     if (!Array.isArray(entry.bootstrap) || entry.bootstrap.length === 0)
       throw new Error(`${file}: ${entry.name} has no bootstrap command`)
+    if (
+      entry.priceHourly != null &&
+      !(
+        typeof entry.priceHourly === 'number' &&
+        Number.isFinite(entry.priceHourly) &&
+        entry.priceHourly >= 0
+      )
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s priceHourly is a number of dollars`,
+      )
   }
   return list
 }
@@ -162,7 +175,7 @@ export class FixtureProvider implements MachineProvider {
               cores: entry.cores,
               memoryGb: entry.memoryGb,
               diskGb: entry.diskGb,
-              priceHourly: 0,
+              priceHourly: entry.priceHourly ?? 0,
             },
           ],
           capabilities: {
@@ -242,8 +255,11 @@ export class FixtureProvider implements MachineProvider {
     }
   }
 
-  priceHourly(): Promise<number> {
-    return Promise.resolve(0)
+  /** The price of the entry whose size `size` is (its name); 0 for any other. */
+  priceHourly(size: string): Promise<number> {
+    return Promise.resolve(
+      this.entries.find((entry) => entry.name === size)?.priceHourly ?? 0,
+    )
   }
 
   /** The fixture's machines are never orphans: the master's rows name them all. */

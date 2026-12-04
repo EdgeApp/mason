@@ -355,6 +355,53 @@ describe('The snapshot routes', function () {
     )
   })
 
+  it('U3.13 refuses a snapshot while the monthly budget is spent (409) or cannot be read (503)', async () => {
+    const id = await machine()
+    const master = c.master.master!
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 0,
+      pools: [],
+    })
+    try {
+      const spent = await api(
+        'POST',
+        `/api/v2/test-machines/${id}/snapshots`,
+        {},
+      )
+      assert.equal(spent.status, 409, spent.text)
+      assert.equal(spent.json.error, 'The monthly cloud budget of $0 is spent')
+    } finally {
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+    }
+    let down = true
+    master.cloudSpend.register({
+      kind: 'broken',
+      spends: (): boolean => down,
+      rows: async () => {
+        await Promise.resolve()
+        if (down) throw new Error('the meter is down')
+        return []
+      },
+    })
+    try {
+      const unread = await api(
+        'POST',
+        `/api/v2/test-machines/${id}/snapshots`,
+        {},
+      )
+      assert.equal(unread.status, 503, unread.text)
+      assert.equal(
+        unread.json.error,
+        'The monthly cloud budget cannot be checked: The cloud spend of broken (the meter is down) could not be read',
+      )
+    } finally {
+      down = false
+    }
+  })
+
   it('restores a machine in place: 202 with the machine restoring, then done; each refusal with its status', async () => {
     const id = await machine()
     const second = await machine()
