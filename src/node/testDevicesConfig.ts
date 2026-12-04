@@ -584,12 +584,18 @@ export class TestDevicesNode {
         ),
         ...(this.wdaRunningId == null ? {} : { running: this.wdaRunningId }),
       }
-    const run = this.buildWda(request, project, engine.home, [
-      ...versions,
-    ]).finally(() => {
-      this.wdaRunning = undefined
-      this.wdaRunningId = undefined
-    })
+    // The build's end can never reject into the void: its cleanups are
+    // guarded, and whatever else throws is logged here.
+    const run = this.buildWda(request, project, engine.home, [...versions])
+      .catch((error: unknown) => {
+        this.options.log(
+          `WebDriverAgent: the build ${request.buildId} ended with an error: ${(error as Error)?.message ?? String(error)}`,
+        )
+      })
+      .finally(() => {
+        this.wdaRunning = undefined
+        this.wdaRunningId = undefined
+      })
     this.wdaRunning = run
     this.wdaRunningId = request.buildId
     return { buildId: request.buildId, started: true }
@@ -609,6 +615,11 @@ export class TestDevicesNode {
     const tools = this.options.wda ?? {}
     const run = tools.run ?? runCommand
     const xcodebuild = tools.xcodebuild ?? runXcodebuild
+    const remove =
+      tools.remove ??
+      ((target: string): void => {
+        rmSync(target, { recursive: true, force: true })
+      })
     const log = this.options.log
     const scratchRoot = path.join(this.options.dir, 'tmp')
     mkdirSync(scratchRoot, { recursive: true, mode: 0o700 })
@@ -705,10 +716,27 @@ export class TestDevicesNode {
       request.privateKey = ''
       if (keychain != null)
         await removeStageKeychain(keychain, run).catch(() => undefined)
-      removeProfiles(profiles)
-      rmSync(scratch, { recursive: true, force: true })
+      // A cleanup that fails (a file still held, a permission changed) is
+      // logged; the build's end still reaches the master.
+      const left: string[] = []
+      try {
+        removeProfiles(profiles)
+      } catch (error) {
+        left.push(
+          `the installed profile: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
+      try {
+        remove(scratch)
+      } catch (error) {
+        left.push(
+          `the project copy ${scratch}: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
       log(
-        'WebDriverAgent: removed the build keychain, the installed profile and the project copy',
+        left.length === 0
+          ? 'WebDriverAgent: removed the build keychain, the installed profile and the project copy'
+          : `WebDriverAgent: removed the build keychain; not removed: ${left.join('; ')}`,
       )
     }
     if (this.options.built?.(event) !== true)
@@ -1034,6 +1062,8 @@ export interface WdaBuildTools {
   xcodebuild?: (args: string[], log?: string) => Promise<string>
   /** The home whose profile folders Xcode reads: the node user's. */
   userHome?: string
+  /** Removes the build's project copy (`rmSync`, recursive and forced, by default). */
+  remove?: (target: string) => void
 }
 
 /**
