@@ -110,6 +110,17 @@ export const NAV: readonly NavItem[] = [
     true,
   ),
   item(
+    'Cluster',
+    'logs',
+    'Logs',
+    'Logs',
+    'receipt_long',
+    '/logs',
+    'audit.read',
+    'manager',
+    true,
+  ),
+  item(
     'Admin',
     'people',
     'People',
