@@ -76,6 +76,8 @@ export const policy = {
   'testStorage.use': 'manager',
   /** List, read and delete every test Space. */
   'testStorage.admin': 'admin',
+  /** Read the audit log of device commands and SSH sessions, and the nodes' system logs. */
+  'audit.read': 'manager',
 } as const satisfies Record<Permission, Role>
 
 export type Action = Permission
