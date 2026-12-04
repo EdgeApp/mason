@@ -283,6 +283,13 @@ export class LocalLogStore implements LogStore {
     // The database is the node's; it closes it.
   }
 
+  /** Empties device_commands and ssh_sessions and gives their space back to the file system. */
+  async clear(): Promise<void> {
+    this.db.exec('DELETE FROM device_commands; DELETE FROM ssh_sessions;')
+    this.db.exec('VACUUM')
+    await Promise.resolve()
+  }
+
   /** One row in its own savepoint: a row the tables refuse is dropped, alone. */
   private writeRowAlone(row: OutboxRow, cutoff: number): void {
     this.db.exec('SAVEPOINT log_row')

@@ -1,3 +1,4 @@
+import type { LogService } from './ingest.js'
 import {
   LogReadError,
   type LogStore,
@@ -6,9 +7,9 @@ import {
   type SystemLogSource,
 } from './store.js'
 
-// The seam LogShipping drives: P7's LogService implements it at J2 (useStore
-// and useSystemSource, D3 [verify at J2]); until then the master runs with
-// detachedLogHost(), which holds no records.
+// The seam LogShipping drives. The master runs it over P7's LogService
+// (logServiceHost: its useStore and useSystemSource, D3); detachedLogHost(),
+// which holds no records, is for tests that need no logs.
 
 /** What the master's own process and every linked node are told about system lines. */
 export interface LogFlags {
@@ -127,6 +128,47 @@ export function detachedLogHost(): DetachedLogHost {
       set: (key, value): void => {
         if (value == null) meta.delete(key)
         else meta.set(key, value)
+      },
+    },
+  }
+}
+
+/**
+ * The master's LogHost: P7's LogService. Its drain is held from now until
+ * LogShipping's start() resumes it, so no record reaches a store before the
+ * store in use is chosen. `linkSource` is the source the service was given
+ * at the start, which LogShipping returns to when it leaves OpenSearch.
+ * LogShipping's durable state is kept in `logs.sqlite`'s `log_meta`, under
+ * `shipping:`.
+ */
+export function logServiceHost(
+  logs: LogService,
+  options: { linkSource: SystemLogSource },
+): LogHost {
+  logs.drain.hold()
+  return {
+    current: (): LogStore => logs.activeStore(),
+    local: (): LogStore => logs.local,
+    useStore: (store): void => logs.useStore(store),
+    systemSource: (): SystemLogSource =>
+      logs.activeSystemSource() ?? options.linkSource,
+    linkSource: (): SystemLogSource => options.linkSource,
+    useSystemSource: (source): void => logs.useSystemSource(source),
+    pause: async (): Promise<void> => await logs.drain.pause(),
+    resume: (): void => logs.drain.resume(),
+    configureNodes: (flags): void =>
+      logs.setShipping(flags.system, flags.tailMb),
+    clearLocal: async (): Promise<void> => await logs.local.clear(),
+    // The row count is a count of the outbox; its bytes are a running total.
+    queue: (): { rows: number; bytes: number } => ({
+      rows: logs.outbox.count(),
+      bytes: logs.outbox.bytes(),
+    }),
+    meta: {
+      get: (key): string | undefined => logs.outbox.meta(`shipping:${key}`),
+      set: (key, value): void => {
+        if (value == null) logs.outbox.deleteMeta(`shipping:${key}`)
+        else logs.outbox.setMeta(`shipping:${key}`, value)
       },
     },
   }
