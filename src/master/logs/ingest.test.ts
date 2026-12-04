@@ -739,7 +739,10 @@ describe('The master’s logs as LogShipping’s host (logServiceHost)', functio
     // The store and the source are the service's.
     assert.equal(host.current(), service.local)
     assert.equal(host.local(), service.local)
-    const other: LogStore = { ...service.local, kind: 'opensearch' } as LogStore
+    const other = {
+      ...service.local,
+      kind: 'opensearch',
+    } as unknown as LogStore
     host.useStore(other)
     assert.equal(service.activeStore(), other)
     host.useStore(host.local())
