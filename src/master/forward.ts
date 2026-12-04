@@ -107,6 +107,10 @@ export function asForwardRequest(value: unknown): ForwardRequest {
 
 /** Run reads a host session may make: a run's logs. Live updates come over the host's live stream. */
 const RUN_READS = [/^\/api\/v2\/runs\/[^/]+\/logs$/]
+/** Audit-log reads a host session may make; the master checks `audit.read` for its account. */
+const LOG_READS = [
+  /^\/api\/v2\/logs\/(device-commands|ssh-sessions|system|status)$/,
+]
 
 /** Whether a host session may make this request: one of the four run actions. */
 export function isRunAction(method: string, target: string): boolean {
@@ -128,6 +132,12 @@ export function isAccountChange(method: string, target: string): boolean {
 export function isRunRead(method: string, target: string): boolean {
   const pathname = target.split('?')[0]!
   return method === 'GET' && RUN_READS.some((rule) => rule.test(pathname))
+}
+
+/** Whether a host session may make this read of the audit log, which needs no request proof. */
+export function isLogRead(method: string, target: string): boolean {
+  const pathname = target.split('?')[0]!
+  return method === 'GET' && LOG_READS.some((rule) => rule.test(pathname))
 }
 
 /** A pending `mason login` a host session reads, which needs no request proof. */
@@ -173,7 +183,8 @@ export function isHostSessionRequest(method: string, target: string): boolean {
     isRunRead(method, target) ||
     isAccountChange(method, target) ||
     isCliLoginRead(method, target) ||
-    isCliLoginAction(method, target)
+    isCliLoginAction(method, target) ||
+    isLogRead(method, target)
   )
 }
 
@@ -258,7 +269,7 @@ export class Forwarder {
         !isHostSessionRequest(request.method, request.path)
       )
         throw new Error(
-          'A host session may only request, cancel, restart or approve runs, change its own account, or approve a mason login',
+          'A host session may only request, cancel, restart or approve runs, change its own account, approve a mason login, or read the audit log',
         )
       // Only a `mason login` start and poll come with no caller at all.
       if (

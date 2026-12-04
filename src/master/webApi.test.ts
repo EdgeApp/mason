@@ -9,7 +9,12 @@ import {
   asSessionInfo,
   type NodeInfo,
 } from '../shared/api/index.js'
-import { permissions, roles, type Role } from '../shared/permissions.js'
+import {
+  permissions,
+  roles,
+  type Permission,
+  type Role,
+} from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { proofLog } from '../test/proofLog.js'
 import { repository, version } from '../version.js'
@@ -20,6 +25,12 @@ import type { MeshStatus } from '../shared/api/mesh.js'
 import { policy, permissionsOf } from './permissions.js'
 import { localOperator, rank } from './roles.js'
 import { masterNodeInfo } from './web.js'
+import { feedSessions } from '../test/sshSessionFeeder.js'
+import type {
+  DeviceCommandRecord,
+  SshSessionRecord,
+  SystemLogLine,
+} from '../shared/api/logs.js'
 
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'webapi-'))
@@ -367,6 +378,190 @@ describe('Master web API: node and session', function () {
         })
       ).status,
       426,
+    )
+  })
+})
+
+describe('Master web API: the audit log through the master’s app', function () {
+  this.timeout(120_000)
+  let c: Cluster
+  before(async () => {
+    c = await cluster(root(), { workers: [{ name: 'w1' }] })
+  })
+  after(async () => {
+    await c?.close()
+  })
+  const master = (): NonNullable<RunningNode['master']> => c.master.master!
+  const token = (role: Role, permissions?: Permission[]): string =>
+    master().keys.create(localOperator, {
+      role,
+      name: `logs ${role}`,
+      ...(permissions == null ? {} : { permissions }),
+    }).token
+  const get = async (route: string, key: string): Promise<Reply> =>
+    await request(c.master, 'GET', `/api/v2/logs${route}`, {
+      authorization: `Bearer ${key}`,
+    })
+  /** Polls an async check until it gives a value. */
+  const waitFor = async <T>(
+    check: () => Promise<T | undefined | false>,
+    label: string,
+    ms = 10_000,
+  ): Promise<T> => {
+    const deadline = Date.now() + ms
+    for (;;) {
+      const value = await check()
+      if (value !== undefined && value !== false) return value
+      if (Date.now() > deadline)
+        throw new Error(`Timed out waiting for ${label}`)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+  const names = async (): Promise<{ master: string; w1: string }> => {
+    const status = await c.until(
+      () => {
+        const mesh = master().mesh.status()
+        return mesh.members.length === 2 && mesh.members[1]!.connected
+          ? mesh
+          : undefined
+      },
+      10_000,
+      'the mesh with w1',
+    )
+    return { master: status.members[0]!.name, w1: status.members[1]!.name }
+  }
+
+  it('the four routes answer through masterApp, ahead of masterApi’s catch-all, to audit.read only', async () => {
+    const manager = token('manager')
+    const at = Date.now()
+    const record: DeviceCommandRecord = {
+      id: 'webapi-spool:1',
+      at: new Date(at).toISOString(),
+      node: 'w1',
+      deviceId: 'w1-1@w1',
+      deviceModel: '',
+      platform: 'mock',
+      principal: 'key:7',
+      kind: 'command',
+      name: 'inputText',
+      argsRedacted: { text: 'typed-kept' },
+      result: 'ok',
+      durationMs: 4,
+    }
+    master().logs.outbox.enqueue([
+      {
+        stream: 'device_command',
+        id: record.id,
+        at,
+        data: JSON.stringify(record),
+      },
+    ])
+    await waitFor(
+      async () =>
+        (await get('/device-commands?device=w1-1%40w1', manager)).json?.records
+          ?.length === 1,
+      'the record drained',
+    )
+    const shown = await get('/device-commands?device=w1-1%40w1', manager)
+    assert.deepEqual(shown.json, { records: [record] })
+    const status = await get('/status', manager)
+    assert.equal(status.status, 200, status.text)
+    assert.equal(status.json.store, 'local')
+    assert.equal(status.json.retentionDays, 30)
+    assert.equal(status.json.systemSource, 'link')
+    assert.equal(status.json.counts.deviceCommands, 1)
+    assert.equal(typeof status.json.outbox.master, 'number')
+    assert.equal((await get('/device-commands?kind=nope', manager)).status, 400)
+    for (const key of [
+      token('tester'),
+      token('developer'),
+      token('manager', ['testDevices.read', 'testDevices.lease']),
+    ])
+      for (const route of [
+        '/device-commands',
+        '/ssh-sessions',
+        '/system?node=x',
+        '/status',
+      ])
+        assert.equal((await get(route, key)).status, 403, route)
+    assert.equal((await get('/status', token('admin'))).status, 200)
+  })
+
+  it('system lines: the master’s own in process, a worker’s over its link, 404 for no such node and 503 while it is away', async () => {
+    const manager = token('manager')
+    const { master: masterName, w1 } = await names()
+    const own = await get(`/system?node=${masterName}&limit=1000`, manager)
+    assert.equal(own.status, 200, own.text)
+    const ownLines = own.json.records as SystemLogLine[]
+    assert(ownLines.length > 0)
+    for (const line of ownLines) {
+      assert.equal(line.node, masterName)
+      assert.equal(line.role, 'master')
+      assert.equal(line.source, 'masond')
+    }
+    const worker = await get(`/system?node=${w1}&source=masond`, manager)
+    assert.equal(worker.status, 200, worker.text)
+    const workerLines = worker.json.records as SystemLogLine[]
+    assert(workerLines.some((line) => /Paired with master/.test(line.text)))
+    for (const line of workerLines) {
+      assert.equal(line.node, w1)
+      assert.equal(line.role, 'worker')
+    }
+    const filtered = await get(`/system?node=${w1}&q=Paired`, manager)
+    assert(
+      (filtered.json.records as SystemLogLine[]).every((line) =>
+        line.text.includes('Paired'),
+      ),
+    )
+    const page = await get(`/system?node=${w1}&limit=1`, manager)
+    assert.equal(page.json.records.length, 1)
+    if (workerLines.length > 1) {
+      const next = await get(
+        `/system?node=${w1}&limit=1&before=${encodeURIComponent(page.json.next)}`,
+        manager,
+      )
+      assert.notEqual(next.json.records[0].id, page.json.records[0].id)
+    }
+    const unknown = await get('/system?node=nowhere', manager)
+    assert.equal(unknown.status, 404)
+    assert.deepEqual(unknown.json, { error: 'unknown node nowhere' })
+    assert.equal(
+      (await get(`/system?node=${w1}&before=junk`, manager)).status,
+      400,
+    )
+    await c.drop('w1', 1500, async () => {
+      await c.until(
+        () => !master().mesh.status().members[1]!.connected,
+        5000,
+        'w1 away',
+      )
+      const away = await get(`/system?node=${w1}`, manager)
+      assert.equal(away.status, 503, away.text)
+      assert.deepEqual(away.json, { error: `node ${w1} is not connected` })
+    })
+  })
+
+  it('SSH sessions from the feeder appear through the API with their ends; none is open', async () => {
+    const manager = token('manager')
+    const ids = await feedSessions({
+      data: c.master.dir,
+      sessions: 3,
+      waitMs: 50,
+    })
+    const sessions = await waitFor(async () => {
+      const reply = await get('/ssh-sessions', manager)
+      const found = (reply.json.records as SshSessionRecord[]).filter(
+        (record) => ids.includes(record.id) && record.end != null,
+      )
+      return found.length === 3 ? found : undefined
+    }, 'the feeder’s sessions')
+    for (const session of sessions) {
+      assert(session.bytesIn > 0 && session.bytesOut > 0)
+      assert.equal(session.forwards.length, 1)
+    }
+    assert.deepEqual(
+      (await get('/ssh-sessions?open=true', manager)).json.records,
+      [],
     )
   })
 })
