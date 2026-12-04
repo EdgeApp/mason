@@ -89,6 +89,10 @@ export class MeshRelay {
     params: unknown,
     link: Link,
   ): Promise<void> {
+    // Wrapped before the far end opens: the caller's first bytes (its TLS
+    // hello) may arrive meanwhile, and a bare stream would drop them.
+    const near = streamDuplex(stream)
+    near.on('error', () => undefined)
     let far: Far
     let caller: string
     let peer: string
@@ -111,7 +115,11 @@ export class MeshRelay {
       stream.abort(reason)
       return
     }
-    this.bridge(streamDuplex(stream), far, caller, peer, kind)
+    if (near.destroyed) {
+      far.socket.destroy()
+      return
+    }
+    this.bridge(near, far, caller, peer, kind)
   }
 
   /**

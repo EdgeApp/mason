@@ -210,6 +210,50 @@ describe('The master’s mesh relay (mesh.relay)', function () {
     )
   })
 
+  it('U4.5 bytes the caller writes before the far end opens arrive; a stream the caller drops while it opens closes the far end with no lines', async () => {
+    const t = setup({}, members())
+    // relay.forward answers only when the test lets it.
+    const gates: Array<() => void> = []
+    const forward = t.fake.forward
+    const slow: MeshRelayOptions['forward'] = async (machine, port) => {
+      await new Promise<void>((resolve) => gates.push(resolve))
+      return await forward(machine, port)
+    }
+    const relay = new MeshRelay({
+      nodes: members,
+      masterName: (): string => 'main',
+      forward: slow,
+      machines: t.machines,
+      log: (line): void => {
+        t.logged.push(line)
+      },
+    })
+    closers.push(() => relay.stop())
+    const { master, member } = memberLink(
+      'mldsa65:a',
+      meshRelayMethods({ meshRelay: relay }),
+    )
+    closers.push(() => master.close())
+    const early = open(member, 'mesh.relay', { peer: 'vee' })
+    early.write('hello')
+    await until(() => gates.length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    gates.shift()!()
+    assert.equal(await read(early, 10), 'echo:hello')
+    early.destroy()
+    await until(() => t.logged.length === 2)
+    // Dropped while its far end opens.
+    const dropped = open(member, 'mesh.relay', { peer: 'vee' })
+    dropped.write('gone')
+    await until(() => gates.length === 1)
+    dropped.destroy()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    gates.shift()!()
+    await until(() => t.fake.ends.length === 2)
+    await until(() => t.fake.ends[1]!.destroyed)
+    assert.equal(t.logged.length, 2)
+  })
+
   it('U4.6 for a direct peer: a TCP connection to its mesh address; for the master: its own engine’s mesh port', async () => {
     const peer = await echoServer()
     const own = await echoServer()
