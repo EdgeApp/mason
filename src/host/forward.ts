@@ -13,6 +13,7 @@ import {
   isCliLoginAction,
   isCliLoginAnonymous,
   isCliLoginRead,
+  isLogRead,
   isRunAction,
   isRunRead,
 } from '../master/forward.js'
@@ -109,8 +110,8 @@ export const UNREACHABLE = 'The Mason master is unreachable; retry later'
 /**
  * Forwards `/api/jobs`, `/api/queue` and `/api/v2/…` to the master over its
  * link (`api.forward`). An API-key request carries its bearer token and the
- * master authenticates it; a signed-in host session may only read run logs
- * and a pending `mason login`, and make the run actions — request, cancel,
+ * master authenticates it; a signed-in host session may only read run logs,
+ * the audit log and a pending `mason login`, and make the run actions — request, cancel,
  * restart, approve —, change its own record, or approve or deny a `mason
  * login`, with its CSRF proof, and the master is told its account and
  * permission version. A `mason login` start and poll go with no caller.
@@ -142,7 +143,8 @@ export function forwardRoutes(host: HostRuntime): Router {
           }
           if (
             isRunRead(req.method, req.originalUrl) ||
-            isCliLoginRead(req.method, req.originalUrl)
+            isCliLoginRead(req.method, req.originalUrl) ||
+            isLogRead(req.method, req.originalUrl)
           ) {
             account = {
               id: context.account.id,
@@ -155,7 +157,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           ) {
             res.status(403).json({
               error:
-                'A host session may only read run logs, request, cancel, restart or approve runs, change its own account, or approve a mason login',
+                'A host session may only read run logs and the audit log, request, cancel, restart or approve runs, change its own account, or approve a mason login',
             })
             return
           }

@@ -71,7 +71,12 @@ import { openLogsDb } from './logsDb.js'
 import { LogOutbox, OUTBOX_BOUND_BYTES } from './logOutbox.js'
 import { AuditPump } from './auditPump.js'
 import { LogForwarder, logNodeMethods } from './logForwarder.js'
-import { daemonLogPath, SystemLogCapture } from './systemLog.js'
+import {
+  daemonLogPath,
+  SystemLogCapture,
+  SystemLogRing,
+  SystemLogTail,
+} from './systemLog.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -251,6 +256,8 @@ export interface RunningNode {
   logForwarder?: LogForwarder
   /** Its system-log lines into the outbox, when the master turns shipping on. */
   systemLog: SystemLogCapture
+  /** Its own system log, which the master reads over the link (`logs.tail`). */
+  systemLogTail: SystemLogTail
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -381,11 +388,13 @@ export async function startNode(
   print: (line: string) => void = console.log,
   handlers: Record<string, ControlHandler> = {},
 ): Promise<RunningNode> {
-  // Every line is printed, and kept as a system-log line while the master
-  // asks for them.
+  // Every line is printed, kept for the node's own tail, and kept as a
+  // system-log line while the master asks for them.
   let capture: SystemLogCapture | undefined
+  const ring = new SystemLogRing()
   const log = (line: string): void => {
     print(line)
+    ring.push(line)
     capture?.line(line)
   }
   if (options.coWorker && options.role !== 'master')
@@ -446,6 +455,14 @@ export async function startNode(
     })
     const logName = (): string =>
       engine?.name ?? savedMeshName(dir) ?? nodeName()
+    // The node's own system log, which the master reads over the link.
+    const systemLogTail = new SystemLogTail({
+      data: dir,
+      role: options.role,
+      node: logName,
+      ring,
+      engineHome: (): string | undefined => engine?.home,
+    })
     const systemLog = new SystemLogCapture({
       outbox: logOutbox,
       node: logName,
@@ -544,6 +561,7 @@ export async function startNode(
             scratch: privateScratch(dir),
             dir,
             logOutbox,
+            systemLogTail,
             // Its engine's mesh listener; a master without an engine has none.
             ...(engine == null ? {} : { meshPort }),
           })
@@ -726,7 +744,10 @@ export async function startNode(
     )
     outboxNotice.unref()
     cleanup.push(() => clearInterval(outboxNotice))
-    const logMethods = logNodeMethods({ capture: systemLog })
+    const logMethods = logNodeMethods({
+      capture: systemLog,
+      tail: systemLogTail,
+    })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
     const workerDb = databases.get('worker.sqlite')
@@ -1077,6 +1098,7 @@ export async function startNode(
       ...(auditPump == null ? {} : { auditPump }),
       ...(logForwarder == null ? {} : { logForwarder }),
       systemLog,
+      systemLogTail,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),
