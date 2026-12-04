@@ -346,6 +346,25 @@ function clusterPush(
   })
 }
 
+/**
+ * Whether the fake engine in a home runs, READY, under a name: the engine's
+ * running child is the start that recorded that `--name`. The engine's own
+ * name changes the moment `restartAs` is called, while the old child still
+ * runs until it exits, so the name and state alone do not say the rename
+ * has happened.
+ */
+export function fakeEngineRunsAs(
+  home: string,
+  engine: { status(): { state: string; pid?: number } } | undefined,
+  name: string | undefined,
+): boolean {
+  const status = engine?.status()
+  if (name == null || status?.state !== 'running' || status.pid == null)
+    return false
+  const start = fakeEngineStarts(home).find((s) => s.pid === status.pid)
+  return start != null && flag(start.argv, '--name') === name
+}
+
 /** The starts a fake engine recorded in a home. */
 export function fakeEngineStarts(home: string): FakeEngineStart[] {
   const file = path.join(home, 'fake-engine.jsonl')

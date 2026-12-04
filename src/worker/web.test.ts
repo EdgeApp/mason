@@ -29,6 +29,7 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import {
   fakeEngineBinary,
   fakeEngineRequests,
+  fakeEngineRunsAs,
   FAKE_ENGINE_VERSION,
 } from '../test/fakeEngine.js'
 import { version } from '../version.js'
@@ -214,16 +215,16 @@ describe('a worker’s own listener', function () {
     }
     worker = await c.startWorker({ name: 'w1' })
     // The master's mesh update renames the engine, which restarts it: wait
-    // for it to run under its mesh name, so no test meets that restart.
+    // for the engine's running child to be the one started under its mesh
+    // name (the engine's name changes before the old child exits), so no
+    // test meets that restart.
     await c.until(
-      () => {
-        const name = savedMeshName(path.join(dir, 'w1'))
-        return (
-          name != null &&
-          worker.engine?.name === name &&
-          worker.engine.status().state === 'running'
-        )
-      },
+      () =>
+        fakeEngineRunsAs(
+          home(),
+          worker.engine,
+          savedMeshName(path.join(dir, 'w1')),
+        ),
       30_000,
       'the engine running under its mesh name',
     )
@@ -1108,7 +1109,10 @@ describe('a worker’s page and its reads', () => {
       stage: 'page',
       run: { id: 'run3', branch: 'master' },
     })
-    journal.start('job4/@setup/1', 'setup', { kind: 'setup', project: 'pages' })
+    journal.start('job4/@setup/1', 'setup', {
+      kind: 'setup',
+      project: 'pages',
+    })
     linked = someLink
     server = createServer(
       workerApp({
