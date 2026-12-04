@@ -8,14 +8,12 @@ import {
   type UpgradeListener,
 } from '../master/relay/websocket.js'
 import { UNREACHABLE } from './forward.js'
+import { BEARER } from './live.js'
 import type { HostRuntime } from './runtime.js'
 import { WAITING } from './web.js'
 
 /** SSH connections one link carries at once. */
 export const MAX_SSH_STREAMS = 256
-/** A bearer header with a key's token (`mason_v1_<id>.<secret>`, or an imported builder token): the only credential the host passes on. */
-const BEARER =
-  /^Bearer (mason_v1_[a-f0-9]{32}\.[A-Za-z0-9_-]{43}|[a-f0-9]{64})$/
 /** The sentence a missing or malformed key is refused with, as the master says it. */
 const NEEDS_KEY = 'SSH needs an API key: Authorization: Bearer <key>'
 /** The longest close reason a WebSocket carries, in bytes. */

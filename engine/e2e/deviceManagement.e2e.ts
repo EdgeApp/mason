@@ -6,10 +6,10 @@
 // Like iosLandscape.e2e.ts the script stands alone: Node strips its types
 // (Node 22.18 or later runs a .ts file as is; older 22.x needs
 // --experimental-strip-types), or run it with `npx tsx`. Build the binary
-// and the client first; `make build` installs the binary as
+// and the client first; `make install-home` installs the binary as
 // ~/.maestro-d/bin/maestro-d:
 //
-//   make build && (cd npm/maestro-d && npm install && npm run build)
+//   make install-home && (cd npm/maestro-d && npm install && npm run build)
 //
 //   MAESTRO_D_SIM_NAME=<name of the device to create; must not exist> \
 //   [MAESTRO_D_PLATFORMS=ios,android (default both, in that order)] \

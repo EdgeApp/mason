@@ -10,7 +10,7 @@
 // the branch's own install and the client first, and put the Mac's
 // credentials in that install's home:
 //
-//   make build INSTALL_DIR=$HOME/.maestro-d-<branch> && (cd npm/maestro-d && npm install && npm run build)
+//   make install-home INSTALL_DIR=$HOME/.maestro-d-<branch> && (cd npm/maestro-d && npm install && npm run build)
 //   # $MAESTRO_D_HOME/computer.json, mode 0600:
 //   #   {"vncPassword": "…", "macosUser": "<you>", "macosPassword": "…"}
 //

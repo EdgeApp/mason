@@ -191,7 +191,7 @@ A failed step marked `optional: true` is *not* a failure: the result has
 ```sh
 git clone https://github.com/EdgeApp/maestro-d
 cd maestro-d
-make build          # → ~/.maestro-d/bin/maestro-d (and copies drivers/)
+make install-home   # → ~/.maestro-d/bin/maestro-d (and copies drivers/); make build only compiles
 export PATH="$HOME/.maestro-d/bin:$PATH"
 maestro-d doctor
 ```

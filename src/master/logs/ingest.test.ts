@@ -456,6 +456,48 @@ describe('The master’s logs: ingest, drain and service', function () {
     await service.stop()
   })
 
+  it('U1.9 a local store write that throws after the drain’s remove leaves the outbox’s totals true', async () => {
+    const db = memoryLogsDb('master')
+    const outbox = new LogOutbox(db)
+    const service = new LogService(outbox, {
+      registry: new FakeRegistry(),
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    const store = service.activeStore() as LocalLogStore
+    const writeWith = store.writeWith.bind(store)
+    let fail = true
+    store.writeWith = (rows, then): void => {
+      writeWith(rows, () => {
+        then()
+        if (fail) throw new Error('disk I/O error')
+      })
+    }
+    outbox.enqueue([rowOf(1, 'spool:1'), rowOf(2, 'spool:2')])
+    const table = (): { n: number; bytes: number } => {
+      const row = db
+        .prepare(
+          'SELECT count(*) AS n, total(length(CAST(data AS BLOB))) AS bytes FROM log_outbox',
+        )
+        .get() as { n: number; bytes: number }
+      return { n: Number(row.n), bytes: Number(row.bytes) }
+    }
+    const before = table()
+    assert.equal(before.n, 2)
+    service.start()
+    await service.drain.settled()
+    assert.deepEqual(table(), before)
+    assert.equal(outbox.rows(), before.n)
+    assert.equal(outbox.bytes(), before.bytes)
+    fail = false
+    store.writeWith = writeWith
+    service.drain.soon()
+    await service.drain.settled()
+    assert.equal(outbox.rows(), 0)
+    assert.equal(outbox.bytes(), 0)
+    await service.stop()
+  })
+
   it('the service swaps stores and system sources, tells nodes the shipping flag, and prunes at start and hourly', async () => {
     const now = Date.parse('2026-12-02T12:00:00.000Z')
     const db = memoryLogsDb('master')
