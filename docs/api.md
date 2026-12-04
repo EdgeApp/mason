@@ -3075,8 +3075,9 @@ characters; without one the device keeps the name its engine found), a
 `description` (up to 500 characters), `capabilities` (a JSON object up to
 16 KB), traffic `shaping` (both calls, as the engine's `config.json` takes
 them; a `{{secret:NAME}}` must name a [test secret](#test-secrets)) and a
-`leaseMaxSeconds` (60 up to the cluster's maximum). `mac` takes only a name
-and a description.
+`leaseMaxSeconds` (60 up to the cluster's maximum; a value above it that
+the device already holds, seeded or set before the maximum was lowered, is
+kept, and the push caps it). `mac` takes only a name and a description.
 
 | Method and path                                                  | What it does                                                                           |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -3173,7 +3174,11 @@ shaping calls), or, for a node of an earlier Mason 2.0, every local device
 it shared. Its engine shares the same devices from its first start, and at
 its first link up the master takes them as the node's configuration, with
 an audit row `testDevices.seed`, unless a manager configured the node
-first. A hub-wide `--lease-max`, `--reservation-lead`,
+first. The node answers the same seed until the master's first push
+reaches it, so an answer lost with its link is asked again; the seed's
+install hosts join the cluster's and reach every node. A device's
+`--lease-max` above the cluster's maximum is kept as it was (the push caps
+it), and a save of the node keeps it. A hub-wide `--lease-max`, `--reservation-lead`,
 `--allow-remote-shell` and the hub's AI keys are not taken (the master logs
 them); they are the cluster's `testDevices` settings and test secrets. A
 shaping call that carries a credential as written keeps working; the Nodes

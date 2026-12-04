@@ -630,6 +630,7 @@ export class NodeDevices {
     }
     const seed = answer.seed as TestDevicesSeed | null
     const devices = this.seedDevices(answer.devices ?? seed?.devices ?? [])
+    let hostsJoined = false
     this.options.master.transaction(() => {
       // Rows a manager added meanwhile win; a seed that shares nothing
       // changes nothing but the marker.
@@ -671,7 +672,7 @@ export class NodeDevices {
       if (hosts.length > 0) {
         const setting = this.setting()
         const union = [...new Set([...setting.installAppHosts, ...hosts])]
-        if (union.length !== setting.installAppHosts.length)
+        if (union.length !== setting.installAppHosts.length) {
           this.db
             .prepare(
               'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by',
@@ -682,6 +683,8 @@ export class NodeDevices {
               now,
               `node:${fingerprint}`,
             )
+          hostsJoined = true
+        }
       }
       this.saveEngine(fingerprint, {
         ...this.engineSettings(fingerprint),
@@ -693,6 +696,10 @@ export class NodeDevices {
         fingerprint,
       )
     })
+    // The cluster's install hosts changed, as the area's `changed` hook
+    // would push them: every other node gets them too (this one is pushed
+    // by its caller once it is ready).
+    if (hostsJoined) this.pushAll()
     if (seed != null && (devices.length > 0 || seed.skipped.length > 0)) {
       this.options.log(
         `testDevices: ${fingerprint} shares ${devices.length} device(s) from its ${seed.source === 'mason' ? 'earlier Mason' : 'maestro-d hub'}${seed.skipped.length === 0 ? '' : `; skipped ${seed.skipped.join(', ')}`}`,
@@ -1045,8 +1052,25 @@ export class NodeDevices {
     }
   }
 
-  /** One device's fields, each checked; `mac` takes only a name and a description. */
-  private checked(input: unknown, id?: string): NodeDeviceInput {
+  /** Each shared device's stored `lease_max_seconds`, by device id. */
+  private storedLeaseMax(fingerprint: string): Map<string, number | null> {
+    return new Map(
+      this.rows(fingerprint).map((row) => [row.device, row.lease_max_seconds]),
+    )
+  }
+
+  /**
+   * One device's fields, each checked; `mac` takes only a name and a
+   * description. A lease maximum above the cluster's is refused unless it
+   * is the one the device's row already holds (seeded, or set before the
+   * cluster's maximum was lowered): the push caps it, and a save of the
+   * whole node keeps it.
+   */
+  private checked(
+    input: unknown,
+    id?: string,
+    stored?: Map<string, number | null>,
+  ): NodeDeviceInput {
     if (input == null || typeof input !== 'object' || Array.isArray(input))
       throw new NodeDevicesRefusal('Expected a device object')
     const value = input as Record<string, unknown>
@@ -1126,7 +1150,7 @@ export class NodeDevices {
         typeof seconds !== 'number' ||
         !Number.isInteger(seconds) ||
         seconds < 60 ||
-        seconds > max
+        (seconds > max && stored?.get(device) !== seconds)
       )
         throw new NodeDevicesRefusal(
           `A device's leaseMaxSeconds is a whole number from 60 to the cluster's maximum, ${max}`,
@@ -1217,7 +1241,10 @@ export class NodeDevices {
       throw new NodeDevicesRefusal('devices lists the shared devices')
     if (value.devices.length > 500)
       throw new NodeDevicesRefusal('A node shares at most 500 devices')
-    const devices = value.devices.map((entry) => this.checked(entry))
+    const stored = this.storedLeaseMax(fingerprint)
+    const devices = value.devices.map((entry) =>
+      this.checked(entry, undefined, stored),
+    )
     const ids = new Set<string>()
     for (const device of devices) {
       if (ids.has(device.id))
@@ -1261,7 +1288,11 @@ export class NodeDevices {
     body: unknown,
   ): NodeDevicesView {
     this.target(fingerprint)
-    const device = this.checked(body, deviceId(id))
+    const device = this.checked(
+      body,
+      deviceId(id),
+      this.storedLeaseMax(fingerprint),
+    )
     this.options.master.transaction(() => {
       this.upsert(fingerprint, device)
       this.options.master.audit(

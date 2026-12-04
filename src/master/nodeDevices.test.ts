@@ -691,6 +691,64 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
+    it('a seed that adds install hosts reaches every node, not only the seeded one', async () => {
+      const u = unit()
+      const other = await u.connect('mldsa65:other')
+      assert.equal(u.pushes(other).length, 1)
+      await u.connect('mldsa65:h', (method, params) =>
+        method === 'testDevices.seed'
+          ? {
+              seed: {
+                source: 'maestro-d',
+                shareLocal: false,
+                devices: [{ id: 'host-1' }],
+                installAppHosts: ['c.example.test'],
+                skipped: [],
+              },
+            }
+          : { revision: (params as TestDevicesConfig).revision, appliedAt: 1 },
+      )
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      const pushed = u.pushes(other)
+      assert.equal(pushed.length, 2)
+      assert.deepEqual(pushed[1]!.engine.installAppHosts, ['c.example.test'])
+      u.devices.stop()
+    })
+
+    it('keeps a lease maximum above the cluster’s that a device already holds (seeded, or the maximum lowered), and the push caps it', async () => {
+      const u = unit()
+      const link = await u.connect('mldsa65:w')
+      u.devices.put(manager, 'mldsa65:w', 'w-1', { leaseMaxSeconds: 7230 })
+      u.devices.put(manager, 'mldsa65:w', 'w-2', {})
+      await u.settings.set(localOperator, 'testDevices', {
+        leaseMaxMinutes: 60,
+      })
+      // A save of the whole node sends the stored value back: kept.
+      const view = u.devices.replace(manager, 'mldsa65:w', {
+        devices: [
+          { id: 'w-1', leaseMaxSeconds: 7230, description: 'Shelf' },
+          { id: 'w-2' },
+        ],
+      })
+      assert.equal(view.shared[0]!.leaseMaxSeconds, 7230)
+      assert.equal(view.shared[0]!.description, 'Shelf')
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      assert.equal(u.pushes(link).at(-1)!.devices[0]!.leaseMaxSeconds, 3600)
+      // A new value above the maximum, or another device's, is refused.
+      for (const [id, seconds] of [
+        ['w-1', 7200],
+        ['w-2', 7230],
+      ] as const)
+        assert.throws(
+          () =>
+            u.devices.put(manager, 'mldsa65:w', id, {
+              leaseMaxSeconds: seconds,
+            }),
+          /from 60 to the cluster's maximum, 3600/,
+        )
+      u.devices.stop()
+    })
+
     it('unshares: at once when free; after the lease or reservation ends when held; at once when the manager ends the lease', async () => {
       const u = unit()
       const ended: unknown[] = []
@@ -1202,7 +1260,7 @@ describe('Node device configuration on the master', function () {
       )
     })
 
-    it('removing a paired worker deletes its rows in both tables', async () => {
+    it('removing a paired worker deletes its rows in both tables and its screen’s passwords', async () => {
       const master = c.master.master!
       await c.startWorker({ name: 'w2' })
       const fp = c.fingerprint('w2')
@@ -1211,6 +1269,13 @@ describe('Node device configuration on the master', function () {
         20_000,
         'w2 configured',
       )
+      const own = c.master.identity.fingerprint
+      await master.settings.set(localOperator, 'testSecrets', {
+        screens: {
+          [fp]: { vncPassword: 'v2', macosPassword: 'm2' },
+          [own]: { vncPassword: 'v1', macosPassword: 'm1' },
+        },
+      })
       master.nodeDevices.put(localOperator, fp, 'mock-1', {})
       master.nodeDevices.replace(localOperator, fp, {
         devices: [{ id: 'mock-1' }],
@@ -1233,6 +1298,12 @@ describe('Node device configuration on the master', function () {
       )
       assert.equal(done.status, 200, done.text)
       assert.deepEqual(rows(), [0, 0])
+      const screens = (
+        master.settings.value('testSecrets') as {
+          screens: Record<string, unknown>
+        }
+      ).screens
+      assert.deepEqual(Object.keys(screens), [own])
       const gone = await c.api(
         'GET',
         `/api/v2/nodes/${encodeURIComponent(fp)}/devices`,
