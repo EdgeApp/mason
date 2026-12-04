@@ -86,7 +86,7 @@ describe('Navigation per node and role', () => {
       items: readonly { section: string; label: string }[],
     ): string[] =>
       items.filter((e) => e.section === 'Cluster').map((e) => e.label)
-    assert.deepEqual(cluster(NAV), ['Nodes', 'Cloud', 'Logs'])
+    assert.deepEqual(cluster(NAV), ['Test devices', 'Nodes', 'Cloud', 'Logs'])
     const logs = navItem('logs')!
     assert.deepEqual(
       [logs.href, logs.permission, logs.least, logs.masterOnly, logs.icon],
@@ -107,7 +107,7 @@ describe('Navigation per node and role', () => {
       navSections(navFor('master', permissionsOf('admin'))).map(
         (s) => `${s.section} ${s.items.length}`,
       ),
-      ['Build 2', 'Distribute 2', 'Cluster 3', 'Admin 4'],
+      ['Build 2', 'Distribute 2', 'Cluster 4', 'Admin 4'],
     )
     assert.deepEqual(
       navSections(navFor('host', permissionsOf('tester'))).map(
