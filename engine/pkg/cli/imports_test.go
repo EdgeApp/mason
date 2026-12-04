@@ -67,13 +67,24 @@ func TestBinaryImports_ZeroconfOnlyInMDNS(t *testing.T) {
 
 // maestro-d 4.0's dashboard is gone from the repository: no file but the
 // engine's changelog names its package, flag, variable, field, poller or
-// make target, and the coverage lists name no dashboard package while
+// make target (the hub's ignored flag and variable aside, in their shim), and the coverage lists name no dashboard package while
 // keeping the audit and logger packages. The names are spelled in halves so
 // this test does not match itself.
 func TestDashboardRemoved(t *testing.T) {
 	removed := []string{"hub" + "web", "Web" + "Addr", "web" + "Addr", "web" + "-port",
 		"MAESTRO_D_HUB_" + "WEB_PORT", "PollPublic" + "Devices", "engine-" + "dashboard"}
 	pattern := regexp.MustCompile(`(^|[^A-Za-z0-9_])(` + strings.Join(removed, "|") + `)($|[^A-Za-z0-9_])`)
+	// The hub still accepts the dashboard's flag and variable and ignores
+	// them, so start commands and service files written for maestro-d 4.0
+	// keep working: only that shim and its tests may name those two.
+	shim := regexp.MustCompile(`(^|[^A-Za-z0-9_])(` + removed[3] + "|" + removed[4] + `)($|[^A-Za-z0-9_])`)
+	shimFiles := map[string]bool{
+		"engine/pkg/cli/hubcmd/hub.go":            true,
+		"engine/pkg/cli/hubcmd/hub_flags_test.go": true,
+		"engine/pkg/cli/hubcmd/options.go":        true,
+		"engine/pkg/cli/hubcmd/service.go":        true,
+		"engine/pkg/cli/hubcmd/service_test.go":   true,
+	}
 	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	cmd.Dir = "../../.."
 	out, err := cmd.Output()
@@ -89,6 +100,9 @@ func TestDashboardRemoved(t *testing.T) {
 			continue // deleted in the working tree, or binary
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
+			if shimFiles[name] {
+				line = shim.ReplaceAllString(line, "$1$3")
+			}
 			if pattern.MatchString(line) {
 				t.Errorf("%s:%d names the removed dashboard: %s", name, i+1, strings.TrimSpace(line))
 			}
