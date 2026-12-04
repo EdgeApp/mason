@@ -907,6 +907,8 @@ export class Master {
       },
     })
     this.settings.register('logShipping', this.logShipping.area())
+    // Every writer into the master's outbox follows the send queue's bound.
+    this.logs.bound = this.logShipping.bound
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),

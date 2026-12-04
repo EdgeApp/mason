@@ -56,6 +56,11 @@ export class SystemLogCapture {
       daemonLog?: () => string | undefined
       clock?: EngineClock
       pollMs?: number
+      /**
+       * On the master, at the send queue's bound: whether to drop this line
+       * (counted by the bound). The follower still moves past it.
+       */
+      drop?: () => boolean
     },
   ) {
     this.clock = options.clock ?? systemClock
@@ -178,6 +183,7 @@ export class SystemLogCapture {
     position: string,
     text: string,
   ): void {
+    if (this.options.drop?.() === true) return
     const node = this.options.node()
     const level = lineLevel(text)
     const line: SystemLogLine = {

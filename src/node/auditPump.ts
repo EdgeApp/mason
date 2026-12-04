@@ -82,6 +82,8 @@ export class AuditPump {
       log: (line: string) => void
       clock?: EngineClock
       waitS?: number
+      /** On the master, while the send queue is at its bound: read no records until it is not. */
+      hold?: () => boolean
     },
   ) {
     this.clock = options.clock ?? systemClock
@@ -141,6 +143,8 @@ export class AuditPump {
     if (engine.status().state !== 'running') return ''
     await this.ack()
     if (this.stopped) return undefined
+    // The records stay in the engine's spool until the queue has room.
+    if (this.options.hold?.() === true) return ''
     const after = Number(outbox.meta('engineAckedSeq') ?? 0)
     this.polls++
     const answer = await engine.admin(

@@ -155,6 +155,9 @@ function isRowError(error: unknown): boolean {
  * counted and dropped on its own, in a savepoint, so it never fails the
  * batch; a failure of the database itself still does.
  */
+/** Rows one statement of `clear` deletes. */
+const CLEAR_BATCH = 5000
+
 export class LocalLogStore implements LogStore {
   readonly kind = 'local' as const
   /** System lines a node shipped with a stale flag, dropped. */
@@ -283,11 +286,25 @@ export class LocalLogStore implements LogStore {
     // The database is the node's; it closes it.
   }
 
-  /** Empties device_commands and ssh_sessions and gives their space back to the file system. */
+  /**
+   * Empties device_commands and ssh_sessions, in batches that let the
+   * master's event loop run between them. Their pages are left free for
+   * SQLite to reuse: a VACUUM would rewrite all of logs.sqlite on the
+   * master's event loop, and needs as much free disk again.
+   */
   async clear(): Promise<void> {
-    this.db.exec('DELETE FROM device_commands; DELETE FROM ssh_sessions;')
-    this.db.exec('VACUUM')
-    await Promise.resolve()
+    for (const table of ['device_commands', 'ssh_sessions'])
+      for (;;) {
+        const gone = Number(
+          this.db
+            .prepare(
+              `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} LIMIT ${CLEAR_BATCH})`,
+            )
+            .run().changes,
+        )
+        if (gone < CLEAR_BATCH) break
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
   }
 
   /** One row in its own savepoint: a row the tables refuse is dropped, alone. */

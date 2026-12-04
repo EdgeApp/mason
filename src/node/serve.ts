@@ -78,6 +78,7 @@ import {
   SystemLogTail,
 } from './systemLog.js'
 import { LocalTail } from './localTail.js'
+import type { QueueGate } from '../master/logs/ingest.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -466,10 +467,14 @@ export async function startNode(
       ring,
       engineHome: (): string | undefined => engine?.home,
     })
+    // On the master, the send queue's bound (LogShipping's), once it runs:
+    // its own lines are dropped and its engine's records held at the bound.
+    let queueGate: QueueGate | undefined
     const systemLog = new SystemLogCapture({
       outbox: logOutbox,
       node: logName,
       role: options.role,
+      drop: (): boolean => queueGate?.decide('system', 'master') === 'drop',
       daemonLog: (): string | undefined =>
         engine == null ? undefined : daemonLogPath(engine.home),
     })
@@ -519,7 +524,12 @@ export async function startNode(
       cleanup.push(() => tail.stop())
       supervisor.start()
       // The engine's records go into the outbox; on the master, the store drains it.
-      const pump = new AuditPump({ engine: supervisor, outbox: logOutbox, log })
+      const pump = new AuditPump({
+        engine: supervisor,
+        outbox: logOutbox,
+        log,
+        hold: (): boolean => queueGate?.atBound() === true,
+      })
       auditPump = pump
       pump.start()
       cleanup.push(() => pump.stop())
@@ -766,10 +776,13 @@ export async function startNode(
     )
     outboxNotice.unref()
     cleanup.push(() => clearInterval(outboxNotice))
+    // On a master, its co-worker's link is the master's own process: its
+    // capture follows LogService and its tail LogShipping, not logs.configure.
     const logMethods = logNodeMethods({
-      capture: systemLog,
       tail: systemLogTail,
-      ...(localTail == null ? {} : { localTail }),
+      ...(options.role === 'master'
+        ? {}
+        : { capture: systemLog, ...(localTail == null ? {} : { localTail }) }),
     })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
@@ -986,8 +999,9 @@ export async function startNode(
         workerLink = (): Link | undefined => (local.closed ? undefined : local)
         await nodes.attachLocal(masterWire, identity.fingerprint, hostname())
       }
-      // The master's own lines ship when its nodes' do.
+      // The master's own lines ship when its nodes' do, within the queue's bound.
       master.logs.onShipping((on) => systemLog.setEnabled(on))
+      queueGate = master.logShipping.bound
       master.start(options.pollMs)
     }
     if (options.role === 'master' && !configured())

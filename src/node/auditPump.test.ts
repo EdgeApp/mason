@@ -182,6 +182,29 @@ describe('AuditPump', () => {
     assert.deepEqual(lines, [])
   })
 
+  it('on the master at the send queue’s bound, reads no records until the queue is under it', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const engine = new ScriptedEngine()
+    engine.records = [record(1)]
+    const clock = new FakeClock()
+    let full = true
+    const pump = new AuditPump({
+      engine,
+      outbox,
+      log: (): void => undefined,
+      clock,
+      hold: (): boolean => full,
+    })
+    pump.start()
+    await settle()
+    assert.equal(outbox.count(), 0)
+    full = false
+    await clock.advance(60_000)
+    await settle()
+    assert.equal(outbox.count(), 1)
+    pump.stop()
+  })
+
   it('a failed ack is retried at the next poll, and a re-read keeps each record once', async () => {
     const outbox = new LogOutbox(memoryLogsDb('worker'))
     const engine = new ScriptedEngine()
