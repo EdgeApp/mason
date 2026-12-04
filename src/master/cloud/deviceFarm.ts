@@ -366,12 +366,12 @@ export class DeviceFarmLedger {
       )
   }
 
-  /** Closes an open row at `released` with the minutes given, or its own time as estimated. */
   /**
-   * Closes a row. Device Farm stops a session at the length it began with,
-   * so a release seen later (a session the engine found orphaned after a
-   * restart) ends there, and its estimated minutes are bounded by it;
-   * metered minutes are Device Farm's own and kept.
+   * Closes an open row at `released`, with the minutes given or its own
+   * time as estimated. Device Farm stops a session at the length it began
+   * with, so a release seen later (a session the engine found orphaned
+   * after a restart) ends there, and its estimated minutes are bounded by
+   * it; metered minutes are Device Farm's own and kept.
    */
   private close(
     row: SessionRow,
