@@ -119,11 +119,12 @@ interface HubFlags {
   skipped: string[]
 }
 
-/** A duration as maestro-d's `--lease-max` reads it: `8h`, `90m`, `1h30m`, or seconds. */
+/** A duration as maestro-d's `--lease-max` reads it: `8h`, `90m`, `1h30m`, `1500ms`, or seconds. */
 export function durationSeconds(text: string): number | undefined {
   const value = text.trim()
   if (/^\d+$/.test(value)) return Number(value)
-  const re = /(\d+(?:\.\d+)?)(h|m|s|ms)/g
+  // `ms` before `m`, as Go's time.ParseDuration reads the units.
+  const re = /(\d+(?:\.\d+)?)(ms|h|m|s)/g
   let total = 0
   let used = 0
   for (const match of value.matchAll(re)) {

@@ -538,7 +538,7 @@ describe("A node's device configuration", function () {
     assert.deepEqual(json(path.join(h.home, 'config.json')), { hubDevices: [] })
   })
 
-  it('applies the seed as revision 0 at the first READY, and answers the master once', async () => {
+  it('applies the seed as revision 0 at the first READY, and answers the master the same seed until its first push', async () => {
     const h = await harness('seed-local', {
       seed: {
         source: 'mason',
@@ -567,10 +567,20 @@ describe("A node's device configuration", function () {
     const answer = await h.node.seedAnswer()
     assert.equal(answer.seed?.source, 'mason')
     assert.deepEqual(answer.devices, [{ id: 'w-1' }, { id: 'w-2' }])
-    assert.equal(
-      json(path.join(testDevicesDir(h.dir), 'seeded.json')).source,
-      'mason',
+    // An answer lost with its link: asked again, the same seed.
+    const seeded = path.join(testDevicesDir(h.dir), 'seeded.json')
+    assert(!existsSync(seeded))
+    assert.deepEqual(await h.node.seedAnswer(), answer)
+    // The master's first push says it adopted the seed: none from then on.
+    await h.node.apply(
+      config(1, {
+        devices: [
+          { id: 'w-1', offered: true },
+          { id: 'w-2', offered: true },
+        ],
+      }),
     )
+    assert.equal(json(seeded).source, 'mason')
     assert.deepEqual(await h.node.seedAnswer(), { seed: null })
 
     // A --share-device name is matched to its device's id; an unknown one is kept.

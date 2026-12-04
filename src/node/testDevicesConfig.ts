@@ -164,7 +164,7 @@ const seconds = (n: number): string => `${Math.round(n)}s`
  * `computer.json` (kept apart from the local daemon's own), the adb path
  * on the engine's `PATH`, discovery reports of the engine's own devices,
  * leases ended on request, the first-boot seed applied at READY as
- * revision 0 and answered to the master once, and the files removed when
+ * revision 0 and answered to the master until its first push, and the files removed when
  * the node is removed.
  */
 export class TestDevicesNode {
@@ -441,6 +441,15 @@ export class TestDevicesNode {
     }
     writeAtomic(this.statePath, JSON.stringify(state) + '\n')
     this.state = state
+    // The master pushes only once it has adopted the seed: it is answered.
+    if (state.revision >= 1 && !existsSync(this.seededFile)) {
+      const seed = readSeed(this.options.dir)
+      if (seed != null)
+        writeAtomic(
+          this.seededFile,
+          JSON.stringify({ source: seed.source, at: Date.now() }) + '\n',
+        )
+    }
     const file = path.join(home, 'config.json')
     const text = this.configText(state)
     if (readText(file) !== text) writeAtomic(file, text)
@@ -776,12 +785,15 @@ export class TestDevicesNode {
   }
 
   /**
-   * `testDevices.seed`: the recorded seed and the devices it shares, once;
-   * `{seed: null}` when there is none or it was answered before.
+   * `testDevices.seed`: the recorded seed and the devices it shares, the
+   * same answer each time it is asked until the master has adopted it;
+   * `{seed: null}` when there is none or once a push from the master
+   * (revision 1 or later, which comes only after the adoption) was applied
+   * and `seeded.json` written. An answer lost with its link is asked again.
    */
   async seedAnswer(): Promise<TestDevicesSeedAnswer> {
-    const seededFile = path.join(this.stateDir, 'seeded.json')
-    if (existsSync(seededFile)) return { seed: null }
+    if (existsSync(this.seededFile) || (this.state?.revision ?? 0) >= 1)
+      return { seed: null }
     const seed = readSeed(this.options.dir)
     if (seed == null) return { seed: null }
     let devices: SeedDevice[]
@@ -797,11 +809,11 @@ export class TestDevicesNode {
         devices = this.resolveSeed(seed, own)
       }
     }
-    writeAtomic(
-      seededFile,
-      JSON.stringify({ source: seed.source, at: Date.now() }) + '\n',
-    )
     return { seed, devices }
+  }
+
+  private get seededFile(): string {
+    return path.join(this.stateDir, 'seeded.json')
   }
 
   /** `testDevices.endLeases`: ends every lease on the devices named; answers the lease ids ended. */

@@ -79,6 +79,9 @@ describe('The first-boot seed from maestro-d', function () {
     assert.equal(durationSeconds('1h30m'), 5400)
     assert.equal(durationSeconds('90'), 90)
     assert.equal(durationSeconds('8h'), 28800)
+    assert.equal(durationSeconds('1500ms'), 2)
+    assert.equal(durationSeconds('1h500ms'), 3601)
+    assert.equal(durationSeconds('2m30s'), 150)
     assert.equal(durationSeconds('soon'), undefined)
     assert.equal(durationSeconds(''), undefined)
     const flags = hubFlags([
@@ -516,6 +519,20 @@ describe('The first-boot seed from maestro-d', function () {
         assert.deepEqual(await second.testDevices.seedAnswer(), {
           seed,
           devices: [],
+        })
+        // The same seed until the master's first push reaches the node.
+        assert.deepEqual(await second.testDevices.seedAnswer(), {
+          seed,
+          devices: [],
+        })
+        await second.testDevices.apply({
+          revision: 1,
+          devices: [],
+          engine: {
+            leaseMaxSeconds: 28800,
+            reservationLeadSeconds: 86400,
+            installAppHosts: [],
+          },
         })
         assert.deepEqual(await second.testDevices.seedAnswer(), { seed: null })
       } finally {
