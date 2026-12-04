@@ -30,6 +30,15 @@ export function parseAddress(
       host: nomac[1]!,
       port: nomac[2] == null ? defaultPort : Number(nomac[2]),
     }
+  // A test machine the master reaches only through its relay.
+  const machine = /^(machine:tm-[a-z2-7]{10})(?::(\d+))?$/.exec(value)
+  if (machine != null) {
+    const port = machine[2] == null ? defaultPort : Number(machine[2])
+    if (port < 1 || port > 65535) throw new Error(`Invalid port in ${value}`)
+    return { host: machine[1]!, port }
+  }
+  if (value.startsWith('machine:'))
+    throw new Error(`Invalid node address ${value}`)
   if (/^[a-z]+:\/\//i.test(value)) {
     const url = new URL(value)
     if (

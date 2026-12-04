@@ -1,9 +1,17 @@
 import { createPublicKey } from 'node:crypto'
-import { existsSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, rmSync } from 'node:fs'
+import { createServer, type Server, type Socket } from 'node:net'
 import path from 'node:path'
+import type { Duplex } from 'node:stream'
 import { asArray, asObject, asOptional, asString } from 'cleaners'
-import type { MethodTable } from '../link/link.js'
-import type { MeshUpdate } from '../shared/api/mesh.js'
+import { privateDirectory } from '../config.js'
+import { bridgeDuplexes, type MethodTable } from '../link/link.js'
+import {
+  asMeshRelayParams,
+  type MeshLinkKind,
+  type MeshUpdate,
+} from '../shared/api/mesh.js'
+import { controlSocketPath } from './control.js'
 import { readPrivate, writePrivate } from './dataDir.js'
 import type { EngineSupervisor } from './engine.js'
 import { meshKey, spkiBase64, verifyMeshLeaf } from './x509.js'
@@ -52,6 +60,23 @@ function readMeshState(dir: string): MeshUpdate | undefined {
   }
 }
 
+/**
+ * The socket the engine's relay transport dials for a link to a peer
+ * listed `via: relay`: `<data>/mesh/relay.sock`, or `controlSocketPath`'s
+ * `/tmp/mason-control-<uid>` fallback when that path is too long.
+ */
+export const meshRelaySocket = (dir: string): string =>
+  controlSocketPath(path.join(dir, 'mesh'), 'relay')
+
+/** Opens a relayed link's stream through the master. */
+export type MeshRelayOpen = (
+  peer: string,
+  kind: MeshLinkKind,
+) => Promise<Duplex>
+
+/** The longest first line a relay socket connection may send. */
+export const MAX_RELAY_LINE = 256
+
 /** The hint `masond status` adds when the engine could not bind its mesh port. */
 export const MESH_PORT_HINT =
   'give each masond node on this computer its own --mesh-port'
@@ -80,10 +105,125 @@ export class MeshMember {
       engine: () => EngineSupervisor | undefined
       /** The engine's mesh port, which the master records. */
       port: number
+      /**
+       * Opens a relayed link through the master: over the node's link
+       * (`mesh.relay`), or in process on the master. Without it no relay
+       * socket is served.
+       */
+      relay?: MeshRelayOpen
       log: (line: string) => void
     },
   ) {
     this.state = readMeshState(options.dir)
+  }
+
+  private relayServer: Server | undefined
+
+  /**
+   * Serves the relay socket (`meshRelaySocket`, owner-only, a stale one
+   * replaced) while the node has a relay. Each connection sends one line
+   * `{"peer": "<name>", "kind": "control"|"bulk"}` and is then piped to the
+   * relay's stream; a malformed line, a refused open or a stream that ends
+   * closes it.
+   */
+  async listenRelay(): Promise<string | undefined> {
+    const relay = this.options.relay
+    if (relay == null || this.relayServer != null) return undefined
+    const socketPath = meshRelaySocket(this.options.dir)
+    privateDirectory(path.dirname(socketPath))
+    if (existsSync(socketPath)) {
+      if (!lstatSync(socketPath).isSocket())
+        throw new Error('Mesh relay socket path is not a socket')
+      // The data directory lock is held, so this socket is a stale leftover.
+      rmSync(socketPath)
+    }
+    const server = createServer((socket) => {
+      this.relayConnection(socket, relay)
+    })
+    // As the control socket: the owner-only umask for the bind alone.
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      const previous = process.umask(0o177)
+      try {
+        server.listen(socketPath, () => {
+          server.off('error', reject)
+          resolve()
+        })
+      } finally {
+        process.umask(previous)
+      }
+    })
+    chmodSync(socketPath, 0o600)
+    this.relayServer = server
+    return socketPath
+  }
+
+  /** Stops serving the relay socket; open relayed connections are closed. */
+  async closeRelay(): Promise<void> {
+    const server = this.relayServer
+    if (server == null) return
+    this.relayServer = undefined
+    const socketPath = meshRelaySocket(this.options.dir)
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      for (const socket of this.relaySockets) socket.destroy()
+    })
+    rmSync(socketPath, { force: true })
+  }
+
+  private readonly relaySockets = new Set<Socket>()
+
+  private relayConnection(socket: Socket, relay: MeshRelayOpen): void {
+    this.relaySockets.add(socket)
+    socket.once('close', () => this.relaySockets.delete(socket))
+    socket.on('error', () => socket.destroy())
+    let buffer = Buffer.alloc(0)
+    const onData = (chunk: Buffer): void => {
+      buffer = Buffer.concat([buffer, chunk])
+      const end = buffer.indexOf(0x0a)
+      if (end < 0) {
+        if (buffer.length > MAX_RELAY_LINE) socket.destroy()
+        return
+      }
+      socket.off('data', onData)
+      socket.pause()
+      if (end > MAX_RELAY_LINE) {
+        socket.destroy()
+        return
+      }
+      let line: { peer: string; kind: MeshLinkKind }
+      try {
+        line = asMeshRelayParams(
+          JSON.parse(buffer.subarray(0, end).toString('utf8')),
+        )
+      } catch {
+        this.options.log('mesh: a relay socket connection sent no peer line')
+        socket.destroy()
+        return
+      }
+      // What the engine sent after its line is the link's first bytes.
+      const rest = buffer.subarray(end + 1)
+      relay(line.peer, line.kind).then(
+        (stream) => {
+          if (socket.destroyed) {
+            stream.destroy()
+            return
+          }
+          if (rest.length > 0) stream.write(rest)
+          // Closed once both directions have ended, so the far end's last
+          // bytes (its TLS close_notify) reach the engine.
+          bridgeDuplexes(socket, stream, () => undefined)
+          socket.resume()
+        },
+        (error: unknown) => {
+          this.options.log(
+            `mesh: the relay to ${line.peer} was refused: ${errorText(error)}`,
+          )
+          socket.destroy()
+        },
+      )
+    }
+    socket.on('data', onData)
   }
 
   /** The link methods a worker or a host answers its master with. */
