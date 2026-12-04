@@ -245,14 +245,15 @@ describe('The SSH relay', function () {
     // The client holds stderr unread until the command has exited. ssh2's
     // client takes about 4 MB (its 2 MB buffer and window) before it stops
     // the window, so the relay holds the rest of the 7 MB, the tail 64 KB of
-    // it, queued for the client when the machine's channel closes.
+    // it, queued for the client when the machine's channel closes. The lines
+    // come from awk, not seq: macOS's seq prints 1000000 as "1e+06", twice.
     const lines = 1_000_000
     const want =
       Array.from({ length: lines }, (_, i) => `${i + 1}\n`).join('') +
       'x'.repeat(65536)
     const stream = await new Promise<ssh2.ClientChannel>((resolve, reject) =>
       client.exec(
-        `seq 1 ${lines} >&2; head -c 65536 /dev/zero | tr "\\0" x >&2; exit 3`,
+        `awk 'BEGIN { for (i = 1; i <= ${lines}; i++) print i }' >&2; head -c 65536 /dev/zero | tr "\\0" x >&2; exit 3`,
         (error, opened) => (error != null ? reject(error) : resolve(opened)),
       ),
     )
