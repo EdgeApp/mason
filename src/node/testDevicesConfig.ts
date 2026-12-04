@@ -758,7 +758,13 @@ export class TestDevicesNode {
     })
   }
 
-  /** At the first READY with no configuration applied: the seed, as revision 0. */
+  /**
+   * At the first READY with no configuration applied: the seed, as revision
+   * 0. A `shareLocal` seed takes the engine's listing once it has settled:
+   * two polls in a row (half a second apart) that list the same devices, so
+   * a device still enumerating at the first listing is shared too; at the
+   * `firstListingMs` deadline the last listing is taken as it is.
+   */
   private async applySeed(): Promise<void> {
     const seed = readSeed(this.options.dir)
     if (seed == null) return
@@ -766,9 +772,14 @@ export class TestDevicesNode {
     if (seed.shareLocal) {
       const deadline =
         Date.now() + (this.options.firstListingMs ?? FIRST_LISTING_MS)
-      while (own.length === 0 && Date.now() < deadline && !this.stopped) {
+      const ids = (devices: DiscoveredDevice[]): string =>
+        JSON.stringify(devices.map((device) => device.id))
+      let settled = false
+      while (!settled && Date.now() < deadline && !this.stopped) {
         await new Promise((resolve) => setTimeout(resolve, 500))
-        own = (await this.ownDevices()) ?? []
+        const again = (await this.ownDevices()) ?? []
+        settled = own.length !== 0 && ids(again) === ids(own)
+        own = again
       }
     }
     if (this.state != null) return
