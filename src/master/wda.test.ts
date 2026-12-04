@@ -489,12 +489,26 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     u.wda.renew()
     await u.wda.check('mldsa65:w')
     assert.equal(link.builds().length, 2)
+    // A stage's distribution certificate that Apple still lists stays usable
+    // through the check's sync.
+    const distribution = await u.service.certificates.create(
+      TEAM,
+      'distribution',
+    )
+    u.wda.renew()
+    await u.wda.check('mldsa65:w')
+    assert.equal(link.builds().length, 2)
+    assert.equal(
+      u.service.certificates.current(TEAM, 'distribution')?.sha1,
+      distribution.sha1,
+    )
     // The certificate revoked at Apple: a new certificate, and a new profile with it.
+    const beforeRevoke = u.appleCalls('POST', '/v1/certificates')
     u.apple.certificates.clear()
     u.wda.renew()
     await until(() => link.builds().length === 3, 20_000, 'a third build')
     const third = link.builds()[2]!
-    assert.equal(u.appleCalls('POST', '/v1/certificates'), certificates + 1)
+    assert.equal(u.appleCalls('POST', '/v1/certificates'), beforeRevoke + 1)
     assert.notEqual(third.sha1, first.sha1)
     assert.notEqual(third.profile.uuid, second.profile.uuid)
     assert.equal(
