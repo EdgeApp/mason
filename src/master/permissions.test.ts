@@ -201,7 +201,7 @@ describe('The cluster permissions and per-key permission lists', () => {
     assert.equal(can(key({ role: 'tester' }), 'testDevices.cloud'), false)
   })
 
-  it('P6 audit.read is the last permission, a cluster one, a manager’s and an admin’s, in its own Audit log area', () => {
+  it('P7 audit.read is the last permission, a cluster one, a manager’s and an admin’s, in its own Audit log area', () => {
     assert.equal(permissions.at(-1), 'audit.read')
     assert.equal(clusterPermissions.at(-1), 'audit.read')
     for (const role of roles)

@@ -1911,7 +1911,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22q no log table and no logs.sqlite is in a backup, and a restore leaves the new master’s logs.sqlite empty', async () => {
+    it('U13.23a no log table and no logs.sqlite is in a backup, and a restore leaves the new master’s logs.sqlite empty', async () => {
       await quiet()
       const master = c.master.master!
       const logs = c.master.logOutbox.db
