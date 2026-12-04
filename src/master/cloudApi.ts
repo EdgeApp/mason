@@ -140,7 +140,7 @@ export function cloudApi(master: Master): Router {
             .filter((row) => kinds.length === 0 || kinds.includes(row.kind))
             .reduce((sum, row) => sum + row.dollars, 0) * 1e6,
         ) / 1e6
-      const deviceFarm = master.deviceFarm.month()
+      const deviceFarm = master.deviceFarm.month(now)
       return {
         monthly: Number(
           ((master.settings.value('cloud') ?? {}) as { monthlyBudget?: number })
