@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { cleanup, screen } from '@testing-library/react'
+import { cleanup, fireEvent, screen } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import {
   nodeInfo,
@@ -96,5 +96,35 @@ describe('Test devices → Test commands', () => {
     await screen.findByText('tapOn')
     assert.deepEqual(read.reads, ['/api/v2/logs/device-commands'])
     screen.getByRole('region', { name: 'Test commands' })
+  })
+  it('names a device filter, and its chip clears it to every record', async () => {
+    const read = reading()
+    renderApp({
+      path: '/test-devices?tab=commands&device=w1-1%40w1&node=w1',
+      replies: shellReplies('manager', 'master', {
+        '/api/v2/logs/device-commands': read.reply,
+      }),
+    })
+    await screen.findByText('tapOn')
+    screen.getByText('Only the commands w1-1@w1 on w1 ran.')
+    fireEvent.click(
+      screen.getByRole('link', {
+        name: "Show every device's commands, not only w1-1@w1 on w1",
+      }),
+    )
+    await screen.findByText('tapOn')
+    assert.equal(screen.queryByText(/^Only the commands/), null)
+    assert.equal(read.reads.at(-1), '/api/v2/logs/device-commands')
+  })
+
+  it('names no filter without a device or node', async () => {
+    renderApp({
+      path: '/test-devices?tab=commands',
+      replies: shellReplies('manager', 'master', {
+        '/api/v2/logs/device-commands': reading().reply,
+      }),
+    })
+    await screen.findByText('tapOn')
+    assert.equal(screen.queryByText(/^Only the commands/), null)
   })
 })
