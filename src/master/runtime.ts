@@ -156,7 +156,7 @@ import { LogOutbox } from '../node/logOutbox.js'
 import { LogService } from './logs/ingest.js'
 import { LinkSystemLogSource } from './logs/systemSource.js'
 import type { SystemLogTail } from '../node/systemLog.js'
-import { detachedLogHost, type LogFlags } from './logs/host.js'
+import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 
 const sshUtils = ssh2.utils
@@ -405,6 +405,8 @@ export class Master {
   readonly mesh: ClusterMesh
   /** The audit log: the outbox, the nodes' deliveries, the store and its 30 days. */
   readonly logs: LogService
+  /** The system-log source that reads each node over the link: the logs' default. */
+  private readonly linkLogSource: LinkSystemLogSource
   /** Where log records are kept: the local store or OpenSearch, and the switch between them. */
   readonly logShipping: LogShipping
   private expiry: NodeJS.Timeout | undefined
@@ -480,16 +482,14 @@ export class Master {
       },
     )
     // System-log reads go to the node itself until a source replaces this one.
-    this.logs.useSystemSource(
-      new LinkSystemLogSource({
-        members: (): MeshMemberView[] => this.mesh.status().members,
-        link: (fingerprint): Link | undefined =>
-          this.registry.link(fingerprint),
-        ...(options.systemLogTail == null
-          ? {}
-          : { local: options.systemLogTail }),
-      }),
-    )
+    this.linkLogSource = new LinkSystemLogSource({
+      members: (): MeshMemberView[] => this.mesh.status().members,
+      link: (fingerprint): Link | undefined => this.registry.link(fingerprint),
+      ...(options.systemLogTail == null
+        ? {}
+        : { local: options.systemLogTail }),
+    })
+    this.logs.useSystemSource(this.linkLogSource)
     this.projects = new Projects(this.database)
     this.jobs = new Jobs(this.database, this.projects)
     this.buildNumbers = new BuildNumbers(this.database, () =>
@@ -887,9 +887,10 @@ export class Master {
       settings: this.settings,
       backups: this.backups,
     })
-    // The log store; P7's LogService is its host from J2 on.
+    // The log store: LogShipping drives P7's LogService, whose drain waits
+    // for LogShipping's start to choose the store.
     this.logShipping = new LogShipping({
-      host: detachedLogHost(),
+      host: logServiceHost(this.logs, { linkSource: this.linkLogSource }),
       setting: (): SettingValue | undefined =>
         this.settings.value('logShipping'),
       save: async (actor, input): Promise<unknown> =>

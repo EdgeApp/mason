@@ -21,6 +21,8 @@ export type LogMetaKey =
   | 'daemonLogInode'
   | 'droppedSystem'
   | `spoolPeer:${string}`
+  /** LogShipping's own durable state on the master (its switch record). */
+  | `shipping:${string}`
 
 /** How much `data` a worker's or host's outbox holds before it drops system lines. */
 export const OUTBOX_BOUND_BYTES = 256 * 1024 * 1024
@@ -180,6 +182,10 @@ export class LogOutbox {
       .prepare('SELECT value FROM log_meta WHERE key=?')
       .get(key) as { value: string } | undefined
     return row?.value
+  }
+
+  deleteMeta(key: LogMetaKey): void {
+    this.db.prepare('DELETE FROM log_meta WHERE key=?').run(key)
   }
 
   setMeta(key: LogMetaKey, value: string | number): void {
