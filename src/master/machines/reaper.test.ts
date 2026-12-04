@@ -155,6 +155,7 @@ describe('The reaper', () => {
     await reaper.tick()
     assert.deepEqual(listed, ['a mason-tm-m0'])
     assert.deepEqual(destroyed, [])
+    clock.now += 5 * 60_000
     await reaper.tick()
     assert.deepEqual(listed, ['a mason-tm-m0', 'a mason-tm-m0'])
     assert.deepEqual(destroyed, ['a 11'])
@@ -167,6 +168,82 @@ describe('The reaper', () => {
       audit.map((row) => ({ ...row })),
       [{ target: 'tm-orphanaaaa', via: 'reaper orphan' }],
     )
+    await machines.stop()
+  })
+
+  it('U1.4 lists only accounts a live row or one destroyed in the last day names, at most every 5 minutes', async () => {
+    const clock = { now: Date.UTC(2026, 11, 2) }
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const listed: string[] = []
+    const cloud = (account: string): CloudProvider =>
+      ({
+        list: async (tag: string) => {
+          listed.push(`${account} ${tag}`)
+          return await Promise.resolve([])
+        },
+        destroy: async () => undefined,
+      }) as unknown as CloudProvider
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        accounts: (): CloudAccount[] =>
+          ['A', 'B', 'C'].map((id) => ({
+            id,
+            name: id,
+            provider: 'digitalocean',
+            key: 'k',
+          })) as unknown as CloudAccount[],
+        setting: (): undefined => undefined,
+        providerOf: (account): CloudProvider => cloud(account),
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: (): number => clock.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+    })
+    const insert = (
+      id: string,
+      account: string,
+      state: string,
+      destroyedAt: number | null,
+    ): void => {
+      database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,created_at,expires_at,destroyed_at)
+           VALUES(?,'key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean',?,'nyc3','s',1,1,1,0,'{}','inbound','k','k',?,'1',?,?,?)`,
+        )
+        .run(
+          id,
+          account,
+          state,
+          clock.now - 4 * 86_400_000,
+          clock.now + 3_600_000,
+          destroyedAt,
+        )
+    }
+    insert('tm-liveaaaaaa', 'A', 'ready', null)
+    insert('tm-recentbbbb', 'B', 'destroyed', clock.now - 23 * 3_600_000)
+    insert('tm-oldccccccc', 'C', 'destroyed', clock.now - 3 * 86_400_000)
+    const orphan = machines
+      .reapSources()
+      .find((source) => source.kind === 'testMachines orphan')!
+    await orphan.due(clock.now)
+    assert.deepEqual(listed, ['A mason-tm-m0', 'B mason-tm-m0'])
+    clock.now += 5 * 60_000 - 1
+    await orphan.due(clock.now)
+    assert.deepEqual(listed, ['A mason-tm-m0', 'B mason-tm-m0'])
+    clock.now += 1
+    await orphan.due(clock.now)
+    assert.deepEqual(listed, [
+      'A mason-tm-m0',
+      'B mason-tm-m0',
+      'A mason-tm-m0',
+      'B mason-tm-m0',
+    ])
     await machines.stop()
   })
 

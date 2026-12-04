@@ -6,7 +6,7 @@
 #   curl -fsSL …/install.sh | bash -s -- uninstall
 #
 # maestro-d goes into ~/.maestro-d (bin/maestro-d, bin/maestro-d-hub and drivers/, the home the
-# binary resolves from its own path, the same one `make build` installs to),
+# binary resolves from its own path, the same one `make install-home` installs to),
 # and a maestro-d link goes into the first of /usr/local/bin and
 # /opt/homebrew/bin that is writable, else ~/.local/bin. No sudo. An upgrade
 # replaces bin/ and drivers/ and keeps cache/ (WebDriverAgent builds) and the

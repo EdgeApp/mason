@@ -178,8 +178,8 @@ interface SessionRow {
 /** One spend row, in the shape of a cloud spend source. */
 export interface DeviceFarmSpendRow {
   kind: 'deviceFarm'
-  /** The lease holder (`account:<id>` or `key:<id>`); null when not known. */
-  owner: string | null
+  /** The lease holder (`account:<id>` or `key:<id>`), or `deviceFarm` when not known: a session's spend is still Device Farm's. */
+  owner: string
   account: string
   dollars: number
   minutes: number
@@ -243,7 +243,7 @@ export function deviceFarmSpend(
       const at = now()
       return sessions(start, end).map((row) => ({
         kind: 'deviceFarm',
-        owner: row.holder,
+        owner: row.holder ?? 'deviceFarm',
         account: row.account,
         ...cost(row, at, sessionMinutes(row.account)),
       }))
@@ -390,7 +390,22 @@ export class DeviceFarmLedger {
     if (event.type !== 'device.released' && event.type !== 'session.abandoned')
       return
     let row = this.row(cloud.ref)
-    if (row?.released_at != null) return
+    if (row?.released_at != null) {
+      // Reconcile closed it as estimated before the engine's release
+      // arrived: the release's metered minutes are the true ones.
+      if (
+        event.type === 'device.released' &&
+        row.estimated === 1 &&
+        event.deviceMinutes != null &&
+        event.deviceMinutes.estimated !== true
+      )
+        this.db
+          .prepare(
+            'UPDATE device_farm_sessions SET metered_minutes=?,total_minutes=?,estimated=0 WHERE ref=? AND estimated=1',
+          )
+          .run(event.deviceMinutes.metered, event.deviceMinutes.total, row.ref)
+      return
+    }
     if (row == null) {
       // Launched while the master was down, given up by the launch, or
       // released before its lease was granted: recorded now.
@@ -857,10 +872,10 @@ export class DeviceFarm {
           .get(start) != null,
       rows: async (start, end): Promise<SpendRow[]> =>
         await Promise.resolve(
-          deviceFarmSpend(this.options.db, () => end, this.sessionMinutes)
-            .rows(start, end)
-            // A session whose holder is not known is still Device Farm's.
-            .map((row) => ({ ...row, owner: row.owner ?? 'deviceFarm' })),
+          deviceFarmSpend(this.options.db, () => end, this.sessionMinutes).rows(
+            start,
+            end,
+          ),
         ),
     }
   }
