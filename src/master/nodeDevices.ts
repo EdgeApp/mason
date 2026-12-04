@@ -961,7 +961,8 @@ export class NodeDevices {
   /**
    * A node's discovery report: kept as its last, and a device waiting to
    * be unshared goes once the report shows it with neither a lease nor a
-   * reservation.
+   * reservation, or no longer shows it: a device that is gone holds
+   * nothing, and its row only withheld it.
    */
   discovered(fingerprint: string, params: unknown): void {
     const devices = (
@@ -993,7 +994,7 @@ export class NodeDevices {
     )
     const free = waiting.filter((row) => {
       const found = devices.find((device) => device.id === row.device)
-      return found != null && !held(found)
+      return found == null || !held(found)
     })
     if (free.length === 0) return
     this.options.master.transaction(() => {
