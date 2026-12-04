@@ -218,7 +218,7 @@ describe('API keys with a permission list', () => {
     )
   })
 
-  it('K5 no list lifts a developer to audit.read; a manager key gets it, and a manager list without it leaves it out', () => {
+  it('K6 no list lifts a developer to audit.read; a manager key gets it, and a manager list without it leaves it out', () => {
     const { keys } = fresh()
     assert.throws(
       () =>
