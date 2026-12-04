@@ -24,8 +24,9 @@ export interface SessionRecord {
 }
 
 /**
- * Where the relay records what it issued and carried: one interface, so a
- * later phase (PI) can route it into P7's `ssh_sessions` and P8's shipping.
+ * Where the relay records what it issued and carried. The master composes
+ * the audit rows with P7's `SshSessionRecorder` (`relayRecordsOf`), so each
+ * session is also an `ssh_sessions` record, shipped by P8 when it ships.
  */
 export interface RelayRecords {
   certificate(record: IssuedCertificate): void
@@ -34,9 +35,11 @@ export interface RelayRecords {
 }
 
 /**
- * The default: one `ssh.session` audit row per session start, target the
- * machine, `via` `<transport> <principal>`; one system-log line per
- * session end with its counts. The trade already audited the certificate.
+ * The audit's records: one `ssh.session` audit row per session start,
+ * target the machine, `via` `<transport> <principal>`; one system-log line
+ * per session end with its counts. The trade already audited the
+ * certificate. A relay built without a recorder (tests) records this way;
+ * the master takes only its start row (`relayRecordsOf`).
  */
 export function auditRecords(
   database: MasterDatabase,
@@ -62,6 +65,30 @@ export function auditRecords(
       log(
         `SSH session ${record.id} to ${record.machine} by ${record.principal} over ${record.transport} from ${record.address} ended after ${Math.round(((record.end ?? record.start) - record.start) / 1000)} s: ${record.bytesIn} bytes in, ${record.bytesOut} bytes out${forwards === '' ? '' : `, forwards ${forwards}`}`,
       )
+    },
+  }
+}
+
+/**
+ * The master's records: certificates and the `ssh.session` audit row at a
+ * session's start go to `audit`; each session's start and end go to
+ * `recorder` (one `ssh_sessions` record, the start replaced by the end,
+ * which holds the counts the audit's end line would have).
+ */
+export function relayRecordsOf(
+  audit: RelayRecords,
+  recorder: Pick<RelayRecords, 'sessionStart' | 'sessionEnd'>,
+): RelayRecords {
+  return {
+    certificate: (record): void => {
+      audit.certificate(record)
+    },
+    sessionStart: (record): void => {
+      audit.sessionStart(record)
+      recorder.sessionStart(record)
+    },
+    sessionEnd: (record): void => {
+      recorder.sessionEnd(record)
     },
   }
 }

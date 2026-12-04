@@ -336,7 +336,10 @@ export class FakeLocalLogStore implements LogStore {
     return this.page('device_commands', 'at', where, args, query, commandOf)
   }
 
-  async sshSessions(query: SshSessionQuery): Promise<Page<SshSessionRecord>> {
+  async sshSessions(
+    query: SshSessionQuery,
+    options: { kept?: boolean } = {},
+  ): Promise<Page<SshSessionRecord>> {
     const where: string[] = []
     const args: Array<string | number> = []
     if (query.principal != null) {
@@ -348,7 +351,19 @@ export class FakeLocalLogStore implements LogStore {
       args.push(query.machine)
     }
     if (query.open === true) where.push('"end" IS NULL')
-    return this.page('ssh_sessions', 'start', where, args, query, sessionOf)
+    if (options.kept === true && query.since != null) {
+      // P7's kept read: what prune keeps, by the end, else the start.
+      where.push('coalesce("end", start) >= ?')
+      args.push(query.since)
+    }
+    return this.page(
+      'ssh_sessions',
+      'start',
+      where,
+      args,
+      options.kept === true ? { ...query, since: undefined } : query,
+      sessionOf,
+    )
   }
 
   async prune(now: number): Promise<number> {
@@ -357,7 +372,7 @@ export class FakeLocalLogStore implements LogStore {
       .prepare('DELETE FROM device_commands WHERE at < ?')
       .run(from).changes
     const b = this.db
-      .prepare('DELETE FROM ssh_sessions WHERE start < ?')
+      .prepare('DELETE FROM ssh_sessions WHERE coalesce("end", start) < ?')
       .run(from).changes
     return Number(a) + Number(b)
   }

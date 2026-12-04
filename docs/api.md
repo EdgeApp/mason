@@ -3332,9 +3332,27 @@ the node the client entered when it is not the owner.
   sends them to the master over its link in acknowledged batches. Records
   made while the master is away arrive when the link is back, and a
   record delivered twice is stored once, by its id.
+- **SSH sessions.** Every session through the master's SSH relay to a test
+  machine (`mason ssh`, `scp`, `--forward`, `--proxy`) is one
+  `SshSessionRecord`: written when it starts, without `end`, and
+  replaced at its end by the record with `end`, the bytes each way and each
+  `direct-tcpip` forward with its bytes. `node` is the master's mesh name;
+  `transport` is `websocket`, `host` or `local` (the master's own, in
+  process). The `audit` table still holds the session's `ssh.session` row.
 - **Retention.** The master keeps device commands and SSH sessions in its
-  own `logs.sqlite` for 30 days. They are never in `master.sqlite`, so no
-  backup holds them.
+  own `logs.sqlite` for 30 days: a session by its end, or its start while it
+  is open. They are never in `master.sqlite`, so no backup holds them.
+- **Resource events.** Test storage's, address pairs' and snapshots' audit
+  rows (every `testStorage.*`, `addressPair.*` and `testSnapshot.*` action)
+  and `testMachine.restore` are also master system-log lines, one per
+  committed row, `<action> <target> by <actor>`: a Space's create writes
+  `testStorage.create`, `testStorage.made`, `testStorage.key` and
+  `testStorage.ready`, its delete `testStorage.delete` and
+  `testStorage.deleted`, and a reap `testStorage.reap <name> <reason>` and
+  `testStorage.deleted`. No line holds a key or its id. A row its
+  transaction rolled back writes none. They are read with the master's other
+  lines (`GET /api/v2/logs/system?node=<master>&q=testStorage.`), and shipped
+  with them.
 - **System logs** stay on each node: masond's own log (its `<role>.log`
   under launchd, its journal under systemd, otherwise its last 5,000 lines
   in memory) and its engine's `daemon.log`. The master reads a node's lines
@@ -3469,7 +3487,8 @@ deletes every daily index past it, so the retention holds on a cluster
 without ISM. A change of `retentionDays` updates the policy.
 
 **Switching.** Connecting installs the templates and the policy, copies the
-local store's last 30 days in (new records wait in the send queue while it
+local store's last 30 days in (every record it keeps, a session that
+started earlier and ended within them too; new records wait in the send queue while it
 copies), switches the store and the system-line source, turns system-line
 shipping on for every node, and empties the local tables. A master restart
 mid-copy resumes where it stopped. A failed step is retried after 5, 10, 20

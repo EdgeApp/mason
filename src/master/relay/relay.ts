@@ -291,7 +291,13 @@ export class SshRelay {
         ended: false,
       }
       this.live.add(live)
-      this.options.records.sessionStart({ ...live.record })
+      try {
+        this.options.records.sessionStart({ ...live.record })
+      } catch (error) {
+        this.options.log?.(
+          `The SSH session record failed: ${(error as Error).message}`,
+        )
+      }
       this.channels(live)
     })
     client.on('close', () => {

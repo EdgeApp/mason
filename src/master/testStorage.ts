@@ -40,25 +40,9 @@ import type { SettingsArea, SettingValue } from './settings.js'
  * from the cloud account's API token, as the host's Space is. A reaper
  * measures the Spaces hourly and tears down the expired, the ownerless,
  * the abandoned and the missing; their stored bytes count against the
- * one cloud budget.
+ * one cloud budget. Every step is an audit row, which the master also
+ * writes as a system-log line (`resourceEventLines`).
  */
-
-/** One test Space's change, for the log records PI connects. */
-export interface TestStorageEvent {
-  at: number
-  action: 'create' | 'delete' | 'reap'
-  name: string
-  region: string
-  owner: string
-  /** Who asked: the principal, or "reaper". */
-  principal: string
-  reason?: string
-}
-
-/** Where `TestStorage` sends its events; nothing by default. */
-export interface TestStorageEvents {
-  record(event: TestStorageEvent): void
-}
 
 /** A provider or Spaces failure after the gates: answered 502 with its sentence. */
 export class TestStorageUpstream extends Error {}
@@ -123,7 +107,6 @@ export interface TestStorageOptions {
      */
     regions?: string[]
   }
-  events?: TestStorageEvents
   /**
    * Why the one cloud budget refuses a create, read when the create asks:
    * this month's spend is at or over it. Throws `TestStorageUnavailable`
@@ -300,13 +283,6 @@ export class TestStorage {
       if (error instanceof SpaceError && error.status === 403) return false
       throw error
     })
-  }
-  private emit(event: Omit<TestStorageEvent, 'at'>): void {
-    try {
-      this.options.events?.record({ at: this.now(), ...event })
-    } catch (error) {
-      this.log(`A test storage event was not recorded: ${messageOf(error)}`)
-    }
   }
   private log(line: string): void {
     ;(this.options.log ?? ((text: string): void => console.log(text)))(line)
@@ -587,13 +563,6 @@ export class TestStorage {
           name,
         )
         this.options.master.audit(actor, 'testStorage.ready', name)
-      })
-      this.emit({
-        action: 'create',
-        name,
-        region,
-        owner: principal,
-        principal,
       })
       return {
         name,
@@ -895,14 +864,6 @@ export class TestStorage {
         `${name} ${ended}`,
       )
     })
-    this.emit({
-      action: 'delete',
-      name,
-      region: row.region,
-      owner: row.owner,
-      principal: actor.label,
-      reason: ended,
-    })
   }
 
   /** Runs a reaper pass now, then every `tickMs` (ten minutes). */
@@ -1023,14 +984,6 @@ export class TestStorage {
         )
     })
     if (!moved) return
-    this.emit({
-      action: 'reap',
-      name: row.name,
-      region: row.region,
-      owner: row.owner,
-      principal: REAPER.label,
-      reason,
-    })
     await this.teardown(this.row(row.name)!, reason, REAPER)
   }
 

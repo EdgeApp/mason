@@ -22,6 +22,16 @@ export const NOT_EDITS: readonly string[] = [
   'testSnapshot.',
 ]
 
+/** One audit row as `audit()` wrote it: its rowid, `via`, action, target and time. */
+export interface AuditEntry {
+  rowid: number
+  /** The actor's label (`via`). */
+  actor: string
+  action: string
+  target: string
+  at: number
+}
+
 const isEdit = (action: string): boolean =>
   !NOT_EDITS.some((entry) =>
     entry.endsWith('.') ? action.startsWith(entry) : action === entry,
@@ -48,13 +58,32 @@ export class MasterDatabase {
     }
   }
   audit(actor: Actor, action: string, target: string): void {
-    this.db
-      .prepare(
-        'INSERT INTO audit(actor,action,target,at,via) VALUES(?,?,?,?,?)',
-      )
-      .run(actor.accountId ?? null, action, target, this.now(), actor.label)
+    const at = this.now()
+    const rowid = Number(
+      this.db
+        .prepare(
+          'INSERT INTO audit(actor,action,target,at,via) VALUES(?,?,?,?,?)',
+        )
+        .run(actor.accountId ?? null, action, target, at, actor.label)
+        .lastInsertRowid,
+    )
     if (isEdit(action)) this.edited()
+    const entry: AuditEntry = { rowid, actor: actor.label, action, target, at }
+    for (const listener of this.audited)
+      try {
+        listener(entry)
+      } catch (error) {
+        console.error(
+          `An audit listener failed on ${action}: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
   }
+  /**
+   * Called after each audit row's insert, in its turn and inside its
+   * transaction, which may still roll back: a listener that acts on the
+   * row checks it is still there once the turn is over.
+   */
+  readonly audited = new Set<(entry: AuditEntry) => void>()
   /** Called after each settings edit, in the edit's turn and transaction; the master backs up from here. */
   readonly edits = new Set<() => void>()
   /**
