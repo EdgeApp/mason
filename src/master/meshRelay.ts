@@ -11,6 +11,13 @@ import { IN_PROCESS, type NodeRecord } from './nodes.js'
 import { relayed } from './mesh.js'
 import { asMeshRelayParams, type MeshLinkKind } from '../shared/api/mesh.js'
 
+/**
+ * How long the master waits for a direct peer's mesh listener, or its own
+ * engine's, to accept: the engine's own DialTimeout (10 s), so a peer whose
+ * connects are dropped is refused before the engine dials again.
+ */
+export const MESH_CONNECT_MS = 10_000
+
 /** A refused `mesh.relay`: the reason is the stream's abort and the master's log line. */
 export class MeshRelayRefusal extends Error {}
 
@@ -29,6 +36,8 @@ export interface MeshRelayOptions {
   /** Where the master's own engine listens for the mesh: its port, and its host (loopback by default). */
   meshPort?: number
   meshHost?: string
+  /** How long a TCP far end may take to connect (default `MESH_CONNECT_MS`). */
+  connectMs?: number
   log: (line: string) => void
   now?: () => number
 }
@@ -145,7 +154,7 @@ export class MeshRelay {
       const port = this.options.meshPort
       if (port == null) throw new MeshRelayRefusal('the master runs no engine')
       return {
-        socket: await tcp(this.options.meshHost ?? '127.0.0.1', port),
+        socket: await this.tcp(this.options.meshHost ?? '127.0.0.1', port),
         machine: undefined,
       }
     }
@@ -168,7 +177,15 @@ export class MeshRelay {
         )
       }
     }
-    return { socket: await tcp(node.host, node.meshPort), machine: undefined }
+    return {
+      socket: await this.tcp(node.host, node.meshPort),
+      machine: undefined,
+    }
+  }
+
+  /** A TCP far end, bounded by the connect timeout. */
+  private async tcp(host: string, port: number): Promise<Duplex> {
+    return await tcp(host, port, this.options.connectMs ?? MESH_CONNECT_MS)
   }
 
   /** Pipes `near` and the far end both ways until either closes, with the open and close lines. */
@@ -235,21 +252,37 @@ interface Far {
   machine: string | undefined
 }
 
-/** A TCP connection to `host:port`, once it is connected. */
-async function tcp(host: string, port: number): Promise<Duplex> {
+/**
+ * A TCP connection to `host:port`, once it is connected; refused when the
+ * connect fails or takes longer than `timeoutMs`.
+ */
+async function tcp(
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<Duplex> {
   return await new Promise<Duplex>((resolve, reject) => {
     const socket = connect({ host, port })
+    let settled = false
+    const refuse = (why: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      reject(new MeshRelayRefusal(`${host}:${port} cannot be reached: ${why}`))
+    }
+    const timer = setTimeout(() => {
+      refuse(`no answer after ${timeoutMs} ms`)
+    }, timeoutMs)
     socket.once('connect', () => {
-      socket.off('error', reject)
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       resolve(socket)
     })
-    socket.once('error', (error) =>
-      reject(
-        new MeshRelayRefusal(
-          `${host}:${port} cannot be reached: ${error.message}`,
-        ),
-      ),
-    )
+    socket.once('error', (error) => {
+      refuse(error.message)
+    })
   })
 }
 

@@ -377,6 +377,31 @@ describe('The master’s mesh relay (mesh.relay)', function () {
     assert(t.logged.every((line) => line.startsWith('mesh.relay refused: ')))
   })
 
+  it('a direct peer whose connects go unanswered is refused after the connect timeout, with the usual line', async () => {
+    // TEST-NET-1 (RFC 5737): nothing answers, so the connect waits.
+    const t = setup({ connectMs: 200 }, [
+      ...members(),
+      node({
+        fingerprint: 'mldsa65:s',
+        meshName: 'silent',
+        host: '192.0.2.1',
+        meshPort: 19822,
+      }),
+    ])
+    const started = Date.now()
+    await assert.rejects(
+      meshRelayOpen({ meshRelay: t.relay }, 'alpha', 'silent', 'control'),
+      /192\.0\.2\.1:19822 cannot be reached/,
+    )
+    const waited = Date.now() - started
+    assert(waited < 5_000, `refused after ${waited} ms`)
+    assert.equal(t.logged.length, 1)
+    assert.match(
+      t.logged[0]!,
+      /^mesh\.relay refused: 192\.0\.2\.1:19822 cannot be reached: /,
+    )
+  })
+
   it('U4.8 a machine destroying or held: its open mesh.relay streams close; others stay open', async () => {
     const peer = await echoServer()
     closers.push(() => peer.server.close())
