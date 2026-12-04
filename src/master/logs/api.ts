@@ -10,6 +10,8 @@ import { allow } from '../permissions.js'
 import type { Actor } from '../roles.js'
 import type { LogService } from './ingest.js'
 import { LogReadError, type SystemLogQuery } from './store.js'
+import { StoreUnavailable } from './openSearch/openSearchStore.js'
+import { BadCursor } from './openSearch/query.js'
 import type {
   DeviceCommandQuery,
   DeviceCommandRecord,
@@ -272,6 +274,13 @@ export function logsApi(master: {
   router.use(LOGS_PATH, ((error, req, res, next) => {
     if (error instanceof LogReadError) {
       res.status(error.status).json({ error: error.message })
+      return
+    }
+    // P8's OpenSearch store: unreachable is 503, a cursor it did not make 400.
+    if (error instanceof StoreUnavailable || error instanceof BadCursor) {
+      res
+        .status(error instanceof BadCursor ? 400 : 503)
+        .json({ error: error.message })
       return
     }
     apiErrors(error, req, res, next)
