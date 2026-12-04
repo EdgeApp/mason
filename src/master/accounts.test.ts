@@ -19,7 +19,12 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { LOCKOUT, MasterAuth, SetupGate, SignInRefused } from './auth.js'
 import { MasterDatabase } from './database.js'
 import { createPasswordRecord } from './passwords.js'
-import { asForwardRequest, isAccountChange, isRunAction } from './forward.js'
+import {
+  asForwardRequest,
+  isAccountChange,
+  isRunAction,
+  isRunRead,
+} from './forward.js'
 import { policy, type Action } from './permissions.js'
 import { localOperator, roles, type Role } from './roles.js'
 import { masterApp } from './web.js'
@@ -2298,6 +2303,16 @@ export async function one(ctx: Stage) { return 1 }
     assert(isRunAction('POST', '/api/jobs/abc/cancel'))
     assert(!isRunAction('GET', '/api/v2/runs'))
     assert(!isRunAction('POST', '/api/v2/keys'))
+    // The reads a host session may make: a run's logs, and the device
+    // workers the Test devices page's "Open node" reads; nothing beside them.
+    assert(isRunRead('GET', '/api/v2/runs/abc/logs'))
+    assert(isRunRead('GET', '/api/v2/device-workers'))
+    assert(isRunRead('GET', '/api/v2/device-workers?x=1'))
+    assert(!isRunRead('POST', '/api/v2/device-workers'))
+    assert(!isRunRead('GET', '/api/v2/device-workers/abc'))
+    assert(!isRunRead('GET', '/api/v2/device-workersx'))
+    assert(!isRunRead('GET', '/api/v2/nodes'))
+    assert(!isRunRead('GET', '/api/v2/test-devices/devices'))
     // A person's own record, through the host (M4).
     assert(isAccountChange('PUT', '/api/v2/people/12'))
     assert(isAccountChange('PUT', '/api/v2/people/12?x=1'))
