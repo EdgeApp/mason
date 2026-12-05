@@ -71,7 +71,8 @@ export interface ConnectOptions extends SpawnOptions {
    * hub is another machine. Default `$MAESTRO_D_HUB`. `false` ignores
    * `$MAESTRO_D_HUB` and, with no `url`, opens this machine's named daemon:
    * a program that also drives a hub sets it for the daemon it starts for
-   * itself. A `url` given beside it is still dialled.
+   * itself. `connect` still dials a `url` given beside it; `attach` hands
+   * that `url` to the device attach and never dials it.
    */
   hub?: string | true | false
   /** Connect through this home’s local hub socket. Never starts a process. */
