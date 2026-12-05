@@ -539,8 +539,8 @@ static BOOL FBShouldEnforceCustomSnapshots = NO;
   FBAutoClickAlertSelector = @"";
   FBWaitForIdleTimeout = 10.;
   FBAnimationCoolOffTimeout = 2.;
-  // 50 should be enough for the majority of the cases. The performance is acceptable for values up to 100.
-  FBSetCustomParameterForElementSnapshot(FBSnapshotMaxDepthKey, @50);
+  // 80 keeps deep React Native screens whole. The performance is acceptable for values up to 100.
+  FBSetCustomParameterForElementSnapshot(FBSnapshotMaxDepthKey, @80);
   FBUseClearTextShortcut = YES;
   FBLimitXpathContextScope = YES;
 #if !TARGET_OS_TV
