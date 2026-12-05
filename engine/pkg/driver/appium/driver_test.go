@@ -963,23 +963,6 @@ func TestAppiumErrorResult(t *testing.T) {
 	}
 }
 
-// TestParsePercentageCoords tests coordinate parsing
-func TestAppiumParsePercentageCoords(t *testing.T) {
-	x, y, err := parsePercentageCoords("50%, 75%")
-	if err != nil {
-		t.Fatalf("parsePercentageCoords failed: %v", err)
-	}
-	if x != 0.5 || y != 0.75 {
-		t.Errorf("Expected (0.5, 0.75), got (%.2f, %.2f)", x, y)
-	}
-
-	// Invalid format
-	_, _, err = parsePercentageCoords("invalid")
-	if err == nil {
-		t.Error("Expected error for invalid format")
-	}
-}
-
 // TestGetRelativeFilter tests relative filter extraction
 func TestAppiumGetRelativeFilter(t *testing.T) {
 	anchor := &flow.Selector{Text: "anchor"}
@@ -1991,7 +1974,7 @@ func TestHideKeyboardError(t *testing.T) {
 func TestOpenLinkError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/url") {
+		if strings.HasSuffix(r.URL.Path, "/url") || strings.HasSuffix(r.URL.Path, "/execute/sync") {
 			writeJSON(w, map[string]interface{}{
 				"value": map[string]interface{}{
 					"error":   "open link failed",
@@ -2301,27 +2284,6 @@ func TestNewDriverWithBundleID(t *testing.T) {
 	}
 }
 
-// TestParsePercentageCoordsErrors tests parsePercentageCoords error cases
-func TestParsePercentageCoordsErrors(t *testing.T) {
-	// Invalid format
-	_, _, err := parsePercentageCoords("invalid")
-	if err == nil {
-		t.Error("Expected error for invalid format")
-	}
-
-	// Invalid x coordinate
-	_, _, err = parsePercentageCoords("abc%, 50%")
-	if err == nil {
-		t.Error("Expected error for invalid x coordinate")
-	}
-
-	// Invalid y coordinate
-	_, _, err = parsePercentageCoords("50%, xyz%")
-	if err == nil {
-		t.Error("Expected error for invalid y coordinate")
-	}
-}
-
 // TestScreenshotError tests Screenshot when it fails
 func TestScreenshotError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2569,7 +2531,7 @@ func TestInputText_AndroidTypesIntoActiveElement(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		path := r.URL.Path
 		switch {
-		case strings.HasSuffix(path, "/element/active") && r.Method == "POST":
+		case strings.HasSuffix(path, "/element/active") && r.Method == "GET":
 			writeJSON(w, map[string]interface{}{
 				"value": map[string]interface{}{"element-6066-11e4-a52e-4f735466cecf": "focused-1"},
 			})
@@ -2608,7 +2570,7 @@ func TestInputText_AndroidFallsBackToBlindKeys(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		path := r.URL.Path
 		switch {
-		case strings.HasSuffix(path, "/element/active") && r.Method == "POST":
+		case strings.HasSuffix(path, "/element/active") && r.Method == "GET":
 			w.WriteHeader(http.StatusNotFound)
 			writeJSON(w, map[string]interface{}{"value": map[string]interface{}{"error": "no such element"}})
 		case strings.HasSuffix(path, "/actions"):

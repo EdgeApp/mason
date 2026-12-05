@@ -230,6 +230,25 @@ describe('device step data', () => {
   })
 })
 
+describe('JavaScript dialogs', () => {
+  test('javascriptDialog returns the dialog, answerJavascriptDialog sends accept and promptText', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const dialog = { type: 'beforeunload', message: '', defaultPrompt: '', url: 'https://app.example.test/board' }
+    answers.javascriptDialog = { data: dialog }
+    assert.deepEqual((await dev.javascriptDialog('beforeunload')).data, dialog)
+    await dev.javascriptDialog({ timeout: 500 })
+    await dev.answerJavascriptDialog('dismiss')
+    await dev.answerJavascriptDialog({ accept: true, promptText: 'Grace' })
+    const sent = (name) => requests.filter((r) => r.url.endsWith(`/commands/${name}`)).map((r) => r.body)
+    assert.deepEqual(sent('javascriptDialog'), ['beforeunload', { timeout: 500 }])
+    assert.deepEqual(sent('answerJavascriptDialog'), ['dismiss', { accept: true, promptText: 'Grace' }])
+    answers.answerJavascriptDialog = { status: 501, exitCode: 6, error: { code: 'UNSUPPORTED', message: 'answerJavascriptDialog: the android driver has no JavaScript dialogs; only the browser does' } }
+    await assert.rejects(() => dev.answerJavascriptDialog('accept'), (err) => isMaestroError(err, 'UNSUPPORTED'))
+    md.close()
+  })
+})
+
 describe('createDevice hub', () => {
   test('an Android create names its hub beside the spec, as iOS does', async () => {
     const md = await connect()
@@ -245,6 +264,35 @@ describe('createDevice hub', () => {
     assert.equal(requests.filter((r) => r.url === '/v1/devices' && r.method === 'POST')[2].body.hub, undefined)
     await md.startDevice({ name: 'avd:ci-pixel', hub: 'kefir' })
     assert.equal(requests.filter((r) => r.url === '/v1/devices' && r.method === 'POST')[3].body.hub, 'kefir')
+    md.close()
+  })
+})
+
+describe('a pointer and keys held between commands', () => {
+  test('pointerDown, pointerMove, pointerUp, keyDown and keyUp post their own commands', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    await dev.keyDown('shift')
+    await dev.pointerDown({ x: 120, y: 340 })
+    await dev.pointerMove({ x: 320, y: 340, steps: 10 })
+    await dev.pointerMove('50%, 40%', { pointerType: 'mouse' })
+    await dev.pointerUp()
+    await dev.pointerDown('10, 20', { pointerType: 'touch' })
+    await dev.pointerUp({ point: '30, 40', pointerType: 'touch' })
+    await dev.keyUp({ key: 'shift' })
+    const sent = requests.filter((r) => r.url.includes('/commands/')).map((r) => [r.url.split('/commands/')[1], r.body])
+    assert.deepEqual(sent, [
+      ['keyDown', 'shift'],
+      ['pointerDown', { x: 120, y: 340 }],
+      ['pointerMove', { x: 320, y: 340, steps: 10 }],
+      ['pointerMove', { point: '50%, 40%', pointerType: 'mouse' }],
+      ['pointerUp', null],
+      ['pointerDown', { point: '10, 20', pointerType: 'touch' }],
+      ['pointerUp', { point: '30, 40', pointerType: 'touch' }],
+      ['keyUp', { key: 'shift' }],
+    ])
+    answers.pointerUp = { status: 422, error: { code: 'COMMAND_FAILED', message: 'pointerUp: no pointer is held; press one with pointerDown first' } }
+    await assert.rejects(dev.pointerUp(), (e) => isMaestroError(e) && e.code === 'COMMAND_FAILED' && /no pointer is held/.test(e.message))
     md.close()
   })
 })

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/go-rod/rod/lib/input"
+	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -869,6 +872,90 @@ func TestHeadlessFinePointer(t *testing.T) {
 	}
 }
 
+// TestHeadlessFinePointerAcrossSites verifies the page keeps a mouse's
+// pointer and hover after a cross-site navigation in the same tab (here
+// 127.0.0.1 to localhost), as after openLink to another origin. Chromium 128,
+// go-rod's own download, kept them only on the first site.
+func TestHeadlessFinePointerAcrossSites(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	d := newTestDriver(t, ts.URL)
+	defer d.Close()
+
+	if rev, ok := chromiumRevisions[runtime.GOOS+"_"+runtime.GOARCH]; ok {
+		want := fmt.Sprintf("chromium-%d", rev)
+		if bin := d.launcher.Get(flags.Bin); !strings.Contains(bin, want) {
+			t.Errorf("expected Chromium from %s, got %q", want, bin)
+		}
+	}
+
+	const media = `return ['(pointer: fine)', '(any-pointer: fine)', '(hover: hover)', '(any-hover: hover)']` +
+		`.filter(q => !matchMedia(q).matches).join(', ') || 'all'`
+	check := func(where string) {
+		t.Helper()
+		result := d.Execute(&flow.EvalBrowserScriptStep{
+			BaseStep: flow.BaseStep{StepType: flow.StepEvalBrowserScript},
+			Script:   media,
+		})
+		if !result.Success {
+			t.Fatalf("%s: expected success, got error: %v", where, result.Error)
+		}
+		if result.Data != "all" {
+			t.Errorf("%s: these media queries do not match: %v", where, result.Data)
+		}
+	}
+	check("first site")
+
+	otherSite := strings.Replace(ts.URL, "127.0.0.1", "localhost", 1) + "/other"
+	result := d.Execute(&flow.OpenLinkStep{
+		BaseStep: flow.BaseStep{StepType: flow.StepOpenLink},
+		Link:     otherSite,
+	})
+	if !result.Success {
+		t.Fatalf("openLink %s: %v", otherSite, result.Error)
+	}
+	check("after a cross-site navigation")
+}
+
+// TestChromiumRevision verifies "chromium" downloads Chromium 158 on Linux
+// x64 and macOS arm64, and go-rod's pin elsewhere.
+func TestChromiumRevision(t *testing.T) {
+	cases := []struct {
+		goos, goarch string
+		want         int
+	}{
+		{"linux", "amd64", linuxChromiumRevision},
+		{"linux", "arm64", launcher.RevisionDefault},
+		{"darwin", "arm64", macArmChromiumRevision},
+		{"darwin", "amd64", launcher.RevisionDefault},
+		{"windows", "amd64", launcher.RevisionDefault},
+	}
+	for _, c := range cases {
+		if got := chromiumRevision(c.goos, c.goarch); got != c.want {
+			t.Errorf("chromiumRevision(%s, %s) = %d, want %d", c.goos, c.goarch, got, c.want)
+		}
+	}
+	for name, rev := range map[string]int{"linuxChromiumRevision": linuxChromiumRevision, "macArmChromiumRevision": macArmChromiumRevision} {
+		if rev <= launcher.RevisionDefault {
+			t.Errorf("%s %d is not newer than go-rod's %d", name, rev, launcher.RevisionDefault)
+		}
+	}
+	// The Mac's Chromium is no older than Linux x64's, so both run the same
+	// major (158).
+	if macArmChromiumRevision < linuxChromiumRevision {
+		t.Errorf("macArmChromiumRevision %d is older than linuxChromiumRevision %d", macArmChromiumRevision, linuxChromiumRevision)
+	}
+
+	b := chromiumDownload()
+	if b.RootDir != launcher.DefaultBrowserDir {
+		t.Errorf("download dir %q, want %q", b.RootDir, launcher.DefaultBrowserDir)
+	}
+	if want := chromiumRevision(runtime.GOOS, runtime.GOARCH); b.Revision != want {
+		t.Errorf("download revision %d, want %d", b.Revision, want)
+	}
+}
+
 func TestEvalBrowserScriptAsync(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
@@ -1209,22 +1296,6 @@ func TestMapModifier(t *testing.T) {
 		if !tt.want && got != 0 {
 			t.Errorf("mapModifier(%q) returned %v, expected 0", tt.name, got)
 		}
-	}
-}
-
-func TestConvertToKeys(t *testing.T) {
-	keys := convertToKeys("abc")
-	if len(keys) != 3 {
-		t.Fatalf("expected 3 keys, got %d", len(keys))
-	}
-	if keys[0] != 'a' || keys[1] != 'b' || keys[2] != 'c' {
-		t.Errorf("expected keys for 'abc', got %v", keys)
-	}
-
-	// Empty string
-	keys = convertToKeys("")
-	if len(keys) != 0 {
-		t.Errorf("expected 0 keys for empty string, got %d", len(keys))
 	}
 }
 
@@ -3303,6 +3374,33 @@ func TestLooksLikeRegex(t *testing.T) {
 		{"foo*bar", true},
 		{"foo+bar", true},
 		{"foo?bar", true},
+		{"escaped\\.dot", true}, // escaped dot is regex syntax (#136)
+
+		// The Android drivers' cases (uiautomator2 and devicelab, #136)
+		{".+@.+", true},
+		{".*hello.*", true},
+		{"[a-z]+", true},
+		{"a{2,3}", true},
+		{"set[abc]", true},
+		{"end]", true},
+		{"group()", true},
+		{"alt|alt", true},
+		{".?optional", true},
+		{`\.escaped`, true},    // escaped dot is regex syntax
+		{`\$0.00`, true},       // escaped dollar: the author wants a regex match
+		{`example\.com`, true}, // escaped dot in a domain is regex
+		{`yet\.`, true},        // escaped trailing dot
+		{"Hello", false},
+		{"Hello_World", false},
+		{"Login123", false},
+		{"mastodon.social", false}, // domain name: the period is literal
+		{"Join mastodon.social", false},
+		{"user@example.com", false},
+		{"v1.2.3", false},
+		{"file.txt", false},
+		{"www.google.com", false},
+		{"middle$x", false}, // $ not at end
+		{"x^start", false},  // ^ not at start
 
 		// Should NOT detect regex
 		{"Hello World", false},
@@ -3311,7 +3409,6 @@ func TestLooksLikeRegex(t *testing.T) {
 		{"a.b", false},           // dot without quantifier
 		{"middle^caret", false},  // caret not at start
 		{"dollar$middle", false}, // dollar not at end
-		{"escaped\\.dot", false}, // escaped dot with quantifier (backslash prevents detection)
 		{"", false},              // empty string
 		{"abc123", false},        // alphanumeric only
 		{"hello, world!", false}, // normal punctuation
@@ -3321,6 +3418,40 @@ func TestLooksLikeRegex(t *testing.T) {
 		got := looksLikeRegex(tt.input)
 		if got != tt.want {
 			t.Errorf("looksLikeRegex(%q) = %v, want %v", tt.input, got, tt.want)
+		}
+	}
+}
+
+// TestEscapedMetacharacterMatchesAsRegex checks what findByText does with a
+// pattern whose only metacharacters are escaped: it is routed to the regex
+// matcher, so `yet\.` matches "yet." and not the literal "yet\.", while plain
+// text stays plain (#136).
+func TestEscapedMetacharacterMatchesAsRegex(t *testing.T) {
+	cases := []struct {
+		pattern string
+		text    string
+		want    bool
+	}{
+		{`yet\.`, "yet.", true},
+		{`yet\.`, `yet\.`, false},
+		{`yet\.`, "yet!", false},
+		{`example\.com`, "Visit example.com", true},
+		{`example\.com`, "Visit exampleXcom", false},
+		{`\$0\.00`, "$0.00", true},
+		{`\$0\.00`, `\$0\.00`, false},
+	}
+	for _, c := range cases {
+		if !looksLikeRegex(c.pattern) {
+			t.Fatalf("looksLikeRegex(%q) = false, want true", c.pattern)
+		}
+		re := regexp.MustCompile(c.pattern)
+		if got := re.MatchString(c.text); got != c.want {
+			t.Errorf("pattern %q against %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+	for _, plain := range []string{"Hello World", "mastodon.social", "hello, world!"} {
+		if looksLikeRegex(plain) {
+			t.Errorf("looksLikeRegex(%q) = true, want plain text", plain)
 		}
 	}
 }
