@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: On Android (uiautomator2 and devicelab), `keyboardVisible` also answers `state` (`shown`, `hidden`, or `animating` while the keyboard slides in or out), the keyboard's `frame` in screen pixels (left out while it is off screen) and `bottomInset`, the pixels it takes from the bottom of the app window, from one `dumpsys input_method` and `dumpsys window InputMethod` read. `visible` is true when the keyboard is not hidden and has a frame on screen.
 - changed: maestro-d 3.4.4–3.4.11 merged into the 4.0 engine; their entries follow.
 - removed: The hub's read-only HTTPS dashboard (`https://HOST:9400/`), `maestro-d-hub start --web-port`, `MAESTRO_D_HUB_WEB_PORT`, and the `webAddr` fields of `daemon.json` and `GET /v1/hub` (and of the JavaScript `DaemonInfo` and `HubStatus` types). `--web-port` and `MAESTRO_D_HUB_WEB_PORT` are accepted and ignored, with a note at start, so a LaunchAgent installed by an earlier release keeps starting; `maestro-d-hub service install` drops them, and `hub start` names a LaunchAgent that still passes them. Mason's Test devices page replaces the dashboard.
 

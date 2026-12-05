@@ -655,7 +655,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "key", Type: "string", Doc: "The held key to release, named as keyDown named it"},
 	}},
-	"keyboardVisible": {Name: "keyboardVisible", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).", Fields: []FieldSpec{
+	"keyboardVisible": {Name: "keyboardVisible", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent); on Android it adds state (shown, hidden or animating), the keyboard's frame {x, y, width, height} in screen pixels (left out while it is off screen) and bottomInset, the pixels it takes from the bottom of the app window.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},

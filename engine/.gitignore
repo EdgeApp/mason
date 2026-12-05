@@ -63,6 +63,8 @@ testdata/
 !/pkg/masonengine/testdata/
 # Mason's mesh: the certificates src/node/x509.ts makes, checked in Go
 !/pkg/hub/testdata/
+# maestro-d: the Android keyboard dumps ParseAndroidIME is tested on
+!/pkg/core/testdata/
 docs_local/
 research/
 examples/

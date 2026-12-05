@@ -13,13 +13,18 @@ func (d *Driver) shellFunc() func(string) (string, error) {
 	return d.device.Shell
 }
 
-// keyboardVisibleResult answers keyboardVisible from dumpsys's input
-// method state.
+// keyboardVisibleResult answers keyboardVisible with the keyboard's state,
+// frame and bottom inset, from `dumpsys input_method` and `dumpsys window
+// InputMethod` read in one adb shell call.
 func (d *Driver) keyboardVisibleResult() *core.CommandResult {
 	if d.device == nil {
 		return core.UnsupportedResult("keyboardVisible needs an adb shell to the device, which this driver has not got")
 	}
-	return core.KeyboardVisibleResult(d.isKeyboardVisible())
+	out, err := d.device.Shell(core.AndroidIMECommand)
+	if err != nil {
+		return errorResult(err, "keyboardVisible: dumpsys: "+err.Error())
+	}
+	return core.AndroidKeyboardResult(core.ParseAndroidIMEOutput(out))
 }
 
 // SampleProbe measures an app for startSampler (core.SampleProber).

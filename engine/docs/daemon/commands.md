@@ -59,7 +59,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`javascriptDialog`](#javascriptdialog) | `type` | Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`keyDown`](#keydown) | `key` | Presses a key and keeps it down after the step ends, until keyUp (or the session's end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED. |
 | [`keyUp`](#keyup) | `key` | Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED. |
-| [`keyboardVisible`](#keyboardvisible) | _none_ | Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent). |
+| [`keyboardVisible`](#keyboardvisible) | _none_ | Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent); on Android it adds state (shown, hidden or animating), the keyboard's frame {x, y, width, height} in screen pixels (left out while it is off screen) and bottomInset, the pixels it takes from the bottom of the app window. |
 | [`killApp`](#killapp) | `appId` | Kills an app. |
 | [`launchApp`](#launchapp) | `appId` | Launches an app. |
 | [`loadAuthState`](#loadauthstate) | `path` | Loads cookies + localStorage + sessionStorage from a JSON file. |
@@ -1350,7 +1350,7 @@ await m.keyUp({ key: '<key>', … })
 
 ## `keyboardVisible`
 
-Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).
+Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent); on Android it adds state (shown, hidden or animating), the keyboard's frame {x, y, width, height} in screen pixels (left out while it is off screen) and bottomInset, the pixels it takes from the bottom of the app window.
 
 ```sh
 maestro-d keyboardVisible
