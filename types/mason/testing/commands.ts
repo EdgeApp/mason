@@ -21,6 +21,19 @@ export interface AddMediaParams {
   files?: string[]
 }
 
+/** Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED. */
+export interface AnswerJavascriptDialogParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** true to accept (OK, Leave), false to dismiss (Cancel, Stay) */
+  accept?: boolean
+  /** The text a prompt answers with (a prompt only) */
+  promptText?: string
+}
+
 /** Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks). */
 export interface AssertConditionParams {
   visible?: Selector
@@ -131,9 +144,9 @@ export interface AssertNotVisibleParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -231,9 +244,9 @@ export interface AssertVisibleParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -399,9 +412,9 @@ export interface CopyTextFromParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -483,9 +496,9 @@ export interface DoubleTapOnParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -700,9 +713,9 @@ export interface HoldOnParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -774,9 +787,9 @@ export interface HoverOnParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -909,9 +922,9 @@ export interface InputTextParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -919,6 +932,41 @@ export interface InputTextParams {
   delay?: number
   /** Wait for UI settle (ms) */
   waitToSettleTimeoutMs?: number
+}
+
+/** Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED. */
+export interface JavascriptDialogParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** The kind the dialog must be: alert, confirm, prompt or beforeunload (default any) */
+  type?: string
+  /** Variable that receives the dialog as JSON */
+  output?: string
+}
+
+/** Presses a key and keeps it down after the step ends, until keyUp (or the session's end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED. */
+export interface KeyDownParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** The key: shift, ctrl, alt, meta, a pressKey name (enter, tab, space, escape, up, …) or one letter or digit */
+  key?: string
+}
+
+/** Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED. */
+export interface KeyUpParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** The held key to release, named as keyDown named it */
+  key?: string
 }
 
 /** Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent). */
@@ -1031,9 +1079,9 @@ export interface LongPressOnParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -1088,6 +1136,8 @@ export interface OpenLinkParams {
   link?: string
   autoVerify?: boolean
   browser?: boolean
+  /** AppID is the Android app to open the link in, on the Appium driver, which opens a custom-scheme link only in a named package (maestro-d). Without it the driver uses the app launchApp started, else the session's app. Other drivers ignore it. */
+  appId?: string
 }
 
 /** Pulls down the Android notification shade. Android-only (no-op on iOS). */
@@ -1118,6 +1168,59 @@ export interface PasteTextParams {
   timeout?: number
   /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
   platform?: string
+}
+
+/** Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED. */
+export interface PointerDownParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** Where to press: "x, y" in CSS pixels of the viewport, or "x%, y%" */
+  point?: string
+  /** Where to press, in CSS pixels from the viewport's left (with y; instead of point) */
+  x?: number
+  /** Where to press, in CSS pixels from the viewport's top (with x; instead of point) */
+  y?: number
+  /** mouse (default) or touch */
+  pointerType?: string
+}
+
+/** Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. */
+export interface PointerMoveParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** Where to move: "x, y" in CSS pixels of the viewport, or "x%, y%" */
+  point?: string
+  /** Where to move, in CSS pixels from the viewport's left (with y; instead of point) */
+  x?: number
+  /** Where to move, in CSS pixels from the viewport's top (with x; instead of point) */
+  y?: number
+  /** mouse or touch; default the held pointer's, else mouse */
+  pointerType?: string
+  /** How many evenly spaced moves get there, the last one at the point (default 1, at most 1000) */
+  steps?: number
+}
+
+/** Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. */
+export interface PointerUpParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** Where to release: "x, y" in CSS pixels of the viewport, or "x%, y%" (default where the pointer is) */
+  point?: string
+  /** Where to release, in CSS pixels from the viewport's left (with y; instead of point) */
+  x?: number
+  /** Where to release, in CSS pixels from the viewport's top (with x; instead of point) */
+  y?: number
+  /** mouse or touch; must match the held pointer's when given */
+  pointerType?: string
 }
 
 /** Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field. */
@@ -1152,6 +1255,15 @@ export interface RepeatParams {
   while?: Condition
   /** Steps to repeat */
   commands?: Step[]
+}
+
+/** Puts an Android device's display density back to its physical one (wm density reset). */
+export interface ResetDisplayDensityParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
 }
 
 /** Resets all browser permissions. */
@@ -1363,6 +1475,17 @@ export interface SetDarkModeParams {
   enabled?: unknown
 }
 
+/** Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED. */
+export interface SetDisplayDensityParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** Dots per inch, a whole number from 72 to 1000 (e.g. 420); ${VAR} allowed */
+  density?: number | string
+}
+
 /** Sets device location. */
 export interface SetLocationParams {
   optional?: boolean
@@ -1512,9 +1635,9 @@ export interface SwipeParams {
   platform?: string
   /** UP, DOWN, LEFT, RIGHT */
   direction?: string
-  /** "x%, y%" */
+  /** "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation */
   start?: string
-  /** "x%, y%" */
+  /** "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation */
   end?: string
   /** Absolute X start */
   startX?: number
@@ -1619,9 +1742,9 @@ export interface TapOnParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -1741,9 +1864,9 @@ export interface UploadFileParams {
   waitUntilVisible?: boolean
   /** Tap point "x%, y%" */
   point?: string
-  /** Swipe start "x%, y%" */
+  /** Swipe start "x, y" in points or "x%, y%" */
   start?: string
-  /** Swipe end "x%, y%" */
+  /** Swipe end "x, y" in points or "x%, y%" */
   end?: string
   /** Tap repeat count */
   repeat?: number
@@ -1816,6 +1939,7 @@ export interface CommandSpec {
 export const COMMANDS = {
   acceptAlert: { name: 'acceptAlert', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Accepts a system alert dialog (taps Allow/OK).' },
   addMedia: { name: 'addMedia', scalar: null, bareField: 'files', valueLess: false, compound: false, doc: 'Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library.', files: { files: { kind: 'path' } } },
+  answerJavascriptDialog: { name: 'answerJavascriptDialog', scalar: 'accept', bareField: 'accept', valueLess: false, compound: false, doc: 'Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED.' },
   assertCondition: { name: 'assertCondition', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks).' },
   assertDarkMode: { name: 'assertDarkMode', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Asserts the system UI is currently in dark appearance.' },
   assertLightMode: { name: 'assertLightMode', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Asserts the system UI is currently in light appearance.' },
@@ -1858,6 +1982,9 @@ export const COMMANDS = {
   inputRandomPersonName: { name: 'inputRandomPersonName', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Generates random input.' },
   inputRandomText: { name: 'inputRandomText', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Generates random input.' },
   inputText: { name: 'inputText', scalar: 'text', bareField: 'text', valueLess: false, compound: false, doc: 'Inputs text.' },
+  javascriptDialog: { name: 'javascriptDialog', scalar: 'type', bareField: 'type', valueLess: false, compound: false, doc: 'Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED.' },
+  keyDown: { name: 'keyDown', scalar: 'key', bareField: 'key', valueLess: false, compound: false, doc: 'Presses a key and keeps it down after the step ends, until keyUp (or the session\'s end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED.' },
+  keyUp: { name: 'keyUp', scalar: 'key', bareField: 'key', valueLess: false, compound: false, doc: 'Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED.' },
   keyboardVisible: { name: 'keyboardVisible', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).' },
   killApp: { name: 'killApp', scalar: 'appId', bareField: 'appId', valueLess: false, compound: false, doc: 'Kills an app.' },
   launchApp: { name: 'launchApp', scalar: 'appId', bareField: 'appId', valueLess: false, compound: false, doc: 'Launches an app.' },
@@ -1870,9 +1997,13 @@ export const COMMANDS = {
   openNotifications: { name: 'openNotifications', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Pulls down the Android notification shade. Android-only (no-op on iOS).' },
   openTab: { name: 'openTab', scalar: 'url', bareField: 'url', valueLess: false, compound: false, doc: 'Opens a new browser tab.' },
   pasteText: { name: 'pasteText', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Pastes text.' },
+  pointerDown: { name: 'pointerDown', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session\'s end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED.' },
+  pointerMove: { name: 'pointerMove', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED.' },
+  pointerUp: { name: 'pointerUp', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED.' },
   pressKey: { name: 'pressKey', scalar: 'key', bareField: 'key', valueLess: false, compound: false, doc: 'Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest\'s typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field.' },
   removeMedia: { name: 'removeMedia', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Clears media added by addMedia (Android: MediaStore index).' },
   repeat: { name: 'repeat', scalar: null, bareField: null, valueLess: false, compound: true, doc: 'Repeats steps.' },
+  resetDisplayDensity: { name: 'resetDisplayDensity', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Puts an Android device\'s display density back to its physical one (wm density reset).' },
   resetPermissions: { name: 'resetPermissions', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Resets all browser permissions.' },
   resetTrafficShape: { name: 'resetTrafficShape', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Removes the device\'s network shape through the call its host\'s config.json configures for it.' },
   retry: { name: 'retry', scalar: null, bareField: null, valueLess: false, compound: true, doc: 'Retries steps on failure.', files: { file: { kind: 'flow' } } },
@@ -1889,6 +2020,7 @@ export const COMMANDS = {
   setClipboard: { name: 'setClipboard', scalar: 'text', bareField: 'text', valueLess: false, compound: false, doc: 'Sets the clipboard to a specific text value.' },
   setCookies: { name: 'setCookies', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets browser cookies via CDP.' },
   setDarkMode: { name: 'setDarkMode', scalar: 'enabled', bareField: 'enabled', valueLess: false, compound: false, doc: 'Switches the system UI between dark and light appearance.' },
+  setDisplayDensity: { name: 'setDisplayDensity', scalar: 'density', bareField: 'density', valueLess: false, compound: false, doc: 'Sets an Android device\'s display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.' },
   setLocation: { name: 'setLocation', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets device location.' },
   setNetworkConditions: { name: 'setNetworkConditions', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Simulates network throttling or offline mode.' },
   setOrientation: { name: 'setOrientation', scalar: 'orientation', bareField: 'orientation', valueLess: false, compound: false, doc: 'Sets device orientation.' },
@@ -1920,6 +2052,7 @@ export type CommandName = keyof typeof COMMANDS
 export interface CommandParams {
   acceptAlert: AcceptAlertParams
   addMedia: AddMediaParams
+  answerJavascriptDialog: AnswerJavascriptDialogParams
   assertCondition: AssertConditionParams
   assertDarkMode: AssertDarkModeParams
   assertLightMode: AssertLightModeParams
@@ -1962,6 +2095,9 @@ export interface CommandParams {
   inputRandomPersonName: InputRandomPersonNameParams
   inputRandomText: InputRandomTextParams
   inputText: InputTextParams
+  javascriptDialog: JavascriptDialogParams
+  keyDown: KeyDownParams
+  keyUp: KeyUpParams
   keyboardVisible: KeyboardVisibleParams
   killApp: KillAppParams
   launchApp: LaunchAppParams
@@ -1974,9 +2110,13 @@ export interface CommandParams {
   openNotifications: OpenNotificationsParams
   openTab: OpenTabParams
   pasteText: PasteTextParams
+  pointerDown: PointerDownParams
+  pointerMove: PointerMoveParams
+  pointerUp: PointerUpParams
   pressKey: PressKeyParams
   removeMedia: RemoveMediaParams
   repeat: RepeatParams
+  resetDisplayDensity: ResetDisplayDensityParams
   resetPermissions: ResetPermissionsParams
   resetTrafficShape: ResetTrafficShapeParams
   retry: RetryParams
@@ -1993,6 +2133,7 @@ export interface CommandParams {
   setClipboard: SetClipboardParams
   setCookies: SetCookiesParams
   setDarkMode: SetDarkModeParams
+  setDisplayDensity: SetDisplayDensityParams
   setLocation: SetLocationParams
   setNetworkConditions: SetNetworkConditionsParams
   setOrientation: SetOrientationParams

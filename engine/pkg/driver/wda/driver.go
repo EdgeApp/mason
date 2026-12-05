@@ -38,6 +38,10 @@ type Driver struct {
 	capStop     func()
 	screen      capture.DriverCapture
 	captureLost atomic.Bool
+	// maestro-d: consecutive steps that could not reach WebDriverAgent
+	// (capture.go trackWDALost), counted apart from app deaths.
+	wdaLostCount   int
+	wdaLostFirstAt time.Time
 
 	// Parent context for element-finding operations (nil = context.Background())
 	ctx context.Context
@@ -82,6 +86,9 @@ type Driver struct {
 
 	// foreground runs GetState's foreground-app lookups (maestro-d).
 	foreground core.ForegroundProbe
+
+	// app is the app the session expects in front, for source (maestro-d).
+	app activeApp
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as
@@ -167,6 +174,7 @@ func (d *Driver) PrepareForFlow(steps []flow.Step) {
 // Called by the flow runner before execution starts when the flow has no launchApp step.
 // If launchApp runs later, it will replace this session.
 func (d *Driver) EnsureSession(appID string) error {
+	d.SetExpectedApp(appID)
 	if d.client.HasSession() {
 		return nil
 	}
@@ -473,6 +481,10 @@ func (d *Driver) trackCrashLoop(result *core.CommandResult) {
 	if result.Success {
 		// Any success resets the counter — the app is alive again.
 		d.appDeathCount = 0
+		d.wdaLostCount = 0 // maestro-d
+		return
+	}
+	if d.trackWDALost(result) { // maestro-d: an unreachable WebDriverAgent is not a crashing app (capture.go)
 		return
 	}
 	if !isAppDeathError(result) {
@@ -541,7 +553,7 @@ func (d *Driver) Screenshot() ([]byte, error) {
 
 // Hierarchy captures the UI hierarchy as XML.
 func (d *Driver) Hierarchy() ([]byte, error) {
-	source, err := d.client.Source()
+	source, err := d.source()
 	if err != nil {
 		return nil, err
 	}
@@ -1087,7 +1099,7 @@ func (d *Driver) findElementRelativeWithContext(ctx context.Context, sel flow.Se
 
 // findElementRelativeOnce performs a single attempt to find element with relative selector.
 func (d *Driver) findElementRelativeOnce(sel flow.Selector) (*core.ElementInfo, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.source()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get page source: %w", err)
 	}
@@ -1185,7 +1197,7 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector, allElements []*Parse
 
 // findElementByPageSourceOnce performs a single page source search.
 func (d *Driver) findElementByPageSourceOnce(sel flow.Selector) (*core.ElementInfo, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.source()
 	if err != nil {
 		return nil, err
 	}

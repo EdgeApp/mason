@@ -104,6 +104,10 @@ const (
 	StepSwitchTab StepType = "switchTab"
 	StepCloseTab  StepType = "closeTab"
 
+	// JavaScript dialogs (web-only, maestro-d: jsdialog_steps.go)
+	StepJavascriptDialog       StepType = "javascriptDialog"
+	StepAnswerJavascriptDialog StepType = "answerJavascriptDialog"
+
 	// Browser Network Interception (web-only)
 	StepMockNetwork          StepType = "mockNetwork"
 	StepBlockNetwork         StepType = "blockNetwork"
@@ -121,10 +125,21 @@ const (
 	StepStartSampler    StepType = "startSampler"
 	StepStopSampler     StepType = "stopSampler"
 
+	// maestro-d: the Android display density (device_steps.go)
+	StepSetDisplayDensity   StepType = "setDisplayDensity"
+	StepResetDisplayDensity StepType = "resetDisplayDensity"
+
 	// maestro-d: pointer gestures (pointer_steps.go)
 	StepHoverOn  StepType = "hoverOn"
 	StepHoldOn   StepType = "holdOn"
 	StepDragPath StepType = "dragPath"
+
+	// maestro-d: a pointer and keys held between steps (pointer_hold_steps.go)
+	StepPointerDown StepType = "pointerDown"
+	StepPointerMove StepType = "pointerMove"
+	StepPointerUp   StepType = "pointerUp"
+	StepKeyDown     StepType = "keyDown"
+	StepKeyUp       StepType = "keyUp"
 
 	// maestro-d: the computer device's mouse (desktop_steps.go)
 	StepMoveMouse StepType = "moveMouse"
@@ -262,8 +277,8 @@ type SwipeStep struct {
 	BaseStep              `yaml:",inline"`
 	Direction             string    `yaml:"direction"` // UP, DOWN, LEFT, RIGHT
 	Selector              *Selector `yaml:"-"`
-	Start                 string    `yaml:"start"`    // "x%, y%"
-	End                   string    `yaml:"end"`      // "x%, y%"
+	Start                 string    `yaml:"start"`    // "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation
+	End                   string    `yaml:"end"`      // "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation
 	StartX                int       `yaml:"startX"`   // Absolute X start
 	StartY                int       `yaml:"startY"`   // Absolute Y start
 	EndX                  int       `yaml:"endX"`     // Absolute X end
@@ -659,6 +674,11 @@ type OpenLinkStep struct {
 	Link       string `yaml:"link"`
 	AutoVerify *bool  `yaml:"autoVerify"`
 	Browser    *bool  `yaml:"browser"`
+	// AppID is the Android app to open the link in, on the Appium driver,
+	// which opens a custom-scheme link only in a named package (maestro-d).
+	// Without it the driver uses the app launchApp started, else the
+	// session's app. Other drivers ignore it.
+	AppID string `yaml:"appId"`
 }
 
 // OpenBrowserStep opens a URL in the browser.
@@ -1075,8 +1095,9 @@ func (s *AssertNotVisibleStep) Describe() string {
 }
 
 // Describe returns a human-readable description of the input text step.
+// The text itself is never shown: it may be a password (TypedTexts).
 func (s *InputTextStep) Describe() string {
-	return "inputText: \"" + s.Text + "\""
+	return "inputText: \"" + RedactText(s.Text) + "\""
 }
 
 // Describe returns a human-readable description of the launch app step.

@@ -333,7 +333,7 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep, want int) *cor
 // countVisibleMatchesOnce takes one page-source snapshot and counts the
 // selector's visible matches.
 func (d *Driver) countVisibleMatchesOnce(sel flow.Selector) (int, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.source()
 	if err != nil {
 		return 0, err
 	}
@@ -741,21 +741,13 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 
 	var fromX, fromY, toX, toY float64
 
-	// Handle coordinate-based swipe
-	if step.Start != "" && step.End != "" {
-		startX, startY, err := parsePercentageCoords(step.Start)
+	// Coordinate swipe: "x, y" is points, "x%, y%" is percent of the screen.
+	if step.Start != "" || step.End != "" {
+		sx, sy, ex, ey, err := core.SwipePointCoords(step.Start, step.End, width, height)
 		if err != nil {
-			return errorResult(err, "Invalid start coordinates")
+			return errorResult(err, "Invalid swipe coordinates")
 		}
-		endX, endY, err := parsePercentageCoords(step.End)
-		if err != nil {
-			return errorResult(err, "Invalid end coordinates")
-		}
-
-		fromX = float64(width) * startX
-		fromY = float64(height) * startY
-		toX = float64(width) * endX
-		toY = float64(height) * endY
+		fromX, fromY, toX, toY = float64(sx), float64(sy), float64(ex), float64(ey)
 	} else if step.StartX > 0 || step.StartY > 0 {
 		// Direct pixel coordinates
 		fromX = float64(step.StartX)
@@ -1137,6 +1129,8 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	// stopApp: true asks for a fresh process. WDA's launch only activates
 	// an app that is already running, so it must be terminated first.
 	stopFirst := step.StopApp != nil && *step.StopApp
+
+	d.SetExpectedApp(bundleID)
 
 	// If no session exists, create one (which also launches the app)
 	newSession := false

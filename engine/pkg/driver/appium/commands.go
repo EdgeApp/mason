@@ -163,21 +163,12 @@ func (d *Driver) tapOnPoint(step *flow.TapOnPointStep) *core.CommandResult {
 func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 	w, h := d.client.ScreenSize()
 
-	// Coordinate-based swipe
-	if step.Start != "" && step.End != "" {
-		startXPct, startYPct, err := parsePercentageCoords(step.Start)
+	// Coordinate swipe: "x, y" is pixels, "x%, y%" is percent of the screen.
+	if step.Start != "" || step.End != "" {
+		startX, startY, endX, endY, err := core.SwipePointCoords(step.Start, step.End, w, h)
 		if err != nil {
-			return errorResult(err, "Invalid start coordinates")
+			return errorResult(err, "Invalid swipe coordinates")
 		}
-		endXPct, endYPct, err := parsePercentageCoords(step.End)
-		if err != nil {
-			return errorResult(err, "Invalid end coordinates")
-		}
-
-		startX := int(float64(w) * startXPct)
-		startY := int(float64(h) * startYPct)
-		endX := int(float64(w) * endXPct)
-		endY := int(float64(h) * endYPct)
 
 		duration := step.Duration
 		if duration <= 0 {
@@ -423,7 +414,17 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 			// only thing separating a driver reporting an empty field's hint
 			// from a keystroke lost to a janky frame.
 			before, _ := d.client.GetElementText(info.ID)
-			if err := d.client.ElementSendKeys(info.ID, text); err != nil {
+			err := d.client.ElementSendKeys(info.ID, text)
+			if err != nil && isStaleElement(err) {
+				// Redrawn between the find and the typing: find it again,
+				// once.
+				if again, findErr := d.findElement(step.Selector, timeout); findErr == nil && again != nil && again.ID != "" {
+					info = again
+					before, _ = d.client.GetElementText(info.ID)
+					err = d.client.ElementSendKeys(info.ID, text)
+				}
+			}
+			if err != nil {
 				return errorResult(err, "Failed to input text")
 			}
 			note := core.ConfirmTypedText(d.textField(info.ID), text, before, logger.Warn)
@@ -450,19 +451,35 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		if elemID != "" {
 			d.waitForKeyboardFocus(elemID)
 			before, _ := d.client.GetElementText(elemID)
-			if err := d.client.ElementSendKeys(elemID, text); err != nil {
-				return errorResult(err, "Failed to input text")
+			err := d.client.ElementSendKeys(elemID, text)
+			if err != nil && isStaleElement(err) {
+				// XCUITest answers "stale element reference … is not present
+				// in the current view anymore" when the field was redrawn
+				// after the tap (every React Native sign-in, Safari's address
+				// bar). Re-find the focused field and try once more; with
+				// none, type through the keyboard.
+				logger.Warn("inputText: element %s went stale; re-finding the focused element", elemID)
+				d.lastTappedElementID = ""
+				elemID = d.findFocusedElementID()
+				if elemID != "" {
+					before, _ = d.client.GetElementText(elemID)
+					err = d.client.ElementSendKeys(elemID, text)
+				}
+				if elemID == "" || (err != nil && isStaleElement(err)) {
+					elemID = ""
+					err = d.typeIOSKeys(text)
+				}
 			}
-			verified = d.textField(elemID)
-			beforeText = before
-		} else {
-			// Final fallback: use "mobile: keys" which types into currently focused element
-			_, err := d.client.ExecuteMobile("keys", map[string]interface{}{
-				"keys": strings.Split(text, ""),
-			})
 			if err != nil {
 				return errorResult(err, "Failed to input text")
 			}
+			if elemID != "" {
+				verified = d.textField(elemID)
+				beforeText = before
+			}
+		} else if err := d.typeIOSKeys(text); err != nil {
+			// Final fallback: "mobile: keys" types into the focused element.
+			return errorResult(err, "Failed to input text")
 		}
 	} else {
 		// Android: prefer element-scoped typing into the focused element
@@ -494,12 +511,50 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Input text: %s%s", text, note), nil)
 }
 
+// typeIOSKeys types text into whatever has keyboard focus, through
+// XCUITest's "mobile: keys": no element reference, so nothing goes stale.
+func (d *Driver) typeIOSKeys(text string) error {
+	_, err := d.client.ExecuteMobile("keys", map[string]interface{}{
+		"keys": strings.Split(text, ""),
+	})
+	return err
+}
+
+// isStaleElement reports whether err is WebDriver's "stale element
+// reference": the element id no longer names anything on screen.
+func isStaleElement(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "stale element") || strings.Contains(m, "not present in the current view")
+}
+
+// isUnknownAttribute reports whether err is XCUITest's refusal of an
+// attribute name it does not know (maestro-d).
+func isUnknownAttribute(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "attribute") && strings.Contains(m, "is unknown")
+}
+
 // waitForKeyboardFocus polls until the element has keyboard focus or timeout.
 // This handles the async gap between a coordinate tap and keyboard readiness.
+//
+// Appium 3's XCUITest (AWS Device Farm's iPhones on iOS 27) has no such
+// attribute and answers "The attribute 'hasKeyboardFocus' is unknown": that
+// answer never changes, so it ends the wait at once instead of costing ten
+// polls (1.6 s on Device Farm) before every inputText. Typing into the
+// element focuses it anyway (maestro-d).
 func (d *Driver) waitForKeyboardFocus(elementID string) {
 	for i := 0; i < 10; i++ {
 		val, err := d.client.GetElementAttribute(elementID, "hasKeyboardFocus")
 		if err == nil && val == "true" {
+			return
+		}
+		if isUnknownAttribute(err) {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -527,6 +582,11 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	// Try optimized approach first (Clear or text replacement)
 	// This is much faster than pressing delete key N times (3 HTTP calls vs N calls)
 	activeElemID, err := d.client.GetActiveElement()
+	if (err != nil || activeElemID == "") && d.platform == "ios" && d.lastTappedElementID != "" {
+		// No active element reported: the field the last tap focused is
+		// the one being erased (maestro-d).
+		activeElemID, err = d.lastTappedElementID, nil
+	}
 	if err == nil && activeElemID != "" {
 		// Got active element - try to read its text
 		currentText, textErr := d.client.GetElementText(activeElemID)
@@ -568,6 +628,15 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	// - Element doesn't support Clear() or Text()
 	// - Password fields that don't expose text
 	// - Custom input components
+	if d.platform == "ios" {
+		// iOS has no Android key codes: every press_keycode answered
+		// "unknown command" and erased nothing. The keyboard's delete key,
+		// all of them in one request (maestro-d).
+		if err := d.client.SendKeys(strings.Repeat("\b", chars)); err != nil {
+			return errorResult(err, "Failed to erase text")
+		}
+		return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
+	}
 	for i := 0; i < chars; i++ {
 		if err := d.client.PressKeyCode(67); err != nil { // Android KEYCODE_DEL
 			logger.Warn("failed to press delete key on iteration %d: %v", i, err)
@@ -777,7 +846,13 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		}
 	}
 
-	if err := d.client.LaunchApp(appID); err != nil {
+	if len(step.Arguments) > 0 || (d.platform == "ios" && len(step.Environment) > 0) {
+		// maestro-d: launch arguments reach the app (applaunch.go); a
+		// plain activate dropped them.
+		if err := d.launchWithArguments(appID, step); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to launch app with arguments: %s: %v", appID, err))
+		}
+	} else if err := d.client.LaunchApp(appID); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to launch app: %s", appID))
 	}
 	d.launchedAppID = appID // maestro-d: GetState's appState
@@ -838,12 +913,32 @@ func (d *Driver) setLocation(step *flow.SetLocationStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Set location to (%.6f, %.6f)", lat, lon), nil)
 }
 
+// webDriverOrientations maps setOrientation's names, upper-cased without
+// underscores, to the two the WebDriver orientation endpoint takes: an
+// Appium server refuses any other (UiAutomator2 answers
+// IllegalArgumentException for LANDSCAPE_LEFT). LANDSCAPE_LEFT is LANDSCAPE,
+// as the UiAutomator2 driver's user_rotation 1 has it.
+var webDriverOrientations = map[string]string{
+	"PORTRAIT":      "PORTRAIT",
+	"LANDSCAPE":     "LANDSCAPE",
+	"LANDSCAPELEFT": "LANDSCAPE",
+}
+
 func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
-	orientation := strings.ToLower(step.Orientation)
-	if err := d.client.SetOrientation(orientation); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to set orientation: %s", orientation))
+	name := strings.ToUpper(strings.ReplaceAll(step.Orientation, "_", ""))
+	orientation, ok := webDriverOrientations[name]
+	if !ok {
+		if name == "LANDSCAPERIGHT" || name == "UPSIDEDOWN" {
+			return errorResult(fmt.Errorf("unsupported orientation: %s", step.Orientation),
+				fmt.Sprintf("An Appium device turns only to PORTRAIT and LANDSCAPE (LANDSCAPE_LEFT), not %s", step.Orientation))
+		}
+		return errorResult(fmt.Errorf("invalid orientation: %s", step.Orientation),
+			fmt.Sprintf("Orientation must be PORTRAIT, LANDSCAPE, LANDSCAPE_LEFT, LANDSCAPE_RIGHT, or UPSIDE_DOWN, got: %s", step.Orientation))
 	}
-	return successResult(fmt.Sprintf("Set orientation to %s", orientation), nil)
+	if err := d.client.SetOrientation(orientation); err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to set orientation: %s", step.Orientation))
+	}
+	return successResult(fmt.Sprintf("Set orientation to %s", step.Orientation), nil)
 }
 
 func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
@@ -851,7 +946,11 @@ func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
 	// browser parameter would require mobile: shell on Android or Safari automation on iOS
 	// For now, we use the standard Appium approach which respects system defaults
 
-	if err := d.client.OpenURL(step.Link); err != nil {
+	if d.platform == "ios" {
+		if err := d.openIOSLink(step); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to open link: %s", step.Link))
+		}
+	} else if err := d.openAndroidLink(step); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to open link: %s", step.Link))
 	}
 
@@ -861,10 +960,78 @@ func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
 	}
 
 	msg := fmt.Sprintf("Opened link: %s", step.Link)
-	if step.Browser != nil && *step.Browser {
+	if step.Browser != nil && *step.Browser && d.platform == "ios" {
 		msg += " (browser flag set, but Appium uses system default handler)"
 	}
 	return successResult(msg, nil)
+}
+
+// openAndroidLink opens a link on Android (maestro-d). UiAutomator2's POST
+// /url refuses a custom scheme ("URI and package arguments are required"),
+// so a link goes through `mobile: deepLink` with the package to open it in:
+// the step's appId, else the app launchApp started, else the session's app.
+// An http(s) link with no package known, or one the step sends to the
+// browser, opens in Chrome: `mobile: deepLink` with Chrome's package, since
+// newer UiAutomator2 servers refuse POST /url without a package too (a
+// cloud phone's Chrome session failed every openLink that way). POST /url,
+// the default handler, is the fallback when Chrome refuses the link (a
+// device without Chrome).
+// openIOSLink opens a link on iOS (maestro-d). An http(s) link meant for the
+// app goes to it through XCUITest's `mobile: deepLink` with its bundle id:
+// on a real iPhone Appium's POST /url types the link into Safari's address
+// bar, and iOS never hands a typed URL to its universal-link app, so the
+// app's own web links opened Safari's page instead (AWS Device Farm). With
+// the browser flag, or no app known, or a server without deepLink, the
+// link goes through POST /url as before. Custom-scheme links keep POST
+// /url, which Safari hands to the app.
+func (d *Driver) openIOSLink(step *flow.OpenLinkStep) error {
+	bundle := step.AppID
+	if bundle == "" {
+		bundle = d.sessionAppID()
+	}
+	browser := step.Browser != nil && *step.Browser
+	if isWebLink(step.Link) && !browser && bundle != "" {
+		_, err := d.client.ExecuteMobile("deepLink", map[string]interface{}{"url": step.Link, "bundleId": bundle})
+		if err == nil {
+			return nil
+		}
+		logger.Warn("mobile: deepLink %s in %s refused (%v); opening it through Safari", step.Link, bundle, err)
+	}
+	return d.client.OpenURL(step.Link)
+}
+
+func (d *Driver) openAndroidLink(step *flow.OpenLinkStep) error {
+	web := isWebLink(step.Link)
+	pkg := step.AppID
+	if pkg == "" {
+		pkg = d.sessionAppID()
+	}
+	if web && (pkg == "" || (step.Browser != nil && *step.Browser)) {
+		_, err := d.client.ExecuteMobile("deepLink", map[string]interface{}{"url": step.Link, "package": AndroidChromePackage})
+		if err == nil {
+			return nil
+		}
+		if urlErr := d.client.OpenURL(step.Link); urlErr != nil {
+			return fmt.Errorf("open %s in Chrome (%s): %w; the default handler refused it too: %v", step.Link, AndroidChromePackage, err, urlErr)
+		}
+		return nil
+	}
+	if pkg == "" {
+		return fmt.Errorf("openLink %s on Android through Appium needs the package to open it in, and none is known: "+
+			"give the openLink step an appId, launch the app first, or start the session with appium:appPackage", step.Link)
+	}
+	_, err := d.client.ExecuteMobile("deepLink", map[string]interface{}{"url": step.Link, "package": pkg})
+	return err
+}
+
+// AndroidChromePackage is the package an Android web link opens in when no
+// app is named.
+const AndroidChromePackage = "com.android.chrome"
+
+// isWebLink reports whether link is an http or https URL.
+func isWebLink(link string) bool {
+	l := strings.ToLower(link)
+	return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
 }
 
 // Clipboard
@@ -1004,14 +1171,37 @@ func iosKeyChar(name string) string {
 
 // Wait commands
 
-func (d *Driver) waitForAnimationToEnd(_ *flow.WaitForAnimationToEndStep) *core.CommandResult {
-	// NOTE: waitForAnimationToEnd is not fully implemented.
-	// Maestro uses screenshot comparison which is complex to implement correctly.
-	// For now, we pass this step with a warning.
-	return &core.CommandResult{
-		Success: true,
-		Message: "WARNING: waitForAnimationToEnd is not fully implemented - step passed without animation check",
+// animationThreshold is the share of pixels two screenshots may differ by
+// for the screen to count as still (0.5%, as upstream Maestro and the other
+// drivers).
+const animationThreshold = 0.005
+
+// waitForAnimationToEnd compares consecutive screenshots until two differ
+// by no more than animationThreshold, or the step's timeout (default 15 s)
+// passes. Like the other drivers it never fails for an animation that does
+// not end; a screenshot that cannot be taken fails it.
+func (d *Driver) waitForAnimationToEnd(step *flow.WaitForAnimationToEndStep) *core.CommandResult {
+	timeoutMs := step.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 15000
 	}
+	start := time.Now()
+	deadline := start.Add(time.Duration(timeoutMs) * time.Millisecond)
+	prev, err := d.client.Screenshot()
+	if err != nil {
+		return errorResult(err, fmt.Sprintf("Screenshot failed: %v", err))
+	}
+	for time.Now().Before(deadline) {
+		curr, err := d.client.Screenshot()
+		if err != nil {
+			return errorResult(err, fmt.Sprintf("Screenshot failed: %v", err))
+		}
+		if diff := core.ImageDifference(prev, curr); diff <= animationThreshold {
+			return successResult(fmt.Sprintf("Animation ended (%.1f%% diff, %dms)", diff*100, time.Since(start).Milliseconds()), nil)
+		}
+		prev = curr
+	}
+	return successResult(fmt.Sprintf("Animation did not settle within %dms — continuing", timeoutMs), nil)
 }
 
 func (d *Driver) waitUntil(step *flow.WaitUntilStep) *core.CommandResult {
@@ -1138,10 +1328,6 @@ func randomPersonName() string {
 }
 
 // Helpers
-
-func parsePercentageCoords(coord string) (float64, float64, error) {
-	return core.ParsePercentageCoords(coord)
-}
 
 // grantPermissions grants permissions via mobile: shell pm grant.
 // If the permissions map is provided, only those are granted (keys are permission names).

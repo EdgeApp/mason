@@ -847,7 +847,7 @@ func isElementNotFoundError(err error) bool {
 
 func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 	// Check if coordinate-based swipe (percentage or absolute)
-	if step.Start != "" && step.End != "" {
+	if step.Start != "" || step.End != "" {
 		return d.swipeWithCoordinates(step.Start, step.End, step.Duration)
 	}
 
@@ -987,7 +987,8 @@ func (d *Driver) swipeWithMaestroCoordinates(direction string, width, height, du
 	return d.swipeWithAbsoluteCoords(startX, startY, endX, endY, durationMs)
 }
 
-// swipeWithCoordinates handles percentage-based swipe (e.g., "50%, 15%")
+// swipeWithCoordinates handles a start/end swipe: "x, y" is pixels and
+// "x%, y%" is percent of the screen (e.g. "540, 1920" or "50%, 80%").
 func (d *Driver) swipeWithCoordinates(start, end string, durationMs int) *core.CommandResult {
 	if d.device == nil {
 		return errorResult(fmt.Errorf("device not configured"), "swipe with coordinates requires device access")
@@ -999,23 +1000,10 @@ func (d *Driver) swipeWithCoordinates(start, end string, durationMs int) *core.C
 		return errorResult(err, fmt.Sprintf("Failed to get screen size: %v", err))
 	}
 
-	// Parse start coordinates
-	startXPct, startYPct, err := parsePercentageCoords(start)
+	startX, startY, endX, endY, err := core.SwipePointCoords(start, end, width, height)
 	if err != nil {
-		return errorResult(err, fmt.Sprintf("Invalid start coordinates: %v", err))
+		return errorResult(err, fmt.Sprintf("Invalid swipe coordinates: %v", err))
 	}
-
-	// Parse end coordinates
-	endXPct, endYPct, err := parsePercentageCoords(end)
-	if err != nil {
-		return errorResult(err, fmt.Sprintf("Invalid end coordinates: %v", err))
-	}
-
-	// Convert percentages to pixels
-	startX := int(float64(width) * startXPct)
-	startY := int(float64(height) * startYPct)
-	endX := int(float64(width) * endXPct)
-	endY := int(float64(height) * endYPct)
 
 	return d.swipeWithAbsoluteCoords(startX, startY, endX, endY, durationMs)
 }
@@ -1038,11 +1026,6 @@ func (d *Driver) swipeWithAbsoluteCoords(startX, startY, endX, endY, durationMs 
 	}
 
 	return successResult(fmt.Sprintf("Swiped from (%d,%d) to (%d,%d)", startX, startY, endX, endY), nil)
-}
-
-// parsePercentageCoords parses "x%, y%" format into decimal fractions (0.0-1.0)
-func parsePercentageCoords(coord string) (float64, float64, error) {
-	return core.ParsePercentageCoords(coord)
 }
 
 // ============================================================================
@@ -1621,47 +1604,129 @@ func (d *Driver) setClipboard(step *flow.SetClipboardStep) *core.CommandResult {
 // Device Control Commands
 // ============================================================================
 
+// userRotations maps setOrientation's names, upper-cased without
+// underscores, to Android's user_rotation.
+var userRotations = map[string]int{
+	"PORTRAIT":       0,
+	"LANDSCAPE":      1,
+	"LANDSCAPELEFT":  1,
+	"UPSIDEDOWN":     2,
+	"LANDSCAPERIGHT": 3,
+}
+
+// setOrientation turns auto-rotate off and writes user_rotation for every
+// orientation (PORTRAIT 0, LANDSCAPE and LANDSCAPE_LEFT 1, UPSIDE_DOWN 2,
+// LANDSCAPE_RIGHT 3), so the phone stays where the flow put it. Without adb
+// only portrait and landscape can be set, through UiAutomator. The cached
+// screen size is then read again, since taps are checked against it.
 func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
 	orientation := strings.ToUpper(strings.ReplaceAll(step.Orientation, "_", ""))
-
-	// PORTRAIT and LANDSCAPE: use UIAutomator2 API
-	if orientation == "PORTRAIT" || orientation == "LANDSCAPE" {
-		if err := d.client.SetOrientation(orientation); err != nil {
-			return errorResult(err, fmt.Sprintf("Failed to set orientation: %v", err))
-		}
-		return successResult(fmt.Sprintf("Set orientation to %s", orientation), nil)
-	}
-
-	// Extended orientations (LANDSCAPE_LEFT, LANDSCAPE_RIGHT, UPSIDE_DOWN): use shell commands
-	var rotation string
-	switch orientation {
-	case "LANDSCAPELEFT":
-		rotation = "1"
-	case "UPSIDEDOWN":
-		rotation = "2"
-	case "LANDSCAPERIGHT":
-		rotation = "3"
-	default:
+	rotation, ok := userRotations[orientation]
+	if !ok {
 		return errorResult(fmt.Errorf("invalid orientation: %s", step.Orientation),
 			fmt.Sprintf("Orientation must be PORTRAIT, LANDSCAPE, LANDSCAPE_LEFT, LANDSCAPE_RIGHT, or UPSIDE_DOWN, got: %s", step.Orientation))
 	}
 
 	if d.device == nil {
-		return errorResult(fmt.Errorf("device not configured"), "Extended orientations require device access")
-	}
-
-	// Disable accelerometer-based rotation before setting orientation
-	if _, err := d.device.Shell("settings put system accelerometer_rotation 0"); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to disable accelerometer rotation: %v", err))
-	}
-
-	// Set the user rotation
-	cmd := fmt.Sprintf("settings put system user_rotation %s", rotation)
-	if _, err := d.device.Shell(cmd); err != nil {
+		if orientation != "PORTRAIT" && orientation != "LANDSCAPE" {
+			return errorResult(fmt.Errorf("device not configured"), "Extended orientations require device access")
+		}
+		if err := d.client.SetOrientation(orientation); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to set orientation: %v", err))
+		}
+	} else if err := core.SetAndroidUserRotation(d.device, rotation); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to set orientation: %v", err))
 	}
 
+	d.refreshScreenSize(rotation)
 	return successResult(fmt.Sprintf("Set orientation to %s", step.Orientation), nil)
+}
+
+// orientationSettle bounds how long refreshScreenSize waits for the display
+// to reach the rotation it was asked for.
+var orientationSettle = 2 * time.Second
+
+// refreshScreenSize sets the cached screen size to the display's size at
+// rotation: the natural (portrait) size, from wm size, with width and height
+// swapped for a landscape rotation. It first waits, up to orientationSettle,
+// for UiAutomator to report the display turned that way; when it never does
+// (an app that locks its orientation), the size follows what UiAutomator
+// reports.
+func (d *Driver) refreshScreenSize(rotation int) {
+	if d.info == nil {
+		return
+	}
+	want := "PORTRAIT"
+	if rotation%2 == 1 {
+		want = "LANDSCAPE"
+	}
+	got := ""
+	deadline := time.Now().Add(orientationSettle)
+	for {
+		if o, err := d.client.GetOrientation(); err == nil {
+			got = strings.ToUpper(o)
+			if got == want {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got == "" {
+		got = want
+	}
+	w, h := d.naturalScreenSize()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if got == "LANDSCAPE" {
+		w, h = h, w
+	}
+	d.info.ScreenWidth, d.info.ScreenHeight = w, h
+}
+
+// naturalScreenSize is the display's size in its natural orientation:
+// wm size's override size when one is set, else its physical size, else the
+// size the driver started with, read in portrait.
+func (d *Driver) naturalScreenSize() (int, int) {
+	if d.device != nil {
+		if out, err := d.device.Shell("wm size"); err == nil {
+			if w, h, ok := parseWMSize(out); ok {
+				return w, h
+			}
+		}
+	}
+	w, h := d.info.ScreenWidth, d.info.ScreenHeight
+	if w > h {
+		w, h = h, w
+	}
+	return w, h
+}
+
+// parseWMSize reads `wm size`: "Physical size: 1080x2400", and an
+// "Override size: …" line when one is set, which wins.
+func parseWMSize(out string) (int, int, bool) {
+	var w, h int
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		label, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		var lw, lh int
+		if _, err := fmt.Sscanf(strings.TrimSpace(value), "%dx%d", &lw, &lh); err != nil || lw <= 0 || lh <= 0 {
+			continue
+		}
+		switch strings.TrimSpace(label) {
+		case "Override size":
+			return lw, lh, true
+		case "Physical size":
+			w, h, found = lw, lh, true
+		}
+	}
+	return w, h, found
 }
 
 func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
