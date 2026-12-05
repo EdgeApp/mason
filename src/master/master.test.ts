@@ -847,16 +847,16 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('migration 37 moves the host grace to the cluster setting and adds keys’ permission lists', () => {
-    const file = path.join(root, 'migration-37.sqlite')
+  it('migration 38 moves the host grace to the cluster setting and adds keys’ permission lists', () => {
+    const file = path.join(root, 'migration-38.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     const keys = new MasterKeys(made)
     const old = keys.create(localOperator, { role: 'developer', name: 'old' })
-    // Back to schema 36: no permissions column, no cluster row, the grace in host.
+    // Back to schema 37: no permissions column, no cluster row, the grace in host.
     made.db.exec(`
       ALTER TABLE api_keys DROP COLUMN permissions;
       INSERT INTO settings(area,value,updated_at,updated_by) VALUES('host','{"origin":"https://h.example.test","offlineGraceHours":24}',5,'account:1');
-      UPDATE meta SET value='36' WHERE key='master_schema';`)
+      UPDATE meta SET value='37' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     const database = new MasterDatabase(db)
@@ -895,11 +895,11 @@ describe('Master database, setup and import', function () {
       ['cluster', 'host'],
     )
     // With no host row, no cluster row is written: the area's default answers.
-    const bare = path.join(root, 'migration-37-bare.sqlite')
+    const bare = path.join(root, 'migration-38-bare.sqlite')
     const first = new MasterDatabase(new DatabaseSync(bare))
     first.db.exec(`
       ALTER TABLE api_keys DROP COLUMN permissions;
-      UPDATE meta SET value='36' WHERE key='master_schema';`)
+      UPDATE meta SET value='37' WHERE key='master_schema';`)
     first.db.close()
     const again = new MasterDatabase(new DatabaseSync(bare))
     assert.equal(
@@ -916,7 +916,7 @@ describe('Master database, setup and import', function () {
     // A host row without the grace is left as it is.
     again.db.exec(`
       INSERT INTO settings(area,value,updated_at,updated_by) VALUES('host','{"origin":"https://h.example.test"}',5,'x');
-      UPDATE meta SET value='36' WHERE key='master_schema';`)
+      UPDATE meta SET value='37' WHERE key='master_schema';`)
     again.db.close()
     const third = new MasterDatabase(new DatabaseSync(bare))
     assert.equal(
@@ -936,15 +936,15 @@ describe('Master database, setup and import', function () {
     database.db.close()
   })
 
-  it('migration 39 adds the test-machine tables and the SSH certificates, and test_storage where 38 did not', () => {
-    const file = path.join(root, 'migration-39.sqlite')
+  it('migration 40 adds the test-machine tables and the SSH certificates, and test_storage where 39 did not', () => {
+    const file = path.join(root, 'migration-40.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db.exec(`
       DROP TABLE test_machine_output;
       DROP TABLE test_machines;
       DROP TABLE ssh_certificates;
       DROP TABLE test_storage;
-      UPDATE meta SET value='38' WHERE key='master_schema';`)
+      UPDATE meta SET value='39' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     new MasterDatabase(db)
@@ -960,7 +960,7 @@ describe('Master database, setup and import', function () {
       'test_machine_output',
       'test_machines',
     ])
-    // A Machines-lane database at 38 had no test_storage: 39 makes it.
+    // A Machines-lane database at 39 had no test_storage: 40 makes it.
     assert.notEqual(
       db
         .prepare(
@@ -977,20 +977,20 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert(MASTER_SCHEMA >= 39)
+    assert(MASTER_SCHEMA >= 40)
     // Replaying it, as a database rewound to an older schema does, keeps the tables.
-    db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
+    db.exec("UPDATE meta SET value='39' WHERE key='master_schema'")
     new MasterDatabase(db)
     db.close()
   })
 
-  it('migration 40 adds address_assignments with one open row per pair and one open claim per machine, and test_storage where 39 did not', () => {
-    const file = path.join(root, 'migration-40.sqlite')
+  it('migration 41 adds address_assignments with one open row per pair and one open claim per machine, and test_storage where 40 did not', () => {
+    const file = path.join(root, 'migration-41.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db.exec(`
       DROP TABLE address_assignments;
       DROP TABLE test_storage;
-      UPDATE meta SET value='39' WHERE key='master_schema';`)
+      UPDATE meta SET value='40' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     new MasterDatabase(db)
@@ -1016,8 +1016,8 @@ describe('Master database, setup and import', function () {
       ).value,
       String(MASTER_SCHEMA),
     )
-    assert(MASTER_SCHEMA >= 40)
-    // A Pairs-lane database at 39 had no test_storage: 40 makes it.
+    assert(MASTER_SCHEMA >= 41)
+    // A Pairs-lane database at 40 had no test_storage: 41 makes it.
     assert.notEqual(
       db
         .prepare(
@@ -1057,7 +1057,7 @@ describe('Master database, setup and import', function () {
       /CHECK/,
     )
     // Replaying it keeps the table and its rows.
-    db.exec("UPDATE meta SET value='38' WHERE key='master_schema'")
+    db.exec("UPDATE meta SET value='39' WHERE key='master_schema'")
     new MasterDatabase(db)
     assert.equal(
       (db.prepare('SELECT COUNT(*) n FROM address_assignments').get() as Json)
@@ -1067,24 +1067,24 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('migration 41 adds the mesh CA and certificates, and leaves existing nodes without a mesh name', () => {
-    const file = path.join(root, 'migration-41.sqlite')
+  it('migration 42 adds the mesh CA and certificates, and leaves existing nodes without a mesh name', () => {
+    const file = path.join(root, 'migration-42.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db
       .prepare(
         "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('mldsa65:old','','','worker','192.0.2.9',9310,'Renamed label',1)",
       )
       .run()
-    // Back to schema 40: no mesh tables, no mesh columns (and none of 44's).
+    // Back to schema 41: no mesh tables, no mesh columns (and none of 45's).
     made.db.exec(`
       DROP TABLE node_devices; DROP TABLE node_engines;
       DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
       ALTER TABLE nodes DROP COLUMN mesh_name; ALTER TABLE nodes DROP COLUMN mesh_port;
-      UPDATE meta SET value='40' WHERE key='master_schema';`)
+      UPDATE meta SET value='41' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert(MASTER_SCHEMA >= 41)
+    assert(MASTER_SCHEMA >= 42)
     assert.deepEqual(
       {
         ...(db.prepare('SELECT mesh_name,mesh_port FROM nodes').get() as Json),
@@ -1107,8 +1107,8 @@ describe('Master database, setup and import', function () {
     db.prepare(
       "INSERT INTO mesh_certificates(serial,node_fingerprint,mesh_name,public_key,not_before,not_after,issued_at) VALUES('5ab','mldsa65:old','old','pk',1,2,1)",
     ).run()
-    // Replaying 41 keeps what is there.
-    db.exec("UPDATE meta SET value='40' WHERE key='master_schema'")
+    // Replaying 42 keeps what is there.
+    db.exec("UPDATE meta SET value='41' WHERE key='master_schema'")
     migrateMaster(db)
     assert.equal(
       (db.prepare('SELECT count(*) AS n FROM mesh_certificates').get() as Json)
@@ -1118,18 +1118,18 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('migration 42 rebuilds the test machines with their rows, ids and output, and adds snapshots and restores', () => {
-    const file = path.join(root, 'migration-42.sqlite')
+  it('migration 43 rebuilds the test machines with their rows, ids and output, and adds snapshots and restores', () => {
+    const file = path.join(root, 'migration-43.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
-    // A schema-41 database: the old test_machines, with machines and output.
+    // A schema-42 database: the old test_machines, with machines and output.
     made.db.exec(`
       DROP TABLE test_machine_output;
       DROP TABLE test_machines;
       DROP TABLE test_snapshots;
       DROP TABLE test_restores;`)
     made.db.close()
-    assert(MASTER_SCHEMA >= 42)
-    // The tables as migration 39 made them.
+    assert(MASTER_SCHEMA >= 43)
+    // The tables as migration 40 made them.
     const at40 = new DatabaseSync(file)
     at40.exec(`CREATE TABLE test_machines (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
@@ -1156,7 +1156,7 @@ describe('Master database, setup and import', function () {
       VALUES('tm-aaaaaaaaaa','key:k1','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','init-failed','exit 3',1,2),
             ('tm-bbbbbbbbbb','key:k2','p','[]','{}','ubuntu','24.04','x64','fixture','r','s',1,1,1,0,'{}','inbound','h','k','destroyed',NULL,3,4);
     INSERT INTO test_machine_output(machine,seq,at,data) VALUES('tm-aaaaaaaaaa',1,5,'one'),('tm-aaaaaaaaaa',2,6,'two');
-    UPDATE meta SET value='41' WHERE key='master_schema';`)
+    UPDATE meta SET value='42' WHERE key='master_schema';`)
     const before = {
       machines: at40.prepare('SELECT * FROM test_machines ORDER BY id').all(),
       output: at40
@@ -1249,8 +1249,8 @@ describe('Master database, setup and import', function () {
       ['ts-eeeeeeeeee', 'deleted'],
     ] as const)
       insert.run(id, state)
-    // Replaying 39 rebuilds nothing and keeps every row.
-    db.exec("UPDATE meta SET value='41' WHERE key='master_schema'")
+    // Replaying 40 rebuilds nothing and keeps every row.
+    db.exec("UPDATE meta SET value='42' WHERE key='master_schema'")
     new MasterDatabase(db)
     assert.equal(
       (db.prepare('SELECT COUNT(*) AS n FROM test_snapshots').get() as Json).n,
@@ -1269,7 +1269,7 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('brings a Snapshots-lane database at 39, a Mesh-lane one at 38 and a Cloud-lane one at 39 up to the current schema with every table, keeping their rows', () => {
+  it('brings a Snapshots-lane database at 39, a Mesh-lane one at 38 and a Cloud-lane one at 39 (2.0’s numbers before 1.2.2’s 36) up to the current schema with every table, keeping their rows', () => {
     const tableNames = (db: DatabaseSync): string[] =>
       (
         db
@@ -1364,7 +1364,7 @@ describe('Master database, setup and import', function () {
         .master_name,
       'm',
     )
-    // 39 made test_machines in its old shape; 42 rebuilt it.
+    // 40 made test_machines in its old shape; 43 rebuilt it.
     assert(
       (mesh.prepare('PRAGMA table_info(test_machines)').all() as Json[]).some(
         (column) => column.name === 'from_snapshot',
@@ -1395,17 +1395,17 @@ describe('Master database, setup and import', function () {
     )
     cloud.close()
   })
-  it('migration 43 adds device_farm_sessions, and replaying it keeps the rows', () => {
-    const file = path.join(root, 'migration-43.sqlite')
+  it('migration 44 adds device_farm_sessions, and replaying it keeps the rows', () => {
+    const file = path.join(root, 'migration-44.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
-    // Back to schema 42: no Device Farm ledger.
+    // Back to schema 43: no Device Farm ledger.
     made.db.exec(`
       DROP TABLE device_farm_sessions;
-      UPDATE meta SET value='42' WHERE key='master_schema';`)
+      UPDATE meta SET value='43' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert(MASTER_SCHEMA >= 43)
+    assert(MASTER_SCHEMA >= 44)
     assert.equal(
       (
         db
@@ -1448,7 +1448,7 @@ describe('Master database, setup and import', function () {
           .run(),
       /cannot store TEXT value in REAL column/,
     )
-    db.exec("UPDATE meta SET value='42' WHERE key='master_schema'")
+    db.exec("UPDATE meta SET value='43' WHERE key='master_schema'")
     migrateMaster(db)
     assert.equal(
       (
@@ -1461,8 +1461,8 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('migration 44 adds node_devices and node_engines on a P5 database with nodes and mesh rows, and runs again as a no-op', () => {
-    const file = path.join(root, 'migration-44.sqlite')
+  it('migration 45 adds node_devices and node_engines on a P5 database with nodes and mesh rows, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-45.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
     made.db.exec(`
       INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,mesh_name,mesh_port)
@@ -1470,11 +1470,11 @@ describe('Master database, setup and import', function () {
       INSERT INTO mesh_certificates(serial,node_fingerprint,mesh_name,public_key,not_before,not_after,issued_at)
         VALUES('5ab','mldsa65:w','w','pk',1,2,1);
       DROP TABLE node_devices; DROP TABLE node_engines;
-      UPDATE meta SET value='43' WHERE key='master_schema';`)
+      UPDATE meta SET value='44' WHERE key='master_schema';`)
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert(MASTER_SCHEMA >= 44)
+    assert(MASTER_SCHEMA >= 45)
     assert.equal(
       (
         db
@@ -1513,7 +1513,7 @@ describe('Master database, setup and import', function () {
       },
     )
     // The P5 rows are untouched, and a second run keeps what is there.
-    db.exec("UPDATE meta SET value='43' WHERE key='master_schema'")
+    db.exec("UPDATE meta SET value='44' WHERE key='master_schema'")
     migrateMaster(db)
     assert.equal(
       (db.prepare('SELECT count(*) AS n FROM node_devices').get() as Json).n,
@@ -1531,10 +1531,10 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('U5.3 migration 45 adds device_farm_sessions.session_minutes to a schema 44 database, keeps its rows, and runs again as a no-op', () => {
-    const file = path.join(root, 'migration-45.sqlite')
+  it('U5.3 migration 46 adds device_farm_sessions.session_minutes to a schema 45 database, keeps its rows, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-46.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
-    // Back to schema 44: the table as 43 made it, with a row.
+    // Back to schema 45: the table as 44 made it, with a row.
     made.db.exec(`
       DROP TABLE device_farm_sessions;
       CREATE TABLE device_farm_sessions (
@@ -1546,22 +1546,22 @@ describe('Master database, setup and import', function () {
       ) STRICT;
       INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute)
         VALUES('arn:old','df','df-1','Pixel','ANDROID',1,0.17);
-      UPDATE meta SET value='44' WHERE key='master_schema';`)
-    // A backup taken at 44: the snapshot a backup seals is a VACUUM INTO
+      UPDATE meta SET value='45' WHERE key='master_schema';`)
+    // A backup taken at 45: the snapshot a backup seals is a VACUUM INTO
     // copy, and a restore puts it back as master.sqlite.
-    const snapshot = path.join(root, 'migration-45-backup.sqlite')
+    const snapshot = path.join(root, 'migration-46-backup.sqlite')
     made.db.prepare('VACUUM INTO ?').run(snapshot)
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert.equal(MASTER_SCHEMA, 45)
+    assert(MASTER_SCHEMA >= 46)
     assert.equal(
       (
         db
           .prepare("SELECT value FROM meta WHERE key='master_schema'")
           .get() as Json
       ).value,
-      '45',
+      String(MASTER_SCHEMA),
     )
     assert.deepEqual(
       {
@@ -1586,8 +1586,8 @@ describe('Master database, setup and import', function () {
           .run(),
       /cannot store TEXT value in REAL column/,
     )
-    // Replayed (a database rewound to 44): the column and rows stay.
-    db.exec("UPDATE meta SET value='44' WHERE key='master_schema'")
+    // Replayed (a database rewound to 45): the column and rows stay.
+    db.exec("UPDATE meta SET value='45' WHERE key='master_schema'")
     migrateMaster(db)
     assert.deepEqual(
       (
@@ -1613,7 +1613,7 @@ describe('Master database, setup and import', function () {
           )
           .get() as Json),
       },
-      { schema: '45', ref: 'arn:old', session_minutes: null },
+      { schema: String(MASTER_SCHEMA), ref: 'arn:old', session_minutes: null },
     )
     restored.db.close()
   })
@@ -1779,6 +1779,94 @@ describe('Master database, setup and import', function () {
     )
     assert.throws(() =>
       db.exec("UPDATE nodes SET slots=-1 WHERE fingerprint='a'"),
+    )
+    db.close()
+  })
+
+  it('schema 47 lets a 2.0.0-dev.1 database at 45 have workers with no slots, keeping each node and its mesh name', () => {
+    const db = new DatabaseSync(path.join(root, 'dev-1-no-slots.sqlite'))
+    migrateMaster(db)
+    // A 2.0.0-dev.1 database: its 45 never ran 1.2.2's 36, so its nodes
+    // still check slots 1–64, and its 41 gave them mesh columns.
+    db.exec(`DROP TABLE nodes;
+    CREATE TABLE nodes (
+      id INTEGER PRIMARY KEY,
+      fingerprint TEXT NOT NULL UNIQUE,
+      public_key TEXT NOT NULL,
+      certificate_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('worker','host')),
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL CHECK(port >= 0 AND port <= 65535),
+      name TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT '',
+      labels TEXT NOT NULL DEFAULT '[]',
+      version TEXT NOT NULL DEFAULT '',
+      added_at INTEGER NOT NULL,
+      last_seen INTEGER,
+      removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+      slots INTEGER NOT NULL DEFAULT 1 CHECK(slots BETWEEN 1 AND 64),
+      workspace_roots TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
+    ALTER TABLE nodes ADD COLUMN mesh_name TEXT;
+    ALTER TABLE nodes ADD COLUMN mesh_port INTEGER;
+    INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots,mesh_name,mesh_port) VALUES
+      ('a','pa','ca','worker','h',1,'a','mac','["setup"]','2.0.0-dev.1',5,6,0,2,'["/w"]','a.mesh',9311),
+      ('b','pb','cb','worker','h',2,'b','','[]','',7,NULL,0,1,'[]',NULL,NULL);
+    UPDATE meta SET value='45' WHERE key='master_schema';`)
+    assert.throws(() =>
+      db.exec("UPDATE nodes SET slots=0 WHERE fingerprint='a'"),
+    )
+    const nodes = (): Json[] =>
+      db
+        .prepare(
+          'SELECT id,fingerprint,version,slots,workspace_roots,mesh_name,mesh_port FROM nodes ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row }))
+    const before = nodes()
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(nodes(), before)
+    assert.deepEqual(before[0], {
+      id: 1,
+      fingerprint: 'a',
+      version: '2.0.0-dev.1',
+      slots: 2,
+      workspace_roots: '["/w"]',
+      mesh_name: 'a.mesh',
+      mesh_port: 9311,
+    })
+    db.exec("UPDATE nodes SET slots=0 WHERE fingerprint='a'")
+    assert.throws(() =>
+      db.exec("UPDATE nodes SET slots=65 WHERE fingerprint='a'"),
+    )
+    // Replayed, 36 and 47 find nodes that allow 0 and leave them.
+    const sql = (): string =>
+      (
+        db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='nodes'",
+          )
+          .get() as Json
+      ).sql as string
+    const rebuilt = sql()
+    db.exec("UPDATE meta SET value='35' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(sql(), rebuilt)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT slots FROM nodes WHERE fingerprint='a'")
+          .get() as Json
+      ).slots,
+      0,
     )
     db.close()
   })
