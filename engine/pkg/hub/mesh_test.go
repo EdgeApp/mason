@@ -2081,3 +2081,119 @@ func TestMesh_SelectorSkipsAStoppingHub(t *testing.T) {
 		t.Fatalf("after the hub is back: %+v %v", lr, err)
 	}
 }
+
+// A refused --advertise still sets the listener's port and TLS with the
+// listener: the refused daemon answers GET /v1/hub while it shuts down,
+// and its status must not pair this listener with the TLS from before.
+func TestMesh_StatusAfterRefusedAdvertise(t *testing.T) {
+	cfg := fastConfig("hub-z")
+	cfg.Advertise = "h/x"
+	m := New(cfg)
+	defer m.Close()
+	err := m.Start(context.Background(), daemon.Info{HTTPAddr: "127.0.0.1:7443", TLS: true})
+	if !isCode(err, daemon.CodeUsage) {
+		t.Fatalf("bad --advertise: %v", err)
+	}
+	if st := m.Status(context.Background()); st.Listen != "127.0.0.1:7443" || !st.TLS || st.Addr != "h/x" {
+		t.Fatalf("status after the refusal: listen %q, tls %v, addr %q", st.Listen, st.TLS, st.Addr)
+	}
+	if h := m.hello(); h.Port != 7443 || !h.TLS {
+		t.Fatalf("hello after the refusal: port %d, tls %v", h.Port, h.TLS)
+	}
+}
+
+// gateDisco is a Discoverer whose Advertise waits for release, and which
+// counts the stops of its advertisement.
+type gateDisco struct {
+	entered, release chan struct{}
+	stops            atomic.Int32
+}
+
+func (d *gateDisco) Advertise(string, int, []string) (func(), error) {
+	close(d.entered)
+	<-d.release
+	return func() { d.stops.Add(1) }, nil
+}
+
+func (d *gateDisco) Browse(context.Context, time.Duration) ([]Found, error) { return nil, nil }
+
+// A stop request reaches the listener, and runs Close, while Start is
+// still advertising on mDNS. The advertisement is withdrawn exactly once
+// whether Close lands before Advertise returns or races what follows, and
+// stopAd is only touched under the lock (go test -race).
+func TestMesh_CloseDuringAdvertise(t *testing.T) {
+	for _, closeFirst := range []bool{true, false} {
+		d := &gateDisco{entered: make(chan struct{}), release: make(chan struct{})}
+		cfg := fastConfig("hub-ad")
+		cfg.NoMDNS, cfg.Discoverer = false, d
+		m := New(cfg)
+		done := make(chan error, 1)
+		go func() { done <- m.Start(context.Background(), daemon.Info{HTTPAddr: "127.0.0.1:7443"}) }()
+		<-d.entered
+		if closeFirst {
+			m.Close()
+			close(d.release)
+		} else {
+			close(d.release)
+			m.Close()
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("close first %v: Start: %v", closeFirst, err)
+		}
+		if n := d.stops.Load(); n != 1 {
+			t.Fatalf("close first %v: advertisement stopped %d times, want 1", closeFirst, n)
+		}
+	}
+}
+
+// GET /v1/hub answers, and a peer can dial in and get a hello, while Start
+// is still setting the hub's address, port and TLS, so Status, hello and
+// secure read them as Start writes them under the lock (go test -race
+// flagged the unlocked reads through mason-engine serve and in QA).
+func TestMesh_StatusDuringStart(t *testing.T) {
+	cfg := fastConfig("hub-race")
+	cfg.Advertise = "hub-race.example"
+	m := New(cfg)
+	defer m.Close()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	polling := make(chan struct{})
+	var torn string
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			// A status with Start's listener has Start's address and TLS too.
+			if st := m.Status(context.Background()); st.Listen != "" && torn == "" &&
+				(!st.TLS || st.Addr != "https://hub-race.example:7443") {
+				torn = fmt.Sprintf("listen %q, tls %v, addr %q", st.Listen, st.TLS, st.Addr)
+			}
+			_ = m.hello()
+			_ = m.secure()
+			if i == 0 {
+				close(polling)
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	<-polling
+	err := m.Start(context.Background(), daemon.Info{HTTPAddr: "127.0.0.1:7443", TLS: true})
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if torn != "" {
+		t.Fatalf("status during Start mixed two moments: %s", torn)
+	}
+	st := m.Status(context.Background())
+	if st.Listen != "127.0.0.1:7443" || !st.TLS || st.Addr != "https://hub-race.example:7443" {
+		t.Fatalf("status after Start: listen %q, tls %v, addr %q", st.Listen, st.TLS, st.Addr)
+	}
+	if h := m.hello(); h.Port != 7443 || !h.TLS || h.Addr != "https://hub-race.example:7443" || !m.secure() {
+		t.Fatalf("hello after Start: port %d, tls %v, addr %q, secure %v", h.Port, h.TLS, h.Addr, m.secure())
+	}
+}
