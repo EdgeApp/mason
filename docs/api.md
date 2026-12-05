@@ -3400,7 +3400,10 @@ the node the client entered when it is not the owner.
   text is kept (`inputText`'s args are `{"text": "<the text>"}`). The
   engine's own daemon log, session reports, step events and step answers
   show typed text as `"<redacted, N chars>"` instead; a record keeps it in
-  its args, and a record's `error` has it scrubbed the same way. A step's
+  its args, and a record's `error` has it scrubbed the same way. Inside
+  free text (a message, a log line, a record's `error`), only typed text
+  of four or more characters is replaced: shorter typed text that a driver
+  echoes there stays as it is. A step's
   args are its fields under their flow-file names, without a compound
   step's children; a string over 4,096 characters is cut with
   `…(+<n> chars)`, and an error's text is kept to 1,000 characters.
