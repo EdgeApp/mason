@@ -179,9 +179,12 @@ func (d *dialer) report(err error) {
 type Mesh struct {
 	cfg      Config
 	instance string
-	self     daemon.Info
-	port     int
-	useTLS   bool
+	// self, port, useTLS and cfg.Advertise are set by Start while the
+	// daemon already answers GET /v1/hub, so Start writes them and Status
+	// reads them under mu.
+	self   daemon.Info
+	port   int
+	useTLS bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -297,21 +300,27 @@ func (m *Mesh) signalLocked() {
 // In cluster mode it returns at once: it makes no listener and dials no
 // one until SetCluster.
 func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
+	m.mu.Lock()
 	m.self = self
+	m.mu.Unlock()
 	if m.cfg.Cluster {
 		return nil
 	}
-	m.useTLS = self.TLS
+	port := 0
 	if _, p, err := net.SplitHostPort(self.HTTPAddr); err == nil {
-		m.port, _ = strconv.Atoi(p)
+		port, _ = strconv.Atoi(p)
 	}
-	if m.cfg.Advertise != "" {
-		addr, err := advertisedAddr(m.cfg.Advertise, m.port, m.useTLS)
+	advertise := m.cfg.Advertise
+	if advertise != "" {
+		addr, err := advertisedAddr(advertise, port, self.TLS)
 		if err != nil {
-			return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", m.cfg.Advertise, err)
+			return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", advertise, err)
 		}
-		m.cfg.Advertise = addr
+		advertise = addr
 	}
+	m.mu.Lock()
+	m.useTLS, m.port, m.cfg.Advertise = self.TLS, port, advertise
+	m.mu.Unlock()
 	var found []Found
 	if m.mdns() {
 		stop, err := m.cfg.Discoverer.Advertise(m.cfg.Name, m.port, txtRecord(m.cfg.Name, daemon.APIVersion, m.useTLS))
@@ -1266,8 +1275,11 @@ func (m *Mesh) reservationLead() time.Duration {
 
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
+	m.mu.Lock()
+	addr, listen, useTLS := m.cfg.Advertise, m.self.HTTPAddr, m.useTLS
+	m.mu.Unlock()
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
-		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
+		Addr: addr, Listen: listen, TLS: useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
 		ReservationLeadSec: int(m.reservationLead() / time.Second)}
 	counts := m.deviceCounts(ctx)
 	m.mu.Lock()
