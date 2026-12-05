@@ -2081,3 +2081,47 @@ func TestMesh_SelectorSkipsAStoppingHub(t *testing.T) {
 		t.Fatalf("after the hub is back: %+v %v", lr, err)
 	}
 }
+
+// GET /v1/hub answers, and a peer can dial in and get a hello, while Start
+// is still setting the hub's address, port and TLS, so Status, hello and
+// secure read them as Start writes them under the lock (go test -race
+// flagged the unlocked reads through mason-engine serve and in QA).
+func TestMesh_StatusDuringStart(t *testing.T) {
+	cfg := fastConfig("hub-race")
+	cfg.Advertise = "hub-race.example"
+	m := New(cfg)
+	defer m.Close()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	polling := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			_ = m.Status(context.Background())
+			_ = m.hello()
+			_ = m.secure()
+			if i == 0 {
+				close(polling)
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	<-polling
+	err := m.Start(context.Background(), daemon.Info{HTTPAddr: "127.0.0.1:7443", TLS: true})
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	st := m.Status(context.Background())
+	if st.Listen != "127.0.0.1:7443" || !st.TLS || st.Addr != "https://hub-race.example:7443" {
+		t.Fatalf("status after Start: listen %q, tls %v, addr %q", st.Listen, st.TLS, st.Addr)
+	}
+	if h := m.hello(); h.Port != 7443 || !h.TLS || h.Addr != "https://hub-race.example:7443" || !m.secure() {
+		t.Fatalf("hello after Start: port %d, tls %v, addr %q, secure %v", h.Port, h.TLS, h.Addr, m.secure())
+	}
+}

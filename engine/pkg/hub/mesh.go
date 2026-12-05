@@ -179,9 +179,12 @@ func (d *dialer) report(err error) {
 type Mesh struct {
 	cfg      Config
 	instance string
-	self     daemon.Info
-	port     int
-	useTLS   bool
+	// self, port, useTLS and cfg.Advertise are set by Start while the
+	// daemon already answers GET /v1/hub and accepts peer links, so Start
+	// writes them under mu, and Status and identity read them there.
+	self   daemon.Info
+	port   int
+	useTLS bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -297,29 +300,35 @@ func (m *Mesh) signalLocked() {
 // In cluster mode it returns at once: it makes no listener and dials no
 // one until SetCluster.
 func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
+	m.mu.Lock()
 	m.self = self
+	m.mu.Unlock()
 	if m.cfg.Cluster {
 		return nil
 	}
-	m.useTLS = self.TLS
+	port := 0
 	if _, p, err := net.SplitHostPort(self.HTTPAddr); err == nil {
-		m.port, _ = strconv.Atoi(p)
+		port, _ = strconv.Atoi(p)
 	}
-	if m.cfg.Advertise != "" {
-		addr, err := advertisedAddr(m.cfg.Advertise, m.port, m.useTLS)
+	advertise := m.cfg.Advertise
+	if advertise != "" {
+		addr, err := advertisedAddr(advertise, port, self.TLS)
 		if err != nil {
-			return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", m.cfg.Advertise, err)
+			return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", advertise, err)
 		}
-		m.cfg.Advertise = addr
+		advertise = addr
 	}
+	m.mu.Lock()
+	m.useTLS, m.port, m.cfg.Advertise = self.TLS, port, advertise
+	m.mu.Unlock()
 	var found []Found
 	if m.mdns() {
-		stop, err := m.cfg.Discoverer.Advertise(m.cfg.Name, m.port, txtRecord(m.cfg.Name, daemon.APIVersion, m.useTLS))
+		stop, err := m.cfg.Discoverer.Advertise(m.cfg.Name, port, txtRecord(m.cfg.Name, daemon.APIVersion, self.TLS))
 		if err != nil {
 			m.logf("mdns advertise: %v", err)
 		} else {
 			m.stopAd = stop
-			m.logf("mdns advertise %s %q on port %d", ServiceType, m.cfg.Name, m.port)
+			m.logf("mdns advertise %s %q on port %d", ServiceType, m.cfg.Name, port)
 		}
 		m.browses.Add(1)
 		found, err = m.cfg.Discoverer.Browse(ctx, m.cfg.BrowseFor)
@@ -449,10 +458,23 @@ func ParseAddr(v string, port int) (string, error) {
 	return daemon.ParseHubAddr(v, port)
 }
 
+// identity is the address, port and TLS that Start sets, read under mu:
+// a peer can dial in, and get a hello, while Start still runs. The caller
+// must not hold mu.
+func (m *Mesh) identity() (advertise string, port int, useTLS bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg.Advertise, m.port, m.useTLS
+}
+
 // secure reports whether this hub dials only https:// peers: it serves
 // TLS, or it has --peer-ca. Its links then carry the peer token, and the
-// client token in forwarded requests, only inside TLS.
-func (m *Mesh) secure() bool { return m.useTLS || m.cfg.PeerCA != nil }
+// client token in forwarded requests, only inside TLS. The caller must not
+// hold mu.
+func (m *Mesh) secure() bool {
+	_, _, useTLS := m.identity()
+	return useTLS || m.cfg.PeerCA != nil
+}
 
 // secureAddr is the address dial uses for addr: on a secure hub a plain
 // address (from mDNS tls=0, a peer's list, a dialed-in peer or an explicit
@@ -496,13 +518,14 @@ func (m *Mesh) learn(refs []PeerRef) {
 		if r.Name == "" || r.Addr == "" || r.Name == m.cfg.Name {
 			continue
 		}
+		a, _ := m.secureAddr(r.Addr)
 		m.mu.Lock()
 		p := m.peers[r.Name]
 		linked := p != nil && p.link != nil && p.link.alive()
 		dialing := false
 		for _, d := range m.dialers {
 			d.mu.Lock()
-			if a, _ := m.secureAddr(r.Addr); d.name == r.Name || d.addr == a {
+			if d.name == r.Name || d.addr == a {
 				dialing = true
 			}
 			d.mu.Unlock()
@@ -704,8 +727,9 @@ func (m *Mesh) hello() Frame {
 		return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
 			MasonVersion: m.cfg.MasonVersion, Instance: m.instance, Cloud: m.cloudList()}
 	}
+	advertise, port, useTLS := m.identity()
 	return Frame{T: frameHello, Name: m.cfg.Name, Machine: daemon.MachineName(), Version: m.cfg.Version, APIVersion: m.apiVersion,
-		Instance: m.instance, Addr: m.cfg.Advertise, Port: m.port, TLS: m.useTLS, Peers: m.peerRefs(), Cloud: m.cloudList()}
+		Instance: m.instance, Addr: advertise, Port: port, TLS: useTLS, Peers: m.peerRefs(), Cloud: m.cloudList()}
 }
 
 // cloudList is the cloud providers this hub announces.
@@ -811,11 +835,12 @@ func (m *Mesh) dial(addr, peer string, bulk bool) (*Link, error) {
 	h.Set(headerHub, m.cfg.Name)
 	h.Set(headerHubInstance, m.instance)
 	h.Set("X-Maestro-Api-Version", m.apiVersion)
-	if m.cfg.Advertise != "" {
-		h.Set(headerHubAddr, m.cfg.Advertise)
+	advertise, port, useTLS := m.identity()
+	if advertise != "" {
+		h.Set(headerHubAddr, advertise)
 	}
-	h.Set(headerHubPort, strconv.Itoa(m.port))
-	if m.useTLS {
+	h.Set(headerHubPort, strconv.Itoa(port))
+	if useTLS {
 		h.Set(headerHubTLS, "1")
 	}
 	conn, resp, err := websocket.Dial(ctx, wsURL(addr, bulk), &websocket.DialOptions{HTTPHeader: h, HTTPClient: m.httpClient()})
@@ -1266,8 +1291,12 @@ func (m *Mesh) reservationLead() time.Duration {
 
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
+	addr, _, useTLS := m.identity()
+	m.mu.Lock()
+	listen := m.self.HTTPAddr
+	m.mu.Unlock()
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
-		Addr: m.cfg.Advertise, Listen: m.self.HTTPAddr, TLS: m.useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
+		Addr: addr, Listen: listen, TLS: useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
 		ReservationLeadSec: int(m.reservationLead() / time.Second)}
 	counts := m.deviceCounts(ctx)
 	m.mu.Lock()
