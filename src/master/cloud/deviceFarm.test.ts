@@ -1306,7 +1306,7 @@ describe('Device Farm: the ledger', function () {
     assert.equal(f.master.deviceFarm.month().minutes, 14)
   })
 
-  it('U5.2 a row from before migration 45, with no session length, is priced and closed under its account’s current one', async () => {
+  it('U5.2 a row from before migration 46, with no session length, is priced and closed under its account’s current one', async () => {
     f = await deviceFarmMaster({ noEngine: true })
     if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
     await change(f, { account: 'df', limits: { df: { sessionMinutes: 60 } } })
