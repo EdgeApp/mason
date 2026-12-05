@@ -28,6 +28,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -354,9 +356,28 @@ func outputs(root string, cmds []Command) map[string][]byte {
 	return map[string][]byte{
 		filepath.Join(root, "pkg", "daemon", "commands_gen.go"):                    renderGo(cmds),
 		filepath.Join(root, "npm", "maestro-d", "src", "generated", "commands.ts"): renderTS(cmds, "../types"),
-		filepath.Join(root, "..", "types", "mason", "testing", "commands.ts"):      renderTS(cmds, "./types"),
+		filepath.Join(root, "..", "types", "mason", "testing", "commands.ts"):      renderTS(masonDocs(cmds), "./types"),
 		filepath.Join(root, "docs", "daemon", "commands.md"):                       renderMD(cmds),
 	}
+}
+
+// forkMarker is how maestro-d's comments mark what its fork adds to
+// maestro-runner. It means nothing to a reader of Mason's types.
+var forkMarker = regexp.MustCompile(` ?\(maestro-d\)`)
+
+// masonDocs is cmds with the fork marker taken out of every command's and
+// field's doc, for @edge.app/mason-types. cmds is left as it is.
+func masonDocs(cmds []Command) []Command {
+	out := make([]Command, len(cmds))
+	for i, c := range cmds {
+		c.Doc = forkMarker.ReplaceAllString(c.Doc, "")
+		c.Fields = slices.Clone(c.Fields)
+		for j := range c.Fields {
+			c.Fields[j].Doc = forkMarker.ReplaceAllString(c.Fields[j].Doc, "")
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // writeOutputs writes each output, or with check reports (true) any that
