@@ -184,13 +184,19 @@ curl -fsSL https://github.com/EdgeApp/maestro-d/releases/latest/download/install
 
 It downloads the latest release's tarball for this computer, checks it
 against the release's `SHA256SUMS`, installs it into `~/.maestro-d`
-(`bin/maestro-d`, `bin/maestro-d-hub` and `drivers/`), and links both binaries into
-`/usr/local/bin` or `/opt/homebrew/bin` when writable, else `~/.local/bin`.
+(`bin/maestro-d`, `bin/maestro-d-hub`, `drivers/`, and the JavaScript client in `client/`), and
+links both binaries into `/usr/local/bin` or `/opt/homebrew/bin` when writable, else `~/.local/bin`.
 No sudo. Running it again upgrades in place and keeps `~/.maestro-d/cache`
 (WebDriverAgent builds). After an upgrade, `maestro-d stop --all` so running
 daemons pick up the new binary. When upgrading a 3.x hub service, rerun
 `maestro-d-hub service install` with its hub options. The [4.0 breaking
 changes](CHANGELOG.md#breaking-changes) cover device configuration and leases.
+
+A program that drives maestro-d from JavaScript can load the installed client
+instead of an npm install or a checkout:
+`require(os.homedir() + '/.maestro-d/client')` (CommonJS; the ES module is
+`client/dist/esm/index.js`). It has no dependencies and always matches the
+installed binary.
 
 ```sh
 curl -fsSL …/install.sh | bash -s -- --version 2.0.0   # a specific release

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -135,6 +136,20 @@ func TestOutputsAndCheck(t *testing.T) {
 	}
 	if len(files) != 4 {
 		t.Fatalf("outputs = %d files, want 4", len(files))
+	}
+	// maestro-d's fork marker stays in its own table and leaves Mason's.
+	marked := append(slices.Clone(cmds), Command{Name: "openLink", Doc: "Opens a link (maestro-d).",
+		Fields: []Field{{Key: "appId", GoType: "string", TSType: "string", Doc: "AppID is the app (maestro-d). Others ignore it."}}})
+	marks := outputs(root, marked)
+	if !strings.Contains(string(marks[maestroD]), "AppID is the app (maestro-d). Others") {
+		t.Errorf("maestro-d's table lost its fork marker:\n%s", marks[maestroD])
+	}
+	if m := string(marks[mason]); strings.Contains(m, "maestro-d") ||
+		!strings.Contains(m, "AppID is the app. Others ignore it.") || !strings.Contains(m, "Opens a link.") {
+		t.Errorf("mason-types' table keeps the fork marker:\n%s", m)
+	}
+	if marked[len(marked)-1].Fields[0].Doc != "AppID is the app (maestro-d). Others ignore it." {
+		t.Error("masonDocs changed the caller's commands")
 	}
 
 	var out, errOut bytes.Buffer

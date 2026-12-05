@@ -6,11 +6,13 @@
 #   curl -fsSL …/install.sh | bash -s -- uninstall
 #
 # maestro-d goes into ~/.maestro-d (bin/maestro-d, bin/maestro-d-hub and drivers/, the home the
-# binary resolves from its own path, the same one `make install-home` installs to),
+# binary resolves from its own path, the same one `make install-home` installs to;
+# client/, the JavaScript client a program requires as
+# ~/.maestro-d/client/dist/cjs/index.js, when the release carries it),
 # and a maestro-d link goes into the first of /usr/local/bin and
 # /opt/homebrew/bin that is writable, else ~/.local/bin. No sudo. An upgrade
 # replaces bin/ and drivers/ and keeps cache/ (WebDriverAgent builds) and the
-# daemons' run files.
+# daemons' run files. client/ is replaced with the release.
 #
 # Options: --version <x.y.z>  a release other than the latest
 #          --prefix <dir>     install somewhere other than ~/.maestro-d
@@ -57,7 +59,7 @@ if [[ $uninstall == 1 ]]; then
       echo "Removed $d/$cmd"
     done
   done
-  rm -rf "$prefix/bin" "$prefix/drivers" "$prefix/LICENSE"
+  rm -rf "$prefix/bin" "$prefix/drivers" "$prefix/client" "$prefix/LICENSE"
   echo "Removed maestro-d from $prefix (kept its cache/ and run files; delete $prefix to remove them too)"
   exit 0
 fi
@@ -125,6 +127,15 @@ cp -R "$src/drivers" "$prefix/.drivers.new"
 if [[ -d $prefix/drivers ]]; then mv "$prefix/drivers" "$prefix/.drivers.old"; fi
 mv "$prefix/.drivers.new" "$prefix/drivers"
 rm -rf "$prefix/.drivers.old"
+# client/ is swapped the same way, so a program loading it never sees half
+# of it. A release without one (before 3.4.8) leaves an older client alone.
+if [[ -f $src/client/dist/cjs/index.js ]]; then
+  rm -rf "$prefix/.client.new" "$prefix/.client.old"
+  cp -R "$src/client" "$prefix/.client.new"
+  if [[ -d $prefix/client ]]; then mv "$prefix/client" "$prefix/.client.old"; fi
+  mv "$prefix/.client.new" "$prefix/client"
+  rm -rf "$prefix/.client.old"
+fi
 cp "$src/LICENSE" "$prefix/LICENSE"
 
 link_dir=$(pick_bindir)
@@ -145,6 +156,9 @@ fi
 
 echo "Installed $("$prefix/bin/maestro-d" --version | head -1) in $prefix"
 echo "Linked ${commands[*]} in $link_dir"
+if [[ -f $prefix/client/dist/cjs/index.js ]]; then
+  echo "JavaScript client in $prefix/client (require('$prefix/client'))"
+fi
 case ":$PATH:" in
   *":$link_dir:"*) ;;
   *) echo "Add $link_dir to your PATH:  export PATH=\"$link_dir:\$PATH\"" ;;

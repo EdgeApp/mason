@@ -71,104 +71,113 @@ COMMANDS:
    gc          Delete what maestro-d no longer needs: old blobs, idle reports, dead daemons' run dirs, orphaned Chrome profiles
    help, h     Shows a list of commands or help for one command
    YAML commands:
-     tapOn                  Taps on an element.
-     doubleTapOn            Double taps on an element (alias for tapOn with repeat=2).
-     longPressOn            Long presses on an element (alias for tapOn with longPress=true).
-     tapOnPoint             Taps on specific coordinates.
-     dragAndDrop            SwipeStep performs a swipe gesture.
-     swipe                  
-     scroll                 Scrolls the screen.
-     scrollUntilVisible     Scrolls until element is visible.
-     back                   Presses back.
-     hideKeyboard           Hides the keyboard.
-     openNotifications      Pulls down the Android notification shade. Android-only (no-op on iOS).
-     acceptAlert            Accepts a system alert dialog (taps Allow/OK).
-     dismissAlert           Dismisses a system alert dialog (taps Don't Allow/Cancel).
-     inputText              Inputs text.
-     inputRandom            Generates random input.
-     inputRandomEmail       Generates random input.
-     inputRandomNumber      Generates random input.
-     inputRandomPersonName  Generates random input.
-     inputRandomText        Generates random input.
-     eraseText              Erases text.
-     copyTextFrom           Copies text from element.
-     pasteText              Pastes text.
-     setClipboard           Sets the clipboard to a specific text value.
-     assertVisible          Asserts element is visible.
-     assertNotVisible       Asserts element is not visible.
-     assertTrue             Asserts a script condition is true (alias for assertCondition).
-     assertCondition        Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks).
-     assertNoDefectsWithAI  assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.
-     assertWithAI           Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
-     extractTextWithAI      Uses AI to extract text from screen.
-     extendedWaitUntil      Waits for a condition.
-     launchApp              Launches an app.
-     stopApp                Stops an app.
-     killApp                Kills an app.
-     clearState             Clears the app's data: pm clear on Android, an uninstall and reinstall on iOS. A simulator reinstalls the app it has installed; a physical iPhone or iPad reinstalls the attach's app file, else the build installApp (url and appId) last installed on it, which the device's own hub keeps. With neither it fails, naming installApp.
-     clearKeychain          Clears keychain.
-     setPermissions         Sets app permissions. Permission values: "allow", "deny", "unset" Permission shortcuts: location, camera, contacts, phone, microphone, bluetooth, storage, notifications, medialibrary, calendar, sms, all
-     setLocation            Sets device location.
-     setOrientation         Sets device orientation.
-     setAirplaneMode        Sets airplane mode on Android. iOS answers UNSUPPORTED: simulate a lost network with setTrafficShape (lossPct: 100).
-     toggleAirplaneMode     Toggles airplane mode on Android. iOS answers UNSUPPORTED: simulate a lost network with setTrafficShape (lossPct: 100).
-     setDarkMode            Switches the system UI between dark and light appearance.
-     toggleDarkMode         Flips the current appearance.
-     assertDarkMode         Asserts the system UI is currently in dark appearance.
-     assertLightMode        Asserts the system UI is currently in light appearance.
-     travel                 Simulates travel.
-     openLink               Opens a URL.
-     openBrowser            Opens a URL in the browser.
-     repeat                 Repeats steps.
-     retry                  Retries steps on failure.
-     runFlow                Runs another flow.
-     runScript              Runs a script.
-     runShell               Runs a command on the machine driving the test — the host, not the device. That is what makes it useful: it is the escape hatch for adb, simctl, xcrun and the rest of the platform tooling a flow occasionally needs and the runner deliberately does not wrap.
-     evalScript             Evaluates JavaScript.
-     evalBrowserScript      Executes JavaScript in the browser page context (web only). Unlike EvalScriptStep which runs in Maestro's internal JS engine, this runs directly in the browser via CDP, with access to window, document, DOM, etc.
-     runBrowserScript       Loads and executes a JS file in the browser page context.
-     evalWebViewScript      Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.
-     runWebViewScript       Loads and executes a JS file in a mobile WebView via CDP.
-     getConsoleLogs         Retrieves captured browser console logs as JSON.
-     clearConsoleLogs       Clears captured browser console logs.
-     assertNoJSErrors       Asserts that no console errors or uncaught exceptions occurred.
-     setCookies             Sets browser cookies via CDP.
-     getCookies             Retrieves browser cookies and stores them as JSON.
-     saveAuthState          Saves cookies + localStorage + sessionStorage to a JSON file.
-     loadAuthState          Loads cookies + localStorage + sessionStorage from a JSON file.
-     uploadFile             Sets files on a file input element.
-     waitForDownload        Waits for a browser download to complete.
-     grantPermissions       Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones.
-     resetPermissions       Resets all browser permissions.
-     openTab                Opens a new browser tab.
-     switchTab              Switches to another browser tab.
-     closeTab               Closes the current tab and switches to the previous one.
-     mockNetwork            Mocks API responses matching URL pattern and method.
-     blockNetwork           Blocks network requests matching URL patterns.
-     setNetworkConditions   Simulates network throttling or offline mode.
-     waitForRequest         Waits for a specific network request to be made.
-     clearNetworkMocks      Clears all network mocks and blocks.
-     takeScreenshot         Takes a screenshot. When CropOn is set, the screenshot is cropped to the bounds of the matched element instead of capturing the whole screen. Mirrors Maestro's takeScreenshot.cropOn (see https://docs.maestro.dev/reference/commands-available/takescreenshot).
-     assertScreenshot       Compares a screenshot with a reference image.
-     startRecording         Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.
-     stopRecording          Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}.
-     addMedia               Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library.
-     removeMedia            Clears media added by addMedia (Android: MediaStore index).
-     pressKey               Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field.
-     waitForAnimationToEnd  Waits for animations.
-     defineVariables        Defines session variables; the value is a map of NAME: value.
-     setTrafficShape        Sets the device's whole network shape through the call its host's config.json configures for it.
-     resetTrafficShape      Removes the device's network shape through the call its host's config.json configures for it.
-     setStatusBar           Puts the status bar into demo mode (a fixed clock, a full battery, full signal, no notifications) or back to live: simctl status_bar on an iOS simulator, System UI demo mode on Android. A physical iPhone, iPad or Apple TV has no override and answers UNSUPPORTED, as do the browser and the computer device; supportsStatusBar(device) in the JavaScript client tells ahead.
-     keyboardVisible        Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).
-     startSampler           Starts sampling the app's cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED.
-     stopSampler            Stops a sampler startSampler started and answers {kind, unit, appId, intervalMs, durationMs, count, min, max, mean, samples: [{atMs, value}]}, the same fields on every platform.
-     hoverOn                Moves the pointer onto an element (at its point:, default the centre) or a point on the screen without pressing, then waits duration: the browser and the computer device. A touch screen has no hover: Android and iOS answer UNSUPPORTED.
-     holdOn                 Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS.
-     dragPath               Presses at the first point, moves through each later point in turn and releases at the last, one unbroken stroke: on the browser (the mouse), iOS (WebDriverAgent) and Android (uiautomator2, and devicelab through input motionevent on Android 11 or later); other drivers answer UNSUPPORTED.
-     moveMouse              Moves the computer's pointer to a point, keeping any held button down.
-     clickOn                Clicks a mouse button on the computer, optionally after moving to a point.
-     scrollAt               Turns the computer's scroll wheel at a point.
+     tapOn                   Taps on an element.
+     doubleTapOn             Double taps on an element (alias for tapOn with repeat=2).
+     longPressOn             Long presses on an element (alias for tapOn with longPress=true).
+     tapOnPoint              Taps on specific coordinates.
+     dragAndDrop             SwipeStep performs a swipe gesture.
+     swipe                   
+     scroll                  Scrolls the screen.
+     scrollUntilVisible      Scrolls until element is visible.
+     back                    Presses back.
+     hideKeyboard            Hides the keyboard.
+     openNotifications       Pulls down the Android notification shade. Android-only (no-op on iOS).
+     acceptAlert             Accepts a system alert dialog (taps Allow/OK).
+     dismissAlert            Dismisses a system alert dialog (taps Don't Allow/Cancel).
+     inputText               Inputs text.
+     inputRandom             Generates random input.
+     inputRandomEmail        Generates random input.
+     inputRandomNumber       Generates random input.
+     inputRandomPersonName   Generates random input.
+     inputRandomText         Generates random input.
+     eraseText               Erases text.
+     copyTextFrom            Copies text from element.
+     pasteText               Pastes text.
+     setClipboard            Sets the clipboard to a specific text value.
+     assertVisible           Asserts element is visible.
+     assertNotVisible        Asserts element is not visible.
+     assertTrue              Asserts a script condition is true (alias for assertCondition).
+     assertCondition         Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks).
+     assertNoDefectsWithAI   assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.
+     assertWithAI            Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
+     extractTextWithAI       Uses AI to extract text from screen.
+     extendedWaitUntil       Waits for a condition.
+     launchApp               Launches an app.
+     stopApp                 Stops an app.
+     killApp                 Kills an app.
+     clearState              Clears the app's data: pm clear on Android, an uninstall and reinstall on iOS. A simulator reinstalls the app it has installed; a physical iPhone or iPad reinstalls the attach's app file, else the build installApp (url and appId) last installed on it, which the device's own hub keeps. With neither it fails, naming installApp.
+     clearKeychain           Clears keychain.
+     setPermissions          Sets app permissions. Permission values: "allow", "deny", "unset" Permission shortcuts: location, camera, contacts, phone, microphone, bluetooth, storage, notifications, medialibrary, calendar, sms, all
+     setLocation             Sets device location.
+     setOrientation          Sets device orientation.
+     setAirplaneMode         Sets airplane mode on Android. iOS answers UNSUPPORTED: simulate a lost network with setTrafficShape (lossPct: 100).
+     toggleAirplaneMode      Toggles airplane mode on Android. iOS answers UNSUPPORTED: simulate a lost network with setTrafficShape (lossPct: 100).
+     setDarkMode             Switches the system UI between dark and light appearance.
+     toggleDarkMode          Flips the current appearance.
+     assertDarkMode          Asserts the system UI is currently in dark appearance.
+     assertLightMode         Asserts the system UI is currently in light appearance.
+     travel                  Simulates travel.
+     openLink                Opens a URL.
+     openBrowser             Opens a URL in the browser.
+     repeat                  Repeats steps.
+     retry                   Retries steps on failure.
+     runFlow                 Runs another flow.
+     runScript               Runs a script.
+     runShell                Runs a command on the machine driving the test — the host, not the device. That is what makes it useful: it is the escape hatch for adb, simctl, xcrun and the rest of the platform tooling a flow occasionally needs and the runner deliberately does not wrap.
+     evalScript              Evaluates JavaScript.
+     evalBrowserScript       Executes JavaScript in the browser page context (web only). Unlike EvalScriptStep which runs in Maestro's internal JS engine, this runs directly in the browser via CDP, with access to window, document, DOM, etc.
+     runBrowserScript        Loads and executes a JS file in the browser page context.
+     evalWebViewScript       Executes JavaScript in a mobile WebView via CDP. Unlike EvalBrowserScriptStep (desktop browser), this runs in the WebView context of a native Android app.
+     runWebViewScript        Loads and executes a JS file in a mobile WebView via CDP.
+     getConsoleLogs          Retrieves captured browser console logs as JSON.
+     clearConsoleLogs        Clears captured browser console logs.
+     assertNoJSErrors        Asserts that no console errors or uncaught exceptions occurred.
+     setCookies              Sets browser cookies via CDP.
+     getCookies              Retrieves browser cookies and stores them as JSON.
+     saveAuthState           Saves cookies + localStorage + sessionStorage to a JSON file.
+     loadAuthState           Loads cookies + localStorage + sessionStorage from a JSON file.
+     uploadFile              Sets files on a file input element.
+     waitForDownload         Waits for a browser download to complete.
+     grantPermissions        Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones.
+     resetPermissions        Resets all browser permissions.
+     openTab                 Opens a new browser tab.
+     switchTab               Switches to another browser tab.
+     closeTab                Closes the current tab and switches to the previous one.
+     mockNetwork             Mocks API responses matching URL pattern and method.
+     blockNetwork            Blocks network requests matching URL patterns.
+     setNetworkConditions    Simulates network throttling or offline mode.
+     waitForRequest          Waits for a specific network request to be made.
+     clearNetworkMocks       Clears all network mocks and blocks.
+     takeScreenshot          Takes a screenshot. When CropOn is set, the screenshot is cropped to the bounds of the matched element instead of capturing the whole screen. Mirrors Maestro's takeScreenshot.cropOn (see https://docs.maestro.dev/reference/commands-available/takescreenshot).
+     assertScreenshot        Compares a screenshot with a reference image.
+     startRecording          Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.
+     stopRecording           Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}.
+     addMedia                Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library.
+     removeMedia             Clears media added by addMedia (Android: MediaStore index).
+     pressKey                Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field.
+     waitForAnimationToEnd   Waits for animations.
+     defineVariables         Defines session variables; the value is a map of NAME: value.
+     setTrafficShape         Sets the device's whole network shape through the call its host's config.json configures for it.
+     resetTrafficShape       Removes the device's network shape through the call its host's config.json configures for it.
+     setStatusBar            Puts the status bar into demo mode (a fixed clock, a full battery, full signal, no notifications) or back to live: simctl status_bar on an iOS simulator, System UI demo mode on Android. A physical iPhone, iPad or Apple TV has no override and answers UNSUPPORTED, as do the browser and the computer device; supportsStatusBar(device) in the JavaScript client tells ahead.
+     keyboardVisible         Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).
+     startSampler            Starts sampling the app's cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED.
+     stopSampler             Stops a sampler startSampler started and answers {kind, unit, appId, intervalMs, durationMs, count, min, max, mean, samples: [{atMs, value}]}, the same fields on every platform.
+     setDisplayDensity       Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.
+     resetDisplayDensity     Puts an Android device's display density back to its physical one (wm density reset).
+     hoverOn                 Moves the pointer onto an element (at its point:, default the centre) or a point on the screen without pressing, then waits duration: the browser and the computer device. A touch screen has no hover: Android and iOS answer UNSUPPORTED.
+     holdOn                  Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS.
+     dragPath                Presses at the first point, moves through each later point in turn and releases at the last, one unbroken stroke: on the browser (the mouse), iOS (WebDriverAgent) and Android (uiautomator2, and devicelab through input motionevent on Android 11 or later); other drivers answer UNSUPPORTED.
+     pointerDown             Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED.
+     pointerMove             Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED.
+     pointerUp               Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED.
+     keyDown                 Presses a key and keeps it down after the step ends, until keyUp (or the session's end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED.
+     keyUp                   Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED.
+     moveMouse               Moves the computer's pointer to a point, keeping any held button down.
+     clickOn                 Clicks a mouse button on the computer, optionally after moving to a point.
+     scrollAt                Turns the computer's scroll wheel at a point.
+     javascriptDialog        Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED.
+     answerJavascriptDialog  Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED.
 
 GLOBAL OPTIONS:
    --platform value, -p value                       Platform to run on (ios, android, web) [$MAESTRO_PLATFORM]

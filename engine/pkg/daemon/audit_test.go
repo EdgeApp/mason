@@ -422,21 +422,33 @@ func TestAudit_FlowRecordAndSteps(t *testing.T) {
 	}
 }
 
-func TestAudit_TypedTextStaysInEvents(t *testing.T) {
+// Step events show typed text as upstream's placeholder (flow.TypedTexts,
+// InputTextStep.Describe), as reports, logs and answers do; Mason's records
+// keep it in args. The three texts differ in length, so each placeholder
+// names one of them.
+func TestAudit_TypedTextInRecordsNotEvents(t *testing.T) {
 	env := newAuditEnv(t, &captureSink{})
 	env.attach("mock-1")
 	ch, _, cancel := env.s.events.Subscribe("mock-1", 0)
 	defer cancel()
 	env.fdo("POST", "/v1/devices/mock-1/commands/inputText", map[string]any{"text": "typed-one"})
-	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-two\n"})
-	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-three\n", "test": map[string]any{}})
+	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-two-2\n"})
+	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- inputText: typed-three-33\n", "test": map[string]any{}})
+	typed := map[string]string{ // placeholder: the text it stands for
+		flow.RedactText("typed-one"):      "typed-one",
+		flow.RedactText("typed-two-2"):    "typed-two-2",
+		flow.RedactText("typed-three-33"): "typed-three-33",
+	}
 	seen := map[string]string{}
 	deadline := time.After(5 * time.Second)
 	for len(seen) < 3 {
 		select {
 		case ev := <-ch:
-			for _, w := range []string{"typed-one", "typed-two", "typed-three"} {
-				if strings.Contains(ev.Step, w) {
+			if strings.Contains(ev.Step, "typed-") {
+				t.Errorf("an event carries typed text: %s %q", ev.Type, ev.Step)
+			}
+			for p, w := range typed {
+				if strings.Contains(ev.Step, p) {
 					seen[w] = ev.Type
 				}
 			}
@@ -444,11 +456,11 @@ func TestAudit_TypedTextStaysInEvents(t *testing.T) {
 			t.Fatalf("events seen: %v", seen)
 		}
 	}
-	if seen["typed-one"] != "step" || seen["typed-two"] != "nestedStep" || seen["typed-three"] != "step" {
+	if seen["typed-one"] != "step" || seen["typed-two-2"] != "nestedStep" || seen["typed-three-33"] != "step" {
 		t.Errorf("event types: %v", seen)
 	}
 	all, _ := json.Marshal(env.sink.all())
-	for _, w := range []string{"typed-one", "typed-two", "typed-three"} {
+	for _, w := range []string{"typed-one", "typed-two-2", "typed-three-33"} {
 		if !bytes.Contains(all, []byte(w)) {
 			t.Errorf("%s is not in the records", w)
 		}

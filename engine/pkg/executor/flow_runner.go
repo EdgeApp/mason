@@ -568,10 +568,16 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeTrafficShapeStep(step)
 	case *flow.SetStatusBarStep: // maestro-d: refused where nothing can override it (devicesteps.go)
 		result = fr.executeStatusBarStep(s)
+	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
+		result = fr.executeDensityStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
 		result = fr.executePointerStep(step)
+	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
+		result = fr.executePointerHoldStep(step)
+	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
+		result = fr.executeJavascriptDialogStep(step)
 
 	// PasteText - use in-memory copiedText first, clipboard as fallback
 	case *flow.PasteTextStep:
@@ -597,6 +603,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 	default:
 		result = fr.driver.Execute(step)
 	}
+	redactResult(step, result)
 
 	stepDuration := time.Since(stepStart).Milliseconds()
 
@@ -1663,11 +1670,19 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeTrafficShapeStep(step)
 	case *flow.SetStatusBarStep: // maestro-d: refused where nothing can override it (devicesteps.go)
 		result = fr.executeStatusBarStep(s)
+	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
+		result = fr.executeDensityStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
 		fr.script.ExpandStep(step)
 		result = fr.executePointerStep(step)
+	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
+		fr.script.ExpandStep(step)
+		result = fr.executePointerHoldStep(step)
+	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
+		fr.script.ExpandStep(step)
+		result = fr.executeJavascriptDialogStep(step)
 	case *flow.EvalBrowserScriptStep:
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
@@ -1744,6 +1759,7 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 	}
+	redactResult(step, result)
 
 	duration := time.Since(start).Milliseconds()
 

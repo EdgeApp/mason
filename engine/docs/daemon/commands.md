@@ -13,6 +13,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | --- | --- | --- |
 | [`acceptAlert`](#acceptalert) | _none_ | Accepts a system alert dialog (taps Allow/OK). |
 | [`addMedia`](#addmedia) | — | Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library. |
+| [`answerJavascriptDialog`](#answerjavascriptdialog) | `accept` | Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`assertCondition`](#assertcondition) | — | Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks). |
 | [`assertDarkMode`](#assertdarkmode) | _none_ | Asserts the system UI is currently in dark appearance. |
 | [`assertLightMode`](#assertlightmode) | _none_ | Asserts the system UI is currently in light appearance. |
@@ -55,6 +56,9 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`inputRandomPersonName`](#inputrandompersonname) | _none_ | Generates random input. |
 | [`inputRandomText`](#inputrandomtext) | _none_ | Generates random input. |
 | [`inputText`](#inputtext) | `text` | Inputs text. |
+| [`javascriptDialog`](#javascriptdialog) | `type` | Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED. |
+| [`keyDown`](#keydown) | `key` | Presses a key and keeps it down after the step ends, until keyUp (or the session's end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED. |
+| [`keyUp`](#keyup) | `key` | Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED. |
 | [`keyboardVisible`](#keyboardvisible) | _none_ | Reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent). |
 | [`killApp`](#killapp) | `appId` | Kills an app. |
 | [`launchApp`](#launchapp) | `appId` | Launches an app. |
@@ -67,9 +71,13 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`openNotifications`](#opennotifications) | _none_ | Pulls down the Android notification shade. Android-only (no-op on iOS). |
 | [`openTab`](#opentab) | `url` | Opens a new browser tab. |
 | [`pasteText`](#pastetext) | _none_ | Pastes text. |
+| [`pointerDown`](#pointerdown) | `point` | Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED. |
+| [`pointerMove`](#pointermove) | `point` | Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. |
+| [`pointerUp`](#pointerup) | `point` | Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. |
 | [`pressKey`](#presskey) | `key` | Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field. |
 | [`removeMedia`](#removemedia) | _none_ | Clears media added by addMedia (Android: MediaStore index). |
 | [`repeat`](#repeat) | — | Repeats steps. |
+| [`resetDisplayDensity`](#resetdisplaydensity) | _none_ | Puts an Android device's display density back to its physical one (wm density reset). |
 | [`resetPermissions`](#resetpermissions) | _none_ | Resets all browser permissions. |
 | [`resetTrafficShape`](#resettrafficshape) | _none_ | Removes the device's network shape through the call its host's config.json configures for it. |
 | [`retry`](#retry) | — | Retries steps on failure. |
@@ -86,6 +94,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`setClipboard`](#setclipboard) | `text` | Sets the clipboard to a specific text value. |
 | [`setCookies`](#setcookies) | — | Sets browser cookies via CDP. |
 | [`setDarkMode`](#setdarkmode) | `enabled` | Switches the system UI between dark and light appearance. |
+| [`setDisplayDensity`](#setdisplaydensity) | `density` | Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED. |
 | [`setLocation`](#setlocation) | — | Sets device location. |
 | [`setNetworkConditions`](#setnetworkconditions) | — | Simulates network throttling or offline mode. |
 | [`setOrientation`](#setorientation) | `orientation` | Sets device orientation. |
@@ -146,6 +155,28 @@ await m.addMedia({ … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `files` | `string[]` | A file on the caller's machine: uploaded to a hub. |
+
+## `answerJavascriptDialog`
+
+Accepts (accept: true) or dismisses (accept: false) the JavaScript dialog open on the current browser tab, typing promptText into a prompt first; the bare form is accept or dismiss. Accepting a beforeunload warning lets the navigation that raised it finish, and the step waits for that page to load; dismissing it keeps the page. It fails when no dialog is open, and when promptText is given for a dialog that is not a prompt. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d answerJavascriptDialog <accept>
+maestro-d answerJavascriptDialog --accept <accept> [--key value …]
+```
+```js
+await m.answerJavascriptDialog('<accept>')
+await m.answerJavascriptDialog({ accept: '<accept>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `accept` | `boolean` | true to accept (OK, Leave), false to dismiss (Cancel, Stay) |
+| `promptText` | `string` | The text a prompt answers with (a prompt only) |
 
 ## `assertCondition`
 
@@ -292,8 +323,8 @@ await m.assertNotVisible({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -397,8 +428,8 @@ await m.assertVisible({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -632,8 +663,8 @@ await m.copyTextFrom({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -719,8 +750,8 @@ await m.doubleTapOn({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -1026,8 +1057,8 @@ await m.holdOn({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -1085,8 +1116,8 @@ await m.hoverOn({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -1247,11 +1278,75 @@ await m.inputText({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
+
+## `javascriptDialog`
+
+Reads the JavaScript dialog open on the current browser tab, waiting up to timeout (default 2000 ms) for one to open, as data {type, message, defaultPrompt, url}; type is alert, confirm, prompt or beforeunload. It fails when none opens, or when type: names another kind. A dialog stays open for this step while no other step runs, and while openLink, openBrowser, launchApp or back navigates (a beforeunload warning: the navigation waits for answerJavascriptDialog); any other step accepts it first. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d javascriptDialog <type>
+maestro-d javascriptDialog --type <type> [--key value …]
+```
+```js
+await m.javascriptDialog('<type>')
+await m.javascriptDialog({ type: '<type>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `type` | `string` | The kind the dialog must be: alert, confirm, prompt or beforeunload (default any) |
+| `output` | `string` | Variable that receives the dialog as JSON |
+
+## `keyDown`
+
+Presses a key and keeps it down after the step ends, until keyUp (or the session's end) releases it; a held modifier (shift, ctrl, alt, meta) applies to the pointer and key events that follow: the browser only (CDP Input.dispatchKeyEvent keyDown). Other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d keyDown <key>
+maestro-d keyDown --key <key> [--key value …]
+```
+```js
+await m.keyDown('<key>')
+await m.keyDown({ key: '<key>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `key` | `string` | The key: shift, ctrl, alt, meta, a pressKey name (enter, tab, space, escape, up, …) or one letter or digit |
+
+## `keyUp`
+
+Releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d keyUp <key>
+maestro-d keyUp --key <key> [--key value …]
+```
+```js
+await m.keyUp('<key>')
+await m.keyUp({ key: '<key>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `key` | `string` | The held key to release, named as keyDown named it |
 
 ## `keyboardVisible`
 
@@ -1393,8 +1488,8 @@ await m.longPressOn({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -1485,6 +1580,7 @@ await m.openLink({ link: '<link>', … })
 | `link` | `string` |  |
 | `autoVerify` | `boolean` |  |
 | `browser` | `boolean` |  |
+| `appId` | `string` | AppID is the Android app to open the link in, on the Appium driver, which opens a custom-scheme link only in a named package (maestro-d). Without it the driver uses the app launchApp started, else the session's app. Other drivers ignore it. |
 
 ## `openNotifications`
 
@@ -1543,6 +1639,79 @@ await m.pasteText()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `pointerDown`
+
+Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d pointerDown <point>
+maestro-d pointerDown --point <point> [--key value …]
+```
+```js
+await m.pointerDown('<point>')
+await m.pointerDown({ point: '<point>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `point` | `string` | Where to press: "x, y" in CSS pixels of the viewport, or "x%, y%" |
+| `x` | `number` | Where to press, in CSS pixels from the viewport's left (with y; instead of point) |
+| `y` | `number` | Where to press, in CSS pixels from the viewport's top (with x; instead of point) |
+| `pointerType` | `string` | mouse (default) or touch |
+
+## `pointerMove`
+
+Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d pointerMove <point>
+maestro-d pointerMove --point <point> [--key value …]
+```
+```js
+await m.pointerMove('<point>')
+await m.pointerMove({ point: '<point>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `point` | `string` | Where to move: "x, y" in CSS pixels of the viewport, or "x%, y%" |
+| `x` | `number` | Where to move, in CSS pixels from the viewport's left (with y; instead of point) |
+| `y` | `number` | Where to move, in CSS pixels from the viewport's top (with x; instead of point) |
+| `pointerType` | `string` | mouse or touch; default the held pointer's, else mouse |
+| `steps` | `number` | How many evenly spaced moves get there, the last one at the point (default 1, at most 1000) |
+
+## `pointerUp`
+
+Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d pointerUp <point>
+maestro-d pointerUp --point <point> [--key value …]
+```
+```js
+await m.pointerUp('<point>')
+await m.pointerUp({ point: '<point>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `point` | `string` | Where to release: "x, y" in CSS pixels of the viewport, or "x%, y%" (default where the pointer is) |
+| `x` | `number` | Where to release, in CSS pixels from the viewport's left (with y; instead of point) |
+| `y` | `number` | Where to release, in CSS pixels from the viewport's top (with x; instead of point) |
+| `pointerType` | `string` | mouse or touch; must match the held pointer's when given |
 
 ## `pressKey`
 
@@ -1605,6 +1774,24 @@ Nested steps (`commands:` / `steps:`) are given as a YAML list or JSON array; th
 | `times` | `string` | String for variable support |
 | `while` | `Condition` |  |
 | `commands` | `Step[]` | Steps to repeat |
+
+## `resetDisplayDensity`
+
+Puts an Android device's display density back to its physical one (wm density reset).
+
+```sh
+maestro-d resetDisplayDensity
+```
+```js
+await m.resetDisplayDensity()
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 
 ## `resetPermissions`
 
@@ -1961,6 +2148,27 @@ await m.setDarkMode({ enabled: '<enabled>', … })
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `enabled` | `unknown` |  |
 
+## `setDisplayDensity`
+
+Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.
+
+```sh
+maestro-d setDisplayDensity <density>
+maestro-d setDisplayDensity --density <density> [--key value …]
+```
+```js
+await m.setDisplayDensity('<density>')
+await m.setDisplayDensity({ density: '<density>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `density` | `number | string` | Dots per inch, a whole number from 72 to 1000 (e.g. 420); ${VAR} allowed |
+
 ## `setLocation`
 
 Sets device location.
@@ -2215,8 +2423,8 @@ await m.swipe({ direction: '<direction>', … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `direction` | `string` | UP, DOWN, LEFT, RIGHT |
-| `start` | `string` | "x%, y%" |
-| `end` | `string` | "x%, y%" |
+| `start` | `string` | "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation |
+| `end` | `string` | "x, y" in points (pixels on Android) or "x%, y%" of the screen; both values in one notation |
 | `startX` | `number` | Absolute X start |
 | `startY` | `number` | Absolute Y start |
 | `endX` | `number` | Absolute X end |
@@ -2323,8 +2531,8 @@ await m.tapOn({ text: '<text>', … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |
@@ -2463,8 +2671,8 @@ await m.uploadFile({ … })
 | `retryTapIfNoChange` | `boolean` |  |
 | `waitUntilVisible` | `boolean` |  |
 | `point` | `string` | Tap point "x%, y%" |
-| `start` | `string` | Swipe start "x%, y%" |
-| `end` | `string` | Swipe end "x%, y%" |
+| `start` | `string` | Swipe start "x, y" in points or "x%, y%" |
+| `end` | `string` | Swipe end "x, y" in points or "x%, y%" |
 | `repeat` | `number` | Tap repeat count |
 | `delay` | `number` | Delay between repeats (ms) |
 | `waitToSettleTimeoutMs` | `number` | Wait for UI settle (ms) |

@@ -39,6 +39,31 @@ const defaultClickTimeout = 5 * time.Second
 // pointer and hover (pointer type 4 is fine, hover type 2 is hover).
 const finePointerSettings = "primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2"
 
+// linuxChromiumRevision is the Chromium snapshot that "chromium" downloads
+// on Linux x64: Chromium 158, the first snapshot after M158's branch point
+// (main branch position 1727472). go-rod's own pin, 1321438 (Chromium 128),
+// keeps finePointerSettings only until the tab's first cross-site
+// navigation: the browser then sends the page its own pointer and hover
+// types (none, with no input device), and Blink does not apply
+// --blink-settings again, so the page falls back to its touch forms.
+// Chromium 141 fixed that between main branch positions 1498475 and
+// 1500176; Google Chrome 158 keeps them too.
+const linuxChromiumRevision = 1727495
+
+// macArmChromiumRevision is the Chromium snapshot that "chromium" downloads
+// on macOS arm64: Chromium 158 (158.0.8127.0), the Mac_Arm snapshot nearest
+// at or above linuxChromiumRevision (the store has none at 1727495). It has
+// CDP's Emulation.setSafeAreaInsetsOverride, which go-rod's Chromium 128
+// lacks, and renders with the same major as Linux x64.
+const macArmChromiumRevision = 1727507
+
+// chromiumRevisions are the Chromium snapshots "chromium" downloads, by
+// GOOS_GOARCH; any other machine takes go-rod's pin.
+var chromiumRevisions = map[string]int{
+	"linux_amd64":  linuxChromiumRevision,
+	"darwin_arm64": macArmChromiumRevision,
+}
+
 // Config holds browser driver configuration.
 type Config struct {
 	Headless    bool
@@ -67,8 +92,10 @@ type Driver struct {
 	viewportW     int
 	viewportH     int
 
-	// Dialog handling
-	dialogCh chan *proto.PageJavascriptDialogOpening
+	// Dialog handling (maestro-d: jsdialog.go)
+	dialogs dialogTracker
+	// choosers are the file choosers each tab opened (filechooser.go).
+	choosers fileChooserTracker
 	stopCh   chan struct{}
 
 	// Tab management
@@ -95,6 +122,9 @@ type Driver struct {
 	recMu  sync.Mutex
 	rec    *webRecording
 	frames frameSource
+
+	// maestro-d: the pointer and keys held between steps (pointerhold.go)
+	hold holdState
 
 	closeOnce sync.Once
 	closeErr  error
@@ -154,6 +184,11 @@ func New(cfg Config) (*Driver, error) {
 		if needsDownload(browserDir) {
 			log.Printf("[browser] Downloading Chromium (first time only, subsequent runs will be faster)...")
 		}
+		bin, err := chromiumDownload().Get()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get Chromium: %w", err)
+		}
+		l = l.Bin(bin)
 	}
 
 	// Write Chrome preferences to disable password manager and breach detection
@@ -214,14 +249,13 @@ func New(cfg Config) (*Driver, error) {
 		findTimeoutMs: defaultFindTimeoutMs,
 		viewportW:     cfg.ViewportW,
 		viewportH:     cfg.ViewportH,
-		dialogCh:      make(chan *proto.PageJavascriptDialogOpening, 10),
 		stopCh:        make(chan struct{}),
 		tabLabels:     make(map[string]*rod.Page),
 		warnedFields:  make(map[string]bool),
 	}
 
 	// Start background handlers
-	d.startDialogHandler()
+	d.watchDialogs(page)
 	d.startConsoleHandler()
 
 	// Navigate to initial URL if provided
@@ -233,34 +267,6 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	return d, nil
-}
-
-// startDialogHandler starts a background goroutine to capture and auto-dismiss dialog events.
-// Native JS dialogs (alert/confirm/prompt) block all CDP communication until handled.
-// Uses Rod's EachEvent pattern — the goroutine blocks until the browser closes.
-func (d *Driver) startDialogHandler() {
-	go d.page.EachEvent(func(e *proto.PageJavascriptDialogOpening) bool {
-		// Capture event for explicit acceptAlert/dismissAlert steps
-		select {
-		case d.dialogCh <- e:
-		default:
-			// Channel full — drop oldest
-			select {
-			case <-d.dialogCh:
-			default:
-			}
-			d.dialogCh <- e
-		}
-
-		// Auto-accept the dialog to unblock CDP communication.
-		// Tests can still use acceptAlert/dismissAlert for explicit handling.
-		err := proto.PageHandleJavaScriptDialog{Accept: true, PromptText: ""}.Call(d.page)
-		if err != nil {
-			log.Printf("[browser] failed to auto-dismiss dialog (%s): %v", e.Type, err)
-		}
-
-		return false // keep listening
-	})()
 }
 
 // writeChromePref writes a Chrome Preferences file that disables password manager
@@ -355,8 +361,7 @@ func EnsureBrowser(cfg Config) error {
 		launcher.DefaultBrowserDir = filepath.Join(homeDir, ".maestro-d", "browsers")
 	}
 
-	b := launcher.NewBrowser()
-	b.RootDir = launcher.DefaultBrowserDir
+	b := chromiumDownload()
 
 	if needsDownload(b.RootDir) {
 		log.Printf("[browser] Downloading Chromium (first time only, subsequent runs will be faster)...")
@@ -364,6 +369,28 @@ func EnsureBrowser(cfg Config) error {
 
 	_, err := b.Get()
 	return err
+}
+
+// chromiumDownload is go-rod's Chromium download, in launcher.DefaultBrowserDir,
+// at chromiumRevision's revision for this machine.
+func chromiumDownload() *launcher.Browser {
+	b := launcher.NewBrowser()
+	b.RootDir = launcher.DefaultBrowserDir
+	b.Revision = chromiumRevision(runtime.GOOS, runtime.GOARCH)
+	return b
+}
+
+// chromiumRevision is the Chromium snapshot "chromium" uses: Chromium 158
+// on Linux x64 (linuxChromiumRevision, whose headless pages keep a mouse's
+// pointer and hover across navigations) and on macOS arm64
+// (macArmChromiumRevision); elsewhere go-rod's pin. (Linux arm64 has no
+// Chromium snapshots: go-rod takes Playwright's build there whatever the
+// revision.)
+func chromiumRevision(goos, goarch string) int {
+	if rev, ok := chromiumRevisions[goos+"_"+goarch]; ok {
+		return rev
+	}
+	return launcher.RevisionDefault
 }
 
 // needsDownload checks if the browser cache directory is empty or missing.
@@ -381,6 +408,11 @@ func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.stopCh)
 		d.discardRecording() // maestro-d
+		// maestro-d: let go of a pointer or key a step left held, so the
+		// page sees the release before the browser goes (pointerhold.go).
+		if err := d.releaseHeld(releaseOnCloseWait); err != nil {
+			log.Printf("[browser] close: %v", err)
+		}
 		if d.browser != nil {
 			d.closeErr = d.browser.Close()
 		}
@@ -513,6 +545,7 @@ func (d *Driver) navigateAndWait(page *rod.Page, navigate func() error) (err err
 // Execute runs a single step and returns the result.
 func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
+	defer d.beginStep(step)() // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
 
 	var result *core.CommandResult
 	switch s := step.(type) {
@@ -599,6 +632,10 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 		result = d.takeScreenshot(&flow.TakeScreenshotStep{CropOn: s.CropOn})
 
 	// Alert handling
+	case *flow.JavascriptDialogStep: // maestro-d (jsdialog.go); the executor calls these directly
+		result = d.JavascriptDialog(s)
+	case *flow.AnswerJavascriptDialogStep:
+		result = d.AnswerJavascriptDialog(s)
 	case *flow.AcceptAlertStep:
 		result = d.acceptAlert(s)
 	case *flow.DismissAlertStep:
@@ -701,7 +738,114 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 
 // Screenshot captures the current page as PNG.
 func (d *Driver) Screenshot() ([]byte, error) {
-	return d.page.Screenshot(true, nil)
+	page, held := d.readPage()
+	data, err := pageScreenshot(page)
+	return data, heldDialogError("screenshot", held, err)
+}
+
+// pageScreenshot captures the whole page as a PNG and leaves the page's device
+// metrics as it found them.
+//
+// Rod's full-page capture (page.Screenshot(true, …)) lays the page out at its
+// content size and then sets back the metrics this driver last sent, or
+// clears them. Chromium keeps one set of device metrics per page, which the
+// last CDP client to set them wins. So a test harness that resized or rescaled
+// the page on its own CDP session (a phone width, a pixel ratio of 2) found it
+// back at the attach size after every screenshot. Its own session could not
+// put it back either: Chromium skips a session's override when it equals
+// the one that session sent last.
+//
+// See withContentLayout for how the page is laid out for the capture.
+func pageScreenshot(page *rod.Page) ([]byte, error) {
+	var data []byte
+	err := withContentLayout(page, func() error {
+		shot, err := proto.PageCaptureScreenshot{}.Call(page)
+		if err != nil {
+			return err
+		}
+		data = shot.Data
+		return nil
+	})
+	return data, err
+}
+
+// contentFits reports whether the page's content fits its layout viewport,
+// so a capture of the viewport is a capture of the whole page.
+func contentFits(metrics *proto.PageGetLayoutMetricsResult) bool {
+	content, viewport := metrics.CSSContentSize, metrics.CSSLayoutViewport
+	if content == nil || viewport == nil {
+		return false
+	}
+	return math.Ceil(content.Width) <= float64(viewport.ClientWidth) &&
+		math.Ceil(content.Height) <= float64(viewport.ClientHeight)
+}
+
+// contentLayout is the device metrics that lay the page out at its content
+// size (width, height), keeping the rest of the metrics this driver last
+// sent (saved).
+func contentLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int) proto.EmulationSetDeviceMetricsOverride {
+	whole := saved
+	whole.Width, whole.Height = width, height
+	return whole
+}
+
+// restoredLayout is the device metrics that put the page back as it was
+// (width x height CSS pixels at pixel ratio ratio, as the page itself reported
+// them before the capture), keeping the rest of the metrics this driver last
+// sent (saved). The page's own figures are used, not saved's, because another
+// CDP client may have set them since.
+func restoredLayout(saved proto.EmulationSetDeviceMetricsOverride, width, height int, ratio float64) proto.EmulationSetDeviceMetricsOverride {
+	restored := saved
+	restored.Width, restored.Height = width, height
+	restored.DeviceScaleFactor = ratio
+	return restored
+}
+
+// withContentLayout runs fn with the page laid out as a whole-page screenshot
+// shows it: at its content size, unscrolled, with fixed elements where the
+// capture shows them.
+//
+// When the content fits the layout viewport (a fixed-height app screen, the
+// usual case), the page already is that layout, and fn runs with the device
+// metrics untouched. Otherwise the metrics are set to the content size for
+// fn, and then set back to the size and pixel ratio the page had before. Only
+// the mobile flag and screen size come from this driver's last metrics,
+// since a page cannot report them. A driver that never set metrics clears
+// them afterwards, as Rod does.
+func withContentLayout(page *rod.Page, fn func() error) error {
+	metrics, err := proto.PageGetLayoutMetrics{}.Call(page)
+	if err != nil {
+		return err
+	}
+	if metrics.CSSContentSize == nil {
+		return errors.New("failed to get css content size")
+	}
+	if contentFits(metrics) {
+		return fn()
+	}
+	before, err := page.Eval(`() => [innerWidth, innerHeight, devicePixelRatio]`)
+	if err != nil {
+		return err
+	}
+	was := before.Value.Arr()
+	if len(was) != 3 {
+		return fmt.Errorf("page size: got %d values", len(was))
+	}
+	saved := proto.EmulationSetDeviceMetricsOverride{}
+	hasSaved := page.LoadState(&saved)
+	whole := contentLayout(saved, int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height))
+	if err := page.SetViewport(&whole); err != nil {
+		return err
+	}
+	defer func() {
+		if !hasSaved {
+			_ = proto.EmulationClearDeviceMetricsOverride{}.Call(page)
+			return
+		}
+		restored := restoredLayout(saved, was[0].Int(), was[1].Int(), was[2].Num())
+		_ = page.SetViewport(&restored)
+	}()
+	return fn()
 }
 
 // LocateElement finds sel's element with its bounds where a screenshot shows
@@ -723,7 +867,7 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 }
 
 // ScreenshotSize is the size, in CSS pixels, of the page a screenshot covers:
-// its content size, the size Rod's full-page capture lays it out at.
+// its content size, the size withContentLayout lays it out at.
 func (d *Driver) ScreenshotSize() (int, int, error) {
 	metrics, err := proto.PageGetLayoutMetrics{}.Call(d.page)
 	if err != nil {
@@ -735,31 +879,21 @@ func (d *Driver) ScreenshotSize() (int, int, error) {
 	return int(metrics.CSSContentSize.Width), int(metrics.CSSContentSize.Height), nil
 }
 
-// screenshotBounds measures elem in the layout a screenshot is taken in: the
-// viewport set to the page's content size, as Rod's full-page capture sets it,
-// so the page is not scrolled and fixed elements sit where the capture shows
-// them. An element in an iframe is placed in the top frame. The viewport is
-// restored afterwards, as the capture restores it.
+// screenshotBounds measures elem in the layout a screenshot is taken in
+// (withContentLayout), so the page is not scrolled and fixed elements sit where
+// the capture shows them. An element in an iframe is placed in the top frame.
 func (d *Driver) screenshotBounds(elem *rod.Element) (core.Bounds, error) {
-	width, height, err := d.ScreenshotSize()
-	if err != nil {
-		return core.Bounds{}, err
-	}
-	saved := proto.EmulationSetDeviceMetricsOverride{}
-	hasSaved := d.page.LoadState(&saved)
-	whole := saved
-	whole.Width, whole.Height = width, height
-	if err := d.page.SetViewport(&whole); err != nil {
-		return core.Bounds{}, err
-	}
-	defer func() {
-		if !hasSaved {
-			_ = proto.EmulationClearDeviceMetricsOverride{}.Call(d.page)
-			return
-		}
-		_ = d.page.SetViewport(&saved)
-	}()
+	var bounds core.Bounds
+	err := withContentLayout(d.page, func() error {
+		var err error
+		bounds, err = elementBounds(elem)
+		return err
+	})
+	return bounds, err
+}
 
+// elementBounds is elem's box, in CSS pixels from the top frame's top-left.
+func elementBounds(elem *rod.Element) (core.Bounds, error) {
 	res, err := elem.Eval(`() => {
 		var r = this.getBoundingClientRect();
 		var c = window.__maestro.topFrameClickPoint(this);
@@ -780,9 +914,10 @@ func (d *Driver) screenshotBounds(elem *rod.Element) (core.Bounds, error) {
 
 // Hierarchy returns the full accessibility tree as JSON.
 func (d *Driver) Hierarchy() ([]byte, error) {
-	result, err := proto.AccessibilityGetFullAXTree{}.Call(d.page)
+	page, held := d.readPage()
+	result, err := proto.AccessibilityGetFullAXTree{}.Call(page)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get AX tree: %w", err)
+		return nil, fmt.Errorf("failed to get AX tree: %w", heldDialogError("hierarchy", held, err))
 	}
 	return json.Marshal(result.Nodes)
 }
