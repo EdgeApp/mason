@@ -681,14 +681,16 @@ func TestWaitForAnimationToEnd(t *testing.T) {
 	defer server.Close()
 	driver := createTestAppiumDriver(server)
 
-	step := &flow.WaitForAnimationToEndStep{}
+	// The mock's screenshots never decode, so they never match: the wait
+	// runs out and still passes.
+	step := &flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{TimeoutMs: 200}}
 	result := driver.waitForAnimationToEnd(step)
 
 	if !result.Success {
 		t.Fatalf("expected success, got error: %v", result.Error)
 	}
-	if !strings.Contains(result.Message, "WARNING") {
-		t.Fatalf("expected warning message, got %q", result.Message)
+	if !strings.Contains(result.Message, "did not settle within 200ms") {
+		t.Fatalf("expected the timeout message, got %q", result.Message)
 	}
 }
 
@@ -1166,7 +1168,7 @@ func TestExecuteWaitForAnimationToEnd(t *testing.T) {
 	defer server.Close()
 	driver := createTestAppiumDriver(server)
 
-	step := &flow.WaitForAnimationToEndStep{}
+	step := &flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{TimeoutMs: 100}}
 	result := driver.Execute(step)
 
 	if !result.Success {
@@ -1263,5 +1265,40 @@ func TestTakeScreenshotReturnsDecodedData(t *testing.T) {
 	}
 	if string(data) != string(fakeImage) {
 		t.Fatalf("expected decoded image data, got %q", string(data))
+	}
+}
+
+func TestSetOrientationSendsWebDriverNames(t *testing.T) {
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/orientation") && r.Method == "POST" {
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sent = append(sent, body["orientation"].(string))
+		}
+		writeJSON(w, map[string]interface{}{"value": nil})
+	}))
+	defer server.Close()
+	driver := createTestAppiumDriver(server)
+
+	for _, name := range []string{"PORTRAIT", "LANDSCAPE", "LANDSCAPE_LEFT", "landscapeLeft"} {
+		if result := driver.setOrientation(&flow.SetOrientationStep{Orientation: name}); !result.Success {
+			t.Fatalf("%s: expected success, got %v - %s", name, result.Error, result.Message)
+		}
+	}
+	want := []string{"PORTRAIT", "LANDSCAPE", "LANDSCAPE", "LANDSCAPE"}
+	if strings.Join(sent, ",") != strings.Join(want, ",") {
+		t.Fatalf("sent %v, want %v", sent, want)
+	}
+
+	for _, name := range []string{"LANDSCAPE_RIGHT", "UPSIDE_DOWN", "SIDEWAYS"} {
+		result := driver.setOrientation(&flow.SetOrientationStep{Orientation: name})
+		if result.Success {
+			t.Fatalf("%s: expected a refusal", name)
+		}
+	}
+	if len(sent) != len(want) {
+		t.Fatalf("a refused orientation reached the server: %v", sent)
 	}
 }
