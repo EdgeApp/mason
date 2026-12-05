@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
+	"github.com/devicelab-dev/maestro-runner/pkg/executor"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
 
@@ -295,6 +297,141 @@ func TestServer_SessionEndTurnsAirplaneModeOff(t *testing.T) {
 		}
 		if n := countCalls(ss, resetCall); n != 1 {
 			t.Fatalf("resets = %d", n)
+		}
+	})
+}
+
+// densityDriver is an Android driver that can change its display density
+// (core.DisplayDensityController, as the adb drivers are) and records the
+// airplane-mode values and the density calls it was sent.
+type densityDriver struct {
+	*airplaneDriver
+	calls []string // "set <dpi>" or "reset", under airplaneDriver's mu
+}
+
+func (d *densityDriver) SetDisplayDensity(dpi int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "set "+strconv.Itoa(dpi))
+	return nil
+}
+
+func (d *densityDriver) ResetDisplayDensity() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "reset")
+	return nil
+}
+
+func (d *densityDriver) densityCalls() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.calls...)
+}
+
+// A session that set the display density resets it once as it ends, from
+// the same teardown as the traffic shape: at detach, at a lease's release,
+// and at the release after a test flow that set it.
+func TestServer_SessionEndResetsTheDensity(t *testing.T) {
+	ctx := context.Background()
+	record := func(s *fixture) *densityDriver {
+		d := &densityDriver{airplaneDriver: &airplaneDriver{Driver: mock.New(mock.Config{Platform: "android", DeviceID: "mock-1"})}}
+		base := s.deps.NewDriver
+		s.deps.NewDriver = func(ctx context.Context, id string, cfg daemon.AttachConfig) (core.Driver, daemon.DriverInfo, func(), error) {
+			_, info, cleanup, err := base(ctx, id, cfg)
+			return d, info, cleanup, err
+		}
+		return d
+	}
+	setDensity := func(t *testing.T, c *daemon.Client) {
+		t.Helper()
+		if _, err := c.Command(ctx, "mock-1", "setDisplayDensity", 420, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(t *testing.T, d *densityDriver, calls ...string) {
+		t.Helper()
+		if got := d.densityCalls(); strings.Join(got, ",") != strings.Join(calls, ",") {
+			t.Fatalf("density calls %v, want %v", got, calls)
+		}
+	}
+	t.Run("detach", func(t *testing.T) {
+		env := newTestEnv(t, 0)
+		d := record(env.s)
+		env.attach("mock-1")
+		setDensity(t, env.c)
+		if err := env.c.Detach(ctx, "mock-1"); err != nil {
+			t.Fatal(err)
+		}
+		want(t, d, "set 420", "reset")
+	})
+	t.Run("a session that never set it sends nothing", func(t *testing.T) {
+		env := newTestEnv(t, 0)
+		d := record(env.s)
+		env.attach("mock-1")
+		if err := env.c.Detach(ctx, "mock-1"); err != nil {
+			t.Fatal(err)
+		}
+		want(t, d)
+	})
+	t.Run("lease release", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{})
+		d := record(env.s)
+		res := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "mock"}})
+		setDensity(t, env.remote)
+		if _, err := env.remote.ReleaseLease(ctx, res.Lease.ID); err != nil {
+			t.Fatal(err)
+		}
+		want(t, d, "set 420", "reset")
+	})
+	t.Run("test flow, then lease release", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{})
+		d := record(env.s)
+		res := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "mock"}})
+		out, err := env.remote.Flow(ctx, "mock-1", daemon.FlowRequest{YAML: "appId: com.example\n---\n- setDisplayDensity: 420\n", Test: &executor.TestFlowOptions{}}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out == nil || !out.OK {
+			t.Fatalf("test flow: %+v", out)
+		}
+		if _, err := env.remote.ReleaseLease(ctx, res.Lease.ID); err != nil {
+			t.Fatal(err)
+		}
+		want(t, d, "set 420", "reset")
+	})
+	// One release undoes all three a session changed, airplane mode, the
+	// traffic shape and the density, before the release answers, well
+	// within the bound each undo has (executor cleanupBound, 4 s).
+	t.Run("one release undoes airplane mode, the shape and the density", func(t *testing.T) {
+		env := newHubEnv(t, daemon.Config{})
+		ss := newShaperServer(t)
+		writeShapingConfig(t, filepath.Join(daemon.Home(), "config.json"), ss.URL)
+		d := record(env.s)
+		res := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", Attach: &daemon.AttachConfig{Platform: "mock"}})
+		if _, err := env.remote.Command(ctx, "mock-1", "setAirplaneMode", "enabled", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.remote.Command(ctx, "mock-1", "setTrafficShape", map[string]any{"lossPct": 100}, true); err != nil {
+			t.Fatal(err)
+		}
+		setDensity(t, env.remote)
+		started := time.Now()
+		if _, err := env.remote.ReleaseLease(ctx, res.Lease.ID); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took > 3*4*time.Second {
+			t.Fatalf("the release took %s", took)
+		}
+		if got := d.got(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("airplane values: %v", got)
+		}
+		if n := countCalls(ss, resetCall); n != 1 {
+			t.Fatalf("resets = %d", n)
+		}
+		want(t, d, "set 420", "reset")
+		if n := atomic.LoadInt32(&env.cleanups); n != 1 {
+			t.Fatalf("driver cleanups = %d", n)
 		}
 	})
 }
