@@ -265,7 +265,7 @@ describe('Mason hosts on DigitalOcean', function () {
     assert.equal(node.role, 'host')
     // Named by its provider where a run or the dashboard shows it.
     assert.equal(
-      c.master.master!.cloudHosts.providerOf(ready.fingerprint),
+      c.master.master!.cloudHosts.providerKindOf(ready.fingerprint),
       'digitalocean',
     )
     assert.equal(

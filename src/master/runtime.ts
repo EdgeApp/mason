@@ -2068,7 +2068,7 @@ export class Master {
     const provider = node.host.startsWith('nomac:')
       ? 'nomac'
       : (this.pools.providerKindOf(fingerprint) ??
-        this.cloudHosts.providerOf(fingerprint))
+        this.cloudHosts.providerKindOf(fingerprint))
     return providerLabel(node.name, provider)
   }
 
@@ -2078,7 +2078,7 @@ export class Master {
     if (node == null) return undefined
     if (node.host === IN_PROCESS) return 'master'
     if (this.pools.owns(fingerprint)) return 'pool'
-    if (this.cloudHosts.providerOf(fingerprint) != null) return 'cloud'
+    if (this.cloudHosts.providerKindOf(fingerprint) != null) return 'cloud'
     return undefined
   }
 
