@@ -17,6 +17,7 @@ import type {
   NodeDevicesView,
   TestDevicesConfig,
 } from '../shared/api/testDevices.js'
+import { controlRequest } from '../node/control.js'
 import { asNodeDevicesView } from '../shared/api/testDevices.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import {
@@ -1553,11 +1554,14 @@ describe('Node device configuration on the master', function () {
           devices: [{ id: 'mock-1' }],
           engine: { adbPath: '/opt/adb' },
         })
-        const removed = await co.api(
+        // The Nodes page cannot remove the master's own worker; the control
+        // socket can.
+        const refused = await co.api(
           'DELETE',
           `/api/v2/nodes/${encodeURIComponent(fp)}`,
         )
-        assert.equal(removed.status, 200, removed.text)
+        assert.equal(refused.status, 409, refused.text)
+        await controlRequest(co.master.dir, 'nodes.remove', { fingerprint: fp })
         const got = await co.api(
           'GET',
           `/api/v2/nodes/${encodeURIComponent(fp)}/devices`,
