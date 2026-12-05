@@ -227,6 +227,7 @@ export class MaestroD {
    * background when it is not running (pass `spawn: false` to refuse).
    */
   static async connect(opts: ConnectOptions = {}): Promise<MaestroD> {
+    if (opts.hub === false && opts.hubSocket) throw new TypeError('hub: false and hubSocket cannot be combined')
     if (opts.hubSocket) {
       const info = readHubInfo()
       if (!info || !pidAlive(info.pid)) throw MaestroError.of('DAEMON_UNAVAILABLE', 'the local hub is not running')
@@ -254,9 +255,14 @@ export class MaestroD {
   /** `connect()` and `attach()` in one call. */
   static async attach(opts: ConnectOptions & DeviceAttachOptions): Promise<MaestroDevice> {
     const { name, hub, hubSocket, url, ca, signal, spawn, idleTimeout, http, token, startTimeout, extraArgs, bin, log, ...attach } = opts
-    const d = await MaestroD.connect({ name, hub, hubSocket, url, ca, signal, spawn, idleTimeout, http, token, startTimeout, extraArgs, bin, log })
-    // With an explicit hub, url can name the page for a web driver.
-    if ((hub !== undefined || hubSocket) && url !== undefined) return d.attach({ ...attach, url, signal })
+    // With a hub option (a hub, the hub socket, or hub: false for this
+    // machine's daemon), url is handed to the device attach, which the
+    // daemon keeps as the session's url without navigating to it (a web
+    // start page is appId), and is never a daemon to dial; without one it
+    // is the daemon's address.
+    const pageURL = typeof hub === 'string' || hub === true || hub === false || hubSocket === true
+    const d = await MaestroD.connect({ name, hub, hubSocket, url: pageURL ? undefined : url, ca, signal, spawn, idleTimeout, http, token, startTimeout, extraArgs, bin, log })
+    if (pageURL && url !== undefined) return d.attach({ ...attach, url, signal })
     return d.attach({ ...attach, signal })
   }
 

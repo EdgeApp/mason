@@ -68,9 +68,13 @@ export interface ConnectOptions extends SpawnOptions {
    * Connect to a hub, or any daemon's TCP listener, at `host[:port]`
    * (default port 7433) or `https://host[:port]`; `true` means localhost.
    * Nothing is spawned, and calls send no host directories (`cwd`): the
-   * hub is another machine. Default `$MAESTRO_D_HUB`.
+   * hub is another machine. Default `$MAESTRO_D_HUB`. `false` ignores
+   * `$MAESTRO_D_HUB` and, with no `url`, opens this machine's named daemon:
+   * a program that also drives a hub sets it for the daemon it starts for
+   * itself. `connect` still dials a `url` given beside it; `attach` hands
+   * that `url` to the device attach and never dials it.
    */
-  hub?: string | true
+  hub?: string | true | false
   /** Connect through this home’s local hub socket. Never starts a process. */
   hubSocket?: boolean
   /**
@@ -237,6 +241,8 @@ export class Mason {
    * background when it is not running (pass `spawn: false` to refuse).
    */
   static async connect(opts: ConnectOptions = {}): Promise<Mason> {
+    if (opts.hub === false && opts.hubSocket)
+      throw new TypeError('hub: false and hubSocket cannot be combined')
     if (opts.hubSocket) {
       const info = readHubInfo()
       if (!info || !pidAlive(info.pid))
@@ -262,7 +268,10 @@ export class Mason {
     }
     const name = resolveName(opts.daemon ?? opts.name)
     const hub =
-      opts.hub ?? (opts.url ? undefined : process.env[ENV_HUB] || undefined)
+      opts.hub === false
+        ? undefined
+        : (opts.hub ??
+          (opts.url ? undefined : process.env[ENV_HUB] || undefined))
     if (hub !== undefined || opts.url) {
       const url = hub !== undefined ? hubURL(hub) : (opts.url as string)
       const token = opts.token ?? (process.env[ENV_TOKEN] || undefined)
@@ -318,12 +327,22 @@ export class Mason {
       log,
       ...attach
     } = opts
+    // With a hub option (a hub, the hub socket, or hub: false for this
+    // machine's daemon), url is handed to the device attach, which the
+    // daemon keeps as the session's url without navigating to it (a web
+    // start page is appId), and is never a daemon to dial; without one it
+    // is the daemon's address.
+    const pageURL =
+      typeof hub === 'string' ||
+      hub === true ||
+      hub === false ||
+      hubSocket === true
     const d = await Mason.connect({
       daemon,
       name,
       hub,
       hubSocket,
-      url,
+      url: pageURL ? undefined : url,
       ca,
       signal,
       spawn,
@@ -335,8 +354,7 @@ export class Mason {
       bin,
       log,
     })
-    // With an explicit hub, url can name the page for a web driver.
-    if ((hub !== undefined || hubSocket) && url !== undefined)
+    if (pageURL && url !== undefined)
       return d.attach({ ...attach, url, signal })
     return d.attach({ ...attach, signal })
   }
