@@ -599,3 +599,50 @@ func TestStepRecord_DenialAndSecrets(t *testing.T) {
 		t.Fatalf("scrubbed %q", got)
 	}
 }
+
+// echoDriver answers every inputText with a failure that repeats the text,
+// in its message and its error, as a driver's "Entered text: …" does.
+type echoDriver struct{ *mock.Driver }
+
+func (d *echoDriver) Execute(step flow.Step) *core.CommandResult {
+	if in, ok := step.(*flow.InputTextStep); ok {
+		return &core.CommandResult{
+			Message: "Entered text: " + in.Text,
+			Error:   fmt.Errorf("could not type %q into the field", in.Text),
+		}
+	}
+	return d.Driver.Execute(step)
+}
+
+// A record keeps the typed text in its args, as Mason's device-command
+// records always have, while its error and the step's answer carry the
+// engine's "<redacted, N chars>" placeholder instead.
+func TestStepRecord_KeepsTypedTextInArgsOnly(t *testing.T) {
+	const typed = "hunter2pin"
+	d := &echoDriver{Driver: mock.New(mock.Config{Platform: "android"})}
+	s, err := NewSession(context.Background(), d, RunnerConfig{OutputDir: t.TempDir(), Artifacts: ArtifactNever}, SessionConfig{})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	t.Cleanup(s.Close)
+	sink := &recSink{}
+	outs := s.ExecuteAll(sink.ctx(context.Background()), []flow.Step{mustStep(t, "inputText: "+typed)}, true)
+	recs := sink.all()
+	if len(outs) != 1 || len(recs) != 1 {
+		t.Fatalf("%d outcomes, %d records %v; want 1 and 1", len(outs), len(recs), sink.labels())
+	}
+	if got := argsJSON(t, recs[0].Args); got != `{"text":"hunter2pin"}` {
+		t.Errorf("record args %s, want the typed text", got)
+	}
+	if recs[0].Success || !strings.Contains(recs[0].Error, "<redacted, 10 chars>") || strings.Contains(recs[0].Error, typed) {
+		t.Errorf("record error %q, want the placeholder and no typed text", recs[0].Error)
+	}
+	answer, err := json.Marshal(outs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(answer), typed) {
+		t.Errorf("the step answer carries the typed text: %s", answer)
+	}
+	t.Logf("record args %s, error %q; answer %s", argsJSON(t, recs[0].Args), recs[0].Error, answer)
+}
