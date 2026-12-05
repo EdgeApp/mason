@@ -41,6 +41,7 @@ import {
 import {
   addToSearchList,
   createStageKeychain,
+  forgetSharedKeychains,
   parseKeychains,
   removeFromSearchList,
   removeStageKeychain,
@@ -434,6 +435,9 @@ describe('Apple signing on a worker', function () {
   })
 
   it('U14.5 search-list edits re-read the list and touch only the stage’s own entry; a failed import leaves nothing', async () => {
+    // Another suite's stage in this process may have filled the account's
+    // keychain already.
+    forgetSharedKeychains()
     const fake = fakeSecurity(() => 'ABC')
     await addToSearchList('/k/stage.keychain-db', fake.run)
     await addToSearchList('/k/stage.keychain-db', fake.run)
