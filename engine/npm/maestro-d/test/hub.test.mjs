@@ -162,6 +162,14 @@ describe('connect({hub})', () => {
     md.close()
   })
 
+  test('hub: false with hubSocket is refused', async () => {
+    await assert.rejects(
+      MaestroD.connect({ hub: false, hubSocket: true }),
+      new TypeError('hub: false and hubSocket cannot be combined'),
+    )
+    assert.equal(requests.length, 0)
+  })
+
   test('attach with hub: false hands url to the local attach and never dials it', async () => {
     const real = MaestroD.connect
     const calls = []

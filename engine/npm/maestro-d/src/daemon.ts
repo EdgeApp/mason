@@ -227,6 +227,7 @@ export class MaestroD {
    * background when it is not running (pass `spawn: false` to refuse).
    */
   static async connect(opts: ConnectOptions = {}): Promise<MaestroD> {
+    if (opts.hub === false && opts.hubSocket) throw new TypeError('hub: false and hubSocket cannot be combined')
     if (opts.hubSocket) {
       const info = readHubInfo()
       if (!info || !pidAlive(info.pid)) throw MaestroError.of('DAEMON_UNAVAILABLE', 'the local hub is not running')
