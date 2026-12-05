@@ -824,23 +824,7 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   // unchanged, and each run keeps the keyed digest of what it backed up.
   // SQLite cannot widen a CHECK, so the table is rebuilt with its rows and
   // ids; they keep a null digest, so the first backup after it pushes.
-  (db): void => {
-    const columns = db.prepare('PRAGMA table_info(backup_runs)').all()
-    // Replaying an older schema number finds the table already rebuilt.
-    if (columns.some((column) => column.name === 'content_digest')) return
-    db.exec(`
-    CREATE TABLE backup_runs_37 (
-      id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
-      status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed','unchanged')),
-      kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
-      commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1,
-      auth TEXT, content_digest TEXT
-    ) STRICT;
-    INSERT INTO backup_runs_37(id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth)
-      SELECT id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth FROM backup_runs;
-    DROP TABLE backup_runs;
-    ALTER TABLE backup_runs_37 RENAME TO backup_runs;`)
-  },
+  (db): void => addBackupDigest(db),
   // 38: a key may carry a permission list, and the offline grace moves
   // from the host setting to the cluster's.
   (db): void => migrateClusterSetting(db),
@@ -958,9 +942,36 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       )
   },
   // 47: a database 2.0.0-dev.1 made is at 45 without 1.2.2's 36, so its
-  // nodes still refuse 0 slots; any other database's already allow it.
-  (db): void => allowNoSlots(db),
+  // nodes still refuse 0 slots; any other database's already allow it. One
+  // that 1.2.2 took to 36 before 2.0.0-dev.1 ran took that 36 for its own
+  // backup digest, which it never ran: 37 runs again for it.
+  (db): void => {
+    allowNoSlots(db)
+    addBackupDigest(db)
+  },
 ]
+
+/**
+ * Migrations 37 and 47: `backup_runs` rebuilt so a run may be `unchanged`
+ * and keep its content digest. Replaying either finds it rebuilt.
+ */
+function addBackupDigest(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(backup_runs)').all()
+  // Replaying an older schema number finds the table already rebuilt.
+  if (columns.some((column) => column.name === 'content_digest')) return
+  db.exec(`
+  CREATE TABLE backup_runs_copy (
+    id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed','unchanged')),
+    kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+    commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1,
+    auth TEXT, content_digest TEXT
+  ) STRICT;
+  INSERT INTO backup_runs_copy(id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth)
+    SELECT id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth FROM backup_runs;
+  DROP TABLE backup_runs;
+  ALTER TABLE backup_runs_copy RENAME TO backup_runs;`)
+}
 
 /**
  * Migrations 36 and 47: `nodes` copied so slots may be 0, with the mesh

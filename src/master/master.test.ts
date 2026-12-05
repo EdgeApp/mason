@@ -196,11 +196,11 @@ describe('Master database, setup and import', function () {
     newer.close()
   })
 
-  it('migration 38 adds test_storage, with its index and state checks, to a schema 37 database', () => {
+  it('migration 39 adds test_storage, with its index and state checks, to a schema 38 database', () => {
     const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
     migrateMaster(db)
     db.exec(`DROP TABLE test_storage;
-      UPDATE meta SET value='37' WHERE key='master_schema';`)
+      UPDATE meta SET value='38' WHERE key='master_schema';`)
     migrateMaster(db)
     assert.equal(
       (
@@ -1783,7 +1783,7 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('schema 47 lets a 2.0.0-dev.1 database at 45 have workers with no slots, keeping each node and its mesh name', () => {
+  it('schema 47 lets a 2.0.0-dev.1 database at 45 have workers with no slots and unchanged backups, keeping each node, its mesh name and every backup run', () => {
     const db = new DatabaseSync(path.join(root, 'dev-1-no-slots.sqlite'))
     migrateMaster(db)
     // A 2.0.0-dev.1 database: its 45 never ran 1.2.2's 36, so its nodes
@@ -1812,6 +1812,14 @@ describe('Master database, setup and import', function () {
     INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots,mesh_name,mesh_port) VALUES
       ('a','pa','ca','worker','h',1,'a','mac','["setup"]','2.0.0-dev.1',5,6,0,2,'["/w"]','a.mesh',9311),
       ('b','pb','cb','worker','h',2,'b','','[]','',7,NULL,0,1,'[]',NULL,NULL);
+    DROP TABLE backup_runs;
+    CREATE TABLE backup_runs (
+      id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+      status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')),
+      kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+      commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1, auth TEXT
+    ) STRICT;
+    INSERT INTO backup_runs VALUES(3,1,2,'succeeded','commit','abc',NULL,1,'github');
     UPDATE meta SET value='45' WHERE key='master_schema';`)
     assert.throws(() =>
       db.exec("UPDATE nodes SET slots=0 WHERE fingerprint='a'"),
@@ -1847,6 +1855,18 @@ describe('Master database, setup and import', function () {
     assert.throws(() =>
       db.exec("UPDATE nodes SET slots=65 WHERE fingerprint='a'"),
     )
+    // One that 1.2.2 took to 36 before 2.0.0-dev.1 ran never had 37's
+    // backup digest: 47 rebuilds backup_runs too, keeping its rows.
+    assert.deepEqual(
+      db
+        .prepare('SELECT id,status,commit_sha,content_digest FROM backup_runs')
+        .all()
+        .map((row) => ({ ...row })),
+      [{ id: 3, status: 'succeeded', commit_sha: 'abc', content_digest: null }],
+    )
+    db.prepare(
+      "INSERT INTO backup_runs(started_at,status) VALUES(7,'unchanged')",
+    ).run()
     // Replayed, 36 and 47 find nodes that allow 0 and leave them.
     const sql = (): string =>
       (
@@ -1868,6 +1888,102 @@ describe('Master database, setup and import', function () {
       ).slots,
       0,
     )
+    db.close()
+  })
+
+  it('brings a 1.2.2 database at 36 up to the current schema: the backup digest, every 2.0 table and the mesh columns, keeping its nodes and backup runs', () => {
+    const db = new DatabaseSync(path.join(root, 'release-1-2-2.sqlite'))
+    migrateMaster(db)
+    // Back to what 1.2.2 left at 36: nodes that allow 0 slots and no mesh
+    // columns, 35's backup_runs with a run, and none of 2.0's tables.
+    db.exec(`
+    DROP TABLE test_restores; DROP TABLE test_snapshots;
+    DROP TABLE test_machine_output; DROP TABLE test_machines;
+    DROP TABLE ssh_certificates; DROP TABLE address_assignments;
+    DROP TABLE test_storage; DROP TABLE mesh_ca; DROP TABLE mesh_certificates;
+    DROP TABLE device_farm_sessions; DROP TABLE node_devices;
+    DROP TABLE node_engines;
+    ALTER TABLE nodes DROP COLUMN mesh_name;
+    ALTER TABLE nodes DROP COLUMN mesh_port;
+    ALTER TABLE api_keys DROP COLUMN permissions;
+    INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,slots) VALUES
+      ('a','pa','ca','worker','h',1,'a',5,0);
+    DROP TABLE backup_runs;
+    CREATE TABLE backup_runs (
+      id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+      status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')),
+      kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+      commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1, auth TEXT
+    ) STRICT;
+    INSERT INTO backup_runs VALUES(3,1,2,'succeeded','commit','abc',NULL,1,'github');
+    UPDATE meta SET value='36' WHERE key='master_schema';`)
+    const nodesSql = (): string =>
+      (
+        db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='nodes'",
+          )
+          .get() as Json
+      ).sql as string
+    assert(nodesSql().includes('BETWEEN 0 AND 64'))
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('test_storage','test_machines','test_machine_output','ssh_certificates','address_assignments','mesh_ca','mesh_certificates','test_snapshots','test_restores','device_farm_sessions','node_devices','node_engines') ORDER BY name",
+          )
+          .all() as Json[]
+      ).map((row) => row.name),
+      [
+        'address_assignments',
+        'device_farm_sessions',
+        'mesh_ca',
+        'mesh_certificates',
+        'node_devices',
+        'node_engines',
+        'ssh_certificates',
+        'test_machine_output',
+        'test_machines',
+        'test_restores',
+        'test_snapshots',
+        'test_storage',
+      ],
+    )
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT fingerprint,slots,mesh_name,mesh_port FROM nodes ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [{ fingerprint: 'a', slots: 0, mesh_name: null, mesh_port: null }],
+    )
+    assert.deepEqual(
+      db
+        .prepare('SELECT id,status,commit_sha,content_digest FROM backup_runs')
+        .all()
+        .map((row) => ({ ...row })),
+      [{ id: 3, status: 'succeeded', commit_sha: 'abc', content_digest: null }],
+    )
+    db.prepare(
+      "INSERT INTO backup_runs(started_at,status) VALUES(7,'unchanged')",
+    ).run()
+    assert(
+      (db.prepare('PRAGMA table_info(api_keys)').all() as Json[]).some(
+        (column) => column.name === 'permissions',
+      ),
+    )
+    // 36 did not run again: 1.2.2 had already copied the nodes.
+    assert(nodesSql().includes('BETWEEN 0 AND 64'))
     db.close()
   })
 
@@ -3891,7 +4007,7 @@ export async function wait(ctx: Stage) {
     }
   })
 
-  it('U13.21 migration 36 from a schema-35 database keeps its backup runs', () => {
+  it('U13.21 migration 37 from a schema-35 database keeps its backup runs', () => {
     const db = new DatabaseSync(path.join(dir, 'schema-35.sqlite'))
     migrateMaster(db)
     db.exec(`

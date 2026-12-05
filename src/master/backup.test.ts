@@ -1330,7 +1330,7 @@ describe('Backups one at a time, carrying changes, and falling back to the GitHu
     assert.equal(commits(t.bare), 1)
   })
 
-  it('U13.17 migration 36 keeps every backup run and its id, with no digest', () => {
+  it('U13.17 migration 37 keeps every backup run and its id, with no digest', () => {
     const dir = root('backup-migration-')
     const db = new DatabaseSync(path.join(dir, 'master.sqlite'))
     migrateMaster(db)
