@@ -270,7 +270,7 @@ describe('connect({hub})', () => {
     assert.equal(requests.length, 0)
   })
 
-  test('attach with hub: false opens url on the local daemon and never dials it', async () => {
+  test('attach with hub: false hands url to the local attach and never dials it', async () => {
     const real = Mason.connect
     const calls = []
     Mason.connect = async (opts) => {
@@ -289,7 +289,7 @@ describe('connect({hub})', () => {
       assert.equal(calls[0].url, undefined)
       assert.equal(local.url, page)
       assert.equal(local.platform, 'web')
-      // A named hub: url is the page too, and connect dials the hub.
+      // A named hub: url goes to the attach too, and connect dials the hub.
       const viaHub = await Mason.attach({
         hub: addr,
         platform: 'web',

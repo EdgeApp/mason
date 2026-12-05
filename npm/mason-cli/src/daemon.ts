@@ -68,9 +68,10 @@ export interface ConnectOptions extends SpawnOptions {
    * Connect to a hub, or any daemon's TCP listener, at `host[:port]`
    * (default port 7433) or `https://host[:port]`; `true` means localhost.
    * Nothing is spawned, and calls send no host directories (`cwd`): the
-   * hub is another machine. Default `$MAESTRO_D_HUB`. `false` means this
-   * machine's own daemon, whatever `$MAESTRO_D_HUB` says: a program that
-   * also drives a hub sets it for the daemon it starts for itself.
+   * hub is another machine. Default `$MAESTRO_D_HUB`. `false` ignores
+   * `$MAESTRO_D_HUB` and, with no `url`, opens this machine's named daemon:
+   * a program that also drives a hub sets it for the daemon it starts for
+   * itself. A `url` given beside it is still dialled.
    */
   hub?: string | true | false
   /** Connect through this home’s local hub socket. Never starts a process. */
@@ -326,8 +327,10 @@ export class Mason {
       ...attach
     } = opts
     // With a hub option (a hub, the hub socket, or hub: false for this
-    // machine's daemon), url names the page for a web driver and is never a
-    // daemon to dial; without one it is the daemon's address.
+    // machine's daemon), url is handed to the device attach, which the
+    // daemon keeps as the session's url without navigating to it (a web
+    // start page is appId), and is never a daemon to dial; without one it
+    // is the daemon's address.
     const pageURL =
       typeof hub === 'string' ||
       hub === true ||

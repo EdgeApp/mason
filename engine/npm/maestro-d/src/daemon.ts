@@ -255,8 +255,10 @@ export class MaestroD {
   static async attach(opts: ConnectOptions & DeviceAttachOptions): Promise<MaestroDevice> {
     const { name, hub, hubSocket, url, ca, signal, spawn, idleTimeout, http, token, startTimeout, extraArgs, bin, log, ...attach } = opts
     // With a hub option (a hub, the hub socket, or hub: false for this
-    // machine's daemon), url names the page for a web driver and is never a
-    // daemon to dial; without one it is the daemon's address.
+    // machine's daemon), url is handed to the device attach, which the
+    // daemon keeps as the session's url without navigating to it (a web
+    // start page is appId), and is never a daemon to dial; without one it
+    // is the daemon's address.
     const pageURL = typeof hub === 'string' || hub === true || hub === false || hubSocket === true
     const d = await MaestroD.connect({ name, hub, hubSocket, url: pageURL ? undefined : url, ca, signal, spawn, idleTimeout, http, token, startTimeout, extraArgs, bin, log })
     if (pageURL && url !== undefined) return d.attach({ ...attach, url, signal })

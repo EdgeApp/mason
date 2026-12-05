@@ -162,7 +162,7 @@ describe('connect({hub})', () => {
     md.close()
   })
 
-  test('attach with hub: false opens url on the local daemon and never dials it', async () => {
+  test('attach with hub: false hands url to the local attach and never dials it', async () => {
     const real = MaestroD.connect
     const calls = []
     MaestroD.connect = async (opts) => {
@@ -176,7 +176,7 @@ describe('connect({hub})', () => {
       assert.equal(calls[0].url, undefined)
       assert.equal(local.url, page)
       assert.equal(local.platform, 'web')
-      // A named hub: url is the page too, and connect dials the hub.
+      // A named hub: url goes to the attach too, and connect dials the hub.
       const viaHub = await MaestroD.attach({ hub: addr, platform: 'web', url: page })
       assert.equal(calls[1].url, undefined)
       assert.equal(viaHub.url, page)
