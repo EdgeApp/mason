@@ -162,6 +162,33 @@ describe('connect({hub})', () => {
     md.close()
   })
 
+  test('attach with hub: false opens url on the local daemon and never dials it', async () => {
+    const real = MaestroD.connect
+    const calls = []
+    MaestroD.connect = async (opts) => {
+      calls.push(opts)
+      return { attach: async (o) => o }
+    }
+    try {
+      const page = 'http://127.0.0.1:19980/dialog.html'
+      const local = await MaestroD.attach({ name: 'local', hub: false, platform: 'web', url: page })
+      assert.equal(calls[0].hub, false)
+      assert.equal(calls[0].url, undefined)
+      assert.equal(local.url, page)
+      assert.equal(local.platform, 'web')
+      // A named hub: url is the page too, and connect dials the hub.
+      const viaHub = await MaestroD.attach({ hub: addr, platform: 'web', url: page })
+      assert.equal(calls[1].url, undefined)
+      assert.equal(viaHub.url, page)
+      // With no hub option url is the daemon to dial, and the attach gets none.
+      const viaURL = await MaestroD.attach({ url: `http://${addr}`, device: 'mock-1' })
+      assert.equal(calls[2].url, `http://${addr}`)
+      assert.equal(viaURL.url, undefined)
+    } finally {
+      MaestroD.connect = real
+    }
+  })
+
   test('an explicit url wins over MAESTRO_D_HUB and keeps cwd', async () => {
     process.env.MAESTRO_D_HUB = '203.0.113.1:1'
     const md = await MaestroD.connect({ url: `http://${addr}` })

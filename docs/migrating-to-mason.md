@@ -210,7 +210,8 @@ await mason.shutdown()
 
 The hub options keep their names: `Mason.connect({ hub, token, ca })`
 reaches a maestro-d 3.4.x hub, and still reads `MAESTRO_D_HUB`,
-`MAESTRO_D_TOKEN` and `MAESTRO_D_CA` when they are not given.
+`MAESTRO_D_TOKEN` and `MAESTRO_D_CA` when they are not given. `hub: false`
+reaches only this machine's own daemon and never `MAESTRO_D_HUB`.
 
 The client does not reach a Mason target yet. A target serves its devices
 under `/api/v2/test-devices` with an API key, and the client always sends

@@ -242,6 +242,73 @@ describe('connect({hub})', () => {
     md.close()
   })
 
+  test('hub: false reaches the named local daemon whatever MAESTRO_D_HUB says', async () => {
+    process.env.MAESTRO_D_HUB = addr
+    process.env.MAESTRO_D_TOKEN = 't'
+    const name = `hub-false-${process.pid}`
+    // Local, so a daemon that is not running is refused, never answered by the hub.
+    await assert.rejects(
+      Mason.connect({ name, hub: false, spawn: false }),
+      (err) => {
+        assert.equal(err.code, 'DAEMON_UNAVAILABLE')
+        assert.match(err.message, new RegExp(`daemon "${name}" is not running`))
+        return true
+      },
+    )
+    assert.equal(requests.length, 0)
+    // Without it the environment's hub answers.
+    const md = await Mason.connect({ name })
+    assert.equal(md.hub, true)
+    md.close()
+  })
+
+  test('hub: false with hubSocket is refused', async () => {
+    await assert.rejects(
+      Mason.connect({ hub: false, hubSocket: true }),
+      new TypeError('hub: false and hubSocket cannot be combined'),
+    )
+    assert.equal(requests.length, 0)
+  })
+
+  test('attach with hub: false opens url on the local daemon and never dials it', async () => {
+    const real = Mason.connect
+    const calls = []
+    Mason.connect = async (opts) => {
+      calls.push(opts)
+      return { attach: async (o) => o }
+    }
+    try {
+      const page = 'http://127.0.0.1:19980/dialog.html'
+      const local = await Mason.attach({
+        name: 'local',
+        hub: false,
+        platform: 'web',
+        url: page,
+      })
+      assert.equal(calls[0].hub, false)
+      assert.equal(calls[0].url, undefined)
+      assert.equal(local.url, page)
+      assert.equal(local.platform, 'web')
+      // A named hub: url is the page too, and connect dials the hub.
+      const viaHub = await Mason.attach({
+        hub: addr,
+        platform: 'web',
+        url: page,
+      })
+      assert.equal(calls[1].url, undefined)
+      assert.equal(viaHub.url, page)
+      // With no hub option url is the daemon to dial, and the attach gets none.
+      const viaURL = await Mason.attach({
+        url: `http://${addr}`,
+        device: 'mock-1',
+      })
+      assert.equal(calls[2].url, `http://${addr}`)
+      assert.equal(viaURL.url, undefined)
+    } finally {
+      Mason.connect = real
+    }
+  })
+
   test('an explicit url wins over MAESTRO_D_HUB and keeps cwd', async () => {
     process.env.MAESTRO_D_HUB = '203.0.113.1:1'
     const md = await Mason.connect({ url: `http://${addr}` })
