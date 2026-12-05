@@ -229,7 +229,8 @@ simulator.
 
 The commands that answer data resolve a `StepResult` whose `data` is
 typed by the exported result types: `keyboardVisible()` gives
-`KeyboardVisibleResult` (`{visible}`), `startSampler(kind)` gives
+`KeyboardVisibleResult` (`{visible, state?, frame?, bottomInset?}`;
+`state`, `frame` and `bottomInset` on Android only), `startSampler(kind)` gives
 `SamplerStarted` and `stopSampler(kind)` `SamplerResult` (`{kind, unit,
 appId, intervalMs, durationMs, count, min, max, mean, samples}`), and
 `assertWithAI(assertion)` and `assertNoDefectsWithAI()` give

@@ -1,6 +1,8 @@
 package uiautomator2
 
 import (
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -40,21 +42,41 @@ func TestSetStatusBarThroughDemoMode(t *testing.T) {
 	}
 }
 
+// U4: keyboardVisible reads both dumps in one shell call and answers the
+// keyboard's state, frame and bottom inset; hidden leaves the frame out.
 func TestKeyboardVisible(t *testing.T) {
-	sh := &recShell{out: "mFrame=[0,1584][1080,2400]"}
+	shown := "mInputShown=true\n" + core.AndroidIMESplit + "\n" +
+		"    mViewVisibility=0x0\n    touchable region=SkRegion((0,1496,1080,2400))\n" +
+		"    Frames: parent=[0,132][1080,2400] display=[0,132][1080,2400] frame=[0,132][1080,2400]\n" +
+		"    isOnScreen=true\n    isVisible=true\n"
+	sh := &recShell{out: shown}
 	d := New(&MockUIA2Client{}, nil, sh)
 	r := d.Execute(&flow.KeyboardVisibleStep{})
-	if !r.Success || r.Data.(map[string]any)["visible"] != true {
+	want := map[string]any{"visible": true, "state": "shown", "bottomInset": 904,
+		"frame": core.Bounds{X: 0, Y: 1496, Width: 1080, Height: 904}}
+	if !r.Success || !reflect.DeepEqual(r.Data, want) || len(sh.cmds) != 1 || sh.cmds[0] != core.AndroidIMECommand {
+		t.Fatalf("%+v %q", r, sh.cmds)
+	}
+	sh.out = "mInputShown=false\n" + core.AndroidIMESplit + "\n    mViewVisibility=0x8\n" +
+		"    touchable region=SkRegion((0,2274,1080,2400))\n    isOnScreen=false\n"
+	r = d.Execute(&flow.KeyboardVisibleStep{})
+	if !r.Success || !reflect.DeepEqual(r.Data, map[string]any{"visible": false, "state": "hidden", "bottomInset": 0}) {
 		t.Fatalf("%+v", r)
 	}
-	sh.out = "mInputShown=false"
-	if r := d.Execute(&flow.KeyboardVisibleStep{}); r.Data.(map[string]any)["visible"] != false {
-		t.Fatalf("%+v", r)
-	}
-	if r := (New(&MockUIA2Client{}, nil, nil)).Execute(&flow.KeyboardVisibleStep{}); r.Success {
+	if r := (New(&MockUIA2Client{}, nil, nil)).Execute(&flow.KeyboardVisibleStep{}); r.Success || r.Error == nil || !strings.Contains(r.Message, "adb shell") {
 		t.Fatalf("no shell: %+v", r)
 	}
+	bad := &failShell{err: errors.New("device offline")}
+	d = New(&MockUIA2Client{}, nil, bad)
+	if r := d.Execute(&flow.KeyboardVisibleStep{}); r.Success || !strings.Contains(r.Message, "device offline") {
+		t.Fatalf("dumpsys error: %+v", r)
+	}
 }
+
+// failShell fails every command.
+type failShell struct{ err error }
+
+func (f *failShell) Shell(string) (string, error) { return "", f.err }
 
 func TestSampleProbeUsesTheShell(t *testing.T) {
 	sh := &recShell{out: "TOTAL PSS: 10"}

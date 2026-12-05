@@ -685,6 +685,21 @@ export interface AICheckResult {
 /** What `keyboardVisible` answers, in the step's `data`. */
 export interface KeyboardVisibleResult {
   visible: boolean
+  /**
+   * Android only: `shown`, `hidden`, or `animating` while the keyboard
+   * slides in or out.
+   */
+  state?: 'shown' | 'hidden' | 'animating'
+  /**
+   * Android only: the keyboard's frame in screen pixels, left out while it
+   * is off screen.
+   */
+  frame?: { x: number; y: number; width: number; height: number }
+  /**
+   * Android only: the pixels the keyboard takes from the bottom of the app
+   * window (0 while it is off screen).
+   */
+  bottomInset?: number
 }
 
 /**
