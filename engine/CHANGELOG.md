@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- changed: maestro-d 3.4.4–3.4.10 merged into the 4.0 engine; their entries follow.
+- changed: maestro-d 3.4.4–3.4.11 merged into the 4.0 engine; their entries follow.
 - removed: The hub's read-only HTTPS dashboard (`https://HOST:9400/`), `maestro-d-hub start --web-port`, `MAESTRO_D_HUB_WEB_PORT`, and the `webAddr` fields of `daemon.json` and `GET /v1/hub` (and of the JavaScript `DaemonInfo` and `HubStatus` types). `--web-port` and `MAESTRO_D_HUB_WEB_PORT` are accepted and ignored, with a note at start, so a LaunchAgent installed by an earlier release keeps starting; `maestro-d-hub service install` drops them, and `hub start` names a LaunchAgent that still passes them. Mason's Test devices page replaces the dashboard.
 
 ## 4.0.0 (2026-11-27)
@@ -20,6 +20,10 @@
 - Edit sharing through the host's Unix socket with `devices add|set|remove` or the REST and JavaScript clients. The hub reloads `config.json` while running. Peers see edits within their two-second listing cache. TCP config requests receive `FORBIDDEN`.
 - After a hub restart, holders keep the lease ID, description and expiry for the rest of the original window. The JavaScript device and one-shot CLI reattach once on the next device command. `maestro-d test flow.yaml --target-hub=HOST --device ID@HUB` runs a whole flow on the leased device's host.
 - Open `https://HOST:9400/` for a live, read-only view of shared devices, holders and upcoming reservations across the mesh. The page requires no login. Use `--web-port` to choose another port.
+
+## 3.4.11 (2026-12-04)
+
+- fixed: The browser driver launches Chrome with `--disable-backgrounding-occluded-windows` and `--disable-renderer-backgrounding` as well as `--disable-background-timer-throttling`. On a Mac running several browsers at once, Chrome suspended the renderer of a window another one covered: its timers stopped, and every CDP call to the page hung until the protocol's 180 s timeout (`Runtime.callFunctionOn timed out`).
 
 ## 3.4.10 (2026-12-03)
 
