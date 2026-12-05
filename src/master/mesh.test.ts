@@ -1475,8 +1475,11 @@ describe('The cluster mesh pushed over the links of a running cluster', function
       'w1 told of every member and its address',
     )
     const before = JSON.stringify(w1.mesh.saved())
-    const removed = await c.api('DELETE', `/api/v2/nodes/${own}`)
-    assert.equal(removed.status, 200, removed.text)
+    // The Nodes page cannot remove the master's own worker; the control
+    // socket can.
+    const refused = await c.api('DELETE', `/api/v2/nodes/${own}`)
+    assert.equal(refused.status, 409, refused.text)
+    await controlRequest(c.master.dir, 'nodes.remove', { fingerprint: own })
     await wait(PUSH_DEBOUNCE_MS + 300)
     assert(live() > 0)
     assert.equal(JSON.stringify(w1.mesh.saved()), before)
