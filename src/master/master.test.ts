@@ -1783,11 +1783,13 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
-  it('schema 47 lets a 2.0.0-dev.1 database at 45 have workers with no slots and unchanged backups, keeping each node, its mesh name and every backup run', () => {
+  it('schema 47 lets a 2.0.0-dev.1 database at 45 that 1.2.2 took to 36 first have workers with no slots and unchanged backups, keeping each node, its mesh name and every backup run', () => {
     const db = new DatabaseSync(path.join(root, 'dev-1-no-slots.sqlite'))
     migrateMaster(db)
-    // A 2.0.0-dev.1 database: its 45 never ran 1.2.2's 36, so its nodes
-    // still check slots 1–64, and its 41 gave them mesh columns.
+    // A 2.0.0-dev.1 database at 45 that 1.2.2 took to 36 first: its 45
+    // never ran 1.2.2's 36 for 2.0's nodes (they still check slots 1–64,
+    // with 41's mesh columns), and its own 36 was skipped, so backup_runs
+    // has no digest.
     db.exec(`DROP TABLE nodes;
     CREATE TABLE nodes (
       id INTEGER PRIMARY KEY,
@@ -1891,6 +1893,41 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('schema 47 keeps a 2.0.0-dev.1 database’s backup runs, their digests and unchanged runs, as they are', () => {
+    const db = new DatabaseSync(path.join(root, 'dev-1-backups.sqlite'))
+    migrateMaster(db)
+    // A plain 2.0.0-dev.1 database at 45: its own 36 rebuilt backup_runs,
+    // which hold digests and an unchanged run.
+    db.exec(`
+    INSERT INTO backup_runs(id,started_at,finished_at,status,kind,commit_sha,content_digest) VALUES
+      (3,1,2,'succeeded','commit','abc','digest-3'),
+      (4,5,6,'unchanged','commit','abc','digest-3');
+    UPDATE meta SET value='45' WHERE key='master_schema';`)
+    const runs = (): Json[] =>
+      db
+        .prepare(
+          'SELECT id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth,content_digest FROM backup_runs ORDER BY id',
+        )
+        .all()
+        .map((row) => ({ ...row }))
+    const before = runs()
+    assert.deepEqual(
+      before.map((run) => run.content_digest),
+      ['digest-3', 'digest-3'],
+    )
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(runs(), before)
+    db.close()
+  })
+
   it('brings a 1.2.2 database at 36 up to the current schema: the backup digest, every 2.0 table and the mesh columns, keeping its nodes and backup runs', () => {
     const db = new DatabaseSync(path.join(root, 'release-1-2-2.sqlite'))
     migrateMaster(db)
@@ -1926,6 +1963,16 @@ describe('Master database, setup and import', function () {
           .get() as Json
       ).sql as string
     assert(nodesSql().includes('BETWEEN 0 AND 64'))
+    // A copy of the table would get a new root page.
+    const nodesPage = (): number =>
+      (
+        db
+          .prepare(
+            "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='nodes'",
+          )
+          .get() as Json
+      ).rootpage as number
+    const page = nodesPage()
     migrateMaster(db)
     assert.equal(
       (
@@ -1982,8 +2029,8 @@ describe('Master database, setup and import', function () {
         (column) => column.name === 'permissions',
       ),
     )
-    // 36 did not run again: 1.2.2 had already copied the nodes.
-    assert(nodesSql().includes('BETWEEN 0 AND 64'))
+    // Neither 36 nor 47 copied the nodes again: 1.2.2 already had.
+    assert.equal(nodesPage(), page)
     db.close()
   })
 
