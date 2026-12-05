@@ -2094,10 +2094,15 @@ func TestMesh_StatusDuringStart(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	polling := make(chan struct{})
+	var torn string
 	go func() {
 		defer close(done)
 		for i := 0; ; i++ {
-			_ = m.Status(context.Background())
+			// A status with Start's listener has Start's address and TLS too.
+			if st := m.Status(context.Background()); st.Listen != "" && torn == "" &&
+				(!st.TLS || st.Addr != "https://hub-race.example:7443") {
+				torn = fmt.Sprintf("listen %q, tls %v, addr %q", st.Listen, st.TLS, st.Addr)
+			}
 			_ = m.hello()
 			_ = m.secure()
 			if i == 0 {
@@ -2116,6 +2121,9 @@ func TestMesh_StatusDuringStart(t *testing.T) {
 	<-done
 	if err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if torn != "" {
+		t.Fatalf("status during Start mixed two moments: %s", torn)
 	}
 	st := m.Status(context.Background())
 	if st.Listen != "127.0.0.1:7443" || !st.TLS || st.Addr != "https://hub-race.example:7443" {

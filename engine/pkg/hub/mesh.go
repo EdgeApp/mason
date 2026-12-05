@@ -181,7 +181,8 @@ type Mesh struct {
 	instance string
 	// self, port, useTLS and cfg.Advertise are set by Start while the
 	// daemon already answers GET /v1/hub and accepts peer links, so Start
-	// writes them under mu, and Status and identity read them there.
+	// writes them together under one lock, and Status and identity read
+	// them under mu.
 	self   daemon.Info
 	port   int
 	useTLS bool
@@ -300,27 +301,30 @@ func (m *Mesh) signalLocked() {
 // In cluster mode it returns at once: it makes no listener and dials no
 // one until SetCluster.
 func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
-	m.mu.Lock()
-	m.self = self
-	m.mu.Unlock()
-	if m.cfg.Cluster {
-		return nil
-	}
 	port := 0
 	if _, p, err := net.SplitHostPort(self.HTTPAddr); err == nil {
 		port, _ = strconv.Atoi(p)
 	}
 	advertise := m.cfg.Advertise
-	if advertise != "" {
-		addr, err := advertisedAddr(advertise, port, self.TLS)
-		if err != nil {
-			return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", advertise, err)
-		}
-		advertise = addr
+	var advertiseErr error
+	if !m.cfg.Cluster && advertise != "" {
+		advertise, advertiseErr = advertisedAddr(m.cfg.Advertise, port, self.TLS)
 	}
+	// The listener, its port, TLS and the advertised address change in one
+	// lock, so Status never pairs this Start's listener with the address
+	// from before it.
 	m.mu.Lock()
-	m.useTLS, m.port, m.cfg.Advertise = self.TLS, port, advertise
+	m.self = self
+	if !m.cfg.Cluster && advertiseErr == nil {
+		m.useTLS, m.port, m.cfg.Advertise = self.TLS, port, advertise
+	}
 	m.mu.Unlock()
+	if m.cfg.Cluster {
+		return nil
+	}
+	if advertiseErr != nil {
+		return daemon.Errorf(daemon.CodeUsage, "--advertise %s: %v", m.cfg.Advertise, advertiseErr)
+	}
 	var found []Found
 	if m.mdns() {
 		stop, err := m.cfg.Discoverer.Advertise(m.cfg.Name, port, txtRecord(m.cfg.Name, daemon.APIVersion, self.TLS))
@@ -1291,9 +1295,10 @@ func (m *Mesh) reservationLead() time.Duration {
 
 // Status is GET /v1/hub's hub.
 func (m *Mesh) Status(ctx context.Context) daemon.HubStatus {
-	addr, _, useTLS := m.identity()
+	// One lock: the listener, address and TLS all come from the same
+	// moment of Start.
 	m.mu.Lock()
-	listen := m.self.HTTPAddr
+	addr, listen, useTLS := m.cfg.Advertise, m.self.HTTPAddr, m.useTLS
 	m.mu.Unlock()
 	st := daemon.HubStatus{Name: m.cfg.Name, Version: m.cfg.Version, APIVersion: daemon.APIVersion,
 		Addr: addr, Listen: listen, TLS: useTLS, MDNS: m.mdns(), Peers: []daemon.HubPeer{},
