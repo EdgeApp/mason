@@ -606,7 +606,7 @@ describe('Cluster mesh names on a running cluster', function () {
       listed.find((entry) => entry.host === IN_PROCESS)!.meshName,
       null,
     )
-    // A migrated master: its row's name NULL (as migration 38 leaves it), the master restarts.
+    // A migrated master: its row's name NULL (as migration 42 leaves it), the master restarts.
     await c.restartMaster()
     assert.equal(meshNameOf(fingerprint), null)
     assert.equal(c.master.master!.meshCa.row()!.masterName, base)

@@ -173,7 +173,7 @@ interface SessionRow {
   total_minutes: number | null
   estimated: number
   price_per_minute: number
-  /** The account's session length when it began; none on a row from before migration 45. */
+  /** The account's session length when it began; none on a row from before migration 46. */
   session_minutes: number | null
 }
 
@@ -214,7 +214,7 @@ function cost(
 /**
  * Device Farm's spend from the ledger: each session started in a month,
  * priced at its own price per minute. `now` prices running sessions, each
- * for at most its own session length; a row from before migration 45 has
+ * for at most its own session length; a row from before migration 46 has
  * none and takes its account's `sessionMinutes` (Device Farm's longest,
  * 150, when not given).
  */
@@ -397,7 +397,7 @@ export class DeviceFarmLedger {
       )
   }
 
-  /** A row's own session length, else (from before migration 45) its account's current one. */
+  /** A row's own session length, else (from before migration 46) its account's current one. */
   private sessionLength(row: SessionRow): number {
     return (
       row.session_minutes ??
@@ -450,7 +450,7 @@ export class DeviceFarmLedger {
    * takes its minutes from there (else its time up to this pass, at most
    * its own session length, as estimated); one the listing lacks, older
    * than its session length plus ten minutes, is closed at its end as
-   * estimated. A row from before migration 45 uses its account's current
+   * estimated. A row from before migration 46 uses its account's current
    * length. A listed session the ledger never saw adds no row.
    */
   reconcile(sessions: SessionSummary[]): number {
