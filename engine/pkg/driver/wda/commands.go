@@ -674,7 +674,10 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("invalid direction: %s", step.Direction), "Invalid scroll direction")
 	}
 
-	if err := d.client.Swipe(fromX, fromY, toX, toY, 0.3); err != nil {
+	// XCUITest's press-and-drag (the 0.3 s press, then a drag XCUITest
+	// paces), which scroll has always sent: scroll's distance and pacing stay
+	// as they were while swipe moves at the caller's speed.
+	if err := d.client.DragFromTo(fromX, fromY, toX, toY, 0.3); err != nil {
 		return errorResult(err, "Scroll failed")
 	}
 
@@ -831,7 +834,8 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 		}
 	}
 
-	duration := 0.1
+	// 300 ms when the step names none, as the Android drivers' `input swipe`.
+	duration := 0.3
 	if step.Duration > 0 {
 		duration = float64(step.Duration) / 1000.0
 	}

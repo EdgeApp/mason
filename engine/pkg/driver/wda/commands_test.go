@@ -3,6 +3,7 @@ package wda
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -2360,15 +2361,12 @@ func TestSwipeStartEndCoordinates(t *testing.T) {
 			})
 			return
 		}
-		if strings.Contains(path, "/dragfromtoforduration") {
+		if strings.HasSuffix(path, "/actions") {
 			body, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				t.Fatalf("Failed to read body: %v", readErr)
 			}
-			var payload map[string]interface{}
-			if err := json.Unmarshal(body, &payload); err != nil {
-				t.Fatalf("Failed to unmarshal body: %v", err)
-			}
+			payload := swipePayload(t, body)
 			fromX, _ = payload["fromX"].(float64)
 			fromY, _ = payload["fromY"].(float64)
 			toX, _ = payload["toX"].(float64)
@@ -2421,15 +2419,12 @@ func TestSwipeDirectPixelCoordinates(t *testing.T) {
 			})
 			return
 		}
-		if strings.Contains(path, "/dragfromtoforduration") {
+		if strings.HasSuffix(path, "/actions") {
 			body, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				t.Fatalf("Failed to read body: %v", readErr)
 			}
-			var payload map[string]interface{}
-			if err := json.Unmarshal(body, &payload); err != nil {
-				t.Fatalf("Failed to unmarshal body: %v", err)
-			}
+			payload := swipePayload(t, body)
 			fromX, _ = payload["fromX"].(float64)
 			fromY, _ = payload["fromY"].(float64)
 			toX, _ = payload["toX"].(float64)
@@ -2480,15 +2475,12 @@ func TestSwipeDirectionLeftCoords(t *testing.T) {
 			})
 			return
 		}
-		if strings.Contains(path, "/dragfromtoforduration") {
+		if strings.HasSuffix(path, "/actions") {
 			body, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				t.Fatalf("Failed to read body: %v", readErr)
 			}
-			var payload map[string]interface{}
-			if err := json.Unmarshal(body, &payload); err != nil {
-				t.Fatalf("Failed to unmarshal body: %v", err)
-			}
+			payload := swipePayload(t, body)
 			fromX, _ = payload["fromX"].(float64)
 			toX, _ = payload["toX"].(float64)
 			jsonResponse(w, map[string]interface{}{"status": 0})
@@ -2524,15 +2516,12 @@ func TestSwipeDirectionRightCoords(t *testing.T) {
 			})
 			return
 		}
-		if strings.Contains(path, "/dragfromtoforduration") {
+		if strings.HasSuffix(path, "/actions") {
 			body, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				t.Fatalf("Failed to read body: %v", readErr)
 			}
-			var payload map[string]interface{}
-			if err := json.Unmarshal(body, &payload); err != nil {
-				t.Fatalf("Failed to unmarshal body: %v", err)
-			}
+			payload := swipePayload(t, body)
 			fromX, _ = payload["fromX"].(float64)
 			toX, _ = payload["toX"].(float64)
 			jsonResponse(w, map[string]interface{}{"status": 0})
@@ -2594,15 +2583,12 @@ func TestSwipeCustomDuration(t *testing.T) {
 			})
 			return
 		}
-		if strings.Contains(path, "/dragfromtoforduration") {
+		if strings.HasSuffix(path, "/actions") {
 			body, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				t.Fatalf("Failed to read body: %v", readErr)
 			}
-			var payload map[string]interface{}
-			if err := json.Unmarshal(body, &payload); err != nil {
-				t.Fatalf("Failed to unmarshal body: %v", err)
-			}
+			payload := swipePayload(t, body)
 			sentDuration, _ = payload["duration"].(float64)
 			jsonResponse(w, map[string]interface{}{"status": 0})
 			return
@@ -5231,6 +5217,104 @@ func TestLaunchAppStopAppRelaunches(t *testing.T) {
 			}
 			if strings.Join(calls, ",") != strings.Join(want, ",") {
 				t.Errorf("WDA calls %v, want %v", calls, want)
+			}
+		})
+	}
+}
+
+// gestureRecorder serves a 390x844 WDA window with an empty page source and
+// records each gesture request's path suffix and decoded body.
+func gestureRecorder(t *testing.T) (*Driver, *[]string, *[]map[string]interface{}) {
+	t.Helper()
+	var paths []string
+	var bodies []map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/window/size"):
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"width": 390.0, "height": 844.0}})
+			return
+		case strings.HasSuffix(r.URL.Path, "/source"):
+			jsonResponse(w, map[string]interface{}{"value": `<?xml version="1.0" encoding="UTF-8"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="T" x="0" y="0" width="390" height="844"/></AppiumAUT>`})
+			return
+		case strings.HasSuffix(r.URL.Path, "/wda/dragfromtoforduration"), strings.HasSuffix(r.URL.Path, "/actions"):
+			body, _ := io.ReadAll(r.Body)
+			var p map[string]interface{}
+			_ = json.Unmarshal(body, &p)
+			paths = append(paths, r.URL.Path[strings.LastIndex(r.URL.Path, "/"):])
+			bodies = append(bodies, p)
+		}
+		jsonResponse(w, map[string]interface{}{"value": []interface{}{}})
+	}))
+	t.Cleanup(server.Close)
+	return createTestDriver(server), &paths, &bodies
+}
+
+// swipeSteps reads a recorded /actions body's action types and the end move's
+// duration.
+func swipeSteps(t *testing.T, body map[string]interface{}) ([]string, float64) {
+	t.Helper()
+	data, _ := json.Marshal(body)
+	p := swipePayload(t, data)
+	var types []string
+	for _, a := range body["actions"].([]interface{})[0].(map[string]interface{})["actions"].([]interface{}) {
+		types = append(types, a.(map[string]interface{})["type"].(string))
+	}
+	return types, p["duration"].(float64) * 1000
+}
+
+// U7: scroll and scrollUntilVisible keep XCUITest's press-and-drag with a
+// 0.3 s press over the same points; swipe sends a W3C touch action whose move
+// is the requested duration (300 ms by default), resting before lift only for
+// a slow swipe.
+func TestScrollKeepsDragSwipeMovesAtItsDuration(t *testing.T) {
+	// Scroll down over a 390x844 window: the middle third, swiped up.
+	wantScroll := map[string]interface{}{"duration": 0.3, "fromX": 195.0, "fromY": 422 + 844.0/6, "toX": 195.0, "toY": 422 - 844.0/6}
+
+	d, paths, bodies := gestureRecorder(t)
+	if r := d.scroll(&flow.ScrollStep{Direction: "down"}); !r.Success {
+		t.Fatalf("scroll: %s", r.Message)
+	}
+	if r := d.scrollUntilVisible(&flow.ScrollUntilVisibleStep{Element: flow.Selector{Text: "never there"}, MaxScrolls: 1, BaseStep: flow.BaseStep{TimeoutMs: 5000}}); r.Success {
+		t.Fatalf("scrollUntilVisible found an element the page does not have")
+	}
+	if len(*paths) != 2 {
+		t.Fatalf("scroll requests %v, want two drags", *paths)
+	}
+	for i, p := range *paths {
+		if p != "/dragfromtoforduration" {
+			t.Errorf("scroll request %d went to %s, want /wda/dragfromtoforduration", i, p)
+		}
+		for k, v := range wantScroll {
+			if got := (*bodies)[i][k].(float64); math.Abs(got-v.(float64)) > 1e-9 {
+				t.Errorf("scroll request %d %s = %v, want %v", i, k, got, v)
+			}
+		}
+	}
+
+	slow := []string{"pointerMove", "pointerDown", "pointerMove", "pause", "pointerUp"}
+	fast := []string{"pointerMove", "pointerDown", "pointerMove", "pointerUp"}
+	for _, tt := range []struct {
+		name   string
+		step   flow.SwipeStep
+		types  []string
+		moveMs float64
+	}{
+		{"coordinates over 1000 ms", flow.SwipeStep{Start: "195, 600", End: "195, 258", Duration: 1000}, slow, 1000},
+		{"coordinates at the 300 ms default", flow.SwipeStep{Start: "195, 600", End: "195, 258"}, fast, 300},
+		{"direction UP", flow.SwipeStep{Direction: "UP"}, fast, 300},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, paths, bodies := gestureRecorder(t)
+			if r := d.swipe(&tt.step); !r.Success {
+				t.Fatalf("swipe: %s", r.Message)
+			}
+			if len(*paths) != 1 || (*paths)[0] != "/actions" {
+				t.Fatalf("swipe requests %v, want one /actions", *paths)
+			}
+			types, moveMs := swipeSteps(t, (*bodies)[0])
+			if strings.Join(types, ",") != strings.Join(tt.types, ",") || moveMs != tt.moveMs {
+				t.Errorf("swipe actions %v moving %v ms, want %v moving %v ms", types, moveMs, tt.types, tt.moveMs)
 			}
 		})
 	}
