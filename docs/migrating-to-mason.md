@@ -269,7 +269,14 @@ not `MaestroD`. At cut-over the tests load `Mason` from `npm/mason-cli` and
 the variable goes.
 
 **The engine's end-to-end scripts** (`engine/e2e/*.e2e.ts`) take the same
-root, and default to `npm/maestro-d` under `engine/`.
+root, and default to `npm/maestro-d` under `engine/`. They run the
+`maestro-d` binary from a maestro-d home, which only the engine Makefile's
+`install-home` target fills: in `engine/`, `make` and `make build` compile
+into `engine/` and write nothing outside it, so a script that ran
+`make build` to install now runs `make install-home`, with
+`INSTALL_DIR=<dir>` for a scratch home (else `$MAESTRO_D_HOME`, else
+`~/.maestro-d`). From the repository root, `make engine-build` stages the
+same binaries in `dist/engine/bin` instead and installs nothing.
 
 **An e2e runner that loads the client from a checkout** (a client-root
 setting pointing at a maestro-d checkout's `npm/maestro-d`, a hub address
@@ -302,7 +309,8 @@ accounts, under one budget, and the runner keeps only an API key:
 | A pool of reserved IPs, each with a permanent A record | An administrator imports the pairs once (`mason address candidates`, `mason address import <name>…`); a stack claims one at create (`--address-pair`, `--address-pair-name <name>`) or later (`mason machine address claim <id> [<name>]`); `mason machine address release <id>` gives it back, and destroy releases it |
 | Freezes a stack and thaws it later | `mason machine snapshot <id> --name <name>`, `mason machine restore <id> <s>`, `mason machine create --from-snapshot <s> --ttl <duration>` |
 | A Space and a scoped Spaces key per stack | `mason storage create --region <r> --ttl <hours> --out <file>` (the key's secret is returned once), `mason storage delete <name>` |
-| Its own spend tracking | One `cloud.monthlyBudget` for pools, machines, snapshots, Spaces and Device Farm, with `mason machine spend`; `mason address spend` reports the pairs' dollars beside it, not counted in it |
+| Its own spend tracking | One `cloud.monthlyBudget` for pools, machines, snapshots, Spaces and Device Farm, checked one create at a time, with `mason machine spend`; `mason address spend` reports the pairs' dollars beside it, not counted in it |
+| Stack droplets that run a device worker | A machine that runs a masond worker joins the cluster mesh through the master's relay: `mason nodes add --address machine:<id>:<port> --key <pairing key>` (section 11) |
 
 A stack's life, with a pair `pair-1.example.com` an administrator has
 imported:
@@ -325,6 +333,14 @@ The init script runs once as the machine comes up, with the claimed pair in
 `MASON_ADDRESS_NAME` (`pair-1.example.com`) and `MASON_ADDRESS_IP`
 (`203.0.113.10`). `mason ssh-config` prints an OpenSSH block, so plain
 `ssh` and `scp` reach the machines too.
+
+Every create that costs money reads the one budget first. A machine, a
+snapshot or a Space over a spent budget is refused with 409
+`The monthly cloud budget of $<n> is spent`, or 503
+`The monthly cloud budget cannot be checked: <why>` when a part of it
+cannot be read, and a Device Farm lease with the same sentence. Creates are checked one at a time, and a machine's create holds its
+first hour at its size's price for two minutes while it is made, so of
+several stacks created at once only those the budget covers are made.
 
 Importing the pairs is an administrator's job, done once. Mason never
 creates or deletes a reserved IP or a DNS record: it imports pairs that
@@ -356,6 +372,7 @@ with its key. See [Test machines and the SSH relay](api.md#20-test-machines-and-
 | Engine and hub: a flat one-shot | A one-shot straight after `mason` is unknown (exit 2) | `mason device <id> tapOn Login` |
 | Engine and hub: `version` | `mason version` prints Mason's version, not maestro-d's | Nothing to change but a parser of that line |
 | Engine and hub: environment | `MAESTRO_D_HOME`, `MAESTRO_D`, `MAESTRO_DEVICE` and `MAESTRO_D_BIN` are no longer read | `MASON_DAEMON_HOME`, `MASON_DAEMON`, `MASON_DEVICE`, `MASON_CLI_BIN` (section 5) |
+| Engine and hub: building from a checkout | `make` and `make build` in `engine/` compile into `engine/` and no longer install into `~/.maestro-d` | `make install-home` in `engine/` (section 8) |
 | Engine and hub: client token | The engine inside masond has no client TCP listener, no client token and no page on 9400 | A target and an API key (section 3) |
 | Engine and hub: hub address | `--target-hub` and `MAESTRO_D_HUB` are not `mason` options | `--target <name>` on every testing command |
 | Mesh: discovery | No mDNS, no `--peer`, no shared peer token; `mason-engine serve` refuses `--peer`, `--peer-token-file` and `--no-mdns` | Peers come from the master over mutual TLS against the cluster CA; `mason cluster mesh` shows them |
@@ -364,28 +381,48 @@ with its key. See [Test machines and the SSH relay](api.md#20-test-machines-and-
 | Dashboard: the page | The dashboard at `https://<host>:9400/`, `--web-port` and `MAESTRO_D_HUB_WEB_PORT` are gone | The Test devices page at `/test-devices` on the master and the host |
 | Device configuration: sharing | A hub's `config.json` (shared devices, names, capabilities, shaping, lease limits, `installApp.allowHosts`) is not read; `/v1/config/devices` answers 404 | Test devices → Nodes on the master (`GET`, `PUT` and `DELETE /api/v2/nodes/<fingerprint>/devices`, `testDevices.manage`); an upgraded node seeds its configuration from its old hub's sharing once |
 | Device configuration: signing | masond takes no `--share-local` and no `MAESTRO_TEAM_ID` | WebDriverAgent is signed with the master's Apple team |
-| Logs: device steps | Every device step is recorded, values with secret names reduced to their length, and kept 30 days | The Logs page `/logs` and `/test-devices/commands`; `/api/v2/logs/*` with `audit.read` |
+| Logs: device steps | Every device step is recorded, values with secret names reduced to their length, and kept 30 days | The Logs page `/logs` and the Test commands tab of the Test devices page (`/test-devices?tab=commands`, or a device row's Commands link; `/test-devices/commands` still answers); `/api/v2/logs/*` with `audit.read` |
+| Logs: SSH sessions and resource events | Every SSH session through the master's relay is recorded with its bytes and forwards, and kept 30 days; test storage, address pair and snapshot changes are master system-log lines | `GET /api/v2/logs/ssh-sessions` and `GET /api/v2/logs/system` with `audit.read`; the `audit` table keeps its rows |
 | Logs: OpenSearch | With OpenSearch connected (Settings → Logs), system logs, device commands and SSH sessions go there, and a node's `daemon.log` rotates at half of `tailMb` | The `logShipping` settings area |
 | Device Farm: credentials | maestro-d's credentials file, the ambient AWS chain and `~/.aws` are not read | An `aws` cloud account on the master: `mason cloud accounts add --provider aws --name <n> --access-key-id <id> --key-stdin` |
 | Device Farm: commands | `devicefarm` is not a `mason` command | `mason cloud devicefarm set --account <id>`, `mason cloud devicefarm set --off`, `mason cloud devicefarm limits <account id>`, `mason lease --location cloud`, `mason devices list --location cloud` |
-| Device Farm: devices | Cloud devices are the master engine's, `df-<8 hex>@<master's mesh name>`, in `us-west-2` only; `testDevices.cloud` is a developer's by default | One `cloud.monthlyBudget` for Device Farm, pools, machines and storage |
+| Device Farm: devices | Cloud devices are the master engine's, `df-<8 hex>@<master's mesh name>`, in `us-west-2` only; `testDevices.cloud` is a developer's by default; a session is priced under the session length its account had when it started | One `cloud.monthlyBudget` for Device Farm, pools, machines and storage |
 | Machines and storage: new | Test machines, address pairs, snapshots and test Spaces are new; nothing is removed | `mason machine`, `mason ssh`, `mason address`, `mason snapshot`, `mason storage` |
 
-## 11. Parts that land with the cross-lane integration
+## 11. What the cross-lane integration adds
 
-These parts of Mason 2.0 land with the last integration
-of its branches:
+The last integration of Mason 2.0's branches joins its parts together:
 
-- A node that no peer can dial (behind a NAT or a firewall) links to the
-  mesh through the master's relay, so its devices are reached like any
-  other node's.
-- The relay's SSH sessions are recorded: they appear on the Logs page
-  (`GET /api/v2/logs/ssh-sessions`) and, with OpenSearch connected, there.
-- The Test commands tab sits on the Test devices page, on the master and
-  the host.
-- The creates that read the cloud budget (a test machine, a test Space)
-  reserve their first charge, so two creates at once cannot both pass a
-  budget only one of them fits.
+- **Test machines in the mesh.** A test machine that runs a masond worker
+  joins the cluster mesh through the master's SSH relay, though no peer
+  can dial it: pair it with
+  `mason nodes add --address machine:<id>:<port> --key <pairing key>`
+  (the port is its link port, 9310 when left out). Its devices are listed
+  and leased at every node like any other node's. Only its own mesh links
+  pass through the master; a pair of nodes that can reach each other still
+  links directly. Pairing a machine needs `nodes.change` and either the
+  machine's lease or `testMachines.manage`. A worker no peer can dial that
+  is not a test machine is not supported. See
+  [Mesh links through the relay](api.md#mesh-links-through-the-relay).
+- **SSH sessions in the logs.** Every session through the relay
+  (`mason ssh`, `mason scp`, `--forward`, `--proxy`) is one record, with
+  its bytes and forwards, on the Logs page and at
+  `GET /api/v2/logs/ssh-sessions` (`audit.read`), for 30 days; with
+  OpenSearch connected it goes there.
+- **Resource events in the logs.** Test storage's, address pairs' and
+  snapshots' changes, and a machine's restore, are also master system-log
+  lines (`<action> <target> by <actor>`), read and shipped with the
+  master's other lines. See
+  [Audit and system logs](api.md#audit-and-system-logs).
+- **One budget for every create.** The creates that cost money are checked
+  against `cloud.monthlyBudget` one at a time, and a machine holds its
+  first hour while it is made (section 9). The budget's answer and the
+  Nodes page's pools card show each kind's share, and `pending` while a
+  machine's first hour is held. See [Cloud budget](api.md#cloud-budget).
+- **The Test commands tab.** The Test devices page on the master and the
+  host has a Test commands tab (`/test-devices?tab=commands`, for
+  `audit.read`) showing the device-command records, and each device row
+  links to its own. See [Pages](api.md#pages).
 
 ## 12. What goes at cut-over
 
