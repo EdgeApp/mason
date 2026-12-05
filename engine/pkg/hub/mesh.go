@@ -189,6 +189,9 @@ type Mesh struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	// stopAd withdraws the mDNS advertisement. Start sets it and Close
+	// takes it, both under mu: a stop request can reach the listener, and
+	// run Close, while Start is still advertising.
 	stopAd func()
 
 	// routers in front of the unix socket and the TCP listener; forwarded
@@ -310,13 +313,17 @@ func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
 	if !m.cfg.Cluster && advertise != "" {
 		advertise, advertiseErr = advertisedAddr(m.cfg.Advertise, port, self.TLS)
 	}
-	// The listener, its port, TLS and the advertised address change in one
-	// lock, so Status never pairs this Start's listener with the address
-	// from before it.
+	// The listener, its port and TLS change in one lock, so Status never
+	// pairs this Start's listener with the port or TLS from before it. The
+	// advertised address changes with them, unless --advertise is refused:
+	// it then stays as given, and Start returns the refusal.
 	m.mu.Lock()
 	m.self = self
-	if !m.cfg.Cluster && advertiseErr == nil {
-		m.useTLS, m.port, m.cfg.Advertise = self.TLS, port, advertise
+	if !m.cfg.Cluster {
+		m.useTLS, m.port = self.TLS, port
+		if advertiseErr == nil {
+			m.cfg.Advertise = advertise
+		}
 	}
 	m.mu.Unlock()
 	if m.cfg.Cluster {
@@ -331,7 +338,17 @@ func (m *Mesh) Start(ctx context.Context, self daemon.Info) error {
 		if err != nil {
 			m.logf("mdns advertise: %v", err)
 		} else {
-			m.stopAd = stop
+			// Close cancels m.ctx before it takes stopAd under mu, so when
+			// Advertise returns after Close ran, Start withdraws it here.
+			m.mu.Lock()
+			closed := m.ctx.Err() != nil
+			if !closed {
+				m.stopAd = stop
+			}
+			m.mu.Unlock()
+			if closed {
+				stop()
+			}
 			m.logf("mdns advertise %s %q on port %d", ServiceType, m.cfg.Name, port)
 		}
 		m.browses.Add(1)
@@ -411,8 +428,12 @@ func (m *Mesh) isSelf(e *daemon.Error) bool {
 // with the same going-away close.
 func (m *Mesh) Close() {
 	m.cancel()
-	if m.stopAd != nil {
-		m.stopAd()
+	m.mu.Lock()
+	stopAd := m.stopAd
+	m.stopAd = nil
+	m.mu.Unlock()
+	if stopAd != nil {
+		stopAd()
 	}
 	m.unbindMesh()
 	m.mu.Lock()
