@@ -674,7 +674,10 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("invalid direction: %s", step.Direction), "Invalid scroll direction")
 	}
 
-	if err := d.client.Swipe(fromX, fromY, toX, toY, 0.3); err != nil {
+	// XCUITest's press-and-drag (the 0.3 s press, then a drag XCUITest
+	// paces), which scroll has always sent: scroll's distance and pacing stay
+	// as they were while swipe moves at the caller's speed.
+	if err := d.client.DragFromTo(fromX, fromY, toX, toY, 0.3); err != nil {
 		return errorResult(err, "Scroll failed")
 	}
 

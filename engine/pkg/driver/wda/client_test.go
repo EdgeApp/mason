@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 )
 
 // mockWDAServer creates a mock WDA server for testing
@@ -381,25 +383,82 @@ func TestLongPress(t *testing.T) {
 	}
 }
 
-// TestSwipe tests swipe action
-func TestSwipe(t *testing.T) {
+// actionsRecorder serves WDA and records the body of each POST to
+// /session/{id}/actions, failing the test on any other gesture endpoint.
+func actionsRecorder(t *testing.T) (*Client, *[][]byte) {
+	t.Helper()
+	var bodies [][]byte
 	server := mockWDAServer(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/wda/dragfromtoforduration") {
-			t.Errorf("Expected /wda/dragfromtoforduration, got %s", r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		if !strings.HasSuffix(r.URL.Path, "/session/test-session/actions") {
+			t.Errorf("POST %s, want /session/test-session/actions", r.URL.Path)
 		}
-		jsonResponse(w, map[string]interface{}{"status": 0})
+		bodies = append(bodies, body)
+		jsonResponse(w, map[string]interface{}{"value": nil})
+	})
+	t.Cleanup(server.Close)
+	return &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "test-session"}, &bodies
+}
+
+// U5: a swipe is one touch pointer that moves to the start, presses, moves to
+// the end over the requested duration, rests swipeHoldMs when that move is at
+// least swipeHoldMinMs, and lifts.
+func TestSwipe(t *testing.T) {
+	const prefix = `{"actions":[{"actions":[{"duration":0,"type":"pointerMove","x":195,"y":600},{"button":0,"type":"pointerDown"},`
+	const suffix = `{"button":0,"type":"pointerUp"}],"id":"finger1","parameters":{"pointerType":"touch"},"type":"pointer"}]}`
+	tests := []struct {
+		name     string
+		duration float64
+		want     string
+	}{
+		{"1.0 s moves for 1000 ms and rests", 1.0, `{"duration":1000,"type":"pointerMove","x":195,"y":258},{"duration":150,"type":"pause"},`},
+		{"0.5 s still rests", 0.5, `{"duration":500,"type":"pointerMove","x":195,"y":258},{"duration":150,"type":"pause"},`},
+		{"0.499 s lifts at once", 0.499, `{"duration":499,"type":"pointerMove","x":195,"y":258},`},
+		{"the 0.1 s default lifts at once", 0.1, `{"duration":100,"type":"pointerMove","x":195,"y":258},`},
+		{"a negative duration moves at once", -1, `{"duration":0,"type":"pointerMove","x":195,"y":258},`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, bodies := actionsRecorder(t)
+			if err := client.Swipe(195, 600, 195.4, 257.6, tt.duration); err != nil {
+				t.Fatalf("Swipe: %v", err)
+			}
+			if len(*bodies) != 1 || string((*bodies)[0]) != prefix+tt.want+suffix {
+				t.Errorf("bodies %q,\nwant %s", *bodies, prefix+tt.want+suffix)
+			}
+		})
+	}
+}
+
+// A swipe WDA refuses returns its error.
+func TestSwipeWDAError(t *testing.T) {
+	server := mockWDAServer(func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"error": "invalid argument", "message": "bad action"}})
 	})
 	defer server.Close()
-
-	client := &Client{
-		baseURL:    server.URL,
-		httpClient: http.DefaultClient,
-		sessionID:  "test-session",
+	client := &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "test-session"}
+	if err := client.Swipe(1, 2, 3, 4, 1); err == nil || !strings.Contains(err.Error(), "bad action") {
+		t.Errorf("Swipe error = %v, want WDA's bad action", err)
 	}
+}
 
-	err := client.Swipe(100.0, 200.0, 100.0, 500.0, 0.3)
-	if err != nil {
-		t.Fatalf("Swipe failed: %v", err)
+// U6: PerformTouchPath's body is byte-identical to the one it sent before
+// touchActions was shared with Swipe (captured from 7d7037af).
+func TestPerformTouchPathBodyUnchanged(t *testing.T) {
+	client, bodies := actionsRecorder(t)
+	legs := []core.PathLeg{{X: 100, Y: 200, Ms: 250}, {X: 150, Y: 400, Ms: 350}}
+	if err := client.PerformTouchPath([2]int{10, 20}, 300, legs); err != nil {
+		t.Fatalf("PerformTouchPath: %v", err)
+	}
+	if err := client.PerformTouchPath([2]int{10, 20}, 0, legs[:1]); err != nil {
+		t.Fatalf("PerformTouchPath: %v", err)
+	}
+	want := []string{
+		`{"actions":[{"actions":[{"duration":0,"type":"pointerMove","x":10,"y":20},{"button":0,"type":"pointerDown"},{"duration":300,"type":"pause"},{"duration":250,"type":"pointerMove","x":100,"y":200},{"duration":350,"type":"pointerMove","x":150,"y":400},{"button":0,"type":"pointerUp"}],"id":"finger1","parameters":{"pointerType":"touch"},"type":"pointer"}]}`,
+		`{"actions":[{"actions":[{"duration":0,"type":"pointerMove","x":10,"y":20},{"button":0,"type":"pointerDown"},{"duration":250,"type":"pointerMove","x":100,"y":200},{"button":0,"type":"pointerUp"}],"id":"finger1","parameters":{"pointerType":"touch"},"type":"pointer"}]}`,
+	}
+	if len(*bodies) != 2 || string((*bodies)[0]) != want[0] || string((*bodies)[1]) != want[1] {
+		t.Errorf("bodies %q,\nwant %q", *bodies, want)
 	}
 }
 

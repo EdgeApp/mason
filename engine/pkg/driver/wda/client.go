@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -213,15 +214,34 @@ func (c *Client) LongPress(x, y float64, durationSec float64) error {
 	return err
 }
 
-// Swipe performs a swipe gesture.
+// swipeHoldMs is how long a slow swipe's finger rests at the end point before
+// it lifts, so the scroll view's velocity is zero at lift and the content stops
+// with the finger. swipeHoldMinMs is the shortest move that gets the rest: a
+// faster swipe lifts at the end of its move and flings, as Android's
+// `input swipe` does.
+const (
+	swipeHoldMs    = 150
+	swipeHoldMinMs = 500
+)
+
+// Swipe moves one finger from the start to the end point over durationSec and
+// lifts: a W3C touch action (POST /session/{id}/actions) whose move takes the
+// requested duration, as an Android swipe does. A move of at least
+// swipeHoldMinMs rests swipeHoldMs at the end before lifting, so a slow swipe
+// moves the content by its distance and stops; a shorter one lifts at once and
+// flings. Points are rounded to whole points.
 func (c *Client) Swipe(fromX, fromY, toX, toY float64, durationSec float64) error {
-	_, err := c.post(c.sessionPath("/wda/dragfromtoforduration"), map[string]interface{}{
-		"fromX":    fromX,
-		"fromY":    fromY,
-		"toX":      toX,
-		"toY":      toY,
-		"duration": durationSec,
-	})
+	moveMs := int(math.Round(durationSec * 1000))
+	if moveMs < 0 {
+		moveMs = 0
+	}
+	tailHoldMs := 0
+	if moveMs >= swipeHoldMinMs {
+		tailHoldMs = swipeHoldMs
+	}
+	start := [2]int{int(math.Round(fromX)), int(math.Round(fromY))}
+	leg := core.PathLeg{X: int(math.Round(toX)), Y: int(math.Round(toY)), Ms: moveMs}
+	_, err := c.post(c.sessionPath("/actions"), touchActions(start, 0, []core.PathLeg{leg}, tailHoldMs))
 	return err
 }
 
@@ -244,6 +264,14 @@ func (c *Client) DragFromTo(fromX, fromY, toX, toY, pressDurationSec float64) er
 // through each leg over its time, and lifts: a W3C touch action
 // (POST /session/{id}/actions). (maestro-d)
 func (c *Client) PerformTouchPath(start [2]int, holdMs int, legs []core.PathLeg) error {
+	_, err := c.post(c.sessionPath("/actions"), touchActions(start, holdMs, legs, 0))
+	return err
+}
+
+// touchActions is the W3C actions body for one touch pointer: move to start,
+// press, rest holdMs, move through each leg over its time, rest tailHoldMs,
+// lift. A zero rest is left out.
+func touchActions(start [2]int, holdMs int, legs []core.PathLeg, tailHoldMs int) map[string]interface{} {
 	actions := []map[string]interface{}{
 		{"type": "pointerMove", "duration": 0, "x": start[0], "y": start[1]},
 		{"type": "pointerDown", "button": 0},
@@ -254,15 +282,17 @@ func (c *Client) PerformTouchPath(start [2]int, holdMs int, legs []core.PathLeg)
 	for _, l := range legs {
 		actions = append(actions, map[string]interface{}{"type": "pointerMove", "duration": l.Ms, "x": l.X, "y": l.Y})
 	}
+	if tailHoldMs > 0 {
+		actions = append(actions, map[string]interface{}{"type": "pause", "duration": tailHoldMs})
+	}
 	actions = append(actions, map[string]interface{}{"type": "pointerUp", "button": 0})
-	_, err := c.post(c.sessionPath("/actions"), map[string]interface{}{
+	return map[string]interface{}{
 		"actions": []map[string]interface{}{{
 			"type": "pointer", "id": "finger1",
 			"parameters": map[string]interface{}{"pointerType": "touch"},
 			"actions":    actions,
 		}},
-	})
-	return err
+	}
 }
 
 // Input
