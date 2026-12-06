@@ -285,7 +285,7 @@ func matchesID(pattern, id string) bool {
 // This matches Maestro's behavior: it checks text, hintText, and accessibilityText.
 func matchesText(pattern, text, contentDesc, hintText string) bool {
 	// Check if pattern looks like a regex
-	if looksLikeRegex(pattern) {
+	if core.LooksLikeRegex(pattern) {
 		// Case-sensitive, deliberately. Compiling with (?i) meant an anchored
 		// pattern could not distinguish what it was written to distinguish:
 		// `^SIGN OUT$` matched a "Sign out" row as readily as the "SIGN OUT"

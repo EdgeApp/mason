@@ -1361,42 +1361,6 @@ func TestWaitForAnimationToEnd_ScreenshotError(t *testing.T) {
 }
 
 // =============================================================================
-// looksLikeRegex — pure dispatcher
-// =============================================================================
-
-func TestLooksLikeRegex(t *testing.T) {
-	cases := []struct {
-		in   string
-		want bool
-	}{
-		{"hello", false},
-		{"hello world", false},
-		{"^anchor", true},
-		{"end$", true},
-		{"middle$x", false}, // $ not at end
-		{"x^start", false},  // ^ not at start
-		{".*wildcard", true},
-		{".+wildcard", true},
-		{".?optional", true},
-		{"literal.dot", false}, // dot without quantifier
-		{"a*b", true},          // *
-		{"a+b", true},          // +
-		{"a?b", true},          // ?
-		{"set[abc]", true},     // [
-		{"end]", true},         // ]
-		{"group()", true},      // (
-		{"alt|alt", true},      // |
-		{"\\.escaped", true},   // escaped dot is regex syntax (#136)
-		{"", false},
-	}
-	for _, c := range cases {
-		if got := looksLikeRegex(c.in); got != c.want {
-			t.Errorf("looksLikeRegex(%q) = %v, want %v", c.in, got, c.want)
-		}
-	}
-}
-
-// =============================================================================
 // escapeUIAutomatorString
 // =============================================================================
 
@@ -3414,5 +3378,41 @@ func TestDriver_GetStateForegroundShellGetsTheLimit(t *testing.T) {
 	}
 	if !shell.hasLimit {
 		t.Error("the shell should run under the lookup's limit")
+	}
+}
+
+// TestBuildSelectorsBackslashEscapes checks that a text with an RE2 escape
+// reaches the device as textMatches with its backslash kept, and that plain
+// text never does (EdgeApp/mason#20).
+func TestBuildSelectorsBackslashEscapes(t *testing.T) {
+	build := map[string]func(flow.Selector) ([]LocatorStrategy, error){
+		"buildSelectors": func(sel flow.Selector) ([]LocatorStrategy, error) {
+			return buildSelectors(sel, 5000)
+		},
+		"buildClickableOnlyStrategies": buildClickableOnlyStrategies,
+	}
+	has := func(strategies []LocatorStrategy, want string) bool {
+		for _, s := range strategies {
+			if strings.Contains(s.Value, want) {
+				return true
+			}
+		}
+		return false
+	}
+	for name, fn := range build {
+		strategies, err := fn(flow.Selector{Text: `Welcome to\nFinancial Freedom`})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if want := `textMatches("(?s)Welcome to\nFinancial Freedom")`; !has(strategies, want) {
+			t.Errorf("%s: no strategy contains %s: %+v", name, want, strategies)
+		}
+		strategies, err = fn(flow.Selector{Text: "Hello World"})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if has(strategies, "(?s)Hello World") {
+			t.Errorf("%s: plain text became a regex strategy: %+v", name, strategies)
+		}
 	}
 }

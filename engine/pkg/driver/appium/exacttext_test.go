@@ -315,3 +315,25 @@ func TestAppiumIOSFindAsksExactBeforeContains(t *testing.T) {
 		t.Errorf("tap asked %q, want the exact predicate alone", asked)
 	}
 }
+
+// TestBestTextMatchesBackslashEscapes checks that a text with an RE2 escape is
+// a regex there too, so every candidate the regex matched is kept, while a
+// plain text still ranks an exact match first (EdgeApp/mason#20).
+func TestBestTextMatchesBackslashEscapes(t *testing.T) {
+	for _, c := range []struct {
+		pattern, regexMatch string
+	}{
+		{`Welcome to\nFinancial Freedom`, "Welcome to\nFinancial Freedom"},
+		{`a\tb`, "a\tb"},
+	} {
+		candidates := []*ParsedElement{{Text: c.regexMatch}, {Text: c.pattern}}
+		if got := BestTextMatches(candidates, c.pattern, "android"); len(got) != 2 {
+			t.Errorf("BestTextMatches(%q) kept %d candidates, want both", c.pattern, len(got))
+		}
+	}
+	candidates := []*ParsedElement{{Text: "Undo BALL"}, {Text: "BALL"}}
+	got := BestTextMatches(candidates, "BALL", "android")
+	if len(got) != 1 || got[0].Text != "BALL" {
+		t.Errorf("BestTextMatches(BALL) = %d candidates, want the exact BALL alone", len(got))
+	}
+}

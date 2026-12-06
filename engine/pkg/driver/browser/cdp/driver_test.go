@@ -3304,7 +3304,7 @@ func TestFindByJSTextContainsDirect(t *testing.T) {
 	}
 }
 
-func TestFindByJSTextRegexDirect(t *testing.T) {
+func TestFindByJSRegexDirect(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
 
@@ -3313,27 +3313,26 @@ func TestFindByJSTextRegexDirect(t *testing.T) {
 
 	// Success: find existing text via JS regex
 	re := regexp.MustCompile(`paragraph`)
-	_, info, err := d.findByJSTextRegex(`paragraph`, re, flow.Selector{TextRegex: `paragraph`})
+	_ = re
+	_, info, err := d.findByJSRegex(`paragraph`, false, flow.Selector{TextRegex: `paragraph`})
 	if err != nil {
-		t.Errorf("findByJSTextRegex should succeed: %v", err)
+		t.Errorf("findByJSRegex should succeed: %v", err)
 	}
 	if info == nil {
 		t.Error("should return element info")
 	}
 
 	// Not found — covers "JS textRegex failed" error path
-	reNone := regexp.MustCompile(`^XYZNONEXISTENT\d+$`)
-	_, _, err = d.findByJSTextRegex(`^XYZNONEXISTENT\d+$`, reNone, flow.Selector{TextRegex: `^XYZNONEXISTENT\d+$`})
+	_, _, err = d.findByJSRegex(`^XYZNONEXISTENT\d+$`, false, flow.Selector{TextRegex: `^XYZNONEXISTENT\d+$`})
 	if err == nil {
-		t.Error("findByJSTextRegex should fail for nonexistent pattern")
+		t.Error("findByJSRegex should fail for nonexistent pattern")
 	}
 
 	// State filter mismatch — covers "state filters don't match" path
 	fa := false
-	reClick := regexp.MustCompile(`Click Me`)
-	_, _, err = d.findByJSTextRegex(`Click Me`, reClick, flow.Selector{TextRegex: `Click Me`, Enabled: &fa})
+	_, _, err = d.findByJSRegex(`Click Me`, true, flow.Selector{TextRegex: `Click Me`, Enabled: &fa})
 	if err == nil {
-		t.Error("findByJSTextRegex should fail when state filter doesn't match")
+		t.Error("findByJSRegex should fail when state filter doesn't match")
 	}
 }
 
@@ -3354,73 +3353,7 @@ func TestFindByCSSWithNthStateFilterNoNth(t *testing.T) {
 	}
 }
 
-// --- Tests for looksLikeRegex ---
-
-func TestLooksLikeRegex(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		// Should detect regex
-		{"Hello.*", true},
-		{"foo.+bar", true},
-		{"test.?end", true},
-		{"a|b", true},
-		{"(group)", true},
-		{"[abc]", true},
-		{"{3}", true},
-		{"^Start", true},
-		{"End$", true},
-		{"foo*bar", true},
-		{"foo+bar", true},
-		{"foo?bar", true},
-		{"escaped\\.dot", true}, // escaped dot is regex syntax (#136)
-
-		// The Android drivers' cases (uiautomator2 and devicelab, #136)
-		{".+@.+", true},
-		{".*hello.*", true},
-		{"[a-z]+", true},
-		{"a{2,3}", true},
-		{"set[abc]", true},
-		{"end]", true},
-		{"group()", true},
-		{"alt|alt", true},
-		{".?optional", true},
-		{`\.escaped`, true},    // escaped dot is regex syntax
-		{`\$0.00`, true},       // escaped dollar: the author wants a regex match
-		{`example\.com`, true}, // escaped dot in a domain is regex
-		{`yet\.`, true},        // escaped trailing dot
-		{"Hello", false},
-		{"Hello_World", false},
-		{"Login123", false},
-		{"mastodon.social", false}, // domain name: the period is literal
-		{"Join mastodon.social", false},
-		{"user@example.com", false},
-		{"v1.2.3", false},
-		{"file.txt", false},
-		{"www.google.com", false},
-		{"middle$x", false}, // $ not at end
-		{"x^start", false},  // ^ not at start
-
-		// Should NOT detect regex
-		{"Hello World", false},
-		{"simple text", false},
-		{"no.special", false},    // dot without quantifier
-		{"a.b", false},           // dot without quantifier
-		{"middle^caret", false},  // caret not at start
-		{"dollar$middle", false}, // dollar not at end
-		{"", false},              // empty string
-		{"abc123", false},        // alphanumeric only
-		{"hello, world!", false}, // normal punctuation
-	}
-
-	for _, tt := range tests {
-		got := looksLikeRegex(tt.input)
-		if got != tt.want {
-			t.Errorf("looksLikeRegex(%q) = %v, want %v", tt.input, got, tt.want)
-		}
-	}
-}
+// --- Tests for regex classification ---
 
 // TestEscapedMetacharacterMatchesAsRegex checks what findByText does with a
 // pattern whose only metacharacters are escaped: it is routed to the regex
@@ -3439,10 +3372,12 @@ func TestEscapedMetacharacterMatchesAsRegex(t *testing.T) {
 		{`example\.com`, "Visit exampleXcom", false},
 		{`\$0\.00`, "$0.00", true},
 		{`\$0\.00`, `\$0\.00`, false},
+		{`Welcome to\nFinancial Freedom`, "Welcome to\nFinancial Freedom", true},
+		{`Welcome to\nFinancial Freedom`, "Welcome to Financial Freedom", false},
 	}
 	for _, c := range cases {
-		if !looksLikeRegex(c.pattern) {
-			t.Fatalf("looksLikeRegex(%q) = false, want true", c.pattern)
+		if !core.LooksLikeRegex(c.pattern) {
+			t.Fatalf("core.LooksLikeRegex(%q) = false, want true", c.pattern)
 		}
 		re := regexp.MustCompile(c.pattern)
 		if got := re.MatchString(c.text); got != c.want {
@@ -3450,8 +3385,8 @@ func TestEscapedMetacharacterMatchesAsRegex(t *testing.T) {
 		}
 	}
 	for _, plain := range []string{"Hello World", "mastodon.social", "hello, world!"} {
-		if looksLikeRegex(plain) {
-			t.Errorf("looksLikeRegex(%q) = true, want plain text", plain)
+		if core.LooksLikeRegex(plain) {
+			t.Errorf("core.LooksLikeRegex(%q) = true, want plain text", plain)
 		}
 	}
 }
@@ -3477,7 +3412,7 @@ func TestJsSelectorTypeValue(t *testing.T) {
 		{"textRegex", flow.Selector{TextRegex: "Hello.*"}, "textRegex", "Hello.*"},
 		{"textContains", flow.Selector{TextContains: "Welcome"}, "textContains", "Welcome"},
 		{"text plain", flow.Selector{Text: "Click Me"}, "text", "Click Me"},
-		{"text looks like regex", flow.Selector{Text: "Hello.*"}, "textRegex", "Hello.*"},
+		{"text looks like regex", flow.Selector{Text: "Hello.*"}, "textPattern", "Hello.*"},
 		{"empty selector", flow.Selector{}, "text", ""},
 	}
 
@@ -4832,5 +4767,206 @@ func TestFindTimeoutReportsEffectiveValue(t *testing.T) {
 	d.SetFindTimeout(4000)
 	if d.FindTimeout() != 4000 {
 		t.Fatal(d.FindTimeout())
+	}
+}
+
+// TestJsSelectorTypeValueRE2OnlyEscapes checks that a text with an escape
+// JavaScript reads differently never reaches the JS helper, that one it reads
+// alike is a textPattern, and that a text the compile gate leaves plain is text.
+func TestJsSelectorTypeValueRE2OnlyEscapes(t *testing.T) {
+	cases := []struct {
+		text, wantType string
+	}{
+		{`\Astart`, ""},
+		{`\Qa.b\E`, ""},
+		{`Welcome to\nFinancial Freedom`, "textPattern"},
+		{`\$0.00`, "textPattern"},
+		{"Hello World", "text"},
+		{`price \p{Foo}`, "text"},
+		{`\x{zz}`, "text"},
+		{`\x4z`, "text"},
+	}
+	for _, c := range cases {
+		gotType, gotValue := jsSelectorTypeValue(flow.Selector{Text: c.text})
+		wantValue := c.text
+		if c.wantType == "" {
+			wantValue = ""
+		}
+		if gotType != c.wantType || gotValue != wantValue {
+			t.Errorf("jsSelectorTypeValue(%q) = (%q, %q), want (%q, %q)",
+				c.text, gotType, gotValue, c.wantType, wantValue)
+		}
+	}
+}
+
+// TestRE2OnlyEscapesMatchThroughRE2 checks on a served page that a text with
+// an RE2-only escape is matched by RE2 alone in every command, never by the
+// browser's JavaScript RegExp, which reads \A as "A" and \Q…\E as "Q…E"
+// (EdgeApp/mason#20).
+func TestRE2OnlyEscapesMatchThroughRE2(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>escapes</title></head><body>
+			<div id="astart">my astart</div>
+			<div id="qaxbe">QaxbE</div>
+			<div id="adotb">a.b</div>
+			<div id="price">price \p{Foo}</div>
+		</body></html>`)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	d := newTestDriver(t, ts.URL)
+	defer d.Close()
+
+	const anchored = `\Astart`
+	assertVisible := func() *core.CommandResult {
+		return d.Execute(&flow.AssertVisibleStep{
+			BaseStep: flow.BaseStep{TimeoutMs: 1000},
+			Selector: flow.Selector{Text: anchored},
+		})
+	}
+	waitVisible := func() *core.CommandResult {
+		return d.Execute(&flow.WaitUntilStep{
+			BaseStep: flow.BaseStep{TimeoutMs: 1000},
+			Visible:  &flow.Selector{Text: anchored},
+		})
+	}
+	assertNotVisible := func() *core.CommandResult {
+		return d.Execute(&flow.AssertNotVisibleStep{
+			BaseStep: flow.BaseStep{TimeoutMs: 1000},
+			Selector: flow.Selector{Text: anchored},
+		})
+	}
+
+	// RE2's \Astart matches text that starts with "start"; JavaScript's
+	// /\Astart/i would have matched "my astart".
+	if r := assertVisible(); r.Success {
+		t.Errorf("assertVisible %s passed on 'my astart': %s", anchored, r.Message)
+	}
+	if r := waitVisible(); r.Success {
+		t.Errorf("waitUntil visible %s passed on 'my astart': %s", anchored, r.Message)
+	}
+	if _, _, err := d.findByText(flow.Selector{Text: anchored}); err == nil {
+		t.Errorf("findByText %s found an element on 'my astart'", anchored)
+	}
+	if r := assertNotVisible(); !r.Success {
+		t.Errorf("assertNotVisible %s failed without a match: %s", anchored, r.Message)
+	}
+	r := d.Execute(&flow.AssertVisibleStep{Selector: flow.Selector{Text: anchored}, Count: "1"})
+	if r.Success || r.Error == nil || !strings.Contains(r.Error.Error(), `\A`) {
+		t.Errorf("assertVisible count %s = %+v, want the RE2-only escape error", anchored, r)
+	}
+
+	// `\Qa.b\E` is the literal "a.b" to RE2; JavaScript's /\Qa.b\E/ reads Q, a,
+	// any byte, b, E and would match the earlier "QaxbE".
+	_, info, err := d.findByText(flow.Selector{Text: `\Qa.b\E`})
+	if err != nil || info == nil || info.Text != "a.b" {
+		t.Errorf("findByText \\Qa.b\\E = %+v, %v; want the a.b element", info, err)
+	}
+
+	// The compile gate: `price \p{Foo}` does not compile, so it is plain text.
+	_, info, err = d.findByText(flow.Selector{Text: `price \p{Foo}`})
+	if err != nil || info == nil || info.Text != `price \p{Foo}` {
+		t.Errorf("findByText price \\p{Foo} = %+v, %v; want the plain-text element", info, err)
+	}
+
+	d.page.MustEval(`() => {
+		const el = document.createElement('div');
+		el.textContent = 'start now';
+		document.body.appendChild(el);
+		document.getElementById('adotb').remove();
+	}`)
+
+	if r := assertVisible(); !r.Success {
+		t.Errorf("assertVisible %s failed on 'start now': %s", anchored, r.Message)
+	}
+	if r := waitVisible(); !r.Success {
+		t.Errorf("waitUntil visible %s failed on 'start now': %s", anchored, r.Message)
+	}
+	if _, _, err := d.findByText(flow.Selector{Text: anchored}); err != nil {
+		t.Errorf("findByText %s on 'start now': %v", anchored, err)
+	}
+	if r := assertNotVisible(); r.Success {
+		t.Errorf("assertNotVisible %s passed with 'start now' on the page: %s", anchored, r.Message)
+	}
+
+	// Only "my astart", "QaxbE", "price …" and "start now" remain: RE2 finds no
+	// literal "a.b", so the text never reached JavaScript.
+	if _, info, err := d.findByText(flow.Selector{Text: `\Qa.b\E`}); err == nil {
+		t.Errorf("findByText \\Qa.b\\E found %+v after a.b was removed", info)
+	}
+}
+
+// TestRegexTextMatchesItself checks on a served page that a text the shared
+// classifier reads as a regex still matches an element whose text is that
+// literal string, as Maestro's exact-text clause does on the native drivers:
+// 'C:\temp\new' (single-quoted YAML, so literal backslashes) is the regex
+// "C:<tab>emp<newline>ew" and also the paragraph holding those backslashes.
+func TestRegexTextMatchesItself(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>literal</title></head><body>
+			<p id="ctemp">C:\temp\new</p>
+			<p id="aend">\Aend</p>
+			<input id="dtemp" placeholder="D:\temp\new">
+			<input id="aph" placeholder="\Aph">
+		</body></html>`)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	d := newTestDriver(t, ts.URL)
+	defer d.Close()
+
+	for _, text := range []string{`C:\temp\new`, `\Aend`} {
+		if !core.LooksLikeRegex(text) {
+			t.Fatalf("%q is not classified as a regex; the test needs one that is", text)
+		}
+		sel := flow.Selector{Text: text}
+		if r := d.Execute(&flow.WaitUntilStep{BaseStep: flow.BaseStep{TimeoutMs: 1000}, Visible: &sel}); !r.Success {
+			t.Errorf("waitUntil visible %q failed on its literal text: %s", text, r.Message)
+		}
+		if r := d.Execute(&flow.AssertVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 1000}, Selector: sel}); !r.Success {
+			t.Errorf("assertVisible %q failed on its literal text: %s", text, r.Message)
+		}
+		if r := d.Execute(&flow.AssertNotVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 500}, Selector: sel}); r.Success {
+			t.Errorf("assertNotVisible %q passed with its literal text on the page", text)
+		}
+		if _, info, err := d.findByText(sel); err != nil || info == nil || info.Text != text {
+			t.Errorf("findByText %q = %+v, %v; want the element holding it", text, info, err)
+		}
+	}
+
+	// A placeholder equal to the text matches too, as hintText does on the
+	// native drivers.
+	for _, text := range []string{`D:\temp\new`, `\Aph`} {
+		sel := flow.Selector{Text: text}
+		if r := d.Execute(&flow.AssertVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 1000}, Selector: sel}); !r.Success {
+			t.Errorf("assertVisible %q failed on a placeholder holding it: %s", text, r.Message)
+		}
+		if r := d.Execute(&flow.AssertNotVisibleStep{BaseStep: flow.BaseStep{TimeoutMs: 500}, Selector: sel}); r.Success {
+			t.Errorf("assertNotVisible %q passed with a placeholder holding it", text)
+		}
+		if _, _, err := d.findByText(sel); err != nil {
+			t.Errorf("findByText %q: %v; want the input whose placeholder holds it", text, err)
+		}
+	}
+	if _, _, err := d.findByJSRegex(`D:\temp\new`, true, flow.Selector{}); err != nil {
+		t.Errorf("findByJSRegex literal D:\\temp\\new: %v; want the input", err)
+	}
+
+	// An explicit textRegex stays a regex only: RE2 reads \t and \n as tab
+	// and newline, which the page does not hold.
+	if _, _, err := d.findByTextRegex(flow.Selector{TextRegex: `C:\temp\new`}); err == nil {
+		t.Error("textRegex C:\\temp\\new matched the literal text; only a text selector should")
+	}
+
+	// The JavaScript textContent fallback carries the same literal clause.
+	if _, info, err := d.findByJSRegex(`C:\temp\new`, true, flow.Selector{}); err != nil || info == nil {
+		t.Errorf("findByJSRegex literal C:\\temp\\new = %+v, %v; want the paragraph", info, err)
+	}
+	if _, _, err := d.findByJSRegex(`C:\temp\new`, false, flow.Selector{}); err == nil {
+		t.Error("findByJSRegex without literal matched C:\\temp\\new")
 	}
 }
