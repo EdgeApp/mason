@@ -2,11 +2,14 @@ package wda
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture" // maestro-d: screen capture (capture.go)
@@ -89,6 +92,10 @@ type Driver struct {
 
 	// app is the app the session expects in front, for source (maestro-d).
 	app activeApp
+
+	// restartWDA restarts WDA after a session start it reset and returns
+	// its address (SetRestartHook); nil returns the reset.
+	restartWDA func(context.Context) (string, error)
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as
@@ -170,6 +177,50 @@ func (d *Driver) PrepareForFlow(steps []flow.Step) {
 	// No launchApp in this flow — leave alertAction at "" (no auto-handling).
 }
 
+// SetRestartHook sets how a session start that WDA reset restarts WDA: the
+// hook restarts it and returns the address it answers at. Without a hook a
+// reset is returned to the caller.
+func (d *Driver) SetRestartHook(restart func(context.Context) (string, error)) {
+	d.restartWDA = restart
+}
+
+// createSession starts a WDA session for bundleID. When WDA resets or
+// refuses the connection while the session starts, it restarts WDA once
+// through the restart hook, points the client at WDA's address and tries
+// again; a second failure is returned as it is.
+func (d *Driver) createSession(bundleID string) error {
+	err := d.client.CreateSession(bundleID, d.alertAction)
+	if err == nil || d.restartWDA == nil || !isConnLost(err) {
+		return err
+	}
+	logger.Warn("WDA: connection lost while starting a session; restarting WDA once: %v", err)
+	ctx := d.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL, rerr := d.restartWDA(ctx)
+	if rerr != nil {
+		return fmt.Errorf("%w (restarting WDA after the lost connection failed: %v)", err, rerr)
+	}
+	d.client.SetBaseURL(baseURL)
+	return d.client.CreateSession(bundleID, d.alertAction)
+}
+
+// isConnLost reports whether WDA reset, refused or closed the connection
+// without answering: the WDA that answered is gone. A WDA that exits while
+// a keep-alive connection waits on it reaches the client as EOF, an
+// unexpected EOF or "server closed idle connection" rather than a reset.
+func isConnLost(err error) bool {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "server closed idle connection") || strings.Contains(msg, "unexpected eof") ||
+		msg == "eof" || strings.HasSuffix(msg, ": eof")
+}
+
 // EnsureSession creates a WDA session if one doesn't exist.
 // Called by the flow runner before execution starts when the flow has no launchApp step.
 // If launchApp runs later, it will replace this session.
@@ -178,7 +229,7 @@ func (d *Driver) EnsureSession(appID string) error {
 	if d.client.HasSession() {
 		return nil
 	}
-	if err := d.client.CreateSession(appID, d.alertAction); err != nil {
+	if err := d.createSession(appID); err != nil {
 		return fmt.Errorf("failed to create WDA session: %w", err)
 	}
 	// Disable quiescence to prevent XCTest crashes

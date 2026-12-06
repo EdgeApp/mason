@@ -41,6 +41,7 @@ type iosDeviceInfo struct {
 type iosWDARunner interface {
 	Build(context.Context) error
 	Start(context.Context) error
+	Restart(context.Context) error
 	Cleanup()
 	Port() uint16
 	BaseURL() string
@@ -194,17 +195,33 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	if built, ok := runner.(interface{ BuildDir() string }); ok {
 		clientBuildDir = built.BuildDir()
 	}
-	driver, cleanup := configuredIOSDriver(client, platformInfo, cfg, runner.IsTV(), runner.Cleanup, clientBuildDir)
+	driver, cleanup := configuredIOSDriver(client, platformInfo, cfg, runner.IsTV(), runner.Cleanup, iosRestartFunc(runner), clientBuildDir)
 	cleanup = capt.bind(driver, cleanup) // maestro-d: cleanup ends WDA, then the capture session
 	return driver, cleanup, nil
 }
 
+// iosRestartFunc is the WDA driver's restart hook over runner: it restarts
+// WDA and returns the address WDA answers at.
+func iosRestartFunc(runner iosWDARunner) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		if err := runner.Restart(ctx); err != nil {
+			return "", err
+		}
+		return runner.BaseURL(), nil
+	}
+}
+
 // configuredIOSDriver binds runtime capabilities and owns wrapper cleanup.
 // Keep TV remote dispatch on the WDA driver; Flutter's iOS fallback is for phones.
-func configuredIOSDriver(client *wdadriver.Client, platformInfo *core.PlatformInfo, cfg *RunConfig, isTV bool, cleanup func(), buildDir ...string) (core.Driver, func()) {
+// restart, when not nil, restarts WDA after a session start it reset and
+// returns WDA's address (wdadriver.Driver.SetRestartHook).
+func configuredIOSDriver(client *wdadriver.Client, platformInfo *core.PlatformInfo, cfg *RunConfig, isTV bool, cleanup func(), restart func(context.Context) (string, error), buildDir ...string) (core.Driver, func()) {
 	udid := platformInfo.DeviceID
 	wdaDrv := wdadriver.NewDriver(client, platformInfo, udid)
 	wdaDrv.SetTVMode(isTV)
+	if restart != nil {
+		wdaDrv.SetRestartHook(restart)
+	}
 	originalCleanup := cleanup
 	cleanup = func() { wdaDrv.CloseTVRemote(); originalCleanup() }
 	wdaDrv.SetAppFile(cfg.AppFile)

@@ -26,6 +26,10 @@ func TestHelperXcodebuild(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(args[i+1], "Session.log"), []byte("session"), 0o644)
 		}
 	}
+	if delay, err := time.ParseDuration(os.Getenv("WDA_FAKE_MARKER_DELAY")); err == nil {
+		fmt.Println("Testing started")
+		time.Sleep(delay)
+	}
 	fmt.Println("ServerURLHere->http://127.0.0.1:8100<-ServerURLHere")
 	time.Sleep(time.Minute)
 	os.Exit(0)
@@ -67,7 +71,7 @@ func startedRunner(t *testing.T, buildDir string) *Runner {
 	r := NewRunner("SIM-UDID-000000000001", "", "")
 	r.buildDir = buildDir
 	r.runtimeChecked = true
-	if err := r.startOnce(context.Background(), xctestrun, filepath.Join(buildDir, "logs", "runner.log"), 1); err != nil {
+	if err := r.startOnce(context.Background(), xctestrun, filepath.Join(buildDir, "logs", "runner.log"), 1, true); err != nil {
 		t.Fatalf("startOnce: %v", err)
 	}
 	return r

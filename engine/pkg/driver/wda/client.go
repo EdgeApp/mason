@@ -41,6 +41,24 @@ func NewClientURL(baseURL string) *Client {
 	}
 }
 
+// SetBaseURL points the client at WDA's new address, after the runner
+// restarted it. The session WDA held is gone with the old process.
+func (c *Client) SetBaseURL(baseURL string) {
+	c.baseURL = baseURL
+	c.ClearSession()
+}
+
+// ClearSession forgets the session without ending it on WDA, for a session
+// WDA no longer knows: the next CreateSession starts a new one.
+func (c *Client) ClearSession() {
+	c.sessionID = ""
+}
+
+// BaseURL returns the address the client sends its requests to.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
 // Session management
 
 // CreateSession creates a new WDA session.

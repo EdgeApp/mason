@@ -28,7 +28,7 @@ func TestConfiguredIOSDriverRuntimeAndCleanup(t *testing.T) {
 		}))
 		count := 0
 		info := &core.PlatformInfo{Platform: "ios", DeviceID: "fixture", IsSimulator: true}
-		driver, close := configuredIOSDriver(wda.NewClientURL(server.URL), info, &RunConfig{}, tv, func() { count++ })
+		driver, close := configuredIOSDriver(wda.NewClientURL(server.URL), info, &RunConfig{}, tv, func() { count++ }, nil)
 		_, wrapped := driver.(*flutter.FlutterDriver)
 		if wrapped == tv {
 			t.Fatal("incorrect Flutter wrapper for runtime")
@@ -48,12 +48,14 @@ func TestConfiguredIOSDriverRuntimeAndCleanup(t *testing.T) {
 }
 
 type fixtureTVRunner struct {
-	url     string
-	cleaned bool
+	url       string
+	cleaned   bool
+	restarted int
 }
 
 func (r *fixtureTVRunner) Build(context.Context) error     { return nil }
 func (r *fixtureTVRunner) Start(context.Context) error     { return nil }
+func (r *fixtureTVRunner) Restart(context.Context) error   { r.restarted++; return nil }
 func (r *fixtureTVRunner) Cleanup()                        { r.cleaned = true }
 func (r *fixtureTVRunner) Port() uint16                    { return 0 }
 func (r *fixtureTVRunner) BaseURL() string                 { return r.url }
