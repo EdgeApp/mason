@@ -3898,6 +3898,27 @@ engine's cache, where the engine finds it. The keychain, the profile and
 the copy are removed afterwards, and the node keeps no identity. Its
 `testDevices.wdaBuilt` event ends the build.
 
+The node builds with the newest installed Xcode (`/Applications/Xcode*.app`,
+a beta like a release) whose iPhoneOS SDK major.minor is at least the iOS
+major.minor of every shared iPhone; between two with the same SDK version
+the release comes first. Each Xcode's SDK version
+(`xcodebuild -version -sdk iphoneos SDKVersion`) is read once per app and
+version while masond runs, and an Xcode whose SDK cannot be read is left
+out. Every `xcodebuild` of the build runs with that Xcode's
+`DEVELOPER_DIR`, whatever `xcode-select` points at (Mason never runs
+`xcode-select`), and the node's log names it first:
+`WebDriverAgent: building with Xcode 27.1 (/Applications/Xcode-27.1.app,
+iPhoneOS SDK 27.1) for iOS 26.6`. The node's engine runs with the same
+`DEVELOPER_DIR` (its `xcodebuild test-without-building` and `devicectl`):
+the choice is saved in `<data>/test-devices/xcode.json` and applied at
+masond's start, and a new choice restarts the engine at once when it lists
+no lease, else at the first discovery poll that lists none (a build asked
+for while it restarts waits up to 30 s for its listing). With no Xcode
+that covers them all, nothing runs and the build fails with which Xcode
+each uncovered iOS version needs:
+`No Xcode on <node> builds for iOS 27.2: install Xcode 27.2 or newer (Settings → Nodes)`
+(one clause per version, joined by `; for `).
+
 The node's `wda` status in `GET /api/v2/nodes/:fingerprint/devices`:
 
 ```ts
@@ -3908,12 +3929,15 @@ export const wda: WdaStatus = {
   profileExpires: 1825000000000,
   builds: [{ osVersion: "18.6", digest: "9f2c…" }],
   state: "ready",
+  xcode: "Xcode 27.1",
 };
 ```
 
 `state` is `building` from the node's answer, `ready` or `failed` (with its
-`error`, xcodebuild's last lines for a failed build) from the build's end,
-and `failed` with `The build on <node> did not finish` when no end comes
+`error`, xcodebuild's last lines for a failed build, or the Xcode each iOS
+version needs) from the build's end, with `xcode`, the Xcode the build used
+(absent when none could), which the Nodes tab editor shows beside the
+WebDriverAgent status; and `failed` with `The build on <node> did not finish` when no end comes
 within 30 minutes or the node's link drops. It is `pending` when no build
 was started since the master started (the node is offline, or has not been
 pushed yet). A failed build is tried again at the next push, and

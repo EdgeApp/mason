@@ -29,6 +29,7 @@ import {
   setFakeAdminListingBody,
 } from '../test/fakeEngine.js'
 import { EngineSupervisor } from './engine.js'
+import type { InstalledXcode } from './xcodeChoice.js'
 import {
   adbDirectory,
   ownDevices,
@@ -783,6 +784,8 @@ interface FakeTools {
   calls: Array<{ file: string; args: string[] }>
   /** Every `xcodebuild` build's arguments. */
   builds: string[][]
+  /** Every `xcodebuild` call, with the `DEVELOPER_DIR` it was given. */
+  xcodebuilds: Array<{ args: string[]; developerDir?: string }>
   /** The user search list as the fake `security` keeps it. */
   list: () => string[]
   seen: Array<{ project: Record<string, unknown>; profiles: string[] }>
@@ -797,10 +800,13 @@ function fakeTools(
     platform?: NodeJS.Platform
     /** The project copy's removal fails with this message. */
     removeFails?: string
+    /** The installed Xcodes; by default Xcode 26.6 with the iPhoneOS 26.6 SDK. */
+    xcodes?: InstalledXcode[]
   } = {},
 ): FakeTools {
   const calls: FakeTools['calls'] = []
   const builds: string[][] = []
+  const xcodebuilds: FakeTools['xcodebuilds'] = []
   const seen: FakeTools['seen'] = []
   let list = [LOGIN]
   const profileDirs = [
@@ -817,10 +823,13 @@ function fakeTools(
   return {
     calls,
     builds,
+    xcodebuilds,
     seen,
     list: () => list,
     tools: {
       platform: options.platform ?? 'darwin',
+      xcodes: async (): Promise<InstalledXcode[]> =>
+        options.xcodes ?? [XCODE_26_6],
       userHome,
       remove: (target): void => {
         if (options.removeFails != null) throw new Error(options.removeFails)
@@ -848,7 +857,13 @@ function fakeTools(
             return ''
         }
       },
-      xcodebuild: async (args): Promise<string> => {
+      xcodebuild: async (args, _log, env): Promise<string> => {
+        xcodebuilds.push({
+          args,
+          ...(env?.DEVELOPER_DIR == null
+            ? {}
+            : { developerDir: env.DEVELOPER_DIR }),
+        })
         if (args[0] === '-version')
           return options.xcodeVersion ?? 'Xcode 26.6\nBuild version 17E100\n'
         builds.push(args)
@@ -879,6 +894,20 @@ function fakeTools(
     },
   }
 }
+
+/** An installed Xcode as `installedXcodes` lists it. */
+function xcode(version: string, sdk: string, beta = false): InstalledXcode {
+  const app = `/Applications/Xcode-${version}${beta ? '-beta' : ''}.app`
+  return {
+    name: `Xcode ${version}${beta ? ' beta' : ''}`,
+    version,
+    path: app,
+    beta,
+    sdk,
+    developerDir: `${app}/Contents/Developer`,
+  }
+}
+const XCODE_26_6 = xcode('26.6', '26.6')
 
 const wdaRequest = (buildId = 'b1'): WdaBuildRequest => ({
   buildId,
@@ -922,6 +951,13 @@ async function wdaHarness(
   const holder: { fake?: FakeTools; project?: string; userHome?: string } = {}
   const h = await harness(name, {
     before: ({ dir, home }) => {
+      // The engine already runs with the default fake Xcode, as after an
+      // earlier build: choosing it again restarts nothing.
+      mkdirSync(testDevicesDir(dir), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        path.join(testDevicesDir(dir), 'xcode.json'),
+        JSON.stringify({ developerDir: XCODE_26_6.developerDir }),
+      )
       holder.project = writeProject(dir)
       holder.userHome = path.join(dir, 'user')
       holder.fake = fakeTools(holder.userHome, options)
@@ -938,8 +974,9 @@ async function wdaHarness(
       },
       run: async (file, args, o) =>
         await holder.fake!.tools.run!(file, args, o),
-      xcodebuild: async (args, log) =>
-        await holder.fake!.tools.xcodebuild!(args, log),
+      xcodebuild: async (args, log, env) =>
+        await holder.fake!.tools.xcodebuild!(args, log, env),
+      xcodes: async () => await holder.fake!.tools.xcodes!(),
       remove: (target) => {
         holder.fake!.tools.remove!(target)
       },
@@ -1136,6 +1173,145 @@ describe("A node's WebDriverAgent build", function () {
     } finally {
       if (previous == null) delete process.env.MAESTRO_RUNNER_HOME
       else process.env.MAESTRO_RUNNER_HOME = previous
+    }
+  })
+
+  it('builds with the newest Xcode covering the shared iPhones, never xcode-select: DEVELOPER_DIR on every xcodebuild, named first in the log and in the end; the engine restarts with it and xcode.json keeps it', async () => {
+    const { h, fake, events } = await wdaHarness('wdaxcode', {
+      xcodes: [xcode('26.6', '26.5'), xcode('27.1', '27.1')],
+    })
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.wdaBuild(wdaRequest())
+    await h.node.wdaIdle()
+    // Build again at once, while the engine restarts with the new Xcode:
+    // the build waits for its listing instead of finding no iPhone.
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+    assert.deepEqual(await h.node.wdaBuild(wdaRequest('b1-again')), {
+      buildId: 'b1-again',
+      started: true,
+    })
+    await h.node.wdaIdle()
+    const chosen = '/Applications/Xcode-27.1.app/Contents/Developer'
+    // `-version` and both builds, each with the chosen DEVELOPER_DIR.
+    assert.deepEqual(
+      fake.xcodebuilds.map((call) => [call.args[0], call.developerDir]),
+      [
+        ['-version', chosen],
+        ['build-for-testing', chosen],
+        ['build-for-testing', chosen],
+        ['-version', chosen],
+        ['build-for-testing', chosen],
+        ['build-for-testing', chosen],
+      ],
+    )
+    assert(
+      !fake.calls.some((call) => path.basename(call.file) === 'xcode-select'),
+    )
+    const wda = h.lines.filter((line) => line.startsWith('WebDriverAgent:'))
+    assert.equal(
+      wda[0],
+      'WebDriverAgent: building with Xcode 27.1 (/Applications/Xcode-27.1.app, iPhoneOS SDK 27.1) for iOS 17.5, 18.6',
+    )
+    assert.equal(events.length, 2)
+    assert.equal(events[0]!.error, undefined)
+    assert.equal(events[0]!.xcode, 'Xcode 27.1')
+    // Its listing shows no lease: the engine restarts with it at once.
+    await until(
+      () => fakeEngineStarts(h.home).length === starts + 1,
+      20_000,
+      'the restart',
+    )
+    assert.equal(fakeEngineStarts(h.home).at(-1)!.developerDir, chosen)
+    assert.equal(h.engine.xcodeDeveloperDir, chosen)
+    assert(h.lines.includes(`engine: restarting with DEVELOPER_DIR=${chosen}`))
+    const saved = json(path.join(testDevicesDir(h.dir), 'xcode.json'))
+    assert.equal(saved.name, 'Xcode 27.1')
+    assert.equal(saved.developerDir, chosen)
+    // The same choice again restarts nothing.
+    assert.equal(events[1]!.xcode, 'Xcode 27.1')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(fakeEngineStarts(h.home).length, starts + 1)
+  })
+
+  it('with no Xcode that builds for every shared iPhone, the build ends at once naming the Xcode each iOS needs, and nothing runs', async () => {
+    const { h, fake, events } = await wdaHarness('wdanoxcode', {
+      xcodes: [xcode('16.4', '18.5')],
+    })
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.wdaBuild(wdaRequest())
+    await h.node.wdaIdle()
+    assert.equal(events.length, 1)
+    assert.equal(
+      events[0]!.error,
+      'No Xcode on w builds for iOS 18.6: install Xcode 18.6 or newer (Settings → Nodes)',
+    )
+    assert.equal(events[0]!.xcode, undefined)
+    assert.equal(events[0]!.builds, undefined)
+    assert.deepEqual(fake.xcodebuilds, [])
+    assert.deepEqual(fake.calls, [])
+    // The engine keeps the Xcode it had.
+    assert.equal(
+      json(path.join(testDevicesDir(h.dir), 'xcode.json')).developerDir,
+      XCODE_26_6.developerDir,
+    )
+    assert.equal(h.engine.xcodeDeveloperDir, XCODE_26_6.developerDir)
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+  })
+
+  it('defers a new Xcode while the engine lists a lease, applies it at the first poll without one, and applies xcode.json at start', async () => {
+    const leased = PHONES.map((phone) =>
+      phone.id === 'UDID-1' ? { ...phone, lease: { holder: 'tester' } } : phone,
+    )
+    const { h, events } = await wdaHarness('wdadefer', {
+      xcodes: [xcode('27.1', '27.1')],
+    })
+    setFakeAdminListing(h.home, { devices: leased })
+    // The poll reads the lease before the build ends.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.wdaBuild(wdaRequest())
+    await h.node.wdaIdle()
+    assert.equal(events[0]!.xcode, 'Xcode 27.1')
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+    assert.equal(h.engine.xcodeDeveloperDir, XCODE_26_6.developerDir)
+    assert.equal(
+      json(path.join(testDevicesDir(h.dir), 'xcode.json')).name,
+      'Xcode 27.1',
+    )
+    // The lease ends: the next poll restarts the engine with it.
+    setFakeAdminListing(h.home, { devices: PHONES })
+    const chosen = '/Applications/Xcode-27.1.app/Contents/Developer'
+    await until(
+      () => fakeEngineStarts(h.home).length === starts + 1,
+      20_000,
+      'the deferred restart',
+    )
+    assert.equal(fakeEngineStarts(h.home).at(-1)!.developerDir, chosen)
+    // A later masond start applies xcode.json before the engine starts.
+    const again = await harness('wdadefer-again', {
+      before: ({ dir }) => {
+        mkdirSync(testDevicesDir(dir), { recursive: true, mode: 0o700 })
+        writeFileSync(
+          path.join(testDevicesDir(dir), 'xcode.json'),
+          JSON.stringify({ developerDir: chosen }),
+        )
+      },
+    })
+    assert.equal(fakeEngineStarts(again.home)[0]!.developerDir, chosen)
+    assert.equal(again.engine.xcodeDeveloperDir, chosen)
+    // A file that does not read as a choice changes nothing.
+    for (const [name, text] of [
+      ['bad', '{'],
+      ['empty', '{"developerDir":""}'],
+    ] as const) {
+      const other = await harness(`wdadefer-${name}`, {
+        before: ({ dir }) => {
+          mkdirSync(testDevicesDir(dir), { recursive: true, mode: 0o700 })
+          writeFileSync(path.join(testDevicesDir(dir), 'xcode.json'), text)
+        },
+      })
+      assert.equal(other.engine.xcodeDeveloperDir, undefined)
     }
   })
 
@@ -1394,27 +1570,42 @@ describe("A node's WebDriverAgent build", function () {
       path.join(bin, 'xcodebuild'),
       [
         '#!/bin/sh',
-        'if [ "$1" = "-version" ]; then echo "Xcode 26.6"; exit 0; fi',
-        'echo "building $*"',
+        'if [ "$1" = "-version" ]; then echo "Xcode 26.6 in ${DEVELOPER_DIR:-none}"; exit 0; fi',
+        'echo "building $* in ${DEVELOPER_DIR:-none}"',
         'if [ "$1" = "fail" ]; then echo "error: it broke" >&2; exit 65; fi',
         '',
       ].join('\n'),
       { mode: 0o755 },
     )
     const previous = process.env.PATH
+    const developerDir = process.env.DEVELOPER_DIR
     process.env.PATH = `${bin}:${previous ?? ''}`
+    delete process.env.DEVELOPER_DIR
     try {
-      assert.match(await runXcodebuild(['-version']), /Xcode 26\.6/)
+      assert.match(await runXcodebuild(['-version']), /Xcode 26\.6 in none/)
       const log = path.join(dir, 'build.log')
       assert.equal(await runXcodebuild(['build-for-testing'], log), '')
       assert.match(readFileSync(log, 'utf8'), /building build-for-testing/)
       assert.equal(mode(log), 0o600)
       await assert.rejects(runXcodebuild(['fail'], log), {
-        message: 'xcodebuild failed (exit 65):\nbuilding fail\nerror: it broke',
+        message:
+          'xcodebuild failed (exit 65):\nbuilding fail in none\nerror: it broke',
       })
       await assert.rejects(runXcodebuild(['fail']))
+      // The chosen Xcode's DEVELOPER_DIR reaches both kinds of call.
+      const env = { ...process.env, DEVELOPER_DIR: '/Applications/X.app' }
+      assert.match(
+        await runXcodebuild(['-version'], undefined, env),
+        /Xcode 26\.6 in \/Applications\/X\.app/,
+      )
+      await runXcodebuild(['build-for-testing'], log, env)
+      assert.match(
+        readFileSync(log, 'utf8'),
+        /building build-for-testing in \/Applications\/X\.app/,
+      )
     } finally {
       process.env.PATH = previous
+      if (developerDir != null) process.env.DEVELOPER_DIR = developerDir
     }
   })
 })

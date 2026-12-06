@@ -921,7 +921,12 @@ describe('Test devices → Nodes', () => {
             connected: false,
           },
           pending: true,
-          wda: { state: 'failed', builds: [], error: 'xcodebuild failed' },
+          wda: {
+            state: 'failed',
+            builds: [],
+            error: 'xcodebuild failed',
+            xcode: 'Xcode 27.1',
+          },
         }),
         '/api/v2/settings/testSecrets': {
           screens: {
@@ -1043,6 +1048,10 @@ describe('Test devices → Nodes', () => {
       name: 'w1’s test devices',
     })
     await within(sheet).findByText('WebDriverAgent not built yet')
+    assert.doesNotMatch(
+      within(sheet).getByLabelText('State').textContent ?? '',
+      /Xcode/,
+    )
     assert.equal(
       within(sheet).queryByRole('button', { name: 'Build again' }),
       null,
@@ -1066,7 +1075,7 @@ describe('Test devices → Nodes', () => {
     assert.equal(put!.devices[0]!.leaseMaxSeconds, 1800)
   })
 
-  it('builds WebDriverAgent again from a failed node’s editor', async () => {
+  it('builds WebDriverAgent again from a failed node’s editor, naming the Xcode beside the pill', async () => {
     let posted = 0
     openNodes({
       'POST /api/v2/nodes/fp-w2/wda/build': () => {
@@ -1078,6 +1087,12 @@ describe('Test devices → Nodes', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'w2’s test devices',
     })
+    const state = await within(sheet).findByLabelText('State')
+    assert.match(
+      state.textContent ?? '',
+      // The pill's glyph stands between them.
+      /Xcode 27\.1.?WebDriverAgent failed: xcodebuild failed/u,
+    )
     fireEvent.click(
       await within(sheet).findByRole('button', { name: 'Build again' }),
     )
