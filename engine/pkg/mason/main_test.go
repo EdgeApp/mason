@@ -132,7 +132,7 @@ func TestTree(t *testing.T) {
 		t.Errorf("daemon = %v", daemonSubs)
 	}
 	for _, p := range [][]string{{"devices", "create"}, {"devices", "catalog"}, {"devices", "delete"}, {"devices", "start"},
-		{"devices", "stop"}, {"devices", "list"}, {"device", "tapOn"}, {"device", "launchApp"}, {"device", "hierarchy"},
+		{"devices", "stop"}, {"devices", "prepare"}, {"devices", "list"}, {"device", "tapOn"}, {"device", "launchApp"}, {"device", "hierarchy"},
 		{"device", "commands"}, {"device", "run"}, {"device", "get"}, {"device", "set"}, {"device", "eval"},
 		{"device", "installApp"}, {"device", "uninstall"}, {"device", "shell"}} {
 		find(t, app, p...)
@@ -190,6 +190,7 @@ func TestPath(t *testing.T) {
 		"device catalog": "devices catalog",
 		"device list":    "devices list",
 		"device stop":    "devices stop", // devicefarm's --orphans hint
+		"device prepare": "devices prepare",
 		"start":          "daemon start",
 		"gc":             "daemon gc",
 		"lease":          "lease",

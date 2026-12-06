@@ -13,7 +13,16 @@ import {
   type Harness,
   type Reply,
 } from '../../test/render.js'
-import { duration, nodeOf, startsAt, typeOf } from './DevicesTab.js'
+import {
+  age,
+  duration,
+  nodeOf,
+  prepChip,
+  prepPollMs,
+  prepTiming,
+  startsAt,
+  typeOf,
+} from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
@@ -635,6 +644,301 @@ describe('Test devices', () => {
       await until(() => deleted.length === 2, 'the end')
       assert.deepEqual(deleted, [`${API}/leases/L-m1`, `${API}/leases/L-b1`])
       assert(harness.node.requests.length > 0)
+    })
+  })
+
+  describe('preparation', () => {
+    const minutesAgo = (minutes: number): string =>
+      new Date(Date.now() - minutes * 60_000).toISOString()
+    /** Five shared phones, one per preparation chip, and a mock with none. */
+    const prepared = (): unknown => ({
+      ok: true,
+      devices: [
+        {
+          id: 'ip@k',
+          hub: 'k',
+          localId: 'ip',
+          platform: 'ios',
+          kind: 'device',
+          name: 'iPhone 13 Pro',
+          ready: true,
+          prep: { state: 'preparing', step: 'webdriveragent' },
+        },
+        {
+          id: 'ip2@k',
+          hub: 'k',
+          localId: 'ip2',
+          platform: 'ios',
+          kind: 'device',
+          name: 'iPhone 15',
+          ready: true,
+          available: false,
+          prep: { state: 'preparing', step: 'address' },
+        },
+        {
+          id: 'mf@k',
+          hub: 'k',
+          localId: 'mf',
+          platform: 'mock',
+          name: 'mock-failed',
+          ready: true,
+          available: true,
+          prep: {
+            state: 'failed',
+            step: 'webdriveragent',
+            reason: 'developer profile not trusted',
+          },
+        },
+        {
+          id: 'px@k',
+          hub: 'k',
+          localId: 'px',
+          platform: 'android',
+          kind: 'device',
+          name: 'Pixel 8 Black',
+          ready: true,
+          available: true,
+          prep: {
+            state: 'ready',
+            reason: 'no Wi-Fi IPv4 address; join the test network',
+          },
+        },
+        {
+          id: 'gs@k',
+          hub: 'k',
+          localId: 'gs',
+          platform: 'android',
+          kind: 'device',
+          name: 'Galaxy S23',
+          ready: true,
+          available: true,
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.5.23',
+            source: 'adb',
+            readAt: minutesAgo(4),
+          },
+        },
+        {
+          id: 'm-9@k',
+          hub: 'k',
+          localId: 'm-9',
+          platform: 'mock',
+          name: 'm-9',
+          ready: true,
+          available: true,
+        },
+      ],
+    })
+
+    it('shows each phone’s chip: preparing with its step, not ready, no address, or its address with its age', async () => {
+      open('manager', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+      })
+      await table()
+      await until(() => row('gs@k').textContent!.includes('10.10.5.23'))
+      assert.match(row('ip@k').textContent!, /Preparing — WebDriverAgent/)
+      assert.match(row('ip@k').textContent!, /Preparing(?! —)/)
+      assert.match(row('ip2@k').textContent!, /Preparing — address/)
+      assert.match(
+        row('mf@k').textContent!,
+        /Not ready: developer profile not trusted/,
+      )
+      assert.match(
+        row('px@k').textContent!,
+        /No address: no Wi-Fi IPv4 address; join the test network/,
+      )
+      assert.match(row('gs@k').textContent!, /10\.10\.5\.23 · read 4 m ago/)
+      assert.equal(row('m-9@k').querySelector('.m-testdevices__prep'), null)
+      const has = (name: string): boolean =>
+        screen.queryByRole('button', { name }) != null
+      // Retry on the not-ready and the no-address chips only.
+      assert.equal(has('Retry preparing mock-failed'), true)
+      assert.equal(has('Retry preparing Pixel 8 Black'), true)
+      assert.equal(has('Retry preparing iPhone 13 Pro'), false)
+      assert.equal(has('Retry preparing Galaxy S23'), false)
+      // The phone without an address is still leasable; a preparing one
+      // and the failed one are not, whatever the listing says of them.
+      assert.equal(has('Lease Pixel 8 Black'), true)
+      assert.equal(has('Lease iPhone 13 Pro'), false)
+      assert.equal(has('Lease mock-failed'), false)
+    })
+
+    it('Retry posts to the device’s prepare route, and shows the engine’s refusal', async () => {
+      const posted: string[] = []
+      open('manager', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+        [`POST ${API}/devices/px%40k/prepare`]: (url: string) => {
+          posted.push(url)
+          return new Response(
+            JSON.stringify({ ok: true, device: { id: 'px@k' } }),
+          )
+        },
+        [`POST ${API}/devices/mf%40k/prepare`]: (url: string) => {
+          posted.push(url)
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: { code: 'USAGE', message: 'device mf is not prepared' },
+            }),
+            { status: 400 },
+          )
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Retry preparing Pixel 8 Black',
+        }),
+      )
+      await screen.findByText('Preparing Pixel 8 Black')
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Retry preparing mock-failed' }),
+      )
+      await screen.findByText('device mf is not prepared')
+      assert.deepEqual(posted, [
+        `${API}/devices/px%40k/prepare`,
+        `${API}/devices/mf%40k/prepare`,
+      ])
+    })
+
+    it('offers Retry only to a manager, on cards too', async () => {
+      open('developer', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+      })
+      await table()
+      await until(() => row('mf@k').textContent!.includes('Not ready'))
+      assert.equal(
+        screen.queryByRole('button', { name: /^Retry preparing/ }) == null,
+        true,
+      )
+      cleanup()
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: prepared(),
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await screen.findByRole('list', { name: 'Shared devices' })
+        await until(() => row('px@k').textContent!.includes('No address'))
+        assert.equal(
+          screen.queryByRole('button', {
+            name: 'Retry preparing Pixel 8 Black',
+          }) != null,
+          true,
+        )
+      } finally {
+        restore()
+      }
+    })
+
+    it('reads the devices again on its own while a phone prepares, and shows each step as it comes', async () => {
+      const saved = { ...prepTiming }
+      prepTiming.preparingMs = 40
+      prepTiming.preparedMs = 60_000
+      const steps = [
+        { state: 'preparing', step: 'webdriveragent' },
+        { state: 'preparing', step: 'address' },
+        { state: 'ready' },
+      ]
+      let reads = 0
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: () => {
+            const prep = steps[Math.min(reads, steps.length - 1)]!
+            reads++
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                devices: [
+                  {
+                    id: 'ip@k',
+                    hub: 'k',
+                    platform: 'ios',
+                    kind: 'device',
+                    name: 'iPhone 13 Pro',
+                    ready: true,
+                    available: prep.state === 'ready',
+                    prep,
+                    ...(prep.state === 'ready'
+                      ? {
+                          address: {
+                            ipv4: '10.10.6.23',
+                            source: 'wda',
+                            readAt: new Date().toISOString(),
+                          },
+                        }
+                      : {}),
+                  },
+                ],
+              }),
+            )
+          },
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await table()
+        await until(() =>
+          row('ip@k').textContent!.includes('10.10.6.23 · read just now'),
+        )
+        const settled = reads
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        assert.equal(reads, settled, 'no quick poll once it is ready')
+      } finally {
+        Object.assign(prepTiming, saved)
+      }
+    })
+
+    it('polls quickly while a phone prepares, slowly while any is prepared, and not at all otherwise', () => {
+      assert.equal(prepPollMs([]), undefined)
+      assert.equal(prepPollMs([{ id: 'a', platform: 'mock' }]), undefined)
+      assert.equal(
+        prepPollMs([{ id: 'a', platform: 'ios', prep: { state: 'failed' } }]),
+        prepTiming.preparedMs,
+      )
+      assert.equal(
+        prepPollMs([
+          { id: 'a', platform: 'ios', prep: { state: 'failed' } },
+          { id: 'b', platform: 'ios', prep: { state: 'preparing' } },
+        ]),
+        prepTiming.preparingMs,
+      )
+    })
+
+    it('words the chip for each state, and an age', () => {
+      const now = new Date('2030-01-01T01:00:00Z')
+      assert.equal(prepChip({}, now), undefined)
+      assert.equal(
+        prepChip({ prep: { state: 'preparing' } }, now)?.label,
+        'Preparing — starting',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'preparing', step: 'other' } }, now)?.label,
+        'Preparing — other',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'failed' } }, now)?.label,
+        'Not ready: preparation failed',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'ready' } }, now)?.label,
+        'No address: not read yet',
+      )
+      assert.equal(
+        prepChip(
+          {
+            prep: { state: 'ready' },
+            address: { ipv4: '10.0.0.2', source: 'wda', readAt: 'junk' },
+          },
+          now,
+        )?.label,
+        '10.0.0.2',
+      )
+      assert.equal(age('2030-01-01T00:59:30Z', now), 'just now')
+      assert.equal(age('2030-01-01T00:55:00Z', now), '5 m ago')
+      assert.equal(age('2029-12-31T23:55:00Z', now), '1 h 5 m ago')
     })
   })
 

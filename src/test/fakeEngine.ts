@@ -103,6 +103,20 @@ export function setFakeAdminListing(
 }
 
 /**
+ * Sets what the fake engine's front socket lists at `GET /v1/devices`, as
+ * they are; undefined puts back `mock-1` and `mock-2`.
+ */
+export function setFakeFrontListing(
+  home: string,
+  devices: unknown[] | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-front-devices.json')
+  if (devices == null) rmSync(file, { force: true })
+  else writeFileSync(file, JSON.stringify(devices))
+}
+
+/**
  * Makes the fake engine's admin socket answer `GET /v1/devices` with
  * status 200 and this body as it is (an engine whose listing is not
  * JSON); undefined puts back the listing.
@@ -287,14 +301,17 @@ function frontHandler(
           if (!res.writableFinished) log({ ...entry, closedEarly: true })
         })
       }
-      if (req.method === 'GET' && route === '/v1/devices')
+      if (req.method === 'GET' && route === '/v1/devices') {
+        const front = path.join(home, 'fake-engine-front-devices.json')
         json(200, {
-          devices: [
-            { id: 'mock-1', platform: 'mock' },
-            { id: 'mock-2', platform: 'mock' },
-          ],
+          devices: existsSync(front)
+            ? (JSON.parse(readFileSync(front, 'utf8')) as unknown[])
+            : [
+                { id: 'mock-1', platform: 'mock' },
+                { id: 'mock-2', platform: 'mock' },
+              ],
         })
-      else if (req.method === 'POST' && route === '/v1/leases') {
+      } else if (req.method === 'POST' && route === '/v1/leases') {
         let label: unknown
         try {
           label = (

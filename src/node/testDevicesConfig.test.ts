@@ -38,6 +38,7 @@ import {
   CAPTURE_PRIME_MAX_MS,
   discoveredReport,
   ownDevices,
+  reportKey,
   findXctestrun,
   parseXcodeMajor,
   runXcodebuild,
@@ -444,6 +445,90 @@ describe("A node's device configuration", function () {
     await until(() => h.reports.length === 4, 5000, 'the link-up report')
     assert.deepEqual(h.reports[3], [{ id: 'w-3' }])
     assert.deepEqual(ownDevices([{ id: 'a@w@x' }, 'x', { id: '' }], 'w'), [])
+  })
+
+  it('reports a phone’s prep and address; a re-read that only moves readAt is no new report', async () => {
+    const phone = (ipv4: string | undefined, readAt: string): unknown => ({
+      id: 'R5CT@w',
+      platform: 'android',
+      kind: 'device',
+      prep: {
+        state: 'ready',
+        ...(ipv4 == null
+          ? {
+              reason: 'no Wi-Fi IPv4 address; join the test network',
+              retryAt: '2030-01-01T00:05:00Z',
+            }
+          : {}),
+      },
+      ...(ipv4 == null
+        ? {}
+        : {
+            address: { ipv4, mac: 'aa:bb:cc:dd:ee:ff', source: 'adb', readAt },
+          }),
+    })
+    const h = await harness('prep', {
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          devices: [phone('10.10.5.23', '2030-01-01T00:00:00Z')],
+        }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.deepEqual(h.reports[0], [
+      {
+        id: 'R5CT',
+        platform: 'android',
+        kind: 'device',
+        prep: { state: 'ready' },
+        address: {
+          ipv4: '10.10.5.23',
+          mac: 'aa:bb:cc:dd:ee:ff',
+          source: 'adb',
+          readAt: '2030-01-01T00:00:00Z',
+        },
+      },
+    ])
+    setFakeAdminListing(h.home, {
+      devices: [phone('10.10.5.23', '2030-01-01T00:30:00Z')],
+    })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(h.reports.length, 1, 'the same address read later')
+    setFakeAdminListing(h.home, { devices: [phone(undefined, '')] })
+    await until(() => h.reports.length === 2, 5000, 'the lost address')
+    assert.deepEqual(h.reports[1], [
+      {
+        id: 'R5CT',
+        platform: 'android',
+        kind: 'device',
+        prep: {
+          state: 'ready',
+          reason: 'no Wi-Fi IPv4 address; join the test network',
+          retryAt: '2030-01-01T00:05:00Z',
+        },
+      },
+    ])
+    // A malformed prep or address is dropped, not the device.
+    assert.deepEqual(
+      ownDevices(
+        [
+          {
+            id: 'x@w',
+            prep: { step: 'address' },
+            address: { ipv4: '10.0.0.1' },
+          },
+        ],
+        'w',
+      ),
+      [{ id: 'x' }],
+    )
+    assert.equal(
+      reportKey([
+        { id: 'a', address: { ipv4: '1.2.3.4', source: 'mock', readAt: '1' } },
+      ]),
+      reportKey([
+        { id: 'a', address: { ipv4: '1.2.3.4', source: 'mock', readAt: '2' } },
+      ]),
+    )
   })
 
   it('a listing that is not JSON is a skipped report, said once; the node goes on and reports the next listing', async () => {
@@ -1435,6 +1520,58 @@ describe("A node's WebDriverAgent build", function () {
       if (previous == null) delete process.env.MAESTRO_RUNNER_HOME
       else process.env.MAESTRO_RUNNER_HOME = previous
     }
+  })
+
+  it('prepares the shared iPhones that are failed or have no address again once a build is done, and none after a failed build', async () => {
+    const listing = {
+      devices: [
+        {
+          ...PHONES[0]!,
+          prep: { state: 'failed', step: 'webdriveragent', reason: 'x' },
+        },
+        {
+          ...PHONES[1]!,
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.6.20',
+            source: 'wda',
+            readAt: '2026-12-09T00:00:00Z',
+          },
+        },
+        {
+          ...PHONES[2]!,
+          prep: { state: 'ready', reason: 'Choose an Apple team' },
+        },
+        {
+          ...PHONES[3]!,
+          prep: { state: 'failed', step: 'webdriveragent', reason: 'x' },
+        },
+        PHONES[4]!,
+        { ...PHONES[5]!, prep: { state: 'ready' } },
+      ],
+    }
+    const prepares = (home: string): string[] =>
+      fakeAdminRequests(home)
+        .filter(
+          (request) =>
+            request.method === 'POST' && request.url.endsWith('/prepare'),
+        )
+        .map((request) => request.url)
+    const built = await wdaHarness('wdaprep')
+    setFakeAdminListing(built.h.home, listing)
+    await built.h.node.wdaBuild(wdaRequest())
+    await built.h.node.wdaIdle()
+    // Not UDID-2 (ready, with its address), UDID-4 (not shared), the
+    // simulator or the Pixel.
+    assert.deepEqual(prepares(built.h.home), [
+      '/v1/devices/IPAD-3/prepare',
+      '/v1/devices/UDID-1/prepare',
+    ])
+    const failed = await wdaHarness('wdaprepfail', { fail: 'error: no' })
+    setFakeAdminListing(failed.h.home, listing)
+    await failed.h.node.wdaBuild(wdaRequest())
+    await failed.h.node.wdaIdle()
+    assert.deepEqual(prepares(failed.h.home), [])
   })
 
   it('on Xcode 27 raises the deployment target; a failed build sends xcodebuild’s last lines and leaves nothing behind', async () => {

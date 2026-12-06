@@ -368,7 +368,7 @@ type rewriter struct {
 var (
 	urlRe        = regexp.MustCompile(`(^|\s)(https?://\S*)`)
 	maestroDPath = regexp.MustCompile(`maestro-d ([A-Za-z][A-Za-z0-9_-]*)( [A-Za-z][A-Za-z0-9_-]*)?`)
-	deviceVerbRe = regexp.MustCompile(`\bdevice (catalog|create|delete|start|stop)\b`)
+	deviceVerbRe = regexp.MustCompile(`\bdevice (catalog|create|delete|start|stop|prepare)\b`)
 	daemonWordRe = regexp.MustCompile("`(start|serve|stop|status|ps|attach|detach|gc)`")
 	bareNameRe   = regexp.MustCompile(`maestro-d([^-A-Za-z]|$)`)
 	// runnerLine is an upstream `maestro-runner [global flags] <path>`

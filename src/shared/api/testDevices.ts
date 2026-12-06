@@ -2,6 +2,7 @@ import {
   asArray,
   asBoolean,
   asEither,
+  asMaybe,
   asNull,
   asNumber,
   asObject,
@@ -84,6 +85,30 @@ export interface DeviceHold {
   expiresAt?: string
 }
 
+/**
+ * A shared phone's preparation on its node's engine: `preparing` (`step`
+ * is `webdriveragent` or `address`), `failed` (an iPhone whose
+ * WebDriverAgent did not work; `reason` says why) or `ready` (leasable;
+ * `reason` says why it has no address). `retryAt` (RFC 3339) is the next
+ * attempt for a `failed` phone or a `ready` one without an address.
+ */
+export interface DevicePrep {
+  state: string
+  step?: string
+  reason?: string
+  retryAt?: string
+}
+
+/** A phone's own Wi-Fi IPv4 address (and, on Android, its MAC there), read at `readAt` from `source`. */
+export interface DeviceAddress {
+  ipv4?: string
+  mac?: string
+  /** `wda`, `adb` or `mock`. */
+  source: string
+  /** RFC 3339. */
+  readAt: string
+}
+
 /** A device a node's engine found, from its last report. */
 export interface DiscoveredDevice {
   /** The engine's local id. */
@@ -96,6 +121,10 @@ export interface DiscoveredDevice {
   state?: string
   lease?: DeviceHold
   reservations?: DeviceHold[]
+  /** A shared phone's preparation; only Mason's engine reports it. */
+  prep?: DevicePrep
+  /** A prepared phone's own Wi-Fi address (not its host's). */
+  address?: DeviceAddress
 }
 
 /** A discovered device beside the configuration: whether it is shared. */
@@ -384,6 +413,25 @@ const asDeviceHold = asObject<DeviceHold>({
   expiresAt: asOptional(asString),
 })
 
+/** A malformed `prep` or `address` is dropped, never the device that carries it. */
+export const asDevicePrep = asMaybe(
+  asObject<DevicePrep>({
+    state: asString,
+    step: asOptional(asString),
+    reason: asOptional(asString),
+    retryAt: asOptional(asString),
+  }),
+)
+
+export const asDeviceAddress = asMaybe(
+  asObject<DeviceAddress>({
+    ipv4: asOptional(asString),
+    mac: asOptional(asString),
+    source: asString,
+    readAt: asString,
+  }),
+)
+
 export const asDiscoveredDevice = asObject<DiscoveredDevice>({
   id: asString,
   name: asOptional(asString),
@@ -394,6 +442,8 @@ export const asDiscoveredDevice = asObject<DiscoveredDevice>({
   state: asOptional(asString),
   lease: asOptional(asDeviceHold),
   reservations: asOptional(asArray(asDeviceHold)),
+  prep: asDevicePrep,
+  address: asDeviceAddress,
 })
 
 export const asNodeDevice = asObject<NodeDevice>({
@@ -557,6 +607,10 @@ export interface EngineDevice {
   reservations?: EngineHold[]
   available?: boolean
   maxSec?: number
+  /** A shared phone's preparation on Mason's engine; leasable only once `ready`. */
+  prep?: DevicePrep
+  /** A prepared phone's own Wi-Fi address. */
+  address?: DeviceAddress
 }
 
 /** A lease as `GET`/`POST /api/v2/test-devices/leases` answers it: its id is `X-Maestro-Lease`. */
@@ -598,6 +652,8 @@ export const asEngineDevice = asObject<EngineDevice>({
   reservations: asOptional(asArray(asEngineHold)),
   available: asOptional(asBoolean),
   maxSec: asOptional(asNumber),
+  prep: asDevicePrep,
+  address: asDeviceAddress,
 })
 
 export const asEngineLease = asObject<EngineLease>({

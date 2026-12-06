@@ -795,6 +795,17 @@ func (c *Client) StopDeviceResult(ctx context.Context, id string, force bool) (*
 	return &out, nil
 }
 
+// PrepareDevice runs a shared phone's preparation again on Mason's engine
+// (POST /v1/devices/{id}/prepare): the WebDriverAgent step of an iPhone,
+// then the Wi-Fi address read. The device's listing as it starts.
+func (c *Client) PrepareDevice(ctx context.Context, id string) (*DeviceResult, error) {
+	var out DeviceResult
+	if e := c.call(ctx, http.MethodPost, devPath(id, "/prepare"), nil, &out); e != nil {
+		return nil, e
+	}
+	return &out, nil
+}
+
 // providerPath is /v1/providers/{provider}/{what}, with ?hub= when hub is
 // set.
 func providerPath(provider, what, hub string) string {

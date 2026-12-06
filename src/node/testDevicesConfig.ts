@@ -40,6 +40,8 @@ import {
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSeedAnswer,
+  asDeviceAddress,
+  asDevicePrep,
   asWdaBuildRequest,
   type WdaBuildAnswer,
   type WdaBuildRequest,
@@ -909,6 +911,50 @@ export class TestDevicesNode {
     }
     if (this.options.built?.(event) !== true)
       log('WebDriverAgent: the master is away; it did not hear the build end')
+    if (event.error == null) await this.prepareIphones()
+  }
+
+  /**
+   * After a WebDriverAgent build: each shared iPhone the engine lists as
+   * `failed`, or `ready` with no address, is prepared again at once with
+   * the build, rather than at its next retry. A refusal (the phone is in
+   * use, an engine without the route) is logged and left to the retry.
+   */
+  private async prepareIphones(): Promise<void> {
+    const engine = this.options.engine()
+    if (engine == null) return
+    const offered = new Set(
+      (this.state?.devices ?? [])
+        .filter((device) => device.offered)
+        .map((device) => device.id),
+    )
+    for (const device of (await this.ownDevices()) ?? []) {
+      if (
+        device.platform !== 'ios' ||
+        device.kind !== 'device' ||
+        !offered.has(device.id) ||
+        !(
+          device.prep?.state === 'failed' ||
+          (device.prep?.state === 'ready' && device.address == null)
+        )
+      )
+        continue
+      try {
+        const answer = await engine.admin(
+          'POST',
+          `/v1/devices/${encodeURIComponent(device.id)}/prepare`,
+        )
+        this.options.log(
+          answer.status === 200
+            ? `WebDriverAgent: preparing ${device.id} again with the new build`
+            : `WebDriverAgent: ${device.id} was not prepared again (${answer.status}); its retry will`,
+        )
+      } catch (error) {
+        this.options.log(
+          `WebDriverAgent: ${device.id} was not prepared again: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
+    }
   }
 
   /** The engine's own devices (no cloud device, no mesh peer's), as the master is told of them. */
@@ -954,7 +1000,8 @@ export class TestDevicesNode {
       const capture = devices.some(isPhysicalIos)
         ? await this.capturePermission()
         : undefined
-      const text = JSON.stringify({ devices, capture })
+      // A changed address read time alone is not news (reportKey).
+      const text = JSON.stringify({ devices: reportKey(devices), capture })
       if (!force && text === this.lastReport) return
       if (this.options.report(devices, capture)) this.lastReport = text
     } catch (error) {
@@ -1248,6 +1295,20 @@ function seedDevicesOf(devices: PushedDevice[]): SeedDevice[] {
   }))
 }
 
+/**
+ * What makes a report new: the devices without their address's `readAt`,
+ * which a re-read that finds the same address (or a mock, at every
+ * listing) moves without changing anything the master uses.
+ */
+export const reportKey = (devices: DiscoveredDevice[]): string =>
+  JSON.stringify(
+    devices.map((device) =>
+      device.address == null
+        ? device
+        : { ...device, address: { ...device.address, readAt: undefined } },
+    ),
+  )
+
 /** An object without its undefined fields, as JSON carries it. */
 function definedOnly<T extends object>(value: T | undefined): T | undefined {
   if (value == null) return undefined
@@ -1294,6 +1355,8 @@ export function ownDevices(
           return hold == null ? [] : [hold]
         })
       : []
+    const prep = definedOnly(asDevicePrep(entry.prep))
+    const address = definedOnly(asDeviceAddress(entry.address))
     out.push({
       id,
       ...text('name'),
@@ -1304,6 +1367,8 @@ export function ownDevices(
       ...text('state'),
       ...(lease == null ? {} : { lease }),
       ...(reservations.length === 0 ? {} : { reservations }),
+      ...(prep == null ? {} : { prep }),
+      ...(address == null ? {} : { address }),
     })
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))

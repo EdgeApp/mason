@@ -40,7 +40,7 @@ import {
   type FakeConditioner,
 } from '../test/fakeConditioner.js'
 import { FakeDeviceFarm } from '../test/fakeDeviceFarm.js'
-import { fakeEngineBinary } from '../test/fakeEngine.js'
+import { fakeEngineBinary, setFakeFrontListing } from '../test/fakeEngine.js'
 import { seedSecret } from '../test/secrets.js'
 import { localOperator } from './roles.js'
 
@@ -568,6 +568,55 @@ describe('Every Mason screen at three widths', function () {
       engine: { binary: fakeEngineBinary(path.join(root, 'bin')) },
     })
     host = await c.startHost('host')
+    // The Devices tab's phones in each preparation state, beside the mocks:
+    // ready with its address, not ready with xcodebuild's one line, and no
+    // address with its reason.
+    setFakeFrontListing(path.join(root, 'cluster', 'master-daemon'), [
+      { id: 'mock-1', platform: 'mock' },
+      { id: 'mock-2', platform: 'mock' },
+      ...[
+        {
+          id: '00008110-0006098A02FA801E',
+          name: 'iPhone 13 Pro',
+          platform: 'ios',
+          model: 'iPhone14,2',
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.6.23',
+            source: 'wda',
+            readAt: new Date().toISOString(),
+          },
+        },
+        {
+          id: '00008110-000A1B2C3D4E5F60',
+          name: 'iPhone 15',
+          platform: 'ios',
+          model: 'iPhone15,4',
+          prep: {
+            state: 'failed',
+            step: 'webdriveragent',
+            reason:
+              'Signing for "WebDriverAgentRunner" requires a development team. Select a development team in the Signing & Capabilities editor.',
+          },
+        },
+        {
+          id: '3A181FDJH004WG',
+          name: 'Pixel 8 Black',
+          platform: 'android',
+          model: 'Pixel 8',
+          prep: {
+            state: 'ready',
+            reason: 'no Wi-Fi IPv4 address; join the test network',
+          },
+        },
+      ].map((phone) => ({
+        kind: 'device',
+        state: 'connected',
+        ready: true,
+        available: phone.prep.state === 'ready',
+        ...phone,
+      })),
+    ])
     const master = c.master.master!
     await master.settings.set(localOperator, 'host', {
       origin: origin(host),

@@ -1017,6 +1017,65 @@ describe('Node device configuration on the master', function () {
       assert.equal(u.devices.view('mldsa65:w').capture, undefined)
     })
 
+    it('keeps a reported phone’s prep and address across the link, and drops a malformed one, never the device', async () => {
+      const u = unit()
+      const link = await u.connect('mldsa65:w', (method, params) =>
+        method === 'testDevices.seed'
+          ? { seed: null }
+          : { revision: (params as TestDevicesConfig).revision, appliedAt: 1 },
+      )
+      const address = {
+        ipv4: '10.10.5.23',
+        mac: 'aa:bb:cc:dd:ee:ff',
+        source: 'adb',
+        readAt: '2030-01-01T00:00:00Z',
+      }
+      u.devices.methods().events['testDevices.discovered']!(
+        {
+          devices: [
+            {
+              id: 'R5CT',
+              platform: 'android',
+              prep: { state: 'ready' },
+              address,
+            },
+            {
+              id: 'iphone',
+              platform: 'ios',
+              kind: 'device',
+              prep: { state: 'preparing', step: 'webdriveragent' },
+            },
+            { id: 'odd', prep: { step: 'address' }, address: { ipv4: 1 } },
+          ],
+        },
+        link as unknown as Link,
+      )
+      const view = asNodeDevicesView(
+        JSON.parse(JSON.stringify(u.devices.view('mldsa65:w'))),
+      )
+      // As JSON carries it: a field the cleaner left undefined is absent.
+      assert.deepEqual(
+        JSON.parse(
+          JSON.stringify(
+            view.discovered.map(({ id, prep, address }) => ({
+              id,
+              prep,
+              address,
+            })),
+          ),
+        ),
+        [
+          { id: 'R5CT', prep: { state: 'ready' }, address },
+          {
+            id: 'iphone',
+            prep: { state: 'preparing', step: 'webdriveragent' },
+          },
+          { id: 'odd' },
+        ],
+      )
+      u.devices.stop()
+    })
+
     it('unshares: at once when free; after the lease or reservation ends when held, or once the device is gone; at once when the manager ends the lease', async () => {
       const u = unit()
       const ended: unknown[] = []
@@ -1627,7 +1686,9 @@ describe('Node device configuration on the master', function () {
           `/api/v2/nodes/${encodeURIComponent(fp)}`,
         )
         assert.equal(refused.status, 409, refused.text)
-        await controlRequest(co.master.dir, 'nodes.remove', { fingerprint: fp })
+        await controlRequest(co.master.dir, 'nodes.remove', {
+          fingerprint: fp,
+        })
         const got = await co.api(
           'GET',
           `/api/v2/nodes/${encodeURIComponent(fp)}/devices`,

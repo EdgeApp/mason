@@ -458,10 +458,26 @@ func printDevices(w io.Writer, devs []daemon.DeviceInfo) {
 	for _, d := range devs {
 		leaseW = max(leaseW, len(leaseCell(d)))
 	}
+	// A Mason engine's listing carries a shared phone's preparation: PREP
+	// and ADDRESS follow STATE, as wide as their longest values over every
+	// listed device (one may carry an address without prep).
+	prepped := false
+	prepW, addrW := len("PREP"), len("ADDRESS")
+	for _, d := range devs {
+		prepped = prepped || d.Prep != nil
+		prepW = max(prepW, len(prepCell(d)))
+		addrW = max(addrW, len(addressCell(d)))
+	}
+	prepCols := func(p, a string) string {
+		if !prepped {
+			return ""
+		}
+		return fmt.Sprintf("%-*s %-*s ", prepW, p, addrW, a)
+	}
 	if leases {
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", "ATTACHED", leaseW, "LEASE", locW, "LOCATION", provHdr, "NAME")
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %s%-9s %-*s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", prepCols("PREP", "ADDRESS"), "ATTACHED", leaseW, "LEASE", locW, "LOCATION", provHdr, "NAME")
 	} else {
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", "ATTACHED", locW, "LOCATION", provHdr, "NAME")
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %s%-9s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", prepCols("PREP", "ADDRESS"), "ATTACHED", locW, "LOCATION", provHdr, "NAME")
 	}
 	for _, d := range devs {
 		state := d.State
@@ -488,12 +504,37 @@ func printDevices(w io.Writer, devs []daemon.DeviceInfo) {
 		if d.BootedBy == daemon.BootedByDaemon && d.Provider == "" {
 			name += " [booted by daemon]"
 		}
+		prep := prepCols(prepCell(d), addressCell(d))
 		if leases {
-			fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, att, leaseW, leaseCell(d), locW, loc(d), prov(d), strings.TrimSpace(name))
+			fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %s%-9s %-*s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, prep, att, leaseW, leaseCell(d), locW, loc(d), prov(d), strings.TrimSpace(name))
 			continue
 		}
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, att, locW, loc(d), prov(d), strings.TrimSpace(name))
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %s%-9s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, prep, att, locW, loc(d), prov(d), strings.TrimSpace(name))
 	}
+}
+
+// prepCell is a device's PREP: "preparing (<step>)", "failed" or "ready";
+// "-" for a device the engine does not prepare.
+func prepCell(d daemon.DeviceInfo) string {
+	switch {
+	case d.Prep == nil:
+		return "-"
+	case d.Prep.State == daemon.PrepPreparing && d.Prep.Step != "":
+		return d.Prep.State + " (" + d.Prep.Step + ")"
+	}
+	return d.Prep.State
+}
+
+// addressCell is a device's ADDRESS: its Wi-Fi IPv4 address; for a ready
+// phone without one, "-" and the reason; otherwise "-".
+func addressCell(d daemon.DeviceInfo) string {
+	switch {
+	case d.Address != nil && d.Address.IPv4 != "":
+		return d.Address.IPv4
+	case d.Prep != nil && d.Prep.State == daemon.PrepReady && d.Prep.Reason != "":
+		return "- " + d.Prep.Reason
+	}
+	return "-"
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +894,7 @@ var (
 		common.StringFlag("devicefarm-profile", "With --orphans: release Device Farm sessions with this AWS profile", nil,
 			func(o *daemonOpts, v string) { o.dfCreds.Profile = v }),
 	})
+	devicePrepareFlags = common.FlagSet(daemonSelectFlags, daemonSpawnFlags[:1], targetFlags)
 )
 
 var daemonDeviceCommand = &cli.Command{
@@ -964,6 +1006,36 @@ its unfinished leases and boot duties still cover.`, deviceStopFlags),
 				} else {
 					fmt.Printf("%s stopped%s\n", id, minutesNote(res.Device.DeviceMinutes))
 				}
+				return nil
+			}),
+		},
+		{
+			Name:      "prepare",
+			Usage:     "Prepare a shared phone again on a Mason node: WebDriverAgent, then its Wi-Fi address",
+			ArgsUsage: "<device-id>",
+			Description: common.FlagHelp(`On a Mason node, a shared iPhone or Android phone is prepared before it can
+be leased: an iPhone's WebDriverAgent is checked, then the phone's Wi-Fi
+address is read. This runs it again at once, for a phone that is not ready
+or has no address. It needs testDevices.manage, and the phone must be idle.`, devicePrepareFlags),
+			SkipFlagParsing: true,
+			Action: withArgs(devicePrepareFlags, func(ctx context.Context, o *daemonOpts, args []string) error {
+				if len(args) != 1 {
+					return daemon.Errorf(daemon.CodeUsage, "usage: %s <device-id>", daemon.Cmd("device prepare"))
+				}
+				client, err := connectDaemon(ctx, o, false)
+				if err != nil {
+					return err
+				}
+				res, err := client.PrepareDevice(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				if o.JSON {
+					res.Envelope = daemon.Envelope{OK: true}
+					common.PrintJSON(os.Stdout, res)
+					return nil
+				}
+				fmt.Printf("Preparing %s\n", args[0])
 				return nil
 			}),
 		},
