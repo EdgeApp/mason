@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createTlsServer } from 'node:tls'
-import type { AddressInfo } from 'node:net'
+import { connect, type AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { createCertificate } from '../node/certificate.js'
@@ -13,7 +15,8 @@ import {
   type Identity,
 } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
-import { IN_PROCESS } from '../master/nodes.js'
+import { IN_PROCESS, type NodeRecord } from '../master/nodes.js'
+import { controlRequest } from '../node/control.js'
 import { nodeMain, type MainIO } from '../node/main.js'
 import { version } from '../version.js'
 import {
@@ -31,6 +34,7 @@ import {
   MAX_MESSAGE,
   PROTOCOL_MAJOR,
   STREAM_WINDOW,
+  streamDuplex,
   type MethodTable,
 } from './link.js'
 import {
@@ -52,6 +56,7 @@ async function worker(
     {
       role: 'worker',
       data: path.join(root, name),
+      port: 0,
       linkPort: 0,
       listen: '127.0.0.1',
       heartbeatMs: 0,
@@ -198,6 +203,68 @@ describe('Master-dialed links', function () {
       'x:70000',
     ])
       assert.throws(() => parseAddress(bad))
+  })
+
+  it('U4.1 parses machine:tm-<id>[:port], a test machine reached through the relay, and refuses a malformed id', () => {
+    assert.deepEqual(parseAddress('machine:tm-abcdef2345'), {
+      host: 'machine:tm-abcdef2345',
+      port: 9310,
+    })
+    assert.deepEqual(parseAddress('machine:tm-abcdef2345:9311'), {
+      host: 'machine:tm-abcdef2345',
+      port: 9311,
+    })
+    for (const bad of [
+      'machine:',
+      'machine:tm-abc',
+      'machine:tm-ABCDEF2345',
+      'machine:tm-abcdef2341',
+      'machine:tm-abcdef23456',
+      'machine:xx-abcdef2345',
+      'machine:tm-abcdef2345:0',
+      'machine:tm-abcdef2345:70000',
+    ])
+      assert.throws(() => parseAddress(bad), /Invalid/)
+  })
+
+  it('U4.2 the registry dials a machine: node through relay.forward(id, port) and a nomac: node through pools.tunnel', async () => {
+    const relayedNode = await worker('relayed')
+    const macNode = await worker('mac')
+    const m = await master('m')
+    try {
+      const forwards: Array<[string, number]> = []
+      const tunnels: Array<[string, number]> = []
+      // The fake relay and tunnel reach each worker's link listener on loopback.
+      m.master!.relay.forward = async (machine, port): Promise<Duplex> => {
+        forwards.push([machine, port])
+        return connect({ host: '127.0.0.1', port })
+      }
+      m.master!.pools.tunnel = async (host, port): Promise<Duplex> => {
+        tunnels.push([host, port])
+        return connect({ host: '127.0.0.1', port })
+      }
+      const relayedRecord = await m.registry!.add(
+        `machine:tm-abcdef2345:${relayedNode.link!.port}`,
+        keyOf(relayedNode),
+      )
+      assert.equal(relayedRecord.host, 'machine:tm-abcdef2345')
+      const macRecord = await m.registry!.add(
+        `nomac:ses_mac:${macNode.link!.port}`,
+        keyOf(macNode),
+      )
+      assert.equal(macRecord.host, 'nomac:ses_mac')
+      await until(
+        () =>
+          m.registry!.link(relayedRecord.fingerprint) != null &&
+          m.registry!.link(macRecord.fingerprint) != null,
+      )
+      assert.deepEqual(forwards[0], ['tm-abcdef2345', relayedNode.link!.port])
+      assert.deepEqual(tunnels[0], ['nomac:ses_mac', macNode.link!.port])
+    } finally {
+      await m.close()
+      await macNode.close()
+      await relayedNode.close()
+    }
   })
 
   it('pairs a worker once with its key, sets it up from the master and redials it', async () => {
@@ -817,6 +884,92 @@ describe('Master-dialed links', function () {
     m.close()
   })
 
+  it('carries a stream as a duplex: 20 MB both ways byte-identical, a slow reader pacing the writer, and either side closing the other', async () => {
+    let served: Duplex | undefined
+    let paced: { written: boolean } | undefined
+    const aborts: string[] = []
+    const [m] = linkPair(
+      {},
+      {
+        streams: {
+          echo: (stream): void => {
+            const duplex = streamDuplex(stream)
+            duplex.on('error', () => undefined)
+            duplex.pipe(duplex)
+          },
+          pour: (stream): void => {
+            const state = { written: false }
+            paced = state
+            const duplex = streamDuplex(stream)
+            duplex.on('error', () => undefined)
+            duplex.write(
+              Buffer.alloc(STREAM_WINDOW * 3, 2),
+              () => (state.written = true),
+            )
+          },
+          hold: (stream): void => {
+            stream.once('abort', (reason: string) => aborts.push(reason))
+            served = streamDuplex(stream)
+            served.on('error', () => undefined)
+          },
+        },
+      },
+    )
+    // 20 MB through and back, in order and whole.
+    const size = 20 * 1024 * 1024
+    const payload = randomBytes(size)
+    const echo = streamDuplex(m.openStream('echo'))
+    const back = createHash('sha256')
+    let length = 0
+    const done = new Promise<void>((resolve, reject) => {
+      echo.on('data', (chunk: Buffer) => {
+        back.update(chunk)
+        length += chunk.length
+      })
+      echo.once('end', resolve)
+      echo.once('error', reject)
+    })
+    for (let at = 0; at < size; at += 300_000)
+      if (!echo.write(payload.subarray(at, at + 300_000)))
+        await once(echo, 'drain')
+    echo.end()
+    await done
+    assert.equal(length, size)
+    assert.equal(
+      back.digest('hex'),
+      createHash('sha256').update(payload).digest('hex'),
+    )
+
+    // A reader that takes nothing holds the writer to one window.
+    const slow = streamDuplex(m.openStream('pour'))
+    await until(() => slow.readableLength >= STREAM_WINDOW)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(paced!.written, false)
+    assert(slow.readableLength <= STREAM_WINDOW)
+    let taken = 0
+    slow.on('data', (chunk: Buffer) => (taken += chunk.length))
+    await until(() => taken === STREAM_WINDOW * 3)
+    assert.equal(paced!.written, true)
+
+    // Destroying one end aborts the stream, which destroys the other.
+    const near = streamDuplex(m.openStream('hold'))
+    await until(() => served != null)
+    const closed = new Promise((resolve) => served!.once('close', resolve))
+    near.destroy()
+    await closed
+    assert.deepEqual(aborts, ['Stream closed'])
+    served = undefined
+    const far = streamDuplex(m.openStream('hold'))
+    const failed = new Promise<Error>((resolve) => far.once('error', resolve))
+    await until(() => served != null)
+    served!.destroy(new Error('gone'))
+    assert.match((await failed).message, /^gone$/)
+    // Closing the link aborts what is still open.
+    const dropped = new Promise<Error>((resolve) => slow.once('error', resolve))
+    m.close()
+    assert.match((await dropped).message, /^Link closed$/)
+  })
+
   it('caps collected streams and closes a link whose heartbeat goes unanswered', async () => {
     const [m] = linkPair(
       {},
@@ -923,6 +1076,7 @@ describe('Master-dialed links', function () {
       {
         role: 'worker',
         data: path.join(root, 'w'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
@@ -1077,78 +1231,49 @@ describe('Master-dialed links', function () {
       program: () => [],
     }
     try {
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 0)
-      assert.equal(lines.pop(), 'No nodes are paired.')
+      assert.deepEqual(await controlRequest(m.dir, 'nodes.list'), [])
+      const paired = (await controlRequest(m.dir, 'nodes.add', {
+        address: addressOf(node),
+        key: keyOf(node),
+      })) as NodeRecord
+      assert.equal(paired.role, 'worker')
+      assert.equal(paired.fingerprint, node.identity.fingerprint)
+      assert.equal(paired.host, '127.0.0.1')
+      assert.equal(paired.port, node.link!.port)
+      const listed = (await controlRequest(m.dir, 'nodes.list')) as NodeRecord[]
+      assert.equal(listed.length, 1)
+      assert.equal(listed[0]!.fingerprint, node.identity.fingerprint)
+      assert.equal(listed[0]!.role, 'worker')
+      assert.equal(listed[0]!.connected, true)
       assert.equal(
-        await nodeMain(
-          [
-            'nodes',
-            'add',
-            '--data',
-            m.dir,
-            '--address',
-            addressOf(node),
-            '--key',
-            keyOf(node),
-          ],
-          io,
-        ),
-        0,
+        await controlRequest(m.dir, 'nodes.remove', {
+          fingerprint: node.identity.fingerprint,
+        }),
+        null,
       )
-      assert.match(
-        lines.pop()!,
-        new RegExp(
-          `^Paired worker .* \\(${node.identity.fingerprint}\\) at 127\\.0\\.0\\.1:${node.link!.port}$`,
-        ),
+      assert.deepEqual(await controlRequest(m.dir, 'nodes.list'), [])
+      await assert.rejects(
+        controlRequest(m.dir, 'nodes.remove', {
+          fingerprint: node.identity.fingerprint,
+        }),
+        /No such node/,
       )
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 0)
-      assert.match(
-        lines.pop()!,
-        new RegExp(`^${node.identity.fingerprint}  worker  .*  linked$`),
-      )
-      assert.equal(
-        await nodeMain(['nodes', 'list', '--data', m.dir, '--json'], io),
-        0,
-      )
-      assert.equal(
-        JSON.parse(lines.pop()!)[0].fingerprint,
-        node.identity.fingerprint,
-      )
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'add', '--data', m.dir, '--address', addressOf(node)],
-          io,
-        ),
-        1,
-      )
-      assert.match(errors.pop()!, /Usage: mason nodes add/)
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'remove', node.identity.fingerprint, '--data', m.dir],
-          io,
-        ),
-        0,
-      )
-      assert.equal(lines.pop(), `Removed ${node.identity.fingerprint}`)
-      assert.equal(
-        await nodeMain(
-          ['nodes', 'remove', node.identity.fingerprint, '--data', m.dir],
-          io,
-        ),
-        1,
-      )
-      assert.match(errors.pop()!, /No such node/)
+      // `nodes` is the mason CLI's now; masond only points there.
       assert.equal(
         await nodeMain(['nodes', 'frobnicate', '--data', m.dir], io),
         1,
       )
-      assert.match(errors.pop()!, /^Usage:/)
+      assert.deepEqual(errors, [
+        '`nodes` is a mason command now: run `mason nodes …`',
+      ])
+      assert.deepEqual(lines, [])
       // A worker has no nodes; a stopped master says it is not running.
-      assert.equal(await nodeMain(['nodes', 'list', '--data', node.dir], io), 1)
-      assert.match(errors.pop()!, /Unknown control command/)
+      await assert.rejects(
+        controlRequest(node.dir, 'nodes.list'),
+        /Unknown control command/,
+      )
       await m.close()
-      assert.equal(await nodeMain(['nodes', 'list', '--data', m.dir], io), 1)
-      assert.match(errors.pop()!, /not running/)
+      await assert.rejects(controlRequest(m.dir, 'nodes.list'), /not running/)
     } finally {
       await m.close()
       await node.close()

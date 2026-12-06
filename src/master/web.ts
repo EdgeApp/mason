@@ -1,12 +1,16 @@
 import type express from 'express'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
 import { accountsApi } from './accountsApi.js'
-import { masterApi } from './api.js'
+import { authenticate, masterApi } from './api.js'
 import { backupApi } from './backupApi.js'
 import { buildsApi } from './buildsApi.js'
 import { cloudApi } from './cloudApi.js'
 import { cloudHostsApi } from './cloudHostsApi.js'
 import { storageApi } from './storageApi.js'
+import { testStorageApi } from './testStorageApi.js'
+import { testMachinesApi } from './testMachinesApi.js'
+import { addressesApi } from './addressesApi.js'
+import { snapshotsApi } from './snapshotsApi.js'
 import { appleApi } from '../apple/api.js'
 import { masterPages } from './pages.js'
 import { invitationRoutes } from './invitations.js'
@@ -18,6 +22,7 @@ import type { Master } from './runtime.js'
 import { nodeInfoRoutes, releaseInfo } from '../node/nodeInfo.js'
 import type { NodeInfo } from '../shared/api/index.js'
 import { version } from '../version.js'
+import { engineInfo } from '../node/engine.js'
 import { secretsApi } from './secretsApi.js'
 import { adminApi } from './adminApi.js'
 import { masterReader, nodeViews } from './reads.js'
@@ -25,6 +30,13 @@ import { readApi } from '../node/readApi.js'
 import { masterCatalogApi, masterCatalogShell } from './catalogPages.js'
 import { cookie } from '../auth/routes.js'
 import { MASTER_SESSION_COOKIE } from './auth.js'
+import { cliLoginRoutes } from './cliLogin.js'
+import { cliVersionGate, oldestCliVersion } from '../shared/cliVersion.js'
+import { testDevicesRoutes } from '../node/testDevices.js'
+import { deviceTicketRoutes } from './deviceTickets.js'
+import { logsApi } from './logs/api.js'
+import { openSearchApi } from './logs/openSearchApi.js'
+import { masterPrincipalsApi } from './principals.js'
 
 export interface MasterWebContext extends WebAppContext {
   configured: () => boolean
@@ -45,9 +57,10 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
   }
   const masterOrigin = origin('master')
   const hostOrigin = origin('host')
+  const running = context.version ?? version
   return {
     role: 'master',
-    version,
+    version: running,
     ...(masterOrigin == null ? {} : { masterOrigin }),
     ...(hostOrigin == null ? {} : { hostOrigin }),
     setupNeeded: !context.configured(),
@@ -60,6 +73,8 @@ export function masterNodeInfo(context: MasterWebContext): NodeInfo {
     state: 'ok',
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
+    cli: { oldest: oldestCliVersion(running) },
+    ...engineInfo(context.engine?.()),
   }
 }
 
@@ -68,6 +83,18 @@ export function masterApp(context: MasterWebContext): express.Express {
   const app = nodeWebApp(context)
   const master = context.master
   app.use(nodeInfoRoutes(() => masterNodeInfo(context)))
+  // Every other /api/ request from a CLI this master does not accept is 426,
+  // also one the host forwarded (it carries the CLI's version).
+  app.use(cliVersionGate('master', context.version ?? version))
+  // The device engine's API, before any body parser: bodies stream through.
+  app.use(
+    testDevicesRoutes({
+      engine: () => context.testDevices?.(),
+      authenticate: authenticate(master),
+    }),
+  )
+  // Device tickets for worker pages, outside the engine's API above.
+  app.use(deviceTicketRoutes(master))
   // The pages' reads, which the host answers the same from its cache.
   app.use(readApi(masterReader(master, context)))
   app.use(adminApi(master))
@@ -89,7 +116,13 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(backupApi(master))
   app.use(cloudHostsApi(master))
   app.use(storageApi(master, master.spacesOptions))
+  app.use(testStorageApi(master))
   app.use(cloudApi(master))
+  // Before masterApi: its 8 MB body parser reads an init script first.
+  app.use(testMachinesApi(master))
+  // Before masterApi, whose /api/v2 catch-all answers 404.
+  app.use(addressesApi(master))
+  app.use(snapshotsApi(master))
   app.use(appleApi(master))
   // Before the wizard's and the projects' routes: its larger body limit parses first.
   app.use(secretsApi(master))
@@ -98,6 +131,18 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(runsApi(master))
   // Relayed to the host, which answers from its cache and storage.
   app.use(buildsApi(master))
+  // `mason login`: its start and poll have no caller yet.
+  app.use(cliLoginRoutes(master))
+  // Before logsApi, whose /api/v2/logs prefix authenticates every request
+  // under it: these routes authenticate once, on their own.
+  app.use(openSearchApi(master))
+  // The audit log, ahead of masterApi's /api/v2 catch-all.
+  app.use(logsApi({ logs: master.logs, authenticate: authenticate(master) }))
+  // Node device configuration and lease holders' names, before masterApi's
+  // catch-all.
+  app.use(master.nodeDevices.routes(master))
+  app.use(master.wda.routes(master))
+  app.use(masterPrincipalsApi(master, master.database.db))
   app.use(
     masterApi({
       keys: master.keys,
@@ -106,7 +151,16 @@ export function masterApp(context: MasterWebContext): express.Express {
       registry: master.registry,
       nodeDetails: (fingerprint) => master.nodeDetails(fingerprint),
       nodeManager: (fingerprint) => master.nodeManager(fingerprint),
+      relayReaches: (actor, machine) => master.relay.reaches(actor, machine),
       nodes: () => nodeViews(master),
+      mesh: () => master.mesh.status(),
+      meshRename: async (actor, fingerprint, meshName, confirm) =>
+        await master.mesh.rename(actor, fingerprint, meshName, confirm),
+      deviceFarm: {
+        view: async (actor) => await master.deviceFarm.view(actor),
+        change: async (actor, change) =>
+          await master.changeDeviceFarm(actor, change),
+      },
       apple: {
         status: () => master.apple.status(),
         signIn: async (actor, appleId, password) =>

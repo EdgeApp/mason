@@ -1,0 +1,1818 @@
+{
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image.",
+  "digitalocean": {
+    "regions": [
+      {
+        "name": "New York 1",
+        "slug": "nyc1",
+        "available": true
+      },
+      {
+        "name": "San Francisco 1",
+        "slug": "sfo1",
+        "available": false
+      },
+      {
+        "name": "New York 3",
+        "slug": "nyc3",
+        "available": true
+      },
+      {
+        "name": "Amsterdam 3",
+        "slug": "ams3",
+        "available": true
+      },
+      {
+        "name": "Frankfurt 1",
+        "slug": "fra1",
+        "available": true
+      }
+    ],
+    "sizes": [
+      {
+        "slug": "s-1vcpu-512mb-10gb",
+        "memory": 512,
+        "vcpus": 1,
+        "disk": 10,
+        "price_monthly": 4,
+        "price_hourly": 0.00595,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-1vcpu-1gb",
+        "memory": 1024,
+        "vcpus": 1,
+        "disk": 25,
+        "price_monthly": 6,
+        "price_hourly": 0.00893,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-1vcpu-2gb",
+        "memory": 2048,
+        "vcpus": 1,
+        "disk": 50,
+        "price_monthly": 12,
+        "price_hourly": 0.01786,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-2vcpu-2gb",
+        "memory": 2048,
+        "vcpus": 2,
+        "disk": 60,
+        "price_monthly": 18,
+        "price_hourly": 0.02679,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-2vcpu-4gb",
+        "memory": 4096,
+        "vcpus": 2,
+        "disk": 80,
+        "price_monthly": 24,
+        "price_hourly": 0.03571,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-2vcpu-4gb-amd",
+        "memory": 4096,
+        "vcpus": 2,
+        "disk": 80,
+        "price_monthly": 28,
+        "price_hourly": 0.04167,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic AMD"
+      },
+      {
+        "slug": "s-4vcpu-8gb",
+        "memory": 8192,
+        "vcpus": 4,
+        "disk": 160,
+        "price_monthly": 48,
+        "price_hourly": 0.07143,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      },
+      {
+        "slug": "s-8vcpu-16gb",
+        "memory": 16384,
+        "vcpus": 8,
+        "disk": 320,
+        "price_monthly": 96,
+        "price_hourly": 0.14286,
+        "regions": [
+          "ams3",
+          "fra1",
+          "nyc1",
+          "nyc3"
+        ],
+        "available": true,
+        "description": "Basic"
+      }
+    ],
+    "images": [
+      {
+        "id": 252246858,
+        "name": "AMD AI/ML Ready Image",
+        "distribution": "Ubuntu",
+        "slug": "gpu-amd-base",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 252254616,
+        "name": "NVIDIA AI/ML Ready Image",
+        "distribution": "Ubuntu",
+        "slug": "gpu-h100x1-base",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 252259884,
+        "name": "NVIDIA AI/ML Ready with NVLink",
+        "distribution": "Ubuntu",
+        "slug": "gpu-h100x8-base",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 254094671,
+        "name": "8 x64",
+        "distribution": "Rocky Linux",
+        "slug": "rockylinux-8-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 254847045,
+        "name": "10 x64",
+        "distribution": "Rocky Linux",
+        "slug": "rockylinux-10-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 254847446,
+        "name": "9 x64",
+        "distribution": "Rocky Linux",
+        "slug": "rockylinux-9-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 254848628,
+        "name": "44 x64",
+        "distribution": "Fedora",
+        "slug": "fedora-44-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 254851732,
+        "name": "43 x64",
+        "distribution": "Fedora",
+        "slug": "fedora-43-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255149533,
+        "name": "13 x64",
+        "distribution": "Debian",
+        "slug": "debian-13-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255361964,
+        "name": "AlmaLinux 10",
+        "distribution": "AlmaLinux",
+        "slug": "almalinux-10-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255362276,
+        "name": "AlmaLinux 9",
+        "distribution": "AlmaLinux",
+        "slug": "almalinux-9-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255362579,
+        "name": "10 Stream x64",
+        "distribution": "CentOS",
+        "slug": "centos-stream-10-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255376115,
+        "name": "AlmaLinux 8",
+        "distribution": "AlmaLinux",
+        "slug": "almalinux-8-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255376148,
+        "name": "9 Stream x64",
+        "distribution": "CentOS",
+        "slug": "centos-stream-9-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255376809,
+        "name": "26.04 (LTS) x64",
+        "distribution": "Ubuntu",
+        "slug": "ubuntu-26-04-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255376831,
+        "name": "24.04 (LTS) x64",
+        "distribution": "Ubuntu",
+        "slug": "ubuntu-24-04-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      },
+      {
+        "id": 255379449,
+        "name": "22.04 (LTS) x64",
+        "distribution": "Ubuntu",
+        "slug": "ubuntu-22-04-x64",
+        "public": true,
+        "type": "base",
+        "regions": [
+          "sfo1",
+          "nyc3",
+          "nyc1",
+          "fra1",
+          "ams3"
+        ]
+      }
+    ]
+  },
+  "platforms": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms",
+    "status": 200,
+    "answer": {
+      "platforms": [
+        {
+          "os": "almalinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "debian",
+          "version": "13",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "44",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "43",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "26.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "22.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        }
+      ],
+      "skipped": 3,
+      "failed": []
+    }
+  },
+  "resolution": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms?minCores=2&minMemoryGb=4&request=ubuntu%40%3E%3D24.04+%3C26",
+    "status": 200,
+    "answer": {
+      "platforms": [
+        {
+          "os": "almalinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "debian",
+          "version": "13",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "44",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "43",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "26.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "22.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        }
+      ],
+      "skipped": 3,
+      "failed": [],
+      "resolution": {
+        "version": "24.04",
+        "provider": "digitalocean do-test",
+        "region": "nyc1",
+        "size": "s-2vcpu-4gb",
+        "cores": 2,
+        "memoryGb": 4,
+        "diskGb": 80,
+        "priceHourly": 0.03571,
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": false,
+          "snapshot": true
+        }
+      }
+    }
+  },
+  "unmatched": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms?request=debian%40%3E%3D99",
+    "status": 422,
+    "answer": {
+      "error": "No platform satisfies debian@>=99",
+      "failed": []
+    }
+  },
+  "failed": {
+    "accounts": [
+      "do-test",
+      "do-refused"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms",
+    "status": 200,
+    "answer": {
+      "platforms": [
+        {
+          "os": "almalinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "debian",
+          "version": "13",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "44",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "43",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "26.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "22.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ]
+        }
+      ],
+      "skipped": 3,
+      "failed": [
+        {
+          "provider": "digitalocean",
+          "account": "do-refused",
+          "kind": "auth",
+          "reason": "DigitalOcean GET /regions: 401 Unable to authenticate you"
+        }
+      ]
+    }
+  },
+  "unanswered": {
+    "accounts": [
+      "do-refused"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms",
+    "status": 502,
+    "answer": {
+      "error": "No test-machine provider answered: digitalocean do-refused: DigitalOcean GET /regions: 401 Unable to authenticate you",
+      "failed": [
+        {
+          "provider": "digitalocean",
+          "account": "do-refused",
+          "kind": "auth",
+          "reason": "DigitalOcean GET /regions: 401 Unable to authenticate you"
+        }
+      ]
+    }
+  },
+  "create": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines",
+    "status": 201,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "creating",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4"
+    }
+  },
+  "createFailed": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines",
+    "status": 201,
+    "answer": {
+      "id": "tm-bcdefghijk",
+      "platform": {
+        "os": "debian",
+        "version": "12",
+        "arch": "x64"
+      },
+      "cores": 1,
+      "memoryGb": 1,
+      "diskGb": 25,
+      "region": "nyc3",
+      "provider": "fixture",
+      "capabilities": {
+        "publicIp": false,
+        "addressPair": false,
+        "snapshot": false
+      },
+      "state": "creating",
+      "purpose": "nightly package check",
+      "labels": [],
+      "owner": "key:k2",
+      "createdAt": 1796032800000,
+      "expiresAt": 1796034600000,
+      "initSha256": "9d6555ec3d7de28cf909d4effa80d6f309081cd15061b82115d5effbea2e7be3"
+    }
+  },
+  "show": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "ready",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0
+    }
+  },
+  "showFailed": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-bcdefghijk",
+    "status": 200,
+    "answer": {
+      "id": "tm-bcdefghijk",
+      "platform": {
+        "os": "debian",
+        "version": "12",
+        "arch": "x64"
+      },
+      "cores": 1,
+      "memoryGb": 1,
+      "diskGb": 25,
+      "region": "nyc3",
+      "provider": "fixture",
+      "capabilities": {
+        "publicIp": false,
+        "addressPair": false,
+        "snapshot": false
+      },
+      "state": "init-failed",
+      "reason": "init script failed",
+      "purpose": "nightly package check",
+      "labels": [],
+      "owner": "key:k2",
+      "createdAt": 1796032800000,
+      "expiresAt": 1796034600000,
+      "initSha256": "9d6555ec3d7de28cf909d4effa80d6f309081cd15061b82115d5effbea2e7be3",
+      "initExit": 3
+    }
+  },
+  "list": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines",
+    "status": 200,
+    "answer": [
+      {
+        "id": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "cores": 2,
+        "memoryGb": 4,
+        "diskGb": 80,
+        "region": "nyc3",
+        "provider": "digitalocean do-test",
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": true,
+          "snapshot": true
+        },
+        "state": "ready",
+        "purpose": "mason machine create devbox",
+        "labels": [
+          "ci",
+          "nightly"
+        ],
+        "owner": "key:k1",
+        "createdAt": 1796029200000,
+        "readyAt": 1796029295000,
+        "expiresAt": 1796036400000,
+        "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+        "initExit": 0
+      }
+    ]
+  },
+  "listAll": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines?all=1",
+    "status": 200,
+    "answer": [
+      {
+        "id": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "cores": 2,
+        "memoryGb": 4,
+        "diskGb": 80,
+        "region": "nyc3",
+        "provider": "digitalocean do-test",
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": true,
+          "snapshot": true
+        },
+        "state": "ready",
+        "purpose": "mason machine create devbox",
+        "labels": [
+          "ci",
+          "nightly"
+        ],
+        "owner": "key:k1",
+        "createdAt": 1796029200000,
+        "readyAt": 1796029295000,
+        "expiresAt": 1796036400000,
+        "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+        "initExit": 0
+      },
+      {
+        "id": "tm-bcdefghijk",
+        "platform": {
+          "os": "debian",
+          "version": "12",
+          "arch": "x64"
+        },
+        "cores": 1,
+        "memoryGb": 1,
+        "diskGb": 25,
+        "region": "nyc3",
+        "provider": "fixture",
+        "capabilities": {
+          "publicIp": false,
+          "addressPair": false,
+          "snapshot": false
+        },
+        "state": "init-failed",
+        "reason": "init script failed",
+        "purpose": "nightly package check",
+        "labels": [],
+        "owner": "key:k2",
+        "createdAt": 1796032800000,
+        "expiresAt": 1796034600000,
+        "initSha256": "9d6555ec3d7de28cf909d4effa80d6f309081cd15061b82115d5effbea2e7be3",
+        "initExit": 3
+      }
+    ]
+  },
+  "logs": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij/logs?after=0",
+    "status": 200,
+    "answer": {
+      "state": "ready",
+      "chunks": [
+        {
+          "seq": 1,
+          "at": 1796029260000,
+          "data": "Setting up the machine\n"
+        },
+        {
+          "seq": 2,
+          "at": 1796029270000,
+          "data": "Installing packages\n"
+        },
+        {
+          "seq": 3,
+          "at": 1796029280000,
+          "data": "Done\n"
+        },
+        {
+          "seq": 4,
+          "at": 1796029290000,
+          "data": "Init finished\n"
+        }
+      ],
+      "done": true
+    }
+  },
+  "destroy": {
+    "accounts": [],
+    "method": "DELETE",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 202,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "destroying",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0
+    }
+  },
+  "destroyed": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "destroyed",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "destroyedAt": 1796034900000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0
+    }
+  },
+  "spend": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/spend?by=key",
+    "status": 200,
+    "answer": {
+      "month": "2026-11",
+      "by": "key",
+      "rows": [
+        {
+          "key": "key:k1",
+          "machines": 3,
+          "hours": 4.5,
+          "dollars": 0.16
+        },
+        {
+          "key": "key:k2",
+          "machines": 1,
+          "hours": 0.5,
+          "dollars": 0.0045
+        }
+      ],
+      "total": 0.1645,
+      "snapshots": {
+        "count": 2,
+        "dollars": 0.0123
+      }
+    }
+  },
+  "spendProject": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/spend?by=project&month=2026-10",
+    "status": 200,
+    "answer": {
+      "month": "2026-10",
+      "by": "project",
+      "rows": [
+        {
+          "project": "web",
+          "machines": 2,
+          "hours": 12.25,
+          "dollars": 0.4375
+        },
+        {
+          "project": "none",
+          "machines": 1,
+          "hours": 1,
+          "dollars": 0.00893
+        }
+      ],
+      "total": 0.44643,
+      "snapshots": {
+        "count": 1,
+        "dollars": 0.144
+      }
+    }
+  },
+  "restore": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/restore",
+    "status": 202,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "restoring",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0,
+      "restore": {
+        "id": 1,
+        "snapshot": "ts-abcdefghij",
+        "state": "running",
+        "startedAt": 1796030400000
+      }
+    }
+  },
+  "showRestored": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "ready",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0,
+      "restore": {
+        "id": 1,
+        "snapshot": "ts-abcdefghij",
+        "state": "done",
+        "startedAt": 1796030400000,
+        "endedAt": 1796030520000
+      }
+    }
+  },
+  "showFromSnapshot": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-cdefghijkl",
+    "status": 200,
+    "answer": {
+      "id": "tm-cdefghijkl",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "state": "ready",
+      "purpose": "e3",
+      "labels": [
+        "ci"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796031000000,
+      "readyAt": 1796031090000,
+      "expiresAt": 1796032800000,
+      "fromSnapshot": "ts-abcdefghij"
+    }
+  },
+  "logsSequence": {
+    "create": [
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-abcdefghij/logs?after=0",
+        "status": 200,
+        "answer": {
+          "state": "creating",
+          "chunks": [],
+          "done": false
+        }
+      },
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-abcdefghij/logs?after=0",
+        "status": 200,
+        "answer": {
+          "state": "initializing",
+          "chunks": [
+            {
+              "seq": 1,
+              "at": 1796029260000,
+              "data": "Setting up the machine\n"
+            }
+          ],
+          "done": false
+        }
+      },
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-abcdefghij/logs?after=1",
+        "status": 200,
+        "answer": {
+          "state": "ready",
+          "chunks": [
+            {
+              "seq": 2,
+              "at": 1796029270000,
+              "data": "Installing packages\n"
+            },
+            {
+              "seq": 3,
+              "at": 1796029280000,
+              "data": "Done\n"
+            }
+          ],
+          "done": false
+        }
+      },
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-abcdefghij/logs?after=3",
+        "status": 200,
+        "answer": {
+          "state": "ready",
+          "chunks": [
+            {
+              "seq": 4,
+              "at": 1796029290000,
+              "data": "Init finished\n"
+            }
+          ],
+          "done": true
+        }
+      }
+    ],
+    "createFailed": [
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-bcdefghijk/logs?after=0",
+        "status": 200,
+        "answer": {
+          "state": "initializing",
+          "chunks": [
+            {
+              "seq": 1,
+              "at": 1796032830000,
+              "data": "+ apt-get install -y missing-package\n"
+            }
+          ],
+          "done": false
+        }
+      },
+      {
+        "accounts": [],
+        "method": "GET",
+        "path": "/api/v2/test-machines/tm-bcdefghijk/logs?after=1",
+        "status": 200,
+        "answer": {
+          "state": "init-failed",
+          "chunks": [
+            {
+              "seq": 2,
+              "at": 1796032840000,
+              "data": "E: Unable to locate package missing-package"
+            }
+          ],
+          "done": true
+        }
+      }
+    ]
+  },
+  "claim": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/address",
+    "status": 200,
+    "answer": {
+      "name": "pair-1.example.com",
+      "ip": "203.0.113.10",
+      "region": "nyc3",
+      "machine": "tm-abcdefghij",
+      "assignedAt": 1796032800000
+    }
+  },
+  "claimAgain": {
+    "accounts": [],
+    "method": "POST",
+    "path": "/api/v2/test-machines/tm-abcdefghij/address",
+    "status": 409,
+    "answer": {
+      "error": "Machine tm-abcdefghij already has pair-1.example.com"
+    }
+  },
+  "showPaired": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines/tm-abcdefghij",
+    "status": 200,
+    "answer": {
+      "id": "tm-abcdefghij",
+      "platform": {
+        "os": "ubuntu",
+        "version": "24.04",
+        "arch": "x64"
+      },
+      "cores": 2,
+      "memoryGb": 4,
+      "diskGb": 80,
+      "region": "nyc3",
+      "provider": "digitalocean do-test",
+      "capabilities": {
+        "publicIp": true,
+        "addressPair": true,
+        "snapshot": true
+      },
+      "addressPair": {
+        "name": "pair-1.example.com",
+        "ip": "203.0.113.10"
+      },
+      "state": "ready",
+      "purpose": "mason machine create devbox",
+      "labels": [
+        "ci",
+        "nightly"
+      ],
+      "owner": "key:k1",
+      "createdAt": 1796029200000,
+      "readyAt": 1796029295000,
+      "expiresAt": 1796036400000,
+      "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+      "initExit": 0
+    }
+  },
+  "listPaired": {
+    "accounts": [],
+    "method": "GET",
+    "path": "/api/v2/test-machines",
+    "status": 200,
+    "answer": [
+      {
+        "id": "tm-abcdefghij",
+        "platform": {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64"
+        },
+        "cores": 2,
+        "memoryGb": 4,
+        "diskGb": 80,
+        "region": "nyc3",
+        "provider": "digitalocean do-test",
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": true,
+          "snapshot": true
+        },
+        "addressPair": {
+          "name": "pair-1.example.com",
+          "ip": "203.0.113.10"
+        },
+        "state": "ready",
+        "purpose": "mason machine create devbox",
+        "labels": [
+          "ci",
+          "nightly"
+        ],
+        "owner": "key:k1",
+        "createdAt": 1796029200000,
+        "readyAt": 1796029295000,
+        "expiresAt": 1796036400000,
+        "initSha256": "4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4",
+        "initExit": 0
+      }
+    ]
+  },
+  "release": {
+    "accounts": [],
+    "method": "DELETE",
+    "path": "/api/v2/test-machines/tm-abcdefghij/address",
+    "status": 200,
+    "answer": {
+      "released": "pair-1.example.com"
+    }
+  },
+  "releaseNone": {
+    "accounts": [],
+    "method": "DELETE",
+    "path": "/api/v2/test-machines/tm-abcdefghij/address",
+    "status": 404,
+    "answer": {
+      "error": "Machine tm-abcdefghij has no address pair"
+    }
+  }
+}

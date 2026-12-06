@@ -1,0 +1,34 @@
+{
+  "id": 2,
+  "slug": "golden-c",
+  "name": "Golden",
+  "repository": "https://github.com/fixtures/golden-c.git",
+  "format": "pipeline",
+  "timeoutSeconds": 14400,
+  "enabled": false,
+  "position": 0,
+  "defaultBranch": "master",
+  "script": {},
+  "repositories": [],
+  "tagPushes": false,
+  "webhookSecret": {
+    "set": false
+  },
+  "apps": [
+    {
+      "id": 3,
+      "bundleId": "app.edge.goldenc",
+      "name": "Golden",
+      "platforms": [
+        "android"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "pattern": "master",
+      "mode": "request"
+    }
+  ],
+  "secrets": []
+}

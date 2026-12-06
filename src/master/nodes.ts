@@ -10,8 +10,10 @@ import { CLOSE, Link, type MethodTable } from '../link/link.js'
 import { dialWire, parseAddress, type Address } from '../link/network.js'
 import type { Wire } from '../link/wire.js'
 import { version as masonVersion } from '../version.js'
+import { cutMeshName, MESH_NAME_MAX, nodeName } from '../node/engine.js'
 import { migrateMaster } from './schema.js'
 import { SETUP_LABEL } from '../pipeline/graph.js'
+import { withoutScreen } from './testDevicesSettings.js'
 
 export interface NodeRecord {
   id: number
@@ -30,6 +32,10 @@ export interface NodeRecord {
   addedAt: number
   lastSeen?: number
   connected: boolean
+  /** Its name in the cluster mesh; null until it has one (and always for the in-process worker). */
+  meshName: string | null
+  /** The port its engine's mesh listener takes, as it reported it; null until it does. */
+  meshPort: number | null
 }
 
 const asRow = asObject({
@@ -50,11 +56,99 @@ const asRow = asObject({
   last_seen: (value: unknown): number | undefined =>
     value === null ? undefined : asNumber(value),
   removed: asNumber,
+  mesh_name: (value: unknown): string | null =>
+    value == null ? null : asString(value),
+  mesh_port: (value: unknown): number | null =>
+    value == null ? null : asNumber(value),
 })
 type Row = ReturnType<typeof asRow>
 
 /** Host recorded for the worker running inside the master's process. */
 export const IN_PROCESS = 'in-process'
+
+/**
+ * Whether a node row is a member of the cluster mesh: paired, not removed,
+ * and not the in-process worker, which uses the master's own engine and
+ * carries the master's fingerprint. Every mesh rule skips the rows it
+ * refuses.
+ */
+export function meshMember(row: {
+  removed: number | boolean
+  host: string
+}): boolean {
+  return !row.removed && row.host !== IN_PROCESS
+}
+
+/** A mesh name: 1–32 of a-z, 0-9 and -. */
+export const isMeshName = (value: string): boolean =>
+  /^[a-z0-9-]{1,32}$/.test(value)
+
+/**
+ * The master's mesh name while its CA is being made and its backup pushed,
+ * before `mesh_ca` holds it, per database (`holdMasterMeshName`).
+ */
+const pendingMasterNames = new WeakMap<DatabaseSync, string>()
+
+/**
+ * Holds `name` as the master's mesh name while its `mesh_ca` row waits on
+ * a backup push, so no node pairing or relinking meanwhile is given it;
+ * `undefined` lets it go once the row is saved or the push failed.
+ */
+export function holdMasterMeshName(
+  db: DatabaseSync,
+  name: string | undefined,
+): void {
+  if (name == null) pendingMasterNames.delete(db)
+  else pendingMasterNames.set(db, name)
+}
+
+/**
+ * Whether a mesh name is taken in the cluster: by a member other than
+ * `except` (a fingerprint), or by the master (`mesh_ca.master_name`, or the
+ * name held while that row is pending). The word `master` names the master
+ * in every command, so it is never free to a node.
+ */
+export function meshNameTaken(
+  db: DatabaseSync,
+  meshName: string,
+  except?: string,
+): boolean {
+  if (meshName === MASTER_MESH && except !== MASTER_MESH) return true
+  if (except !== MASTER_MESH && pendingMasterNames.get(db) === meshName)
+    return true
+  const node = db
+    .prepare(
+      `SELECT 1 FROM nodes WHERE mesh_name=? AND removed=0 AND host<>? AND fingerprint<>?`,
+    )
+    .get(meshName, IN_PROCESS, except ?? '')
+  if (node != null) return true
+  return (
+    except !== MASTER_MESH &&
+    db.prepare('SELECT 1 FROM mesh_ca WHERE master_name=?').get(meshName) !=
+      null
+  )
+}
+
+/** `meshNameTaken`'s `except` for the master's own name. */
+export const MASTER_MESH = 'master'
+
+/**
+ * The first free mesh name from a base: the base itself, else `<base>-2`,
+ * `<base>-3` …, the base cut (`cutMeshName`) so the whole stays within 32
+ * characters, with one `-` before the number.
+ */
+export function freeMeshName(
+  db: DatabaseSync,
+  base: string,
+  except?: string,
+): string {
+  if (!meshNameTaken(db, base, except)) return base
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`
+    const candidate = cutMeshName(base, MESH_NAME_MAX - suffix.length) + suffix
+    if (!meshNameTaken(db, candidate, except)) return candidate
+  }
+}
 
 export interface NodeRegistryOptions {
   /** Methods the master accepts from a peer of this role. */
@@ -65,7 +159,8 @@ export interface NodeRegistryOptions {
   dialTimeoutMs?: number
   /**
    * The stream to a node that is not reached by address (a NoMac Mac, behind
-   * its SSH gateway), by its recorded host; plain TCP otherwise.
+   * its SSH gateway; a `machine:` test machine, through the SSH relay), by
+   * its recorded host; plain TCP otherwise.
    */
   transport?: (
     host: string,
@@ -159,7 +254,9 @@ export function asAssignment(value: unknown): NodeAssignment {
 }
 /**
  * The master's nodes: pairing, the links it dials to every paired node, and
- * redialing with jittered, capped backoff while a node is away.
+ * redialing with jittered, capped backoff while a node is away. It emits
+ * `'edited'` after each pairing, assignment and removal: they have no audit
+ * row, and the master backs up after them as after any settings edit.
  */
 export class NodeRegistry extends EventEmitter {
   private links = new Map<string, Link>()
@@ -206,6 +303,8 @@ export class NodeRegistry extends EventEmitter {
       addedAt: row.added_at,
       ...(row.last_seen == null ? {} : { lastSeen: row.last_seen }),
       connected: this.links.get(row.fingerprint)?.closed === false,
+      meshName: meshMember(row) ? row.mesh_name : null,
+      meshPort: meshMember(row) ? row.mesh_port : null,
     }
   }
 
@@ -318,14 +417,22 @@ export class NodeRegistry extends EventEmitter {
         .export({ type: 'spki', format: 'der' })
         .toString('base64')
       const now = this.now()
+      // A re-paired node keeps its mesh name unless another member took it
+      // meanwhile; a new one is named from its host name.
+      const meshName = freeMeshName(
+        this.db,
+        this.row(peer.fingerprint)?.mesh_name ?? nodeName(peer.hostname),
+        peer.fingerprint,
+      )
       this.db
         .prepare(
           // A new node runs setup until an administrator removes the label.
-          `INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen,version,labels)
-           VALUES(?,?,?,?,?,?,?,?,?,?,'["${SETUP_LABEL}"]')
+          `INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen,version,labels,mesh_name)
+           VALUES(?,?,?,?,?,?,?,?,?,?,'["${SETUP_LABEL}"]',?)
            ON CONFLICT(fingerprint) DO UPDATE SET public_key=excluded.public_key,certificate_hash=excluded.certificate_hash,
              role=excluded.role,host=excluded.host,port=excluded.port,name=excluded.name,added_at=excluded.added_at,
-             last_seen=excluded.last_seen,version=excluded.version,removed=0,type='',labels=excluded.labels`,
+             last_seen=excluded.last_seen,version=excluded.version,removed=0,type='',labels=excluded.labels,
+             mesh_name=excluded.mesh_name`,
         )
         .run(
           peer.fingerprint,
@@ -338,8 +445,16 @@ export class NodeRegistry extends EventEmitter {
           now,
           now,
           peer.version,
+          meshName,
         )
-      await this.attach(peer.fingerprint, wire, role, peer.version)
+      this.emit('edited')
+      await this.attach(
+        peer.fingerprint,
+        wire,
+        role,
+        peer.version,
+        peer.hostname,
+      )
       return this.get(peer.fingerprint)!
     } catch (error) {
       wire.close(CLOSE.refused)
@@ -360,7 +475,7 @@ export class NodeRegistry extends EventEmitter {
          ON CONFLICT(fingerprint) DO UPDATE SET last_seen=excluded.last_seen,version=excluded.version,removed=0`,
       )
       .run(fingerprint, IN_PROCESS, name, this.now(), this.now(), masonVersion)
-    await this.attach(fingerprint, wire, 'worker', masonVersion)
+    await this.attach(fingerprint, wire, 'worker', masonVersion, name)
   }
 
   /** Changes a node's name, type and labels and sends them to it; slots and workspace roots stay on the master. */
@@ -396,6 +511,7 @@ export class NodeRegistry extends EventEmitter {
         JSON.stringify(assigned.labels),
         fingerprint,
       )
+    this.emit('edited')
     await this.link(fingerprint)
       ?.request('node.configure', assigned)
       .catch(() => undefined)
@@ -404,13 +520,65 @@ export class NodeRegistry extends EventEmitter {
     return this.get(fingerprint)!
   }
 
-  /** Closes the node's link, tells it it was removed, and stops dialing it. */
+  /** Drops a removed node's screen entry from the `testSecrets` area. */
+  private forgetScreen(fingerprint: string, now: number): void {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE area='testSecrets'")
+      .get() as { value: string } | undefined
+    if (row == null) return
+    const value = withoutScreen(JSON.parse(row.value), fingerprint)
+    if (value == null) return
+    this.db
+      .prepare(
+        "UPDATE settings SET value=?,updated_at=? WHERE area='testSecrets'",
+      )
+      .run(JSON.stringify(value), now)
+  }
+
+  /**
+   * Closes the node's link, tells it it was removed, and stops dialing it.
+   * A mesh member's unexpired mesh certificates are revoked in the same
+   * transaction, so the removal's backup carries them; the in-process
+   * worker's row, which carries the master's fingerprint, revokes nothing.
+   * Its `node_devices` and `node_engines` rows and its screen's entry in
+   * the `testSecrets` area are deleted in the same transaction, except the
+   * master's own engine's.
+   */
   remove(fingerprint: string): void {
     const row = this.row(fingerprint)
     if (row == null || row.removed) throw new Error('No such node')
-    this.db
-      .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
-      .run(fingerprint)
+    const now = this.now()
+    const own = !this.db.isTransaction
+    if (own) this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare('UPDATE nodes SET removed=1 WHERE fingerprint=?')
+        .run(fingerprint)
+      if (meshMember(row))
+        this.db
+          .prepare(
+            'UPDATE mesh_certificates SET revoked_at=? WHERE node_fingerprint=? AND revoked_at IS NULL AND not_after > ?',
+          )
+          .run(now, fingerprint, now)
+      // Its device configuration and its screen's passwords (the
+      // testSecrets area's `screens` entry) go with it; under the master's
+      // own fingerprint (the in-process co-worker's row) they are the
+      // master's engine's, and stay.
+      if (fingerprint !== this.identity.fingerprint) {
+        this.db
+          .prepare('DELETE FROM node_devices WHERE node=?')
+          .run(fingerprint)
+        this.db
+          .prepare('DELETE FROM node_engines WHERE node=?')
+          .run(fingerprint)
+        this.forgetScreen(fingerprint, now)
+      }
+      if (own) this.db.exec('COMMIT')
+    } catch (error) {
+      if (own) this.db.exec('ROLLBACK')
+      throw error
+    }
+    this.emit('edited')
     clearTimeout(this.timers.get(fingerprint))
     this.timers.delete(fingerprint)
     const link = this.links.get(fingerprint)
@@ -426,11 +594,21 @@ export class NodeRegistry extends EventEmitter {
     this.emit('removed', fingerprint)
   }
 
+  /** Sets a member's mesh name; the caller revokes its certificates and audits it, in its transaction. */
+  setMeshName(fingerprint: string, meshName: string): void {
+    const row = this.row(fingerprint)
+    if (row == null || !meshMember(row)) throw new Error('No such node')
+    this.db
+      .prepare('UPDATE nodes SET mesh_name=? WHERE fingerprint=?')
+      .run(meshName, fingerprint)
+  }
+
   private async attach(
     fingerprint: string,
     wire: Wire,
     role: 'worker' | 'host',
     peerVersion: string,
+    peerHostname: string,
   ): Promise<void> {
     const link = new Link(wire, {
       localRole: 'master',
@@ -446,6 +624,7 @@ export class NodeRegistry extends EventEmitter {
     this.db
       .prepare('UPDATE nodes SET last_seen=?,version=? WHERE fingerprint=?')
       .run(this.now(), peerVersion, fingerprint)
+    this.nameMigrated(fingerprint, peerHostname)
     const named = this.row(fingerprint)?.name ?? fingerprint
     link.on('close', () => {
       // The name as it is now; the database is closed once the master stopped.
@@ -471,6 +650,25 @@ export class NodeRegistry extends EventEmitter {
       })
       .catch(() => undefined)
     this.emit('connected', fingerprint, link)
+  }
+
+  /**
+   * Names a member paired before the mesh (its `mesh_name` NULL) at its
+   * first link up, from the handshake's host name: the name its engine
+   * already runs under, so no device id changes. Never the in-process
+   * worker's row, and never from `nodes.name`, which an administrator may
+   * have changed.
+   */
+  private nameMigrated(fingerprint: string, peerHostname: string): void {
+    const row = this.row(fingerprint)
+    if (row == null || !meshMember(row) || row.mesh_name != null) return
+    const meshName = freeMeshName(this.db, nodeName(peerHostname), fingerprint)
+    this.db
+      .prepare(
+        'UPDATE nodes SET mesh_name=? WHERE fingerprint=? AND mesh_name IS NULL',
+      )
+      .run(meshName, fingerprint)
+    this.emit('edited')
   }
 
   /** Jittered exponential backoff, capped. */
@@ -545,6 +743,7 @@ export class NodeRegistry extends EventEmitter {
           wire,
           row.role as 'worker' | 'host',
           peer.version,
+          peer.hostname,
         )
         return true
       } catch (error) {

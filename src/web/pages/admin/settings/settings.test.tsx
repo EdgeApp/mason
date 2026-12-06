@@ -6,6 +6,8 @@ import {
   apiKey,
   card,
   held,
+  KEY_PERMISSIONS,
+  keyPermissionsFor,
   KEYS,
   keysFixture,
   openSettings,
@@ -18,7 +20,13 @@ import {
   text,
   toasted,
 } from '../../../test/settings.js'
-import { keyPrefix, keyRoles, roleWord } from './keys.js'
+import {
+  keyPrefix,
+  keyRoles,
+  permissionsWord,
+  roleAreas,
+  roleWord,
+} from './keys.js'
 import { day, listOf, isHttps } from './parts.js'
 
 afterEach(() => cleanup())
@@ -62,10 +70,15 @@ describe('Settings', () => {
         '#keys',
         '#github',
         '#host',
+        '#cluster',
         '#storage',
         '#signIn',
         '#cloud',
+        '#deviceFarm',
         '#nodeTypes',
+        '#logs',
+        '#testDevices',
+        '#testSecrets',
       ],
     )
     assert.equal(links[0]!.getAttribute('aria-current'), 'true')
@@ -74,12 +87,33 @@ describe('Settings', () => {
       'keys',
       'github',
       'host',
+      'cluster',
       'storage',
       'signIn',
       'cloud',
       'nodeTypes',
+      'logs',
+      'testDevices',
+      'testSecrets',
     ])
       assert.ok(document.getElementById(id), id)
+    // The cards come in the index's order: Cluster right after Host.
+    assert.deepEqual(
+      [...document.querySelectorAll('.m-settings__card[id]')]
+        .map((section) => section.id)
+        .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
+      ['host', 'cluster', 'storage'],
+    )
+    // Logs right after Node types, then Test devices and Test secrets last.
+    const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
+      (section) => section.id,
+    )
+    assert.deepEqual(cards.slice(-4), [
+      'nodeTypes',
+      'logs',
+      'testDevices',
+      'testSecrets',
+    ])
     fireEvent.click(links[2]!)
     assert.equal(links[2]!.getAttribute('aria-current'), 'true')
     assert.equal(links[0]!.getAttribute('aria-current'), null)
@@ -100,6 +134,7 @@ describe('Settings', () => {
           'apple.change',
           'keys.revoke',
           'keys.create',
+          'testDevices.manage',
         ]),
       },
       'manager',
@@ -667,7 +702,13 @@ describe('Settings → API keys', () => {
     assert.equal(rows.length, 3)
     assert.match(
       text(rows[0]!),
-      /ci-uploads.*Developer.*Active.*mason_v1_ab12c…/,
+      /ci-uploads.*Developer.*All of developer.*Active.*mason_v1_ab12c…/,
+    )
+    assert.deepEqual(
+      within(table)
+        .getAllByRole('columnheader')
+        .map((header) => text(header)),
+      ['Name', 'Role', 'Permissions', 'Created', 'State', 'Key', 'Actions'],
     )
     within(rows[0]!).getByRole('button', { name: 'Revoke ci-uploads' })
     assert.match(text(rows[1]!), /eddy-agent.*Tester.*Revoked/)
@@ -722,6 +763,11 @@ describe('Settings → API keys', () => {
         .map((option) => option.textContent),
       ['Developer', 'Tester', 'Manager'],
     )
+    const limit = within(sheet).getByRole('switch', {
+      name: 'Limit permissions',
+    })
+    assert.equal((limit as HTMLInputElement).checked, false)
+    assert.equal(within(sheet).queryByRole('group'), null)
     fireEvent.click(within(sheet).getByRole('button', { name: 'Create key' }))
     within(sheet).getByText('Enter a name.')
     type('Name', 'deploys', sheet)
@@ -794,6 +840,238 @@ describe('Settings → API keys', () => {
     await within(refused).findByText('That key’s role is higher than yours')
   })
 
+  it('says each key’s permissions: all of its role, or how many, with their names in a title', async () => {
+    openSettings({
+      [KEYS]: [
+        apiKey(),
+        apiKey({
+          id: '11111111111111111111111111111111',
+          name: 'one-thing',
+          role: 'tester',
+          permissions: ['testDevices.read'],
+        }),
+        apiKey({
+          id: '22222222222222222222222222222222',
+          name: 'two-things',
+          permissions: ['testDevices.read', 'testDevices.lease'],
+        }),
+      ],
+    })
+    const keys = await card(/API keys/)
+    const table = await within(keys).findByRole('table')
+    const cells = [...table.querySelectorAll('td[data-label="Permissions"]')]
+    assert.deepEqual(
+      cells.map((cell) => [
+        text(cell),
+        cell.querySelector('span')?.getAttribute('title') ?? null,
+      ]),
+      [
+        ['All of developer', null],
+        ['1 permission', 'testDevices.read'],
+        ['2 permissions', 'testDevices.read, testDevices.lease'],
+      ],
+    )
+  })
+
+  it('limits a new key to checked permissions of its role, grouped by area', async () => {
+    const create = recorder(() => ({
+      status: 201,
+      body: apiKey({
+        id: 'eeee0000eeee0000eeee0000eeee0000',
+        name: 'e2-form',
+        permissions: ['testDevices.read', 'testDevices.lease'],
+        token: 'mason_v1_eeee0000.s3cret',
+      }),
+    }))
+    const app = openSettings({ 'POST /api/v2/keys': create.reply })
+    const keys = await card(/API keys/)
+    await within(keys).findByText('ci-uploads')
+    assert.ok(!app.node.requests.includes(`GET ${KEY_PERMISSIONS}`))
+    fireEvent.click(within(keys).getByRole('button', { name: 'Create key' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    await requested(app, `GET ${KEY_PERMISSIONS}`)
+    type('Name', 'e2-form', sheet)
+    assert.equal(
+      (within(sheet).getByLabelText('Role') as HTMLSelectElement).value,
+      'developer',
+    )
+    fireEvent.click(
+      within(sheet).getByRole('switch', { name: 'Limit permissions' }),
+    )
+    const groups = (): Array<[string, string[], boolean[]]> =>
+      within(sheet)
+        .getAllByRole('group')
+        .map((group) => [
+          text(group.querySelector('legend')),
+          within(group)
+            .getAllByRole('checkbox')
+            .map((box) => box.getAttribute('name') ?? ''),
+          within(group)
+            .getAllByRole('checkbox')
+            .map((box) => (box as HTMLInputElement).checked),
+        ])
+    await within(sheet).findByRole('group', { name: 'Test devices' })
+    assert.deepEqual(groups(), [
+      [
+        'Builds and apps',
+        ['builds.read', 'devices.register', 'apps.read'],
+        [true, true, true],
+      ],
+      [
+        'Projects and runs',
+        ['projects.read', 'runs.read', 'runs.request', 'runs.approve'],
+        [true, true, true, true],
+      ],
+      ['API keys', ['keys.create'], [true]],
+      [
+        'Test devices',
+        ['testDevices.read', 'testDevices.lease', 'testDevices.cloud'],
+        [true, true, true],
+      ],
+    ])
+    assert.equal(
+      within(sheet).queryByRole('group', { name: 'Test machines' }),
+      null,
+    )
+    // Unchecking all and submitting says so, and sends nothing.
+    for (const box of within(sheet).getAllByRole('checkbox'))
+      fireEvent.click(box)
+    assert.ok(groups().every(([, , checked]) => checked.every((on) => !on)))
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create key' }))
+    within(sheet).getByText('Pick at least one permission')
+    assert.equal(create.bodies.length, 0)
+    // Changing the role resets the checks to that role's set.
+    fireEvent.change(within(sheet).getByLabelText('Role'), {
+      target: { value: 'tester' },
+    })
+    assert.equal(
+      within(sheet).queryByText('Pick at least one permission'),
+      null,
+    )
+    assert.deepEqual(groups(), [
+      ['Builds and apps', ['builds.read', 'devices.register'], [true, true]],
+      ['Test devices', ['testDevices.read'], [true]],
+    ])
+    fireEvent.change(within(sheet).getByLabelText('Role'), {
+      target: { value: 'developer' },
+    })
+    // Two checked are sent, exactly those.
+    for (const box of within(sheet).getAllByRole('checkbox')) {
+      const keep = ['testDevices.read', 'testDevices.lease'].includes(
+        box.getAttribute('name') ?? '',
+      )
+      if (!keep) fireEvent.click(box)
+    }
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create key' }))
+    await until(
+      () => screen.queryByRole('dialog', { name: 'Create an API key' }) == null,
+      'the sheet to close',
+    )
+    assert.deepEqual(create.bodies, [
+      {
+        name: 'e2-form',
+        role: 'developer',
+        permissions: ['testDevices.read', 'testDevices.lease'],
+      },
+    ])
+    within(keys).getByText('Copy the new key e2-form now')
+    // Opened again, the switch is off.
+    fireEvent.click(within(keys).getByRole('button', { name: 'Create key' }))
+    const again = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    assert.equal(
+      (
+        within(again).getByRole('switch', {
+          name: 'Limit permissions',
+        }) as HTMLInputElement
+      ).checked,
+      false,
+    )
+  })
+
+  it('offers a Test storage group holding the role’s testStorage permissions', async () => {
+    openSettings()
+    const keys = await card(/API keys/)
+    await within(keys).findByText('ci-uploads')
+    fireEvent.click(within(keys).getByRole('button', { name: 'Create key' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    fireEvent.click(
+      within(sheet).getByRole('switch', { name: 'Limit permissions' }),
+    )
+    await within(sheet).findByRole('group', { name: 'Test devices' })
+    const storage = (): string[] | null => {
+      const group = within(sheet).queryByRole('group', {
+        name: 'Test storage',
+      })
+      return group == null
+        ? null
+        : within(group)
+            .getAllByRole('checkbox')
+            .map((box) => box.getAttribute('name') ?? '')
+    }
+    // The default role is developer, which has no test storage.
+    assert.equal(storage(), null)
+    const role = (value: string): void => {
+      fireEvent.change(within(sheet).getByLabelText('Role'), {
+        target: { value },
+      })
+    }
+    role('manager')
+    assert.deepEqual(storage(), ['testStorage.use'])
+    role('admin')
+    assert.deepEqual(storage(), ['testStorage.use', 'testStorage.admin'])
+    role('developer')
+    assert.equal(storage(), null)
+  })
+
+  it('shows the permissions loading, and Retry when they could not be read', async () => {
+    const offer = held(200, keyPermissionsFor('admin'))
+    const create = recorder(() => ({ status: 201, body: apiKey() }))
+    const app = openSettings({
+      [KEY_PERMISSIONS]: offer.reply,
+      'POST /api/v2/keys': create.reply,
+    })
+    const keys = await card(/API keys/)
+    await within(keys).findByText('ci-uploads')
+    fireEvent.click(within(keys).getByRole('button', { name: 'Create key' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    type('Name', 'waiting', sheet)
+    fireEvent.click(
+      within(sheet).getByRole('switch', { name: 'Limit permissions' }),
+    )
+    within(sheet).getByLabelText('Loading the permissions')
+    // Nothing is sent before the permissions are read.
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Create key' }))
+    assert.equal(create.bodies.length, 0)
+    await act(async () => offer.release())
+    await within(sheet).findByRole('group', { name: 'Test devices' })
+    cleanup()
+    const failed = openSettings({
+      [KEY_PERMISSIONS]: { status: 500, body: { error: 'Down' } },
+    })
+    const again = await card(/API keys/)
+    await within(again).findByText('ci-uploads')
+    fireEvent.click(within(again).getByRole('button', { name: 'Create key' }))
+    const broken = await screen.findByRole('dialog', {
+      name: 'Create an API key',
+    })
+    fireEvent.click(
+      within(broken).getByRole('switch', { name: 'Limit permissions' }),
+    )
+    await within(broken).findByText(/The permissions could not be read: Down/)
+    failed.node.set(KEY_PERMISSIONS, keyPermissionsFor('admin'))
+    fireEvent.click(within(broken).getByRole('button', { name: 'Retry' }))
+    await within(broken).findByRole('group', { name: 'Test devices' })
+    assert.ok(app)
+  })
+
   it('names roles, prefixes and days', () => {
     assert.deepEqual(keyRoles('admin'), [
       'developer',
@@ -804,6 +1082,17 @@ describe('Settings → API keys', () => {
     assert.deepEqual(keyRoles('tester'), ['tester'])
     assert.equal(roleWord('manager'), 'Manager')
     assert.equal(keyPrefix(keysFixture()[2]!), undefined)
+    assert.equal(permissionsWord(apiKey()), 'All of developer')
+    assert.equal(
+      permissionsWord(apiKey({ permissions: ['builds.read'] })),
+      '1 permission',
+    )
+    assert.deepEqual(
+      roleAreas(keyPermissionsFor('manager'), 'admin').map((area) => area.area),
+      roleAreas(keyPermissionsFor('manager'), 'manager').map(
+        (area) => area.area,
+      ),
+    )
     assert.equal(day(Date.now()), 'Today')
     assert.equal(day(Date.UTC(2020, 0, 2, 12)), '2020-01-02')
     assert.deepEqual(listOf(' a, ,b '), ['a', 'b'])

@@ -25,7 +25,9 @@ import {
   type SignInReply,
 } from '../shared/api/index.js'
 import { isRole, type Role } from '../shared/permissions.js'
+import { oldestCliVersion } from '../shared/cliVersion.js'
 import { version } from '../version.js'
+import { engineInfo } from '../node/engine.js'
 import type { HostRuntime } from './runtime.js'
 
 /**
@@ -39,9 +41,10 @@ export function hostNodeInfo(
 ): NodeInfo {
   const setting = host?.cache.host()
   const master = host?.cache.setting<{ origin?: unknown }>('master')?.origin
+  const running = context.version ?? version
   return {
     role: 'host',
-    version,
+    version: running,
     ...(typeof master === 'string' ? { masterOrigin: master } : {}),
     ...(setting == null ? {} : { hostOrigin: setting.origin }),
     setupNeeded: false,
@@ -60,6 +63,8 @@ export function hostNodeInfo(
           : 'ok',
     testEndpoints: context.testEndpoints,
     ...releaseInfo(),
+    cli: { oldest: oldestCliVersion(running) },
+    ...engineInfo(context.engine?.()),
   }
 }
 

@@ -1,0 +1,901 @@
+package cmds
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/urfave/cli/v2"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
+)
+
+// recordedMachines is machine.api.json: the test-machine routes' answers,
+// written by hand and checked against the route by testMachinesApi.test.ts.
+type recordedMachines struct {
+	Platforms    exchange `json:"platforms"`
+	Resolution   exchange `json:"resolution"`
+	Unmatched    exchange `json:"unmatched"`
+	Failed       exchange `json:"failed"`
+	Unanswered   exchange `json:"unanswered"`
+	Create       exchange `json:"create"`
+	CreateFailed exchange `json:"createFailed"`
+	Show         exchange `json:"show"`
+	ShowFailed   exchange `json:"showFailed"`
+	List         exchange `json:"list"`
+	ListAll      exchange `json:"listAll"`
+	Logs         exchange `json:"logs"`
+	Destroy      exchange `json:"destroy"`
+	Destroyed    exchange `json:"destroyed"`
+	Spend        exchange `json:"spend"`
+	SpendProject exchange `json:"spendProject"`
+	Claim        exchange `json:"claim"`
+	ClaimAgain   exchange `json:"claimAgain"`
+	ShowPaired   exchange `json:"showPaired"`
+	ListPaired   exchange `json:"listPaired"`
+	Release      exchange `json:"release"`
+	ReleaseNone  exchange `json:"releaseNone"`
+	Restore      exchange `json:"restore"`
+	ShowRestored exchange `json:"showRestored"`
+	// ShowFromSnapshot is a machine made from a snapshot.
+	ShowFromSnapshot exchange `json:"showFromSnapshot"`
+	// LogsSequence is the logs exchanges a followed create answers, in order.
+	LogsSequence struct {
+		Create       []exchange `json:"create"`
+		CreateFailed []exchange `json:"createFailed"`
+	} `json:"logsSequence"`
+}
+
+func loadMachines(t *testing.T) recordedMachines {
+	t.Helper()
+	var r recordedMachines
+	data, err := os.ReadFile("testdata/machine.api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// machinesAPI is a master's test-machine routes: each method and request
+// URI answers the exchanges set for it in order, the last one from then on.
+type machinesAPI struct {
+	*httptest.Server
+	pin      string
+	mu       sync.Mutex
+	requests []string
+	bodies   []string
+	answers  map[string][]exchange
+}
+
+func newMachinesAPI(t *testing.T, exchanges ...exchange) *machinesAPI {
+	t.Helper()
+	m := &machinesAPI{answers: map[string][]exchange{}}
+	for _, e := range exchanges {
+		m.answers[e.Method+" "+e.Path] = append(m.answers[e.Method+" "+e.Path], e)
+	}
+	m.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		key := r.Method + " " + r.URL.RequestURI()
+		m.mu.Lock()
+		m.requests = append(m.requests, key)
+		if len(body) != 0 {
+			m.bodies = append(m.bodies, string(body))
+		}
+		queue := m.answers[key]
+		var e exchange
+		if len(queue) != 0 {
+			e = queue[0]
+		}
+		if len(queue) > 1 {
+			m.answers[key] = queue[1:]
+		}
+		m.mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(401)
+			fmt.Fprint(w, `{"error":"Unauthorized"}`)
+			return
+		}
+		if len(queue) == 0 {
+			w.WriteHeader(404)
+			fmt.Fprintf(w, `{"error":"No route %s"}`, r.URL.RequestURI())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(e.Status)
+		_, _ = w.Write(e.Answer)
+	}))
+	t.Cleanup(m.Close)
+	m.pin = client.PinOf(m.Certificate().RawSubjectPublicKeyInfo)
+	return m
+}
+
+func (m *machinesAPI) args() []string { return []string{"--url", m.URL, "--pin", m.pin} }
+
+func (m *machinesAPI) seen() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.requests...)
+}
+
+// runMachine runs mason with argv and answers stdout, stderr and the error.
+func runMachine(env []string, argv ...string) (string, string, error) {
+	var out, errOut bytes.Buffer
+	app := &cli.App{Name: "mason", Commands: Commands("1.2.2"), Writer: &out, ErrWriter: &errOut, ExitErrHandler: func(*cli.Context, error) {}}
+	SetEnv(app, env)
+	err := app.Run(append([]string{"mason"}, argv...))
+	return out.String(), errOut.String(), err
+}
+
+func machineEnv(t *testing.T) []string {
+	return []string{"HOME=" + t.TempDir(), "MASON_API_KEY=test-key"}
+}
+
+func TestMachinePlatformsTable(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Platforms)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms"}, m.args()...)...)
+	if err != nil || errOut != "" {
+		t.Fatalf("platforms: %v %q", err, errOut)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	want := []string{
+		"PLATFORM          ARCH  LTS  CAPABILITIES       PROVIDERS",
+		"almalinux 10      x64   -    publicIp snapshot  digitalocean do-test",
+		"almalinux 9       x64   -    publicIp snapshot  digitalocean do-test",
+		"almalinux 8       x64   -    publicIp snapshot  digitalocean do-test",
+		"centos-stream 10  x64   -    publicIp snapshot  digitalocean do-test",
+		"centos-stream 9   x64   -    publicIp snapshot  digitalocean do-test",
+		"debian 13         x64   -    publicIp snapshot  digitalocean do-test",
+		"fedora 44         x64   -    publicIp snapshot  digitalocean do-test",
+		"fedora 43         x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 10     x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 9      x64   -    publicIp snapshot  digitalocean do-test",
+		"rockylinux 8      x64   -    publicIp snapshot  digitalocean do-test",
+		"ubuntu 26.04      x64   lts  publicIp snapshot  digitalocean do-test",
+		"ubuntu 24.04      x64   lts  publicIp snapshot  digitalocean do-test",
+		"ubuntu 22.04      x64   lts  publicIp snapshot  digitalocean do-test",
+		"3 provider images are not a platform",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("platforms =\n%s\nwant\n%s", out, strings.Join(want, "\n"))
+	}
+	// --json passes the answer through.
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "--json"}, m.args()...)...)
+	var compact strings.Builder
+	_ = printCompact(&compact, rec.Platforms.Answer)
+	if err != nil || out != compact.String() {
+		t.Errorf("platforms --json = %q, %v", out, err)
+	}
+}
+
+func TestMachinePlatformsResolution(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Resolution)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4"}, m.args()...)...)
+	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1\n" +
+		"  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour\n" +
+		"  capabilities: publicIp snapshot\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("resolution = %q, %q, %v", out, errOut, err)
+	}
+	// The minimums go into the query as the route names them.
+	if got := m.seen(); len(got) != 1 || got[0] != "GET "+rec.Resolution.Path {
+		t.Errorf("requests = %v", got)
+	}
+}
+
+func TestMachinePlatformsFlags(t *testing.T) {
+	m := newMachinesAPI(t, exchange{Method: "GET", Status: 200, Answer: json.RawMessage(`{"platforms":[],"skipped":0,"failed":[]}`),
+		Path: "/api/v2/test-machines/platforms?addressPair=true&lts=true&minDiskGb=50&publicIp=true&request=ubuntu&snapshot=true"})
+	_, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu", "--lts", "--public-ip", "--address-pair", "--snapshot", "--min-disk", "50"}, m.args()...)...)
+	if err != nil {
+		t.Errorf("flags: %v (%v)", err, m.seen())
+	}
+	for _, argv := range [][]string{
+		{"machine", "platforms", "--min-cores", "2"},
+		{"machine", "platforms", "ubuntu", "--min-cores", "0"},
+		{"machine", "platforms", "ubuntu", "--min-memory", "x"},
+		{"machine", "platforms", "a", "b"},
+		{"machine", "platforms", "ubuntu", "--min-cores", "1", "--min-cores", "2"},
+		{"machine", "platforms", "--bogus"},
+		{"machine", "bogus"},
+		{"machine"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+}
+
+func TestMachinePlatformsRefusals(t *testing.T) {
+	rec := loadMachines(t)
+	t.Run("422", func(t *testing.T) {
+		m := newMachinesAPI(t, rec.Unmatched)
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian@>=99"}, m.args()...)...)
+		if exitCode(err) != 1 || err.Error() != "HTTP 422: No platform satisfies debian@>=99" || out != "" || errOut != "" {
+			t.Errorf("422: %q %q %v", out, errOut, err)
+		}
+	})
+	t.Run("one provider failed", func(t *testing.T) {
+		m := newMachinesAPI(t, rec.Failed)
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms"}, m.args()...)...)
+		if err != nil || !strings.Contains(out, "ubuntu 24.04") ||
+			errOut != "mason: provider digitalocean do-refused did not answer: DigitalOcean GET /regions: 401 Unable to authenticate you\n" {
+			t.Errorf("failed: %q %q %v", out, errOut, err)
+		}
+	})
+	t.Run("502", func(t *testing.T) {
+		m := newMachinesAPI(t, rec.Unanswered)
+		out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms"}, m.args()...)...)
+		if exitCode(err) != 1 || out != "" ||
+			err.Error() != "HTTP 502: No test-machine provider answered: digitalocean do-refused: DigitalOcean GET /regions: 401 Unable to authenticate you" ||
+			errOut != "mason: provider digitalocean do-refused did not answer: DigitalOcean GET /regions: 401 Unable to authenticate you\n" {
+			t.Errorf("502: %q %q %v", out, errOut, err)
+		}
+	})
+	t.Run("not JSON", func(t *testing.T) {
+		m := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms", Status: 200, Answer: json.RawMessage(`[]`)})
+		if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms"}, m.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+			t.Errorf("not JSON: %v", err)
+		}
+	})
+	t.Run("unauthorized", func(t *testing.T) {
+		m := newMachinesAPI(t, rec.Platforms)
+		env := []string{"HOME=" + t.TempDir(), "MASON_API_KEY=bad"}
+		if _, _, err := runMachine(env, append([]string{"machine", "platforms"}, m.args()...)...); err == nil || err.Error() != "HTTP 401: Unauthorized" {
+			t.Errorf("401: %v", err)
+		}
+	})
+	t.Run("a control socket is refused", func(t *testing.T) {
+		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "platforms", "--data", t.TempDir())
+		if exitCode(err) != 2 || !strings.Contains(err.Error(), "needs an HTTPS target") {
+			t.Errorf("--data: %v", err)
+		}
+	})
+	t.Run("through a target", func(t *testing.T) {
+		m := newMachinesAPI(t, rec.Platforms)
+		home := t.TempDir()
+		writeTarget(t, home, "maple", m.URL, m.pin, "test-key")
+		if out, _, err := runMachine([]string{"HOME=" + home}, "machine", "platforms"); err != nil || !strings.HasPrefix(out, "PLATFORM") {
+			t.Errorf("target: %q %v", out, err)
+		}
+		if _, _, err := runMachine([]string{"HOME=" + home}, "machine", "platforms", "--target", "nope"); err == nil {
+			t.Error("an unknown target is not refused")
+		}
+	})
+}
+
+func TestMachineHelp(t *testing.T) {
+	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
+	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
+		if err != nil || !strings.Contains(out, "mason machine "+sub) {
+			t.Errorf("help lacks %q: %q, %v", sub, out, err)
+		}
+	}
+	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>]") {
+		t.Errorf("help = %q, %v", out, err)
+	}
+}
+
+// fastMachines shortens the polls and names this computer devbox.
+func fastMachines(t *testing.T) {
+	t.Helper()
+	poll, wait, host := machinePoll, machineDestroyWait, hostname
+	t.Cleanup(func() { machinePoll, machineDestroyWait, hostname = poll, wait, host })
+	machinePoll, machineDestroyWait = time.Millisecond, time.Minute
+	hostname = func() (string, error) { return "devbox", nil }
+}
+
+// compact is an answer as printCompact prints it.
+func compact(t *testing.T, answer json.RawMessage) string {
+	t.Helper()
+	var b strings.Builder
+	if err := printCompact(&b, answer); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestMachineCreateWaits(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, append([]exchange{rec.Create, rec.Show}, rec.LogsSequence.Create...)...)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h"}, m.args()...)...)
+	want := "tm-abcdefghij\n" +
+		"creating\n" +
+		"initializing\n" +
+		"Setting up the machine\n" +
+		"Installing packages\n" +
+		"Done\n" +
+		"Init finished\n" +
+		"ready\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("create = %q, %q, %v", out, errOut, err)
+	}
+	// It asks again after the last chunk it printed, until the output is done.
+	logs := "GET /api/v2/test-machines/tm-abcdefghij/logs?after="
+	wantSeen := []string{"POST /api/v2/test-machines", logs + "0", logs + "0", logs + "1", logs + "3"}
+	if got := m.seen(); strings.Join(got, "\n") != strings.Join(wantSeen, "\n") {
+		t.Errorf("requests = %v", got)
+	}
+	want = `{"platform":{"os":"ubuntu","version":"24.04"},"ttlMinutes":120,"purpose":"mason machine create devbox"}`
+	if len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+}
+
+func TestMachineCreateJSON(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, append([]exchange{rec.Create, rec.Show}, rec.LogsSequence.Create...)...)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Show.Answer) ||
+		errOut != "tm-abcdefghij\ncreating\ninitializing\nSetting up the machine\nInstalling packages\nDone\nInit finished\nready\n" {
+		t.Errorf("create --json = %q, %q, %v", out, errOut, err)
+	}
+	// --no-wait --json is the create answer alone.
+	m = newMachinesAPI(t, rec.Create)
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "2h", "--json", "--no-wait"}, m.args()...)...)
+	if err != nil || errOut != "" || out != compact(t, rec.Create.Answer) {
+		t.Errorf("create --json --no-wait = %q, %q, %v", out, errOut, err)
+	}
+}
+
+func TestMachineCreateInitFailed(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, append([]exchange{rec.CreateFailed, rec.ShowFailed}, rec.LogsSequence.CreateFailed...)...)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian@12", "--ttl", "30m"}, m.args()...)...)
+	want := "tm-bcdefghijk\n" +
+		"creating\n" +
+		"initializing\n" +
+		"+ apt-get install -y missing-package\n" +
+		"E: Unable to locate package missing-package\n" +
+		"init-failed: init script failed (exit 3)\n"
+	if exitCode(err) != 1 || errOut != "" || out != want {
+		t.Errorf("init-failed = %q, %q, %v", out, errOut, err)
+	}
+	// With --json the machine is on stdout, and the exit is still 1.
+	m = newMachinesAPI(t, append([]exchange{rec.CreateFailed, rec.ShowFailed}, rec.LogsSequence.CreateFailed...)...)
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "create", "debian@12", "--ttl", "30m", "--json"}, m.args()...)...)
+	if exitCode(err) != 1 || errOut != want || out != compact(t, rec.ShowFailed.Answer) {
+		t.Errorf("init-failed --json = %q, %q, %v", out, errOut, err)
+	}
+}
+
+// A machine whose initializing begins and ends between two polls still
+// prints it, before its output: QA's Q4.
+func TestMachineCreateFastInit(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	script := filepath.Join(t.TempDir(), "init.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := func(answer string) exchange {
+		return exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij/logs?after=0", Status: 200, Answer: json.RawMessage(answer)}
+	}
+	for _, c := range []struct {
+		name, logs string
+		init       bool
+		want       string
+	}{
+		{"output", `{"state":"ready","chunks":[{"seq":1,"at":1,"data":"init: one\n"}],"done":false}`, true,
+			"tm-abcdefghij\ncreating\ninitializing\ninit: one\nready\n"},
+		{"no output", `{"state":"ready","chunks":[],"done":false}`, true,
+			"tm-abcdefghij\ncreating\ninitializing\nready\n"},
+		{"no script", `{"state":"ready","chunks":[],"done":false}`, false,
+			"tm-abcdefghij\ncreating\nready\n"},
+	} {
+		done := exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij/logs?after=", Status: 200,
+			Answer: json.RawMessage(`{"state":"ready","chunks":[],"done":true}`)}
+		if c.name == "output" {
+			done.Path += "1"
+		} else {
+			done.Path += "0"
+		}
+		m := newMachinesAPI(t, rec.Create, logs(c.logs), done)
+		argv := []string{"machine", "create", "ubuntu", "--ttl", "1m"}
+		if c.init {
+			argv = append(argv, "--init", script)
+		}
+		out, errOut, err := runMachine(machineEnv(t), append(argv, m.args()...)...)
+		if err != nil || errOut != "" || out != c.want {
+			t.Errorf("%s = %q, %q, %v", c.name, out, errOut, err)
+		}
+	}
+}
+
+func TestMachineCreateDestroyedWhileWaiting(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	logs := exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij/logs?after=0", Status: 200,
+		Answer: json.RawMessage(`{"state":"destroyed","chunks":[],"done":true}`)}
+	gone := exchange{Method: "GET", Path: rec.Show.Path, Status: 200,
+		Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"destroyed","reason":"stuck"}`)}
+	m := newMachinesAPI(t, rec.Create, logs, gone)
+	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
+	if exitCode(err) != 1 || out != "tm-abcdefghij\ncreating\ndestroyed: stuck\n" {
+		t.Errorf("destroyed = %q, %v", out, err)
+	}
+	// A machine whose teardown keeps failing stays destroying: create ends
+	// there with the reason rather than polling forever.
+	destroying := exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij/logs?after=0", Status: 200,
+		Answer: json.RawMessage(`{"state":"destroying","chunks":[],"done":true}`)}
+	stuck := exchange{Method: "GET", Path: rec.Show.Path, Status: 200,
+		Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"destroying","reason":"tm-abcdefghij's provider digitalocean is gone; destroy 42 by hand"}`)}
+	m = newMachinesAPI(t, rec.Create, destroying, stuck)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
+	if exitCode(err) != 1 || out != "tm-abcdefghij\ncreating\ndestroying: tm-abcdefghij's provider digitalocean is gone; destroy 42 by hand\n" {
+		t.Errorf("destroying = %q, %v", out, err)
+	}
+	// A machine the logs call final but GET finds ready ends at ready.
+	ready := exchange{Method: "GET", Path: rec.Show.Path, Status: 200, Answer: json.RawMessage(`{"id":"tm-abcdefghij","state":"ready"}`)}
+	m = newMachinesAPI(t, rec.Create, logs, ready)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...)
+	if err != nil || out != "tm-abcdefghij\ncreating\nready\n" {
+		t.Errorf("ready after all = %q, %v", out, err)
+	}
+	// A logs refusal ends the wait with it.
+	m = newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...); exitCode(err) != 1 ||
+		!strings.Contains(err.Error(), "HTTP 404") {
+		t.Errorf("logs 404: %v", err)
+	}
+	// So does a GET refusal at the end.
+	m = newMachinesAPI(t, rec.Create, logs)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "1m"}, m.args()...)...); exitCode(err) != 1 {
+		t.Errorf("show 404: %v", err)
+	}
+}
+
+func TestMachineCreateBody(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	script := filepath.Join(t.TempDir(), "init.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ready\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@>=24.04 <26", "--ttl", "90s",
+		"--arch", "arm64", "--lts", "--min-cores", "2", "--min-memory", "4", "--min-disk", "50", "--purpose", "nightly",
+		"--label", "ci", "--label", "nightly", "--init", script, "--public-ip", "--address-pair", "--snapshot", "--no-wait"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "tm-abcdefghij\n" {
+		t.Errorf("create --no-wait = %q, %q, %v", out, errOut, err)
+	}
+	want := `{"platform":{"os":"ubuntu","version":">=24.04 <26","arch":"arm64","lts":true},"minCores":2,"minMemoryGb":4,"minDiskGb":50,` +
+		`"ttlMinutes":2,"purpose":"nightly","labels":["ci","nightly"],"initScript":"#!/bin/sh\necho ready\n","publicIp":true,"addressPair":true,"snapshot":true}`
+	if len(m.bodies) != 1 || !jsonEqual(t, []byte(m.bodies[0]), []byte(want)) {
+		t.Errorf("body = %v", m.bodies)
+	}
+	// Without a host name the purpose is the command alone.
+	hostname = func() (string, error) { return "", fmt.Errorf("no name") }
+	m = newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@", "--ttl", "5m", "--no-wait"}, m.args()...)...); err != nil ||
+		len(m.bodies) != 1 || m.bodies[0] != `{"platform":{"os":"ubuntu","version":"*"},"ttlMinutes":5,"purpose":"mason machine create"}` {
+		t.Errorf("no host name: %v %v", err, m.bodies)
+	}
+}
+
+func TestMachineCreateRefusals(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	for _, argv := range [][]string{
+		{"machine", "create", "ubuntu@24.04"},
+		{"machine", "create", "ubuntu@24.04", "--ttl", "soon"},
+		{"machine", "create", "ubuntu@24.04", "--ttl", "-5m"},
+		{"machine", "create", "ubuntu@24.04", "--ttl", "5m", "--ttl", "6m"},
+		{"machine", "create", "--ttl", "5m"},
+		{"machine", "create", "@24.04", "--ttl", "5m"},
+		{"machine", "create", "ubuntu", "--ttl", "5m", "--min-cores", "0"},
+		{"machine", "create", "ubuntu", "--ttl", "5m", "--label"},
+		{"machine", "create", "ubuntu", "--ttl", "5m", "--follow"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+	if len(m.seen()) != 0 {
+		t.Errorf("a usage error asked the master: %v", m.seen())
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "5m", "--init", filepath.Join(t.TempDir(), "none")}, m.args()...)...); exitCode(err) != 1 {
+		t.Errorf("a missing --init file: %v", err)
+	}
+	_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "create", "ubuntu", "--ttl", "5m", "--data", t.TempDir())
+	if exitCode(err) != 2 || !strings.Contains(err.Error(), "needs an HTTPS target") {
+		t.Errorf("--data: %v", err)
+	}
+	// A refusal prints as the other remote commands print one, and a 422
+	// names the providers that did not answer.
+	refused := exchange{Method: "POST", Path: "/api/v2/test-machines", Status: 422, Answer: json.RawMessage(
+		`{"error":"No platform satisfies ubuntu@>=99","failed":[{"provider":"digitalocean","account":"do-refused","kind":"auth","reason":"401"}]}`)}
+	m = newMachinesAPI(t, refused)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@>=99", "--ttl", "5m"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No platform satisfies ubuntu@>=99" || out != "" ||
+		errOut != "mason: provider digitalocean do-refused did not answer: 401\n" {
+		t.Errorf("422: %q %q %v", out, errOut, err)
+	}
+	notJSON := exchange{Method: "POST", Path: "/api/v2/test-machines", Status: 201, Answer: json.RawMessage(`[]`)}
+	m = newMachinesAPI(t, notJSON)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "5m"}, m.args()...)...); err == nil ||
+		!strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("not JSON: %v", err)
+	}
+}
+
+func TestMachineList(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.List, rec.ListAll)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
+	want := "ID             PLATFORM      STATE  REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS  PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  -        mason machine create devbox\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("list = %q, %q, %v", out, errOut, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "list", "--all"}, m.args()...)...)
+	want = "ID             PLATFORM      STATE        REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS  PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready        nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  -        mason machine create devbox\n" +
+		"tm-bcdefghijk  debian 12     init-failed  nyc3    fixture               2026-11-30T10:30:00Z  -                              -        nightly package check\n"
+	if err != nil || out != want {
+		t.Errorf("list --all = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "list", "--all", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.ListAll.Answer) {
+		t.Errorf("list --json = %q, %v", out, err)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "GET /api/v2/test-machines GET /api/v2/test-machines?all=1 GET /api/v2/test-machines?all=1" {
+		t.Errorf("requests = %v", got)
+	}
+	empty := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines", Status: 200, Answer: json.RawMessage(`[]`)})
+	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, empty.args()...)...); err != nil || out != "No test machines\n" {
+		t.Errorf("empty = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines", Status: 200, Answer: json.RawMessage(`{}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, bad.args()...)...); err == nil {
+		t.Error("an object is not a list")
+	}
+	for _, argv := range [][]string{{"machine", "list", "x"}, {"machine", "list", "--follow"}} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "list", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+	refused := newMachinesAPI(t)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "list"}, refused.args()...)...); exitCode(err) != 1 {
+		t.Errorf("404: %v", err)
+	}
+}
+
+func TestMachineShow(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Show, rec.ShowFailed)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+	want := "id:           tm-abcdefghij\n" +
+		"platform:     ubuntu 24.04 x64\n" +
+		"size:         2 cores, 4 GB memory, 80 GB disk\n" +
+		"region:       nyc3\n" +
+		"provider:     digitalocean do-test\n" +
+		"capabilities: publicIp addressPair snapshot\n" +
+		"state:        ready\n" +
+		"purpose:      mason machine create devbox\n" +
+		"labels:       ci, nightly\n" +
+		"owner:        key:k1\n" +
+		"created:      2026-11-30T09:00:00Z\n" +
+		"ready:        2026-11-30T09:01:35Z\n" +
+		"expires:      2026-11-30T11:00:00Z\n" +
+		"init sha256:  4cd170152c4cdc851a8d365a7ce19868dff1006779c2186108e6b7ae0253d8b4\n" +
+		"init exit:    0\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("show =\n%s\nwant\n%s(%q %v)", out, want, errOut, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-bcdefghijk"}, m.args()...)...)
+	for _, line := range []string{"capabilities: -\n", "state:        init-failed\n", "reason:       init script failed\n", "labels:       -\n", "init exit:    3\n"} {
+		if err != nil || !strings.Contains(out, line) {
+			t.Errorf("show failed lacks %q:\n%s(%v)", line, out, err)
+		}
+	}
+	if strings.Contains(out, "ready:") {
+		t.Errorf("show failed has a ready time:\n%s", out)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Show.Answer) {
+		t.Errorf("show --json = %q, %v", out, err)
+	}
+	gone := newMachinesAPI(t, rec.Destroyed)
+	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, gone.args()...)...); err != nil ||
+		!strings.Contains(out, "destroyed:    2026-11-30T10:35:00Z\n") {
+		t.Errorf("show destroyed = %q, %v", out, err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-zzzzzzzzzz"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 404: No route /api/v2/test-machines/tm-zzzzzzzzzz" {
+		t.Errorf("unknown: %v", err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Show.Path, Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, bad.args()...)...); err == nil ||
+		!strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("not JSON: %v", err)
+	}
+	for _, argv := range [][]string{{"machine", "show"}, {"machine", "show", "a", "b"}, {"machine", "show", "a", "--all"}} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "show", "tm-abcdefghij", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineLogs(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Logs)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-abcdefghij"}, m.args()...)...)
+	want := "Setting up the machine\nInstalling packages\nDone\nInit finished\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("logs = %q, %q, %v", out, errOut, err)
+	}
+	// --follow asks again after the last chunk until the output is done.
+	m = newMachinesAPI(t, rec.LogsSequence.Create...)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-abcdefghij", "--follow"}, m.args()...)...)
+	if err != nil || out != want || len(m.seen()) != 4 {
+		t.Errorf("logs --follow = %q, %v (%v)", out, err, m.seen())
+	}
+	// Without --follow, a short answer is all, done or not.
+	m = newMachinesAPI(t, rec.LogsSequence.Create...)
+	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-abcdefghij"}, m.args()...)...); err != nil || out != "" || len(m.seen()) != 1 {
+		t.Errorf("logs, not done = %q, %v", out, err)
+	}
+	// A full page is followed by the next, --follow or not, until a short one
+	// (review 3.harness-review.1).
+	page := func(after, from, n int) exchange {
+		chunks := make([]map[string]any, n)
+		for i := range chunks {
+			chunks[i] = map[string]any{"seq": from + i, "at": 1, "data": fmt.Sprintf("%d\n", from+i)}
+		}
+		answer, _ := json.Marshal(map[string]any{"state": "initializing", "chunks": chunks, "done": false})
+		return exchange{Method: "GET", Path: fmt.Sprintf("/api/v2/test-machines/tm-abcdefghij/logs?after=%d", after), Status: 200, Answer: answer}
+	}
+	m = newMachinesAPI(t, page(0, 1, machineLogsPage), page(machineLogsPage, machineLogsPage+1, 2))
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-abcdefghij"}, m.args()...)...)
+	if lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n"); err != nil || len(lines) != machineLogsPage+2 ||
+		lines[0] != "1" || lines[len(lines)-1] != strconv.Itoa(machineLogsPage+2) || len(m.seen()) != 2 {
+		t.Errorf("logs, full page = %d lines, %v (%v)", len(lines), err, m.seen())
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-zzzzzzzzzz"}, m.args()...)...); exitCode(err) != 1 {
+		t.Errorf("unknown: %v", err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "logs", "tm-abcdefghij", "--json"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("--json: %v", err)
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "logs", "tm-abcdefghij", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineDestroy(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	destroying := exchange{Method: "GET", Path: rec.Show.Path, Status: 200, Answer: rec.Destroy.Answer}
+	m := newMachinesAPI(t, rec.Destroy, destroying, rec.Destroyed)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "destroy", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "tm-abcdefghij destroyed\n" {
+		t.Errorf("destroy = %q, %q, %v", out, errOut, err)
+	}
+	wantSeen := "DELETE /api/v2/test-machines/tm-abcdefghij GET /api/v2/test-machines/tm-abcdefghij GET /api/v2/test-machines/tm-abcdefghij"
+	if got := strings.Join(m.seen(), " "); got != wantSeen {
+		t.Errorf("requests = %v", got)
+	}
+	// It stops waiting at the cap, in the state it is in.
+	machineDestroyWait = 5 * time.Millisecond
+	m = newMachinesAPI(t, rec.Destroy, destroying)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "destroy", "tm-abcdefghij"}, m.args()...)...)
+	if exitCode(err) != 1 || out != "tm-abcdefghij destroying\n" {
+		t.Errorf("destroy, stuck = %q, %v", out, err)
+	}
+	// An already destroyed machine is not asked for again.
+	m = newMachinesAPI(t, exchange{Method: "DELETE", Path: rec.Destroy.Path, Status: 202, Answer: rec.Destroyed.Answer})
+	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "destroy", "tm-abcdefghij"}, m.args()...)...); err != nil ||
+		out != "tm-abcdefghij destroyed\n" || len(m.seen()) != 1 {
+		t.Errorf("destroyed already = %q, %v", out, err)
+	}
+	// A refusal of the DELETE or of a later GET exits 1.
+	m = newMachinesAPI(t, exchange{Method: "DELETE", Path: rec.Destroy.Path, Status: 403, Answer: json.RawMessage(`{"error":"Forbidden"}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "destroy", "tm-abcdefghij"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 403: Forbidden" {
+		t.Errorf("403: %v", err)
+	}
+	m = newMachinesAPI(t, rec.Destroy)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "destroy", "tm-abcdefghij"}, m.args()...)...); exitCode(err) != 1 {
+		t.Errorf("GET 404: %v", err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "destroy"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("no id: %v", err)
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "destroy", "tm-abcdefghij", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineSpend(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Spend, rec.SpendProject)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "spend"}, m.args()...)...)
+	want := "KEY     MACHINES  HOURS  DOLLARS\n" +
+		"key:k1  3         4.50   $0.1600\n" +
+		"key:k2  1         0.50   $0.0045\n" +
+		"Total $0.1645 for 2026-11\n" +
+		"snapshots  2 $0.0123\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("spend = %q, %q, %v", out, errOut, err)
+	}
+	if out2, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend", "--by", "key"}, m.args()...)...); err != nil || out2 != want {
+		t.Errorf("spend --by key = %q, %v", out2, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend", "--by", "project", "--month", "2026-10"}, m.args()...)...)
+	want = "PROJECT  MACHINES  HOURS  DOLLARS\n" +
+		"web      2         12.25  $0.4375\n" +
+		"none     1         1.00   $0.0089\n" +
+		"Total $0.4464 for 2026-10\n" +
+		"snapshots  1 $0.1440\n"
+	if err != nil || out != want {
+		t.Errorf("spend --by project = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Spend.Answer) {
+		t.Errorf("spend --json = %q, %v", out, err)
+	}
+	for _, argv := range [][]string{
+		{"machine", "spend", "--month", "2026-13"},
+		{"machine", "spend", "--month", "26-01"},
+		{"machine", "spend", "--month", "2026-1"},
+		{"machine", "spend", "--by", "owner"},
+		{"machine", "spend", "--by", "key", "--by", "project"},
+		{"machine", "spend", "x"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+	if got := len(m.seen()); got != 4 {
+		t.Errorf("requests = %v", m.seen())
+	}
+	// A month the master holds nothing for is still asked for as given.
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend", "--month", "2026-12"}, m.args()...)...); exitCode(err) != 1 {
+		t.Errorf("404: %v", err)
+	}
+	// A master without the snapshots line prints no line for it.
+	var older map[string]any
+	if err := json.Unmarshal(rec.Spend.Answer, &older); err != nil {
+		t.Fatal(err)
+	}
+	delete(older, "snapshots")
+	olderAnswer, err := json.Marshal(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: olderAnswer})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "spend"}, prior.args()...)...)
+	if err != nil || strings.Contains(out, "snapshots") || !strings.HasSuffix(out, "Total $0.1645 for 2026-11\n") {
+		t.Errorf("spend without snapshots = %q, %v", out, err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Spend.Path, Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "spend"}, bad.args()...)...); err == nil {
+		t.Error("a list is not a spend")
+	}
+	if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "spend", "--data", t.TempDir()); exitCode(err) != 2 {
+		t.Errorf("--data: %v", err)
+	}
+}
+
+func TestMachineAddress(t *testing.T) {
+	rec := loadMachines(t)
+	// claim with no name sends an empty body; the master picks the pair.
+	m := newMachinesAPI(t, rec.Claim, rec.ClaimAgain)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Assigned pair-1.example.com (203.0.113.10) to tm-abcdefghij\n" {
+		t.Errorf("claim = %q, %q, %v", out, errOut, err)
+	}
+	if strings.Join(m.bodies, " ") != "{}" {
+		t.Errorf("claim body = %v", m.bodies)
+	}
+	// A refusal exits 1 with the master's sentence.
+	_, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 409: Machine tm-abcdefghij already has pair-1.example.com" {
+		t.Errorf("claim again: %v", err)
+	}
+	// claim with a name sends it; --json passes the answer through.
+	m = newMachinesAPI(t, rec.Claim)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij", "pair-1.example.com", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Claim.Answer) {
+		t.Errorf("claim --json = %q, %v", out, err)
+	}
+	if strings.Join(m.bodies, " ") != `{"name":"pair-1.example.com"}` || strings.Join(m.seen(), " ") != "POST "+rec.Claim.Path {
+		t.Errorf("named claim = %v %v", m.bodies, m.seen())
+	}
+	bad := newMachinesAPI(t, exchange{Method: "POST", Path: rec.Claim.Path, Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "address", "claim", "tm-abcdefghij"}, bad.args()...)...); err == nil ||
+		!strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("not JSON: %v", err)
+	}
+	m = newMachinesAPI(t, rec.Release, rec.ReleaseNone)
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "address", "release", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "Released pair-1.example.com from tm-abcdefghij\n" {
+		t.Errorf("release = %q, %q, %v", out, errOut, err)
+	}
+	_, _, err = runMachine(machineEnv(t), append([]string{"machine", "address", "release", "tm-abcdefghij"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 404: Machine tm-abcdefghij has no address pair" {
+		t.Errorf("release none: %v", err)
+	}
+	if strings.Join(m.seen(), " ") != "DELETE "+rec.Release.Path+" DELETE "+rec.Release.Path {
+		t.Errorf("release requests = %v", m.seen())
+	}
+	for _, argv := range [][]string{
+		{"machine", "address"},
+		{"machine", "address", "claim"},
+		{"machine", "address", "claim", "a", "b", "c"},
+		{"machine", "address", "claim", "a", "--all"},
+		{"machine", "address", "release"},
+		{"machine", "address", "release", "a", "b"},
+		{"machine", "address", "release", "a", "--json"},
+		{"machine", "address", "bogus", "a"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: exit %d (%v)", argv, exitCode(err), err)
+		}
+	}
+	for _, sub := range []string{"claim", "release"} {
+		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "address", sub, "tm-abcdefghij", "--data", t.TempDir())
+		if exitCode(err) != 2 || !strings.Contains(err.Error(), "needs an HTTPS target") {
+			t.Errorf("%s --data: %v", sub, err)
+		}
+	}
+}
+
+func TestMachineAddressInAnswers(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.ShowPaired, rec.ListPaired)
+	out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, m.args()...)...)
+	if err != nil || !strings.Contains(out, "capabilities: publicIp addressPair snapshot\naddress:      pair-1.example.com (203.0.113.10)\nstate:") {
+		t.Errorf("show paired =\n%s(%v)", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "list"}, m.args()...)...)
+	want := "ID             PLATFORM      STATE  REGION  PROVIDER              EXPIRES               FLAGS                          ADDRESS             PURPOSE\n" +
+		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  pair-1.example.com  mason machine create devbox\n"
+	if err != nil || out != want {
+		t.Errorf("list paired = %q, %v", out, err)
+	}
+}
+
+func TestMachineCreateAddressPairName(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "30m", "--purpose", "p",
+		"--address-pair-name", "pair-1.example.com", "--no-wait"}, m.args()...)...); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want := `{"platform":{"os":"ubuntu","version":"24.04"},"ttlMinutes":30,"purpose":"p","addressPair":true,"addressPairName":"pair-1.example.com"}`
+	if len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu", "--ttl", "5m",
+		"--address-pair-name", "a", "--address-pair-name", "b"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two names: %v", err)
+	}
+}

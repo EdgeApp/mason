@@ -34,7 +34,7 @@ import {
   testflight,
   type DistributeContext,
 } from '../worker/apple/distribute.js'
-import { fileInput, matchDecrypt, kindOf } from './certificates.js'
+import { fileInput, matchDecrypt, kindOf, runTool } from './certificates.js'
 import {
   AppStoreConnect,
   AppleApiError,
@@ -49,6 +49,7 @@ import {
   type StageProfile,
 } from './profiles.js'
 import { appleArea, AppleService } from './service.js'
+import { stdinFailure, stoppableScript, stopped } from '../test/stdinError.js'
 
 // Apple's request bodies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1839,5 +1840,38 @@ describe('OpenSSL input', () => {
       /tool failed/,
     )
     assert(!existsSync(seen!.file), 'removed after a failure too')
+  })
+
+  it('U14.2 a tool that exits before reading a large input settles on its exit, with no uncaught EPIPE', async () => {
+    const unread = 'y\n'.repeat(512 * 1024)
+    assert.equal(
+      (
+        await runTool('/bin/sh', ['-c', 'echo done'], { input: unread })
+      ).toString(),
+      'done\n',
+    )
+    await assert.rejects(
+      runTool('/bin/sh', ['-c', 'echo bad >&2; exit 3'], { input: unread }),
+      /sh -c failed: bad/,
+    )
+  })
+
+  it('U14.3 a tool whose stdin fails is stopped, and fails with that error once it has exited', async () => {
+    const dir = root('stdin-')
+    const input = 'tool input'
+    const error = Object.assign(new Error('write EIO'), { code: 'EIO' })
+    const undo = stdinFailure(dir, input, error)
+    try {
+      await assert.rejects(
+        runTool('/bin/sh', ['-c', stoppableScript(dir)], { input }),
+        (thrown) => {
+          assert.strictEqual(thrown, error)
+          assert(stopped(dir), 'the tool ended before runTool failed')
+          return true
+        },
+      )
+    } finally {
+      undo()
+    }
   })
 })

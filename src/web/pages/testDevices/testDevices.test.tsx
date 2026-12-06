@@ -1,0 +1,1544 @@
+import assert from 'node:assert/strict'
+import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, it } from 'mocha'
+import type { Role } from '../../../shared/permissions.js'
+import {
+  matchMedia,
+  nodeInfo,
+  renderApp,
+  sessionFor,
+  shellReplies,
+  until,
+  where,
+  type Harness,
+  type Reply,
+} from '../../test/render.js'
+import { duration, nodeOf, startsAt, typeOf } from './DevicesTab.js'
+import { changesTable, feedTiming, sseParser } from './live.js'
+import { settling } from './NodesTab.js'
+import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
+import { liveStep, makeRetimer, media, play } from './Viewer.js'
+
+const API = '/api/v2/test-devices'
+const timing = { ...feedTiming }
+
+beforeEach(() => {
+  feedTiming.pollMs = 60
+  feedTiming.settleMs = 5
+})
+afterEach(() => {
+  cleanup()
+  Object.assign(feedTiming, timing)
+})
+
+const inAnHour = (): string => new Date(Date.now() + 3_600_000).toISOString()
+const later = (hours: number): string =>
+  new Date(Date.now() + hours * 3_600_000).toISOString()
+
+/** The devices of the Open node case: two workers' devices, the master's and the host's. */
+function devices(): unknown {
+  return {
+    ok: true,
+    devices: [
+      {
+        id: 'a-1@w1',
+        hub: 'w1',
+        localId: 'a-1',
+        platform: 'android',
+        kind: 'device',
+        name: 'Pixel 8',
+        model: 'Pixel 8',
+        ready: true,
+        available: true,
+      },
+      {
+        id: 'b-1@w2',
+        hub: 'w2',
+        localId: 'b-1',
+        platform: 'ios',
+        kind: 'device',
+        name: 'iPhone 13 Pro',
+        ready: true,
+        available: false,
+        lease: {
+          holder: 'account:7',
+          label: 'e5',
+          startsAt: new Date().toISOString(),
+          expiresAt: inAnHour(),
+        },
+        reservations: [
+          {
+            holder: 'key:3',
+            startsAt: later(2),
+            expiresAt: later(3),
+          },
+        ],
+      },
+      {
+        id: 'm-1@mini',
+        hub: 'mini',
+        localId: 'm-1',
+        platform: 'mock',
+        name: 'm-1',
+        ready: true,
+        available: false,
+        lease: { holder: 'account:1', expiresAt: inAnHour() },
+      },
+      {
+        id: 'h-1@host',
+        hub: 'host',
+        localId: 'h-1',
+        platform: 'mock',
+        name: 'h-1',
+        ready: false,
+        state: 'offline',
+      },
+    ],
+  }
+}
+
+const leases = {
+  ok: true,
+  leases: [
+    {
+      id: 'L-b1',
+      device: 'b-1@w2',
+      holder: 'account:7',
+      label: 'e5',
+      expiresAt: inAnHour(),
+      state: 'active',
+    },
+    {
+      id: 'L-m1',
+      device: 'm-1@mini',
+      holder: 'account:1',
+      expiresAt: inAnHour(),
+      state: 'active',
+    },
+  ],
+}
+
+const workers = [
+  { meshName: 'w1', fingerprint: 'fp-w1', name: 'Worker one' },
+  { meshName: 'w2', fingerprint: 'fp-w2', name: 'Worker two' },
+]
+
+/** An events stream that stays open until the request is aborted, sending `events` first. */
+function stream(
+  events: string[] = [],
+  delay = 0,
+): (url: string, init: RequestInit) => Response {
+  return (_url, init) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        const send = (): void => {
+          try {
+            for (const event of events)
+              controller.enqueue(new TextEncoder().encode(event))
+          } catch {
+            // Closed meanwhile.
+          }
+        }
+        if (delay === 0) send()
+        else setTimeout(send, delay)
+        init.signal?.addEventListener('abort', () => {
+          try {
+            controller.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // Already closed.
+          }
+        })
+      },
+    })
+    return new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+  }
+}
+
+function replies(
+  role: Role,
+  node: 'master' | 'host' = 'master',
+  extra: Record<string, Reply> = {},
+): Record<string, Reply> {
+  return shellReplies(role, node, {
+    [`${API}/devices`]: devices(),
+    [`${API}/leases`]: leases,
+    [`${API}/events`]: stream(),
+    '/api/v2/device-workers': workers,
+    '/api/v2/principals': {
+      'account:7': 'Devon Developer',
+      'account:1': 'Paul Puey',
+      'key:3': 'CI key',
+    },
+    ...extra,
+  })
+}
+
+function open(
+  role: Role = 'manager',
+  node: 'master' | 'host' = 'master',
+  extra: Record<string, Reply> = {},
+  path = '/test-devices',
+): Harness {
+  return renderApp({
+    node: nodeInfo(node),
+    path,
+    replies: replies(role, node, extra),
+  })
+}
+
+const table = async (): Promise<HTMLElement> =>
+  await screen.findByRole('table', { name: 'Shared devices' })
+
+const row = (id: string): HTMLElement =>
+  document.querySelector<HTMLElement>(`[data-device="${id}"]`)!
+
+/** A device-commands reply that keeps the addresses it was read at. */
+function commandsReply(): { reply: Reply; reads: string[] } {
+  const reads: string[] = []
+  return {
+    reads,
+    reply: (url: string): Response => {
+      reads.push(url)
+      return new Response(
+        JSON.stringify({
+          records: [
+            {
+              id: 's1:1',
+              at: new Date().toISOString(),
+              node: 'w1',
+              deviceId: 'a-1@w1',
+              deviceModel: 'Pixel 8',
+              platform: 'android',
+              principal: 'key:k1',
+              kind: 'command',
+              name: 'tapOn',
+              argsRedacted: { text: 'Login' },
+              result: 'ok',
+              durationMs: 5,
+            },
+          ],
+        }),
+        { status: 200 },
+      )
+    },
+  }
+}
+
+const tabNames = (): string[] =>
+  [
+    ...(screen
+      .queryByRole('navigation', { name: 'Test devices' })
+      ?.querySelectorAll('a') ?? []),
+  ].map((link) => link.textContent ?? '')
+
+describe('Test devices', () => {
+  describe('tabs', () => {
+    it('U6.1 shows a tester Devices only, and a manager on the master Devices, Nodes and Test commands', async () => {
+      open('tester')
+      await table()
+      assert.deepEqual(tabNames(), [])
+      cleanup()
+      open('manager', 'master', {
+        '/api/v2/nodes': [],
+        '/api/v2/nodes/master/devices': nodeView(),
+      })
+      await table()
+      assert.deepEqual(tabNames(), ['Devices', 'Nodes', 'Test commands'])
+      const current = screen
+        .getByRole('navigation', { name: 'Test devices' })
+        .querySelector('[aria-current="page"]')
+      assert.equal(current?.textContent, 'Devices')
+    })
+
+    it('U6.1 never shows Nodes on the host, even to a manager: Devices and Test commands', async () => {
+      open('manager', 'host', {}, '/test-devices?tab=nodes')
+      await table()
+      assert.deepEqual(tabNames(), ['Devices', 'Test commands'])
+      assert.deepEqual(
+        visibleTabs('host', sessionFor('admin').permissions).map((t) => t.id),
+        ['devices', 'commands'],
+      )
+      for (const role of ['tester', 'developer'] as const)
+        assert.deepEqual(
+          visibleTabs('host', sessionFor(role).permissions).map((t) => t.id),
+          ['devices'],
+          role,
+        )
+      assert.deepEqual(
+        visibleTabs('worker', sessionFor('admin').permissions),
+        [],
+      )
+    })
+
+    it('U6.2 links a row to its Test commands for a reader of the audit log, and the tab reads that device’s', async () => {
+      const read = commandsReply()
+      open('manager', 'master', {
+        '/api/v2/logs/device-commands': read.reply,
+      })
+      await table()
+      const link = within(row('a-1@w1')).getByRole('link', {
+        name: 'Commands on Pixel 8',
+      })
+      assert.equal(
+        link.getAttribute('href'),
+        '/test-devices?tab=commands&device=a-1%40w1',
+      )
+      fireEvent.click(link)
+      await screen.findByText('tapOn')
+      assert.equal(
+        read.reads[0],
+        '/api/v2/logs/device-commands?device=a-1%40w1',
+      )
+      const current = screen
+        .getByRole('navigation', { name: 'Test devices' })
+        .querySelector('[aria-current="page"]')
+      assert.equal(current?.textContent, 'Test commands')
+      cleanup()
+      open('tester')
+      await table()
+      assert.equal(
+        within(row('a-1@w1')).queryByRole('link', { name: /^Commands/ }),
+        null,
+      )
+      assert.deepEqual(tabNames(), [])
+    })
+
+    it('U6.3 shows every record on the commands tab with no device', async () => {
+      const read = commandsReply()
+      open(
+        'manager',
+        'host',
+        { '/api/v2/logs/device-commands': read.reply },
+        '/test-devices?tab=commands',
+      )
+      await screen.findByText('tapOn')
+      assert.deepEqual(read.reads, ['/api/v2/logs/device-commands'])
+      screen.getByRole('region', { name: 'Test commands' })
+    })
+
+    it('U6.4 keeps device and node from the commands tab to Devices and back', async () => {
+      const read = commandsReply()
+      open(
+        'manager',
+        'master',
+        { '/api/v2/logs/device-commands': read.reply, '/api/v2/nodes': [] },
+        '/test-devices?tab=commands&device=a-1%40w1&node=w1',
+      )
+      await screen.findByText('tapOn')
+      const tab = (name: string): HTMLElement =>
+        within(
+          screen.getByRole('navigation', { name: 'Test devices' }),
+        ).getByRole('link', { name })
+      assert.equal(
+        tab('Devices').getAttribute('href'),
+        '/test-devices?tab=devices&device=a-1%40w1&node=w1',
+      )
+      fireEvent.click(tab('Devices'))
+      await table()
+      assert.equal(
+        where.path,
+        '/test-devices?tab=devices&device=a-1%40w1&node=w1',
+      )
+      fireEvent.click(tab('Test commands'))
+      await until(() => read.reads.length > 1, 'the commands tab again')
+      assert.deepEqual(read.reads, [
+        '/api/v2/logs/device-commands?device=a-1%40w1&node=w1',
+        '/api/v2/logs/device-commands?device=a-1%40w1&node=w1',
+      ])
+    })
+
+    it('falls back to the first tab for an unknown or hidden one', async () => {
+      open('tester', 'master', {}, '/test-devices?tab=nodes')
+      await table()
+      cleanup()
+      open('manager', 'master', {}, '/test-devices?tab=nope')
+      await table()
+    })
+
+    it('selects a tab with ?tab=, and shows a tab appended to the list with no other change', async () => {
+      const extra: TestDevicesTab = {
+        id: 'extra',
+        label: 'Extra',
+        profiles: ['master', 'host'],
+        Component: () => <p>The commands tab</p>,
+      }
+      testDevicesTabs.push(extra)
+      try {
+        open('tester', 'host', {}, '/test-devices?tab=extra')
+        await screen.findByText('The commands tab')
+        assert.deepEqual(tabNames(), ['Devices', 'Extra'])
+        fireEvent.click(
+          within(
+            screen.getByRole('navigation', { name: 'Test devices' }),
+          ).getByRole('link', { name: 'Devices' }),
+        )
+        await table()
+      } finally {
+        testDevicesTabs.pop()
+      }
+    })
+  })
+
+  describe('Devices tab', () => {
+    it('lists each device with its type, node, named holder, label and reservations', async () => {
+      open('tester')
+      await table()
+      await until(
+        () => row('b-1@w2').textContent?.includes('Devon Developer') === true,
+        'the holder’s name',
+      )
+      const b1 = row('b-1@w2')
+      assert.match(b1.textContent!, /iPhone 13 Pro/)
+      assert.match(b1.textContent!, /iOS device/)
+      assert.match(b1.textContent!, /w2/)
+      assert.match(b1.textContent!, /e5/)
+      assert.match(b1.textContent!, /(59 m|1 h) left/)
+      assert.match(b1.textContent!, /CI key/)
+      assert.match(row('a-1@w1').textContent!, /Free/)
+      assert.match(row('h-1@host').textContent!, /Offline/)
+      // Sorted by node, then name.
+      assert.deepEqual(
+        [...document.querySelectorAll('tr[data-device]')].map((tr) =>
+          tr.getAttribute('data-device'),
+        ),
+        ['h-1@host', 'm-1@mini', 'a-1@w1', 'b-1@w2'],
+      )
+    })
+
+    it('shows an unknown holder as its raw id', async () => {
+      open('tester', 'master', { '/api/v2/principals': {} })
+      await table()
+      await until(() => row('b-1@w2').textContent!.includes('account:7'))
+    })
+
+    it('links each connected worker’s rows to its page through a device ticket, and no other row', async () => {
+      for (const node of ['master', 'host'] as const) {
+        open('tester', node)
+        await table()
+        await until(() => row('a-1@w1').querySelector('a') != null)
+        assert.equal(
+          row('a-1@w1').querySelector('a')!.getAttribute('href'),
+          '/device-ticket?node=fp-w1&next=/',
+        )
+        assert.equal(
+          row('b-1@w2').querySelector('a')!.getAttribute('href'),
+          '/device-ticket?node=fp-w2&next=/',
+        )
+        assert.equal(row('m-1@mini').querySelector('a') == null, true)
+        assert.equal(row('h-1@host').querySelector('a') == null, true)
+        cleanup()
+      }
+    })
+
+    it('hides every Open node link when the master is away, and keeps the rows', async () => {
+      open('tester', 'host', {
+        '/api/v2/device-workers': {
+          status: 503,
+          body: { error: 'The Mason master is unreachable; retry later' },
+        },
+      })
+      await table()
+      await until(() => row('b-1@w2').textContent!.includes('Devon'))
+      assert.equal(document.querySelectorAll('tr a').length, 0)
+      assert.equal(document.querySelectorAll('tr[data-device]').length, 4)
+    })
+
+    it('reads the workers again when an event names a node it has not seen', async () => {
+      const harness = open('tester', 'master', {
+        [`${API}/events`]: stream(
+          [
+            'event: lease.granted\ndata: {"type":"lease.granted","device":"c-1@w3"}\n\n',
+          ],
+          150,
+        ),
+      })
+      await table()
+      await until(
+        () =>
+          harness.node.requests.filter(
+            (r) => r === 'GET /api/v2/device-workers',
+          ).length >= 2,
+        'a second read of the workers',
+      )
+    })
+
+    it('shows cards on a narrow screen', async () => {
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        open('tester')
+        await screen.findByRole('list', { name: 'Shared devices' })
+        assert.equal(screen.queryByRole('table') == null, true)
+        await until(() => row('b-1@w2').textContent!.includes('Devon'))
+        assert.equal(row('b-1@w2').tagName, 'LI')
+      } finally {
+        restore()
+      }
+    })
+
+    it('says so when nothing is shared, and when the devices do not load', async () => {
+      open('tester', 'master', {
+        [`${API}/devices`]: { ok: true, devices: [] },
+      })
+      await screen.findByText('No shared devices')
+      cleanup()
+      open('tester', 'master', {
+        [`${API}/devices`]: {
+          status: 503,
+          body: { error: 'This node has no device engine' },
+        },
+      })
+      await screen.findByText('The devices did not load')
+      screen.getByText('This node has no device engine')
+    })
+
+    it('re-reads the table on each device or lease event, and polls while the stream is down', async () => {
+      const harness = open('tester', 'master', {
+        [`${API}/events`]: stream([
+          ': connected\n\n',
+          'id: 4\nevent: device.shared\ndata: {"type":"device.shared","device":"a-1@w1"}\n\n',
+        ]),
+      })
+      await table()
+      const reads = (): number =>
+        harness.node.requests.filter((r) => r === `GET ${API}/devices`).length
+      await until(() => reads() >= 2, 'a read after the event')
+      cleanup()
+      const down = open('tester', 'master', {
+        [`${API}/events`]: { status: 503, body: { error: 'away' } },
+      })
+      await table()
+      const polled = (): number =>
+        down.node.requests.filter((r) => r === `GET ${API}/devices`).length
+      await until(() => polled() >= 3, 'polls while the stream is down')
+    })
+
+    it('offers no lease, release or end to a tester', async () => {
+      // Another tester than m-1's holder (account:1).
+      open('tester', 'master', {
+        '/api/v2/session': { ...sessionFor('tester'), accountId: 5 },
+      })
+      await table()
+      await until(() => row('b-1@w2').textContent!.includes('Devon'))
+      // Compared as booleans: a found element's inspection is huge.
+      const none = (name: RegExp): boolean =>
+        screen.queryByRole('button', { name }) == null
+      assert.equal(none(/^Lease /), true)
+      assert.equal(none(/^End lease/), true)
+      assert.equal(none(/^Release/), true)
+      assert.equal(none(/^View/), true)
+    })
+
+    it('leases a free device with a duration and a label', async () => {
+      let posted: unknown
+      const harness = open('developer', 'master', {
+        [`POST ${API}/leases`]: (_url: string, init: RequestInit) => {
+          posted = JSON.parse(String(init.body))
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              lease: {
+                id: 'L-a1',
+                device: 'a-1@w1',
+                expiresAt: inAnHour(),
+              },
+            }),
+          )
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Lease Pixel 8' }),
+      )
+      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      fireEvent.change(within(sheet).getByLabelText(/^Minutes/), {
+        target: { value: 'x' },
+      })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
+      await within(sheet).findByText('Enter whole minutes, 1 or more.')
+      fireEvent.change(within(sheet).getByLabelText(/^Minutes/), {
+        target: { value: '45' },
+      })
+      fireEvent.change(within(sheet).getByLabelText(/^Label/), {
+        target: { value: 'e5' },
+      })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
+      await until(() => posted != null, 'the lease request')
+      assert.deepEqual(posted, {
+        device: 'a-1@w1',
+        ttlSec: 2700,
+        holder: 'e5',
+      })
+      assert(harness.node.requests.includes(`POST ${API}/leases`))
+    })
+
+    it('shows the engine’s refusal of a lease in the dialog', async () => {
+      open('developer', 'master', {
+        [`POST ${API}/leases`]: {
+          status: 409,
+          body: {
+            ok: false,
+            error: { code: 'DEVICE_BUSY', message: 'a-1 is leased' },
+          },
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Lease Pixel 8' }),
+      )
+      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
+      await within(sheet).findByText('a-1 is leased')
+    })
+
+    it('releases your own lease, and ends another’s after a confirmation naming the holder', async () => {
+      const deleted: string[] = []
+      const harness = open('manager', 'master', {
+        [`DELETE ${API}/leases/L-m1`]: (url: string) => {
+          deleted.push(url)
+          return new Response('{"ok":true}')
+        },
+        [`DELETE ${API}/leases/L-b1`]: (url: string) => {
+          deleted.push(url)
+          return new Response('{"ok":true}')
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Release m-1' }),
+      )
+      await until(() => deleted.length === 1, 'the release')
+      assert.equal(
+        screen.queryByRole('button', { name: 'End lease on m-1' }) == null,
+        true,
+      )
+      await until(() => row('b-1@w2').textContent!.includes('Devon'))
+      fireEvent.click(
+        screen.getByRole('button', { name: 'End lease on iPhone 13 Pro' }),
+      )
+      const alert = await screen.findByRole('alertdialog')
+      assert.match(alert.textContent!, /Devon Developer/)
+      fireEvent.click(within(alert).getByRole('button', { name: 'End lease' }))
+      await until(() => deleted.length === 2, 'the end')
+      assert.deepEqual(deleted, [`${API}/leases/L-m1`, `${API}/leases/L-b1`])
+      assert(harness.node.requests.length > 0)
+    })
+  })
+
+  describe('viewer', () => {
+    const saved = { ...media }
+    afterEach(() => Object.assign(media, saved))
+
+    /** A fake MediaSource that records what is appended. */
+    function fakeMedia(appended: Uint8Array[]): void {
+      media.supported = (): boolean => true
+      media.url = (): string => 'blob:https://mason.test/fake'
+      media.revoke = (): undefined => undefined
+      media.create = (): MediaSource => {
+        const listeners = new Map<string, () => void>()
+        const buffer = {
+          updating: false,
+          buffered: { length: 0, start: (): number => 0, end: (): number => 0 },
+          appendBuffer: (data: Uint8Array): number => appended.push(data),
+          remove: (): undefined => undefined,
+          addEventListener: (): undefined => undefined,
+        }
+        const source = {
+          readyState: 'open',
+          addEventListener: (type: string, listener: () => void): void => {
+            listeners.set(type, listener)
+            if (type === 'sourceopen') setTimeout(listener, 0)
+          },
+          removeEventListener: (): undefined => undefined,
+          addSourceBuffer: (): typeof buffer => buffer,
+        }
+        return source as unknown as MediaSource
+      }
+    }
+
+    /** One `ftyp` box. */
+    const ftyp = new Uint8Array([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70])
+
+    it('opens only on your own lease, sends X-Maestro-Lease, feeds the stream and closes it on close', async () => {
+      const appended: Uint8Array[] = []
+      fakeMedia(appended)
+      let lease: string | null = null
+      let aborted = false
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: (
+          _url: string,
+          init: RequestInit,
+        ) => {
+          lease = new Headers(init.headers).get('X-Maestro-Lease')
+          init.signal?.addEventListener('abort', () => {
+            aborted = true
+          })
+          const body = new ReadableStream<Uint8Array>({
+            start(controller): void {
+              controller.enqueue(ftyp)
+            },
+          })
+          return new Response(body, {
+            headers: { 'X-Maestro-Codecs': 'avc3.640028' },
+          })
+        },
+      })
+      await table()
+      await until(() => row('b-1@w2').textContent!.includes('Devon'))
+      // Another's lease has no View.
+      assert.equal(
+        screen.queryByRole('button', { name: 'View iPhone 13 Pro' }) == null,
+        true,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'View m-1' }))
+      const sheet = await screen.findByRole('dialog', { name: 'm-1, live' })
+      await until(() => appended.length > 0, 'the stream’s first box')
+      assert.equal(lease, 'L-m1')
+      assert.deepEqual([...appended[0]!], [...ftyp])
+      assert(sheet.querySelector('video') != null)
+      fireEvent.click(
+        within(sheet).getAllByRole('button', { name: 'Close' })[0]!,
+      )
+      await until(() => aborted, 'the stream closed')
+    })
+
+    it('attaches a leased device no session attached, then plays its stream', async () => {
+      const appended: Uint8Array[] = []
+      fakeMedia(appended)
+      let asked = 0
+      let attached: string | null = null
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: () => {
+          asked++
+          if (attached == null)
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'DEVICE_NOT_ATTACHED',
+                  message: 'device m-1 is not attached',
+                },
+              }),
+              { status: 409 },
+            )
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller): void {
+                controller.enqueue(ftyp)
+              },
+            }),
+            { headers: { 'X-Maestro-Codecs': 'avc3.640028' } },
+          )
+        },
+        [`POST ${API}/devices/m-1%40mini/attach`]: (
+          _url: string,
+          init: RequestInit,
+        ) => {
+          attached = new Headers(init.headers).get('X-Maestro-Lease')
+          return new Response('{"ok":true}')
+        },
+      })
+      await table()
+      fireEvent.click(await screen.findByRole('button', { name: 'View m-1' }))
+      await until(() => appended.length > 0, 'the stream after the attach')
+      assert.equal(attached, 'L-m1')
+      assert.equal(asked, 2)
+    })
+
+    it('shows the engine’s reason when the device has no screen stream', async () => {
+      fakeMedia([])
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: {
+          status: 409,
+          body: {
+            ok: false,
+            error: {
+              code: 'CAPTURE_UNAVAILABLE',
+              message: 'screen capture is unavailable',
+              details: { reason: 'scrcpy is not installed' },
+            },
+          },
+        },
+      })
+      await table()
+      fireEvent.click(await screen.findByRole('button', { name: 'View m-1' }))
+      const sheet = await screen.findByRole('dialog', { name: 'm-1, live' })
+      await within(sheet).findByText(
+        'screen capture is unavailable: scrcpy is not installed',
+      )
+    })
+
+    it('says when the browser cannot play the stream', async () => {
+      fakeMedia([])
+      media.supported = (): boolean => false
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: () =>
+          new Response(new ReadableStream(), {
+            headers: { 'X-Maestro-Codecs': 'hev1' },
+          }),
+      })
+      await table()
+      fireEvent.click(await screen.findByRole('button', { name: 'View m-1' }))
+      await screen.findByText('This browser cannot play hev1')
+    })
+  })
+})
+
+/** A node's configuration view. */
+function nodeView(fields: Record<string, unknown> = {}): unknown {
+  return {
+    node: {
+      fingerprint: 'fp-master',
+      name: 'mini',
+      meshName: 'mini',
+      role: 'master',
+      connected: true,
+    },
+    shared: [],
+    discovered: [],
+    engine: {},
+    applied: { revision: 1, at: 1 },
+    pending: false,
+    ...fields,
+  }
+}
+
+const workerView = (fields: Record<string, unknown> = {}): unknown =>
+  nodeView({
+    node: {
+      fingerprint: 'fp-w1',
+      name: 'w1',
+      meshName: 'w1',
+      role: 'worker',
+      connected: true,
+    },
+    shared: [
+      {
+        id: 'a-1',
+        name: 'Pixel 8',
+        description: '',
+        unshareAfterLease: false,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    discovered: [
+      { id: 'a-1', name: 'Pixel 8', platform: 'android', shared: true },
+      {
+        id: 'u-1',
+        name: 'iPhone',
+        platform: 'ios',
+        kind: 'device',
+        shared: false,
+      },
+      {
+        id: 'a-2',
+        name: 'Pixel 7',
+        platform: 'android',
+        shared: false,
+        lease: { holder: 'account:7', expiresAt: inAnHour() },
+      },
+    ],
+    engine: { adbPath: '/opt/adb' },
+    wda: { state: 'ready', builds: [] },
+    ...fields,
+  })
+
+describe('Test devices → Nodes', () => {
+  const nodes = [
+    {
+      id: 1,
+      fingerprint: 'fp-master',
+      role: 'worker',
+      host: 'in-process',
+      port: 0,
+      name: 'mini',
+      type: 'mac',
+      labels: [],
+      slots: 1,
+      workspaceRoots: [],
+      version: '2.0.0',
+      addedAt: 1,
+      connected: true,
+      status: 'idle',
+      checklist: [],
+      meshName: null,
+    },
+    {
+      id: 2,
+      fingerprint: 'fp-w1',
+      role: 'worker',
+      host: '10.0.0.2',
+      port: 1,
+      name: 'w1',
+      type: 'mac',
+      labels: [],
+      slots: 1,
+      workspaceRoots: [],
+      version: '2.0.0',
+      addedAt: 1,
+      connected: true,
+      status: 'idle',
+      checklist: [],
+      meshName: 'w1',
+      sharedDevices: 1,
+    },
+    {
+      id: 3,
+      fingerprint: 'fp-w2',
+      role: 'worker',
+      host: '10.0.0.3',
+      port: 1,
+      name: 'w2',
+      type: 'mac',
+      labels: [],
+      slots: 1,
+      workspaceRoots: [],
+      version: '2.0.0',
+      addedAt: 1,
+      connected: false,
+      status: 'offline',
+      checklist: [],
+      meshName: 'w2',
+    },
+  ]
+
+  function openNodes(extra: Record<string, Reply> = {}): Harness {
+    return open(
+      'manager',
+      'master',
+      {
+        '/api/v2/nodes': nodes,
+        '/api/v2/nodes/master/devices': nodeView(),
+        '/api/v2/nodes/fp-w1/devices': workerView(),
+        '/api/v2/nodes/fp-w2/devices': workerView({
+          node: {
+            fingerprint: 'fp-w2',
+            name: 'w2',
+            role: 'worker',
+            connected: false,
+          },
+          pending: true,
+          wda: { state: 'failed', builds: [], error: 'xcodebuild failed' },
+        }),
+        '/api/v2/settings/testSecrets': {
+          screens: {
+            'fp-w1': {
+              vncPassword: { set: true },
+              macosPassword: { set: true },
+            },
+          },
+          shaping: { ROUTER_TOKEN: { set: true } },
+          ai: {},
+        },
+        ...extra,
+      },
+      '/test-devices?tab=nodes',
+    )
+  }
+
+  it('lists the master and each node once, with its shared count, applied state and WebDriverAgent', async () => {
+    openNodes()
+    await screen.findByRole('button', { name: 'Edit w2' })
+    const items = [...document.querySelectorAll('.m-list__row')].map(
+      (item) => item.textContent ?? '',
+    )
+    assert.equal(items.length, 3)
+    assert.match(items[0]!, /mini · master/)
+    assert.match(items[0]!, /0 shared devices/)
+    assert.match(items[0]!, /Applied/)
+    assert.match(items[1]!, /1 shared device\b/)
+    assert.match(items[1]!, /WebDriverAgent ready/)
+    assert.match(items[2]!, /Waiting for w2 \(offline\)/)
+    assert.match(items[2]!, /WebDriverAgent failed: xcodebuild failed/)
+  })
+
+  it('edits a node: discovered beside shared, Share, fields, the screen, the adb path, one PUT', async () => {
+    let put: unknown
+    openNodes({
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        put = JSON.parse(String(init.body))
+        return new Response(JSON.stringify(workerView()))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    const found = within(sheet).getByRole('region', { name: 'Found devices' })
+    within(found).getByText('Shared')
+    fireEvent.click(within(found).getByRole('button', { name: 'Share iPhone' }))
+    const iphone = within(sheet).getByRole('group', { name: 'iPhone' })
+    fireEvent.change(within(iphone).getByLabelText(/^Description/), {
+      target: { value: 'Bench' },
+    })
+    fireEvent.change(within(iphone).getByLabelText(/^Capabilities/), {
+      target: { value: '[1]' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(iphone).findByText('Enter a JSON object, {…}')
+    assert.equal(put, undefined)
+    fireEvent.change(within(iphone).getByLabelText(/^Capabilities/), {
+      target: { value: '{"bench": true}' },
+    })
+    fireEvent.change(within(iphone).getByLabelText(/^Lease maximum/), {
+      target: { value: '20' },
+    })
+    within(iphone).getByText(/\{\{secret:ROUTER_TOKEN\}\}/)
+    const screenBox = within(sheet).getByRole('checkbox', {
+      name: 'Share this node’s screen',
+    })
+    within(sheet).getByText('Its screen credentials are set.')
+    fireEvent.click(screenBox)
+    fireEvent.change(within(sheet).getByLabelText(/^adb path/), {
+      target: { value: '/usr/local/bin/adb' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the PUT')
+    assert.deepEqual(put, {
+      devices: [
+        { id: 'a-1', name: 'Pixel 8' },
+        {
+          id: 'u-1',
+          name: 'iPhone',
+          description: 'Bench',
+          capabilities: { bench: true },
+          leaseMaxSeconds: 1200,
+        },
+        { id: 'mac' },
+      ],
+      engine: { adbPath: '/usr/local/bin/adb' },
+    })
+  })
+
+  it('says WebDriverAgent is not built yet when no build started, and a save keeps a lease maximum’s seconds while its minutes are unchanged', async () => {
+    let put:
+      | { devices: Array<{ id: string; leaseMaxSeconds?: number }> }
+      | undefined
+    const stored = workerView({
+      shared: [
+        {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          leaseMaxSeconds: 5430,
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      wda: { state: 'pending', builds: [] },
+    })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': stored,
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        put = JSON.parse(String(init.body))
+        return new Response(JSON.stringify(stored))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    await within(sheet).findByText('WebDriverAgent not built yet')
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Build again' }),
+      null,
+    )
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    assert.equal(
+      (within(pixel).getByLabelText(/^Lease maximum/) as HTMLInputElement)
+        .value,
+      '91',
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the PUT')
+    assert.equal(put!.devices[0]!.leaseMaxSeconds, 5430)
+    // Changed minutes are sent as minutes.
+    put = undefined
+    fireEvent.change(within(pixel).getByLabelText(/^Lease maximum/), {
+      target: { value: '30' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the second PUT')
+    assert.equal(put!.devices[0]!.leaseMaxSeconds, 1800)
+  })
+
+  it('builds WebDriverAgent again from a failed node’s editor', async () => {
+    let posted = 0
+    openNodes({
+      'POST /api/v2/nodes/fp-w2/wda/build': () => {
+        posted += 1
+        return new Response(JSON.stringify({ started: true }))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w2' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w2’s test devices',
+    })
+    fireEvent.click(
+      await within(sheet).findByRole('button', { name: 'Build again' }),
+    )
+    await until(() => posted === 1, 'the POST')
+  })
+
+  it('unshares in the PUT, and unshares a leased device and ends its lease at once', async () => {
+    let put: { devices: Array<{ id: string }> } | undefined
+    const deleted: string[] = []
+    const leased = workerView({
+      shared: [
+        {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'a-2',
+          name: 'Pixel 7',
+          description: '',
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': leased,
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        put = JSON.parse(String(init.body))
+        return new Response(JSON.stringify(leased))
+      },
+      'DELETE /api/v2/nodes/fp-w1/devices/a-2?endLeases=true': (
+        url: string,
+      ) => {
+        deleted.push(url)
+        return new Response(JSON.stringify(workerView()))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    // Only a leased device offers to end its lease.
+    const endPixel7 = await within(sheet).findByRole('button', {
+      name: 'Unshare Pixel 7 and end its lease',
+    })
+    assert.equal(
+      within(sheet).queryByRole('button', {
+        name: 'Unshare Pixel 8 and end its lease',
+      }) == null,
+      true,
+    )
+    fireEvent.click(endPixel7)
+    const alert = await screen.findByRole('alertdialog')
+    fireEvent.click(
+      within(alert).getByRole('button', { name: 'Unshare and end lease' }),
+    )
+    await until(() => deleted.length === 1, 'the DELETE')
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Unshare Pixel 8' }),
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => put != null, 'the PUT')
+    assert.deepEqual(
+      put!.devices.map((device) => device.id),
+      ['a-2'],
+    )
+  })
+
+  it('keeps a leased device it unshared out of the next save, shown as waiting for its lease', async () => {
+    const pixel = (id: string, name: string, waiting: boolean): unknown => ({
+      id,
+      name,
+      description: '',
+      unshareAfterLease: waiting,
+      createdAt: 1,
+      updatedAt: 1,
+    })
+    let current = workerView({
+      shared: [pixel('a-1', 'Pixel 8', false), pixel('a-2', 'Pixel 7', false)],
+    })
+    const puts: Array<{ devices: Array<{ id: string }> }> = []
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': () =>
+        new Response(JSON.stringify(current)),
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as {
+          devices: Array<{ id: string }>
+        }
+        puts.push(body)
+        // The master keeps the leased Pixel 7 until its lease ends.
+        current = workerView({
+          shared: [
+            pixel('a-1', 'Pixel 8', false),
+            pixel('a-2', 'Pixel 7', true),
+          ],
+        })
+        return new Response(JSON.stringify(current))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    fireEvent.click(
+      await within(sheet).findByRole('button', { name: 'Unshare Pixel 7' }),
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the first PUT')
+    assert.deepEqual(
+      puts[0]!.devices.map((device) => device.id),
+      ['a-1'],
+    )
+    // Read again: Pixel 7 waits, with no Share, fields or Unshare.
+    const waiting = await within(sheet).findByRole('list', {
+      name: 'Waiting for a lease',
+    })
+    assert.match(waiting.textContent ?? '', /Pixel 7/)
+    assert.match(
+      waiting.textContent ?? '',
+      /Unshared; waits for its lease to end/,
+    )
+    for (const name of [
+      'Share Pixel 7',
+      'Unshare Pixel 7',
+      'Unshare Pixel 7 and end its lease',
+    ])
+      assert.equal(within(sheet).queryByRole('button', { name }), null, name)
+    assert.equal(within(sheet).queryByRole('group', { name: 'Pixel 7' }), null)
+    // A later save of the node (here its adb path) leaves Pixel 7 out.
+    fireEvent.change(within(sheet).getByLabelText(/adb path/), {
+      target: { value: '/usr/local/bin/adb' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 2, 'the second PUT')
+    assert.deepEqual(
+      puts[1]!.devices.map((device) => device.id),
+      ['a-1'],
+    )
+  })
+
+  it('reads a connected node’s view again until it applied its change', async () => {
+    const saved = settling.ms
+    settling.ms = 30
+    try {
+      let reads = 0
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': () => {
+          reads++
+          return new Response(
+            JSON.stringify(workerView(reads < 3 ? { pending: true } : {})),
+          )
+        },
+      })
+      await until(() => reads >= 3, 'three reads of w1')
+      await screen.findByText('WebDriverAgent ready')
+      const settled = reads
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert(reads <= settled + 1, `${reads} reads after it applied`)
+    } finally {
+      settling.ms = saved
+    }
+  })
+
+  it('shows the node’s error, and a save the master refuses', async () => {
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        applied: { revision: 2, at: 1, error: 'config.json is not writable' },
+      }),
+      'PUT /api/v2/nodes/fp-w1/devices': {
+        status: 400,
+        body: { error: 'shaping names an unknown secret NOPE' },
+      },
+    })
+    await screen.findByText('config.json is not writable')
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(sheet).findByText('shaping names an unknown secret NOPE')
+  })
+})
+
+describe('Test devices viewer playback', () => {
+  const saved = { ...media }
+  afterEach(() => Object.assign(media, saved))
+
+  /** A fake video, MediaSource and SourceBuffer; `appends` decides each append. */
+  function fakes(appends: (n: number) => void = () => undefined): {
+    video: HTMLVideoElement & { fire: (type: string) => void }
+    appended: number[]
+    removed: Array<[number, number]>
+    updateend: () => void
+  } {
+    const appended: number[] = []
+    const removed: Array<[number, number]> = []
+    const videoListeners = new Map<string, () => void>()
+    let onUpdate = (): void => undefined
+    const video = {
+      src: '',
+      currentTime: 40,
+      playbackRate: 1,
+      seeking: false,
+      error: null as { message: string; code: number } | null,
+      play: async (): Promise<void> => undefined,
+      addEventListener: (type: string, listener: () => void): void => {
+        videoListeners.set(type, listener)
+      },
+      removeEventListener: (): undefined => undefined,
+      fire: (type: string): void => videoListeners.get(type)?.(),
+    }
+    const buffer = {
+      updating: false,
+      buffered: { length: 1, start: (): number => 5, end: (): number => 45 },
+      appendBuffer: (data: Uint8Array): void => {
+        appends(appended.length)
+        appended.push(data.length)
+      },
+      remove: (start: number, end: number): void => {
+        removed.push([start, end])
+      },
+      addEventListener: (_type: string, listener: () => void): void => {
+        onUpdate = listener
+      },
+    }
+    media.url = (): string => 'blob:https://mason.test/fake'
+    media.revoke = (): undefined => undefined
+    media.create = (): MediaSource =>
+      ({
+        readyState: 'open',
+        addEventListener: (type: string, listener: () => void): void => {
+          if (type === 'sourceopen') setTimeout(listener, 0)
+        },
+        removeEventListener: (): undefined => undefined,
+        addSourceBuffer: () => buffer,
+      }) as unknown as MediaSource
+    return {
+      video: video as unknown as HTMLVideoElement & {
+        fire: (type: string) => void
+      },
+      appended,
+      removed,
+      updateend: () => onUpdate(),
+    }
+  }
+
+  const body = (chunks: number[][]): Response =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller): void {
+          for (const chunk of chunks) controller.enqueue(new Uint8Array(chunk))
+          controller.close()
+        },
+      }),
+    )
+  const ftyp = [0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70]
+
+  it('plays a stream to its end, keeps to the live edge and trims the buffer', async () => {
+    const f = fakes()
+    await play(
+      f.video,
+      body([ftyp, ftyp]),
+      'video/mp4',
+      new AbortController().signal,
+    )
+    assert.deepEqual(f.appended, [8, 8])
+    assert.equal(f.video.src, 'blob:https://mason.test/fake')
+    // 40 s into [5, 45): far behind the edge, so it seeks; and over 30 s buffered, so it trims.
+    f.updateend()
+    assert.equal(f.video.currentTime, 44.4)
+    assert.deepEqual(f.removed, [[5, 34.4]])
+  })
+
+  it('makes room when the buffer is full, and stops on a refused append or a media error', async () => {
+    let calls = 0
+    const full = fakes(() => {
+      if (calls++ === 0) {
+        const error = new Error('full')
+        error.name = 'QuotaExceededError'
+        throw error
+      }
+    })
+    full.video.currentTime = 5
+    await play(
+      full.video,
+      body([ftyp]),
+      'video/mp4',
+      new AbortController().signal,
+    )
+    assert.deepEqual(full.removed, [[0, 4]])
+    const refused = fakes(() => {
+      throw new Error('bad data')
+    })
+    await assert.rejects(
+      play(
+        refused.video,
+        body([ftyp, ftyp]),
+        'video/mp4',
+        new AbortController().signal,
+      ),
+      /playback failed: bad data/,
+    )
+    const broken = fakes()
+    const stop = new AbortController()
+    const playing = play(
+      broken.video,
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.enqueue(new Uint8Array(ftyp))
+            setTimeout(() => {
+              ;(broken.video as { error: unknown }).error = {
+                message: 'decode',
+                code: 3,
+              }
+              broken.video.fire('error')
+              // The error ended the read, so a chunk after it has nowhere to go.
+              try {
+                controller.enqueue(new Uint8Array(ftyp))
+              } catch {
+                // closed
+              }
+            }, 20)
+          },
+        }),
+      ),
+      'video/mp4',
+      stop.signal,
+    )
+    await assert.rejects(playing, /playback failed: decode/)
+  })
+
+  it('reports a media error at once while the stream sends nothing', async () => {
+    const still = fakes()
+    const playing = play(
+      still.video,
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.enqueue(new Uint8Array(ftyp))
+            // The screen is still: no chunk follows the error.
+            setTimeout(() => {
+              ;(still.video as { error: unknown }).error = {
+                message: 'decode',
+                code: 3,
+              }
+              still.video.fire('error')
+            }, 20)
+          },
+        }),
+      ),
+      'video/mp4',
+      new AbortController().signal,
+    )
+    const outcome = await Promise.race([
+      playing.then(
+        () => 'ended',
+        (error: Error) => error.message,
+      ),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve('still waiting'), 1000),
+      ),
+    ])
+    assert.equal(outcome, 'playback failed: decode')
+  })
+})
+
+describe('Test devices helpers', () => {
+  it('splits server-sent events across chunks, skipping comments', () => {
+    const parse = sseParser()
+    assert.deepEqual(parse(': connected\n\nid: 1\nevent: lease.gr'), [])
+    assert.deepEqual(parse('anted\ndata: {"device":"a@w"}\n\nevent: x\n'), [
+      { type: 'lease.granted', data: { device: 'a@w' } },
+    ])
+    assert.deepEqual(parse('data: plain\r\n\r\n'), [
+      { type: 'x', data: 'plain' },
+    ])
+    assert.equal(changesTable({ type: 'device.shared', data: {} }), true)
+    assert.equal(changesTable({ type: 'lease.expired', data: {} }), true)
+    assert.equal(changesTable({ type: 'step', data: {} }), false)
+  })
+
+  it('says durations, start times, types and nodes', () => {
+    assert.equal(duration(0), '0 m')
+    assert.equal(duration(12 * 60_000), '12 m')
+    assert.equal(duration(65 * 60_000), '1 h 5 m')
+    assert.equal(duration(120 * 60_000), '2 h')
+    const now = new Date()
+    assert.match(startsAt(now.toISOString(), now), /^Today \d\d:\d\d$/)
+    assert.match(
+      startsAt(new Date(now.getTime() + 3 * 86_400_000).toISOString(), now),
+      /^[A-Z][a-z]{2} \d\d:\d\d$/,
+    )
+    assert.equal(
+      typeOf({ id: 'x', platform: 'ios', kind: 'simulator' }),
+      'iOS simulator',
+    )
+    assert.equal(typeOf({ id: 'x', platform: 'plan9' }), 'plan9')
+    assert.equal(nodeOf({ id: 'a@b@w1' }), 'w1')
+    assert.equal(nodeOf({ id: 'a' }), '')
+  })
+
+  it('keeps playback at the live edge', () => {
+    assert.deepEqual(liveStep(5, 10, 2, 1), { seek: 5, rate: 1 })
+    assert.deepEqual(liveStep(0, 10, 5, 1), { seek: 9.4, rate: 1 })
+    assert.deepEqual(liveStep(0, 10, 8.5, 1), { rate: 1.5 })
+    assert.deepEqual(liveStep(0, 10, 9.7, 1.5), { rate: 1 })
+    assert.deepEqual(liveStep(0, 10, 9.2, 1.5), { rate: 1.5 })
+  })
+
+  it('re-cuts a stream into boxes and gives each held sample its real duration', () => {
+    const box = (type: string, body: number[]): number[] => {
+      const size = 8 + body.length
+      return [
+        (size >>> 24) & 255,
+        (size >>> 16) & 255,
+        (size >>> 8) & 255,
+        size & 255,
+        ...[...type].map((c) => c.charCodeAt(0)),
+        ...body,
+      ]
+    }
+    const u32 = (n: number): number[] => [
+      (n >>> 24) & 255,
+      (n >>> 16) & 255,
+      (n >>> 8) & 255,
+      n & 255,
+    ]
+    // A one-sample fragment of track 1 at `time`, its duration 1.
+    const fragment = (time: number): number[] => [
+      ...box('moof', [
+        ...box('traf', [
+          ...box('tfhd', [0, 0, 0, 0, ...u32(1)]),
+          ...box('tfdt', [0, 0, 0, 0, ...u32(time)]),
+          ...box('trun', [0, 0, 1, 0, ...u32(1), ...u32(1)]),
+        ]),
+      ]),
+      ...box('mdat', [9]),
+    ]
+    const out: Uint8Array[] = []
+    const retimer = makeRetimer((b) => out.push(b))
+    const all = new Uint8Array([
+      ...box('ftyp', []),
+      ...fragment(100),
+      ...fragment(400),
+    ])
+    retimer.push(all.slice(0, 20))
+    retimer.push(all.slice(20))
+    // The ftyp at once, the first fragment once the second arrived.
+    assert.equal(out.length, 2)
+    const first = out[1]!
+    // Its trun's sample duration is now the gap, 300.
+    const text = [...first].join(',')
+    assert(text.includes([...u32(1), ...u32(300)].join(',')))
+    retimer.flush()
+    assert.equal(out.length, 3)
+    assert.throws(() => makeRetimer(() => undefined).push(new Uint8Array(8)))
+  })
+})

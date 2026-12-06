@@ -1,0 +1,95 @@
+{
+  "argv": [
+    "cloud",
+    "nodes",
+    "reconcile",
+    "golden-broken"
+  ],
+  "exit": 1,
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.nodes.reconcile",
+      "args": {
+        "name": "golden-broken"
+      }
+    },
+    "result": {
+      "name": "golden-broken",
+      "account": "golden-do",
+      "provider": "digitalocean",
+      "region": "sfo3",
+      "size": "s-4vcpu-8gb",
+      "image": "ubuntu-24-04-x64",
+      "dns_domain": null,
+      "dns_name": null,
+      "provider_id": null,
+      "address": null,
+      "port": null,
+      "dns_record_id": null,
+      "dns_owned": 0,
+      "fingerprint": null,
+      "origin": null,
+      "state": "error",
+      "error": "The droplet did not start",
+      "version": null,
+      "certificate_at": null,
+      "space_bucket": null,
+      "space_region": null,
+      "space_key_id": null,
+      "space_owned": 0,
+      "space_key_owned": 0,
+      "space_pending": 0,
+      "role": "worker",
+      "node_type": "linux",
+      "labels": [
+        "golden"
+      ],
+      "created_at": 1796000000000,
+      "pairing": true,
+      "certificate": "internal"
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/cloud/nodes/golden-broken/reconcile",
+      "status": 200,
+      "answer": {
+        "name": "golden-broken",
+        "account": "golden-do",
+        "provider": "digitalocean",
+        "region": "sfo3",
+        "size": "s-4vcpu-8gb",
+        "image": "ubuntu-24-04-x64",
+        "dns_domain": null,
+        "dns_name": null,
+        "provider_id": null,
+        "address": null,
+        "port": null,
+        "dns_record_id": null,
+        "dns_owned": 0,
+        "fingerprint": null,
+        "origin": null,
+        "state": "error",
+        "error": "The droplet did not start",
+        "version": null,
+        "certificate_at": null,
+        "space_bucket": null,
+        "space_region": null,
+        "space_key_id": null,
+        "space_owned": 0,
+        "space_key_owned": 0,
+        "space_pending": 0,
+        "role": "worker",
+        "node_type": "linux",
+        "labels": [
+          "golden"
+        ],
+        "created_at": 1796000000000,
+        "pairing": true,
+        "certificate": "internal"
+      }
+    }
+  ]
+}

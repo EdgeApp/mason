@@ -7,7 +7,7 @@ import express, {
 import { LinkError } from '../link/link.js'
 import type { NodeManager } from '../shared/api/admin.js'
 import { HandshakeRefused } from '../link/handshake.js'
-import { PinMismatch } from '../link/network.js'
+import { parseAddress, PinMismatch } from '../link/network.js'
 import { MasterKeys } from './keys.js'
 import { cookie } from '../auth/routes.js'
 import {
@@ -19,8 +19,7 @@ import {
 import type { MasterDatabase } from './database.js'
 import {
   isAccountChange,
-  isRunAction,
-  isRunRead,
+  isHostSessionRequest,
   type Forwarder,
 } from './forward.js'
 import {
@@ -29,7 +28,27 @@ import {
   type NodeAssignment,
   type NodeRegistry,
 } from './nodes.js'
-import { allow, can } from './permissions.js'
+import {
+  actorPermissions,
+  allow,
+  allowRole,
+  can,
+  permissionsOf,
+} from './permissions.js'
+import {
+  permissionAreas,
+  roles,
+  type Permission,
+  type Role,
+} from '../shared/permissions.js'
+import type { DeviceFarmView, KeyPermissions } from '../shared/api/settings.js'
+import {
+  MESH_PATH,
+  type MeshRenamePreview,
+  type MeshStatus,
+} from '../shared/api/mesh.js'
+import { BudgetRefusal } from './machines/spend.js'
+import { MeshRefusal, relayed } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
 import { Settings, UnknownArea } from './settings.js'
@@ -59,14 +78,45 @@ export interface ApiContext {
   nodeDetails?: (fingerprint: string) => Record<string, unknown>
   /** Who removes a node, when not a person. */
   nodeManager?: (fingerprint: string) => NodeManager | undefined
+  /**
+   * Whether an actor may reach a test machine through the SSH relay (it is
+   * live, and theirs or they manage every machine): pairing a node at
+   * `machine:<id>` needs it, as an SSH session does. Without it, no
+   * `machine:` address pairs.
+   */
+  relayReaches?: (actor: Actor, machine: string) => boolean
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
   nodes?: () => unknown[]
+  /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
+  mesh?: () => MeshStatus
+  /** A member's new mesh name: the preview, or with `confirm` the rename (`POST /api/v2/nodes/:fingerprint/mesh-name`). */
+  meshRename?: (
+    actor: Actor,
+    fingerprint: string,
+    meshName: unknown,
+    confirm: boolean,
+  ) => Promise<MeshRenamePreview>
+  /** Device Farm's settings: the view, and a change of `cloud.deviceFarm` (`/api/v2/settings/cloud/deviceFarm`). */
+  deviceFarm?: {
+    view(actor: Actor): Promise<DeviceFarmView>
+    change(actor: Actor, change: unknown): Promise<DeviceFarmView>
+  }
   /** The master's Apple ID session for Xcode downloads. */
   apple?: {
     status(): unknown
     signIn(actor: Actor, appleId: unknown, password: unknown): Promise<unknown>
     code(actor: Actor, code: unknown): Promise<unknown>
     resend(actor: Actor): Promise<unknown>
+  }
+}
+
+/** The test machine a node address is dialed through, if it names one. */
+function relayedMachine(address: string): string | undefined {
+  try {
+    return relayed(parseAddress(address))
+  } catch {
+    // The pairing itself reports an address that does not parse.
+    return undefined
   }
 }
 
@@ -137,7 +187,8 @@ export function hostSessionActor(
 /**
  * Bearer API keys, master sessions (with the CSRF proof on any request
  * that changes something), and, on the API socket only, a host session's
- * account for the four run actions: accepted while the account is enabled
+ * account for the run reads and actions, its own record and a `mason
+ * login` approval: accepted while the account is enabled
  * and its permission version unchanged, audited as through the host.
  */
 export function authenticate(
@@ -166,12 +217,7 @@ export function authenticate(
     const asserted = forwarder?.asserted(req)
     if (asserted != null && database != null) {
       const actor = hostSessionActor(database, asserted)
-      if (
-        actor == null ||
-        (!isRunAction(req.method, req.originalUrl) &&
-          !isRunRead(req.method, req.originalUrl) &&
-          !isAccountChange(req.method, req.originalUrl))
-      ) {
+      if (actor == null || !isHostSessionRequest(req.method, req.originalUrl)) {
         res.status(403).json({ error: 'The host session is not allowed this' })
         return
       }
@@ -216,21 +262,23 @@ export const json =
 export const apiErrors: ErrorRequestHandler = (error, _req, res, _next) => {
   const message = error instanceof Error ? error.message : 'Request failed'
   const status =
-    error instanceof Unauthorized
-      ? 401
-      : error instanceof Forbidden
-        ? 403
-        : error instanceof NotFound || error instanceof UnknownArea
-          ? 404
-          : error instanceof Conflict
-            ? 409
-            : error instanceof HandshakeRefused ||
-                error instanceof PinMismatch ||
-                error instanceof LinkError
-              ? 502
-              : (error as { type?: string }).type === 'entity.too.large'
-                ? 413
-                : 400
+    error instanceof BudgetRefusal
+      ? error.status
+      : error instanceof Unauthorized
+        ? 401
+        : error instanceof Forbidden
+          ? 403
+          : error instanceof NotFound || error instanceof UnknownArea
+            ? 404
+            : error instanceof Conflict
+              ? 409
+              : error instanceof HandshakeRefused ||
+                  error instanceof PinMismatch ||
+                  error instanceof LinkError
+                ? 502
+                : (error as { type?: string }).type === 'entity.too.large'
+                  ? 413
+                  : 400
   res.status(status).json({ error: message })
 }
 
@@ -371,12 +419,47 @@ export function masterApi(context: ApiContext): Router {
       })
     }),
   )
+  // Explicit: the generic area route takes one path segment.
+  router.get(
+    '/api/v2/settings/cloud/deviceFarm',
+    json(async (_req, res): Promise<DeviceFarmView> => {
+      allow(actorOf(res), 'settings.read')
+      if (context.deviceFarm == null) throw new NotFound('No Device Farm here')
+      return await context.deviceFarm.view(actorOf(res))
+    }),
+  )
+  router.put(
+    '/api/v2/settings/cloud/deviceFarm',
+    json(async (req, res): Promise<DeviceFarmView> => {
+      allow(actorOf(res), 'settings.change')
+      if (context.deviceFarm == null) throw new NotFound('No Device Farm here')
+      return await context.deviceFarm.change(actorOf(res), req.body)
+    }),
+  )
 
   router.get(
     '/api/v2/keys',
     json((_req, res) => {
       allow(actorOf(res), 'keys.read')
       return context.keys.list()
+    }),
+  )
+  router.get(
+    '/api/v2/keys/permissions',
+    json((_req, res): KeyPermissions => {
+      const actor = actorOf(res)
+      allowRole(actor, 'keys.create')
+      // The form offers only what the caller could grant.
+      const own = actorPermissions(actor)
+      return {
+        roles: Object.fromEntries(
+          roles.map((role) => [
+            role,
+            permissionsOf(role).filter((name) => own.includes(name)),
+          ]),
+        ) as Record<Role, Permission[]>,
+        areas: permissionAreas,
+      }
     }),
   )
   router.post(
@@ -410,6 +493,47 @@ export function masterApi(context: ApiContext): Router {
       )
     }),
   )
+  const mesh = context.mesh
+  if (mesh != null)
+    router.get(
+      MESH_PATH,
+      json((_req, res) => {
+        allow(actorOf(res), 'nodes.read')
+        return mesh()
+      }),
+    )
+  const meshRename = context.meshRename
+  if (meshRename != null)
+    router.post(
+      '/api/v2/nodes/:fingerprint/mesh-name',
+      json(async (req, res) => {
+        const actor = actorOf(res)
+        allow(actor, 'nodes.change')
+        // It changes device ids cluster-wide: an administrator's.
+        if (!can(actor, 'hosts.change'))
+          throw new Forbidden(
+            'Renaming a mesh name needs hosts.change (an administrator)',
+          )
+        const body = (req.body ?? {}) as {
+          meshName?: unknown
+          confirm?: unknown
+        }
+        try {
+          return await meshRename(
+            actor,
+            String(req.params.fingerprint),
+            body.meshName,
+            body.confirm === true,
+          )
+        } catch (error) {
+          if (error instanceof MeshRefusal && error.status === 404)
+            throw new NotFound(error.message)
+          if (error instanceof MeshRefusal && error.status === 409)
+            throw new Conflict(error.message)
+          throw error
+        }
+      }),
+    )
   router.post(
     '/api/v2/nodes',
     json(async (req, res) => {
@@ -418,6 +542,15 @@ export function masterApi(context: ApiContext): Router {
       if (typeof body.address !== 'string' || typeof body.key !== 'string')
         throw new Error('Expected {address, key}')
       const assignment = nodeAssignment(body, true)
+      // A node behind a test machine is dialed through that machine, so
+      // pairing one needs the machine: refused, before any dial, like an
+      // unknown machine.
+      const machine = relayedMachine(body.address)
+      if (
+        machine != null &&
+        context.relayReaches?.(actorOf(res), machine) !== true
+      )
+        throw new NotFound(`No test machine ${machine}`)
       // A host takes only a name, so a worker's fields pair only a worker.
       const workerOnly = setsWorkerFields(assignment)
       try {

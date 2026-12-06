@@ -6,9 +6,15 @@ import {
   asProjectCard,
   asRecord,
   asRunPage,
+  asTestSpace,
+  asTestSpaceCreated,
+  asTestSpaces,
   runPath,
+  testSpacePath,
 } from './index.js'
 import { asString } from 'cleaners'
+import { readFileSync } from 'node:fs'
+import { DEVICE_FARM_BOUNDS } from './settings.js'
 
 describe('The shared contract’s cleaners', () => {
   it('reads a record, a stage’s matrix and a registration’s end, and refuses what is not one', () => {
@@ -55,6 +61,85 @@ describe('The shared contract’s cleaners', () => {
     assert.equal(
       runPath('a b', ['graph', 'steps']),
       '/api/v2/runs/a%20b?include=graph,steps',
+    )
+  })
+  it('reads test Spaces and a create’s answer, and refuses one missing a field', () => {
+    const space = {
+      name: 'mason-ts-0123456789abcdef',
+      region: 'sfo3',
+      endpoint: 'https://sfo3.digitaloceanspaces.com',
+      bucketUrl:
+        'https://mason-ts-0123456789abcdef.sfo3.digitaloceanspaces.com',
+      owner: 'account:1',
+      ownerLabel: 'Mona',
+      state: 'deleted',
+      createdAt: 1,
+      expiresAt: 2,
+      bytes: 0,
+      deletedAt: 3,
+      deleteReason: 'expired',
+    }
+    assert.deepEqual(asTestSpace(space), {
+      ...space,
+      measuredAt: undefined,
+      error: undefined,
+    })
+    assert.equal(asTestSpaces({ spaces: [space] }).spaces.length, 1)
+    assert.throws(() => asTestSpace({ ...space, state: 'lost' }))
+    const unlabelled: Partial<typeof space> = { ...space }
+    delete unlabelled.ownerLabel
+    assert.throws(() => asTestSpace(unlabelled))
+    assert.throws(() => asTestSpaces({}))
+    const created = {
+      name: 'a-space',
+      region: 'sfo3',
+      endpoint: 'https://sfo3.digitaloceanspaces.com',
+      bucketUrl: 'https://a-space.sfo3.digitaloceanspaces.com',
+      accessKeyId: 'DO0000',
+      secretAccessKey: 'secret',
+      owner: 'key:abc',
+      createdAt: 1,
+      expiresAt: 2,
+    }
+    assert.deepEqual(asTestSpaceCreated(created), created)
+    const secretless: Partial<typeof created> = { ...created }
+    delete secretless.secretAccessKey
+    assert.throws(() => asTestSpaceCreated(secretless))
+    assert.equal(testSpacePath('a space'), '/api/v2/test-storage/a%20space')
+  })
+})
+
+describe('Device Farm’s limit bounds', () => {
+  it('are the ones the engine checks its push against', () => {
+    const go = readFileSync('engine/pkg/masonengine/devicefarm.go', 'utf8')
+    const pair = (names: string): number[] => {
+      const line = go.match(
+        new RegExp(
+          `^\\s*${names}\\s*=\\s*([\\d_]+)(?:,\\s*([\\d_]+))?\\s*$`,
+          'm',
+        ),
+      )
+      assert(line != null, `${names} in devicefarm.go`)
+      return line
+        .slice(1)
+        .filter((value) => value != null)
+        .map((value) => Number(value.replaceAll('_', '')))
+    }
+    const bounds = DEVICE_FARM_BOUNDS
+    assert.deepEqual(pair('maxDeviceFarmDevices'), [bounds.maxDevices.max])
+    assert.equal(bounds.maxDevices.min, 0)
+    assert.deepEqual(pair('minIdleReleaseSec, maxIdleReleaseSec'), [
+      bounds.idleReleaseMinutes.min * 60,
+      bounds.idleReleaseMinutes.max * 60,
+    ])
+    assert.deepEqual(pair('minSessionMinutes, maxSessionMinutes'), [
+      bounds.sessionMinutes.min,
+      bounds.sessionMinutes.max,
+    ])
+    // The engine refuses a negative maxDevices, as the master does.
+    assert.match(
+      go,
+      /b\.MaxDevices < 0 \|\| b\.MaxDevices > maxDeviceFarmDevices/,
     )
   })
 })

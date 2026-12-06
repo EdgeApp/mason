@@ -1,3 +1,10 @@
+import {
+  digitalOceanPlatforms,
+  type DigitalOceanPages,
+} from '../machines/catalog.js'
+import type { PlatformCatalog } from '../machines/providers.js'
+import { pause } from '../pause.js'
+
 /**
  * The cloud providers pools use. DigitalOcean is the first: its API token
  * lives only in the master's `cloud` settings.
@@ -31,7 +38,48 @@ export interface ProviderSnapshot {
   name: string
   sizeGb: number
   createdAt: number
+  /** The regions it can make machines in (DigitalOcean's `regions`). */
+  regions?: string[]
+  /** The smallest disk a machine made from it may have (`min_disk_size`). */
+  minDiskGb?: number
 }
+
+/** A droplet action posted and not waited for: its id and when it started. */
+export interface ProviderAction {
+  actionId: string
+  startedAt: number
+}
+
+/** One of a droplet's actions, as the provider lists them. */
+export interface ProviderActionEntry extends ProviderAction {
+  /** `snapshot`, `restore`, `power_off`, … */
+  type: string
+  /** `in-progress`, `completed` or `errored`. */
+  status: string
+}
+
+/** How long a droplet action may run, from its own start: an hour. */
+export const ACTION_MS = 3_600_000
+
+/** How long a graceful shutdown may take before a power-off replaces it. */
+export const SHUTDOWN_MS = 120_000
+
+/**
+ * Whether a provider call failed for now only: rate-limited, or the
+ * provider unreachable or failing (a 5xx). A poll that fails so is
+ * missed, not the end of a wait.
+ */
+export const isTransient = (error: unknown): boolean =>
+  error instanceof ProviderError &&
+  (error.kind === 'rate' || error.kind === 'unavailable')
+
+/**
+ * Whether DigitalOcean refused a droplet action because the droplet has
+ * another one still running (a 422, "Droplet already has a pending
+ * event"): the same action may be posted again once that one ends.
+ */
+export const isPendingEvent = (error: unknown): boolean =>
+  error instanceof ProviderError && error.code === 'pending_event'
 
 /** Why a provider call failed: quota, rate limit, a region down, the token, or something else. */
 export class ProviderError extends Error {
@@ -50,6 +98,8 @@ export class ProviderError extends Error {
       | 'other',
     /** The provider's own error code, when it gives one. */
     readonly code?: string,
+    /** The HTTP status the provider answered, when it answered one. */
+    readonly status?: number,
   ) {
     super(message)
   }
@@ -77,7 +127,8 @@ export interface CloudProvider {
   get(id: string): Promise<ProviderMachine | undefined>
   /** Machines carrying a tag. */
   list(tag: string): Promise<ProviderMachine[]>
-  powerOff(id: string): Promise<void>
+  /** Powers a machine off; an aborted `signal` ends the wait at once. */
+  powerOff(id: string, signal?: AbortSignal): Promise<void>
   /** Takes a snapshot and waits until it is complete. */
   snapshot(id: string, name: string): Promise<ProviderSnapshot>
   destroy(id: string): Promise<void>
@@ -109,7 +160,67 @@ export interface CloudProvider {
     grants: SpacesGrant[],
   ): Promise<{ id: string; secret: string }>
   deleteSpacesKey?(id: string): Promise<void>
+  /** The platforms test machines can be made on, with each region's capabilities. */
+  platforms?(): Promise<PlatformCatalog>
+  /** The account's reserved IPs, every page. */
+  reservedIps?(): Promise<ReservedIp[]>
+  /** One reserved IP; undefined when the account has no such IP. */
+  reservedIp?(ip: string): Promise<ReservedIp | undefined>
+  /** Assigns a reserved IP to a droplet and waits until it is done. */
+  assignReservedIp?(ip: string, dropletId: string): Promise<void>
+  /**
+   * Unassigns a reserved IP and waits; an IP on no droplet, or none at all,
+   * is done, and so is one that, once no action holds it, is on another
+   * droplet than `fromDroplet` (when given).
+   */
+  unassignReservedIp?(ip: string, fromDroplet?: string): Promise<void>
+  /** Every A record of a domain, every page. */
+  aRecords?(domain: string): Promise<ARecord[]>
+  /** Posts a snapshot action and answers its id without waiting for it. */
+  startSnapshot?(id: string, name: string): Promise<ProviderAction>
+  /** Posts a restore of a machine from a snapshot of it, without waiting. */
+  startRestore?(id: string, snapshotId: string): Promise<ProviderAction>
+  /**
+   * Waits for an action until it completes; throws when it errors, when it
+   * has run an hour from its own start, or with `signal`'s reason when the
+   * signal aborts. A poll the provider rate-limits or fails is missed, and
+   * the wait goes on.
+   */
+  waitAction?(actionId: string, signal?: AbortSignal): Promise<void>
+  /** A machine's actions, every page. */
+  dropletActions?(id: string): Promise<ProviderActionEntry[]>
+  /** Powers a machine on and waits; an aborted `signal` ends the wait. */
+  powerOn?(id: string, signal?: AbortSignal): Promise<void>
+  /**
+   * Shuts a machine down gracefully (its OS flushes and unmounts its
+   * disks) and waits; throws when the shutdown errors or is not done
+   * within `SHUTDOWN_MS` of its start.
+   */
+  shutdown?(id: string, signal?: AbortSignal): Promise<void>
 }
+
+/** A reserved IP: its region, the droplet it is on, and whether an action holds it. */
+export interface ReservedIp {
+  ip: string
+  region: string
+  dropletId?: string
+  /** An action on it is in progress. */
+  locked: boolean
+}
+
+/** An A record of a domain: `name` is the full name, `label` the provider's relative one (`@` for the domain). */
+export interface ARecord {
+  id: string
+  name: string
+  label: string
+  data: string
+}
+
+/**
+ * A reserved IPv4 that is on no droplet, dollars a month: DigitalOcean
+ * bills it by the hour up to this cap. An assigned one costs nothing.
+ */
+export const RESERVED_IP_MONTH = 5
 
 /** A Spaces key's right on a bucket; an empty bucket with fullaccess is every bucket. */
 export interface SpacesGrant {
@@ -132,6 +243,41 @@ export interface FirewallRule {
 /** Snapshot storage, dollars per GB per month. */
 export const SNAPSHOT_GB_MONTH = 0.06
 
+/**
+ * Spaces storage, dollars per GiB per month: DigitalOcean's price beyond the
+ * subscription's included 250 GiB. The subscription itself is not counted.
+ */
+export const SPACES_GB_MONTH = 0.02
+
+/** A snapshot as DigitalOcean lists it. */
+interface DropletSnapshot {
+  id: number | string
+  name: string
+  size_gigabytes: number
+  created_at: string
+  regions?: string[]
+  min_disk_size?: number
+}
+
+const snapshotOf = (snapshot: DropletSnapshot): ProviderSnapshot => ({
+  id: String(snapshot.id),
+  name: snapshot.name,
+  sizeGb: snapshot.size_gigabytes,
+  createdAt: Date.parse(snapshot.created_at),
+  ...(snapshot.regions == null ? {} : { regions: snapshot.regions }),
+  ...(snapshot.min_disk_size == null
+    ? {}
+    : { minDiskGb: snapshot.min_disk_size }),
+})
+
+/** An action as DigitalOcean answers it. */
+interface DropletAction {
+  id: number
+  status: string
+  type?: string
+  started_at?: string
+}
+
 interface Droplet {
   id: number
   name: string
@@ -140,20 +286,41 @@ interface Droplet {
   networks?: { v4?: Array<{ ip_address: string; type: string }> }
 }
 
+/** How long the catalog pages are kept: ten minutes. */
+const PAGES_MS = 600_000
+
+/** How often a reserved IP's action is polled, and how long it may take. */
+const RESERVED_IP_POLL_MS = 2000
+const RESERVED_IP_ACTION_MS = 90_000
+/** How long an assign DigitalOcean refuses with 422 is asked again. */
+const RESERVED_IP_SETTLE_MS = 300_000
+
+interface ReservedIpBody {
+  ip: string
+  region?: { slug?: string }
+  droplet?: { id: number } | null
+  locked?: boolean
+}
+
 export class DigitalOcean implements CloudProvider {
   private prices: Map<string, number> | undefined
+  /** The catalog pages `catalog()` and `platforms()` share, while fresh. */
+  private pages: { at: number; pages: Promise<DigitalOceanPages> } | undefined
   constructor(
     private readonly token: string,
     private readonly api = 'https://api.digitalocean.com/v2',
     private readonly wait = (ms: number): Promise<void> =>
       new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly now: () => number = Date.now,
   ) {}
 
   private async call<T>(
     method: string,
     route: string,
     body?: unknown,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted()
     let response: Response
     try {
       response = await fetch(`${this.api}${route}`, {
@@ -163,9 +330,13 @@ export class DigitalOcean implements CloudProvider {
           ...(body == null ? {} : { 'Content-Type': 'application/json' }),
         },
         ...(body == null ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(60_000),
+        signal:
+          signal == null
+            ? AbortSignal.timeout(60_000)
+            : AbortSignal.any([AbortSignal.timeout(60_000), signal]),
       })
     } catch (error) {
+      signal?.throwIfAborted()
       throw new ProviderError(
         `DigitalOcean is unreachable: ${(error as Error).message}`,
         'unavailable',
@@ -177,14 +348,18 @@ export class DigitalOcean implements CloudProvider {
     if (response.ok) return parsed as T
     const message =
       `DigitalOcean ${method} ${route.split('?')[0]}: ${response.status} ${parsed.message ?? ''}`.trim()
-    if (response.status === 401 || response.status === 403)
-      throw new ProviderError(message, 'auth')
-    if (response.status === 404) throw new ProviderError(message, 'missing')
-    if (response.status === 429) throw new ProviderError(message, 'rate')
-    if (response.status === 422 && /limit|quota/i.test(parsed.message ?? ''))
-      throw new ProviderError(message, 'quota')
-    if (response.status >= 500) throw new ProviderError(message, 'unavailable')
-    throw new ProviderError(message, 'other')
+    const status = response.status
+    const refusal = (kind: ProviderError['kind']): ProviderError =>
+      new ProviderError(message, kind, undefined, status)
+    if (status === 401 || status === 403) throw refusal('auth')
+    if (status === 404) throw refusal('missing')
+    if (status === 429) throw refusal('rate')
+    if (status === 422 && /limit|quota/i.test(parsed.message ?? ''))
+      throw refusal('quota')
+    if (status === 422 && /pending event/i.test(parsed.message ?? ''))
+      throw new ProviderError(message, 'other', 'pending_event', status)
+    if (status >= 500) throw refusal('unavailable')
+    throw refusal('other')
   }
 
   private machine(droplet: Droplet): ProviderMachine {
@@ -247,44 +422,143 @@ export class DigitalOcean implements CloudProvider {
     }
   }
 
-  private async action(id: string, body: object): Promise<void> {
-    const { action } = await this.call<{ action: { id: number } }>(
+  /** Waits `ms`, or throws `signal`'s reason as soon as it aborts. */
+  private async pause(ms: number, signal?: AbortSignal): Promise<void> {
+    await pause(ms, { signal, sleep: this.wait })
+    signal?.throwIfAborted()
+  }
+
+  /** Posts a droplet action; answers its id and start without waiting. */
+  private async postAction(
+    id: string,
+    body: object,
+    signal?: AbortSignal,
+  ): Promise<ProviderAction> {
+    const { action } = await this.call<{ action: DropletAction }>(
       'POST',
       `/droplets/${id}/actions`,
       body,
+      signal,
     )
-    for (let i = 0; i < 720; i++) {
-      const { action: state } = await this.call<{ action: { status: string } }>(
-        'GET',
-        `/actions/${action.id}`,
-      )
-      if (state.status === 'completed') return
-      if (state.status === 'errored')
-        throw new ProviderError(
-          `DigitalOcean action ${JSON.stringify(body)} failed`,
-          'other',
-        )
-      await this.wait(5000)
+    const started =
+      action.started_at == null ? NaN : Date.parse(action.started_at)
+    return {
+      actionId: String(action.id),
+      startedAt: Number.isNaN(started) ? this.now() : started,
     }
-    throw new ProviderError(
-      `DigitalOcean action ${JSON.stringify(body)} did not finish`,
-      'unavailable',
+  }
+
+  /**
+   * Polls an action every 5 s until it completes. It fails when the action
+   * errors, and when `limitMs` (an hour) has passed since the action's
+   * own `started_at` (else since the first poll), so a wait resumed later
+   * gets only what is left of the hour; `limitMs` / 5 s polls are the
+   * limit too. A poll the provider rate-limits or does not answer (a 429,
+   * a 5xx, a fetch error) is a missed poll: the action runs on regardless,
+   * so the wait goes on.
+   */
+  private async waitFor(
+    actionId: string,
+    what: string,
+    signal?: AbortSignal,
+    limitMs = ACTION_MS,
+  ): Promise<void> {
+    const first = this.now()
+    let started = first
+    for (let polls = 1; ; polls++) {
+      let state: DropletAction | undefined
+      try {
+        state = (
+          await this.call<{ action: DropletAction }>(
+            'GET',
+            `/actions/${actionId}`,
+            undefined,
+            signal,
+          )
+        ).action
+      } catch (error) {
+        if (!isTransient(error)) throw error
+      }
+      if (state?.status === 'completed') return
+      if (state?.status === 'errored')
+        throw new ProviderError(`${what} failed`, 'other')
+      if (state != null) {
+        const parsed =
+          state.started_at == null ? NaN : Date.parse(state.started_at)
+        started = Number.isNaN(parsed) ? first : parsed
+      }
+      if (this.now() - started >= limitMs || polls >= limitMs / 5000)
+        throw new ProviderError(`${what} did not finish`, 'unavailable')
+      await this.pause(5000, signal)
+    }
+  }
+
+  private async action(
+    id: string,
+    body: object,
+    signal?: AbortSignal,
+    limitMs = ACTION_MS,
+  ): Promise<void> {
+    const { actionId } = await this.postAction(id, body, signal)
+    await this.waitFor(
+      actionId,
+      `DigitalOcean action ${JSON.stringify(body)}`,
+      signal,
+      limitMs,
     )
   }
 
-  async powerOff(id: string): Promise<void> {
-    await this.action(id, { type: 'power_off' })
+  async powerOff(id: string, signal?: AbortSignal): Promise<void> {
+    await this.action(id, { type: 'power_off' }, signal)
+  }
+
+  async shutdown(id: string, signal?: AbortSignal): Promise<void> {
+    await this.action(id, { type: 'shutdown' }, signal, SHUTDOWN_MS)
+  }
+
+  async powerOn(id: string, signal?: AbortSignal): Promise<void> {
+    await this.action(id, { type: 'power_on' }, signal)
+  }
+
+  async startSnapshot(id: string, name: string): Promise<ProviderAction> {
+    return await this.postAction(id, { type: 'snapshot', name })
+  }
+
+  async startRestore(id: string, snapshotId: string): Promise<ProviderAction> {
+    return await this.postAction(id, {
+      type: 'restore',
+      image: Number(snapshotId),
+    })
+  }
+
+  async waitAction(actionId: string, signal?: AbortSignal): Promise<void> {
+    await this.waitFor(actionId, `DigitalOcean action ${actionId}`, signal)
+  }
+
+  async dropletActions(id: string): Promise<ProviderActionEntry[]> {
+    const out: ProviderActionEntry[] = []
+    for (let page = 1; ; page++) {
+      const { actions, links } = await this.call<{
+        actions: DropletAction[]
+        links?: { pages?: { next?: string } }
+      }>('GET', `/droplets/${id}/actions?per_page=200&page=${page}`)
+      out.push(
+        ...actions.map((action) => ({
+          actionId: String(action.id),
+          type: action.type ?? '',
+          status: action.status,
+          startedAt:
+            action.started_at == null ? NaN : Date.parse(action.started_at),
+        })),
+      )
+      if (links?.pages?.next == null) return out
+    }
   }
 
   async snapshot(id: string, name: string): Promise<ProviderSnapshot> {
     await this.action(id, { type: 'snapshot', name })
     const { snapshots } = await this.call<{
-      snapshots: Array<{
-        id: number | string
-        name: string
-        size_gigabytes: number
-        created_at: string
-      }>
+      snapshots: DropletSnapshot[]
     }>('GET', `/droplets/${id}/snapshots?per_page=200`)
     const made = snapshots.filter((snapshot) => snapshot.name === name).pop()
     if (made == null)
@@ -292,12 +566,7 @@ export class DigitalOcean implements CloudProvider {
         `Snapshot ${name} is missing after it completed`,
         'other',
       )
-    return {
-      id: String(made.id),
-      name: made.name,
-      sizeGb: made.size_gigabytes,
-      createdAt: Date.parse(made.created_at),
-    }
+    return snapshotOf(made)
   }
 
   async destroy(id: string): Promise<void> {
@@ -313,22 +582,10 @@ export class DigitalOcean implements CloudProvider {
     const out: ProviderSnapshot[] = []
     for (let page = 1; ; page++) {
       const { snapshots, links } = await this.call<{
-        snapshots: Array<{
-          id: string
-          name: string
-          size_gigabytes: number
-          created_at: string
-        }>
+        snapshots: DropletSnapshot[]
         links?: { pages?: { next?: string } }
       }>('GET', `/snapshots?resource_type=droplet&per_page=200&page=${page}`)
-      out.push(
-        ...snapshots.map((snapshot) => ({
-          id: String(snapshot.id),
-          name: snapshot.name,
-          sizeGb: snapshot.size_gigabytes,
-          createdAt: Date.parse(snapshot.created_at),
-        })),
-      )
+      out.push(...snapshots.map(snapshotOf))
       if (links?.pages?.next == null) return out
     }
   }
@@ -353,9 +610,15 @@ export class DigitalOcean implements CloudProvider {
     }
   }
 
-  /** Available regions and sizes, and distribution images with a slug. */
-  async catalog(): Promise<Catalog> {
-    const pages = async <T>(route: string, field: string): Promise<T[]> => {
+  /**
+   * The regions, sizes and distribution images, every page, kept for ten
+   * minutes. A failure is not kept: the next call asks again.
+   */
+  private async catalogPages(): Promise<DigitalOceanPages> {
+    const cached = this.pages
+    if (cached != null && this.now() - cached.at < PAGES_MS)
+      return await cached.pages
+    const all = async <T>(route: string, field: string): Promise<T[]> => {
       const out: T[] = []
       for (let page = 1; ; page++) {
         const body = await this.call<
@@ -368,23 +631,41 @@ export class DigitalOcean implements CloudProvider {
         if (body.links?.pages?.next == null) return out
       }
     }
-    const [regions, sizes, images] = await Promise.all([
-      pages<{ slug: string; name: string; available: boolean }>(
-        '/regions',
-        'regions',
-      ),
-      pages<{
-        slug: string
-        description?: string
-        price_monthly: number
-        regions: string[]
-        available: boolean
-      }>('/sizes', 'sizes'),
-      pages<{ slug: string | null; name: string; distribution: string }>(
-        '/images?type=distribution',
-        'images',
-      ),
-    ])
+    const pages = (async (): Promise<DigitalOceanPages> => {
+      const settled = await Promise.allSettled([
+        all<DigitalOceanPages['regions'][number]>('/regions', 'regions'),
+        all<DigitalOceanPages['sizes'][number]>('/sizes', 'sizes'),
+        all<DigitalOceanPages['images'][number]>(
+          '/images?type=distribution',
+          'images',
+        ),
+      ])
+      // The first failure in this order, so the reason does not depend on
+      // which request answered first.
+      for (const result of settled)
+        if (result.status === 'rejected') throw result.reason
+      const [regions, sizes, images] = settled.map(
+        (result) => (result as PromiseFulfilledResult<unknown[]>).value,
+      )
+      return {
+        regions: regions as DigitalOceanPages['regions'],
+        sizes: sizes as DigitalOceanPages['sizes'],
+        images: images as DigitalOceanPages['images'],
+      }
+    })()
+    const entry = { at: this.now(), pages }
+    this.pages = entry
+    try {
+      return await pages
+    } catch (error) {
+      if (this.pages === entry) this.pages = undefined
+      throw error
+    }
+  }
+
+  /** Available regions and sizes, and distribution images with a slug. */
+  async catalog(): Promise<Catalog> {
+    const { regions, sizes, images } = await this.catalogPages()
     return {
       regions: regions
         .filter((region) => region.available)
@@ -404,6 +685,14 @@ export class DigitalOcean implements CloudProvider {
           name: `${image.distribution} ${image.name}`,
         })),
     }
+  }
+
+  /**
+   * The distribution images as platforms per region, with the sizes each
+   * region offers; publicIp, addressPair and snapshot everywhere.
+   */
+  async platforms(): Promise<PlatformCatalog> {
+    return digitalOceanPlatforms(await this.catalogPages())
   }
 
   async priceHourly(size: string): Promise<number> {
@@ -564,5 +853,289 @@ export class DigitalOcean implements CloudProvider {
     }>('GET', '/firewalls?per_page=200')
     for (const firewall of firewalls.filter((entry) => entry.name === name))
       await this.call('DELETE', `/firewalls/${firewall.id}`)
+  }
+  private reservedIpOf(body: ReservedIpBody): ReservedIp {
+    return {
+      ip: body.ip,
+      region: body.region?.slug ?? '',
+      ...(body.droplet == null ? {} : { dropletId: String(body.droplet.id) }),
+      locked: body.locked === true,
+    }
+  }
+
+  async reservedIps(): Promise<ReservedIp[]> {
+    const out: ReservedIp[] = []
+    for (let page = 1; ; page++) {
+      const { reserved_ips, links } = await this.call<{
+        reserved_ips: ReservedIpBody[]
+        links?: { pages?: { next?: string } }
+      }>('GET', `/reserved_ips?per_page=200&page=${page}`)
+      out.push(...reserved_ips.map((ip) => this.reservedIpOf(ip)))
+      if (links?.pages?.next == null) return out
+    }
+  }
+
+  async reservedIp(ip: string): Promise<ReservedIp | undefined> {
+    try {
+      const { reserved_ip } = await this.call<{ reserved_ip: ReservedIpBody }>(
+        'GET',
+        `/reserved_ips/${encodeURIComponent(ip)}`,
+      )
+      return this.reservedIpOf(reserved_ip)
+    } catch (error) {
+      if (error instanceof ProviderError && error.kind === 'missing')
+        return undefined
+      throw error
+    }
+  }
+
+  /**
+   * Runs an action on a reserved IP: waits while another action holds it,
+   * then posts this one and polls it to `completed`, all within 90 s. An
+   * assign DigitalOcean answers 422 (a droplet still settling) is posted
+   * again every 2 s for up to 5 minutes from the first try, and the 90 s
+   * start again from the last refusal. `skip` says, from the IP as it is,
+   * that there is nothing to do.
+   */
+  private async reservedIpAction(
+    ip: string,
+    body: { type: 'assign'; droplet_id: number } | { type: 'unassign' },
+    skip: (current: ReservedIp | undefined) => boolean,
+  ): Promise<void> {
+    let deadline = this.now() + RESERVED_IP_ACTION_MS
+    const settleBy = this.now() + RESERVED_IP_SETTLE_MS
+    const late = (): ProviderError =>
+      new ProviderError(
+        `DigitalOcean ${body.type} of reserved IP ${ip} did not finish in 90 s`,
+        'other',
+      )
+    let action: { id: number; status: string }
+    for (;;) {
+      for (;;) {
+        const current = await this.reservedIp(ip)
+        if (skip(current)) return
+        if (current == null)
+          throw new ProviderError(
+            `DigitalOcean has no reserved IP ${ip}`,
+            'missing',
+          )
+        if (!current.locked) break
+        if (this.now() >= deadline) throw late()
+        await this.wait(RESERVED_IP_POLL_MS)
+      }
+      try {
+        action = (
+          await this.call<{ action: { id: number; status: string } }>(
+            'POST',
+            `/reserved_ips/${encodeURIComponent(ip)}/actions`,
+            body,
+          )
+        ).action
+        break
+      } catch (error) {
+        if (!(error instanceof ProviderError)) throw error
+        if (error.kind === 'missing' && skip(undefined)) return
+        // A droplet just made refuses an assign (422, unprocessable) until
+        // its own create has settled, which can take well over 90 s.
+        if (
+          body.type === 'assign' &&
+          error.kind === 'other' &&
+          error.status === 422 &&
+          this.now() < settleBy
+        ) {
+          await this.wait(RESERVED_IP_POLL_MS)
+          deadline = this.now() + RESERVED_IP_ACTION_MS
+          continue
+        }
+        throw error
+      }
+    }
+    for (;;) {
+      if (action.status === 'completed') return
+      // The reserved-IP actions API answers a failed action as `error`
+      // (an unassign while the droplet is being deleted, say).
+      if (action.status === 'errored' || action.status === 'error')
+        throw new ProviderError(
+          `DigitalOcean ${body.type} of reserved IP ${ip} failed`,
+          'other',
+        )
+      if (this.now() >= deadline) throw late()
+      await this.wait(RESERVED_IP_POLL_MS)
+      action = (
+        await this.call<{ action: { id: number; status: string } }>(
+          'GET',
+          `/reserved_ips/${encodeURIComponent(ip)}/actions/${action.id}`,
+        )
+      ).action
+    }
+  }
+
+  async assignReservedIp(ip: string, dropletId: string): Promise<void> {
+    await this.reservedIpAction(
+      ip,
+      { type: 'assign', droplet_id: Number(dropletId) },
+      (current) =>
+        current != null && !current.locked && current.dropletId === dropletId,
+    )
+  }
+
+  async unassignReservedIp(ip: string, fromDroplet?: string): Promise<void> {
+    // The unassign takes the IP off whichever droplet holds it, so the
+    // droplet is checked on the read after any lock clears: an IP moved
+    // meanwhile to another droplet stays there.
+    await this.reservedIpAction(
+      ip,
+      { type: 'unassign' },
+      (current) =>
+        current == null ||
+        (!current.locked &&
+          (current.dropletId == null ||
+            (fromDroplet != null && current.dropletId !== fromDroplet))),
+    )
+  }
+
+  async aRecords(domain: string): Promise<ARecord[]> {
+    const out: ARecord[] = []
+    for (let page = 1; ; page++) {
+      const { domain_records, links } = await this.call<{
+        domain_records: Array<{ id: number; name: string; data: string }>
+        links?: { pages?: { next?: string } }
+      }>(
+        'GET',
+        `/domains/${encodeURIComponent(domain)}/records?type=A&per_page=200&page=${page}`,
+      )
+      out.push(
+        ...domain_records.map((record) => ({
+          id: String(record.id),
+          name: record.name === '@' ? domain : `${record.name}.${domain}`,
+          label: record.name,
+          data: record.data,
+        })),
+      )
+      if (links?.pages?.next == null) return out
+    }
+  }
+
+  /** Managed OpenSearch's offer: regions, versions and each layout's sizes. */
+  async databaseOptions(): Promise<DatabaseOptions> {
+    const { options } = await this.call<{
+      options: { opensearch?: Partial<DatabaseOptions> }
+    }>('GET', '/databases/options')
+    const opensearch = options.opensearch ?? {}
+    return {
+      regions: opensearch.regions ?? [],
+      versions: opensearch.versions ?? [],
+      layouts: opensearch.layouts ?? [],
+    }
+  }
+
+  /** Creates a database cluster; it starts `creating`. */
+  async createDatabase(spec: DatabaseSpec): Promise<ManagedDatabase> {
+    const { database } = await this.call<{ database: RawDatabase }>(
+      'POST',
+      '/databases',
+      spec,
+    )
+    return managedDatabase(database)
+  }
+
+  /** A database cluster's state and connection. */
+  async database(id: string): Promise<ManagedDatabase> {
+    const { database } = await this.call<{ database: RawDatabase }>(
+      'GET',
+      `/databases/${encodeURIComponent(id)}`,
+    )
+    return managedDatabase(database)
+  }
+
+  /** Limits a database cluster's trusted sources to these IPv4 addresses. */
+  async databaseFirewall(id: string, addresses: string[]): Promise<void> {
+    await this.call('PUT', `/databases/${encodeURIComponent(id)}/firewall`, {
+      rules: addresses.map((value) => ({ type: 'ip_addr', value })),
+    })
+  }
+
+  /** The PEM of a database cluster's CA; undefined when it has none. */
+  async databaseCa(id: string): Promise<string | undefined> {
+    try {
+      const { ca } = await this.call<{ ca?: { certificate?: string } }>(
+        'GET',
+        `/databases/${encodeURIComponent(id)}/ca`,
+      )
+      if (ca?.certificate == null || ca.certificate === '') return undefined
+      return Buffer.from(ca.certificate, 'base64').toString('utf8')
+    } catch (error) {
+      if (error instanceof ProviderError && error.kind === 'missing')
+        return undefined
+      throw error
+    }
+  }
+
+  /** Deletes a database cluster; one already gone counts as deleted. */
+  async deleteDatabase(id: string): Promise<void> {
+    try {
+      await this.call('DELETE', `/databases/${encodeURIComponent(id)}`)
+    } catch (error) {
+      if (!(error instanceof ProviderError && error.kind === 'missing'))
+        throw error
+    }
+  }
+}
+
+/** `GET /databases/options`' `options.opensearch`. */
+export interface DatabaseOptions {
+  regions: string[]
+  versions: string[]
+  layouts: Array<{ num_nodes: number; sizes: string[] }>
+}
+
+/** `POST /databases`' body. */
+export interface DatabaseSpec {
+  name: string
+  engine: 'opensearch'
+  version: string
+  region: string
+  size: string
+  num_nodes: number
+  tags: string[]
+}
+
+/** A Managed Database cluster as Mason reads it. */
+export interface ManagedDatabase {
+  id: string
+  name: string
+  /** `creating`, `online`, `resizing`, `migrating` or `forking`. */
+  status: string
+  connection?: { host: string; port: number; user: string; password: string }
+}
+
+interface RawDatabase {
+  id: string
+  name: string
+  status: string
+  connection?: {
+    host?: string
+    port?: number
+    user?: string
+    password?: string
+  }
+}
+
+function managedDatabase(raw: RawDatabase): ManagedDatabase {
+  const c = raw.connection
+  return {
+    id: String(raw.id),
+    name: raw.name,
+    status: raw.status,
+    ...(c?.host == null || c.host === '' || c.port == null
+      ? {}
+      : {
+          connection: {
+            host: c.host,
+            port: Number(c.port),
+            user: c.user ?? '',
+            password: c.password ?? '',
+          },
+        }),
   }
 }

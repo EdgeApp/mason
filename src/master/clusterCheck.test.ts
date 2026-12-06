@@ -3,7 +3,6 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { controlRequest } from '../node/control.js'
-import { nodeMain, type MainIO } from '../node/main.js'
 import type { RunningNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { version } from '../version.js'
@@ -63,26 +62,14 @@ describe('Cluster check', function () {
       .prepare('UPDATE worker_inventory SET quarantine=? WHERE fingerprint=?')
       .run('a process outlived its stage', worker.fingerprint)
     host.host!.outbox.enqueue('prepare', { build: 1, device: 1 })
-    // `mason cluster check` prints the report and fails while something needs a person.
-    const out: string[] = []
-    const io = {
-      out: (line: string): void => void out.push(line),
-      err: (): void => undefined,
-    } as unknown as MainIO
+    // The cluster check names the problem and fails while something needs a person.
     const failing = await clusterCheck(master)
-    assert.equal(
-      await nodeMain(['cluster', 'check', '--data', c.master.dir], io),
-      1,
-    )
-    assert.match(out.join('\n'), /is quarantined/)
-    assert.equal(
-      await nodeMain(
-        ['cluster', 'check', '--json', '--data', c.master.dir],
-        io,
-      ),
-      1,
-    )
-    assert.equal((JSON.parse(out.at(-1)!) as ClusterReport).green, false)
+    const report2 = (await controlRequest(
+      c.master.dir,
+      'cluster.check',
+    )) as ClusterReport
+    assert.equal(report2.green, false)
+    assert.match(formatCheck(report2), /is quarantined/)
     assert(!failing.green)
     assert.deepEqual(
       failing.nodes.find((node) => node.name === 'w')!.problems,

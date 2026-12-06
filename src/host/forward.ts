@@ -1,22 +1,45 @@
-import { timingSafeEqual } from 'node:crypto'
 import express, {
   type ErrorRequestHandler,
   Router,
   type Request,
   type Response,
 } from 'express'
+import { sameSecret } from '../auth/accounts.js'
 import { sessionContext } from '../auth/routes.js'
 import type { Stream } from '../link/link.js'
 import {
   clientAddress,
   isAccountChange,
+  isCliLoginAction,
+  isCliLoginAnonymous,
+  isCliLoginRead,
+  isLogRead,
   isRunAction,
   isRunRead,
 } from '../master/forward.js'
+import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 
-const same = (a: string, b: string): boolean =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+/**
+ * A host session's proof for a request that changes something: an `Origin`
+ * on the host's own `Host`, and `proof` equal to the session's CSRF token.
+ * `sameSecret` compares digests, so a proof of any length or encoding is
+ * simply wrong, never an error.
+ */
+export function sessionRequestProven(
+  req: Request,
+  csrf: string,
+  proof: unknown,
+): boolean {
+  const origin = req.get('origin')
+  let sameOrigin = false
+  try {
+    sameOrigin = origin != null && new URL(origin).host === req.get('host')
+  } catch {
+    sameOrigin = false
+  }
+  return sameOrigin && typeof proof === 'string' && sameSecret(proof, csrf)
+}
 
 /**
  * Reads the forwarded response: a JSON header line, then the body. With
@@ -81,13 +104,18 @@ async function relay(
   res.end()
 }
 
+/** Why the host answers 503 while its master is away. */
+export const UNREACHABLE = 'The Mason master is unreachable; retry later'
+
 /**
  * Forwards `/api/jobs`, `/api/queue` and `/api/v2/…` to the master over its
  * link (`api.forward`). An API-key request carries its bearer token and the
- * master authenticates it; a signed-in host session may only make the run
- * actions — request, cancel, restart, approve — with its CSRF proof, and the
- * master is told its account and permission version. 503 while the master
- * is unreachable.
+ * master authenticates it; a signed-in host session may only read run logs,
+ * the audit log, the device workers and a pending `mason login`, and make the run actions — request, cancel,
+ * restart, approve —, change its own record, or approve or deny a `mason
+ * login`, with its CSRF proof, and the master is told its account and
+ * permission version. A `mason login` start and poll go with no caller.
+ * 503 while the master is unreachable.
  */
 export function forwardRoutes(host: HostRuntime): Router {
   const router = Router()
@@ -98,38 +126,44 @@ export function forwardRoutes(host: HostRuntime): Router {
       void (async (): Promise<void> => {
         const link = host.options.link()
         if (link == null || link.closed || !host.online()) {
-          res
-            .status(503)
-            .json({ error: 'The Mason master is unreachable; retry later' })
+          res.status(503).json({ error: UNREACHABLE })
           return
         }
         const authorization = req.get('authorization')
         let account: { id: number; permissionVersion: number } | undefined
-        if (authorization == null) {
+        // A `mason login` start and poll go with no caller: the CLI has no key yet.
+        if (
+          authorization == null &&
+          !isCliLoginAnonymous(req.method, req.originalUrl)
+        ) {
           const context = sessionContext(req, host.accounts)
           if (context == null) {
             res.status(401).json({ error: 'Sign in or use an API key' })
             return
           }
-          if (isRunRead(req.method, req.originalUrl)) {
+          if (
+            isRunRead(req.method, req.originalUrl) ||
+            isCliLoginRead(req.method, req.originalUrl) ||
+            isLogRead(req.method, req.originalUrl)
+          ) {
             account = {
               id: context.account.id,
               permissionVersion: context.session.permission_version,
             }
           } else if (
             !isRunAction(req.method, req.originalUrl) &&
-            !isAccountChange(req.method, req.originalUrl)
+            !isAccountChange(req.method, req.originalUrl) &&
+            !isCliLoginAction(req.method, req.originalUrl)
           ) {
             res.status(403).json({
               error:
-                'A host session may only read run logs, request, cancel, restart or approve runs, or change its own account',
+                'A host session may only read run logs and the audit log, list the device workers, request, cancel, restart or approve runs, change its own account, or approve a mason login',
             })
             return
           }
           if (account != null) {
             // A read needs no request proof.
           } else {
-            const origin = req.get('origin')
             const proof =
               req.get('x-mason-csrf') ??
               ((): unknown => {
@@ -143,18 +177,7 @@ export function forwardRoutes(host: HostRuntime): Router {
                   return undefined
                 }
               })()
-            let sameOrigin = false
-            try {
-              sameOrigin =
-                origin != null && new URL(origin).host === req.get('host')
-            } catch {
-              sameOrigin = false
-            }
-            if (
-              !sameOrigin ||
-              typeof proof !== 'string' ||
-              !same(proof, context.session.csrf)
-            ) {
+            if (!sessionRequestProven(req, context.session.csrf, proof)) {
               res.status(403).json({ error: 'Invalid request proof' })
               return
             }
@@ -165,6 +188,7 @@ export function forwardRoutes(host: HostRuntime): Router {
           }
         }
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+        const cliVersion = req.get(CLI_VERSION_HEADER)
         const stream = link.openStream('api.forward', {
           method: req.method,
           path: req.originalUrl,
@@ -176,6 +200,8 @@ export function forwardRoutes(host: HostRuntime): Router {
           ...(account == null ? {} : { account }),
           // Who connected, for the master's audit of secret views and changes.
           address: clientAddress(req),
+          // The master's own gate judges the CLI too.
+          ...(cliVersion == null ? {} : { cliVersion }),
         })
         try {
           // A person's own record changed: the page that reloads after it

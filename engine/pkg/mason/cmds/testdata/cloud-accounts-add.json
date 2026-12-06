@@ -1,0 +1,69 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "add",
+    "--provider",
+    "digitalocean",
+    "--name",
+    "Golden",
+    "--id",
+    "golden-c",
+    "--key-stdin"
+  ],
+  "apiArgv": [
+    "cloud",
+    "accounts",
+    "add",
+    "--provider",
+    "digitalocean",
+    "--name",
+    "Golden",
+    "--id",
+    "golden-a",
+    "--key-stdin"
+  ],
+  "stdin": "dop_v1_0000000000000000000000000000000000000000000000000000000000000000\n",
+  "control": {
+    "request": {
+      "command": "cloud.accounts.add",
+      "args": {
+        "provider": "digitalocean",
+        "name": "Golden",
+        "key": "dop_v1_0000000000000000000000000000000000000000000000000000000000000000",
+        "id": "golden-c"
+      }
+    },
+    "result": {
+      "id": "golden-c",
+      "name": "Golden",
+      "provider": "digitalocean",
+      "key": {
+        "set": true
+      },
+      "adminKeyed": true
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/cloud/accounts",
+      "body": {
+        "provider": "digitalocean",
+        "name": "Golden",
+        "key": "dop_v1_0000000000000000000000000000000000000000000000000000000000000000",
+        "id": "golden-a"
+      },
+      "status": 201,
+      "answer": {
+        "id": "golden-a",
+        "name": "Golden",
+        "provider": "digitalocean",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true
+      }
+    }
+  ]
+}

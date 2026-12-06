@@ -3,8 +3,13 @@ import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import {
+  BUDGET,
+  budgetFixture,
   card,
   CLOUD,
+  CLUSTER,
+  DEVICE_FARM,
+  deviceFarmFixture,
   GITHUB,
   held,
   HOST,
@@ -14,8 +19,14 @@ import {
   text,
   toasted,
 } from '../../../test/settings.js'
+import {
+  certHours,
+  certSentence,
+  graceHours,
+  graceSentence,
+} from './cluster.js'
 import { nowText } from './github.js'
-import { hostSentence } from './host.js'
+import { deviceFarmLine, hostSentence } from './host.js'
 
 afterEach(() => cleanup())
 
@@ -195,7 +206,7 @@ describe('Settings → GitHub', () => {
 })
 
 describe('Settings → Host', () => {
-  it('an administrator saves the addresses and grace hours, each checked first', async () => {
+  it('an administrator saves the addresses, each checked first, with no grace field', async () => {
     const save = recorder((_body, n) =>
       n === 1
         ? { status: 400, body: { error: 'The host address is not https' } }
@@ -208,35 +219,25 @@ describe('Settings → Host', () => {
       (origin as HTMLInputElement).value,
       'https://builds.example.com',
     )
-    assert.equal(
-      (within(host).getByLabelText(/Offline grace hours/) as HTMLInputElement)
-        .value,
-      '72',
-    )
-    within(host).getByText(
-      'How long the host keeps serving installs while it cannot reach the master. 1–720.',
-    )
+    assert.equal(within(host).queryByLabelText(/Offline grace/), null)
+    assert.doesNotMatch(text(host), /grace|hours/i)
     type(host, 'Host address', 'http://nope')
     type(host, /Worker address/, 'ftp://x')
-    type(host, /Offline grace hours/, '900')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     within(host).getByText('Enter an https address.')
     within(host).getByText('Enter an https address, or leave it empty.')
-    within(host).getByText('Enter whole hours from 1 to 720.')
     type(host, 'Host address', 'https://b.example.com')
     type(host, /Worker address/, '')
-    type(host, /Offline grace hours/, '24')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     await within(host).findByText('The host address is not https')
     type(host, /Worker address/, 'https://10.0.0.5:9310')
     fireEvent.click(within(host).getByRole('button', { name: 'Save' }))
     await toasted('Host saved')
     assert.deepEqual(save.bodies, [
-      { origin: 'https://b.example.com', offlineGraceHours: 24 },
+      { origin: 'https://b.example.com' },
       {
         origin: 'https://b.example.com',
         workerOrigin: 'https://10.0.0.5:9310',
-        offlineGraceHours: 24,
       },
     ])
   })
@@ -253,13 +254,13 @@ describe('Settings → Host', () => {
     )
     const host = await card('Host')
     await within(host).findByText(
-      'Host address: https://b.example.com; workers reach it at https://w.example.com; it serves from its cache for 72 hours without the master. Invitation links open there, so only an administrator changes it.',
+      'Host address: https://b.example.com; workers reach it at https://w.example.com. Invitation links open there, so only an administrator changes it.',
     )
     within(host).getByText('Administrators change this')
     assert.equal(within(host).queryByRole('button', { name: 'Save' }), null)
     assert.equal(
       hostSentence({}),
-      'Host address: not set; it serves from its cache for 72 hours without the master. Invitation links open there, so only an administrator changes it.',
+      'Host address: not set. Invitation links open there, so only an administrator changes it.',
     )
   })
 
@@ -273,6 +274,149 @@ describe('Settings → Host', () => {
     fireEvent.click(within(host).getByRole('button', { name: 'Retry' }))
     const origin = await within(host).findByLabelText('Host address')
     assert.equal((origin as HTMLInputElement).value, '')
+  })
+})
+
+describe('Settings → Cluster', () => {
+  it('reads the offline grace, and an administrator edits it in whole hours from 1 to 720', async () => {
+    const save = held(200, { offlineGraceHours: 24 })
+    const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('Offline grace: 72 hours')
+    assert.equal(
+      within(cluster).queryByText('Administrators change this'),
+      null,
+    )
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    const field = within(cluster).getByLabelText(/Offline grace hours/)
+    assert.equal((field as HTMLInputElement).value, '72')
+    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(within(cluster).queryByText('Offline grace: 72 hours'), null)
+    for (const wrong of ['0', '721', '1.5', '', 'x']) {
+      type(cluster, /Offline grace hours/, wrong)
+      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      within(cluster).getByText('Enter whole hours from 1 to 720.')
+    }
+    assert.equal(save.bodies.length, 0)
+    assert.ok(!app.node.requests.includes(`PUT ${CLUSTER}`))
+    // Cancel backs out and keeps the stored grace.
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Cancel' }))
+    within(cluster).getByText('Offline grace: 72 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    type(cluster, /Offline grace hours/, '24')
+    const button = within(cluster).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await requested(app, `PUT ${CLUSTER}`)
+    assert.equal(button.getAttribute('aria-busy'), 'true')
+    app.node.set(CLUSTER, { offlineGraceHours: 24 })
+    await act(async () => save.release())
+    await toasted('Cluster saved')
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 24 }])
+    await within(cluster).findByText('Offline grace: 24 hours')
+    within(cluster).getByRole('button', { name: 'Edit' })
+  })
+
+  it('keeps a refusal in the form, and shows Retry after a failed read', async () => {
+    openSettings({
+      [`PUT ${CLUSTER}`]: {
+        status: 403,
+        body: { error: 'Only an administrator changes the cluster' },
+      },
+    })
+    const cluster = await card('Cluster')
+    fireEvent.click(
+      await within(cluster).findByRole('button', { name: 'Edit' }),
+    )
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await within(cluster).findByText(
+      'Only an administrator changes the cluster',
+    )
+    within(cluster).getByLabelText(/Offline grace hours/)
+    cleanup()
+    const app = openSettings({
+      [CLUSTER]: { status: 500, body: { error: 'Down' } },
+    })
+    const failed = await card('Cluster')
+    await within(failed).findByText(/The cluster could not be read: Down/)
+    assert.equal(within(failed).queryByRole('button', { name: 'Edit' }), null)
+    app.node.set(CLUSTER, { offlineGraceHours: 1 })
+    fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
+    await within(failed).findByText('Offline grace: 1 hour')
+  })
+
+  it('a manager reads the grace, with no Edit button', async () => {
+    openSettings({ [CLUSTER]: { offlineGraceHours: 48 } }, 'manager')
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('Offline grace: 48 hours')
+    within(cluster).getByText('Administrators change this')
+    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(within(cluster).queryByRole('form'), null)
+  })
+
+  it('reads how long SSH certificates last, 24 hours with none stored, and an administrator sets it from 24 to 720', async () => {
+    const save = held(200, { offlineGraceHours: 72, sshCertHours: 48 })
+    const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('SSH certificates last 24 hours')
+    within(cluster).getByText('Offline grace: 72 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    const field = within(cluster).getByLabelText(/SSH certificate hours/)
+    assert.equal((field as HTMLInputElement).value, '24')
+    for (const wrong of ['23', '721', '30.5', '']) {
+      type(cluster, /SSH certificate hours/, wrong)
+      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      within(cluster).getByText('Enter whole hours from 24 to 720.')
+    }
+    assert.equal(save.bodies.length, 0)
+    type(cluster, /SSH certificate hours/, '48')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await requested(app, `PUT ${CLUSTER}`)
+    app.node.set(CLUSTER, { offlineGraceHours: 72, sshCertHours: 48 })
+    await act(async () => save.release())
+    await toasted('Cluster saved')
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 72, sshCertHours: 48 }])
+    await within(cluster).findByText('SSH certificates last 48 hours')
+  })
+
+  it('sends stored certificate hours back with the grace', async () => {
+    const save = held(200, { offlineGraceHours: 5, sshCertHours: 96 })
+    const app = openSettings({
+      [CLUSTER]: { offlineGraceHours: 72, sshCertHours: 96 },
+      [`PUT ${CLUSTER}`]: save.reply,
+    })
+    const cluster = await card('Cluster')
+    await within(cluster).findByText('SSH certificates last 96 hours')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    type(cluster, /Offline grace hours/, '5')
+    fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+    await requested(app, `PUT ${CLUSTER}`)
+    await act(async () => save.release())
+    assert.deepEqual(save.bodies, [{ offlineGraceHours: 5, sshCertHours: 96 }])
+  })
+
+  it('says the grace and checks typed hours', () => {
+    assert.equal(
+      graceSentence({ offlineGraceHours: 72 }),
+      'Offline grace: 72 hours',
+    )
+    assert.equal(
+      graceSentence({ offlineGraceHours: 1 }),
+      'Offline grace: 1 hour',
+    )
+    assert.equal(
+      certSentence({ offlineGraceHours: 72 }),
+      'SSH certificates last 24 hours',
+    )
+    assert.equal(certHours('24'), 24)
+    assert.equal(certHours(' 720 '), 720)
+    assert.equal(certHours('23'), undefined)
+    assert.equal(certHours('x'), undefined)
+    assert.equal(graceHours(' 720 '), 720)
+    assert.equal(graceHours('1'), 1)
+    assert.equal(graceHours('0'), undefined)
+    assert.equal(graceHours('721'), undefined)
+    assert.equal(graceHours('1.5'), undefined)
+    assert.equal(graceHours('-3'), undefined)
   })
 })
 
@@ -318,7 +462,9 @@ describe('Settings → Cloud budget', () => {
     fireEvent.click(within(budget).getByRole('button', { name: 'Save' }))
     await within(budget).findByText('monthlyBudget is a number of dollars')
     cleanup()
-    const app = openSettings({ [CLOUD]: { status: 500, body: { error: 'X' } } })
+    const app = openSettings({
+      [CLOUD]: { status: 500, body: { error: 'X' } },
+    })
     const failed = await card('Cloud budget')
     await within(failed).findByText(/The cloud budget could not be read: X/)
     app.node.set(CLOUD, { monthlyBudget: 50 })
@@ -327,5 +473,83 @@ describe('Settings → Cloud budget', () => {
       'Monthly budget (dollars)',
     )
     assert.equal((again as HTMLInputElement).value, '50')
+  })
+
+  it('says Device Farm’s share while an account serves it, and nothing when it is off', async () => {
+    const app = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: 'df' } },
+    })
+    const budget = await card('Cloud budget')
+    await within(budget).findByText(
+      'This month: $14.50 of $200.00, Device Farm $2.04 (12 minutes in 2 sessions, 1 running).',
+    )
+    await requested(app, `GET ${BUDGET}`)
+    cleanup()
+    const off = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: null } },
+    })
+    const quiet = await card('Cloud budget')
+    await within(quiet).findByLabelText('Monthly budget (dollars)')
+    assert.doesNotMatch(text(quiet), /Device Farm \$/)
+    assert.ok(!off.node.requests.includes(`GET ${BUDGET}`))
+  })
+
+  it('reads Device Farm’s line again after a budget save, and drops it when the Device Farm card turns it off', async () => {
+    // The replies change what the reads answer next.
+    const opened: { app?: ReturnType<typeof openSettings> } = {}
+    const json = (body: unknown): Response =>
+      new Response(JSON.stringify(body), { status: 200 })
+    opened.app = openSettings({
+      [CLOUD]: { monthlyBudget: 200, deviceFarm: { account: 'df' } },
+      'PUT /api/v2/settings/cloud/budget': (): Response => {
+        opened.app!.node.set(CLOUD, {
+          monthlyBudget: 300,
+          deviceFarm: { account: 'df' },
+        })
+        opened.app!.node.set(BUDGET, { ...budgetFixture(), monthly: 300 })
+        return json({ monthlyBudget: 300 })
+      },
+      [`PUT ${DEVICE_FARM}`]: (): Response => {
+        opened.app!.node.set(CLOUD, {
+          monthlyBudget: 300,
+          deviceFarm: { account: null },
+        })
+        return json(deviceFarmFixture())
+      },
+    })
+    const budget = await card('Cloud budget')
+    await within(budget).findByText(/^This month: \$14\.50 of \$200\.00,/)
+    type(budget, 'Monthly budget (dollars)', '300')
+    fireEvent.click(within(budget).getByRole('button', { name: 'Save' }))
+    await within(budget).findByText(/^This month: \$14\.50 of \$300\.00,/)
+    const farm = await card('Device Farm')
+    const form = await within(farm).findByRole('form', {
+      name: 'Device Farm account',
+    })
+    fireEvent.change(within(form).getByLabelText('Account'), {
+      target: { value: '' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: 'Save' }))
+    await until(
+      () => !/Device Farm \$/.test(text(budget)),
+      'the line gone once Device Farm is off',
+    )
+  })
+
+  it('words Device Farm’s share', () => {
+    assert.equal(deviceFarmLine({ monthly: 200 }), undefined)
+    assert.equal(
+      deviceFarmLine({
+        monthly: 200,
+        deviceFarm: {
+          dollars: 0.17,
+          minutes: 1,
+          sessions: 1,
+          running: 0,
+          byAccount: {},
+        },
+      }),
+      'This month: $0.17 of $200.00, Device Farm $0.17 (1 minute in 1 session).',
+    )
   })
 })

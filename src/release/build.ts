@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -8,12 +9,15 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
 import { releasesRepository } from '../version.js'
+import { copyDrivers, goBuild, goCommands } from './goBuild.js'
+import { npmPack, type NpmPackOptions } from './npmPack.js'
 import {
   download,
   extract,
@@ -46,6 +50,12 @@ export interface ReleaseOptions {
   modules?: string
   /** Builds the darwin-x64 argon2 binary, which argon2's package does not ship. */
   buildArgon2X64?: (argon2Dir: string, nodeVersion: string) => Promise<string>
+  /**
+   * The Go binaries, laid out as `goBuild` writes them
+   * (`<dir>/<platform>/mason`, `<dir>/<platform>/mason-engine`,
+   * `<dir>/drivers`); built from `engine/` with `goBuild` when omitted.
+   */
+  binaries?: string
 }
 
 export const tarballName = (
@@ -53,12 +63,18 @@ export const tarballName = (
   platform: ReleasePlatform,
 ): string => `mason-${version}-${platform}.tar.gz`
 
+/** The CLI-only archive: `mason` and its drivers, no service. */
+export const cliArchiveName = (
+  version: string,
+  platform: ReleasePlatform,
+): string => `mason-cli-${version}-${platform}.tar.gz`
+
 const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
-/** The launcher every tarball carries: its own Node runs Mason's CLI. */
+/** `bin/masond`: the release's own Node runs Mason's service (lib/cli.js). */
 const launcher = `#!/bin/sh
-# Runs Mason with the Node.js runtime that ships beside it.
-dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")" && pwd)
+# Runs masond, Mason's service, with the Node.js runtime that ships in this release.
+dir=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")/.." && pwd)
 exec "$dir/node/bin/node" "$dir/lib/cli.js" "$@"
 `
 
@@ -116,10 +132,62 @@ export async function buildArgon2X64(
 }
 
 /**
+ * Which of `lib/` a release or the `@edge.app/mason` package ships: tests and
+ * their helpers stay out, and so does tsc's copy of the web app, since the
+ * nodes serve only its bundle.
+ */
+export function libFilter(lib: string): (source: string) => boolean {
+  return (source) => {
+    const parts = path.relative(lib, source).split(path.sep)
+    return (
+      !/\.test\.js(\.map)?$/.test(source) &&
+      !parts.includes('test') &&
+      (parts[0] !== 'web' || parts.length === 1 || parts[1] === 'bundles')
+    )
+  }
+}
+
+/** Copies the Go binaries of a platform into `<root>/bin`, and the drivers beside it. */
+function placeBinaries(
+  binaries: string,
+  platform: ReleasePlatform,
+  root: string,
+  commands: readonly string[],
+): void {
+  mkdirSync(path.join(root, 'bin'), { recursive: true })
+  for (const command of commands) {
+    const from = path.join(binaries, platform, command)
+    if (!existsSync(from))
+      throw new Error(`${binaries} has no ${platform} ${command}`)
+    copyFileSync(from, path.join(root, 'bin', command))
+    chmodSync(path.join(root, 'bin', command), 0o755)
+  }
+  copyDrivers(path.join(binaries, 'drivers'), path.join(root, 'drivers'))
+}
+
+/** Packs `<parent>/<top>` into a tarball without extended attributes. */
+async function pack(
+  tarball: string,
+  parent: string,
+  top: string,
+): Promise<void> {
+  // No extended attributes, and on macOS no AppleDouble `._` files, which
+  // Linux would unpack as real files beside each one.
+  await run('tar', ['--no-xattrs', '-czf', tarball, '-C', parent, top], {
+    env: { ...baseEnvironment(), COPYFILE_DISABLE: '1' },
+  })
+}
+
+/**
  * Builds a release: one self-contained tarball per platform (the official
  * Node.js runtime verified against its SHASUMS256.txt, Mason's `lib/`,
- * production modules with that platform's argon2, licences and the `mason`
- * launcher), `install.sh`, and `SHA256SUMS` over them all.
+ * production modules with that platform's argon2, Mason's LICENSE and NOTICE,
+ * its dependencies' licences, `bin/masond`, the Go `bin/mason` and
+ * `bin/mason-engine` with their `drivers/`, and a root `mason` link to
+ * `bin/mason` for 1.x links and services), `install.sh`, and `SHA256SUMS`
+ * over them; and one CLI archive per platform (`bin/mason`, `drivers/`,
+ * LICENSE and NOTICE) with `SHA256SUMS.cli` over those. The CLI archives
+ * stay out of `SHA256SUMS`, which is all a 1.x master or install.sh reads.
  */
 export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   if (!semver.test(options.version))
@@ -141,6 +209,11 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     !existsSync(bundled)
   )
     throw new Error('Build lib/ first (npm run build)')
+  // Apache-2.0 section 4: every redistribution carries the licence and the
+  // NOTICE, and a release is one.
+  const legal = ['LICENSE', 'NOTICE']
+  if (legal.some((name) => !existsSync(path.join(options.repo, name))))
+    throw new Error(`LICENSE and NOTICE must be at the root of ${options.repo}`)
 
   let modules = options.modules
   if (modules == null) {
@@ -164,7 +237,18 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   // so the production modules leave them out; the bundle lists theirs.
   const notice = `${licences(modules)}\n# Bundled into the web app (lib/web/bundles)\n\n${readFileSync(bundled, 'utf8')}`
   const sums = await fetchText(`${nodeSource}/v${nodeVersion}/SHASUMS256.txt`)
+  const chosen = options.platforms ?? platforms
+  const binaries =
+    options.binaries ??
+    (await goBuild({
+      repo: options.repo,
+      version: options.version,
+      out: path.join(work, 'go'),
+      platforms: chosen,
+      log,
+    }))
   const files: string[] = []
+  const cliFiles: string[] = []
   const context: InstallContext = {
     toolsDir: work,
     sources: {
@@ -182,7 +266,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     log,
   }
 
-  for (const platform of options.platforms ?? platforms) {
+  for (const platform of chosen) {
     const top = `mason-${options.version}`
     const root = path.join(work, platform, top)
     mkdirSync(root, { recursive: true })
@@ -216,18 +300,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     // Mason itself, with the web app's bundle (lib/web/bundles), without its tests.
     cpSync(path.join(options.repo, 'lib'), path.join(root, 'lib'), {
       recursive: true,
-      // Tests and their helpers stay out of a release, and so does tsc's
-      // copy of the web app: the nodes serve only its bundle.
-      filter: (source) => {
-        const parts = path
-          .relative(path.join(options.repo, 'lib'), source)
-          .split(path.sep)
-        return (
-          !/\.test\.js(\.map)?$/.test(source) &&
-          !parts.includes('test') &&
-          (parts[0] !== 'web' || parts.length === 1 || parts[1] === 'bundles')
-        )
-      },
+      filter: libFilter(path.join(options.repo, 'lib')),
     })
     // The fonts, icons and logo the web app is drawn with, and their licences.
     cpSync(path.join(options.repo, 'assets'), path.join(root, 'assets'), {
@@ -252,6 +325,7 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
           version: options.version,
           private: true,
           type: 'module',
+          ...(pkg.license == null ? {} : { license: pkg.license }),
           // Where `mason releases fetch` and updates find later releases.
           ...(pkg.repository == null ? {} : { repository: pkg.repository }),
           ...(pkg.masonReleases == null
@@ -288,30 +362,49 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
       copyFileSync(built, path.join(prebuilds, platform, 'argon2.node'))
     }
     writeFileSync(path.join(root, 'THIRD_PARTY_LICENCES.md'), notice)
-    writeFileSync(path.join(root, 'mason'), launcher, { mode: 0o755 })
+    for (const name of legal)
+      copyFileSync(path.join(options.repo, name), path.join(root, name))
+    placeBinaries(binaries, platform, root, goCommands)
+    writeFileSync(path.join(root, 'bin', 'masond'), launcher, { mode: 0o755 })
+    // Whatever the builder's umask, everyone may run it, as a root install needs.
+    chmodSync(path.join(root, 'bin', 'masond'), 0o755)
+    // 1.x links and service units run <release>/mason.
+    symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
     const tarball = path.join(
       options.out,
       tarballName(options.version, platform),
     )
-    // No extended attributes, and on macOS no AppleDouble `._` files, which
-    // Linux would unpack as real files beside each one.
-    await run(
-      'tar',
-      ['--no-xattrs', '-czf', tarball, '-C', path.join(work, platform), top],
-      { env: { ...baseEnvironment(), COPYFILE_DISABLE: '1' } },
-    )
+    await pack(tarball, path.join(work, platform), top)
     files.push(tarball)
     log(`Built ${path.basename(tarball)}\n`)
+
+    const cliTop = `mason-cli-${options.version}`
+    const cliRoot = path.join(work, `cli-${platform}`, cliTop)
+    placeBinaries(binaries, platform, cliRoot, ['mason'])
+    for (const name of legal)
+      copyFileSync(path.join(options.repo, name), path.join(cliRoot, name))
+    const cliArchive = path.join(
+      options.out,
+      cliArchiveName(options.version, platform),
+    )
+    await pack(cliArchive, path.dirname(cliRoot), cliTop)
+    cliFiles.push(cliArchive)
+    log(`Built ${path.basename(cliArchive)}\n`)
   }
   const installer = path.join(options.out, 'install.sh')
   copyFileSync(path.join(options.repo, 'install.sh'), installer)
   files.push(installer)
-  const lines: string[] = []
-  for (const file of files)
-    lines.push(`${await sha256(file)}  ${path.basename(file)}`)
-  writeFileSync(path.join(options.out, 'SHA256SUMS'), lines.join('\n') + '\n')
+  const sumsOf = async (list: string[], name: string): Promise<string> => {
+    const lines: string[] = []
+    for (const file of list)
+      lines.push(`${await sha256(file)}  ${path.basename(file)}`)
+    writeFileSync(path.join(options.out, name), lines.join('\n') + '\n')
+    return path.join(options.out, name)
+  }
+  const serviceSums = await sumsOf(files, 'SHA256SUMS')
+  const cliSums = await sumsOf(cliFiles, 'SHA256SUMS.cli')
   rmSync(work, { recursive: true, force: true })
-  return [...files, path.join(options.out, 'SHA256SUMS')]
+  return [...files, serviceSums, ...cliFiles, cliSums]
 }
 
 /**
@@ -372,6 +465,8 @@ export async function releaseMain(
     build?: Partial<ReleaseOptions>
     /** Runs `gh` with these arguments. */
     gh?: (args: string[]) => Promise<void>
+    /** Packs the npm packages; `npmPack` by default. */
+    pack?: (options: NpmPackOptions) => Promise<string[]>
   } = {},
 ): Promise<number> {
   const value = (flag: string): string | undefined => {
@@ -401,14 +496,47 @@ export async function releaseMain(
   for (const platform of chosen)
     if (!platforms.includes(platform))
       throw new Error(`Unknown platform ${platform}`)
+  const log = (text: string): void => {
+    process.stdout.write(text)
+  }
+  const outDir = path.resolve(out)
+  const releasePlatforms: ReleasePlatform[] =
+    chosen.length === 0 ? [...platforms] : chosen
+  // One Go build serves both the release and the npm packages.
+  const goOut = path.join(outDir, '.go')
+  const binaries =
+    overrides.build?.binaries ??
+    (await goBuild({
+      repo,
+      version,
+      out: goOut,
+      platforms: releasePlatforms,
+      log,
+    }))
   const files = await buildRelease({
     repo,
     version,
-    out: path.resolve(out),
-    ...(chosen.length === 0 ? {} : { platforms: chosen }),
-    log: (text) => process.stdout.write(text),
+    out: outDir,
+    platforms: releasePlatforms,
+    log,
     ...overrides.build,
+    binaries,
   })
+  // The npm packages go beside the release, in <out>/npm, and are never
+  // published: --publish uploads only the release's own files.
+  const tarballs = await (overrides.pack ?? npmPack)({
+    repo,
+    out: outDir,
+    version,
+    platforms: releasePlatforms,
+    binaries,
+    log,
+  })
+  rmSync(path.join(outDir, 'stage'), { recursive: true, force: true })
+  rmSync(goOut, { recursive: true, force: true })
+  log(
+    `Packed ${tarballs.length} npm packages into ${path.join(outDir, 'npm')}\n`,
+  )
   const gh =
     overrides.gh ??
     (async (args: string[]): Promise<void> => {

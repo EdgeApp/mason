@@ -1,0 +1,12 @@
+{
+  "id": 2,
+  "name": "Golden c2",
+  "username": "golden-c2",
+  "role": "tester",
+  "disabled": false,
+  "password": false,
+  "emails": [],
+  "groups": [],
+  "permissionVersion": 0,
+  "createdAt": 1796017228131
+}

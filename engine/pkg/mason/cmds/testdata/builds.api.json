@@ -1,0 +1,54 @@
+{
+  "list": {
+    "method": "GET",
+    "path": "/api/v2/builds",
+    "status": 200,
+    "answer": [
+      {
+        "id": 1,
+        "app": "com.example.alpha",
+        "appName": "Alpha",
+        "project": "fixture",
+        "branch": "master",
+        "platform": "android",
+        "variant": "",
+        "version": "1.0.1",
+        "buildNumber": "26112901",
+        "commit": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+        "bundleId": "com.example.alpha",
+        "format": "apk",
+        "size": 418,
+        "digest": "a33692ed277ee43082db873e5791a1f4f8dff54a000671ef7e34e2af1443f326",
+        "publishedAt": 1795994652519,
+        "expiresAt": 1797204252519,
+        "run": "474a75af-ec80-4be5-9430-e6662f52a103",
+        "download": "/api/v2/builds/1/download"
+      }
+    ]
+  },
+  "get": {
+    "method": "GET",
+    "path": "/api/v2/builds/1",
+    "status": 200,
+    "answer": {
+      "id": 1,
+      "app": "com.example.alpha",
+      "appName": "Alpha",
+      "project": "fixture",
+      "branch": "master",
+      "platform": "android",
+      "variant": "",
+      "version": "1.0.1",
+      "buildNumber": "26112901",
+      "commit": "6f7a7898ffc106a1a5ca7bb1151a0109fa3b73f1",
+      "bundleId": "com.example.alpha",
+      "format": "apk",
+      "size": 418,
+      "digest": "a33692ed277ee43082db873e5791a1f4f8dff54a000671ef7e34e2af1443f326",
+      "publishedAt": 1795994652519,
+      "expiresAt": 1797204252519,
+      "run": "474a75af-ec80-4be5-9430-e6662f52a103",
+      "download": "/api/v2/builds/1/download"
+    }
+  }
+}

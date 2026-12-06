@@ -42,10 +42,44 @@ export function safeReturn(value: string | null | undefined): string {
   return value
 }
 
+/**
+ * Where the master's sign-in returns to: the CLI sign-in page, which a
+ * person opens from `mason login` and must come back to, and
+ * `/device-ticket`, which goes on to the worker a person opened; anywhere
+ * else the master opens at its home, `/`. The path may carry the app's
+ * `/_web` prefix.
+ */
+export function masterReturn(value: string | null | undefined): string {
+  const target = safeReturn(value)
+  const pathname = target.split(/[?#]/)[0]!.replace(/^\/_web(?=\/)/, '')
+  return pathname === '/cli/login' || pathname === '/device-ticket'
+    ? target
+    : '/'
+}
+
+/** Where the master sends a signed-out viewer from `from`: sign-in, coming back to the CLI sign-in page or a device ticket. */
+export function masterSignIn(from: string): string {
+  return masterReturn(from) === '/'
+    ? '/sign-in'
+    : `/sign-in?return=${encodeURIComponent(from)}`
+}
+
 /** A run's page. */
 export const runHref = (id: string): string => `/runs/${encodeURIComponent(id)}`
 
 /** Where an app ID's pages are: `/projects/:slug/apps/:appId`, its Runs and builds. */
 export function appPath(slug: string, appId: string): string {
   return `/projects/${encodeURIComponent(slug)}/apps/${encodeURIComponent(appId)}`
+}
+
+/** One cookie's raw value from a request's `Cookie` header; none when it is absent or sent twice. */
+export function requestCookie(
+  header: string | undefined,
+  name: string,
+): string | undefined {
+  const found = (header ?? '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith(name + '='))
+  return found.length === 1 ? found[0]!.slice(name.length + 1) : undefined
 }

@@ -1,0 +1,1 @@
+{"fingerprint":"mldsa65:bRavOfingerprintCCCCCCCCCCCCCCCCCCCCCCCCCCC","from":"bravo","to":"bravo-two","devices":[{"from":"bravo-1@bravo","to":"bravo-1@bravo-two"},{"from":"bravo-2@bravo","to":"bravo-2@bravo-two"}],"devicesListed":true,"leases":1,"renamed":true}

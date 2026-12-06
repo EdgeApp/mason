@@ -37,9 +37,13 @@ import { AppsPage } from '../pages/catalog/Apps.js'
 import { BranchPage } from '../pages/catalog/Branch.js'
 import { CompletePage } from '../pages/devices/Complete.js'
 import { DevicesPage } from '../pages/devices/Devices.js'
+import { CliLoginPage } from '../pages/cli/CliLogin.js'
+import { LogsPage } from '../pages/logs/LogsPage.js'
+import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
+import { TestDevicesPage } from '../pages/testDevices/TestDevices.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
-import { useProfile } from './NodeProfile.js'
+import { useProfile, type NodeProfile } from './NodeProfile.js'
 
 type Params = Readonly<Partial<Record<string, string>>>
 
@@ -276,11 +280,43 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
       { label: 'Device registered' },
     ],
   },
+  {
+    page: CliLoginPage,
+    path: '/cli/login',
+    title: () => 'Approve sign-in',
+    description: 'Approve or deny a mason CLI’s sign-in.',
+    icon: 'terminal',
+    masterOnly: false,
+    crumbs: () => [{ label: 'Approve sign-in' }],
+  },
+  destination(
+    'logs',
+    'Device commands, SSH sessions and each node’s system log.',
+    LogsPage,
+  ),
+  {
+    page: TestCommandsPage,
+    path: '/test-devices/commands',
+    title: () => 'Test commands',
+    description: 'The commands test devices ran, newest first.',
+    icon: 'receipt_long',
+    permission: 'audit.read',
+    least: 'manager',
+    masterOnly: false,
+    crumbs: () => [{ label: 'Test commands' }],
+  },
+  destination(
+    'testDevices',
+    'The devices the cluster shares, their leases and reservations.',
+    TestDevicesPage,
+  ),
 ]
 
 /** The pages a node registers. */
-export const routesFor = (node: 'master' | 'host'): PageRoute[] =>
-  PAGE_ROUTES.filter((route) => node === 'master' || !route.masterOnly)
+export const routesFor = (node: NodeProfile['role']): PageRoute[] =>
+  node === 'worker'
+    ? []
+    : PAGE_ROUTES.filter((route) => node === 'master' || !route.masterOnly)
 
 /** One page: the 403 when the viewer's session lacks its permission. */
 function RoutePage({ route }: { route: PageRoute }): JSX.Element {

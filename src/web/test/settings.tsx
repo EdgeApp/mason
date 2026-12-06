@@ -2,19 +2,35 @@
 // /settings on the master for a role, with helpers to hold a reply (to see a
 // busy state), record what was sent, and wait for a request.
 import { screen } from '@testing-library/react'
-import type { AppleSigning } from '../../shared/api/admin.js'
-import type { CloudAccountView } from '../../shared/api/cloud.js'
+import type { AppleSigning, CloudBudget } from '../../shared/api/admin.js'
+import type {
+  CloudAccountView,
+  DeviceFarmCatalog,
+} from '../../shared/api/cloud.js'
+import type {
+  OpenSearchStatus,
+  ProvisionedCluster,
+} from '../../shared/api/logShipping.js'
 import type {
   ApiKey,
+  ClusterSetting,
+  DeviceFarmView,
   GithubSetting,
   HostSetting,
+  KeyPermissions,
   NodeType,
   SignInMethod,
   StorageLocation,
 } from '../../shared/api/settings.js'
-import type { Permission, Role } from '../../shared/permissions.js'
+import {
+  permissionAreas,
+  roles,
+  type Permission,
+  type Role,
+} from '../../shared/permissions.js'
 import {
   nodeInfo,
+  permissionsOf,
   renderApp,
   sessionFor,
   shellReplies,
@@ -27,14 +43,23 @@ const DAY = 86_400_000
 
 export const SIGNING = '/api/v2/apple/signing'
 export const KEYS = '/api/v2/keys'
+export const KEY_PERMISSIONS = '/api/v2/keys/permissions'
 export const GITHUB = '/api/v2/settings/github'
 export const HOST = '/api/v2/settings/host'
+export const CLUSTER = '/api/v2/settings/cluster'
 export const MASTER = '/api/v2/settings/master'
 export const SIGN_IN = '/api/v2/settings/signIn'
 export const NODE_TYPES = '/api/v2/settings/nodeTypes'
 export const CLOUD = '/api/v2/settings/cloud'
 export const STORAGE = '/api/v2/storage'
 export const ACCOUNTS = '/api/v2/cloud/accounts'
+export const DEVICE_FARM = '/api/v2/settings/cloud/deviceFarm'
+export const BUDGET = '/api/v2/cloud/budget'
+export const DF_CATALOG = '/api/v2/cloud/accounts/df/catalog'
+export const LOG_SHIPPING = '/api/v2/settings/logShipping'
+export const LOGS_STATUS = '/api/v2/logs/opensearch'
+export const TEST_DEVICES = '/api/v2/settings/testDevices'
+export const TEST_SECRETS = '/api/v2/settings/testSecrets'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (
@@ -113,6 +138,20 @@ export const keysFixture = (): ApiKey[] => [
   }),
 ]
 
+/** What GET /api/v2/keys/permissions answers a viewer: each role's permissions cut to the viewer's own. */
+export const keyPermissionsFor = (viewer: Role): KeyPermissions => {
+  const own = permissionsOf(viewer)
+  return {
+    roles: Object.fromEntries(
+      roles.map((role) => [
+        role,
+        permissionsOf(role).filter((name) => own.includes(name)),
+      ]),
+    ) as Record<Role, Permission[]>,
+    areas: permissionAreas,
+  }
+}
+
 export const githubApp: GithubSetting = {
   kind: 'app',
   appId: 1048213,
@@ -121,8 +160,9 @@ export const githubApp: GithubSetting = {
 
 export const hostFixture: HostSetting = {
   origin: 'https://builds.example.com',
-  offlineGraceHours: 72,
 }
+
+export const clusterFixture: ClusterSetting = { offlineGraceHours: 72 }
 
 export const methodFixture = (
   fields: Partial<SignInMethod> = {},
@@ -272,18 +312,154 @@ export const accountsFixture = (): CloudAccountView[] => [
   },
 ]
 
+/** Device Farm on `df`, with its own limits and cap, and `df2` on the defaults. */
+export const deviceFarmFixture = (
+  fields: Partial<DeviceFarmView> = {},
+): DeviceFarmView => {
+  const own = {
+    maxDevices: 3,
+    idleReleaseMinutes: 5,
+    sessionMinutes: 30,
+    pricePerMinute: 0.17,
+    monthlyBudget: 50,
+  }
+  const defaults = {
+    maxDevices: 2,
+    idleReleaseMinutes: 10,
+    sessionMinutes: 150,
+    pricePerMinute: 0.17,
+    monthlyBudget: null,
+  }
+  return {
+    setting: { account: 'df', limits: { df: own } },
+    accounts: [
+      {
+        id: 'df',
+        name: 'Device Farm',
+        active: true,
+        limits: own,
+        defaults: false,
+        month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+      },
+      {
+        id: 'df2',
+        name: 'Second farm',
+        active: false,
+        limits: defaults,
+        defaults: true,
+        month: { dollars: 0, minutes: 0, sessions: 0, running: 0 },
+      },
+    ],
+    engine: {
+      configured: true,
+      accessKeyId: 'MPLE',
+      project: 'mason',
+      maxDevices: 3,
+      held: 1,
+      budget: { open: true },
+    },
+    month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+    ...fields,
+  }
+}
+
+/** The Device Farm models the active account can launch. */
+export const deviceFarmCatalog = (): DeviceFarmCatalog => ({
+  models: [
+    ['android', 'Google Pixel 8', '14'],
+    ['android', 'Samsung Galaxy S24', '14'],
+    ['ios', 'Apple iPhone 15', '17.4'],
+  ].map(([platform, name, osVersion]) => ({
+    id: `df:${platform}:${name}:${osVersion}`,
+    arn: `arn:aws:devicefarm:us-west-2::device:${name}`,
+    platform: platform!,
+    name: name!,
+    osVersion: osVersion!,
+    available: true,
+  })),
+})
+
+/** This month's spend, Device Farm's share inside it. */
+export const budgetFixture = (): CloudBudget => ({
+  monthly: 200,
+  spent: 14.5,
+  deviceFarm: {
+    dollars: 2.04,
+    minutes: 12,
+    sessions: 2,
+    running: 1,
+    byAccount: {
+      df: {
+        dollars: 2.04,
+        minutes: 12,
+        sessions: 2,
+        running: 1,
+        monthlyBudget: 50,
+      },
+    },
+  },
+})
+
+/** The log store's status: the local store, an empty queue. */
+export const logsStatus = (
+  fields: Partial<OpenSearchStatus> = {},
+): OpenSearchStatus => ({
+  store: 'local',
+  queue: { rows: 0, bytes: 0, boundBytes: 1_073_741_824, droppedSystem: 0 },
+  rejected: 0,
+  retentionDays: 30,
+  retention: 'master',
+  systemSource: 'link',
+  ...fields,
+})
+
+/** A cluster Mason created on DigitalOcean. */
+export const provisionedCluster = (
+  fields: Partial<ProvisionedCluster> = {},
+): ProvisionedCluster => ({
+  account: 'do-main',
+  databaseId: '9cc10173-e9ea-4176-9dbc-a4cee4c4ff30',
+  name: 'mason-logs-master00',
+  region: 'nyc3',
+  size: 'db-s-1vcpu-2gb',
+  version: '2',
+  state: 'online',
+  createdAt: NOW - 5 * 60_000,
+  ...fields,
+})
+
 /** Every area's answer. */
 export const settingsReplies = (): Record<string, Reply> => ({
   [SIGNING]: signingFixture(),
   [KEYS]: keysFixture(),
   [GITHUB]: githubApp,
   [HOST]: hostFixture,
+  [CLUSTER]: clusterFixture,
   [MASTER]: { origin: 'https://mason-admin.example.com:9300' },
   [SIGN_IN]: { methods: [methodFixture(), githubMethod()] },
   [NODE_TYPES]: { 'macos-arm64': nodeType(), 'linux-x64': linuxType() },
   [CLOUD]: { monthlyBudget: 200, pools: [] },
   [STORAGE]: storageFixture(),
   [ACCOUNTS]: accountsFixture(),
+  [DEVICE_FARM]: deviceFarmFixture(),
+  [DF_CATALOG]: deviceFarmCatalog(),
+  [BUDGET]: budgetFixture(),
+  [LOG_SHIPPING]: {
+    store: 'local',
+    password: { set: false },
+    indexPrefix: 'mason',
+    retentionDays: 30,
+    tailMb: 4,
+    queueMb: 1024,
+  },
+  [LOGS_STATUS]: logsStatus(),
+  [TEST_DEVICES]: {
+    leaseMaxMinutes: 480,
+    reservationLeadHours: 24,
+    aiChecks: false,
+    installAppHosts: [],
+  },
+  [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
 })
 
 /** A role's session without some of its permissions. */
@@ -309,7 +485,11 @@ export const openSettings = (
   renderApp({
     node: nodeInfo('master'),
     path,
-    replies: shellReplies(role, 'master', { ...settingsReplies(), ...extra }),
+    replies: shellReplies(role, 'master', {
+      ...settingsReplies(),
+      [KEY_PERMISSIONS]: keyPermissionsFor(role),
+      ...extra,
+    }),
   })
 
 /** A card by its title, once it is drawn. */

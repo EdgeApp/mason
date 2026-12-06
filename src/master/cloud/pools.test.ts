@@ -8,20 +8,39 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { after, before, describe, it } from 'mocha'
+import { after, afterEach, before, describe, it } from 'mocha'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { loadIdentity } from '../../node/identity.js'
 import { startNode } from '../../node/serve.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeCloud } from '../../test/fakeCloud.js'
 import { quietMac } from '../../test/fakeMac.js'
-import { ProviderError } from './digitalocean.js'
-import { providerLabel, refusalBackoff } from './pools.js'
+import {
+  DigitalOcean,
+  ProviderError,
+  type CloudProvider,
+} from './digitalocean.js'
+import {
+  Pools,
+  providerLabel,
+  refusalBackoff,
+  type CloudSetting,
+  type PoolsOptions,
+} from './pools.js'
+import { DatabaseSync } from 'node:sqlite'
+import { MasterDatabase } from '../database.js'
+import { CloudSpend, monthEnd } from '../machines/spend.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { poolInput } from '../cloudApi.js'
 import { version } from '../../version.js'
 import { IN_PROCESS } from '../nodes.js'
+import {
+  deviceFarmMaster,
+  until,
+  type DeviceFarmMaster,
+} from '../../test/deviceFarmMaster.js'
+import { fakeCloudPushes } from '../../test/fakeEngine.js'
 import { inventoryPlatform } from '../updates.js'
 
 // API responses are read field by field in assertions.
@@ -43,6 +62,8 @@ describe('Cloud node pools', function () {
   let cloud: FakeCloud
   let offset = 0
   let address = '203.0.113.7'
+  /** Every key the DigitalOcean provider factory was handed. */
+  const tokens: string[] = []
   // The master's own GitHub release, which new machines install, and its assets.
   const releaseAssets = async (): Promise<string[]> => [
     `mason-${version}-linux-x64.tar.gz`,
@@ -58,6 +79,7 @@ describe('Cloud node pools', function () {
   ): Record<string, unknown> => ({
     name: 'linux-cloud',
     type: 'linux-cloud',
+    provider: 'digitalocean' as const,
     account: 'do',
     region: 'nyc3',
     size: 's-1vcpu-1gb',
@@ -79,7 +101,10 @@ describe('Cloud node pools', function () {
         now: () => Date.now() + offset,
         cloudHosts: { provider: () => cloud },
         cloud: {
-          provider: () => cloud,
+          provider: (token: string) => {
+            tokens.push(token)
+            return cloud
+          },
           publicAddress: async () => address,
           releaseAssets: async () => await assets(),
           github: () => gitHub,
@@ -165,6 +190,12 @@ export async function work(ctx: Stage) {
   const stage = (value: Json): Json =>
     value.stages.find((entry: Json) => entry.name === 'linux')
   const machines = (): Json[] => c.master.master!.pools.machines()
+  /** The snapshot an earlier test's retirement left, for the tests that start from it. */
+  const poolSnapshot = (): Json => {
+    const snapshots = c.master.master!.pools.view().snapshots as Json[]
+    assert(snapshots.length > 0, 'the previous test left no pool snapshot')
+    return snapshots[0]
+  }
   /** Waits, and on a timeout shows the machines and runs. */
   const wait = async <T>(
     check: () => T | undefined | false,
@@ -365,6 +396,7 @@ export async function work(ctx: Stage) {
       {
         role: 'worker',
         data: path.join(dir, 'other'),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
@@ -410,18 +442,26 @@ export async function work(ctx: Stage) {
     assert.equal(known.fingerprint, machine.fingerprint)
   })
 
-  it('U11.4 retires an idle machine: scrubbed, powered off, snapshotted, destroyed; the firewall follows the master', async () => {
+  it('U11.4 retires an idle machine: scrubbed, powered off, snapshotted, destroyed; the firewall follows the master and opens the mesh port to all', async () => {
     await wait(() => cloud.firewalls.length > 0, 5_000, 'the firewall')
     const id = idOf(c.master.identity.fingerprint)
-    assert.deepEqual(cloud.firewalls.at(-1), {
-      name: `mason-pools-${id}`,
-      port: 9310,
-      sources: ['203.0.113.7'],
-      tag: `mason-pool-${id}`,
-    })
+    assert.deepEqual(cloud.firewalls.slice(-2), [
+      {
+        name: `mason-pools-${id}`,
+        port: 9310,
+        sources: ['203.0.113.7'],
+        tag: `mason-pool-${id}`,
+      },
+      {
+        name: `mason-pools-${id}`,
+        port: 9330,
+        sources: ['0.0.0.0/0', '::/0'],
+        tag: `mason-pool-${id}`,
+      },
+    ])
     address = '198.51.100.9'
     await wait(
-      () => cloud.firewalls.at(-1)?.sources[0] === '198.51.100.9',
+      () => cloud.firewalls.at(-2)?.sources[0] === '198.51.100.9',
       5_000,
       'the firewall update',
     )
@@ -504,16 +544,25 @@ export async function work(ctx: Stage) {
       c.master.master!.pools.machines()[0]!.fingerprint,
       kept.fingerprint,
     )
+    // Retiring scrubs over the machine's link, and only a scrubbed machine is
+    // snapshotted; the next tests start from that snapshot.
+    await wait(
+      () => c.master.master!.registry.link(kept.fingerprint) != null,
+      15_000,
+      "the machine's link after the restart",
+    )
     offset += 6 * MINUTE
     await wait(
-      () => c.master.master!.pools.machines().length === 0,
+      () =>
+        c.master.master!.pools.machines().length === 0 &&
+        (c.master.master!.pools.view().snapshots as Json[]).length === 1,
       15_000,
-      'retired after restart',
+      'retired and snapshotted after restart',
     )
   })
 
   it('U11.8 drops a snapshot that never pairs and builds from the base image', async () => {
-    const snapshot = (c.master.master!.pools.view().snapshots as Json[])[0]
+    const snapshot = poolSnapshot()
     cloud.broken.add(snapshot.provider_id)
     const id = await run()
     await wait(
@@ -627,10 +676,12 @@ export async function work(ctx: Stage) {
       createdAt: 0,
       from: 'x',
     })
-    // Another master's snapshot, and one from before snapshots named their master.
+    // Another master's snapshot, one from before snapshots named their
+    // master, and this master's snapshot of a test machine.
     for (const [key, name] of [
       ['snap-theirs', 'mason-pool-0123456789-android-2026'],
       ['snap-legacy', 'mason-pool-android-2026'],
+      ['snap-tm', `mason-tm-${id}-ts-aaaaaaaaaa`],
     ] as const)
       cloud.snapshotList.set(key, {
         id: key,
@@ -639,7 +690,7 @@ export async function work(ctx: Stage) {
         createdAt: 0,
         from: 'x',
       })
-    const own = (c.master.master!.pools.view().snapshots as Json[])[0]
+    const own = poolSnapshot()
     const result = await c.master.master!.pools.reconcile()
     assert.deepEqual(result, { machines: 1, snapshots: 1 })
     assert(!cloud.snapshotList.has('snap-stray'))
@@ -649,6 +700,7 @@ export async function work(ctx: Stage) {
     assert(theirs == null || cloud.machines.has(theirs.id))
     assert(cloud.snapshotList.has('snap-theirs'))
     assert(cloud.snapshotList.has('snap-legacy'))
+    assert(cloud.snapshotList.has('snap-tm'))
   })
 
   it('U11.6 a provider failure fails only the placement, with the reason, and retries later', async () => {
@@ -1078,6 +1130,234 @@ export async function work(ctx: Stage) {
       'the removed pool’s machine retired',
     )
   })
+
+  it('U11.10 counts test storage’s stored bytes in the month’s spend, and a spent budget refuses a test Space', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const now = Date.now() + offset
+    const date = new Date(now)
+    const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+    const month =
+      Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - start
+    const before = await master.cloudSpend.total(now)
+    // 1000 GiB stored since the month began: 1000 × $0.02 × the month's share so far.
+    db.prepare(
+      "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,bytes) VALUES('spend-check','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',?,?,?)",
+    ).run(start, now + 3_600_000, 1000 * 2 ** 30)
+    try {
+      const added = (await master.cloudSpend.total(now)) - before
+      const expected = (1000 * 0.02 * (now - start)) / month
+      assert(Math.abs(added - expected) < 1e-9, `${added} vs ${expected}`)
+    } finally {
+      db.prepare("DELETE FROM test_storage WHERE name='spend-check'").run()
+    }
+    // A spent budget, read when the create asks, refuses it and writes no row.
+    const cloudSetting = master.settings.value('cloud') as Json
+    await master.settings.set(admin, 'cloud', {
+      ...cloudSetting,
+      monthlyBudget: 0,
+    })
+    try {
+      await assert.rejects(
+        master.testStorage.create(
+          { role: 'admin', accountId: 1, label: 'account:1' },
+          { region: 'sfo3', name: 'over-budget' },
+        ),
+        { message: 'The monthly cloud budget of $0 is spent' },
+      )
+      assert.equal(
+        db
+          .prepare(
+            "SELECT COUNT(*) n FROM test_storage WHERE name='over-budget'",
+          )
+          .get()!.n,
+        0,
+      )
+    } finally {
+      await master.settings.set(admin, 'cloud', cloudSetting)
+    }
+  })
+
+  it('U11.11 test storage and test machines draw on one nonzero budget: either one’s spend alone refuses the other’s create, and the budget route counts both', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const owner = { role: 'admin' as const, accountId: 1, label: 'account:1' }
+    const month = (now: number): { start: number; share: number } => {
+      const date = new Date(now)
+      const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+      const end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
+      return { start, share: (now - start) / (end - start) }
+    }
+    const budget = Math.ceil(await master.cloudSpend.total()) + 10
+    const cloudSetting = master.settings.value('cloud') as Json
+    await master.settings.set(admin, 'cloud', {
+      ...cloudSetting,
+      monthlyBudget: budget,
+    })
+    const readBudget = async (): Promise<Json> => {
+      const reply = await c.api(
+        'GET',
+        '/api/v2/cloud/budget',
+        undefined,
+        c.admin,
+      )
+      assert.equal(reply.status, 200, reply.text)
+      return reply.json
+    }
+    const refused = `The monthly cloud budget of $${budget} is spent`
+    try {
+      // Stored bytes worth twice the budget, since the month began.
+      const { start, share } = month(Date.now() + offset)
+      db.prepare(
+        "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,bytes) VALUES('one-budget','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',?,?,?)",
+      ).run(
+        start,
+        Date.now() + offset + 3_600_000,
+        Math.ceil(((2 * budget) / (0.02 * Math.max(share, 1e-3))) * 2 ** 30),
+      )
+      offset += 1000
+      await wait(
+        () => master.pools.notice() === refused,
+        10_000,
+        'the pools’ pass to see test storage’s spend',
+      )
+      await assert.rejects(
+        master.testMachines.create(owner, {
+          platform: { os: 'ubuntu' },
+          ttlMinutes: 60,
+          purpose: 'one budget',
+        }),
+        { message: refused },
+      )
+      let read = await readBudget()
+      assert(read.spent >= budget, JSON.stringify(read))
+      assert.equal(read.testMachines, 0)
+      db.prepare("DELETE FROM test_storage WHERE name='one-budget'").run()
+      offset += 1000
+      await wait(
+        () => master.pools.notice() !== refused,
+        10_000,
+        'the pass to see the Space gone',
+      )
+      // A test machine alive since the month began, priced at twice the budget.
+      const now = Date.now() + offset
+      const hours = Math.max((now - month(now).start) / 3_600_000, 1e-3)
+      db.prepare(
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,created_at,expires_at,destroyed_at)
+         VALUES('tm-onebudget0','account:1','budget','[]','{}','ubuntu','24.04','x64','fixture',NULL,'fixture','vm',2,4,20,?,'{}','inbound','ssh-ed25519 AAAA','k','destroyed','deleted',?,?,?)`,
+      ).run(
+        (2 * budget) / hours,
+        month(now).start,
+        now + 3_600_000,
+        now + 30 * 86_400_000,
+      )
+      offset += 1000
+      await wait(
+        () => master.pools.notice() === refused,
+        10_000,
+        'the pools’ pass to see the test machine’s spend',
+      )
+      await assert.rejects(
+        master.testStorage.create(owner, {
+          region: 'sfo3',
+          name: 'one-budget-refused',
+        }),
+        { message: refused },
+      )
+      read = await readBudget()
+      assert(read.testMachines >= budget, JSON.stringify(read))
+      assert(read.spent >= read.testMachines, JSON.stringify(read))
+    } finally {
+      db.prepare("DELETE FROM test_storage WHERE name='one-budget'").run()
+      db.prepare("DELETE FROM test_machines WHERE id='tm-onebudget0'").run()
+      await master.settings.set(admin, 'cloud', cloudSetting)
+    }
+  })
+
+  it('U11.12 a pool never uses an AWS account, and a stored one gets no provider and sends DigitalOcean no AWS secret', async () => {
+    const master = c.master.master!
+    const settings = master.settings
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    await settings.set(admin, 'cloudAccounts', {
+      accounts: [
+        ...master.cloudAccounts.all().map((account) => ({
+          ...account,
+          key: { keep: true },
+        })),
+        {
+          id: 'df',
+          name: 'Device Farm',
+          provider: 'aws',
+          key: secret,
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+        },
+      ],
+    })
+    const stored = (settings.value('cloud') ?? {
+      monthlyBudget: 200,
+      pools: [],
+    }) as Json
+    for (const provider of [undefined, 'digitalocean', 'nomac'])
+      await assert.rejects(
+        settings.set(admin, 'cloud', {
+          ...stored,
+          pools: [
+            ...stored.pools,
+            pool({ name: 'farm', account: 'df', provider }),
+          ],
+        }),
+        /pool farm: account df is an AWS account; pools use DigitalOcean or NoMac accounts/,
+      )
+    await assert.rejects(
+      settings.set(admin, 'cloud', { pools: [{ account: 'df' }] }),
+      /^Error: pool: account df is an AWS account/,
+    )
+    const refused = await c.api(
+      'POST',
+      '/api/v2/cloud/pools',
+      poolInput({ ...pool({ name: 'farm', account: 'df' }), maxNodes: '1' }),
+      c.admin,
+    )
+    assert.equal(refused.status, 400, refused.text)
+    assert.match(refused.json.error, /account df is an AWS account/)
+    // A row edited to name the AWS account gets no provider: no pass hands
+    // its secret to DigitalOcean.
+    const db = master.database.db
+    db.prepare("UPDATE settings SET value=? WHERE area='cloud'").run(
+      JSON.stringify({
+        ...stored,
+        pools: [
+          {
+            ...pool({ name: 'farm', type: 'farm', account: 'df' }),
+            provider: 'digitalocean',
+            labels: [],
+            maxHoursPerNode: 24,
+          },
+          ...stored.pools,
+        ],
+      }),
+    )
+    try {
+      assert.equal(master.pools.providerOf('df'), undefined)
+      assert.notEqual(master.pools.providerOf('do'), undefined)
+      tokens.length = 0
+      const firewalls = cloud.firewalls.length
+      await master.pools.tick()
+      await master.pools.tick()
+      assert(!tokens.includes(secret), 'the AWS secret reached DigitalOcean')
+      assert.equal(cloud.firewalls.length, firewalls)
+    } finally {
+      db.prepare("UPDATE settings SET value=? WHERE area='cloud'").run(
+        JSON.stringify(stored),
+      )
+    }
+    await settings.set(admin, 'cloudAccounts', {
+      accounts: master.cloudAccounts
+        .all()
+        .filter((account) => account.id !== 'df')
+        .map((account) => ({ ...account, key: { keep: true } })),
+    })
+  })
 })
 
 describe('Pool machines older than the master', function () {
@@ -1286,5 +1566,419 @@ export async function work(ctx: Stage) {
       await c.close()
       await cloud.close()
     }
+  })
+})
+
+describe('Pools.providerOf', () => {
+  const options = (extra: Partial<PoolsOptions> = {}): PoolsOptions =>
+    ({
+      master: { now: () => 4242 },
+      registry: {},
+      setting: () => undefined,
+      accountKey: (account: string) =>
+        account === 'none' ? undefined : `token-${account}`,
+      busy: () => false,
+      masterId: 'abc',
+      ...extra,
+    }) as unknown as PoolsOptions
+
+  it('builds DigitalOcean with the master’s clock, one instance per key', () => {
+    const pools = new Pools(options())
+    const provider = pools.providerOf('a')
+    assert(provider instanceof DigitalOcean)
+    assert.equal((provider as unknown as { now: () => number }).now(), 4242)
+    assert.equal(pools.providerOf('a'), provider)
+    assert.notEqual(pools.providerOf('b'), provider)
+    assert.equal(pools.providerOf('none'), undefined)
+    assert.equal(pools.providerOf(null), undefined)
+  })
+
+  it('answers the instance the pools themselves use', async () => {
+    let made = 0
+    let catalogs = 0
+    const fake = {
+      catalog: async () => {
+        catalogs++
+        return { regions: [], sizes: [], images: [] }
+      },
+    } as unknown as CloudProvider
+    const pools = new Pools(
+      options({
+        provider: () => {
+          made++
+          return fake
+        },
+      }),
+    )
+    assert.equal(pools.providerOf('a'), fake)
+    await pools.catalog('a')
+    assert.equal(made, 1)
+    assert.equal(catalogs, 1)
+  })
+})
+
+describe('Pools and test machines share one budget', () => {
+  const pool = {
+    name: 'linux-cloud',
+    type: 'linux-cloud',
+    provider: 'digitalocean' as const,
+    account: 'do',
+    region: 'nyc3',
+    size: 's-1vcpu-1gb',
+    image: 'ubuntu-24-04-x64',
+    labels: [],
+    maxNodes: 2,
+    slots: 1,
+    ttlMinutes: 10,
+    maxHoursPerNode: 4,
+  }
+  const make = (
+    setting: CloudSetting,
+    machines: number,
+    other: boolean,
+    broken?: { error?: Error },
+  ): { pools: Pools; asked: () => number; master: MasterDatabase } => {
+    const now = Date.UTC(2026, 11, 2)
+    let asked = 0
+    const spend = new CloudSpend({ now: (): number => now })
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const pools = new Pools({
+      master,
+      registry: {},
+      setting: () => setting,
+      // No key: no provider is ever asked.
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+      spend,
+    } as unknown as PoolsOptions)
+    spend.register(pools.spendSource())
+    spend.register({
+      kind: 'testMachines',
+      spends: () => other,
+      rows: async () => {
+        asked++
+        await Promise.resolve()
+        return [{ kind: 'testMachines', owner: 'key:k1', dollars: machines }]
+      },
+    })
+    if (broken != null)
+      spend.register({
+        kind: 'pools',
+        spends: () => true,
+        rows: async () => {
+          if (broken.error != null) throw broken.error
+          return await Promise.resolve([
+            { kind: 'pools', owner: 'pool linux-cloud', dollars: 40 },
+          ])
+        },
+      })
+    return { pools, asked: () => asked, master }
+  }
+
+  it('warns at 80% and refuses at the cap with test machines and no pool', async () => {
+    const warned = make({ monthlyBudget: 100, pools: [] }, 85, true)
+    await warned.pools.tick()
+    assert.equal(
+      warned.pools.notice(),
+      'Cloud spend this month is $85.00 of the $100 budget',
+    )
+    const spent = make({ monthlyBudget: 100, pools: [] }, 100, true)
+    await spent.pools.tick()
+    assert.equal(
+      spent.pools.notice(),
+      'The monthly cloud budget of $100 is spent',
+    )
+    // Nothing spent besides pools, and no pool: nothing is read, and a $0
+    // budget is spent all the same.
+    const idle = make({ monthlyBudget: 0, pools: [] }, 0, false)
+    await idle.pools.tick()
+    assert.equal(idle.asked(), 0)
+    assert.equal(idle.pools.notice(), 'The monthly cloud budget of $0 is spent')
+    // A snapshot kept this month is the pools' own spend: it is read.
+    idle.master.db
+      .prepare(
+        "INSERT INTO cloud_snapshots(pool,provider_id,size_gb,version,created_at,deleted_at) VALUES('linux-cloud','s-1',1,'1.0.0',?,?)",
+      )
+      .run(Date.UTC(2026, 10, 1), Date.UTC(2026, 11, 1, 1))
+    await idle.pools.tick()
+    assert.equal(idle.asked(), 1)
+  })
+
+  it('U3.9 a $0 budget is spent before any pass: budgetReason() and notice() answer the one sentence', () => {
+    const zero = make({ monthlyBudget: 0, pools: [] }, 0, false)
+    assert.equal(
+      zero.pools.budgetReason(),
+      'The monthly cloud budget of $0 is spent',
+    )
+    assert.equal(zero.pools.notice(), 'The monthly cloud budget of $0 is spent')
+    assert.deepEqual(zero.pools.demand('linux-cloud'), undefined)
+    const open = make({ monthlyBudget: 1, pools: [] }, 0, false)
+    assert.equal(open.pools.budgetReason(), undefined)
+    assert.equal(open.pools.notice(), undefined)
+    assert.equal(zero.asked() + open.asked(), 0)
+  })
+
+  it("drops last month's budget notice when nothing spends this month and there is no pool", async () => {
+    let now = Date.UTC(2026, 10, 30, 23)
+    const spend = new CloudSpend({ now: (): number => now })
+    const master = new MasterDatabase(new DatabaseSync(':memory:'), () => now)
+    const pools = new Pools({
+      master,
+      registry: {},
+      setting: () => ({ monthlyBudget: 100, pools: [] }),
+      accountKey: () => undefined,
+      busy: () => false,
+      masterId: 'abc',
+      spend,
+    } as unknown as PoolsOptions)
+    spend.register(pools.spendSource())
+    // Last month's machines were all destroyed before the 1st.
+    const destroyedAt = Date.UTC(2026, 10, 30, 23, 30)
+    const broken: { error?: Error } = {}
+    spend.register({
+      kind: 'testMachines',
+      spends: (start) => destroyedAt > start,
+      rows: async () => {
+        await Promise.resolve()
+        if (broken.error != null) throw broken.error
+        return [{ kind: 'testMachines', owner: 'key:k1', dollars: 100 }]
+      },
+    })
+    await pools.tick()
+    assert.equal(pools.notice(), 'The monthly cloud budget of $100 is spent')
+    now = Date.UTC(2026, 11, 1, 1)
+    await pools.tick()
+    assert.equal(pools.notice(), undefined)
+    // So does last month's failure to read the spend.
+    now = Date.UTC(2026, 10, 30, 23, 45)
+    broken.error = new Error('DigitalOcean is down')
+    await pools.tick()
+    assert.match(pools.notice() ?? '', /cannot be checked/)
+    now = Date.UTC(2026, 11, 1, 1)
+    await pools.tick()
+    assert.equal(pools.notice(), undefined)
+  })
+
+  it('refuses to grow a pool when test machines alone spent the budget', async () => {
+    const { pools } = make({ monthlyBudget: 50, pools: [pool] }, 50, true)
+    await pools.tick()
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: 'The monthly cloud budget of $50 is spent',
+      serving: false,
+    })
+    assert.equal(await pools.spend(), 0)
+  })
+
+  it('refuses to grow a pool while a spend source cannot be read, and grows again once it can', async () => {
+    // Read, the pools' $40 and the machines' $20 are past the $50 budget.
+    const broken: { error?: Error } = {
+      error: new Error('DigitalOcean has no size s-retired'),
+    }
+    const { pools } = make(
+      { monthlyBudget: 50, pools: [pool] },
+      20,
+      true,
+      broken,
+    )
+    await pools.tick()
+    const closed =
+      'The monthly cloud budget cannot be checked: The cloud spend of pools (DigitalOcean has no size s-retired) could not be read'
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: closed,
+      serving: false,
+    })
+    assert.equal(pools.notice(), closed)
+    delete broken.error
+    await pools.tick()
+    assert.deepEqual(pools.demand('linux-cloud'), {
+      reason: 'The monthly cloud budget of $50 is spent',
+      serving: false,
+    })
+    // Under budget once read, it no longer refuses for the budget.
+    const read = make({ monthlyBudget: 100, pools: [pool] }, 20, true, {})
+    await read.pools.tick()
+    assert.doesNotMatch(
+      read.pools.demand('linux-cloud')?.reason ?? '',
+      /budget/,
+    )
+  })
+})
+
+describe('Pools and Device Farm in the one cloud budget', function () {
+  this.timeout(60_000)
+  let f: DeviceFarmMaster | undefined
+  afterEach(async () => {
+    await f?.close()
+    f = undefined
+  })
+  /** A Device Farm session this month on an account, closed after `minutes` at `price`, or running since `minutes` ago. */
+  const session = (
+    ref: string,
+    minutes: number,
+    price: number,
+    running = false,
+  ): void => {
+    const now = f!.now()
+    f!.master.database.db
+      .prepare(
+        running
+          ? "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,price_per_minute) VALUES(?,'df','df-1','Pixel','ANDROID',?,?)"
+          : "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES(?,'df','df-1','Pixel','ANDROID',?,?,?,?,?)",
+      )
+      .run(
+        ...((running
+          ? [ref, now - minutes * MINUTE, price]
+          : [
+              ref,
+              now - minutes * MINUTE - MINUTE,
+              now - MINUTE,
+              minutes,
+              minutes,
+              price,
+            ]) as [string, number, number]),
+      )
+  }
+  const budget = async (dollars: number): Promise<void> => {
+    await f!.master.settings.set(admin, 'cloud', {
+      ...(f!.master.settings.value('cloud') ?? {}),
+      monthlyBudget: dollars,
+    })
+  }
+
+  it('U11.13 a Device Farm account’s own cap, spent, never moves budgetReason() or the instance budget’s notice', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const { master } = f
+    await master.changeDeviceFarm(admin, {
+      account: 'df',
+      limits: { df: { monthlyBudget: 1 } },
+    })
+    await budget(100)
+    session('arn:capped', 4, 0.5)
+    await master.pools.tick()
+    assert.equal(await master.cloudSpend.total(f.now()), 2)
+    assert.equal(master.pools.budgetReason(), undefined)
+    assert.equal(master.pools.notice(), undefined)
+    assert(
+      !master
+        .notices()
+        .some((notice) => /monthly cloud budget .* is spent/.test(notice)),
+      master.notices().join('; '),
+    )
+  })
+
+  it('U11.14 Device Farm dollars join the one cloud spend, a running session for its minutes so far, priced with no pool at all; the 80% notice and budgetReason() count them', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const { master } = f
+    const pools = master.pools
+    const spent = async (): Promise<number> =>
+      await master.cloudSpend.total(f!.now())
+    assert.equal(await spent(), 0)
+    session('arn:closed', 4, 0.5)
+    assert.equal(await spent(), 2)
+    session('arn:running', 2, 1, true)
+    const running = await spent()
+    assert(running > 3.9 && running < 4.2, String(running))
+    // No pool and no account a pool uses: the pass prices this month's
+    // Device Farm sessions, even before Device Farm is on.
+    assert.equal(pools.pools().length, 0)
+    await pools.tick()
+    assert.equal(
+      pools.spentDollars() != null,
+      true,
+      'sessions this month are priced',
+    )
+    await master.changeDeviceFarm(admin, { account: 'df' })
+    await budget(5)
+    await pools.tick()
+    assert.match(
+      pools.notice() ?? '',
+      /^Cloud spend this month is \$4\.\d\d of the \$5 budget$/,
+    )
+    assert.equal(pools.budgetReason(), undefined)
+    await budget(4)
+    await pools.tick()
+    assert.equal(
+      pools.budgetReason(),
+      'The monthly cloud budget of $4 is spent',
+    )
+    assert(master.notices().includes('The monthly cloud budget of $4 is spent'))
+  })
+
+  it('U11.14b a Device-Farm-only master’s spend is this month’s once the month turns, with Device Farm off and no session yet', async () => {
+    f = await deviceFarmMaster({ noEngine: true })
+    const pools = f.master.pools
+    session('arn:closed', 4, 1)
+    await budget(4)
+    await pools.tick()
+    assert.equal(
+      pools.budgetReason(),
+      'The monthly cloud budget of $4 is spent',
+    )
+    f.advance(monthEnd(f.now()) - f.now() + MINUTE)
+    await pools.tick()
+    // Nothing spends this month: last month's figure and refusal go.
+    assert.equal(pools.spentDollars(), undefined)
+    assert.equal(pools.budgetReason(), undefined)
+  })
+
+  it('U11.15 crossing the budget closes Device Farm’s gate on the engine, and a raised budget opens it', async () => {
+    f = await deviceFarmMaster()
+    const { master } = f
+    await master.changeDeviceFarm(admin, { account: 'df' })
+    await until(() => fakeCloudPushes(f!.home).length === 1, 10_000, 'the push')
+    session('arn:big', 10, 1)
+    await budget(5)
+    await master.pools.tick()
+    await until(() => fakeCloudPushes(f!.home).length === 2)
+    assert.deepEqual(fakeCloudPushes(f.home)[1]!.body, {
+      open: false,
+      reason: 'The monthly cloud budget of $5 is spent',
+    })
+    await budget(50)
+    await until(() => fakeCloudPushes(f!.home).length === 3)
+    assert.deepEqual(fakeCloudPushes(f.home)[2]!.body, { open: true })
+  })
+
+  it('U11.16 an account’s own cap never changes budgetReason() nor a pool’s demand', async () => {
+    const cloud = new FakeCloud(root())
+    f = await deviceFarmMaster({
+      noEngine: true,
+      master: {
+        cloud: {
+          provider: () => cloud,
+          tickMs: 3_600_000,
+          publicAddress: async (): Promise<undefined> => undefined,
+        },
+      },
+    })
+    const { master } = f
+    await master.changeDeviceFarm(admin, {
+      account: 'df',
+      limits: { df: { monthlyBudget: 1 } },
+    })
+    session('arn:capped', 10, 1)
+    await master.settings.set(admin, 'cloud', {
+      ...(master.settings.value('cloud') ?? {}),
+      pools: [
+        {
+          name: 'linux-cloud',
+          type: 'linux-cloud',
+          account: 'do',
+          region: 'nyc3',
+          size: 's-1vcpu-1gb',
+          image: 'ubuntu-24-04-x64',
+        },
+      ],
+    })
+    await master.pools.tick()
+    assert.equal(master.pools.budgetReason(), undefined)
+    assert.equal(
+      master.deviceFarm.budgetFor('df').reason,
+      'Device Farm account df has spent its monthly cap of $1',
+    )
+    const answer = master.pools.demand('linux-cloud')
+    assert.notEqual(answer, undefined)
+    assert.doesNotMatch(answer!.reason, /cap|budget/)
   })
 })

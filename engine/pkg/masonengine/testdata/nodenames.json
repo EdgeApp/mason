@@ -1,0 +1,19 @@
+{
+  "comment": "Host names and the node names masond derives from them, as daemon.DefaultHubName does: the Go engine test and masond's TypeScript test both check these pairs.",
+  "names": [
+    { "host": "Lab-MacBook-Pro.local", "name": "lab-macbook-pro" },
+    { "host": "lab", "name": "lab" },
+    { "host": "LAB", "name": "lab" },
+    { "host": "lab_mac.example.test", "name": "lab-mac" },
+    { "host": "-Lab Mac-", "name": "lab-mac" },
+    { "host": "Café", "name": "caf" },
+    { "host": "a-very-long-host-name-that-runs-past-thirty-two", "name": "a-very-long-host-name-that-runs" },
+    { "host": "a-host-name-of-exactly-thirty-two", "name": "a-host-name-of-exactly-thirty-tw" },
+    { "host": "exactly-thirty-two-characters-ab", "name": "exactly-thirty-two-characters-ab" },
+    { "host": "thirty-characters-then-two-dash--.local", "name": "thirty-characters-then-two-dash" },
+    { "host": "a-long-host-name-with-dashes----past-the-cut", "name": "a-long-host-name-with-dashes" },
+    { "host": "", "name": "hub" },
+    { "host": ".local", "name": "hub" },
+    { "host": "___", "name": "hub" }
+  ]
+}

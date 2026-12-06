@@ -1,26 +1,30 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { createServer as createHttpsServer } from 'node:https'
-import type { AddressInfo } from 'node:net'
+import { createServer as createNetServer, type AddressInfo } from 'node:net'
+import { hostname } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Agent, fetch } from 'undici'
 import { isLegacyCommand, retiredCommand, run } from '../cli.js'
+import { localOperator } from '../master/roles.js'
 import { parseArgs, parseRoleCommand, port, single } from './args.js'
 import { createCertificate, publicKeyPin } from './certificate.js'
 import { controlRequest } from './control.js'
 import { parsePairingKey } from './identity.js'
-import { localOrigin, nodeMain, processIO, type MainIO } from './main.js'
+import { nodeMain, processIO, type MainIO } from './main.js'
 import { asPin, pinnedAgent, pinnedFetch } from './pinnedFetch.js'
 import {
   databaseFiles,
@@ -28,8 +32,11 @@ import {
   masterConfigured,
   nodeStatus,
   reachableAddresses,
+  webAddress,
   startNode,
   statusFromFiles,
+  webPortFor,
+  workerWebNotice,
   type RunningNode,
 } from './serve.js'
 import {
@@ -39,6 +46,14 @@ import {
   type ServiceSystem,
 } from './service.js'
 import { isLoopback, webCertificate } from './web.js'
+import { ENGINE_ENV } from './engine.js'
+import { cluster } from '../test/cluster.js'
+import {
+  fakeAdminRequests,
+  fakeCloudPushes,
+  fakeEngineBinary,
+  fakeEngineStarts,
+} from '../test/fakeEngine.js'
 
 let root: string
 const cli = new URL('../cli.js', import.meta.url).pathname
@@ -74,6 +89,8 @@ function testIO(extra: Partial<MainIO> = {}): MainIO & {
     stopped: () => stopping,
     program: () => ['/usr/bin/node', '/opt/mason/lib/cli.js'],
     started,
+    // No role command here runs a device engine (engine.test.ts does).
+    engine: false,
     ...extra,
   }
 }
@@ -310,7 +327,17 @@ describe('Configuration-free nodes', function () {
     for (let i = 0; i < 2; i++) {
       const io = testIO()
       const done = nodeMain(
-        ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+        [
+          'worker',
+          '--data',
+          data,
+          '--port',
+          '0',
+          '--link-port',
+          '0',
+          '--listen',
+          '127.0.0.1',
+        ],
         io,
       )
       const node = await io.node
@@ -325,7 +352,10 @@ describe('Configuration-free nodes', function () {
       )
       assert.equal(await controlRequest(node.dir, 'pairing'), key)
       assert(io.lines.includes(`Link: 127.0.0.1:${node.link!.port}`))
-      assert.equal(node.web, undefined)
+      // A worker serves its own web listener, on the ephemeral --port 0.
+      assert.match(node.web!.url, /^https:\/\/127\.0\.0\.1:\d+$/)
+      assert.notEqual(new URL(node.web!.url).port, String(node.link!.port))
+      assert(io.lines.includes(`Web: ${node.web!.url}`))
       // The link listener speaks TLS 1.3 with the hybrid group only.
       const response = await fetch(`https://127.0.0.1:${node.link!.port}/`, {
         dispatcher: insecure,
@@ -347,6 +377,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         data,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',
@@ -406,6 +438,57 @@ describe('Configuration-free nodes', function () {
     assert.equal(await hostDone, 0)
   })
 
+  it('keeps a worker and its link running when its web port is taken, and says so in its status', async () => {
+    const holder = createNetServer()
+    await new Promise<void>((resolve) =>
+      holder.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const taken = (holder.address() as AddressInfo).port
+    try {
+      const data = path.join(root, 'busy')
+      const io = testIO()
+      const done = nodeMain(
+        [
+          'worker',
+          '--data',
+          data,
+          '--port',
+          String(taken),
+          '--link-port',
+          '0',
+          '--listen',
+          '127.0.0.1',
+        ],
+        io,
+      )
+      const node = await io.node
+      const notice = workerWebNotice(taken, { code: 'EADDRINUSE' })
+      assert.match(notice, new RegExp(`port ${taken} is in use`))
+      assert.match(notice, /Restart the worker with --port/)
+      assert(io.lines.includes(notice))
+      assert.equal(node.web, undefined)
+      assert(!io.lines.some((line) => line.startsWith('Web: ')))
+      // The link still answers, and the worker still prints its pairing key.
+      assert(io.lines.some((line) => line.startsWith('Pairing key: ')))
+      const response = await fetch(`https://127.0.0.1:${node.link!.port}/`, {
+        dispatcher: insecure,
+      })
+      assert.equal(response.status, 426)
+      const status = testIO()
+      assert.equal(await nodeMain(['status', '--data', data], status), 0)
+      assert(status.lines.includes(`Notice: ${notice}`))
+      assert(!status.lines.some((line) => line.startsWith('Web: ')))
+      io.stop()
+      assert.equal(await done, 0)
+    } finally {
+      holder.close()
+    }
+    assert.match(
+      workerWebNotice(9320, new Error('listen EACCES')),
+      /did not start \(listen EACCES\)/,
+    )
+  })
+
   it('runs a master with a worker in one process and keeps a data directory to one role', async () => {
     assert.deepEqual(databaseFiles('master', true), [
       'master.sqlite',
@@ -427,22 +510,29 @@ describe('Configuration-free nodes', function () {
       ],
       io,
     )
-    const node = await io.node
-    assert(existsSync(path.join(data, 'worker.sqlite')))
-    assert.equal(node.link, undefined)
-    assert.equal(
-      io.lines[0],
-      'Mason 0.1.0 master with a worker'.replace(
-        '0.1.0',
-        node.status().version,
-      ),
-    )
-    assert.deepEqual(node.status().roles, ['master', 'worker'])
-    io.stop()
-    await done
+    // The node stops even when an assert fails, so the run never hangs.
+    try {
+      const node = await io.node
+      assert(existsSync(path.join(data, 'worker.sqlite')))
+      assert.equal(node.link, undefined)
+      // The master's own lines (its mesh CA among them) may come first.
+      assert(
+        io.lines.includes(
+          `Mason ${node.status().version} master with a worker`,
+        ),
+        io.lines.join('\n'),
+      )
+      assert.deepEqual(node.status().roles, ['master', 'worker'])
+    } finally {
+      io.stop()
+      await done
+    }
     const wrong = testIO()
     assert.equal(
-      await nodeMain(['worker', '--data', data, '--link-port', '0'], wrong),
+      await nodeMain(
+        ['worker', '--data', data, '--port', '0', '--link-port', '0'],
+        wrong,
+      ),
       1,
     )
     assert.match(
@@ -455,11 +545,97 @@ describe('Configuration-free nodes', function () {
     )
   })
 
+  it('keeps logs.sqlite beside each role’s database, owner-only, and says when its outbox is over its bound', async () => {
+    // The databases a role lists are unchanged: logs.sqlite is not one of them.
+    assert.deepEqual(databaseFiles('master'), ['master.sqlite'])
+    assert.deepEqual(databaseFiles('host'), ['host-cache.sqlite'])
+    const logTables = [
+      'device_commands',
+      'ssh_sessions',
+      'log_outbox',
+      'log_meta',
+    ]
+    const tablesIn = (file: string): string[] => {
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        return (
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .all() as Array<{ name: string }>
+        ).map((row) => row.name)
+      } finally {
+        db.close()
+      }
+    }
+    for (const [role, database, tables] of [
+      ['master', 'master.sqlite', logTables],
+      ['worker', 'worker.sqlite', ['log_outbox', 'log_meta']],
+      ['host', 'host-cache.sqlite', ['log_outbox', 'log_meta']],
+    ] as const) {
+      const data = path.join(root, `logs-${role}`)
+      const node = await startNode(
+        {
+          role,
+          data,
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+          logOutboxBound: 10,
+        },
+        () => undefined,
+      )
+      try {
+        const file = path.join(data, 'logs.sqlite')
+        assert.equal(statSync(file).mode & 0o777, 0o600, role)
+        assert.deepEqual(
+          tablesIn(file)
+            .filter((name) => !name.startsWith('sqlite_'))
+            .sort(),
+          [...tables].sort(),
+          role,
+        )
+        if (existsSync(path.join(data, database)))
+          assert.deepEqual(
+            tablesIn(path.join(data, database)).filter((name) =>
+              logTables.includes(name),
+            ),
+            [],
+            database,
+          )
+        const before = node.status().notices ?? []
+        assert(!before.some((notice) => notice.startsWith('log outbox')))
+        node.logOutbox.enqueue([
+          { stream: 'device_command', id: 'big', at: 1, data: 'x'.repeat(20) },
+        ])
+        // The master's own outbox has no bound.
+        assert.deepEqual(
+          node.status().notices ?? [],
+          role === 'master'
+            ? before
+            : [...before, 'log outbox over its bound with 0 MB of records'],
+          role,
+        )
+      } finally {
+        await node.close()
+      }
+    }
+  })
+
   it('refuses a second process on a data directory and frees it after a failed start', async () => {
     const io = testIO()
     const data = path.join(root, 'busy')
     const done = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       io,
     )
     const node = await io.node
@@ -479,6 +655,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         path.join(root, 'other'),
+        '--port',
+        '0',
         '--link-port',
         String(port),
         '--listen',
@@ -494,6 +672,8 @@ describe('Configuration-free nodes', function () {
           'worker',
           '--data',
           data,
+          '--port',
+          '0',
           '--link-port',
           String(port),
           '--listen',
@@ -508,7 +688,17 @@ describe('Configuration-free nodes', function () {
     await blocked
     const after = testIO()
     const ok = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       after,
     )
     await after.node
@@ -516,11 +706,84 @@ describe('Configuration-free nodes', function () {
     assert.equal(await ok, 0)
   })
 
+  it('prints a master’s backups on a Backup line once they are configured: the last push, then unchanged', async () => {
+    const data = path.join(root, 'bm')
+    const bare = path.join(root, 'backup.git')
+    execFileSync('git', ['init', '-q', '--bare', bare])
+    const io = testIO()
+    const done = nodeMain(
+      [
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
+      io,
+    )
+    const node = await io.node
+    const master = node.master!
+    const backupLines = async (): Promise<string[]> => {
+      const out = testIO()
+      assert.equal(await nodeMain(['status', '--data', data], out), 0)
+      return out.lines.filter((line) => line.startsWith('Backup'))
+    }
+    try {
+      // Not configured: no Backup line.
+      assert.deepEqual(await backupLines(), [])
+      assert.equal(node.status().backup, undefined)
+      await master.settings.set(localOperator, 'backup', {
+        repository: bare,
+        branch: 'backups',
+      })
+      // The save that made the deploy key backs up on Back up now.
+      assert.equal(master.backups.status().nextAt, undefined)
+      const pushed = (await master.backups.backup()).lastSuccess!
+      const at = new Date(pushed.at).toISOString()
+      const sha = pushed.commit.slice(0, 8)
+      assert.deepEqual(await backupLines(), [
+        `Backup: last pushed ${at} (${sha})`,
+      ])
+      // Nothing changed since: the next backup pushes nothing.
+      const quiet = await master.backups.backup()
+      assert.equal(quiet.lastSuccess?.commit, pushed.commit)
+      const unchanged = new Date(quiet.lastUnchanged!.at).toISOString()
+      assert.deepEqual(await backupLines(), [
+        `Backup: unchanged as of ${unchanged}, last pushed ${at} (${sha})`,
+      ])
+      const json = testIO()
+      assert.equal(
+        await nodeMain(['status', '--data', data, '--json'], json),
+        0,
+      )
+      assert.equal(
+        JSON.parse(json.lines[0]!).backup,
+        `unchanged as of ${unchanged}, last pushed ${at} (${sha})`,
+      )
+    } finally {
+      io.stop()
+      assert.equal(await done, 0)
+    }
+  })
+
   it('reports status from a running node, from a stopped one, and without secrets', async () => {
     const data = path.join(root, 'w')
     const io = testIO()
     const done = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       io,
     )
     const node = await io.node
@@ -572,9 +835,84 @@ describe('Configuration-free nodes', function () {
     const help = testIO()
     assert.equal(await nodeMain(['help'], help), 0)
     assert.match(help.lines[0]!, /^Usage:/)
+    for (const argv of [
+      ['--help'],
+      ['-h'],
+      ['setup', '--help'],
+      ['update', '--help'],
+      ['status', '-h'],
+      ['worker', '--data', root, '--help'],
+    ]) {
+      const asked = testIO()
+      assert.equal(await nodeMain(argv, asked), 0, argv.join(' '))
+      assert.match(asked.lines[0]!, /^Usage:/)
+      assert.deepEqual(asked.errors, [])
+    }
     const unknown = testIO()
     assert.equal(await nodeMain(['frobnicate'], unknown), 1)
     assert.match(unknown.errors[0]!, /^Usage:/)
+  })
+
+  it('lists only the lifecycle commands in its help', async () => {
+    const help = testIO()
+    assert.equal(await nodeMain(['help'], help), 0)
+    const text = help.lines.join('\n')
+    for (const command of [
+      'masond status',
+      'masond setup',
+      'masond update',
+      'masond host import',
+    ])
+      assert(text.includes(command), command)
+    for (const command of [
+      'keys create',
+      'nodes add',
+      'runs list',
+      'cluster check [',
+      'apple sign-in',
+      'releases list',
+      'backup  ',
+      'api <',
+    ])
+      assert(!text.includes(command), command)
+  })
+
+  it('names mason for every moved command and runs none of them', async () => {
+    const moved: Array<[string[], string]> = [
+      ...[
+        'keys',
+        'projects',
+        'runs',
+        'nodes',
+        'cluster',
+        'cloud',
+        'people',
+        'groups',
+        'settings',
+        'releases',
+        'apple',
+        'recover',
+        'api',
+        'backup',
+      ].map((command): [string[], string] => [[command], command]),
+      [['host', 'trust-root', '--file', 'x'], 'host trust-root'],
+    ]
+    for (const [argv, name] of moved) {
+      const io = testIO()
+      assert.equal(await nodeMain(argv, io), 1, name)
+      assert.deepEqual(io.errors, [
+        `\`${name}\` is a mason command now: run \`mason ${name} …\``,
+      ])
+      assert.deepEqual(io.lines, [])
+    }
+    // host import is still the node's own: its usage, not the moved message.
+    const hostImport = testIO()
+    assert.equal(await nodeMain(['host', 'import'], hostImport), 1)
+    assert.equal(hostImport.errors.length, 1)
+    assert(
+      hostImport.errors[0]!.startsWith('Usage: mason host import'),
+      hostImport.errors[0],
+    )
   })
 
   it('serves the web listener with --web-cert, or plain HTTP only on loopback', async () => {
@@ -703,16 +1041,67 @@ describe('Configuration-free nodes', function () {
     await v6Done
   })
 
+  it('names a web listener by its address, or by the host name for a wildcard bind', () => {
+    assert.equal(webAddress('https', '10.0.0.5', 9320), 'https://10.0.0.5:9320')
+    assert.equal(webAddress('http', '::1', 9320), 'http://[::1]:9320')
+    for (const listen of [undefined, '0.0.0.0', '::'])
+      assert.equal(
+        webAddress('https', listen, 9320),
+        `https://${hostname()}:9320`,
+      )
+  })
+
+  it('takes a worker’s --web-origin as an https origin and passes it on to its service', () => {
+    const parsed = parseRoleCommand('worker', [
+      '--listen',
+      '127.0.0.1',
+      '--web-plain',
+      '--web-origin',
+      'https://worker.example.test/',
+    ])
+    assert.equal(parsed.options.webOrigin, 'https://worker.example.test')
+    assert.deepEqual(parsed.serviceArgs, [
+      '--listen',
+      '127.0.0.1',
+      '--web-origin',
+      'https://worker.example.test/',
+      '--web-plain',
+    ])
+    assert.equal(
+      parseRoleCommand('worker', [
+        '--web-origin',
+        'https://w.example.test:8443',
+      ]).options.webOrigin,
+      'https://w.example.test:8443',
+    )
+    // Without an https origin a plain worker would send browsers to http,
+    // where its Secure session cookie is dropped.
+    assert.throws(
+      () =>
+        parseRoleCommand('worker', ['--listen', '127.0.0.1', '--web-plain']),
+      /--web-plain on a worker needs --web-origin/,
+    )
+    for (const value of [
+      'http://w.example.test',
+      'https://w.example.test/path',
+      'https://w.example.test/?q',
+      'https://user@w.example.test',
+      'w.example.test',
+    ])
+      assert.throws(
+        () => parseRoleCommand('worker', ['--web-origin', value]),
+        /--web-origin must be an https origin/,
+        value,
+      )
+    for (const role of ['master', 'host'] as const)
+      assert.throws(
+        () =>
+          parseRoleCommand(role, ['--web-origin', 'https://w.example.test']),
+        /--web-origin is for a worker/,
+      )
+  })
+
   it('lists reachable addresses without link-local IPv6 ones', () => {
-    // A local command reaches a node listening everywhere on loopback.
-    assert.equal(
-      localOrigin('https://buildbox:9400', 'buildbox'),
-      'https://127.0.0.1:9400',
-    )
-    assert.equal(
-      localOrigin('https://10.0.0.5:9400', 'buildbox'),
-      'https://10.0.0.5:9400',
-    )
     assert.deepEqual(reachableAddresses(9311, '10.0.0.5'), ['10.0.0.5:9311'])
     assert.deepEqual(reachableAddresses(9311, '::1'), ['[::1]:9311'])
     const all = reachableAddresses(9310)
@@ -720,7 +1109,27 @@ describe('Configuration-free nodes', function () {
     assert(
       all.every((entry) => entry.endsWith(':9310') && !/^\[fe80:/i.test(entry)),
     )
-    assert.deepEqual(defaultPorts, { master: 9300, host: 9200, link: 9310 })
+    assert.deepEqual(defaultPorts, {
+      master: 9300,
+      host: 9200,
+      link: 9310,
+      worker: 9320,
+      mesh: 9330,
+    })
+  })
+
+  it('chooses each role’s web port without binding it', () => {
+    assert.equal(webPortFor('worker'), 9320)
+    assert.equal(webPortFor('worker', 0), 0)
+    assert.equal(webPortFor('worker', 19233), 19233)
+    assert.equal(webPortFor('host'), 9200)
+    assert.equal(webPortFor('master'), 9300)
+    // A master with a co-worker is a master.
+    assert.equal(
+      parseRoleCommand('master', ['--worker']).options.role,
+      'master',
+    )
+    assert.equal(webPortFor('master', undefined), 9300)
   })
 
   it('installs a per-user LaunchAgent on macOS for the sudo user', () => {
@@ -1020,7 +1429,17 @@ describe('Configuration-free nodes', function () {
     // The fake service is started by hand so the command finds its socket.
     const service = testIO()
     const running = nodeMain(
-      ['worker', '--data', data, '--link-port', '0', '--listen', '127.0.0.1'],
+      [
+        'worker',
+        '--data',
+        data,
+        '--port',
+        '0',
+        '--link-port',
+        '0',
+        '--listen',
+        '127.0.0.1',
+      ],
       service,
     )
     await service.node
@@ -1119,6 +1538,8 @@ describe('Configuration-free nodes', function () {
         'worker',
         '--data',
         data,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',
@@ -1317,7 +1738,7 @@ describe('Configuration-free nodes', function () {
     assert.equal(retiredCommand(['serve']), undefined)
     const help = await runCli(['help'])
     assert.equal(help.code, 0)
-    assert.match(help.out, /mason worker/)
+    assert.match(help.out, /masond worker/)
     const status = await runCli([
       'status',
       '--data',
@@ -1325,5 +1746,111 @@ describe('Configuration-free nodes', function () {
     ])
     assert.equal(status.code, 1)
     assert.match(status.err, /No Mason data directory/)
+  })
+})
+
+describe('Device Farm credentials by role', function () {
+  this.timeout(120_000)
+  it('only the master pushes PUT /v1/cloud/devicefarm to its own engine after READY; host and worker engines get no /v1/cloud request; no file under --data and no engine environment holds the secret; the co-worker adds no push', async () => {
+    const dir = mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT!, 'df-roles-'),
+    )
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    const c = await cluster(dir, {
+      coWorker: true,
+      workers: [{ name: 'w1' }],
+      engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
+    })
+    try {
+      const host = await c.startHost('h1')
+      for (const node of [c.master, host, c.workers.get('w1')!])
+        await c.until(() => node.engine?.status().state === 'running')
+      const master = c.master.master!
+      await master.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'df',
+            name: 'Device Farm',
+            provider: 'aws',
+            key: secret,
+            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          },
+        ],
+      })
+      await master.changeDeviceFarm(localOperator, { account: 'df' })
+      const masterHome = path.join(dir, 'master-daemon')
+      await c.until(
+        () => fakeCloudPushes(masterHome).length === 1,
+        20_000,
+        'the master’s push',
+      )
+      assert.deepEqual(
+        {
+          method: fakeCloudPushes(masterHome)[0]!.method,
+          route: fakeCloudPushes(masterHome)[0]!.path,
+        },
+        { method: 'PUT', route: '/v1/cloud/devicefarm' },
+      )
+      assert.equal(
+        fakeCloudPushes(masterHome)[0]!.body!.secretAccessKey,
+        secret,
+      )
+      // A new master engine is pushed again at its READY.
+      const pid = c.master.engine!.status().pid!
+      process.kill(pid, 'SIGKILL')
+      await c.until(
+        () =>
+          fakeCloudPushes(masterHome).length === 2 &&
+          fakeCloudPushes(masterHome)[1]!.pid !== pid,
+        30_000,
+        'the push at the next READY',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      // One engine on the master, the co-worker's too: two pushes in all.
+      assert.equal(fakeCloudPushes(masterHome).length, 2)
+      for (const name of ['h1', 'w1']) {
+        const home = path.join(dir, `${name}-daemon`)
+        assert.deepEqual(fakeCloudPushes(home), [], name)
+        assert(
+          !fakeAdminRequests(home).some((entry) =>
+            entry.url.startsWith('/v1/cloud'),
+          ),
+          name,
+        )
+      }
+      const walk = (at: string): string[] =>
+        readdirSync(at).flatMap((name) => {
+          const file = path.join(at, name)
+          const stat = statSync(file)
+          return stat.isDirectory() ? walk(file) : stat.isFile() ? [file] : []
+        })
+      for (const name of ['master', 'h1', 'w1'])
+        for (const file of walk(path.join(dir, name)))
+          if (!/master\.sqlite/.test(path.basename(file)))
+            assert(
+              !readFileSync(file).includes(secret),
+              `${file} holds the secret`,
+            )
+      for (const name of ['master', 'h1', 'w1'])
+        for (const start of fakeEngineStarts(
+          path.join(dir, `${name}-daemon`),
+        )) {
+          assert(
+            !start.envText.includes(secret),
+            `${name}'s engine environment`,
+          )
+          assert(
+            !start.argv.join(' ').includes(secret),
+            `${name}'s engine argv`,
+          )
+          for (const variable of start.env)
+            assert(
+              (ENGINE_ENV as readonly string[]).includes(variable),
+              variable,
+            )
+        }
+    } finally {
+      await c.close()
+    }
   })
 })

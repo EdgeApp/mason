@@ -71,7 +71,10 @@ describe('A project’s Runs and builds', () => {
     )
     screen.getByText('3 latest')
     assert.equal(screen.queryByRole('button', { name: 'Show more' }), null)
-    assert.equal(document.title, 'Fixture · Runs and builds · Mason')
+    await until(
+      () => document.title === 'Fixture · Runs and builds · Mason',
+      'the title',
+    )
   })
 
   it('opens a branch: its runs without the branch column, and its crumb', async () => {
@@ -185,19 +188,22 @@ describe('A project’s Runs and builds', () => {
 
 describe('An app ID’s pages', () => {
   const APP_RUNS = `${RUNS}?app=${ALPHA}`
-  const appRuns = runsFixture({
-    app: {
-      id: 3,
-      bundleId: ALPHA,
-      name: 'Alpha',
-      platforms: ['ios', 'android'],
-    },
-    branches: [{ branch: 'develop', pinned: false, at: Date.now() }],
-    runs: [runRow(181, 'succeeded', { workflow: 'build-alpha' })],
-  })
+  // Built when each test runs, so its branch reads "now" however long ago
+  // mocha loaded this file.
+  const appRuns = (): ReturnType<typeof runsFixture> =>
+    runsFixture({
+      app: {
+        id: 3,
+        bundleId: ALPHA,
+        name: 'Alpha',
+        platforms: ['ios', 'android'],
+      },
+      branches: [{ branch: 'develop', pinned: false, at: Date.now() }],
+      runs: [runRow(181, 'succeeded', { workflow: 'build-alpha' })],
+    })
 
   it('heads Runs and builds with the app ID, its name and platforms, and lists only its runs', async () => {
-    openProject(`/projects/fixture/apps/${ALPHA}`, { [APP_RUNS]: appRuns })
+    openProject(`/projects/fixture/apps/${ALPHA}`, { [APP_RUNS]: appRuns() })
     await heading(ALPHA)
     await screen.findByText('Alpha')
     screen.getByText('iOS')
@@ -217,10 +223,11 @@ describe('An app ID’s pages', () => {
   })
 
   it('opens a branch of the app ID', async () => {
+    const runs = appRuns()
     const app = openProject(`/projects/fixture/apps/${ALPHA}`, {
-      [APP_RUNS]: appRuns,
+      [APP_RUNS]: runs,
       [`${RUNS}?branch=develop&app=${ALPHA}`]: {
-        ...appRuns,
+        ...runs,
         branch: 'develop',
       },
     })

@@ -1,0 +1,144 @@
+{
+  "argv": [
+    "nodes",
+    "list",
+    "--json"
+  ],
+  "control": {
+    "request": {
+      "command": "nodes.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "id": 1,
+        "fingerprint": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+        "role": "worker",
+        "host": "in-process",
+        "port": 0,
+        "name": "worker",
+        "type": "",
+        "labels": [
+          "setup"
+        ],
+        "slots": 1,
+        "workspaceRoots": [],
+        "version": "1.2.2",
+        "addedAt": 1795994651057,
+        "lastSeen": 1795994651058,
+        "connected": false,
+        "meshName": null,
+        "meshPort": null
+      },
+      {
+        "id": 2,
+        "fingerprint": "mldsa65:QQo3UMOyhTwN9knO6GsUKCwSi-KqSWQ5zL7T1dcA4zk",
+        "role": "host",
+        "host": "127.0.0.1",
+        "port": 19212,
+        "name": "host",
+        "type": "",
+        "labels": [],
+        "slots": 1,
+        "workspaceRoots": [],
+        "version": "1.2.2",
+        "addedAt": 1795994651363,
+        "lastSeen": 1796017218911,
+        "connected": true,
+        "meshName": "mason-host",
+        "meshPort": null
+      }
+    ]
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/nodes",
+      "status": 200,
+      "answer": [
+        {
+          "id": 1,
+          "fingerprint": "mldsa65:fjXylJ2cNohpB6Y_qSG_MgLTPSRLyOiXL0UhXTY4GD8",
+          "role": "worker",
+          "host": "in-process",
+          "port": 0,
+          "name": "worker",
+          "type": "",
+          "labels": [
+            "setup"
+          ],
+          "slots": 1,
+          "workspaceRoots": [],
+          "version": "1.2.2",
+          "addedAt": 1795994651057,
+          "lastSeen": 1795994651058,
+          "connected": false,
+          "meshName": null,
+          "meshPort": null,
+          "checklist": [
+            {
+              "id": "helper",
+              "title": "Install the helper: run sudo mason worker --install on this computer",
+              "blocks": [
+                "system"
+              ]
+            }
+          ],
+          "inventory": {
+            "version": "1.2.2",
+            "os": "macos",
+            "osVersion": "26.6.1",
+            "arch": "arm64",
+            "freeDisk": 326620430336,
+            "xcodes": [
+              {
+                "version": "27.1",
+                "build": "27A9275",
+                "path": "/Applications/Xcode-27.1.app",
+                "beta": false
+              },
+              {
+                "version": "26.6",
+                "build": "17F113",
+                "path": "/Applications/Xcode.app",
+                "beta": false
+              }
+            ],
+            "tools": {
+              "node": [],
+              "rust": [],
+              "java": [],
+              "python": [],
+              "go": [],
+              "ruby": [],
+              "android": [],
+              "cocoapods": []
+            },
+            "helper": "missing"
+          },
+          "status": "offline"
+        },
+        {
+          "id": 2,
+          "fingerprint": "mldsa65:QQo3UMOyhTwN9knO6GsUKCwSi-KqSWQ5zL7T1dcA4zk",
+          "role": "host",
+          "host": "127.0.0.1",
+          "port": 19212,
+          "name": "host",
+          "type": "",
+          "labels": [],
+          "slots": 1,
+          "workspaceRoots": [],
+          "version": "1.2.2",
+          "addedAt": 1795994651363,
+          "lastSeen": 1796017218911,
+          "connected": true,
+          "meshName": "mason-host",
+          "meshPort": null,
+          "checklist": [],
+          "status": "idle"
+        }
+      ]
+    }
+  ]
+}

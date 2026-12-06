@@ -81,7 +81,7 @@ const order = [
   'masonfile',
 ]
 
-const HOST_SCHEMA = 11
+const HOST_SCHEMA = 12
 
 /** The host's own tables beside the distribution tables a `Store` creates. */
 function migrateHost(db: DatabaseSync): void {
@@ -177,6 +177,17 @@ function migrateHost(db: DatabaseSync): void {
       commit_sha TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, text TEXT) STRICT;
     INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     INSERT INTO host_meta(key,value) VALUES('host_schema','11') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    COMMIT;`)
+  }
+  // Each key's permission list. A host before this never received a key
+  // with a list, so every key it holds has none; the snapshot the revision
+  // reset brings refills the keys with their lists.
+  if (current < 12) {
+    const keys = db.prepare('PRAGMA table_info(host_keys)').all()
+    db.exec(`BEGIN IMMEDIATE;
+    ${keys.some((column) => column.name === 'permissions') ? '' : 'ALTER TABLE host_keys ADD COLUMN permissions TEXT;'}
+    INSERT INTO host_meta(key,value) VALUES('revision','0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    INSERT INTO host_meta(key,value) VALUES('host_schema','12') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
     COMMIT;`)
   }
 }
@@ -344,6 +355,19 @@ export class HostCache {
   }
   host(): HostSetting | undefined {
     return this.setting<HostSetting>('host')
+  }
+  /**
+   * Hours the host serves from its cache without the master: the `cluster`
+   * setting's, else the grace a master one release behind sent in `host`,
+   * else 72.
+   */
+  offlineGraceHours(): number {
+    return (
+      this.setting<{ offlineGraceHours?: number }>('cluster')
+        ?.offlineGraceHours ??
+      this.setting<{ offlineGraceHours?: number }>('host')?.offlineGraceHours ??
+      72
+    )
   }
   /** The sign-in methods enabled on the master. */
   signInMethods(): ProviderConfig[] {

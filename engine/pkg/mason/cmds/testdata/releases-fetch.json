@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "releases",
+    "fetch",
+    "v1.2.3"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "releases.fetch",
+      "args": {
+        "tag": "v1.2.3"
+      }
+    },
+    "result": "1.2.3"
+  }
+}

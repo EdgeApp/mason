@@ -218,7 +218,8 @@ export function PoolSheet({
           />
         ) : budget != null ? (
           <p className="m-t-subhead m-secondary m-nodes__flush">
-            Monthly budget across all pools: ${budget.monthly}.
+            Monthly budget across pools, test machines, test storage and Device
+            Farm: ${budget.monthly}.
           </p>
         ) : null}
         <FormSection legend="Machine">
@@ -445,6 +446,35 @@ function PoolRow({
   )
 }
 
+/**
+ * Dollars to the cent, or to a hundredth of a cent below a cent, as
+ * `mason machine spend` prints them, so minutes of a small machine never
+ * read as no spend.
+ */
+function dollars(amount: number): string {
+  if (amount > 0 && amount < 0.00005) return 'under $0.0001'
+  return `$${amount > 0 && amount < 0.01 ? amount.toFixed(4) : amount.toFixed(2)}`
+}
+
+/**
+ * The budget sentence: this month's spend and each kind's share the master
+ * answers, and what creates hold while a reservation is live.
+ */
+function budgetLine(money: CloudBudget): string {
+  if (money.spent == null) return ` Monthly budget: $${money.monthly}.`
+  const shares = [
+    ['pools', money.pools],
+    ['test machines', money.testMachines],
+    ['test storage', money.testStorage],
+    ['Device Farm', money.deviceFarm?.dollars],
+  ]
+    .filter((share): share is [string, number] => share[1] != null)
+    .map(([name, amount]) => `${name} ${dollars(amount)}`)
+  if (money.pending != null && money.pending > 0)
+    shares.push(`pending ${dollars(money.pending)}`)
+  return ` This month: ${dollars(money.spent)} of $${money.monthly}${shares.length === 0 ? '' : `: ${shares.join(', ')}`}.`
+}
+
 /** The Cloud pools card: the budget, every pool, and Add a pool per account. */
 export function PoolsCard({
   read,
@@ -460,7 +490,11 @@ export function PoolsCard({
   onChanged: () => void
 }): JSX.Element {
   const [adding, setAdding] = useState<string | undefined>()
-  const all = accounts.data ?? []
+  // Pools run on DigitalOcean and NoMac only; an AWS account is Device Farm's.
+  const all = (accounts.data ?? []).filter(
+    (account) =>
+      account.provider === 'digitalocean' || account.provider === 'nomac',
+  )
   const money = budget.data
   return (
     <section className="m-card" aria-labelledby="nodes-pools-title">
@@ -495,7 +529,7 @@ export function PoolsCard({
         <p className="m-t-subhead m-secondary m-nodes__flush">
           Machines made on demand for a node type, reused like your own
           computers and retired when idle.
-          {money != null && ` Monthly budget: $${money.monthly}.`}
+          {money != null && budgetLine(money)}
         </p>
         {money?.notice != null && (
           <Banner
@@ -512,7 +546,7 @@ export function PoolsCard({
             retry={budget.reload}
           />
         )}
-        {canChange && accounts.data?.length === 0 && (
+        {canChange && accounts.data != null && all.length === 0 && (
           <p className="m-t-subhead m-secondary m-nodes__flush">
             Add a DigitalOcean or NoMac account on the{' '}
             <Link to="/cloud">Cloud</Link> page to make pools.

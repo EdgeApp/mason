@@ -1,14 +1,20 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import {
+  ACTION_MS,
+  SHUTDOWN_MS,
   ProviderError,
   type CloudProvider,
   type MachineSpec,
+  type ProviderAction,
+  type ProviderActionEntry,
   type ProviderMachine,
   type ProviderSnapshot,
   type Catalog,
   type FirewallRule,
   type SpacesGrant,
+  type ARecord,
+  type ReservedIp,
 } from '../master/cloud/digitalocean.js'
 import { PAIRING_FILE } from '../node/identity.js'
 import { startNode, type RunningNode } from '../node/serve.js'
@@ -19,6 +25,24 @@ interface FakeMachine extends ProviderMachine {
   spec: MachineSpec
   node?: RunningNode
   dir: string
+  /** The snapshots completed restores took it to, in order. */
+  restored: string[]
+  /** Its worker closing, after a power-off. */
+  closing?: Promise<void>
+  /** Until when `get` still reports it `active` after a power-off. */
+  activeUntil?: number
+}
+
+/** The fake's clock: tests pass one they advance. */
+export interface FakeCloudClock {
+  now(): number
+  wait(ms: number): Promise<void>
+}
+
+/** A droplet action the fake ran or runs. */
+export interface FakeAction extends ProviderActionEntry {
+  droplet: string
+  body: Record<string, unknown>
 }
 
 /**
@@ -49,7 +73,48 @@ export class FakeCloud implements CloudProvider {
   readonly broken = new Set<string>()
   private next = 1
 
-  constructor(private readonly root: string) {}
+  /** Every droplet action, by id. */
+  readonly actions = new Map<string, FakeAction>()
+  /** Action types whose next actions end `errored`. */
+  readonly errorActions = new Set<string>()
+  /** Action types whose next actions stay `in-progress` until `release()`. */
+  readonly holdActions = new Set<string>()
+  /** Makes `startSnapshot` and `startRestore` throw this kind before posting. */
+  failStart: ProviderError['kind'] | undefined
+  /** Snapshots that start: their size and minimum disk. */
+  snapshotSizeGb = 2.5
+  snapshotMinDiskGb = 25
+  /** The next action polls that fail as a 429 or a 5xx would: missed, as the real wait misses them. */
+  failPolls = 0
+  /** Polls missed so. */
+  missedPolls = 0
+  /** Makes the next `snapshots()` listings throw `unavailable`. */
+  failListings = 0
+  /** Makes the next `get` calls throw `unavailable`. */
+  failGets = 0
+  /** Makes the next `dropletActions` calls throw `actionsFailure`. */
+  failDropletActions = 0
+  actionsFailure: ProviderError['kind'] = 'unavailable'
+  /** Makes the next `powerOn` calls throw `rate` before posting. */
+  failPowerOns = 0
+  /** How long `get` still reports a droplet `active` after its power-off completed, as DigitalOcean does. */
+  offLagMs = 0
+  /** Calls to the action methods, in order: `<method> <droplet or action>`. */
+  readonly actionCalls: string[] = []
+  /** Waiters woken when an action changes. */
+  private readonly changed = new Set<() => void>()
+  private readonly clock: FakeCloudClock
+
+  constructor(
+    private readonly root: string,
+    clock?: FakeCloudClock,
+  ) {
+    this.clock = clock ?? {
+      now: Date.now,
+      wait: async (ms): Promise<void> =>
+        await new Promise((resolve) => setTimeout(resolve, ms)),
+    }
+  }
 
   /** The pairing material inside first-boot data. */
   static pairing(userData: string): {
@@ -78,6 +143,7 @@ export class FakeCloud implements CloudProvider {
       tags: spec.tags,
       spec,
       dir,
+      restored: [],
     }
     this.machines.set(id, machine)
     this.created.push(spec)
@@ -112,6 +178,7 @@ export class FakeCloud implements CloudProvider {
         : {
             role: 'worker',
             data,
+            port: 0,
             linkPort: 0,
             listen: '127.0.0.1',
             heartbeatMs: 0,
@@ -128,6 +195,13 @@ export class FakeCloud implements CloudProvider {
   }
 
   async get(id: string): Promise<ProviderMachine | undefined> {
+    if (this.failGets > 0) {
+      this.failGets--
+      throw new ProviderError(
+        `DigitalOcean GET /droplets/${id}: 503 unavailable`,
+        'unavailable',
+      )
+    }
     if (this.failMachines != null && this.machines.has(id))
       throw new ProviderError(
         `Fake machine ${id} failed`,
@@ -139,7 +213,11 @@ export class FakeCloud implements CloudProvider {
     return {
       id,
       name: machine.name,
-      status: machine.status,
+      status:
+        machine.status === 'off' &&
+        (machine.activeUntil ?? 0) > this.clock.now()
+          ? 'active'
+          : machine.status,
       tags: machine.tags,
       ...(machine.address == null ? {} : { address: machine.address }),
       ...(machine.port == null ? {} : { port: machine.port }),
@@ -152,12 +230,257 @@ export class FakeCloud implements CloudProvider {
       .map((machine) => ({ ...machine }))
   }
 
-  async powerOff(id: string): Promise<void> {
-    const machine = this.machines.get(id)
-    if (machine == null) return
-    machine.status = 'off'
-    await machine.node?.close()
-    machine.node = undefined
+  async powerOff(id: string, signal?: AbortSignal): Promise<void> {
+    if (!this.machines.has(id)) return
+    this.actionCalls.push(`powerOff ${id}`)
+    const action = this.post(id, 'power_off', {})
+    await this.waitAction(action.actionId, signal)
+    await this.machines.get(id)?.closing
+  }
+
+  async shutdown(id: string, signal?: AbortSignal): Promise<void> {
+    this.actionCalls.push(`shutdown ${id}`)
+    const action = this.post(id, 'shutdown', {})
+    await this.waitAction(action.actionId, signal, SHUTDOWN_MS)
+    await this.machines.get(id)?.closing
+  }
+
+  async powerOn(id: string, signal?: AbortSignal): Promise<void> {
+    this.actionCalls.push(`powerOn ${id}`)
+    if (this.failPowerOns > 0) {
+      this.failPowerOns--
+      throw new ProviderError(
+        `DigitalOcean POST /droplets/${id}/actions: 429 rate limited`,
+        'rate',
+      )
+    }
+    const action = this.post(id, 'power_on', {})
+    await this.waitAction(action.actionId, signal)
+  }
+
+  /** A droplet the fake did not make, as a test machine's: `active`, with no node. */
+  addDroplet(id: string, region = 'nyc3'): void {
+    this.machines.set(id, {
+      id,
+      name: id,
+      status: 'active',
+      tags: [],
+      spec: {
+        name: id,
+        region,
+        size: 's-1vcpu-1gb',
+        image: 'ubuntu-24-04-x64',
+        tags: [],
+        userData: '',
+      },
+      dir: '',
+      restored: [],
+    })
+  }
+
+  /** The snapshots completed restores took a droplet to. */
+  restoredOf(id: string): string[] {
+    return this.machines.get(id)?.restored ?? []
+  }
+
+  /**
+   * Posts an action on a droplet: `in-progress`, or done at once unless
+   * held or errored; refused as DigitalOcean does while another action on
+   * the droplet is `in-progress`.
+   */
+  private post(
+    droplet: string,
+    type: string,
+    body: Record<string, unknown>,
+  ): FakeAction {
+    if (!this.machines.has(droplet))
+      throw new ProviderError(
+        `DigitalOcean POST /droplets/${droplet}/actions: 404 not found`,
+        'missing',
+      )
+    // DigitalOcean refuses an action on a droplet with one still running.
+    for (const other of this.actions.values())
+      if (other.droplet === droplet && other.status === 'in-progress')
+        throw new ProviderError(
+          `DigitalOcean POST /droplets/${droplet}/actions: 422 Droplet already has a pending event.`,
+          'other',
+          'pending_event',
+        )
+    const action: FakeAction = {
+      actionId: String(this.next++),
+      droplet,
+      type,
+      status: 'in-progress',
+      startedAt: this.clock.now(),
+      body,
+    }
+    this.actions.set(action.actionId, action)
+    if (this.errorActions.has(type)) action.status = 'errored'
+    else if (!this.holdActions.has(type)) this.complete(action)
+    return action
+  }
+
+  /** An action finishes: its effect on the droplet, then its status. */
+  private complete(action: FakeAction): void {
+    const machine = this.machines.get(action.droplet)
+    if (action.type === 'snapshot' && machine != null) {
+      const snapshot = {
+        id: `snap-${this.next++}`,
+        name: String(action.body.name),
+        sizeGb: this.snapshotSizeGb,
+        createdAt: this.clock.now(),
+        regions: [machine.spec.region],
+        minDiskGb: this.snapshotMinDiskGb,
+        from: action.droplet,
+      }
+      this.snapshotList.set(snapshot.id, snapshot)
+    }
+    if (action.type === 'restore' && machine != null)
+      machine.restored.push(String(action.body.image))
+    if (
+      (action.type === 'power_off' || action.type === 'shutdown') &&
+      machine != null
+    ) {
+      machine.status = 'off'
+      machine.activeUntil = this.clock.now() + this.offLagMs
+      machine.closing = machine.node?.close()
+      machine.node = undefined
+    }
+    if (action.type === 'power_on' && machine != null) machine.status = 'active'
+    action.status = 'completed'
+  }
+
+  /** Ends a held action: `completed` (with its effect) or `errored`. */
+  release(
+    actionId: string,
+    status: 'completed' | 'errored' = 'completed',
+  ): void {
+    const action = this.actions.get(actionId)
+    if (action == null || action.status !== 'in-progress') return
+    if (status === 'completed') this.complete(action)
+    else action.status = 'errored'
+    for (const wake of [...this.changed]) wake()
+  }
+
+  /** Back-dates (or moves) an action's start. */
+  setActionStart(actionId: string, at: number): void {
+    const action = this.actions.get(actionId)
+    if (action != null) action.startedAt = at
+  }
+
+  /**
+   * An action the master never heard of, as when it died between the post
+   * and saving the id: listed on the droplet, `in-progress` unless given.
+   */
+  addAction(
+    droplet: string,
+    type: string,
+    startedAt: number,
+    status: 'in-progress' | 'completed' | 'errored' = 'in-progress',
+    body: Record<string, unknown> = {},
+  ): string {
+    const action: FakeAction = {
+      actionId: String(this.next++),
+      droplet,
+      type,
+      status: 'in-progress',
+      startedAt,
+      body,
+    }
+    this.actions.set(action.actionId, action)
+    if (status !== 'in-progress') this.release(action.actionId, status)
+    return action.actionId
+  }
+
+  async startSnapshot(id: string, name: string): Promise<ProviderAction> {
+    this.actionCalls.push(`startSnapshot ${id}`)
+    if (this.failStart != null)
+      throw new ProviderError(`Fake ${this.failStart}`, this.failStart)
+    const action = this.post(id, 'snapshot', { type: 'snapshot', name })
+    return { actionId: action.actionId, startedAt: action.startedAt }
+  }
+
+  async startRestore(id: string, snapshotId: string): Promise<ProviderAction> {
+    this.actionCalls.push(`startRestore ${id}`)
+    if (this.failStart != null)
+      throw new ProviderError(`Fake ${this.failStart}`, this.failStart)
+    const action = this.post(id, 'restore', {
+      type: 'restore',
+      image: snapshotId,
+    })
+    return { actionId: action.actionId, startedAt: action.startedAt }
+  }
+
+  /**
+   * The real rule on the fake's clock: returns at `completed`, throws at
+   * `errored` and `limitMs` (an hour) past the action's start, throws the signal's
+   * reason when it aborts, misses a failing poll (`failPolls`), and
+   * otherwise waits 5 s (or until a release).
+   */
+  async waitAction(
+    actionId: string,
+    signal?: AbortSignal,
+    limitMs = ACTION_MS,
+  ): Promise<void> {
+    this.actionCalls.push(`waitAction ${actionId}`)
+    for (;;) {
+      signal?.throwIfAborted()
+      const action = this.actions.get(actionId)
+      if (action == null)
+        throw new ProviderError(`No action ${actionId}`, 'missing')
+      if (this.failPolls > 0) {
+        this.failPolls--
+        this.missedPolls++
+      } else if (action.status === 'completed') return
+      else if (action.status === 'errored')
+        throw new ProviderError(
+          `DigitalOcean action ${actionId} failed`,
+          'other',
+        )
+      if (this.clock.now() - action.startedAt >= limitMs)
+        throw new ProviderError(
+          `DigitalOcean action ${actionId} did not finish`,
+          'unavailable',
+        )
+      await new Promise<void>((resolve, reject) => {
+        const done = (): void => {
+          this.changed.delete(done)
+          signal?.removeEventListener('abort', aborted)
+          resolve()
+        }
+        const aborted = (): void => {
+          this.changed.delete(done)
+          reject(signal!.reason as Error)
+        }
+        this.changed.add(done)
+        signal?.addEventListener('abort', aborted, { once: true })
+        this.clock.wait(5000).then(done, done)
+      })
+    }
+  }
+
+  async dropletActions(id: string): Promise<ProviderActionEntry[]> {
+    this.actionCalls.push(`dropletActions ${id}`)
+    if (this.failDropletActions > 0) {
+      this.failDropletActions--
+      throw new ProviderError(
+        `DigitalOcean GET /droplets/${id}/actions: failed (${this.actionsFailure})`,
+        this.actionsFailure,
+      )
+    }
+    if (!this.machines.has(id))
+      throw new ProviderError(
+        `DigitalOcean GET /droplets/${id}/actions: 404 not found`,
+        'missing',
+      )
+    return [...this.actions.values()]
+      .filter((action) => action.droplet === id)
+      .map(({ actionId, type, status, startedAt }) => ({
+        actionId,
+        type,
+        status,
+        startedAt,
+      }))
   }
 
   async snapshot(id: string, name: string): Promise<ProviderSnapshot> {
@@ -167,7 +490,9 @@ export class FakeCloud implements CloudProvider {
       id: `snap-${this.next++}`,
       name,
       sizeGb: 25,
-      createdAt: Date.now(),
+      createdAt: this.clock.now(),
+      regions: [this.machines.get(id)?.spec.region ?? 'nyc3'],
+      minDiskGb: 25,
       from: id,
     }
     this.snapshotList.set(snapshot.id, snapshot)
@@ -180,14 +505,31 @@ export class FakeCloud implements CloudProvider {
     this.machines.delete(id)
     this.deleted.push(id)
   }
+  /** Snapshot deletes, by id, in order. */
+  readonly deletedSnapshots: string[] = []
+  /** Makes the next `deleteSnapshot` calls throw this kind. */
+  failDeleteSnapshot: ProviderError['kind'] | undefined
 
   async snapshots(): Promise<ProviderSnapshot[]> {
+    if (this.failListings > 0) {
+      this.failListings--
+      throw new ProviderError(
+        'DigitalOcean GET /snapshots: 503 unavailable',
+        'unavailable',
+      )
+    }
     return [...this.snapshotList.values()]
   }
   async hasSnapshot(id: string): Promise<boolean> {
     return this.snapshotList.has(id)
   }
   async deleteSnapshot(id: string): Promise<void> {
+    if (this.failDeleteSnapshot != null)
+      throw new ProviderError(
+        `Fake ${this.failDeleteSnapshot}`,
+        this.failDeleteSnapshot,
+      )
+    this.deletedSnapshots.push(id)
     this.snapshotList.delete(id)
   }
   /** Asked for by the pool form. */
@@ -227,7 +569,12 @@ export class FakeCloud implements CloudProvider {
     tag: string,
   ): Promise<void> {
     for (const rule of rules)
-      this.firewalls.push({ name, port: rule.port, sources: rule.sources, tag })
+      this.firewalls.push({
+        name,
+        port: rule.port,
+        sources: rule.sources,
+        tag,
+      })
   }
   readonly deletedFirewalls: string[] = []
   async deleteFirewall(name: string): Promise<void> {
@@ -284,6 +631,7 @@ export class FakeCloud implements CloudProvider {
     name: string,
     data: string,
   ): Promise<{ id: string; data: string }> {
+    this.refuseDns()
     this.dnsCalls.push(`create ${name} ${data}`)
     return { id: this.addRecord(domain, name, data), data }
   }
@@ -292,6 +640,7 @@ export class FakeCloud implements CloudProvider {
     id: string,
     data: string,
   ): Promise<void> {
+    this.refuseDns()
     this.dnsCalls.push(`update ${id} ${data}`)
     this.setRecord(domain, id, data)
   }
@@ -302,6 +651,11 @@ export class FakeCloud implements CloudProvider {
 
   /** The account's Spaces, when a test gives it some. */
   spaces: FakeSpaces | undefined
+  /**
+   * The account's Spaces in other regions, each built with `spaces.keys`,
+   * since a Spaces key is account-wide.
+   */
+  otherSpaces: FakeSpaces[] = []
   /** Spaces key calls, in order. */
   readonly spacesCalls: string[] = []
   async spacesKeys(): Promise<Array<{ id: string; name: string }>> {
@@ -315,11 +669,13 @@ export class FakeCloud implements CloudProvider {
   ): Promise<{ id: string; secret: string }> {
     if (this.spaces == null) throw new ProviderError('No Spaces', 'missing')
     this.spacesCalls.push(`create ${name}`)
-    // DigitalOcean grants a key only on a bucket that exists.
+    // DigitalOcean grants a key only on a bucket that exists, in any region.
+    const regions = [this.spaces, ...this.otherSpaces]
     if (
       grants.some(
         (grant) =>
-          grant.bucket !== '' && !this.spaces!.buckets.has(grant.bucket),
+          grant.bucket !== '' &&
+          !regions.some((region) => region.buckets.has(grant.bucket)),
       )
     )
       throw new ProviderError(
@@ -338,12 +694,140 @@ export class FakeCloud implements CloudProvider {
     return { id, secret }
   }
   async deleteSpacesKey(id: string): Promise<void> {
-    this.spacesCalls.push(`delete ${this.spaces?.keys.get(id)?.name ?? id}`)
+    const name = this.spaces?.keys.get(id)?.name ?? id
+    this.spacesCalls.push(`delete ${name}`)
+    this.spaces?.calls.push(`DeleteKey ${name}`)
     this.spaces?.keys.delete(id)
   }
 
   /** Stops every machine still running. */
   async close(): Promise<void> {
     for (const machine of this.machines.values()) await machine.node?.close()
+  }
+  /** The account's reserved IPs, by address. */
+  readonly reservedIpList = new Map<string, ReservedIp>()
+  /** Mason's reserved-IP calls, in order: `assign <ip> <droplet>`, `unassign <ip>`, `read <ip>`. */
+  readonly ipCalls: string[] = []
+  /** Adds a reserved IP to the account, on no droplet. */
+  addReservedIp(ip: string, region: string): void {
+    this.reservedIpList.set(ip, { ip, region, locked: false })
+  }
+  /** Assigns an IP as someone outside Mason would. */
+  assignOutside(ip: string, droplet: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) entry.dropletId = droplet
+  }
+  /** Unassigns an IP as someone outside Mason would. */
+  unassignOutside(ip: string): void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  /** Deletes a reserved IP as someone outside Mason would. */
+  removeReservedIp(ip: string): void {
+    this.reservedIpList.delete(ip)
+  }
+  /** Calls held open, by kind, until their release is called. */
+  private readonly ipHolds = new Map<string, Promise<void>>()
+  /**
+   * Holds the next `reservedIps`, `assign` or `unassign` call open (after it
+   * is recorded, before it acts; a listing is taken before it is held) until
+   * the function returned is called.
+   */
+  holdIp(call: 'reservedIps' | 'assign' | 'unassign'): () => void {
+    let release!: () => void
+    this.ipHolds.set(call, new Promise<void>((resolve) => (release = resolve)))
+    return () => release()
+  }
+  private async ipHeld(call: string): Promise<void> {
+    const hold = this.ipHolds.get(call)
+    if (hold == null) return
+    this.ipHolds.delete(call)
+    await hold
+  }
+  /** The listing as it is when called: a held one answers that, stale, once released. */
+  async reservedIps(): Promise<ReservedIp[]> {
+    const list = [...this.reservedIpList.values()].map((entry) => ({
+      ...entry,
+    }))
+    await this.ipHeld('reservedIps')
+    return list
+  }
+  async reservedIp(ip: string): Promise<ReservedIp | undefined> {
+    this.ipCalls.push(`read ${ip}`)
+    const entry = this.reservedIpList.get(ip)
+    return entry == null ? undefined : { ...entry }
+  }
+  async assignReservedIp(ip: string, dropletId: string): Promise<void> {
+    this.ipCalls.push(`assign ${ip} ${dropletId}`)
+    await this.ipHeld('assign')
+    const entry = this.reservedIpList.get(ip)
+    if (entry == null)
+      throw new ProviderError(`Fake has no reserved IP ${ip}`, 'missing')
+    entry.dropletId = dropletId
+  }
+  /**
+   * Like DigitalOcean's: waits out an outside action holding the IP, then
+   * posts nothing (records no `unassign`) for an IP gone, on no droplet, or
+   * on another droplet than `fromDroplet` (when given).
+   */
+  async unassignReservedIp(ip: string, fromDroplet?: string): Promise<void> {
+    const lock = this.ipLocks.get(ip)
+    if (lock != null) await lock
+    const current = this.reservedIpList.get(ip)
+    if (
+      current == null ||
+      current.dropletId == null ||
+      (fromDroplet != null && current.dropletId !== fromDroplet)
+    )
+      return
+    this.ipCalls.push(`unassign ${ip}`)
+    await this.ipHeld('unassign')
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) delete entry.dropletId
+  }
+  /** IPs an outside action holds, each with the promise its end resolves. */
+  private readonly ipLocks = new Map<string, Promise<void>>()
+  /**
+   * Starts an action on an IP as someone outside Mason would: the IP reads
+   * locked, on the droplet it is on, until the function returned is
+   * called, which ends the action with the IP on `droplet` (on none when
+   * undefined).
+   */
+  lockIp(ip: string): (droplet?: string) => void {
+    const entry = this.reservedIpList.get(ip)
+    if (entry != null) entry.locked = true
+    let release!: () => void
+    this.ipLocks.set(ip, new Promise<void>((resolve) => (release = resolve)))
+    return (droplet) => {
+      const current = this.reservedIpList.get(ip)
+      if (current != null) {
+        current.locked = false
+        if (droplet == null) delete current.dropletId
+        else current.dropletId = droplet
+      }
+      this.ipLocks.delete(ip)
+      release()
+    }
+  }
+  /**
+   * Makes `createDnsRecord` and `updateDnsRecord` throw a `ProviderError` of
+   * this kind before they write: `auth` (a token that may not write the
+   * domain), `missing` (the zone gone).
+   */
+  failDns: ProviderError['kind'] | undefined
+  private refuseDns(): void {
+    if (this.failDns != null)
+      throw new ProviderError(
+        `DigitalOcean refused the DNS write (${this.failDns})`,
+        this.failDns,
+      )
+  }
+  async aRecords(domain: string): Promise<ARecord[]> {
+    return (this.dns.get(domain) ?? []).map((record) => ({
+      id: record.id,
+      name: record.name === '@' ? domain : `${record.name}.${domain}`,
+      label: record.name,
+      data: record.data,
+    }))
   }
 }

@@ -226,6 +226,12 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
     subject: 'catalog',
   },
   { path: '/devices', permission: 'devices.register', subject: 'devices' },
+  // `mason login`'s approval, for every signed-in viewer on either node.
+  { path: '/cli/login' },
+  // The audit log: the Logs page on the master, Test commands on both.
+  { path: '/logs', permission: 'audit.read', masterOnly: true },
+  { path: '/test-devices/commands', permission: 'audit.read' },
+  { path: '/test-devices', permission: 'testDevices.read' },
 ]
 
 /** What a page answers: the shell with a status, or a redirect. */

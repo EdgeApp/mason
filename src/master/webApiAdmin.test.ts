@@ -32,6 +32,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
+import { monthStart } from './machines/spend.js'
 import { localOperator } from './roles.js'
 
 const root = (): string =>
@@ -106,13 +107,54 @@ describe('Master web API: administration, Install apps and Devices', function ()
 
   it('GET /api/v2/cloud/budget and …/accounts/:id/domains; the accounts list says which an administrator keyed', async () => {
     await matrix('/api/v2/cloud/budget', ['manager', 'admin'])
-    assert.deepEqual(
-      shape(
-        asCloudBudget,
-        (await get('/api/v2/cloud/budget', as('manager'))).json,
-      ),
-      { monthly: 200 },
+    const none = { dollars: 0, minutes: 0, sessions: 0, running: 0 }
+    const budget = shape(
+      asCloudBudget,
+      (await get('/api/v2/cloud/budget', as('manager'))).json,
     )
+    assert.deepEqual(
+      { ...budget, spent: undefined },
+      {
+        monthly: 200,
+        spent: undefined,
+        pools: 0,
+        testMachines: 0,
+        testStorage: 0,
+        addressPairs: 0,
+        deviceFarm: { ...none, byAccount: {} },
+      },
+    )
+    assert.equal(typeof budget.spent, 'number')
+    // A Device Farm session this month: its dollars and minutes, by account.
+    const db = master.master!.database.db
+    db.prepare(
+      "INSERT INTO device_farm_sessions(ref,account,device,model,platform,started_at,released_at,metered_minutes,total_minutes,price_per_minute) VALUES('arn:admin-budget','df','df-1','Google Pixel 8','ANDROID',?,?,2,3,0.25)",
+    ).run(Date.now() - 300_000, Date.now() - 60_000)
+    try {
+      const farm = shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('admin'))).json,
+      ).deviceFarm!
+      assert.deepEqual(farm, {
+        dollars: 0.5,
+        minutes: 2,
+        sessions: 1,
+        running: 0,
+        byAccount: {
+          df: {
+            dollars: 0.5,
+            minutes: 2,
+            sessions: 1,
+            running: 0,
+            monthlyBudget: null,
+          },
+        },
+      })
+    } finally {
+      db.prepare(
+        "DELETE FROM device_farm_sessions WHERE ref='arn:admin-budget'",
+      ).run()
+    }
     await master.master!.settings.set(localOperator, 'cloudAccounts', {
       accounts: [
         {
@@ -144,6 +186,89 @@ describe('Master web API: administration, Install apps and Devices', function ()
       ]),
       [['mac', true]],
     )
+  })
+
+  it('GET /api/v2/cloud/budget counts snapshot storage in its testMachines share, and the budget notice shows with only a snapshot', async () => {
+    const runtime = master.master!
+    const db = runtime.database.db
+    const now = runtime.database.now()
+    // 1 TB stored since a minute ago (or the month's start), on no account.
+    const completed = Math.max(now - 60_000, monthStart(now))
+    db.prepare(
+      `INSERT INTO test_snapshots(id,name,machine,creator,provider,provider_id,provider_name,os,version,arch,size,region,size_gb,mode,state,created_at,completed_at,expires_at)
+       VALUES('ts-budgetaaaa','budget','tm-budgetaaaa','key:k1','digitalocean','1','mason-tm-x-ts-budgetaaaa','ubuntu','24.04','x64','s','nyc3',1000,'live','available',?,?,?)`,
+    ).run(completed, completed, now + 3_600_000)
+    try {
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS n FROM test_machines').get()!.n,
+        0,
+      )
+      const budget = shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('manager'))).json,
+      )
+      assert(budget.testMachines! > 0, JSON.stringify(budget))
+      assert.equal(budget.testMachines, budget.spent)
+      // No pool and no test machine: the snapshot alone shows the notice.
+      await runtime.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 0.0001,
+        pools: [],
+      })
+      await runtime.pools.tick()
+      assert.equal(
+        runtime.pools.notice(),
+        'The monthly cloud budget of $0.0001 is spent',
+      )
+    } finally {
+      db.prepare("DELETE FROM test_snapshots WHERE id='ts-budgetaaaa'").run()
+      await runtime.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+      await runtime.pools.tick()
+    }
+  })
+
+  it('U3.10 GET /api/v2/cloud/budget: every kind’s share, and pending only while a reservation is live', async () => {
+    const runtime = master.master!
+    const read = async (): Promise<ReturnType<typeof asCloudBudget>> =>
+      shape(
+        asCloudBudget,
+        (await get('/api/v2/cloud/budget', as('manager'))).json,
+      )
+    const before = await read()
+    assert.equal(before.pending, undefined)
+    assert.equal(typeof before.pools, 'number')
+    assert.equal(typeof before.testStorage, 'number')
+    assert.notEqual(before.deviceFarm, undefined)
+    let on = true
+    for (const [kind, dollars] of [
+      ['pools', 10],
+      ['testMachines', 5],
+      ['testStorage', 1],
+    ] as const)
+      runtime.cloudSpend.register({
+        kind,
+        spends: (): boolean => on,
+        rows: async () =>
+          await Promise.resolve(on ? [{ kind, owner: kind, dollars }] : []),
+      })
+    const held = runtime.cloudSpend.reserve('testMachines', 3)
+    try {
+      const during = await read()
+      const near = (a: number | undefined, b: number): void =>
+        assert(Math.abs((a ?? NaN) - b) < 1e-4, `${a} is not ${b}`)
+      near(during.pools, before.pools! + 10)
+      near(during.testMachines, before.testMachines! + 5)
+      near(during.testStorage, before.testStorage! + 1)
+      near(during.pending, 3)
+      near(during.spent, before.spent! + 19)
+      held.release()
+      assert.equal((await read()).pending, undefined)
+    } finally {
+      held.release()
+      on = false
+    }
   })
 
   it('GET /api/v2/apple/signing: the Apple ID, its teams, failures and teams being set up', async () => {

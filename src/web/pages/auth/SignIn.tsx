@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react'
 import { useLocation } from 'react-router'
 import type { NodeInfo } from '../../../shared/api/index.js'
-import { safeReturn } from '../../../shared/routes.js'
+import { masterReturn, safeReturn } from '../../../shared/routes.js'
 import { useApi } from '../../api/context.js'
 import { useProfile } from '../../profile/NodeProfile.js'
 import { Button, buttonClass } from '../../ui/Button.js'
@@ -43,9 +43,12 @@ export function SignInPage({ node }: { node: NodeInfo }): JSX.Element {
   const hasher = useHasher()
   const profile = useProfile()
   const query = new URLSearchParams(useLocation().search)
-  // The host returns to the page that sent the browser here; the master opens at its home.
+  // The host returns to the page that sent the browser here; the master
+  // opens at its home, except for the CLI sign-in page.
   const destination =
-    profile.role === 'host' ? safeReturn(query.get('return')) : '/'
+    profile.role === 'host'
+      ? safeReturn(query.get('return'))
+      : masterReturn(query.get('return'))
   const [identifier, setIdentifier] = useState('')
   const [password, setPassword] = useState('')
   const [missing, setMissing] = useState<{

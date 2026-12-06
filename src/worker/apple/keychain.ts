@@ -52,6 +52,14 @@ const sharedKeychains = new Map<
   string,
   { done?: boolean; running?: Promise<void>; failedAt?: number }
 >()
+/**
+ * Forgets which account keychains hold Apple's authorities, as a new worker
+ * process would: for tests, which share one process.
+ */
+export function forgetSharedKeychains(): void {
+  sharedKeychains.clear()
+}
+
 /** macOS's own LibreSSL, whose PKCS#12 files `security import` reads. */
 const OPENSSL = '/usr/bin/openssl'
 

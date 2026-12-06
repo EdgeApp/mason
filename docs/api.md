@@ -48,7 +48,7 @@ the builds routes and the pages' reads itself (see [Builds](#14-builds) and
   | other `/api/v2/projects…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/build-numbers/…`                                                                                                                                                          | 1 MB  |
   | `/api/v2/runs…`, `/api/v2/queue…`                                                                                                                                                  | 16 KB |
-  | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/cloud…`                                      | 64 KB |
+  | `/api/v2/session…`, `/api/v2/people…`, `/api/v2/groups…`, `/api/v2/settings/backup…`, `/api/v2/backups`, `/api/v2/storage…`, `/api/v2/test-storage…`, `/api/v2/cloud…`             | 64 KB |
   | every other `/api/v2/…` route                                                                                                                                                      | 1 MB  |
 
   A host forwards at most 512 KB.
@@ -63,9 +63,10 @@ The examples use `$MASON` for the master's URL (such as
 
 ## 1. Authentication
 
-Every `/api/v2/` route except the node's description (`GET /api/v2/node`)
-and sign-in (`POST /api/v2/session/parameters`, `POST /api/v2/session` and
-`GET /api/v2/session`) needs a caller. The master takes, in this order:
+Every `/api/v2/` route except the node's description (`GET /api/v2/node`),
+sign-in (`POST /api/v2/session/parameters`, `POST /api/v2/session` and
+`GET /api/v2/session`) and the start and poll of a
+[CLI sign-in](#cli-sign-in) needs a caller. The master takes, in this order:
 
 1. an `Authorization: Bearer <key>` header: an API key;
 2. a request the host forwarded for one of its signed-in people, on the
@@ -199,12 +200,23 @@ the host's cache, while the master is away.
   master accepts it only while that account is enabled and its permission
   version is unchanged. It is audited as `host:<account id>`.
 
-  | Kind                        | Requests                                                                                                                     | CSRF proof                                                                       |
-  | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-  | Run reads (`isRunRead`)     | `GET /api/v2/runs/:id/logs`                                                                                                  | none                                                                             |
-  | Run actions (`isRunAction`) | `POST /api/jobs`, `POST /api/jobs/:id/cancel`, `POST /api/v2/runs`, `POST /api/v2/runs/:id/cancel`, `…/restart`, `…/approve` | the host session's token in `X-Mason-CSRF` or `csrf`, from the host's own origin |
+  | Kind                                     | Requests                                                                                                                     | CSRF proof                                                                       |
+  | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+  | Run reads (`isRunRead`)                  | `GET /api/v2/runs/:id/logs`                                                                                                  | none                                                                             |
+  | Run actions (`isRunAction`)              | `POST /api/jobs`, `POST /api/jobs/:id/cancel`, `POST /api/v2/runs`, `POST /api/v2/runs/:id/cancel`, `…/restart`, `…/approve` | the host session's token in `X-Mason-CSRF` or `csrf`, from the host's own origin |
+  | Own record (`isAccountChange`)           | `PUT /api/v2/people/:id`, the person's own                                                                                   | as for run actions                                                               |
+  | CLI sign-in reads (`isCliLoginRead`)     | `GET /api/v2/cli/login/:userCode`                                                                                            | none                                                                             |
+  | CLI sign-in actions (`isCliLoginAction`) | `POST /api/v2/cli/login/:userCode/approve`, `…/deny`                                                                         | as for run actions                                                               |
 
   Any other request from a host session answers 403.
+
+- A forwarded request with neither a key nor a host session is refused,
+  except the two [CLI sign-in](#cli-sign-in) requests made before the CLI
+  has a key: `POST /api/v2/cli/login` and `POST /api/v2/cli/login/token`.
+- The host forwards the client's address (the master's audit and the CLI
+  sign-in's per-address limit use it, never the host's own) and the CLI's
+  `X-Mason-Cli-Version`, which the master's [gate](#cli-versions) judges
+  too.
 
 - The host's `/live` is not a forwarded request: the host relays it over its
   link (see [Live updates](#live-updates)).
@@ -212,39 +224,138 @@ the host's cache, while the master is away.
   and sign-in and setup refuse forwarded requests (403 `Sign in on the
 master itself`).
 
+### CLI sign-in
+
+`mason login <origin>` signs the CLI in with a device code, against the
+master or a host, and stores the key it gets. The CLI starts the sign-in and
+polls with no caller; a person signed in on that node opens the page the CLI
+prints, `/cli/login?code=<userCode>`, compares the code and approves it.
+Approving makes a personal key: its creator is the approver, its role the
+approver's current role, with no scopes and no expiry, named
+`mason CLI: <client>`. It then acts as any key its creator made: no higher
+than the creator's role now, and nothing once they are disabled. Sign-ins
+are kept in memory for ten minutes, and one approved or denied at least 30
+seconds more, for the CLI's next poll; a master restart ends them.
+
+| Method and path                            | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Who                                   |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `POST /api/v2/cli/login`                   | Starts a sign-in: `{ client }`, the CLI's `<user>@<hostname>`, 1 to 109 characters (else 400). At most 10 a minute per client address (an IPv6 address's /64), else 429. At most 1000 sign-ins are kept: past that, a start drops the oldest denied one, else the oldest pending one; an approved one, whose key is made but not yet handed over, only when all 1000 are approved. Through a host, 409 while neither the host's nor the master's origin is set: there is no page to name. | none                                  |
+| `POST /api/v2/cli/login/token`             | Polls: `{ deviceCode }`. 200 `{ token, key: { id, name, role }, account }` once, after the approval (`account` is the approver's username, else name); else 400 with an `error` below.                                                                                                                                                                                                                                                                                                    | none                                  |
+| `GET /api/v2/cli/login/:userCode`          | `{ client, address, createdAt, expiresAt, canApprove }`. 404 once the sign-in is no longer waiting (approved, denied or expired), or for an unknown code.                                                                                                                                                                                                                                                                                                                                 | a signed-in person, not a key         |
+| `POST /api/v2/cli/login/:userCode/approve` | Makes the key: `{ approved: true, key: { id, name, role } }`. 404 for an expired or used code.                                                                                                                                                                                                                                                                                                                                                                                            | a signed-in person with `keys.create` |
+| `POST /api/v2/cli/login/:userCode/deny`    | Ends the sign-in: `{ denied: true }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                     | a signed-in person                    |
+
+The start answers:
+
+```ts
+import type { CliLoginStart } from "@mason/api";
+
+export const started: CliLoginStart = {
+  deviceCode: "3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  userCode: "WDJB-MJHT",
+  verificationUri: "https://builds.example.test/cli/login",
+  verificationUriComplete:
+    "https://builds.example.test/cli/login?code=WDJB-MJHT",
+  expiresIn: 600,
+  interval: 5,
+};
+```
+
+- `deviceCode` is 32 random bytes in base64url; `userCode` is `XXXX-XXXX`
+  from an alphabet with no 0, O, 1 or I.
+- `verificationUri` is `<origin>/cli/login`: for a sign-in started through
+  the host, the `host` setting's origin; otherwise, and through a host whose
+  `host` setting is unset, the `master` setting's, else the request's own.
+- The poll's `error` is `authorization_pending` before the approval,
+  `slow_down` when polled again within `interval` seconds (the CLI then adds
+  5 seconds), `access_denied` once denied, and `expired_token` past ten
+  minutes, after the token was handed over, or for an unknown code.
+- The read, approve and deny are a person's: an API key is answered 401.
+- Approve and deny pass a session's CSRF check: on the master a
+  [browser session's](#browser-sessions), on a host a
+  [host session's](#requests-through-the-host). The read needs none.
+- A role without `keys.create` (a tester) may not approve: `canApprove` is
+  `false`, and approve answers 403 `Your role (tester) cannot make API keys;
+ask a developer or an administrator to approve this sign-in`, leaving the
+  sign-in pending for someone who may. It may still deny.
+- The approval is audited as `cli.login`, with the key's id, the client and
+  the address as JSON; making the key is also audited as `key.create`.
+
+### CLI versions
+
+The `mason` CLI sends its version as `X-Mason-Cli-Version` on every request.
+Minor versions interoperate for one release in each direction: a node of
+`<major>.<minor>.<patch>` accepts CLIs of its major from `<major>.<minor − 1>.0`
+on (`<major>.0.0` at minor 0), and names that version as `cli.oldest` in
+[`GET /api/v2/node`](#node).
+
+On the master and the host, an `/api/` request other than `GET /api/v2/node`
+with that header answers 426 when the version is not semver (or longer than
+64 characters), is of another major, or is older than the oldest, comparing
+`x.y.z` only:
+
+```json
+{
+  "error": "This mason CLI (2.0.4) is older than the oldest master 2.2.1 accepts (2.1.0). Run `mason update`.",
+  "oldest": "2.1.0",
+  "version": "2.2.1"
+}
+```
+
+For another major the error reads ``This mason CLI (1.9.0) speaks Mason 1;
+this master runs 2.2.1. Run `mason update`.`` A request without the header (a
+browser, curl, an older client) is not a CLI's, and is unchanged. The host
+forwards the header with the request, so the master's own rule also judges
+what the host passed.
+
 ### Roles and permissions
 
 Every account and key has one of four roles. Each role includes the ones
 below it:
 
-| Role        | In short                                                                                                                                                                                                    |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `admin`     | Everything, including people, sign-in methods and the backup key.                                                                                                                                           |
-| `manager`   | Configures Mason: projects, secrets, settings, nodes, keys, Apple, backups, groups.                                                                                                                         |
-| `developer` | Reads projects and runs, requests, cancels, restarts and approves runs, makes keys up to its own role.                                                                                                      |
-| `tester`    | Sees its groups' published builds on the host, and reads them through the builds routes (section 14). Through the rest of this API it can read its own person record, change its own password and sign out. |
+| Role        | In short                                                                                                                                                                                                                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `admin`     | Everything, including people, sign-in methods and the backup key.                                                                                                                                                                                                            |
+| `manager`   | Configures Mason: projects, secrets, settings, nodes, keys, Apple, backups, groups.                                                                                                                                                                                          |
+| `developer` | Reads projects and runs, requests, cancels, restarts and approves runs, makes keys up to its own role, and leases and drives the mesh's test devices (section 18).                                                                                                           |
+| `tester`    | Sees its groups' published builds on the host, and reads them through the builds routes (section 14), and lists the mesh's test devices and their leases (section 18). Through the rest of this API it can read its own person record, change its own password and sign out. |
 
 Routes check a permission with `allow(actor, '<permission>')`, which also
-applies a key's scopes, or `allowRole`, which checks only the role. The
-lowest role each permission needs (`src/master/permissions.ts`):
+applies a key's scopes, or `allowRole`, which does not. The lowest role
+each permission needs (`src/master/permissions.ts`):
 
-| Permission          | Role      |     | Permission        | Role    |
-| ------------------- | --------- | --- | ----------------- | ------- |
-| `builds.read`       | tester    |     | `settings.read`   | manager |
-| `devices.register`  | tester    |     | `settings.change` | manager |
-| `apps.read`         | developer |     | `nodes.read`      | manager |
-| `projects.read`     | developer |     | `nodes.change`    | manager |
-| `runs.read`         | developer |     | `keys.read`       | manager |
-| `runs.request`      | developer |     | `keys.revoke`     | manager |
-| `runs.approve`      | developer |     | `apple.change`    | manager |
-| `keys.create`       | developer |     | `backups.run`     | manager |
-| `projects.change`   | manager   |     | `groups.read`     | manager |
-| `secrets.read`      | manager   |     | `groups.change`   | manager |
-| `secrets.change`    | manager   |     | `people.read`     | manager |
-| `buildNumbers.seed` | manager   |     | `people.change`   | admin   |
-|                     |           |     | `signIn.change`   | admin   |
-|                     |           |     | `hosts.change`    | admin   |
-|                     |           |     | `backups.key`     | admin   |
+| Permission          | Role      |     | Permission            | Role      |
+| ------------------- | --------- | --- | --------------------- | --------- |
+| `builds.read`       | tester    |     | `nodes.read`          | manager   |
+| `devices.register`  | tester    |     | `nodes.change`        | manager   |
+| `apps.read`         | developer |     | `keys.read`           | manager   |
+| `projects.read`     | developer |     | `keys.revoke`         | manager   |
+| `runs.read`         | developer |     | `apple.change`        | manager   |
+| `runs.request`      | developer |     | `backups.run`         | manager   |
+| `runs.approve`      | developer |     | `groups.read`         | manager   |
+| `keys.create`       | developer |     | `groups.change`       | manager   |
+| `projects.change`   | manager   |     | `people.read`         | manager   |
+| `secrets.read`      | manager   |     | `people.change`       | admin     |
+| `secrets.change`    | manager   |     | `signIn.change`       | admin     |
+| `buildNumbers.seed` | manager   |     | `hosts.change`        | admin     |
+| `settings.read`     | manager   |     | `backups.key`         | admin     |
+| `settings.change`   | manager   |     | `testDevices.read`    | tester    |
+|                     |           |     | `testDevices.lease`   | developer |
+|                     |           |     | `testDevices.manage`  | manager   |
+|                     |           |     | `testDevices.cloud`   | developer |
+|                     |           |     | `testDevices.shell`   | admin     |
+|                     |           |     | `testMachines.lease`  | manager   |
+|                     |           |     | `testMachines.manage` | admin     |
+|                     |           |     | `testStorage.use`     | manager   |
+|                     |           |     | `testStorage.admin`   | admin     |
+
+A key with a permission list (section 3) may use a permission only when
+its role, its list and its creator's current role all allow it: the list
+narrows the role and never widens it. A key with no list has its role's
+permissions. The `testDevices.*`, `testMachines.*` and `testStorage.*`
+permissions are about the cluster's devices, machines and test storage, not
+a project, so a key's project and branch scopes do not restrict them. A refusal because of the list says
+`This key's permission list does not include <permission>`.
 
 `builds.read` is checked by the builds routes (section 14), on the master
 and on the host, and by the catalog; `devices.register` is checked by the
@@ -275,24 +386,26 @@ in:
 | `state`         | `ok`; on a host, `waitingForMaster` before its first sync, and `maintenance` once it has not reached its master for longer than its offline grace window.                                                                                                                         |
 | `testEndpoints` | Whether the node runs with `--test-endpoints`.                                                                                                                                                                                                                                    |
 | `release`       | `{ repository, version }`: the GitHub repository and version of the release the node runs, when it comes from one.                                                                                                                                                                |
+| `cli`           | `{ oldest }`: the oldest `mason` CLI the node accepts (see [CLI versions](#cli-versions)). A node before this field names none.                                                                                                                                                   |
 
 The host answers it in every state, also while it waits for its master and
 in maintenance, when its other pages answer 503.
 
 ```ts
-import type { NodeInfo } from '@mason/api'
+import type { NodeInfo } from "@mason/api";
 
 export const host: NodeInfo = {
-  role: 'host',
-  version: '1.0.0',
-  masterOrigin: 'https://mason.example.test',
-  hostOrigin: 'https://builds.example.test',
+  role: "host",
+  version: "1.0.0",
+  masterOrigin: "https://mason.example.test",
+  hostOrigin: "https://builds.example.test",
   setupNeeded: false,
-  signIn: { password: true, providers: [{ id: 'google', name: 'Google' }] },
-  state: 'ok',
+  signIn: { password: true, providers: [{ id: "google", name: "Google" }] },
+  state: "ok",
   testEndpoints: false,
-  release: { repository: 'EdgeApp/mason', version: '1.0.0' },
-}
+  release: { repository: "EdgeApp/mason", version: "1.0.0" },
+  cli: { oldest: "1.0.0" },
+};
 ```
 
 ### Session
@@ -343,16 +456,16 @@ and gets 401 too.
 | `emails`                    | The person's email addresses in order, each `{ email, confirmed }`.                                                                  |
 
 ```ts
-import type { SessionInfo } from '@mason/api'
+import type { SessionInfo } from "@mason/api";
 
 export const tester: SessionInfo = {
   accountId: 12,
-  name: 'Tess Tester',
-  role: 'tester',
-  csrf: 'Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ',
-  permissions: ['builds.read', 'devices.register'],
-  emails: [{ email: 'tess@example.com', confirmed: true }],
-}
+  name: "Tess Tester",
+  role: "tester",
+  csrf: "Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ",
+  permissions: ["builds.read", "devices.register"],
+  emails: [{ email: "tess@example.com", confirmed: true }],
+};
 ```
 
 **`DELETE /api/v2/session`** ends the session and answers `null`.
@@ -541,21 +654,23 @@ an unknown group; 409 for a name in use; 400 for an unknown app or person.
 
 ## 3. API keys
 
-| Method and path           | What it does                                   | Permission    |
-| ------------------------- | ---------------------------------------------- | ------------- |
-| `GET /api/v2/keys`        | The newest 1000 keys, without tokens.          | `keys.read`   |
-| `POST /api/v2/keys`       | Creates a key and answers its token once. 201. | `keys.create` |
-| `DELETE /api/v2/keys/:id` | Revokes a key.                                 | `keys.revoke` |
+| Method and path                | What it does                                             | Permission    |
+| ------------------------------ | -------------------------------------------------------- | ------------- |
+| `GET /api/v2/keys`             | The newest 1000 keys, without tokens.                    | `keys.read`   |
+| `POST /api/v2/keys`            | Creates a key and answers its token once. 201.           | `keys.create` |
+| `GET /api/v2/keys/permissions` | What each role's key may be given by the caller (below). | `keys.create` |
+| `DELETE /api/v2/keys/:id`      | Revokes a key.                                           | `keys.revoke` |
 
 `POST /api/v2/keys` takes:
 
-| Field       | Type                                                                               |
-| ----------- | ---------------------------------------------------------------------------------- |
-| `role`      | required: `admin`, `manager`, `developer` or `tester`, no higher than the caller's |
-| `name`      | text, up to 120 characters (default `<role> key <id prefix>`)                      |
-| `projects`  | project slugs, each up to 160 characters                                           |
-| `branches`  | branch patterns, each up to 200 characters                                         |
-| `expiresAt` | a time in the future                                                               |
+| Field         | Type                                                                                        |
+| ------------- | ------------------------------------------------------------------------------------------- |
+| `role`        | required: `admin`, `manager`, `developer` or `tester`, no higher than the caller's          |
+| `name`        | text, up to 120 characters (default `<role> key <id prefix>`)                               |
+| `projects`    | project slugs, each up to 160 characters                                                    |
+| `branches`    | branch patterns, each up to 200 characters                                                  |
+| `expiresAt`   | a time in the future                                                                        |
+| `permissions` | a permission list: permission names, at least one (leave it out for the role's permissions) |
 
 ```json
 {
@@ -572,8 +687,54 @@ an unknown group; 409 for a name in use; 400 for an unknown app or person.
 ```
 
 `GET` answers the same objects without `token`, with `expiresAt` when one is
-set. `format` is `builder` for imported builder keys. 403 when the role or
-scopes would be wider than the caller's; 400 for an expiry in the past.
+set and `permissions` when the key has a list. `format` is `builder` for
+imported builder keys. 403 when the role or scopes would be wider than the
+caller's; 400 for an expiry in the past.
+
+**Permission lists.** A key made with `permissions` may use only the
+permissions its role, the list and its creator's current role all allow
+(section 1). The list is stored without duplicates, in the order of the
+permission table. It narrows and never widens:
+
+- 400 `Unknown permission <name>` for a name Mason does not know.
+- 400 for an empty list:
+  `A permission list needs at least one permission; leave it out for the role's permissions`.
+- 403 `The <role> role cannot use <name>` for a permission the key's role
+  does not hold.
+- 403 `A key cannot have permissions its creator does not have` for one the
+  caller does not hold (its own list counts, when it is a key with one).
+- 403 `A key with a permission list can only make keys with a list`: a key
+  with a list that makes a key must give it a list too.
+
+`GET /api/v2/keys/permissions` answers what the caller may give a new key:
+each role's permissions, cut to the caller's own, and the groups the key
+form shows them in:
+
+```json
+{
+  "roles": {
+    "tester": ["builds.read", "devices.register", "testDevices.read"],
+    "developer": ["builds.read", "…", "testDevices.lease"],
+    "manager": ["…"],
+    "admin": ["…"]
+  },
+  "areas": [
+    {
+      "area": "builds",
+      "label": "Builds and apps",
+      "names": ["builds.read", "devices.register", "apps.read"]
+    },
+    {
+      "area": "testDevices",
+      "label": "Test devices",
+      "names": ["testDevices.read", "…"]
+    }
+  ]
+}
+```
+
+A host on an earlier release does not know keys with a permission list; use
+them against the master or an upgraded host.
 
 `DELETE` answers `null`, 404 for an unknown key, and 403 for a key whose
 role is higher than the caller's.
@@ -1101,12 +1262,13 @@ for a key with no scheme, a missing branch, or a `last` in another format.
 
 Workers and the host paired with the master.
 
-| Method and path                     | What it does                                                                                                                                                                                                                                                                     | Permission                                 |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `GET /api/v2/nodes`                 | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`), and `managedBy` for a node something else removes (`master`, `pool` or `cloud`). | `nodes.read`                               |
-| `POST /api/v2/nodes`                | Pairs a node by its address and pairing key. 201.                                                                                                                                                                                                                                | `nodes.change`; a host also `hosts.change` |
-| `PUT /api/v2/nodes/:fingerprint`    | Sets a node's name, type, labels and slots.                                                                                                                                                                                                                                      | `nodes.change`                             |
-| `DELETE /api/v2/nodes/:fingerprint` | Unpairs a node.                                                                                                                                                                                                                                                                  | `nodes.change`; a host also `hosts.change` |
+| Method and path                             | What it does                                                                                                                                                                                                                                                                     | Permission                                                                                                   |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `GET /api/v2/nodes`                         | Every paired node with its inventory and software state, its `status` (`idle`, `busy` or `offline`; a host is `idle` while connected) and, while it runs one, its `stage` (`<run id> <stage>`), and `managedBy` for a node something else removes (`master`, `pool` or `cloud`). | `nodes.read`                                                                                                 |
+| `POST /api/v2/nodes`                        | Pairs a node by its address and pairing key. 201.                                                                                                                                                                                                                                | `nodes.change`; a host also `hosts.change`; a `machine:` address also its own lease or `testMachines.manage` |
+| `PUT /api/v2/nodes/:fingerprint`            | Sets a node's name, type, labels and slots.                                                                                                                                                                                                                                      | `nodes.change`                                                                                               |
+| `DELETE /api/v2/nodes/:fingerprint`         | Unpairs a node.                                                                                                                                                                                                                                                                  | `nodes.change`; a host also `hosts.change`                                                                   |
+| `POST /api/v2/nodes/:fingerprint/mesh-name` | Renames a node's mesh name: the preview, or with `confirm` the rename (The cluster mesh, section 18).                                                                                                                                                                            | `nodes.change` and `hosts.change`                                                                            |
 
 A node:
 
@@ -1123,6 +1285,8 @@ A node:
   "slots": 2,
   "workspaceRoots": [],
   "version": "0.4.0",
+  "meshName": "mac-mini-2",
+  "meshPort": 9330,
   "addedAt": 1793450000000,
   "lastSeen": 1793453600000,
   "connected": true,
@@ -1139,6 +1303,11 @@ A node:
 }
 ```
 
+`meshName` is the node's name in the cluster mesh (section 18), which its
+device ids carry, and `meshPort` its engine's mesh port; both are `null`
+until the node's first link up. `mason nodes list` shows the mesh name in
+its `MESH` column.
+
 `checklist` lists manual steps that block the node; `reconcile` (the
 progress of its software) and `update` appear when there is something to
 report.
@@ -1150,9 +1319,25 @@ node is paired with its labels and never carries `setup`; they are checked
 before the node is paired. A host takes only a name: given any other field,
 a host is refused before it pairs and can be paired again. It answers the
 node. 400 for a key that is not a pairing key, a field that fails, or a host
-given a worker's fields; 409 when the node is already paired; 502
+given a worker's fields; 404 `No test machine <id>` for a `machine:` address
+the caller may not reach (below); 409 when the node is already paired; 502
 when the node does not answer, or its certificate or handshake does not match
 the key.
+
+The address is `host[:port]`, `[v6][:port]`, an `https://` or `wss://` URL,
+or `machine:<id>[:port]` for a test machine (section 20) the master reaches
+only through its SSH relay: the master's link to it is a `direct-tcpip`
+stream to `127.0.0.1:<port>` on the machine, and its mesh links go through
+the master too (The cluster mesh, section 18; Mesh links through the relay,
+section 20). Only a test machine joins this way: `<id>` is its
+`tm-<10 of a-z, 2-7>` id. The port is 9310 when it is left out. The machine
+must be live (`ready` or `init-failed`), and the caller must lease it as its
+owner (`testMachines.lease`) or hold `testMachines.manage`, as for an SSH
+session through the relay. Otherwise the pairing is refused before any dial
+with 404 `No test machine <id>`, as for an unknown machine: a machine still
+`creating`, or a colleague's machine paired by someone without
+`testMachines.manage`, is refused this way. The control socket's `nodes.add`
+applies the same rule and fails with the same message.
 
 **`PUT /api/v2/nodes/:fingerprint`** takes any of:
 
@@ -1176,6 +1361,43 @@ node; 409 for one with `managedBy`: the master's own worker, a cloud pool's
 machine (its pool removes it when it retires it) or a cloud node (removed
 under Cloud).
 
+**`POST /api/v2/nodes/:fingerprint/mesh-name`** takes `{ "meshName":
+"bravo-two", "confirm": true }`. The fingerprint is a paired worker's or
+host's, or the master's own, which renames the master. A mesh name is 1–32
+of `a-z`, `0-9` and `-`. Without `confirm` it changes nothing and answers
+what the rename would change: each device id the master's engine lists now
+that ends `@<old name>`, with its new id, and how many live leases are on
+them (`devicesListed` is false when the node is not linked, so its ids
+could not be listed). With `confirm: true` it renames: in one transaction
+the name changes, the node's mesh certificates are revoked and the audit
+log records `node.meshName` with both names; the node is then issued a
+certificate for its new name, its engine restarts under it, and every
+member gets the new peer list. It answers the same, with `renamed: true`.
+Its devices' ids become `<device>@<new name>`, so a lease taken by the old
+id must be used by the new one. Only an administrator renames (403
+`Renaming a mesh name needs hosts.change (an administrator)`); 400 for a bad
+name or the node's own name; 404 for an unknown node; 409 for a name another
+member holds (`The mesh name <name> is taken by <fingerprint>`) or a node
+that has no mesh name yet.
+
+```json
+{
+  "fingerprint": "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+  "from": "bravo",
+  "to": "bravo-two",
+  "devices": [
+    { "from": "mock-1@bravo", "to": "mock-1@bravo-two" },
+    { "from": "mock-2@bravo", "to": "mock-2@bravo-two" }
+  ],
+  "devicesListed": true,
+  "leases": 1
+}
+```
+
+`mason nodes mesh-name <mesh name|fingerprint|master> <new name>` prints the
+same preview and asks before it renames; without a terminal it renames only
+with `--yes`.
+
 ## 9. Cloud accounts, pools, hosts and nodes
 
 The master makes machines on cloud providers: pools of workers made on
@@ -1189,20 +1411,20 @@ host or node; 409 for a pool name in use; 400 otherwise.
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `GET /api/v2/cloud/accounts`             | The accounts and their last check.                                                                                      | `settings.read`                                           |
 | `POST /api/v2/cloud/accounts`            | Adds an account. 201.                                                                                                   | `settings.change`                                         |
-| `PUT /api/v2/cloud/accounts/:id/key`     | Replaces the account's key: `{ "key" }`.                                                                                | `settings.change`; the host's account also `hosts.change` |
+| `PUT /api/v2/cloud/accounts/:id/key`     | Replaces the account's key: `{ "key" }`, and an `aws` account's `accessKeyId` when given.                               | `settings.change`; the host's account also `hosts.change` |
 | `POST /api/v2/cloud/accounts/:id/check`  | Asks the provider about the key again.                                                                                  | `settings.read`                                           |
 | `DELETE /api/v2/cloud/accounts/:id`      | Removes an account.                                                                                                     | `settings.change`; the host's account also `hosts.change` |
-| `GET /api/v2/cloud/accounts/:id/catalog` | The regions, sizes and images a pool may use.                                                                           | `settings.read`                                           |
+| `GET /api/v2/cloud/accounts/:id/catalog` | The regions, sizes and images a pool may use; for the `aws` account Device Farm uses, its phone models.                 | `settings.read`                                           |
 | `GET /api/v2/cloud/accounts/:id/domains` | The account's DNS domains, for a host's name: `["example.test"]`. None for NoMac or when the provider cannot list them. | `nodes.read`                                              |
 
 `POST` takes:
 
-| Field      | Type                                                                                   |
-| ---------- | -------------------------------------------------------------------------------------- |
-| `name`     | required, up to 80 characters                                                          |
-| `provider` | required: `digitalocean` or `nomac`                                                    |
-| `key`      | required: a DigitalOcean API token (`dop_v1_…`), or a NoMac API key (`nmk_…`)          |
-| `id`       | a slug of lowercase letters, digits and dashes, up to 40 (default: made from the name) |
+| Field      | Type                                                                                                                    |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `name`     | required, up to 80 characters                                                                                           |
+| `provider` | required: `digitalocean`, `nomac` or `aws`                                                                              |
+| `key`      | required: a DigitalOcean API token (`dop_v1_…`), a NoMac API key (`nmk_…`), or an AWS secret access key (40 characters) |
+| `id`       | a slug of lowercase letters, digits and dashes, up to 40 (default: made from the name)                                  |
 
 An account answers as:
 
@@ -1246,6 +1468,42 @@ keyed by an administrator. The catalog answers
 "priceMonthly", "regions" }], "images": [{ "slug", "name" }] }`; 400 for a
 provider with no catalog (NoMac).
 
+### AWS accounts
+
+An `aws` account holds an AWS access key for Device Farm (section 12,
+Device Farm, and section 18, Cloud devices). Beside `name`, `key` and `id`,
+`POST` takes:
+
+| Field               | Type                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessKeyId`       | required: a long-lived access key's id, `AKIA` and 16 letters or digits; a temporary `ASIA` id is refused, since the account keeps no session token |
+| `region`            | an AWS region (default `us-west-2`), kept for later use; Device Farm is always `us-west-2`                                                          |
+| `deviceFarmProject` | a project name of 1 to 256 characters, or a Device Farm project ARN (default `mason`)                                                               |
+
+`key` is the secret access key, write-only like every key: the account
+answers `accessKeyId`, `region` and `deviceFarmProject` beside
+`key: { "set": true }`. `mason cloud accounts add --provider aws
+--access-key-id AKIA… --key-stdin` reads the secret from standard input,
+never from its command line. AWS issues a new key id with each new secret,
+so `PUT …/:id/key` on an `aws` account also takes `accessKeyId`, which
+replaces the stored id with the secret.
+
+The check calls Device Farm in `us-west-2` with the key:
+`GetAccountSettings`, then the project (`GetProject` for an ARN, else
+`ListProjects` by name). `check.aws` has `trialMinutes` (`{ total,
+remaining }`, while the account has a free trial), `unmeteredDevices` by
+platform, and `project`, `{ name, arn }` or `{ name, missing: true }` for a
+name not made yet: the master's engine makes it on first use. A wrong
+secret is `refused`.
+
+The key's IAM user needs the actions of the engine's Device Farm policy
+(`engine/docs/cloud-providers/devicefarm.md`, Credentials) and
+`devicefarm:GetProject`, or `AWSDeviceFarmFullAccess`.
+
+A pool cannot use an `aws` account (400), and a host is never made in one.
+The account Device Farm uses, or one with Device Farm limits, is in use:
+`DELETE` answers 400 naming it until `cloud.deviceFarm` lets it go.
+
 ### Pools
 
 Pools live in the `cloud` settings area beside the monthly budget.
@@ -1253,7 +1511,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
 | `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `created`).                                          | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `{ "monthly", "notice"? }`: the monthly budget in dollars and, once pools near or pass it, why they stop growing. | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
 | `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                              | `settings.change` |
@@ -1399,11 +1657,12 @@ The master pushes encrypted snapshots of its database to a git repository.
 
 `PUT` takes:
 
-| Field        | Type                                                                                             |
-| ------------ | ------------------------------------------------------------------------------------------------ |
-| `repository` | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters |
-| `branch`     | a branch name (default `master`)                                                                 |
-| `auth`       | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)   |
+| Field             | Type                                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `repository`      | a git URL such as `git@github.com:example/mason-backup.git` (SSH or HTTPS), up to 500 characters                             |
+| `branch`          | a branch name (default `master`)                                                                                             |
+| `auth`            | `deployKey` (default: the master's own SSH key, made once) or `github` (its GitHub connection)                               |
+| `debounceSeconds` | optional, 10 to 3600 (default 120): how long after the previous backup a settings edit backs up; a `PUT` without it keeps it |
 
 The setting answers with the deploy key's public half as `deployKey`, to add
 to the repository, together with the status:
@@ -1429,9 +1688,58 @@ Once backups are configured, an administrator also gets `backupKey` (the key
 that opens the snapshots) and `keyConfirmed`. `confirm` answers
 `{ "keyConfirmed": true }`; 400 when backups are not configured or the caller
 has no account (a key with no creator). `GET /api/v2/backups` and
-`POST /api/v2/backups` answer the status (`configured`, `backedUp`,
-`lastSuccess`, `lastFailure`); `POST` waits for the push, and is 400 when
-backups are not configured.
+`POST /api/v2/backups` answer the status; `POST` waits for the backup, and is
+400 when backups are not configured. The status fields:
+
+| Field           | What it says                                                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `configured`    | Whether the `backup` setting is saved.                                                                                                  |
+| `backedUp`      | Whether the latest backup pushed, or found nothing changed since the last push and the branch still ending at it.                       |
+| `lastSuccess`   | The last push: `at`, `commit`, `kind` (`commit`, or `orphan` for the first backup of a month) and `auth` (`deployKey` or `github`).     |
+| `lastUnchanged` | The newest backup that found nothing changed: `at`, and `commit`, the branch's head it saw. Present only when newer than `lastSuccess`. |
+| `nextAt`        | When the next scheduled backup runs, while one is scheduled.                                                                            |
+| `lastFailure`   | The newest failed backup: `at` and `error`, git's reason.                                                                               |
+
+Before a backup seals anything it takes a keyed digest of the snapshot's rows
+(HMAC-SHA-256 under a key derived from the backup key; the backup runs
+themselves, columns that only record when something was last looked at,
+such as a node's last connection, and what a worker reports of itself are
+left out). A backup whose digest matches the last push's pushes nothing: it
+checks with `git ls-remote`, through the same deploy key or GitHub connection
+a push uses, that the branch still ends at that push, and is recorded as
+unchanged. A revoked key or a removed repository therefore still fails the
+backup, and a branch that was deleted or moved is pushed again. A backup that carries a project secret
+change always pushes.
+
+### When a backup runs
+
+- **A project secret** saves only once the backup carrying it is pushed; a
+  failed push refuses the change, and nothing is saved.
+- **A settings edit** (any settings area, people, groups, API keys, projects
+  with their apps and rules, storage locations, build-number seeds, Apple
+  certificates, nodes paired, assigned or removed, cloud hosts and nodes, an
+  import) backs up at once when the previous backup finished
+  `debounceSeconds` ago or more; otherwise one backup runs `debounceSeconds`
+  after the previous one, and later edits join it, so a steady stream of
+  edits backs up every two minutes by default. No edit waits on git. Once a
+  save makes a deploy key (the first `deployKey` save, or a switch back from
+  `github`), or keeps it for a new `repository`, edits do not back up, since
+  the key cannot be on that repository yet, until a backup succeeds there
+  with it, through the key or the GitHub connection it falls back to: the hourly backup, `POST /api/v2/backups`
+  (Back up now) or a project secret change. An edit made while the master is
+  stopped (`mason import`, the first admin) backs up as the master next
+  starts, even when a later retry or debounce was due, and so does one that
+  was due when it stopped.
+- **A failed backup** shows in the master's notices and is retried after 1,
+  2, 4, 8 and 16 minutes, then every 30 minutes, until one succeeds; `nextAt`
+  says when.
+- **Every hour** the master backs up whatever else changed (runs, builds,
+  their history).
+
+Each of these but the project secret is a plain backup, as is
+`POST /api/v2/backups` and `mason backup`: it pushes only when the digest
+changed, and otherwise checks the branch with `git ls-remote` and is recorded
+as unchanged.
 
 ## 12. Settings
 
@@ -1447,11 +1755,11 @@ send `{ "keep": true }` to keep the stored value.
 | `DELETE /api/v2/settings/signIn/methods/:id` | Removes one sign-in method.                         | `signIn.change`   |
 | `PUT /api/v2/settings/nodeTypes/:type`       | Adds or changes one node type.                      | `settings.change` |
 | `DELETE /api/v2/settings/nodeTypes/:type`    | Removes one node type.                              | `settings.change` |
-| `PUT /api/v2/settings/cloud/budget`          | Sets the cloud pools' monthly budget.               | `settings.change` |
+| `PUT /api/v2/settings/cloud/budget`          | Sets the one monthly cloud budget.                  | `settings.change` |
 
-An unknown area is 404. Changing `signIn`, `master` or `host` (all of
-it: `origin`, `workerOrigin` and `offlineGraceHours`) also needs
-`signIn.change` (administrators): a sign-in method decides who signs in
+An unknown area is 404. Changing `signIn`, `master`, `host` (all of it:
+`origin` and `workerOrigin`) or `cluster` also needs `signIn.change`
+(administrators): a sign-in method decides who signs in
 as whom, and invitation links open at the host's or master's origin, so a
 manager may not change them; the Settings page shows managers their
 values without editors. A cloud host the master makes still sets `host`
@@ -1460,7 +1768,8 @@ a cloud host was made in needs `hosts.change`. The areas:
 
 | Area            | Value                                                                                                                                                                                                                                                                                                           |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `host`          | `{ "origin": "https://builds.example.test", "workerOrigin"?, "offlineGraceHours": 72 }`: the host's public HTTPS origin, an origin cloud machines reach it at, and hours (1–720) it serves without the master.                                                                                                  |
+| `host`          | `{ "origin": "https://builds.example.test", "workerOrigin"? }`: the host's public HTTPS origin, and an origin cloud machines reach it at. An `offlineGraceHours` sent here by an older client is ignored and not stored.                                                                                        |
+| `cluster`       | `{ "offlineGraceHours": 72 }`: hours (1–720, default 72) the host serves from its cache, and a worker honours its copy of the keys, without reaching the master. It reads as the default until saved. A host one release behind reads it from `host`, where the master adds it.                                 |
 | `master`        | `{ "origin": "https://mason-admin.example.test:9300" }`: the master's own public HTTPS origin, where sign-in providers return the browser to the master's pages. `{}` (or an empty `origin`) offers only username and password on the master. It stays on the master.                                           |
 | `github`        | `{ "kind": "token", "token" }`, `{ "kind": "app", "appId", "installationId", "privateKey" }`, or `{ "kind": "ssh" }` (the master makes a key; send `"privateKey": { "keep": true }` to keep it). A token or App is checked with GitHub on save.                                                                 |
 | `signIn`        | `{ "methods": [ … ] }`: OIDC or OAuth 2 providers the host offers, and the master too once `master` is set (below).                                                                                                                                                                                             |
@@ -1471,6 +1780,8 @@ a cloud host was made in needs `hosts.change`. The areas:
 | `cloudAccounts` | `{ "accounts": [{ "id", "name", "provider", "key" }] }`. The [Cloud accounts](#cloud-accounts) routes change one at a time.                                                                                                                                                                                     |
 | `apple`         | `{ "appleId", "teams": { "<team ID>": { "name", "issuerId", "keyId", "privateKey" } } }`: the Apple ID for Xcode downloads, and an App Store Connect key per team (`issuerId` a UUID, `keyId` ten characters, `privateKey` the `.p8` contents). A field left out keeps what is stored; `null` clears `appleId`. |
 | `buildNumbers`  | `{ "countBase": 0 }`, 0–9999.                                                                                                                                                                                                                                                                                   |
+| `testDevices`   | The [engine settings](#engine-settings) every node gets: `leaseMaxMinutes`, `reservationLeadHours`, `appleTeam`, `aiChecks` …; changing it needs `testDevices.manage`.                                                                                                                                          |
+| `testSecrets`   | The write-only [test secrets](#test-secrets) nodes use; changing it needs `testDevices.manage`.                                                                                                                                                                                                                 |
 
 ### Sign-in methods
 
@@ -1560,8 +1871,158 @@ when there is none. Both answer the `nodeTypes` area.
 ### Cloud budget
 
 **`PUT /api/v2/settings/cloud/budget`** takes `{ "monthlyBudget": 300 }`,
-dollars per calendar month across all pools, and keeps the pools. It
-answers the `cloud` area.
+dollars per calendar month across pools, test machines, test storage and
+Device Farm, and keeps the pools and `deviceFarm`. It answers the `cloud`
+area.
+
+The month's spend counts pool machine time, snapshot storage, test
+machines' time (section 20) and their snapshots (section 22), test
+storage's stored bytes (section 19) at $0.02 per GiB-month, and Device
+Farm's sessions (Device Farm, below). A test machine, snapshot or test
+Space create reads it when it is asked, and is 409 `The monthly cloud
+budget of $<n> is spent` once it is at or over the budget, or 503 `The
+monthly cloud budget cannot be checked: <why>` when a part of it cannot be
+read. Creates are checked one at a time. A test machine's create checks
+before any provider is asked, then reserves its first hour at the
+resolved size's price for two minutes, until its own row's hours count
+it: it is refused with the same 409 when that hour would pass the budget,
+so of several concurrent creates only those the budget covers are made.
+A reservation is released at once when the create is refused after it. A
+snapshot and a test Space check with $0 and reserve nothing. Live
+reservations count in the spend the pools read and in
+`GET /api/v2/cloud/budget` as `pending`. A $0 budget is spent from the
+start. The pools read
+it every 15 seconds while there is a pool or anything has spent this month:
+at or over the budget they start no machine and retire idle ones, and
+while it cannot be read they start no machine; Device Farm launches no new
+phone while either holds.
+
+While a $1-an-hour machine's first hour is held, `GET /api/v2/cloud/budget`
+answers each kind's share and the hold:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const reserved: CloudBudget = {
+  monthly: 200,
+  spent: 19.5,
+  pools: 10,
+  testMachines: 5,
+  testStorage: 1.5,
+  pending: 1,
+  addressPairs: 0,
+  deviceFarm: {
+    dollars: 2,
+    minutes: 12,
+    sessions: 2,
+    running: 0,
+    byAccount: {},
+  },
+};
+```
+
+### Device Farm
+
+`cloud.deviceFarm` names the one `aws` account (section 9, AWS accounts)
+whose Device Farm phones the master's engine serves, or `null` for off,
+and keeps Device Farm's limits for each `aws` account. An account with no
+entry uses the defaults. The master pushes the active account's key and
+limits to its own engine only (section 18, Cloud devices).
+
+| Method and path                         | What it does                                                                                                                          | Permission        |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `GET /api/v2/settings/cloud/deviceFarm` | `DeviceFarmView`: the setting, each `aws` account's limits and month, the engine.                                                     | `settings.read`   |
+| `PUT /api/v2/settings/cloud/deviceFarm` | Applies a `DeviceFarmChange`, keeping the rest of the `cloud` area; answers the view once the change's push to the engine has landed. | `settings.change` |
+
+`DeviceFarmLimits`, an account's entry:
+
+| Field                | Type                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| `maxDevices`         | phones held at once, 0–20 (default 2); 0 launches none                                           |
+| `idleReleaseMinutes` | a lease's idle release, 1–150 (default 10)                                                       |
+| `sessionMinutes`     | the longest session, 5–150 (default 150, Device Farm's own limit)                                |
+| `pricePerMinute`     | dollars a device minute, 0–10 (default 0.17, metered remote access)                              |
+| `monthlyBudget`      | dollars of Device Farm a month on this account, 0–100000, or `null` (default): no cap of its own |
+
+A change's `account` (absent: unchanged) must name an `aws` account, or be
+`null`. Each entry of its `limits` replaces the fields it gives of that
+account's entry (or of the defaults), and `null` removes the entry. A
+refusal is 400 naming the field: `deviceFarm.limits.df.maxDevices is a whole
+number from 0 to 20`.
+
+```ts
+import type {
+  DeviceFarmChange,
+  DeviceFarmSetting,
+  DeviceFarmView,
+} from "@mason/api";
+
+export const change: DeviceFarmChange = {
+  account: "df",
+  limits: { df: { maxDevices: 3, monthlyBudget: 50 }, old: null },
+};
+
+export const setting: DeviceFarmSetting = {
+  account: "df",
+  limits: {
+    df: {
+      maxDevices: 3,
+      idleReleaseMinutes: 10,
+      sessionMinutes: 150,
+      pricePerMinute: 0.17,
+      monthlyBudget: 50,
+    },
+  },
+};
+
+export const view: DeviceFarmView = {
+  setting,
+  accounts: [
+    {
+      id: "df",
+      name: "Device Farm",
+      active: true,
+      limits: setting.limits.df!,
+      defaults: false,
+      month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+    },
+  ],
+  engine: {
+    configured: true,
+    accessKeyId: "MPLE",
+    project: "mason",
+    maxDevices: 3,
+    held: 1,
+    budget: { open: true },
+  },
+  month: { dollars: 2.04, minutes: 12, sessions: 2, running: 1 },
+};
+```
+
+`engine` is what the master's engine reports (the key id only as its last
+four characters, after `…`), or `{ "error" }` when it could not be read.
+Each account's `month` and the total `month` count this calendar month's
+sessions in UTC: closed ones at their billed minutes, running ones for
+their minutes so far, up to the session length the account had when the
+session started (Device Farm stops a session there, so a row whose
+release was missed stops growing; raising `sessionMinutes` later does not
+move it). The hourly reconcile closes such a row at that length even while
+Device Farm is off, and a release that arrives later (a session the
+engine found orphaned after a restart) closes it there too, its estimated
+minutes bounded by the length. A session recorded before Mason stored each session's
+length uses its account's current one.
+
+**The account's cap.** An account with a `monthlyBudget` stops launching
+once its Device Farm spend this month reaches it: a new cloud lease is 409
+`BUSY` `Device Farm account df has spent its monthly cap of $50`, and the
+master's notices say `Device Farm account df has used 80% of its monthly
+cap of $50` first. The one instance budget (Cloud budget, above) still
+covers everything; the cap only closes the gate sooner for that account.
+
+`mason cloud devicefarm` prints the view; `mason cloud devicefarm set
+--account df` (or `--off`) changes the account, and `mason cloud
+devicefarm limits df --max-devices 3 --monthly-budget 50` (or
+`--no-monthly-budget`, or `--clear` for the defaults) its limits.
 
 ## 13. Apple
 
@@ -1651,7 +2112,7 @@ The published builds a caller may see, and their files. Every route needs
 cache of the master's builds and from its storage, for API keys and for
 people signed in on the host; it does not forward them. It keeps answering
 while the master is unreachable, until the master has been away longer
-than the host's `offlineGraceHours` (default 72), when it answers 503
+than the `cluster` setting's `offlineGraceHours` (default 72), when it answers 503
 `This Mason host has not reached its master for too long to serve builds`;
 before its first sync it answers 503 `This Mason host is waiting for its
 master`, as it does a key it does not hold when it was upgraded and its master has
@@ -1790,18 +2251,18 @@ host's `offline` banner while its master is unreachable. The `/live`
 `status` subscription sends the same object when it changes.
 
 ```ts
-import type { StatusInfo } from '@mason/api'
+import type { StatusInfo } from "@mason/api";
 
 export const host: StatusInfo = {
-  node: 'host',
+  node: "host",
   link: { online: false, lastContact: 1793450000000, maintenance: false },
   banners: [
     {
-      kind: 'offline',
-      text: 'The Mason master is unreachable. You are seeing the last synced builds.',
+      kind: "offline",
+      text: "The Mason master is unreachable. You are seeing the last synced builds.",
     },
   ],
-}
+};
 ```
 
 **`GET /api/v2/notifications`** lists the approvals waiting for the caller
@@ -1811,16 +2272,16 @@ administrators, its notices (the Apple two-factor code, the cloud budget,
 node checklists, Apple setup, the backup reminder):
 
 ```ts
-import type { NotificationItem } from '@mason/api'
+import type { NotificationItem } from "@mason/api";
 
 export const notifications: NotificationItem[] = [
   {
-    kind: 'approval',
-    text: 'phones Release 4 (master) waits for your approval at ship',
-    href: '/runs/1d0c6e2a',
+    kind: "approval",
+    text: "phones Release 4 (master) waits for your approval at ship",
+    href: "/runs/1d0c6e2a",
   },
-  { kind: 'notice', text: 'This master is not backed up' },
-]
+  { kind: "notice", text: "This master is not backed up" },
+];
 ```
 
 **`GET /api/v2/search?q=`** answers up to 20 results, each
@@ -1856,17 +2317,17 @@ report's `viewUrl`) under `artifactOrigin`: the host's origin on the master,
 `''` on the host.
 
 ```ts
-import type { ArtifactRunDetail } from '@mason/api'
+import type { ArtifactRunDetail } from "@mason/api";
 
 export const detail: ArtifactRunDetail = {
   run: {
-    id: '1d0c6e2a',
+    id: "1d0c6e2a",
     number: 12,
-    workflow: 'build',
-    branch: 'master',
-    status: 'succeeded',
-    project: { slug: 'phones', name: 'Phones' },
-    commit: 'c3a1f00dc3a1f00dc3a1f00dc3a1f00dc3a1f00d',
+    workflow: "build",
+    branch: "master",
+    status: "succeeded",
+    project: { slug: "phones", name: "Phones" },
+    commit: "c3a1f00dc3a1f00dc3a1f00dc3a1f00dc3a1f00d",
     description: null,
     created: 1793450000000,
     started: 1793450001000,
@@ -1874,41 +2335,41 @@ export const detail: ArtifactRunDetail = {
   },
   stages: [
     {
-      name: 'android',
-      status: 'succeeded',
-      kind: 'stage',
+      name: "android",
+      status: "succeeded",
+      kind: "stage",
       started: 1793450001000,
       finished: 1793450301000,
     },
   ],
-  tests: [{ stage: 'android', passed: 41, failed: 0, skipped: 2 }],
+  tests: [{ stage: "android", passed: 41, failed: 0, skipped: 2 }],
   builds: [
     {
       id: 88,
       appId: 3,
-      app: 'Phones',
-      platform: 'android',
-      version: '2.4.0',
-      buildNumber: '2611120',
+      app: "Phones",
+      platform: "android",
+      version: "2.4.0",
+      buildNumber: "2611120",
       size: 48211973,
-      variant: '',
-      format: 'apk',
+      variant: "",
+      format: "apk",
     },
   ],
   artifacts: [
     {
-      name: 'report.html',
-      stage: 'android',
-      kind: 'report',
+      name: "report.html",
+      stage: "android",
+      kind: "report",
       size: 18233,
       created: 1793450300000,
-      url: 'https://builds.example.test/runs/1d0c6e2a/artifacts/report.html',
+      url: "https://builds.example.test/runs/1d0c6e2a/artifacts/report.html",
       viewUrl:
-        'https://builds.example.test/runs/1d0c6e2a/artifacts/report.html/view',
+        "https://builds.example.test/runs/1d0c6e2a/artifacts/report.html/view",
     },
   ],
-  artifactOrigin: 'https://builds.example.test',
-}
+  artifactOrigin: "https://builds.example.test",
+};
 ```
 
 ### A run page
@@ -1933,8 +2394,8 @@ Another part is 400. The first page of the log comes from the windowed
 
 ```ts fragment
 const page: RunPage = await get(
-  runPath(id, ['graph', 'steps', 'history', 'details']),
-)
+  runPath(id, ["graph", "steps", "history", "details"]),
+);
 ```
 
 ### Project pages
@@ -1966,28 +2427,28 @@ its own key; none for the default scheme), the other app IDs that sequence
 numbers, the default scheme and `canSeed`:
 
 ```ts
-import type { ProjectApp } from '@mason/api'
+import type { ProjectApp } from "@mason/api";
 
 export const beta: ProjectApp = {
-  slug: 'phones',
-  name: 'Phones',
+  slug: "phones",
+  name: "Phones",
   app: {
     id: 4,
-    bundleId: 'app.example.beta',
-    name: 'Beta',
-    platforms: ['android'],
+    bundleId: "app.example.beta",
+    name: "Beta",
+    platforms: ["android"],
   },
   sequence: {
-    key: 'app.example.alpha',
-    format: 'N',
-    scope: 'app',
-    apps: ['app.example.beta'],
-    last: [{ branch: '', value: '41' }],
+    key: "app.example.alpha",
+    format: "N",
+    scope: "app",
+    apps: ["app.example.beta"],
+    last: [{ branch: "", value: "41" }],
   },
-  shared: ['app.example.alpha'],
-  defaultScheme: { format: 'N', scope: 'app' },
+  shared: ["app.example.alpha"],
+  defaultScheme: { format: "N", scope: "app" },
   canSeed: false,
-}
+};
 ```
 
 **`GET /api/v2/projects/:slug/masonfile/commits`** answers the commits
@@ -2014,17 +2475,17 @@ host, whether its master is reachable to take a change) and `passwordHere`
 and gets 401. Changes go to `PUT /api/v2/people/:id` as before.
 
 ```ts
-import type { AccountInfo } from '@mason/api'
+import type { AccountInfo } from "@mason/api";
 
 export const account: AccountInfo = {
   id: 12,
-  name: 'Tess Tester',
-  role: 'tester',
+  name: "Tess Tester",
+  role: "tester",
   password: true,
-  emails: [{ email: 'tess@example.com', confirmed: true }],
+  emails: [{ email: "tess@example.com", confirmed: true }],
   editable: false,
   passwordHere: true,
-}
+};
 ```
 
 ### Install apps and Devices
@@ -2054,23 +2515,23 @@ An app or build the person may not see is 404; Install apps for someone
 without tester access is 403. **Install** answers what the button does:
 
 ```ts
-import type { InstallAnswer } from '@mason/api'
+import type { InstallAnswer } from "@mason/api";
 
 // An iOS app: the installer's link, at the node's public origin.
 export const ios: InstallAnswer = {
-  kind: 'itms',
-  url: 'itms-services://?action=download-manifest&url=https%3A%2F%2Fmason.example.test%2Finstall%2FQ2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ%2Fmanifest.plist',
+  kind: "itms",
+  url: "itms-services://?action=download-manifest&url=https%3A%2F%2Fmason.example.test%2Finstall%2FQ2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ%2Fmanifest.plist",
   expiresAt: 1793453600000,
-}
+};
 // Anything else downloads from this node.
 export const download: InstallAnswer = {
-  kind: 'download',
-  url: '/install/Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ/artifact',
+  kind: "download",
+  url: "/install/Q2xpZW50LXByb29mLW9mLXRoZS1zZXNzaW9uLTEyMzQ/artifact",
   expiresAt: 1793453600000,
-}
+};
 // The device must be registered, or the build prepared for it, first.
-export const register: InstallAnswer = { kind: 'register' }
-export const prepare: InstallAnswer = { kind: 'prepare', buildId: 88 }
+export const register: InstallAnswer = { kind: "register" };
+export const prepare: InstallAnswer = { kind: "prepare", buildId: 88 };
 ```
 
 On the master `itms` has no `url` until the master or the host has a
@@ -2126,11 +2587,11 @@ Until the first account exists, the master's pages create it with these
 routes, gated by the six-digit setup code the master prints. They refuse
 forwarded requests.
 
-| Method and path           | What it does                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                |
-| `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201. |
-| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup. 202.                     |
+| Method and path           | What it does                                                                                                                                                                                       |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/setup`          | `{ "configured" }`, and `waitUntil` before the next code guess is checked.                                                                                                                         |
+| `POST /api/setup`         | Takes `{ "code", "username", "clientHash", "clientParameters" }`, creates the first administrator and signs them in. 201.                                                                          |
+| `POST /api/setup/restore` | Takes `{ "code", "repository", "key", "branch", "date" }` and restores the master from a backup: `latest.enc`, or with `date` (`YYYY-MM-DD`) the newest daily snapshot on or before that day. 202. |
 
 A wrong code delays the next guess (5 s, then 10, 20, …); it and any guess
 during the wait answer 429 with `retryAt`, and a guess during the wait is not
@@ -2368,3 +2829,2732 @@ curl -sS -X POST "$MASON/api/v2/cloud/nodes" \
   -H 'Content-Type: application/json' \
   -d '{"name": "linux-1", "account": "do-main", "region": "sfo3", "size": "s-4vcpu-8gb", "type": "linux", "labels": ["setup", "android-signing"]}'
 ```
+
+## 18. Test devices
+
+`/api/v2/test-devices/<path>` is the node's device engine: `mason-engine`,
+which masond runs beside every master, worker and host and which lists and
+serves the phones, simulators and emulators attached to that node's own
+computer. The master (9300), the host (9200) and a worker (9320, below)
+each serve their own engine's devices; the host answers these routes
+itself and never forwards them to the master.
+
+**The mapping.** A request for `/api/v2/test-devices/<path>` is the
+engine's `/v1/<path>`, with the method, query string, body and the
+device headers (`X-Maestro-Lease`, `X-Maestro-Api-Version`,
+`X-Maestro-Client-Machine`, `X-Maestro-Client-Outputs`,
+`X-Maestro-Request-Id`, `Content-Type`, `Accept`, `Range`) unchanged. The
+answer is the engine's: its status, headers and body, and its own error
+envelope. Bodies stream both ways with no limit of the node's own, so
+`GET /api/v2/test-devices/events` (server-sent events) and
+`GET /api/v2/test-devices/devices/<id>/stream` (a `video/mp4` stream)
+reach the client as the engine writes them, and a client that disconnects
+ends the engine's request. The caller's `Authorization`, cookies and
+Mason's own headers stop at the node; the engine is told who the caller is
+(`account:<id>` or `key:<id>`, its role and its `testDevices.*`
+permissions) in a header the node signs, and treats every caller as
+remote: it reads no path on the node's computer, never stops, and runs a
+shell step only for a caller with `testDevices.shell`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-devices/devices"
+LEASE=$(curl -sS -X POST "$MASON/api/v2/test-devices/leases" \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"device": "mock-1", "attach": {"platform": "mock"}}' | jq -r .lease.id)
+curl -sS --max-time 4 -o screen.mp4 -H "Authorization: Bearer $KEY" \
+  -H "X-Maestro-Lease: $LEASE" \
+  "$MASON/api/v2/test-devices/devices/mock-1/stream"
+curl -sS -X DELETE -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-devices/leases/$LEASE"
+```
+
+Device and lease ids carry the node's name (`mock-1@lab`); a bare
+device id names the node's own. The lease's holder is the caller, and the
+request's own `holder` text is its `label` (Lease holders, below):
+
+```json
+{
+  "ok": true,
+  "exitCode": 0,
+  "lease": {
+    "id": "00000000-0000-4000-8000-000000000001@lab",
+    "device": "mock-1@lab",
+    "holder": "key:0123456789abcdef0123456789abcdef",
+    "label": "ci run 42",
+    "state": "active",
+    "startsAt": "2026-12-01T00:14:18Z",
+    "expiresAt": "2026-12-01T08:14:18Z",
+    "ttlSec": 28800,
+    "maxSec": 28800
+  },
+  "device": { "id": "mock-1@lab", "attached": true, "…": "…" }
+}
+```
+
+**Authentication.** The node's own:
+
+- On the master, an API key (`Authorization: Bearer`) or a master session,
+  with `x-mason-csrf` and a same-origin `Origin` on any request but `GET`,
+  `HEAD` and `OPTIONS`.
+- On the host, a key the host holds (its copy of the master's keys) or a
+  host session, with `x-mason-csrf` and a same-origin `Origin` on any
+  request but `GET` and `HEAD`. Before its first sync, and past its offline
+  grace window, the host answers 503 as for its builds (section 14).
+- On a worker, a key in the worker's copy of the master's keys (Worker
+  authentication, below), with the same 503 answers before its first sync
+  and past the offline grace.
+
+No credential is 401 `Sign in or use an API key`. Only a person's session
+or an API key may use test devices; any other caller is 403 `This caller
+cannot use test devices`.
+
+**Permissions.** Each request needs one of the `testDevices.*`
+permissions (section 1), which the caller's role, its key's permission
+list and its key's creator's current role must all allow:
+
+| Request                                                                                                                                           | Needs                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `GET` or `HEAD` of `devices`, `devices/<id>`, `devices/<id>/info`, `leases`, `leases/<id>`, `events`, `status` and `hub`                          | `testDevices.read`                          |
+| `DELETE leases/<id>`: release a lease or cancel a reservation                                                                                     | `testDevices.lease` or `testDevices.manage` |
+| Anything else: lease, reserve and renew, attach, run flows and one-shot commands, install apps, take screenshots, stream, stop or delete a device | `testDevices.lease`                         |
+
+A refusal is 403 `This needs the testDevices.<x> permission`, or `This
+key's permission list does not include testDevices.<x>` for a key whose
+list lacks it (for `DELETE leases/<id>`, `<x>` is `lease`). By default a
+`tester` lists, a `developer` leases and drives devices, a `manager` also
+ends other people's leases, and an `admin` also runs shell steps. A key's
+project and branch scopes do not restrict test devices.
+
+A `runShell` step runs on the node's computer, as the user masond runs
+as, only for a caller with `testDevices.shell`; for any other it fails as
+`FORBIDDEN`. A cloud device (`location: "cloud"`) also needs
+`testDevices.cloud` (Cloud devices, below).
+
+**Not served.** `shutdown`, `config` and everything under it, `hub/link`,
+`hub/cluster`, `cloud` and everything under it, `logs/limit` and `viewer` answer 404 `Not found` without reaching the engine, as does a
+path with an empty, `.` or `..` segment or an encoded `/`.
+
+**When the engine is not there.**
+
+| Status | Answer                                                                                                                              |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 503    | `This node has no device engine: mason-engine was not found`, with `engine: {state: "missing"}`: the node runs without one.         |
+| 503    | `The device engine is <state>`, with `engine: {state}`: it is starting, restarting after an exit, or failed and waiting to restart. |
+| 502    | `The device engine did not answer`: the engine closed or refused the connection before it answered.                                 |
+
+```json
+{
+  "error": "The device engine is restarting",
+  "engine": { "state": "restarting" }
+}
+```
+
+`GET /api/v2/node` gives the engine's `state`, `restarts` and `version`.
+An engine that stays `failed` with `HUB_RUNNING` in `masond status` shares
+its home with another node's engine: give each node on that computer its
+own `MASON_DAEMON_HOME` (the README's "A worker on the master's computer").
+
+### Lease holders
+
+A lease or reservation taken through `/api/v2/test-devices` is held by
+the caller, `account:<id>` for a person's session and `key:<id>` for an
+API key, whatever the request's `holder` says. That text becomes the
+lease's `label`: control characters removed, trimmed, at most 64
+characters, and absent when the request gave none. The `mason` CLI sends
+`user@host` unless `--holder` names something else. Listings
+(`GET leases`, and each device's `lease` and `reservations` in `GET
+devices`) show both, and the label survives a restart of the engine.
+
+Only the holder uses its lease: a request that sends another principal's
+lease in `X-Maestro-Lease` (a command, a flow, a screenshot, a stream, an
+install, attaching, or claiming a reservation once it starts), or renews
+or releases it, is 403 `FORBIDDEN` `lease <id> is held by <holder>`.
+Anyone with `testDevices.read` may still see it in `GET leases/<id>` and
+the listings. The one exception is `DELETE leases/<id>` from a caller with
+`testDevices.manage`, which ends another principal's lease, or cancels its
+reservation, and nothing more: it cannot renew it or use the device under
+it. The engine's log names both (`lease <id>: released by key:8
+(testDevices.manage) for key:7`).
+
+`X-Maestro-Request-Id` is each principal's own: a retry with the same id
+from the same caller replays its first answer, and the same id from
+another caller is a new request, never a replay of a lease it does not
+hold.
+
+### The worker's listener
+
+A worker serves HTTPS on its own port, `masond worker --port` (9320 by
+default), with `--listen`, `--web-cert`/`--web-key` and `--web-plain` as on
+the master and the host; without `--web-cert` it serves its own
+certificate, whose pin `masond status` prints. It reports its address to
+its master, which sends browsers there with device tickets: its `--listen`
+address, or its host name when it listens on every address. A worker behind
+a TLS terminator, or reached at another name, names its public origin with
+`--web-origin https://<name>[:<port>]`, and reports that instead; a worker
+with `--web-plain` must name one, as its session cookie is HTTPS-only. A
+worker in the master's process (`masond master --worker`) has no listener
+of its own: the master's 9300 serves its engine.
+
+The listener serves `GET /api/v2/node` and `GET /ticket`, which need no
+credential; the worker's page (`/`, the web app's shell under `/_web` and
+its assets, see [Pages](#pages)), `/api/v2/test-devices`,
+`GET /api/v2/worker/master`, `GET /api/v2/worker/runs` and
+`GET /api/v2/session`. Any other page a browser asks for is the shell with
+404, and any other path is 404 `Not found`. An API key
+(`Authorization: Bearer`) may use test devices with the permissions above,
+and so may a person signed in at the host or the master, through a device
+ticket (Device tickets, below). The worker decides each key and session
+from its own copy of the master's keys and accounts (Worker
+authentication, below), so it keeps serving while its master is away, for
+the cluster's offline grace. A key its copy does not hold (unknown,
+revoked, expired or with the wrong secret) is 401 `An API key is
+required`, as is a request with no credential, except a browser's (one
+that accepts `text/html`), which is sent to sign in.
+
+```ts
+import type { WorkerNodeInfo } from "@mason/api";
+
+export const worker: WorkerNodeInfo = {
+  role: "worker",
+  version: "1.3.0",
+  state: "ok",
+  cli: { oldest: "1.2.0" },
+  engine: { state: "running", restarts: 0, version: "1.3.0" },
+};
+```
+
+`state` is `ok` once the worker's copy of its master's keys has been
+synced on its current link, `waitingForMaster` before that and while
+the link is down, and `offlineGraceOver` once the worker has been away
+from its master for longer than the offline grace.
+
+### Worker authentication
+
+A worker keeps a copy of what it needs to decide a key in its
+`worker.sqlite`: each live key's SHA-256 digest, role, scopes, creator,
+expiry and permission list; each account's role and whether it is
+disabled or removed; and the `cluster`, `master` and `host` settings. It
+holds no token, no key name, no password hash and no other setting (the
+sign-in methods' and storage's secrets stay on the master and the host).
+A worker inside the master's process (`masond master --worker`) keeps
+none: the master's own listener serves its engine.
+
+- **Sync.** Each time its link to the master comes up, the worker asks
+  for the whole set (`worker.sync`, in pages when it is large) and
+  reports its own listener's address and pin. The master then pushes the
+  whole set again within a moment of every change to a key, an account,
+  or one of those three settings, so a revoked key or a disabled creator
+  is refused on the worker within a second or two.
+- **A key** is decided as the host decides it: found by its id, compared
+  in fixed time, refused once expired, and no higher than its creator's
+  current role. A key whose creator is disabled or removed is 403
+  `The key’s owner is disabled`.
+- **Offline grace.** While the link is down, or up with no sync yet
+  applied on it, the worker honours its copy for the `cluster` setting's
+  `offlineGraceHours` (1–720, default 72) after it last reached its master
+  on a link it synced on, and logs
+  `Honouring cached keys until <time>` when the link closes. After that
+  every credential is 503
+  `This worker has not reached its master for <n> hours`, and
+  `GET /api/v2/node` says `offlineGraceOver`. Before its first sync, every
+  credential is 503 `This worker is waiting for its master`.
+- **Revocation while away.** A key revoked, or a creator disabled, while
+  a worker cannot reach its master keeps working on that worker until its
+  link is back or the grace runs out.
+
+### Device tickets
+
+Every worker page needs sign-in, and a worker has no sign-in of its own:
+a person signs in at the host or the master, which sends the browser on to
+the worker with a device ticket. The worker turns the ticket into its own
+session.
+
+- **A ticket** is `mdt1.<payload>.<signature>`: a JSON payload
+  `{sub, role, perms, node, iat, exp}` (the person's `account:<id>`, their
+  role and `testDevices.*` permissions, and the worker it is for), signed
+  by the master's identity key. Only the master signs tickets; it may be
+  used for five minutes. `node` is the worker's fingerprint
+  (`mldsa65:…`, as `GET /api/v2/nodes` lists it), never its name, which
+  need not be unique.
+- **`POST /api/v2/device-tickets`**, on the master or the host, for a
+  signed-in person with `testDevices.read` and the session's CSRF proof,
+  takes `{"node": "<fingerprint>", "next": "/api/v2/test-devices/devices"}`
+  and answers `{"ticket": "mdt1.…", "url": "https://<worker>/ticket?t=…"}`.
+  `next` is a path on the worker (`/` when left out); anything else is 400
+  `next must be a path`. An API key is 401
+  `Device tickets are for signed-in people; API keys call /api/v2/test-devices directly`.
+  A node that is not a connected worker (unknown, removed, a host, or
+  named by its name) is 404 `No connected worker has that fingerprint`; a
+  worker that has not reported its address on its current link (one in
+  the master's own process has none, and one whose last sync carried no
+  listener has none either) is 409 `The worker has not reported its address`.
+- **`GET /device-ticket?node=<fingerprint>&next=<path>`** is the browser's
+  form: signed in, a 302 to that `url`; signed out, a 302 to sign-in
+  (`/sign-in` on the master, `/auth/login` on the host), which comes back
+  here. The master's session cookie is SameSite=Strict, so a browser that
+  arrives from another site without it gets a page (no script, `no-store`)
+  that opens the same address again from the master's own origin.
+- **On the host** the host asks its master over the link, which re-checks
+  the account (enabled, its current role) before it signs. With its
+  master unreachable the host answers 503
+  `The host cannot open a worker while its master is unreachable`.
+- **On the worker**, `GET /ticket?t=<ticket>&next=<path>` checks `next`
+  first (a path on the worker, else 400
+  `next must be a path on this worker`), then the ticket: its signature by
+  the paired master's key, its expiry, that it names this worker's
+  fingerprint, and that the worker's copy holds the account, enabled. A
+  ticket that fails is 401 naming the check, for example
+  `The device ticket is for another node`. A good ticket sets the
+  worker's own session cookie (HttpOnly, Secure, SameSite=Lax, eight
+  hours) and 302s to `next`. Lax lets the cookie go with that redirect,
+  which continues a navigation another site started. The cookie is
+  `mason_worker_<16 hex>`, from a digest of the worker's fingerprint:
+  cookies are not scoped by port, and two workers at one host name keep a
+  session each.
+- **A worker session** acts as `account:<id>`. Its role is read from the
+  worker's copy on every request (an account disabled or removed since is
+  401), and its permissions are the ticket's, cut to that role's. Any
+  request but `GET` and `HEAD` comes from the worker's own origin (an
+  `Origin` on the `Host` it was sent to) and sends the session's proof in
+  `x-mason-csrf`, as on the host, else 403 `Invalid request proof`. Sessions and tickets
+  follow the same offline grace as keys. `GET /api/v2/session` on the
+  worker answers a session's `SessionInfo` (`accountId`, `name` from the
+  worker's copy of the accounts, `role`, `permissions`, `csrf` and empty
+  `emails`) with its `sub`, and 401 otherwise.
+- **A browser without a credential** (one that accepts `text/html`) is
+  sent to the host's `/device-ticket`, with this worker's fingerprint as
+  `node` and the path it asked for as `next`; to the master's when the
+  `host` setting has no origin. With neither origin set it is 401
+  `Sign in on the master: no address is set`.
+
+### The cluster mesh
+
+Every node of a cluster (the master, its workers and its host) runs a
+device engine, and the engines link to each other directly, node to node,
+in one mesh. A request for a device at any node's
+`/api/v2/test-devices` reaches the engine of the node the device is on
+without passing through the master, and a listing at any node lists every
+node's devices.
+
+- **Members and names.** Each member has a mesh name, which its device ids
+  and lease ids carry: `mock-1@bravo` is `mock-1` on the member named
+  `bravo`. A node gets its name from its host name when it is paired (or
+  at its first link up, for a node paired before the mesh), made unique
+  with `-2`, `-3` …; the master's comes from its own host name. Names are
+  1–32 of `a-z`, `0-9` and `-`. `mason nodes list` shows them, and an
+  administrator renames one (Renaming, below).
+- **The mesh port.** Each engine listens for the other members on its
+  mesh port, `masond <role> --mesh-port` (9330 by default); a member is
+  dialed at its node's address on that port, the master at its `master`
+  setting's origin. Two nodes on one computer need a mesh port each. The
+  firewalls Mason makes for cloud hosts and pool workers let the mesh port
+  in from anywhere: it answers nothing without a cluster certificate.
+- **Peers come from the master.** The master sends each member the list of
+  the others over its link, and sends it again whenever a node is paired,
+  removed or renamed, or changes address or version. A member keeps its
+  last list across restarts, so the mesh carries on while the master is
+  away.
+- **Either side dials, one link per pair.** A member that can dial out but
+  cannot be dialed still joins: the other side's link to it carries its
+  requests both ways. A screen stream from such a member, which needs a
+  link of its own, is `PEER_UNAVAILABLE` with `reason` `peer-not-dialable`.
+- **Test machines through the relay.** A test machine paired at
+  `machine:<id>:<port>` (section 8) is a member no peer can dial. Its
+  links go through the master: every pair with it as one end is
+  `via: "relay"` in the peer list the master sends, the others stay
+  `via: "direct"` and never touch the master. In that list the relayed
+  member's address is the placeholder `https://relay.invalid:<mesh port>`,
+  which the relay transport ignores (the mesh's TLS is pinned to the
+  peer's mesh name); `GET /api/v2/mesh` shows it with `via: "relay"` and
+  an empty `addr`. Two relayed members link to each other through the
+  master, and screen streams and screenshots between them take bulk links
+  the same way. Mesh links through the relay, section 20, says how.
+
+**Certificates.** The master holds the cluster's mesh CA and issues each
+member a mesh certificate for its mesh name. Links use mutual TLS 1.3
+against the CA: a member without a certificate from it, with an expired
+or revoked one, or with one for a name that is not in the list, is
+refused. A certificate lasts the `cluster` setting's `offlineGraceHours`
+(default 72) and is renewed while the member is connected, once less than
+half of it is left. A member's mesh key never leaves its computer, and the
+CA's key never leaves the master.
+
+**The CA and backups.** With backups configured, the master makes the CA
+and saves it only after a backup holding it has been pushed; until then
+`GET /api/v2/mesh` says `pending`, with the notice
+`The cluster mesh is waiting for a backup: …`, and the master tries again
+after the next backup that succeeds. Without backups it makes the CA at
+once and warns, in `masond status` and `GET /api/v2/mesh` (`unbacked`),
+`The mesh CA is not backed up: configure backups. …`, until a backup holds
+it. A master restored without its CA makes a new one and reissues every
+certificate.
+
+**Revocation.** Removing a node revokes its certificates in the same push,
+and every other member drops its links to it at once. A node removed while
+the master is down keeps its links until its certificate expires.
+
+**Version skew.** A member running Mason of another major version, or more
+than one minor version away, is refused: `GET /api/v2/mesh` shows it with
+`refused` (`another major version`, or `more than one minor version
+apart`), and no member links with it. Minor versions one release apart
+work together in both directions, so a cluster is upgraded one node at a
+time.
+
+**The caller across the mesh.** The node a request enters forwards the
+caller (its `sub`, role and `testDevices.*` permissions) with the request,
+and the node the device is on accepts it only over a mutually
+authenticated mesh link. Lease holders, the rules on another principal's
+lease and `testDevices.shell` work the same wherever the device is.
+
+**Renaming.** `POST /api/v2/nodes/:fingerprint/mesh-name` (section 8), or
+`mason nodes mesh-name bravo bravo-two`, renames a member: it shows the
+device ids it changes before it is confirmed, revokes the member's
+certificate and issues one for the new name, and is recorded in the audit
+log. The member's devices are then `<device>@<new name>`.
+
+**One node through a target.** `mason --target <name>/<node>` enters the
+mesh at the node `<name>` names and works on `<node>`'s devices only:
+`mason devices` lists only ids ending `@<node>`, a device id given without
+an `@` is taken as `<id>@<node>`, and a lease or reservation by selector
+picks only on `<node>` (`--hub`, if given, must name it too). A node the
+entry's mesh does not hold is `DEVICE_NOT_FOUND`
+`no hub named <node> in the mesh`.
+
+```sh
+mason devices --target lab/bravo
+mason lease --target lab/bravo --device mock-1 --holder "ci run 42"
+mason screenshot screen.png --target lab/bravo --device mock-1
+mason release --target lab/bravo --device mock-1
+```
+
+**`GET /api/v2/mesh`**, on the master, with `nodes.read`, answers the
+mesh: the CA (never its key), each member with its address, version,
+certificate and whether it is connected, and the revoked certificates that
+have not expired. `mason cluster mesh` prints it.
+
+```ts
+import type { MeshStatus } from "@mason/api";
+
+export const mesh: MeshStatus = {
+  state: "ready",
+  ca: {
+    fingerprint:
+      "sha256:3f1c0d7a9b2e4c6f8a1d3b5e7c9f0a2b4d6e8f0a1c3e5b7d9f1a3c5e7b9d0f2a",
+    createdAt: 1793450000000,
+    masterName: "main",
+    backedUp: true,
+  },
+  members: [
+    {
+      name: "main",
+      role: "master",
+      fingerprint: "mldsa65:TWFzdGVyZmluZ2VycHJpbnRzYW1wbGUwMDAwMDAwMDA",
+      addr: "https://192.168.1.10:9330",
+      version: "2.0.0",
+      via: "direct",
+      certificate: {
+        serial: "1f2e3d4c5b6a79880011223344556677",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+    {
+      name: "bravo",
+      role: "worker",
+      fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+      addr: "https://192.168.1.20:9330",
+      version: "2.1.0",
+      via: "direct",
+      certificate: {
+        serial: "7766554433221100887766554433221f",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+    {
+      name: "tm-ubuntu",
+      role: "worker",
+      fingerprint: "mldsa65:VGVzdG1hY2hpbmVmaW5nZXJwcmludHNhbXBsZTAwMDA",
+      addr: "",
+      version: "2.1.0",
+      via: "relay",
+      certificate: {
+        serial: "2f3e4d5c6b7a8998a0b1c2d3e4f50617",
+        notBefore: 1793449700000,
+        notAfter: 1793709200000,
+      },
+      connected: true,
+      meshReady: true,
+    },
+  ],
+  revoked: [
+    {
+      serial: "0a0b0c0d0e0f10111213141516171819",
+      name: "hostb",
+      revokedAt: 1793451000000,
+      notAfter: 1793709200000,
+    },
+  ],
+};
+```
+
+`state` is `ready`, `unbacked` or `pending` (The CA and backups, above),
+with `reason` when it is not `ready`. A member's `meshReady` is false until
+it has answered for its mesh key, and `certificate` is absent until it has
+one. `addr` is empty for a member no other member can dial.
+
+### Cloud devices
+
+Real phones in AWS Device Farm are test devices too, served by the
+master's engine alone, and leased from any node of the cluster.
+
+- **On the master's engine.** While `cloud.deviceFarm` names an `aws`
+  account (section 12, Device Farm), the master's masond pushes that
+  account's key, its limits and the budget's state to its own engine over
+  the engine's admin socket, at every start of the engine and on every
+  change, and removes them when Device Farm is turned off. No file, flag or
+  environment variable carries the key, and no other node gets it. The
+  engine tells the other members of the mesh it has Device Farm.
+- **From any entry.** A catalog, lease or reservation with
+  `location: "cloud"` at any node's `/api/v2/test-devices` goes to the
+  master's engine. With no account active it is `USAGE` `no hub in this
+mesh has Device Farm credentials`.
+- **Ids.** A cloud phone is `df-<8 hex>` on the master, and
+  `df-<8 hex>@<master's mesh name>` from another entry, with `location`
+  `cloud` and the model's name. Releasing the lease, or its idle release
+  or end, stops the Device Farm session.
+- **`testDevices.cloud`.** A developer has it by default. The node a
+  request enters checks it before it routes a cloud request, and the
+  master's engine checks it again, before it asks Device Farm anything, for
+  callers at its own node and those forwarded over the mesh. A refusal is
+  403 `testDevices.cloud is needed to use cloud devices`. A cloud lease
+  also needs `testDevices.lease`, as any lease does.
+- **The limits.** The active account's `maxDevices` (409 `BUSY` when that
+  many are held or launching), `idleReleaseMinutes` and `sessionMinutes`
+  (a lease longer than the session is refused before a launch).
+- **The budget.** Every session's minutes are recorded on the master and
+  priced at its account's `pricePerMinute` against the one monthly cloud
+  budget (section 12, Cloud budget), running sessions as they run. Once the
+  budget is spent, a new cloud lease is 409 `BUSY` with the budget's
+  sentence, `The monthly cloud budget of $200 is spent`; phones already
+  held run to their lease's end. An account's own `monthlyBudget` closes
+  the gate the same way for that account. `GET /api/v2/cloud/budget`
+  shows Device Farm's share:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const budget: CloudBudget = {
+  monthly: 200,
+  spent: 14.5,
+  deviceFarm: {
+    dollars: 2.04,
+    minutes: 12,
+    sessions: 2,
+    running: 1,
+    byAccount: {
+      df: {
+        dollars: 2.04,
+        minutes: 12,
+        sessions: 2,
+        running: 1,
+        monthlyBudget: 50,
+      },
+    },
+  },
+};
+```
+
+`spent` is this month's dollars across pools, test machines and their
+snapshots, test storage and Device Farm, priced when the request is
+answered (Device Farm's share, `deviceFarm`, at the same instant), and
+`notice` says why pools stop growing, once the spend nears or passes the
+budget.
+
+```sh
+mason device catalog --location cloud --platform android --target lab
+mason lease --location cloud --platform android --name 'Google Pixel 8' --target lab/bravo
+mason screenshot screen.png --target lab/bravo --device df-2fd5de78@main
+mason release --target lab/bravo --device df-2fd5de78@main
+```
+
+### Audit and system logs
+
+Every device step is recorded once, by the engine that owns the device:
+each one-shot command, each step of a step list or a flow (at every
+nesting depth, never rolled up into its flow), each flow, each app install
+or uninstall, each `eval` and `vars` call, and each lease action (acquire,
+reserve, start, renew, release, expire, end), including a request the lease
+gate refuses. A record keeps the owning node's mesh name at the time, the
+device id and lease id in the client's `<id>@<mesh name>` form, the
+principal (`key:<id>` or `account:<id>`), the client's label (the
+`X-Mason-Client-Label` header, or a lease's holder text) and address, and
+the node the client entered when it is not the owner.
+
+- **Redaction.** Before a record leaves the engine, every value whose name
+  marks it as a secret is reduced to its length, `{"redacted": <length>}`:
+  a name that contains `secret`, `password`, `passphrase`, `token`,
+  `apikey`, `api_key` or `credential`, or is exactly `pin`, in any case,
+  whether it names a request field, a setting, or an entry of an env map,
+  `--env` or `vars`. Every other value is
+  kept: an env or vars entry such as `API_HOST` keeps its value, and typed
+  text is kept (`inputText`'s args are `{"text": "<the text>"}`). The
+  engine's own daemon log, session reports, step events and step answers
+  show typed text as `"<redacted, N chars>"` instead; a record keeps it in
+  its args, and a record's `error` has it scrubbed the same way. Inside
+  free text (a message, a log line, a record's `error`), only typed text
+  of four or more characters is replaced: shorter typed text that a driver
+  echoes there stays as it is. A step's
+  args are its fields under their flow-file names, without a compound
+  step's children; a string over 4,096 characters is cut with
+  `…(+<n> chars)`, and an error's text is kept to 1,000 characters.
+- **Delivery.** The engine spools its records to disk until its node's
+  masond takes them; each node keeps them in its `logs.sqlite` outbox and
+  sends them to the master over its link in acknowledged batches. Records
+  made while the master is away arrive when the link is back, and a
+  record delivered twice is stored once, by its id.
+- **SSH sessions.** Every session through the master's SSH relay to a test
+  machine (`mason ssh`, `scp`, `--forward`, `--proxy`) is one
+  `SshSessionRecord`: written when it starts, without `end`, and
+  replaced at its end by the record with `end`, the bytes each way and each
+  `direct-tcpip` forward with its bytes. `node` is the master's mesh name;
+  `transport` is `websocket`, `host` or `local` (the master's own, in
+  process). The `audit` table still holds the session's `ssh.session` row.
+- **Retention.** The master keeps device commands and SSH sessions in its
+  own `logs.sqlite` for 30 days: a session by its end, or its start while it
+  is open. They are never in `master.sqlite`, so no backup holds them.
+- **Resource events.** Test storage's, address pairs' and snapshots' audit
+  rows (every `testStorage.*`, `addressPair.*` and `testSnapshot.*` action)
+  and `testMachine.restore` are also master system-log lines, one per
+  committed row, `<action> <target> by <actor>`: a Space's create writes
+  `testStorage.create`, `testStorage.made`, `testStorage.key` and
+  `testStorage.ready`, its delete `testStorage.delete` and
+  `testStorage.deleted`, and a reap `testStorage.reap <name> <reason>` and
+  `testStorage.deleted`. No line holds a key or its id. A row its
+  transaction rolled back writes none. They are read with the master's other
+  lines (`GET /api/v2/logs/system?node=<master>&q=testStorage.`), and shipped
+  with them.
+- **System logs** stay on each node: masond's own log (its `<role>.log`
+  under launchd, its journal under systemd, otherwise its last 5,000 lines
+  in memory) and its engine's `daemon.log`. The master reads a node's lines
+  over its link when asked.
+
+Every route below is on the master, needs both `testDevices.read` and
+`audit.read` (403 otherwise), and answers newest first. `audit.read` is a
+manager's and an administrator's; a key's permission list may leave it out,
+and no list gives it to a developer or a tester. An unknown query field or a
+malformed value is 400. `limit` is 1 to 1000 (100 when left out). `since`
+and `until` are an ISO 8601 time or a span back from now (`30m`, `2h`,
+`7d`). Every filter is an exact match. A page with more after it has
+`next`, an opaque cursor: pass it as `before` for the page after; a page
+without `next` is the last.
+
+| Route                              | Query                                                                                                                                                                                       | Answer                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GET /api/v2/logs/device-commands` | `device`, `principal`, `lease`, `node`, `kind` (`command`, `step`, `flow`, `install`, `lease`), `flow`, `result` (`ok`, `failed`, `unsure`, `refused`), `since`, `until`, `before`, `limit` | `{records: DeviceCommandRecord[], next?}`                                                                |
+| `GET /api/v2/logs/ssh-sessions`    | `principal`, `machine`, `open` (`true`: only sessions without an end), `since`, `until`, `before`, `limit`                                                                                  | `{records: SshSessionRecord[], next?}`                                                                   |
+| `GET /api/v2/logs/system`          | `node` (a mesh name, required), `source` (`masond` or `engine`; both when left out), `q` (a substring), `since`, `until`, `before`, `limit`                                                 | `{records: SystemLogLine[], next?}`; 404 `unknown node <name>`, 503 `node <name> is not connected`       |
+| `GET /api/v2/logs/status`          | none                                                                                                                                                                                        | `{store, retentionDays, oldest?, counts: {deviceCommands, sshSessions}, outbox: {master}, systemSource}` |
+
+`status` names the store (`local`), the retention in days, the oldest
+record, the counts, the rows waiting in the master's outbox, and where
+system lines are read (`link`: from the node itself).
+
+**On the host** these routes are forwarded to the master: for an API key
+with its bearer token, and for a signed-in host session as a read (no
+request proof), with the session's account, which the master checks for
+both permissions. A host session's request of any other method to
+`/api/v2/logs/*` is refused by the host with 403.
+
+```ts
+import type { DeviceCommandRecord } from "@mason/api";
+
+export const typed: DeviceCommandRecord = {
+  id: "b2f0c1d4e5a6:118",
+  at: "2026-12-02T12:00:03.250Z",
+  node: "bravo",
+  entryNode: "alpha",
+  deviceId: "pixel-8@bravo",
+  deviceModel: "Pixel 8",
+  platform: "android",
+  leaseId: "4c1d2e3f@bravo",
+  principal: "key:7",
+  clientLabel: "ci@build-3",
+  clientAddress: "192.0.2.10",
+  kind: "step",
+  name: "inputText",
+  argsRedacted: { text: "hello from the flow" },
+  result: "ok",
+  durationMs: 412,
+  flowId: "f-9a8b7c6d",
+};
+
+export const env: DeviceCommandRecord = {
+  ...typed,
+  id: "b2f0c1d4e5a6:117",
+  kind: "flow",
+  name: "flow",
+  argsRedacted: {
+    env: { API_HOST: "staging.example.test", API_TOKEN: { redacted: 32 } },
+  },
+  durationMs: 2210,
+};
+```
+
+### OpenSearch
+
+The master keeps device-command records, SSH sessions and (while shipping
+is on) every node's system lines in its own `logs.sqlite` for 30 days. An
+administrator can move them to an OpenSearch cluster instead: Mason then
+writes them there, reads `/api/v2/logs/…` from there, and keeps only a
+short local tail on each node. With OpenSearch connected, every
+`/api/v2/logs/…` read keeps its route, permission, filters and answer;
+querying OpenSearch directly is an addition.
+
+**Connecting.** The `logShipping` settings area (`GET|PUT
+/api/v2/settings/logShipping`, or `mason settings set logShipping --file
+<json>`) holds the store and the connection. Managers read it; only
+administrators write it. A write is a patch: a field left out keeps what is
+stored, and `null` clears it. `password` is write-only (read as `{set:
+true}`; `{keep: true}` keeps it). Setting `store: 'opensearch'`, or changing
+the URL, username, password, CA or prefix while it is set, first reads `GET
+/` with them and is refused with OpenSearch's reason ("OpenSearch refused
+the credentials", "Mason needs OpenSearch 2.0 or later …", "OpenSearch is
+unreachable: …"). Basic authentication only; the URL is `https://host:port`
+with no user info or path. A cluster with a private CA takes its PEM in
+`caCertificate`, which Mason trusts for that cluster alone. The area is
+audited and in the encrypted backup, credentials included. `endpoints` is
+accepted only on a master started with `--test-endpoints`.
+
+```ts
+import type { LogShippingSetting } from "@mason/api";
+
+export const logShipping: LogShippingSetting = {
+  store: "opensearch",
+  url: "https://opensearch.example.com:25060",
+  username: "doadmin",
+  password: { keep: true },
+  indexPrefix: "mason",
+  retentionDays: 45,
+  tailMb: 4,
+  queueMb: 1024,
+};
+```
+
+**What is indexed.** Each record goes to a daily index named for its stream
+and its UTC day, under its own id, so a record delivered twice replaces
+itself: `<prefix>-device-commands-YYYY.MM.DD`,
+`<prefix>-ssh-YYYY.MM.DD` and `<prefix>-system-YYYY.MM.DD`. A row that can
+never be indexed (OpenSearch refuses it as malformed, its id is empty or
+over 512 bytes, or a device command's record id is not its row's id) is
+dropped, counted in the status (`rejected`) and kept in
+`<prefix>-rejected-YYYY.MM.DD` with the reason; it is not retried, and it
+never holds back the rows behind it. Malformed means a 400 item of a
+document-level type (`mapper_parsing_exception`, an immense term's
+`illegal_argument_exception`, a parse error). A write is retried when the
+store fails: OpenSearch unreachable, Mason's credentials refused, or any
+other failed item, such as a daily index the cluster cannot create at its
+shard limit (`validation_exception`) or a closed index, also when it fails
+the copy in `<prefix>-rejected-*`. Mason installs an index
+template for each and redacts nothing of its own: it stores the records as
+the log service makes them. Two masters writing to one cluster need
+different prefixes.
+
+**Retention.** OpenSearch keeps records `retentionDays` days (30 to 365,
+default 30); the local store always keeps 30. When the cluster has Index
+State Management, the templates attach the policy `<prefix>-logs`, which
+deletes an index one day past the retention; the master's hourly prune also
+deletes every daily index past it, so the retention holds on a cluster
+without ISM. A change of `retentionDays` updates the policy.
+
+**Switching.** Connecting installs the templates and the policy, copies the
+local store's last 30 days in (every record it keeps, a session that
+started earlier and ended within them too; new records wait in the send queue while it
+copies), switches the store and the system-line source, turns system-line
+shipping on for every node, and empties the local tables. A master restart
+mid-copy resumes where it stopped. A failed step is retried after 5, 10, 20
+… 300 s, and the master's notices name it. Setting `store: 'local'`
+disconnects: new records stay on the master again, the local tables start
+empty, and OpenSearch keeps its history. A new password or CA takes effect
+on the next write, with no switch.
+
+**The send queue.** Records wait in the master's queue until OpenSearch has
+accepted every row of a batch; an outage leaves them queued. The queue is
+bounded at `queueMb` MiB (64 to 65536, default 1024): past it, system lines
+are dropped first and counted, records are never dropped, and nodes hold
+theirs until it has room. When writes or health probes have failed for 5
+minutes, the master's notices say "OpenSearch is unreachable since …".
+
+**The short local tail.** While shipping is on, each node's engine rotates
+its `daemon.log` at half of `tailMb` (1 to 64, default 4), keeping one
+previous file, and masond trims its own service log to its last `tailMb`
+MiB.
+
+**Create on DigitalOcean.** With a DigitalOcean account under Cloud
+whose key an administrator entered (`adminKeyed`), an administrator can
+have Mason create the cluster:
+`POST /api/v2/logs/opensearch/provision` creates a one-node Managed
+OpenSearch cluster `mason-logs-<the master id's first 8 characters>` (tags
+`mason`, `mason-logs`) in the region and size given, at the newest version
+DigitalOcean lists unless one is given, and answers 202 with
+`{provisioned}` in state `creating`; a create DigitalOcean refuses answers
+400 with its reason.
+Mason reads it every 30 s; once it is `online`, Mason limits its trusted
+sources to the master's public IPv4 address, saves its URL, user and
+password (and its CA when TLS needs it) into `logShipping`, and connects,
+which starts the switch. A master restart while it is being created resumes
+the wait; at start and hourly, a changed master address updates the trusted
+source. While it is being created, a `logShipping` write that connects
+another cluster by hand is refused: delete the cluster first. A create
+DigitalOcean refuses is `failed` with its reason ("DigitalOcean POST
+/databases: 422 …") and made no cluster, so a new create is allowed. A
+cluster that failed after it was created (not online after 45 minutes, or
+online but not connected by then) is `failed` with the reason and left in
+the DigitalOcean account: a new create answers 409 until Delete cluster
+deletes it. The cluster is billed to the DigitalOcean account and is not
+counted in `cloud.monthlyBudget`. Whoever holds the account holds the
+cluster and every record in it, so an account whose key no administrator
+entered is never used: the options, the create and Delete cluster answer
+409 ("An administrator must re-enter the key of account …"), and the wait
+of a cluster being created ends `failed` with that reason. A key replaced
+while the cluster is made gets it deleted again, unrecorded.
+
+**Delete cluster.** `DELETE /api/v2/logs/opensearch/provisioned` with
+`{confirm: <the cluster's name>}` deletes a cluster Mason created, with
+every record in it, and clears `provisioned` and the connection fields that
+pointed at it. It is refused while the logs are kept in that cluster
+(disconnect first). A cluster an administrator connected by hand can only
+be disconnected.
+
+| Route                                        | Body or query                                               | Answer                                                                                                                                                                                                                                                   | Permission      |
+| -------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `GET /api/v2/logs/opensearch`                | —                                                           | `OpenSearchStatus`: the store, the cluster, the switch, the queue, `provisioned`                                                                                                                                                                         | `settings.read` |
+| `POST /api/v2/logs/opensearch/check`         | `{url, username, password \| {keep: true}, caCertificate?}` | `{ok, version, clusterName, health, ism}`, or 400 with the reason                                                                                                                                                                                        | administrator   |
+| `GET /api/v2/logs/opensearch/options`        | `?account=<id>`                                             | `OpenSearchOptions`: `{account, regions, versions, sizes}`; 409 for an account no administrator keyed                                                                                                                                                    | administrator   |
+| `POST /api/v2/logs/opensearch/provision`     | `{account, region, size, version?}`                         | 202 `{provisioned}`; 409 when one exists, when a failed one is still in the DigitalOcean account (delete it first), when the logs are in OpenSearch, or for an account no administrator keyed; 400 with DigitalOcean's reason when it refuses the create | administrator   |
+| `DELETE /api/v2/logs/opensearch/provisioned` | `{confirm: <cluster name>}`                                 | 204; 400 on a wrong name; 404 with none; 409 while connected to it, or when no administrator keyed its account                                                                                                                                           | administrator   |
+
+These routes are the master's only.
+
+```ts
+import type { OpenSearchStatus } from "@mason/api";
+
+export const creating: OpenSearchStatus = {
+  store: "local",
+  queue: { rows: 0, bytes: 0, boundBytes: 1073741824, droppedSystem: 0 },
+  rejected: 0,
+  provisioned: {
+    account: "do",
+    databaseId: "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30",
+    name: "mason-logs-3f2a91c0",
+    region: "nyc3",
+    size: "db-s-1vcpu-2gb",
+    version: "2",
+    state: "creating",
+    createdAt: 1796385600000,
+  },
+  retentionDays: 30,
+  retention: "master",
+  systemSource: "link",
+};
+```
+
+### Node device configuration
+
+The master holds every node's device configuration: which of its devices
+a node shares, and how. A device a node's engine finds is not shared until
+a manager adds it, and a node needs no configuration of its own. Each
+node is named by its fingerprint (a mesh rename keeps its configuration);
+the master's own fingerprint configures the master's own engine, whether or
+not it runs a worker beside it.
+
+Each shared device has its engine's local id (a serial, a UDID, an AVD, or
+`mac` for the node's own screen), and optionally a `name` (1–64
+characters; without one the device keeps the name its engine found), a
+`description` (up to 500 characters), `capabilities` (a JSON object up to
+16 KB), traffic `shaping` (both calls, as the engine's `config.json` takes
+them; a `{{secret:NAME}}` must name a [test secret](#test-secrets)) and a
+`leaseMaxSeconds` (60 up to the cluster's maximum; a value above it that
+the device already holds, seeded or set before the maximum was lowered, is
+kept, and the push caps it). `mac` takes only a name and a description.
+
+| Method and path                                                  | What it does                                                                           |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `GET /api/v2/nodes/:fingerprint/devices`                         | The node's configuration, its discovered devices beside it, and what the node applied. |
+| `PUT /api/v2/nodes/:fingerprint/devices`                         | Replaces the whole configuration: `{ "devices": [ … ], "engine"?: { "adbPath"? } }`.   |
+| `PUT /api/v2/nodes/:fingerprint/devices/:id`                     | Adds or changes one shared device.                                                     |
+| `DELETE /api/v2/nodes/:fingerprint/devices/:id[?endLeases=true]` | Unshares one device.                                                                   |
+
+Every route needs `testDevices.manage` (managers and administrators; a key
+with a permission list needs it listed: `This key's permission list does
+not include testDevices.manage`). An unknown or removed fingerprint is 404
+`No node has that fingerprint`. `master` in place of a fingerprint names
+the master's own engine, for a caller that does not know the master's
+fingerprint (the Test devices page). Every change writes an audit row
+(`testDevices.config`) and is backed up within the debounce.
+`GET /api/v2/nodes` counts each node's shared devices in `sharedDevices`.
+
+```ts
+import type { NodeDevicesView } from "@mason/api";
+
+export const view: NodeDevicesView = {
+  node: {
+    fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+    name: "bench-mac",
+    meshName: "bravo",
+    role: "worker",
+    connected: true,
+    version: "2.0.0",
+  },
+  shared: [
+    {
+      id: "<serial>",
+      name: "Pixel 8",
+      description: "Bench, left shelf",
+      capabilities: { camera: true },
+      leaseMaxSeconds: 3600,
+      unshareAfterLease: false,
+      createdAt: 1793450000000,
+      updatedAt: 1793450000000,
+    },
+  ],
+  discovered: [
+    {
+      id: "<serial>",
+      name: "Pixel 8",
+      platform: "android",
+      kind: "device",
+      shared: true,
+    },
+    {
+      id: "<udid>",
+      name: "iPhone",
+      platform: "ios",
+      kind: "device",
+      shared: false,
+    },
+  ],
+  engine: { adbPath: "/opt/android/platform-tools/adb" },
+  applied: { revision: 4, at: 1793450000200 },
+  pending: false,
+};
+```
+
+**What a node receives.** The master pushes a node its whole configuration
+over its link when the node connects and within 200 ms of every change: its
+devices, the [engine settings](#engine-settings), its adb path and only
+the [test secrets](#test-secrets) it uses. masond writes it into its
+engine's `config.json` (a cache, at mode 0600), and the engine shares
+exactly those devices, under their names, within a second, with no restart.
+`applied` is what the node answered for its last configuration, with
+`error` when it could not apply it; `pending` is true while a change waits
+for the node. A node one minor release behind cannot take a configuration:
+`notice` says `This node runs Mason <version>; its configuration applies
+after it is upgraded`. A changed adb path restarts the node's engine once,
+with the path's directory first on its `PATH`.
+
+**Unsharing a leased device.** Leases on devices that stay shared are never
+touched. A device unshared while it is leased or reserved stops being
+offered, but its holder keeps it until the lease or reservation ends; the
+master then deletes its row (`unshareAfterLease` is `true` meanwhile).
+`?endLeases=true` ends its leases at once and unshares it.
+
+**Local edits and the master away.** A hand edit of a node's `config.json`
+lasts until its next start or the next push. A node whose master is away
+keeps its last configuration and keeps sharing it; leases go on. Mason's
+engine has no local config API: `/v1/config/devices` is 404 on it.
+
+**An upgraded node keeps its sharing.** At its first start of this release a
+node reads the devices this computer's maestro-d hub shared (the hub's
+`daemon.json` start arguments, else its LaunchAgent: `--share-device`,
+`--share-tv`, per-device `--lease-max DEVICE=DURATION`, and the devices of
+its `config.json`; an older `network.json` only gives those devices their
+shaping calls), or, for a node of an earlier Mason 2.0, every local device
+it shared. Its engine shares the same devices from its first start, and at
+its first link up the master takes them as the node's configuration, with
+an audit row `testDevices.seed`, unless a manager configured the node
+first. The node answers the same seed until the master's first push
+reaches it, so an answer lost with its link is asked again; the seed's
+install hosts join the cluster's and reach every node. A device's
+`--lease-max` above the cluster's maximum is kept as it was (the push caps
+it), and a save of the node keeps it. A hub-wide `--lease-max`, `--reservation-lead`,
+`--allow-remote-shell` and the hub's AI keys are not taken (the master logs
+them); they are the cluster's `testDevices` settings and test secrets. A
+shaping call that carries a credential as written keeps working; the Nodes
+tab asks to move it to Test secrets (`literalCredential`).
+
+### Engine settings
+
+The `testDevices` settings area holds what every node's engine is
+configured with, pushed with each configuration:
+
+| Field                   | Meaning                                                                                            |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `leaseMaxMinutes`       | The longest lease, 1–10080 (default 480).                                                          |
+| `reservationLeadHours`  | How far ahead a reservation may start, 1–720 (default 24).                                         |
+| `appleTeam`             | The Apple team (a team of the `apple` area) WebDriverAgent is signed with.                         |
+| `wdaBundlePrefix`       | WebDriverAgent's bundle id prefix (reverse DNS); the team's id, lowercased, when unset.            |
+| `aiChecks`              | Whether nodes get the AI-check keys (default `false`).                                             |
+| `aiMaxBudgetUsdPerCall` | The most one AI check may spend (not negative).                                                    |
+| `installAppHosts`       | The hosts a URL `installApp` may download from: host names without scheme, port, path or wildcard. |
+
+The only per-node engine setting is its adb path, in its configuration.
+Changing the area needs `settings.change` and `testDevices.manage`.
+
+### Test secrets
+
+The `testSecrets` settings area holds the secrets nodes use: each node's
+screen credentials (`screens`, by fingerprint: `vncPassword`,
+`macosPassword`, `macosUser`), the named secrets shaping calls use
+(`shaping`, `NAME` of `A-Z`, `0-9` and `_`) and the AI-check keys (`ai`:
+`jev`, `anthropic`). It is write-only: a read shows each value as
+`{ "set": true }`, and a write keeps a stored value with `{ "keep": true }`.
+Changing it needs `testDevices.manage`. A shaping secret a device still
+names cannot be removed: `Secret <NAME> is used by <node>/<device>`.
+Removing a node drops its `screens` entry; a write that only keeps the
+passwords of a screen with none stored (from a page open before the
+removal) drops that entry and applies the rest.
+
+A node gets only what it uses: its own screen's credentials while its
+screen (`mac`) is shared, the shaping secrets its devices' calls name, and
+the AI keys while `aiChecks` is on. It keeps them under its data directory
+at mode 0600, apart from `config.json` (which names them and holds none),
+and deletes them when it is removed. Neither area reaches the host.
+
+`GET /api/v2/principals?sub=account:1,key:<id>` (master and host,
+`testDevices.read`) names lease holders: an account by its name, a key by
+its name on the master and as `key <id>` on the host; one it does not know
+is answered as given.
+
+### WebDriverAgent signing
+
+A physical iPhone or iPad runs WebDriverAgent signed with the master's
+Apple team, so no node needs a signing identity of its own. The team is
+`testDevices.appleTeam`, or the `apple` area's only team when it is unset;
+with several teams and no choice the node's `wda` status is `needsTeam`
+(`Choose a team for test devices`) and nothing is built. The bundle id is
+`<prefix>.mason.wda`, the prefix being `testDevices.wdaBundlePrefix` or the
+team's id, lowercased; the runner Xcode makes is
+`<prefix>.mason.wda.xctrunner`.
+
+When a node shares an iPhone, its push names the team (`engine.wda`), and
+its engine uses that team and bundle id for every iOS attach, whatever team
+a caller sends. After that push the master, through App Store Connect:
+
+1. registers each shared iPhone's UDID with the team, unless it is already
+   registered;
+2. keeps a current development certificate with its private key, creating
+   one when the team has none;
+3. reads the team's devices again and keeps a development profile for
+   `<prefix>.mason.wda.xctrunner` covering them, made again when the
+   devices, the certificate or the capabilities change or it expires within
+   14 days.
+
+It then sends the node `testDevices.wdaBuild` with the certificate, its key
+and the profile. A macOS node answers at once and builds in the
+background: a throwaway keychain under its scratch directory (on the search
+list only for the build), the profile installed, a copy of its engine's
+WebDriverAgent project signed per target (the runner with the profile and
+bundle id, the framework with the team and no profile), and `xcodebuild
+build-for-testing` once per iOS version of its shared iPhones into the
+engine's cache, where the engine finds it. The keychain, the profile and
+the copy are removed afterwards, and the node keeps no identity. Its
+`testDevices.wdaBuilt` event ends the build.
+
+The node's `wda` status in `GET /api/v2/nodes/:fingerprint/devices`:
+
+```ts
+import type { WdaStatus } from "@mason/api";
+
+export const wda: WdaStatus = {
+  team: "ABCDE12345",
+  profileExpires: 1825000000000,
+  builds: [{ osVersion: "18.6", digest: "9f2c…" }],
+  state: "ready",
+};
+```
+
+`state` is `building` from the node's answer, `ready` or `failed` (with its
+`error`, xcodebuild's last lines for a failed build) from the build's end,
+and `failed` with `The build on <node> did not finish` when no end comes
+within 30 minutes or the node's link drops. It is `pending` when no build
+was started since the master started (the node is offline, or has not been
+pushed yet). A failed build is tried again at the next push, and
+`POST /api/v2/nodes/:fingerprint/wda/build` (`testDevices.manage`; `master`
+names the master's own engine), the Nodes tab editor's "Build again", is
+`building` at once and builds again whatever the profile, after a check
+that is running unless that check sent a build; while the node is building
+it changes nothing. A node runs one build at a time: a check that finds a
+new build due (a newly shared iPhone, a new profile) while one runs sends
+it when the running build ends. A node still running a build the master
+lost track of (its link dropped, or the master restarted) refuses a new one
+naming the running build, and the master follows that build to its end,
+then checks again. The certificate and profile are checked again every six
+hours; a new profile is a new build.
+
+### Pages
+
+**Test devices** (`/test-devices`, on the master and the host, for
+`testDevices.read`: everyone signed in) replaces maestro-d 4.0's dashboard.
+Its tabs are a list (`testDevicesTabs` in
+`src/web/pages/testDevices/tabs.ts`); each names the nodes it shows on and
+the permission it needs, and `?tab=<id>` picks one (an unknown or hidden
+one shows the first). Moving between tabs keeps the address's `device` and
+`node`.
+
+- **Devices** (master and host): every shared device with its type, its
+  node, its current lease (the holder's name, the label, the time left) and
+  its upcoming reservations, as cards on a narrow screen. It reads
+  `GET /api/v2/test-devices/devices` and `…/leases` and follows `…/events`,
+  reading the table every 5 s while the events stream is down. With
+  `testDevices.lease` a person leases a free device (a duration and a
+  label), releases their own lease and views its screen; with
+  `testDevices.manage` they end another's lease after a confirmation naming
+  the holder. The viewer plays `GET …/devices/<id>/stream` with the lease's
+  `X-Maestro-Lease` through Media Source Extensions, a `blob:` URL the
+  shell's policy allows (`media-src blob:`, the shell only). A worker's
+  devices link to its own page ("Open node", through a
+  [device ticket](#device-tickets)). With `audit.read` each row also links
+  to its device's Test commands (`?tab=commands&device=<id>`).
+- **Nodes** (master, `testDevices.manage`): the master's own engine and
+  every node, each with its shared count, whether it applied its
+  configuration (`Applied`, `Waiting for <node>`, or the node's error) and
+  WebDriverAgent's status; its editor shows the devices the node found
+  beside the ones it shares, and saves with one
+  `PUT /api/v2/nodes/:fingerprint/devices`.
+- **Test commands** (master and host, `audit.read`: managers and admins):
+  the device-command records of `GET /api/v2/logs/device-commands`, newest
+  first, filtered by the address's `device` and `node` (every record
+  without them), read again every 5 s while the table is at its top. The
+  host forwards the read to the master. `/test-devices/commands` shows the
+  same table alone, for links made to it.
+
+Settings gains two sections for `testDevices.manage`: **Test devices**
+([engine settings](#engine-settings)) and **Test secrets**
+([test secrets](#test-secrets), shown only as set or not set).
+
+**A worker's page** (`/` on the worker's listener) is read-only, reached
+through "Open node" and a device ticket; a browser with no session is sent
+to sign in on the host (or the master) and comes back. It shows the
+worker's own devices with their lease state (its engine's devices, kept to
+ids ending `@<its engine's name>`; "This worker runs no device engine"
+without one, "The device engine is <state>" until it runs), the master it
+is paired to with its name, address, whether the link is up and when it
+last answered ("Master unreachable since <time>" while the link is down
+within the offline grace), and the stages it runs and the newest 20 it ran,
+for those who may read runs. Past the grace the page says the worker
+refuses sign-ins until its master answers. It reads everything every 10 s
+and opens no live socket; the worker serves no status, notifications,
+search or navigation.
+
+| Method and path                | What it does                                                                                           |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `GET /api/v2/principals?sub=…` | Lease holders' names (see [Lease holders](#lease-holders)).                                            |
+| `GET /api/v2/device-workers`   | The workers "Open node" reaches: `testDevices.read`; the host forwards it.                             |
+| `GET /api/v2/worker/master`    | On a worker: its master, the link's state and the last contact: `testDevices.read`.                    |
+| `GET /api/v2/worker/runs`      | On a worker: the stages it runs and the newest 20 it reported: `runs.read`, a scoped key its own only. |
+
+`GET /api/v2/device-workers` lists each worker a device ticket opens:
+connected, with a mesh name and a web address it reported, and not the
+master's in-process co-worker. A device whose id ends `@<meshName>` belongs
+to that worker. Through the host it is forwarded to the master under the
+person's session, and answers 503 while the master is away.
+
+```ts
+import type { DeviceWorker } from "@mason/api";
+
+export const workers: DeviceWorker[] = [
+  {
+    meshName: "bravo",
+    fingerprint: "mldsa65:Qm9Zc2V0cmFpbHNhbXBsZWZpbmdlcnByaW50MDAwMDA",
+    name: "bench-mac",
+  },
+];
+```
+
+
+`GET /api/v2/worker/master` answers the master's web origin as the
+worker's copy of the settings holds it (the `master` setting's, else the
+`host` setting's; both left out until one is set), `connected` while the
+link is up, `lastSeen` (milliseconds) and the worker's `state`.
+`GET /api/v2/worker/runs` follows the master's rule for runs: `runs.read`
+(developers and up; a tester, or a key whose list lacks it, is 403 with the
+master's sentences), and a key scoped to projects or branches sees only the
+runs they cover. Its runs are stages: a job's setup run is never listed.
+Recent runs are kept in the worker's `worker.sqlite` (`recent_runs`, the
+newest 20).
+
+```ts
+import type { WorkerMaster, WorkerRuns } from "@mason/api";
+
+export const master: WorkerMaster = {
+  name: "mason.example.com",
+  address: "https://mason.example.com",
+  connected: true,
+  lastSeen: 1796310289414,
+  state: "ok",
+};
+
+export const runs: WorkerRuns = {
+  current: [
+    {
+      key: "8f14e45f/build/1",
+      project: "pages",
+      branch: "master",
+      runId: "8f14e45f",
+      stage: "build",
+      started: 1796310280000,
+    },
+  ],
+  recent: [
+    {
+      key: "c9f0f895/build/1",
+      project: "pages",
+      branch: "master",
+      runId: "c9f0f895",
+      stage: "build",
+      started: 1796310100000,
+      result: "succeeded",
+      finished: 1796310160000,
+    },
+  ],
+};
+```
+
+## 19. Test storage
+
+`/api/v2/test-storage` makes private DigitalOcean Spaces for tests, each
+with its own access key granted `readwrite` on that Space only. It is the
+master's: a host forwards it with the caller's key, so it works through a
+host only while the master is reachable, and a host session cannot use it.
+`/api/v2/storage` (section 10) is where the host keeps builds; it is a
+different API.
+
+**Private is the bucket, not every object.** A Space is made private: no
+one lists it or reads its objects without a key. Its own key, though, can
+upload an object with a public ACL (`x-amz-acl: public-read`), and
+DigitalOcean then serves that object to anyone at the bucket URL. A
+`readwrite` key cannot be kept from setting object ACLs, and Mason does not
+check them, so a test's data stays private only while its uploads send no
+ACL header (or `private`). Deleting the Space deletes every object in it.
+
+| Method and path                     | What it does                                                                        |
+| ----------------------------------- | ----------------------------------------------------------------------------------- |
+| `POST /api/v2/test-storage`         | Makes a Space and its key; answers the key's secret, once (201).                    |
+| `GET /api/v2/test-storage`          | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days. |
+| `GET /api/v2/test-storage/:name`    | One Space, deleted ones included.                                                   |
+| `DELETE /api/v2/test-storage/:name` | Revokes its key, then empties and deletes the Space in the background (202).        |
+
+**Who may call.** Every route checks `testStorage.use` (manager) before it
+reads its body or name, and `testStorage.admin` (admin) sees and deletes
+every Space. Both are cluster permissions: a key's project and branch
+scopes do not restrict them, and a key's permission list does (a list
+without `testStorage.use` is 403
+`This key's permission list does not include testStorage.use`). The caller
+must be a person's session (`account:<id>`) or an API key (`key:<id>`);
+any other caller is 403 `This caller cannot use test storage`.
+
+**Owners.** A Space's owner is the principal that made it. A caller's own
+Spaces are those it made and, when it has an account (a session's, or the
+account that made the calling key), those that account made and those its
+other keys made. So a person sees and deletes the Spaces their CI keys
+made, and each of those keys sees the person's. A key no account made sees
+only its own. A Space the caller may not see is 404, the same as an
+unknown name.
+
+**Create.** The body is `{ "region": "sfo3", "ttlHours": 24, "name":
+"ci-artifacts-42" }`:
+
+- `region` is one of `sfo3`, `nyc3`, `ams3`, `fra1`, `lon1`, `sgp1`,
+  `syd1`, `blr1`, `tor1`, `atl1`;
+- `ttlHours` is optional, a whole number from 1 to the `testStorage`
+  area's `maxTtlHours`; without it the Space lives `defaultTtlHours`. A TTL
+  is not extended: make a new Space;
+- `name` is optional, a Space name (3 to 63 lowercase letters, digits and
+  dashes, a letter or digit at each end); without it Mason names the Space
+  `mason-ts-<16 hex digits>`.
+
+The answer is the only time the secret is shown. Mason stores the key's id,
+so it can revoke it, and never its secret:
+
+```ts
+import type { TestSpaceCreated } from "@mason/api";
+
+export const created: TestSpaceCreated = {
+  name: "ci-artifacts-42",
+  region: "sfo3",
+  endpoint: "https://sfo3.digitaloceanspaces.com",
+  bucketUrl: "https://ci-artifacts-42.sfo3.digitaloceanspaces.com",
+  accessKeyId: "DO00EXAMPLEKEYID0000",
+  secretAccessKey: "example-secret-shown-once",
+  owner: "key:0123456789abcdef0123456789abcdef",
+  createdAt: 1796083200000,
+  expiresAt: 1796169600000,
+};
+```
+
+Mason makes the Space and the key with a short-lived full-access key minted
+from the cloud account's API token (`mason-tss-<master>-<name>-setup`,
+deleted after), names the scoped key `mason-ts-<master>-<name>`, and before
+it answers checks that the key can write, read and delete in the Space. A
+new key is refused by DigitalOcean for a few seconds, so a create usually
+takes 5 to 20 seconds and at most about three minutes. The key cannot reach another
+Space, make a bucket, or change a bucket's configuration (versioning,
+lifecycle, CORS), which DigitalOcean keeps to full-access keys.
+`<master>` is the 10 hex digits that name this master's cloud resources,
+so another master on the same DigitalOcean account never touches these
+keys.
+
+**Refusals.**
+
+- 400: a body that breaks the rules above, with the rule
+  (`region is one of sfo3, nyc3, …`,
+  `ttlHours is a whole number from 1 to 720`,
+  `name is a Space name: 3 to 63 lowercase letters, digits and dashes`).
+- 409 `A test Space named <name> already exists`: the name was used for a
+  test Space before, in any state.
+- 409 `A Space named <name> already exists in this account`: Mason never
+  takes over a Space it did not make for test storage, such as the host's
+  builds Space.
+- 409 `The Space name <name> is taken by another account; choose another`.
+- 409 `The monthly cloud budget of $<n> is spent`: the month's cloud spend
+  (section 12, "Cloud budget") is at or over the budget.
+- 503 `The monthly cloud budget cannot be checked: <why>`: a part of the
+  month's cloud spend cannot be read, so the budget is closed.
+- 409 `Test storage is at its limit of <n> Spaces; delete one first`: at
+  most `maxSpaces` test Spaces (default 50) are alive at once, counting
+  those being made and those being deleted, so test storage never uses up
+  the account's 100 Spaces.
+- 409 `No DigitalOcean account for test storage: set testStorage.account`,
+  when there is no DigitalOcean cloud account or more than one and the area
+  names none; `testStorage.account names <id>, which is not a DigitalOcean
+account` when the account it names is gone.
+- 502 `Test Space <name> could not be made: <the provider's sentence>`: a
+  DigitalOcean failure after the name was reserved. Whatever was made is
+  removed again, and the row ends `deleted` with reason `failedCreate`.
+
+**A Space** in the list and the read has no key id and no secret:
+`{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",
+"state", "createdAt", "expiresAt", "bytes", "measuredAt", "deletedAt",
+"deleteReason", "error" }`. `state` is `creating`, `ready`, `deleting` or
+`deleted`; `ownerLabel` is the person's or the key's name when it was made;
+`error` is the last teardown failure while it is retried.
+
+**Delete** answers 202 with the Space, `deleting`, and works in the
+background: it revokes the key first, so its holder cannot keep writing,
+then aborts unfinished multipart uploads, deletes the objects and deletes
+the Space. Poll `GET …/:name` until `state` is `deleted`. A Space whose
+create is still running is 409
+`Test Space <name> is still being created; delete it once the create ends`;
+a deleted one is 404. A failed teardown keeps the Space `deleting` with its
+`error` and is retried 1, 2, 4 … minutes later, up to an hour apart; a
+`DELETE` of a `deleting` Space retries it now.
+
+**The `testStorage` settings area** (`GET|PUT /api/v2/settings/testStorage`,
+`settings.read` and `settings.change`, or
+`mason settings get|set testStorage`):
+
+| Field             | Default | Meaning                                                                                   |
+| ----------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `defaultTtlHours` | 168     | A Space's TTL when the request names none; 1 to 720.                                      |
+| `maxTtlHours`     | 720     | The longest TTL a request may ask; 1 to 720, at least `defaultTtlHours`.                  |
+| `maxSpaces`       | 50      | How many test Spaces may be alive at once; 1 to 90.                                       |
+| `account`         | —       | The DigitalOcean cloud account Spaces are made in; without it, the only DigitalOcean one. |
+
+A cloud account holding a live test Space cannot be removed
+(`Account <id> is used by test storage (<n> Spaces); change or remove it first`);
+its key can be changed.
+
+**The reaper.** The master runs a pass when it starts and every 10 minutes
+after. Each pass, in this order:
+
+1. **Measures**, at most once an hour per cloud account: one short-lived
+   full-access key (`mason-tsu-<master>-<account>-setup`, deleted after; one a
+   stopped master left is deleted first) lists every `ready` Space at its
+   own region and sets its `bytes` and `measuredAt`. A Space that no
+   longer exists is torn down with reason `missing`; any other failure
+   keeps the last figures.
+2. Tears down `ready` Spaces whose TTL has passed: `expired`.
+3. Tears down `ready` Spaces whose owner is gone: `ownerGone`. An account
+   owner is gone when it is disabled or removed; a key owner when the key
+   is revoked, expired or deleted, or when the person who made it is
+   disabled or removed (the rule that refuses the key itself). Removing a
+   person revokes their keys, so the Spaces their CI keys made go too.
+4. Tears down Spaces still `creating` 15 minutes after the create began
+   whose create is no longer running (a master stopped mid-create):
+   `abandoned`. The teardown also finds, by name, the keys such a create
+   made before the master stopped.
+5. Retries failed teardowns that are due.
+
+A teardown by the reaper is the same as a `DELETE`: the key first, then
+the Space. It is audited `testStorage.reap <name> <reason>` by `reaper`,
+then `testStorage.deleted <name> <reason>`. From a Space's 10th failed
+teardown, the master's notices (`mason status`, the dashboard) say
+`Test Space <name> could not be deleted: <error>` until it succeeds.
+
+**Spend.** Stored bytes count against the one cloud budget
+(`cloud.monthlyBudget`, section 12) at $0.02 per GiB-month, DigitalOcean's
+price beyond the subscription's included 250 GiB, prorated over the part
+of the month each Space was alive. The $5 monthly Spaces subscription is
+not counted. While the month's spend is at or over the budget, a create is
+409.
+
+**After a restore.** Creates, deletes and reaps back up within the
+debounce. A Space deleted after the backup was taken reads `ready` again
+in the restored master; its first pass finds it missing and marks it
+`deleted` (`missing`). A Space made after the backup is not in the
+restored master: find it by its key's name, `mason-ts-<master>-<name>`, among the
+account's Spaces keys, and delete the key and the Space by hand.
+
+## 20. Test machines and the SSH relay
+
+A client asks the master for a test machine by platform, version range and
+minimums, never by provider. The master resolves the request against its
+providers' catalog. The master answers these routes; a host forwards them
+to its master as it forwards the rest of `/api/v2`.
+
+### Platforms and resolution
+
+**`GET /api/v2/test-machines/platforms`** (`testMachines.lease`) lists every
+platform the providers offer. A caller without the permission is 403 before
+anything else is read: `Not allowed for the developer role`, or `This key's
+permission list does not include testMachines.lease`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-machines/platforms"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%3E%3D24.04+%3C26&minCores=2&minMemoryGb=4"
+```
+
+```ts
+import type { TestMachinePlatforms } from "@mason/api";
+
+export const answer: TestMachinePlatforms = {
+  platforms: [
+    {
+      os: "ubuntu",
+      version: "24.04",
+      arch: "x64",
+      lts: true,
+      capabilities: { publicIp: true, addressPair: true, snapshot: true },
+      providers: ["digitalocean do-test"],
+    },
+  ],
+  skipped: 3,
+  failed: [],
+  resolution: {
+    version: "24.04",
+    provider: "digitalocean do-test",
+    region: "nyc1",
+    size: "s-2vcpu-4gb",
+    cores: 2,
+    memoryGb: 4,
+    diskGb: 80,
+    priceHourly: 0.03571,
+    capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  },
+};
+```
+
+- **The catalog.** DigitalOcean's distribution images (`GET
+  /v2/images?type=distribution`), sizes and regions, every page, kept by the
+  master for ten minutes. An image whose slug is `<distro>-<parts>-x64` is
+  a platform: `ubuntu-24-04-x64` is ubuntu 24.04, `centos-stream-9-x64`
+  centos-stream 9. Any other image (no slug, another arch, another shape) is
+  counted in `skipped`. `lts` is set for Ubuntu's even-year `.04` releases
+  only. A platform is offered in each available region that lists both the
+  image and a size.
+- **Capabilities.** `publicIp`, `addressPair` (a DNS name and address pair)
+  and `snapshot`, per platform and region. DigitalOcean has all three in
+  every region; a platform's listed capabilities are the union over its
+  regions.
+- **Providers**, in order: the fixture provider on a master started with
+  `--test-endpoints` and a fixture file, then each DigitalOcean cloud
+  account the `testMachines` setting names (by default every DigitalOcean
+  account, in stored order). An account with no key is left out; a NoMac
+  account is never a test-machine provider.
+- **A provider that fails** is left out of that request and listed in
+  `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
+  error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
+  names the route and status, never the token. A failure is not kept: the
+  next request asks again. When providers were asked and none answered,
+  the answer is 502 `No test-machine provider answered: <provider>:
+  <reason>` with `failed`. With no provider at all the list is empty.
+
+**The request** is `request=<os>@<range>` (`<os>` alone is any version),
+with `minCores`, `minMemoryGb` and `minDiskGb` (positive whole numbers),
+`arch` (default `x64`), and the flags `lts`, `publicIp`, `addressPair` and
+`snapshot` (`true` or `false`). A range is space-separated comparators, all
+of which must hold: `>=`, `>`, `<=`, `<`, `=` or a bare version (exact),
+`^24.04` (up to the next first part, `<25`), `~24.04` (up to the next last
+part, `<24.05`) and `*`. Versions compare part by part, so `24.04` equals
+`24.4`. Anything else is 400 `Version range <text> is invalid`.
+
+**Resolution** keeps the platforms whose os and arch match, whose version is
+in range and, with `lts`, is LTS; picks the newest version; then, among that
+version's regions that have every capability the request sets, the cheapest
+size with the minimum cores, memory and disk. A price tie goes to the
+`testMachines.regions` order, then the provider order, then the provider's
+own region order. Nothing left is 422 with the reason that cut the last
+candidate, and `failed`, since a provider that did not answer might have
+matched:
+
+```json
+{ "error": "No platform satisfies debian@>=99", "failed": [] }
+```
+
+The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
+memory`, `GB of disk`) and `No region offers addressPair for ubuntu 24.04`.
+
+### Machines
+
+**`POST /api/v2/test-machines`** (`testMachines.lease`) makes a machine.
+The permission is checked before the body is read, so a caller without it
+is 403 whatever it sends.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"platform":{"os":"ubuntu","version":">=24.04 <26","lts":true},"minCores":2,"ttlMinutes":120,"purpose":"nightly e2e","labels":["ci"],"initScript":"#!/bin/bash\napt-get update\n"}' \
+  "$MASON/api/v2/test-machines"
+```
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  platform: { os: "ubuntu", version: ">=24.04 <26", lts: true },
+  minCores: 2,
+  ttlMinutes: 120,
+  purpose: "nightly e2e",
+  labels: ["ci"],
+  initScript: "#!/bin/bash\napt-get update\n",
+};
+```
+
+- **The fields.** `platform.os` and `platform.version` (a range, default
+  `*`), `arch` (default `x64`) and `lts`, as the platforms route reads them;
+  `minCores`, `minMemoryGb`, `minDiskGb`; the capability flags `publicIp`,
+  `addressPair` and `snapshot`; `ttlMinutes`, 5 to `testMachines.maxTtlMinutes`
+  (default 10080); `purpose`, 1 to 200 characters; `labels`, up to 10, each 1
+  to 60 letters, digits, `:`, `-` or `_` and none starting with `mason-`,
+  which Mason keeps for its own tags (they become the machine's tags);
+  `initScript`, a script starting with `#!`; `fromSnapshot`, a snapshot to
+  make the machine from (section 22), with which `platform` is optional.
+  Any other field, and each bad value, is 400 with a sentence naming it.
+- **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
+  that the answer is 413 `The init script is over 1 MiB`. The route reads
+  bodies up to 8 MB, so a script at the bound always reaches it, however
+  its JSON escapes it. A host forwards at most 512 KB of body: through a
+  host, a larger create gets the host's 413 `The request is over the 512 KB
+  a host forwards; send it to the master directly`. Send a large script to
+  the master's own target.
+- **The budget.** Test machines, cloud pools, test storage and Device
+  Farm share the one `cloud.monthlyBudget` (section 12). When this
+  month's spend is at or over it, or the resolved size's first hour
+  would pass it, the answer is 409 `The monthly cloud budget of $<n> is
+  spent`; while a part of it cannot be read, 503 `The monthly cloud
+  budget cannot be checked: <why>`. The first check comes before any
+  provider is asked; the first hour is reserved for two minutes once the
+  request is resolved (section 12, "Cloud budget").
+- **Resolution** is the platforms route's: 422 with the reason and
+  `failed`, or 502 when no provider answered. Nothing is written then.
+
+The answer is 201 with the machine, `creating`; the rest runs in the
+background. No answer ever holds a key, a token or the script.
+
+```ts
+import type { TestMachine } from "@mason/api";
+
+export const machine: TestMachine = {
+  id: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  cores: 2,
+  memoryGb: 4,
+  diskGb: 80,
+  region: "nyc1",
+  provider: "digitalocean do-test",
+  capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  state: "ready",
+  purpose: "nightly e2e",
+  labels: ["ci"],
+  owner: "key:3f2a9c1d",
+  createdAt: 1764633600000,
+  readyAt: 1764633712000,
+  expiresAt: 1764640800000,
+  initSha256: "9b74c9897bac770ffc029102a200c5de2b8e0c5f3f6c5ad8e1b44a7d7d4b6d1a",
+  initExit: 0,
+};
+```
+
+**What the master does.** It writes the row with a fresh ed25519 key of its
+own for the machine and a fresh host key, and has the provider make the
+machine with a first-boot script (a droplet's user data) that writes the
+master's key as root's only authorized key, installs the host key, writes
+the id to `/etc/mason-machine`, and writes
+`/etc/ssh/sshd_config.d/00-mason.conf` with `PasswordAuthentication no`,
+`KbdInteractiveAuthentication no` and `PermitRootLogin prohibit-password`.
+The machine is named by its id and tagged `mason-tm`, `mason-tm-<master>`
+and its labels. Then the master reaches it over SSH as root, checking the
+host key against the one it made. A machine the master cannot dial (an
+outbound reach, below) dials the master instead: its script also writes
+`/etc/mason/reach.json` and starts the `mason-machine-agent` unit, and the
+machine stays `creating` until the agent has connected.
+
+**States.**
+
+| State | Meaning |
+| --- | --- |
+| `creating` | The provider is making it, or it does not answer SSH with the pinned host key yet. The master tries every 5 s; a droplet's sshd shows the image's own key until the first-boot script has run. |
+| `initializing` | The init script runs, as root under a login shell. |
+| `ready` | It answered, and its script (if any) exited 0. |
+| `init-failed` | The script exited non-zero (`initExit`), ran past 60 minutes, or the connection was lost; `reason` says which. The machine stays until its TTL. |
+| `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
+| `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
+
+A provider error destroys the machine with reason `create-failed: <error>`;
+no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
+key never matched the pinned key` when only the key was wrong). Once a
+machine has answered, a connection that meets another host key destroys it
+with reason `host-key-mismatch`.
+
+**Reading.** `GET /api/v2/test-machines` lists the caller's machines,
+newest first; with `?all=1` and `testMachines.manage`, every machine.
+`GET /api/v2/test-machines/:id` answers one. A machine is its owner's (the
+key, or the signed-in person, that made it) and any `testMachines.manage`
+holder's. Any other caller is 404 `No test machine <id>`, whether or not it
+exists.
+
+**`GET /api/v2/test-machines/:id/logs?after=<seq>`** answers the init
+script's combined output after a chunk: `{state, chunks: [{seq, at,
+data}], done}`. `done` is true once no more output can come. The master
+keeps 4 MiB per machine; past that one line says so and the rest is
+dropped.
+
+**`DELETE /api/v2/test-machines/:id`** answers 202 with the machine,
+`destroying`. The provider destroys it, and the row becomes `destroyed`.
+The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
+never deleted, so an id is never reused. Each create and destroy is in the
+audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
+`reaper ttl`, `reaper stuck`, `reaper orphan` or `master create-failed`).
+
+### The reaper and spend
+
+Every 30 s the master's reaper destroys machines past their TTL (reason
+`ttl`) and machines `creating` for 15 minutes (`stuck`). It also destroys
+orphans: droplets tagged `mason-tm-<master>` that no live machine names, in
+the accounts machines were made in, once two listings a tick apart both
+show them.
+
+**`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
+(`testMachines.lease`; default `by=key` and this month, UTC) answers each
+machine's hours alive in the month times its hourly price, summed by the
+key (owner) or project (`none` until a run names one). A
+`testMachines.manage` holder sees every machine; anyone else only their
+own. Nothing is refused on these totals. Beside the rows and their
+`total`, `snapshots` is one instance-wide line: the snapshots of test
+machines stored in the month and their storage (see [section
+22](#22-snapshots-of-test-machines)), the same in every answer.
+
+```ts
+import type { TestMachineSpend } from "@mason/api";
+
+export const spend: TestMachineSpend = {
+  month: "2026-12",
+  by: "key",
+  rows: [{ key: "key:3f2a9c1d", machines: 3, hours: 5.5, dollars: 0.196 }],
+  total: 0.196,
+  snapshots: { count: 2, dollars: 0.0123 },
+};
+```
+
+`GET /api/v2/cloud/budget` also answers `spent` (this month's dollars
+across pools, test machines and their snapshots, test storage and Device
+Farm, and live reservations, priced when the request is answered), each
+kind's share of it: `pools`, `testMachines` (their snapshots' storage
+included), `testStorage` and `deviceFarm`, `pending` (dollars creates
+have reserved and not yet written as their own rows, present only while
+one is held), and `addressPairs` (the address pool's dollars, outside
+`spent` and the budget; §21). The Nodes page's Cloud pools card reads
+`This month: $<spent> of $<monthly>: pools $<a>, test machines $<b>, test
+storage $<c>, Device Farm $<d>.`, with `, pending $<p>` while a
+reservation is held. The budget warnings (80% and spent) show in the
+master's notices whether or not it has a pool.
+
+### The testMachines setting
+
+`PUT /api/v2/settings/testMachines` (`settings.change` and
+`testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?,
+snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts test
+machines use, in order (an unknown or NoMac account is refused); `regions`,
+the regions that win a price tie, first first; `maxTtlMinutes`, the longest
+TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
+`snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
+(default 168, seven days), read at each use of the snapshot (see
+[section 22](#22-snapshots-of-test-machines)). A write stores the area whole:
+a field left out is absent, and its default applies.
+
+### mason machine
+
+`mason machine platforms [<os>@<range>] [--min-cores n] [--min-memory gb]
+[--min-disk gb] [--lts] [--public-ip] [--address-pair] [--snapshot]
+[--json]` prints the platform table, or with `<os>@<range>` the
+resolution, and names each provider that did not answer on stderr as
+`mason: provider <provider> did not answer: <reason>`. It exits 0 with a
+listing or a resolution and 1 on the 422 or the 502. It runs over HTTPS only
+(`--target`, else `MASON_TARGET`, else the builds default); a control
+socket (`--data`) is refused with exit 2.
+
+```sh
+mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
+```
+
+```
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
+  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
+  capabilities: publicIp addressPair snapshot
+```
+
+`mason machine create <os>@<range> --ttl <duration> [--arch a] [--lts]
+[--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
+[--label l]… [--init file] [--public-ip] [--address-pair] [--snapshot]
+[--no-wait] [--json]` makes a machine. `--ttl` is required (`30m`, `2h`);
+`--purpose` defaults to `mason machine create <host name>`. It prints the
+id, then follows the machine every second: each state as it changes and
+the init script's output as it comes. It exits 0 at `ready`, and 1 at
+`init-failed` or `destroyed` with the reason. `--no-wait` prints the id
+only. With `--json`, stdout holds only the final machine and the rest goes
+to stderr. Through a host, `--init` is bounded by the host's 512 KB.
+
+```sh
+mason machine create ubuntu@'>=24.04' --min-cores 4 --ttl 2h --init setup.sh
+```
+
+```
+tm-abcdefghij
+creating
+initializing
+Reading package lists...
+ready
+```
+
+`mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
+`mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
+for `destroyed`) and `mason machine spend [--by key|project] [--month
+YYYY-MM] [--json]` read and end machines as the routes above do. `spend`
+prints its rows and `Total $<dollars> for <month>`, then the instance-wide
+`snapshots  <count> $<dollars>` line.
+
+### SSH certificates
+
+Every client reaches a test machine only through the master's SSH relay,
+and the relay takes only an OpenSSH user certificate its CA signed. An API
+key buys one for a machine.
+
+**`POST /api/v2/test-machines/:id/ssh-certificate`** (`testMachines.lease`,
+with access to the machine) takes `{publicKey}`, an `ssh-ed25519` public key
+line, and answers a certificate for that key:
+`ssh-ed25519-cert-v01@openssh.com`, type user, key id `<key label>/<id>`,
+one principal (the machine id), valid from five minutes ago for the
+`cluster` setting's `sshCertHours` (24 when none is stored), with
+`permit-pty` and `permit-port-forwarding`. The answer also names the user
+to log in as (the machine id) and the relay's host key to pin. Each issue
+has the next serial and is in the audit log as `ssh.certificate`.
+
+- 403 without the permission (before anything else is read), and 403 `SSH
+  certificates are for API keys` for a signed-in person's session.
+- 404 `No test machine <id>` for a machine the key may not reach, whether or
+  not it exists; 409 unless the machine is `ready` or `init-failed`; 400
+  for anything but an ed25519 key.
+- The master makes its CA and the relay's host key on the first request.
+  With backups configured they are saved only once a backup holding them
+  is pushed; a failed push saves nothing and answers 502 with the reason.
+  Without backups the CA is made at once, unbacked: the master's notices
+  say `The SSH CA is not backed up: configure backups in Settings →
+  Backups`, and each answer carries the same sentence as `warning`.
+
+```ts
+import type { TestMachineSshCertificate } from "@mason/api";
+
+export const certificate: TestMachineSshCertificate = {
+  certificate:
+    "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAx… key:3f2a9c1d/tm-abcdefghij",
+  serial: 12,
+  validAfter: 1764676500000,
+  validBefore: 1764762900000,
+  user: "tm-abcdefghij",
+  relayHostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI… mason relay",
+};
+```
+
+At every connection the relay checks the certificate against its CA, its
+principal against the user, its window, and its serial (issued for this
+machine and this key, not revoked). Then it checks that the machine is
+`ready` or `init-failed`, that the key is neither revoked nor expired, and
+that it still holds `testMachines.lease` as the machine's owner, or
+`testMachines.manage`. Its creator's current role cuts what it may do, as
+for every request. Any failure is OpenSSH's `Permission denied
+(publickey)`, whether or not the machine exists. No password, no
+keyboard-interactive and no bare key is accepted.
+
+A session's certificate is checked only when it connects: a session that
+outlives it runs on. Destroying the machine, revoking the key, and a role
+change, disable or removal of its creator end its open sessions at once.
+
+The relay bridges shells and commands (with a pty, window changes, signals
+and exit status), `sftp`, and local forwarding (`direct-tcpip`) to the
+machine. It passes on only `LANG`, `LC_*` and `TERM`, and refuses remote
+forwarding, agent and X11 forwarding. Each session is in the audit log as
+`ssh.session` with `via` `<transport> <key label>` (`websocket key:…`), and
+its end, with its byte and forward counts, in the master's log.
+
+### The SSH WebSocket
+
+**`GET /api/v2/ssh/:id`** with `Upgrade: websocket` and `Authorization:
+Bearer <key>` carries one SSH connection to the relay in binary frames,
+end to end: the master's web listener sees only ciphertext. Before the
+upgrade it answers, with a one-line `text/plain` body, 401 without a key
+(a browser session is not one), 403 without `testMachines.lease`, and 404
+`No test machine <id>` for a machine the key may not reach. The username
+must be the machine id. The socket pings every 25 s. `mason ssh --proxy`
+dials it; nothing else needs to.
+
+### SSH through the host
+
+A host answers the same `GET /api/v2/ssh/:id` upgrade, so `mason ssh
+--target <host>` works where only the host is reachable. The host does not
+check the key itself: it carries the socket to the master over its link
+(an `ssh.forward` stream holding the machine, the bearer and the client's
+address), where the master makes the checks its own upgrade makes and
+hands the stream to the relay. The SSH session still runs end to end
+between the client and the relay, so the host sees only ciphertext, and the
+session's audit row reads `via` `host key:…`. Each direction is paced by
+the link stream's credit, and either side closing closes the other.
+
+Before the upgrade the host answers, with a one-line `text/plain` body,
+401 without a key, and 503 `The Mason master is unreachable; retry later`
+while its link is down. A refusal the master makes after the upgrade
+closes the socket with code 1008 and the master's status and sentence as
+the reason (`404 No test machine <id>`), which `mason ssh --proxy` prints
+as `mason: <target> closed the SSH connection: <reason>`; a link that
+drops mid-session closes it with 1012 and the 503's sentence. A host
+waiting for its master answers 503 `This Mason host is waiting for its
+master.`.
+
+### The outbound reach and mason machine-agent
+
+Some machines cannot be dialled: a VM on a private network, a computer
+behind NAT. Their provider offers them with an outbound reach, and the
+machine opens the master's onward connection itself. The first-boot script
+writes `/etc/mason/reach.json` (0600: the master's origin and certificate
+pin, the machine's id, and a reach token, of which the master keeps only
+the SHA-256) and enables the `mason-machine-agent` systemd unit, which runs
+`mason machine-agent --config /etc/mason/reach.json`; the provider puts
+`mason` on the machine.
+
+**`GET /api/v2/test-machines/:id/reach`** with `Upgrade: websocket` and
+`Authorization: Bearer <reach token>` is the agent's link. The token is
+compared in fixed time; a missing or wrong token, an unknown id and a
+machine with an inbound reach are all 401 `The reach token is not valid for
+<id>`, and a machine being or already destroyed is 410. The link carries the
+bytes of the machine's local sshd in binary frames, and the master's onward
+SSH connection runs over it, so the machine never listens to anyone but
+`127.0.0.1`. That one connection carries every client session and stays
+open between them (with an SSH keepalive every 30 s). A second link from the
+same machine replaces the first, ending its sessions; destroying the
+machine ends the link.
+
+While no agent is connected, a client's SSH connection is refused, and the
+relay's banner says `machine <id> is not connected`, which `mason ssh`
+prints; a `ready` machine's `reason` says the same until the agent is back.
+Sessions open when the link drops end with it.
+
+`mason machine-agent --config <file> [--sshd <host:port>]` keeps the link up:
+it dials the origin pinned to the certificate, connects the link to sshd
+(`127.0.0.1:22` by default) once the master speaks, and dials again at
+once when an accepted link that lived 5 s or more ends; a dial that fails,
+or a link that ended sooner, is tried again after 1 s, doubling to 30 s. Its log (the journal, through the unit) never holds
+the token. It exits 0 on `SIGTERM`.
+
+### Mesh links through the relay
+
+A test machine that runs a masond worker joins the cluster mesh through the
+relay: pair it at `machine:<id>:<link port>` (section 8), and its mesh
+links are `via: "relay"` (The cluster mesh, section 18).
+
+- **The stream.** An engine whose peer is listed `via: "relay"` connects to
+  its masond's relay socket (`<data>/mesh/relay.sock`, owner-only, or a
+  socket in `/tmp/mason-control-<uid>` when that path is too long; masond
+  passes it to its engine as `--mesh-relay-socket`) and writes one line,
+  `{"peer": "<mesh name>", "kind": "control"}` (or `"bulk"`). That masond
+  opens the link stream `mesh.relay` with the same `peer` and `kind` on its
+  link to the master; on the master the same opens in process. The master
+  opens the far end: into a relayed peer's machine to its mesh port
+  through the SSH relay, by TCP to a direct peer's mesh address, or to its
+  own engine, and pipes the bytes both ways. They are the mesh's own TLS
+  1.3 between the two mesh certificates: the master and the machine's sshd
+  see ciphertext only.
+- **Control and bulk.** Each control link, bulk link and bulk probe opens
+  its own stream. The master writes one system-log line when a stream
+  opens, `mesh <kind> link <a> → <b> through the relay opened`, and one
+  when it closes, `… closed after <n> s, <in> bytes in, <out> bytes out`,
+  where `<a>` is the dialing member. A relayed link writes no
+  `ssh_sessions` record.
+- **Refusals.** A stream from a node that is not a mesh member, for an
+  unknown peer, for the caller itself, or for a relayed peer whose machine
+  is away or gone is aborted with the reason, and the master logs
+  `mesh.relay refused: <reason>`; the engine's dialer backs off and tries
+  again. A machine being destroyed, or held for a snapshot or restore,
+  closes its relayed links; they link again once it is back.
+- **Only those links.** A pair with no relayed end links directly and
+  never reaches the master.
+
+### The cluster.sshCertHours and sshCa settings
+
+The `cluster` setting (`signIn.change`) gains `sshCertHours`, 24 to 720:
+how long a certificate lasts. It is stored only once a write names it, and
+a write that leaves it out keeps the stored value, so an older client's
+grace-only write never drops it. Settings → Cluster shows `SSH certificates
+last <n> hours` under the grace, with a field in its form.
+
+The `sshCa` area holds the CA and the relay's host key: `publicKey` and
+`hostPublicKey` read back, the private keys never. Only the master writes
+it; `PUT /api/v2/settings/sshCa` is refused with `The master makes its SSH
+CA`. It is in every backup like every other area.
+
+### mason ssh, mason scp and mason ssh-config
+
+`mason ssh <id> [--forward <local>:<remote>]… [-- <command>…]` runs the
+system OpenSSH `ssh` as the machine's user, with every byte through the
+target's relay: its `ProxyCommand` is `mason ssh --proxy`. Before it runs,
+it makes sure it holds a certificate: `~/.mason/ssh/id_ed25519` is made once
+(0600), and a certificate is traded for it with the API key the command
+resolves (`--key-file`, else the target's stored key) and kept in
+`~/.mason/ssh/certs/<target>/<key tag>/<id>-cert.pub`, where the key tag is
+the first 16 hex digits of the key's SHA-256. A certificate belongs to the
+key that bought it: another `--key-file` trades for itself, and a
+certificate is traded again when less than an hour of it is left. The
+relay's host key is pinned in `~/.mason/ssh/known_hosts` as
+`mason-relay-<target>` (an origin given with `--url` is named
+`url-<host>-<port>`). Every path handed to OpenSSH is absolute, built from
+the home directory mason runs with, so `$HOME` set elsewhere still finds
+the store. It exits with ssh's status. `--forward` forwards a local port to
+the machine's `127.0.0.1:<remote>` (with no command, nothing else runs).
+
+```sh
+mason ssh tm-abcdefghij -- uname -sr
+mason ssh --forward 8080:8080 tm-abcdefghij
+```
+
+`mason scp <src> <dst>` runs `scp` with the same options; one side is
+`<id>:<path>`.
+
+`mason ssh --proxy <id>` copies stdin and stdout to the pinned WebSocket
+`/api/v2/ssh/<id>` and writes nothing else to stdout; a refused upgrade is
+one line on stderr, `mason: <target> refused the SSH connection: <status>
+<body>`, and exit 1. `mason ssh --ensure-cert <id>` prints the
+certificate's path, or why it has none on stderr, and always exits 0. Only
+`mason` is needed for these two; `mason ssh` and `mason scp` need OpenSSH 8
+or later.
+
+`mason ssh-config [--target t] [--key-file f]` prints a block to `Include`
+in `~/.ssh/config`, so `ssh`, `scp`, `rsync -e ssh` and anything else that
+runs OpenSSH reach `tm-*` machines through the relay:
+
+```
+Match host tm-* exec "/usr/local/bin/mason ssh --ensure-cert --target prod --key-tag 5bc78443d3a23f9e %n"
+  User %n
+  ProxyCommand /usr/local/bin/mason ssh --proxy --target prod --key-tag 5bc78443d3a23f9e %n
+  IdentityFile /home/me/.mason/ssh/id_ed25519
+  CertificateFile /home/me/.mason/ssh/certs/prod/5bc78443d3a23f9e/%n-cert.pub
+  IdentitiesOnly yes
+  UserKnownHostsFile /home/me/.mason/ssh/known_hosts
+  HostKeyAlias mason-relay-prod
+```
+
+The block names the key it was printed for: if the target's stored key
+changes, `--ensure-cert` and `--proxy` say `mason: the key for <t> changed
+since mason ssh-config printed this block; print it again`, and the block
+connects as no other key. `User %n` takes `%` tokens only from OpenSSH
+10.2. With an older `ssh` (Ubuntu 24.04 has 9.6) the block leaves `User`
+out and starts with `# OpenSSH before 10.2: name the user, ssh <id>@<id>`,
+which stderr says too: there, write `ssh <id>@<id>` and `scp <file>
+<id>@<id>:<path>`. `mason ssh` and `mason scp` work with both.
+
+A Node `ssh2` client reaches a machine the same way: run `mason ssh
+--ensure-cert` for the certificate, spawn `mason ssh --proxy` as the
+socket, and authenticate with the store's key offering that certificate.
+
+## 21. Address pairs
+
+An address pair is a DNS name and an address that go together: a
+DigitalOcean reserved IP that already has an A record in one of the same
+account's domains. The master keeps a pool of them for test machines.
+Pairs are imported from DigitalOcean, never typed in, and Mason never
+creates, changes or deletes a reserved IP. The master answers these
+routes; a host forwards them to its master as it forwards the rest of
+`/api/v2`.
+
+### The pool and its states
+
+**`GET /api/v2/addresses`** (`testMachines.lease`) lists the pool by name;
+`?available=1` lists only the `free` pairs.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/addresses"
+```
+
+```ts
+import type { AddressPairs } from "@mason/api";
+
+export const answer: AddressPairs = {
+  pairs: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      account: "do-test",
+      region: "nyc3",
+      state: "assigned",
+      machine: "tm-abcdefghij",
+      assignedAt: 1796032800000,
+    },
+    {
+      name: "pair-2.example.com",
+      ip: "203.0.113.11",
+      account: "do-test",
+      region: "sfo3",
+      state: "free",
+    },
+  ],
+};
+```
+
+A pair's `state` is one of:
+
+- `free`: in the pool and on no droplet;
+- `pending`: held for a machine still being made, or a claim in progress;
+- `assigned`: on a Mason test machine, named in `machine` (every caller with
+  `testMachines.lease` sees which machine holds a pair) since `assignedAt`;
+- `outside`: DigitalOcean has the reserved IP on a droplet that is not a
+  Mason test machine; Mason never claims or unassigns it;
+- `invalid`: the reserved IP is gone, or the name's A record could not be
+  put back; `reason` says which. `invalid` wins over the other states.
+
+The master corrects these states from DigitalOcean at start and on the
+reaper's tick (see Reconciliation and the DNS fix).
+
+### Candidates
+
+**`GET /api/v2/addresses/candidates[?account=<id>]`**
+(`testMachines.manage`) reads the account's reserved IPs, domains and A
+records from DigitalOcean now. `account` may be left out when the master
+has one DigitalOcean account; with more it is 400 `Name the account: <ids>`,
+and an unknown account, a NoMac one or one with no key is 404 `No
+DigitalOcean account named <id>`. A candidate is an A record whose address
+is one of the account's reserved IPs. A name with more than one A record
+cannot join the pool and is listed in `skipped`; an IP with several names
+lists each, and only one of them can join. `held` says who has the
+reserved IP now: nobody (`free`), a Mason test machine (`mason`), or a
+droplet outside Mason (`outside`). A DigitalOcean error is 502 with its
+sentence.
+
+```ts
+import type { AddressCandidates } from "@mason/api";
+
+export const candidates: AddressCandidates = {
+  account: "do-test",
+  candidates: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      region: "nyc3",
+      domain: "example.com",
+      inPool: false,
+      held: "free",
+    },
+  ],
+  skipped: [
+    { name: "twice.example.com", reason: "twice.example.com has 2 A records" },
+  ],
+};
+```
+
+### Import and removal
+
+**`POST /api/v2/addresses`** (`testMachines.manage`) with `{account?,
+names: [...]}` adds the named candidates, all or none, and answers 201 with
+the listing. Each name is read again from DigitalOcean: one that is not a
+candidate now is 422 `<name> is not an A record of a reserved IP in
+<account>`; a name already in the pool is 409 `<name> is already in the
+pool`, and an IP already there under another name is 409 `<ip> is already
+in the pool as <other>`. Each name imported is one `addressPair.import`
+audit row, and the pool is backed up within the debounce like every
+settings edit. The account's token must be able to read its reserved IPs
+and domains, and to update and create records in the pair's domain: the
+master puts a pair's A record back when it drifts.
+
+```ts
+import type { AddressImportRequest } from "@mason/api";
+
+export const body: AddressImportRequest = {
+  account: "do-test",
+  names: ["pair-1.example.com"],
+};
+```
+
+**`DELETE /api/v2/addresses/:name`** (`testMachines.manage`) takes a pair
+out of the pool and answers `{ "removed": "<name>" }`; DigitalOcean is not
+asked. A pair a machine holds (`pending` or `assigned`) is 409 `Release
+<name> from <machine> first`; an unknown name is 404 `No address pair
+<name>`. Each removal is one `addressPair.remove` audit row.
+
+A cloud account whose pool has pairs cannot be removed: the refusal names
+them, `Account <id> is used by address pair <name>; change or remove it
+first`.
+
+### The addressPairs setting
+
+The pool is the `addressPairs` settings area, `{pairs: [{name, ip, account,
+region, domain, label, recordId, addedAt, addedBy}]}`, so it is in every
+backup. Only the address routes change it: `PUT
+/api/v2/settings/addressPairs` is refused with 403 `Address pairs are
+changed with mason address`. Where each pair is lives in the
+`address_assignments` table (hourly state in the backup); DigitalOcean is
+always read again for it.
+
+### Capabilities: publicIp and addressPair
+
+`publicIp` and `addressPair` are separate flags. `publicIp` means the
+machine is reachable from the internet at its own address: every
+DigitalOcean region has it. `addressPair` means the machine can be given a
+pool pair: a DigitalOcean account's offer has it only in a region where the
+pool holds a pair of that account that is not `invalid` (free, held or
+outside). An account with no pool pair offers `publicIp` without
+`addressPair`, and the fixture provider's flags are its file's. `GET
+/api/v2/test-machines/platforms` and `mason machine platforms` show the
+flags so narrowed, and resolution reads them: `addressPair` with no such
+region is 422 `No region offers addressPair for <os> <version>`.
+
+### A machine made with a pair
+
+`POST /api/v2/test-machines` with `addressPair: true` resolves only to an
+account and region with a `free` pair (422 `No free address pair in a
+region that offers <os> <version>` when there is none), and
+`addressPairName` names the pair, which pins its account and region and
+implies `addressPair` (`addressPair: false` with a name is 400
+`addressPairName needs addressPair`; an unknown name is 422 `No address pair
+<name>`, and one that is not free 422 `Address pair <name> is <state>`).
+The pair is held (`pending`) in the machine's own transaction, so a request
+that finds none free writes nothing and never asks the provider for a
+droplet. Once the droplet's address is known, before the first SSH attempt
+and the init script, the master reads the reserved IP from DigitalOcean,
+assigns it to the droplet and records the claim; one DigitalOcean has on
+another droplet, or a provider error, destroys the machine as
+`create-failed: <the sentence>`. The init script then runs with the pair in
+its environment:
+
+```sh
+env MASON_ADDRESS_NAME='pair-1.example.com' MASON_ADDRESS_IP='203.0.113.10' bash -l -c '/root/.mason-init'
+```
+
+A machine without a pair runs `bash -l -c '/root/.mason-init'` as before.
+The SSH relay keeps dialling the droplet's own address; the reserved IP
+does not change it.
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  platform: { os: "ubuntu", version: ">=24.04 <26", lts: true },
+  ttlMinutes: 30,
+  purpose: "dns e2e",
+  addressPair: true,
+  addressPairName: "pair-1.example.com",
+};
+```
+
+While a machine holds a pair, every answer for it carries the pair:
+
+```ts
+import type { TestMachine } from "@mason/api";
+
+export const paired: TestMachine = {
+  id: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  cores: 1,
+  memoryGb: 1,
+  diskGb: 25,
+  region: "nyc3",
+  provider: "digitalocean do-test",
+  capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  addressPair: { name: "pair-1.example.com", ip: "203.0.113.10" },
+  state: "ready",
+  purpose: "dns e2e",
+  labels: [],
+  owner: "key:3f2a9c1d",
+  createdAt: 1796032800000,
+  readyAt: 1796032900000,
+  expiresAt: 1796034600000,
+};
+```
+
+### Claim and release
+
+**`POST /api/v2/test-machines/:id/address`** (`testMachines.lease`, on a
+machine the caller may reach: its owner, or a `testMachines.manage`
+holder; anyone else is 404 `No test machine <id>`) with `{name?}` assigns a
+pair to a live machine and answers 200 with it. Without a name it takes the
+first `free` pair, by name, in the machine's account and region. Refusals:
+
+- 409 `Machine <id> is <state>`: the machine is not `initializing`, `ready`
+  or `init-failed`;
+- 409 `Machine <id> cannot take an address pair`: it is not a DigitalOcean
+  machine whose account and region have pool pairs;
+- 409 `Machine <id> already has <name>`;
+- 404 `No address pair <name>`; 409 `Address pair <name> belongs to account
+  <a>; machine <id> to <b>`, `Address pair <name> is in <region>; machine
+  <id> is in <region>`, or `Address pair <name> is <state>`;
+- 409 `No free address pair in <region>`;
+- 409 `Address pair <name> is assigned outside Mason`: DigitalOcean has the
+  reserved IP on another droplet; the pair is marked `outside`;
+- 502 with DigitalOcean's sentence when the assign fails.
+
+```ts
+import type { AddressClaim, AddressClaimRequest } from "@mason/api";
+
+export const claim: AddressClaimRequest = { name: "pair-1.example.com" };
+
+export const claimed: AddressClaim = {
+  name: "pair-1.example.com",
+  ip: "203.0.113.10",
+  region: "nyc3",
+  machine: "tm-abcdefghij",
+  assignedAt: 1796032800000,
+};
+```
+
+**`DELETE /api/v2/test-machines/:id/address`** (the same permission and
+access) unassigns the reserved IP and answers `{ "released": "<name>" }`; a
+machine with no pair is 404 `Machine <id> has no address pair`.
+
+```ts
+import type { AddressReleased } from "@mason/api";
+
+export const released: AddressReleased = { released: "pair-1.example.com" };
+```
+
+Every destroy releases the machine's pair, without holding the teardown
+up: the master unassigns the IP (DigitalOcean also drops it with the
+droplet) and closes the claim with the reason's word: `ttl`, `stuck`,
+`create-failed`, `host-key-mismatch`, or `destroy` for anything else. Every
+step that changes where one pair is assigned (a claim, the assign at
+create, a release, a destroy's release) runs one at a time under that
+pair's lock, so a claim of a pair whose release is still unassigning it
+waits for it. Each claim and release is one `addressPair.claim` or
+`addressPair.release` audit row (target `<name> <machine>`), hourly state
+rather than a settings edit.
+
+### Reconciliation and the DNS fix
+
+DigitalOcean is the truth about where a reserved IP is. The master reads
+each account's reserved IPs once at start, before the address routes
+answer, and then on the reaper's tick at most once a minute, and corrects
+its records pair by pair, each under the pair's lock. A pair whose lock is
+held by a claim, release or destroy in flight is skipped that pass. When the
+account's listing and the records disagree, the master reads that one IP
+again and acts on that answer, so a claim or release that finished after the
+listing is never undone:
+
+- a claim whose IP DigitalOcean shows on no droplet, on another droplet, or
+  not at all is released (`outside`, audit `addressPair.release` by `master
+  reconcile`);
+- a claim the master stopped in the middle of (a `pending` row of a machine
+  that is `initializing`, `ready` or `init-failed`) becomes `assigned` when
+  the IP is on that machine's droplet (audit `addressPair.claim` by `master
+  reconcile`), and is closed otherwise; a `pending` row of a machine still
+  being made is left to its create;
+- an IP on the droplet of a live Mason machine that holds no pair is
+  recorded as that machine's claim (`via` `reconcile`); one on a machine
+  that already holds a pair is left there and the pair marked `outside`;
+- an IP on the droplet of a machine being torn down is left as it is:
+  DigitalOcean drops it with the droplet;
+- an IP on a droplet that is no Mason machine is `outside`, never claimed
+  or unassigned, until a pass finds it unassigned again;
+- a reserved IP DigitalOcean no longer has is `invalid` (`the reserved IP
+  <ip> is gone`) until a pass finds it again.
+
+A failing listing is logged once and the states stand until a read works.
+On the same tick, a claim whose machine is destroyed or gone (a release a
+restart missed) is closed as `missed`, unassigning the IP only when
+DigitalOcean still has it on that droplet.
+
+At start and then every ten minutes the master also checks each pool
+pair's A records: exactly one, holding the pair's IP. A record holding
+another address is updated back; a deleted one is made again with the
+pair's label (its new id stored in the pool); each fix is one
+`addressPair.dnsFix` audit row by `master reconcile`. This is the only DNS
+record Mason writes, so the account's token must be able to update and
+create records in the pair's domain. Several A records for the name are
+`invalid` (`<name> has <n> A records`), and a fix DigitalOcean refuses (no
+access, the zone gone) is `invalid` (`<name> could not be put back: <the
+sentence>`), until a check finds the record right again.
+
+### Spend
+
+A reserved IP on no droplet costs $5 a month, billed by the hour (672
+hours a month) up to $5; one on any droplet, or one that no longer exists,
+costs nothing. **`GET /api/v2/addresses/spend[?month=YYYY-MM]`**
+(`testMachines.lease`; this month by default, UTC; another month name is
+400 `month is YYYY-MM`) answers each pool pair's hours from when it joined
+the pool, by where it was, and what its unassigned hours cost:
+
+```ts
+import type { AddressSpend } from "@mason/api";
+
+export const spend: AddressSpend = {
+  month: "2026-10",
+  pairs: [
+    {
+      name: "pair-1.example.com",
+      ip: "203.0.113.10",
+      account: "do-test",
+      unassignedHours: 504,
+      assignedHours: 240,
+      outsideHours: 0,
+      goneHours: 0,
+      dollars: 3.75,
+    },
+  ],
+  total: 3.75,
+};
+```
+
+The pool is not counted against `cloud.monthlyBudget`: it never makes a
+pool or a test machine wait for the budget. `GET /api/v2/cloud/budget`
+reports this month's pool dollars beside the budget, as `addressPairs`,
+outside `spent`:
+
+```ts
+import type { CloudBudget } from "@mason/api";
+
+export const budget: CloudBudget = {
+  monthly: 200,
+  spent: 12.5,
+  testMachines: 4.25,
+  addressPairs: 3.75,
+};
+```
+
+### mason address
+
+```
+mason address list [--available] [--json]
+mason address candidates [--account <id>] [--json]
+mason address import <name>... [--account <id>] [--json]
+mason address remove <name>
+mason address spend [--month YYYY-MM] [--json]
+mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] …
+mason machine address claim <id> [<name>] [--json]
+mason machine address release <id>
+```
+
+Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
+control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
+MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
+and a `Skipped <name>: <reason>` line for each skipped name, `import`
+prints `Added <name> (<ip>, <region>)` for each name, `remove` prints
+`Removed <name>`, and `spend` prints `NAME IP ACCOUNT UNASSIGNED ASSIGNED
+OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line. `mason machine create --address-pair-name <name>` sends
+`addressPair` and `addressPairName`; `mason machine address claim` prints
+`Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from
+<id>`. `mason machine list` shows each machine's `FLAGS` (its capability
+words, joined by commas, or `-`) and `ADDRESS` (its pair, or `-`), and
+`mason machine show` an `address: <name> (<ip>)` line after
+`capabilities`. `--json` prints the answer as it is. A refusal exits 1
+with `HTTP <status>: <error>`.
+
+## 22. Snapshots of test machines
+
+A test machine whose record carries the `snapshot` capability, made in a
+DigitalOcean cloud account that has a key, can be snapshotted. DigitalOcean's
+catalog offers `snapshot` in every region. A fixture-provider machine never
+can, whatever its fixture entry says: the provider decides, and its answer is
+409 `Test machine <id>'s provider takes no snapshots`.
+
+Snapshots belong to the Mason instance, not to the key that took them. Any
+caller with `testMachines.lease` lists, shows, uses and deletes every snapshot;
+`creator` is kept for display only, and each audit row names its caller.
+Taking a snapshot of a machine needs that machine: its owner, or a
+`testMachines.manage` holder (as `GET /api/v2/test-machines/:id`). A
+snapshot outlives its machine: destroying a machine leaves its snapshots.
+
+### Taking a snapshot
+
+**`POST /api/v2/test-machines/:id/snapshots`** (`testMachines.lease`)
+takes `{name?, ttlHours?, mode?}` and answers 202 with the snapshot,
+`creating`. The permission is checked before the body is read; a machine
+the caller may not reach is 404 `No test machine <id>`, as an unknown id is.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"before-upgrade","ttlHours":48,"mode":"stop"}' \
+  "$MASON/api/v2/test-machines/tm-abcdefghij/snapshots"
+```
+
+```ts
+import type { TestSnapshotRequest } from "@mason/api";
+
+export const request: TestSnapshotRequest = {
+  name: "before-upgrade",
+  ttlHours: 48,
+  mode: "stop",
+};
+```
+
+- **`name`** is 1 to 60 characters of `a-z`, `0-9`, `.`, `_` and `-`,
+  starting with a letter or digit and not with `ts-`; otherwise 400
+  `Snapshot name <n> is invalid`. Names are unique among snapshots that are
+  `creating` or `available`: a taken name is 409 `Snapshot name <n> is taken
+  by ts-…`. A `failed`, `deleting` or `deleted` snapshot holds no name. The
+  default name is `<machine id>-<UTC YYYYMMDDHHmm>`, with `-2`, `-3`, …
+  appended while that is taken.
+- **`ttlHours`** is 1 to 720. Without it the snapshot follows
+  `testMachines.snapshotTtlHours` (default 168), read at each use. Taking a
+  snapshot sets its `expiresAt` to now plus its TTL; later uses of it renew
+  that, so the TTL measures the time since its last use.
+- **`mode`** is `live` (the default) or `stop`. Both first run `sync` as
+  root on the machine (a `sync` that fails, or runs past 60 seconds, is
+  logged and the snapshot goes on). `live` snapshots the running droplet:
+  the machine stays `ready` and its SSH sessions stay open. `stop` holds the
+  machine `snapshotting` (its sessions end, and no new one is admitted),
+  shuts it down gracefully (DigitalOcean's `shutdown`), snapshots it,
+  powers it on, and puts it back in the state it was in (`ready` or
+  `init-failed`) once SSH answers; if SSH does not answer within 15
+  minutes the machine becomes `init-failed`, `The stop snapshot <ts-id>
+  left the machine unreachable`. A shutdown that fails, or is not done
+  within 2 minutes, is logged and replaced by a power-off (a power cut);
+  while DigitalOcean still runs that shutdown it refuses the power-off,
+  which is asked again every 5 seconds for up to an hour, and is dropped
+  if the shutdown completes meanwhile. The snapshot's own state depends
+  on its action alone.
+- **Consistency.** A `live` snapshot is crash-consistent: it holds what had
+  reached the disk when DigitalOcean took it, as after a power cut;
+  `sync` first narrows what is lost, but anything written after it, and
+  whatever the running services hold in memory, may be missing or
+  half-written. A `stop` snapshot whose shutdown completed is consistent:
+  the services stopped and the disks were flushed and unmounted before the
+  image was taken. One that fell back to a power-off is crash-consistent,
+  like `live`.
+- **Refusals**, in this order: the provider (409, above); the budget, when
+  this month's cloud spend is at or over `cloud.monthlyBudget` (409 `The
+  monthly cloud budget of $<n> is spent`) or cannot be read (503 `The
+  monthly cloud budget cannot be checked: <why>`); a machine busy with another
+  snapshot or a restore (409 `Test machine <id> is busy: snapshot ts-… is
+  being taken`); a machine that is not `ready` or `init-failed` (409 `Test
+  machine <id> is <state>`); a taken name (409). Any other body field is 400.
+
+DigitalOcean runs a snapshot as a droplet action. Mason saves the action's
+id as soon as it is posted, so a master that restarts resumes waiting for
+it: the snapshot ends `available` or `failed` as it would have without the
+restart, never `failed` for the restart itself. An action Mason posted but
+had not saved is found in the droplet's action list. Only a snapshot whose
+action was never posted fails, `The master restarted before the action was
+sent`, and its machine, if a `stop` snapshot held it, is powered on and put
+back. A snapshot not complete an hour after its action started is `failed`.
+A poll of the action that DigitalOcean rate-limits or fails (a 429, a 5xx,
+no answer) is missed, not the end of the wait: the action runs on, and the
+next poll 5 seconds later reads it. Restores wait the same way.
+
+### The snapshot answer
+
+Every route answers a snapshot as `TestSnapshot`: never a provider id, an
+action id or a key.
+
+```ts
+import type { TestSnapshot } from "@mason/api";
+
+export const snapshot: TestSnapshot = {
+  id: "ts-abcdefghij",
+  name: "before-upgrade",
+  machine: "tm-abcdefghij",
+  platform: { os: "ubuntu", version: "24.04", arch: "x64" },
+  provider: "digitalocean do-test",
+  region: "nyc3",
+  regions: ["nyc3"],
+  size: "s-2vcpu-4gb",
+  sizeGb: 2.31,
+  minDiskGb: 80,
+  mode: "stop",
+  priorState: "ready",
+  ttlHours: 48,
+  state: "available",
+  creator: "key:4aff6171ef1ce866d8b45d2421a36880",
+  createdAt: 1796029800000,
+  completedAt: 1796029980000,
+  expiresAt: 1796202600000,
+};
+```
+
+`state` is `creating`, `available`, `failed` (with `reason`), `deleting` or
+`deleted` (with `deletedVia`: `request` for a `DELETE`, `ttl` for the
+reaper). `regions`, `sizeGb` and
+`minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
+machine state before the hold; `ttlHours` is the TTL in force.
+
+### Reading and deleting
+
+- **`GET /api/v2/snapshots`** (`testMachines.lease`) lists every snapshot
+  that is not `deleted`, whoever took it, newest first. `?machine=<id>`
+  narrows it to one machine and `?deleted=1` includes deleted ones; any
+  other query field is ignored.
+- **`GET /api/v2/snapshots/:id`** reads a snapshot by id (any state), or the
+  live (`creating` or `available`) one with that name. A name that only
+  `failed`, `deleting` or `deleted` snapshots carry is 404 `No snapshot <s>`:
+  read those by id.
+- **`DELETE /api/v2/snapshots/:id`** (id or live name) answers 202 with the
+  snapshot `deleting`, then deletes it at DigitalOcean and makes it
+  `deleted`; its name is free at once. A `failed` snapshot with no disk is
+  `deleted` at once. A `creating` snapshot is 409 `Snapshot <id> is
+  creating`, and one in use 409 `Snapshot <id> is in use by <machine>`. A
+  provider failure leaves it `deleting`; deleting it again retries.
+
+A key without `testMachines.lease` is 403 on every snapshot route before
+any id or body is read. Each snapshot taken and deleted writes an audit row,
+`testSnapshot.create` or `testSnapshot.delete`, with the snapshot as target
+and the caller's label as `via`; neither is a settings edit.
+
+### Restoring a machine in place
+
+**`POST /api/v2/test-machines/:id/restore`** (`testMachines.lease`) takes
+`{snapshot}`, an id or the name of an available snapshot, and puts the
+machine back on that snapshot's disk. Any snapshot of the same machine may
+be used, whoever took it, by any caller who may reach the machine (its
+owner, or a `testMachines.manage` holder). It answers 202 with the machine,
+`restoring`, and its `restore` `running`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"snapshot":"before-upgrade"}' \
+  "$MASON/api/v2/test-machines/tm-abcdefghij/restore"
+```
+
+```ts
+import type { TestRestoreRequest } from "@mason/api";
+
+export const request: TestRestoreRequest = { snapshot: "before-upgrade" };
+```
+
+The machine keeps its id, its public address, any address pair assigned to
+it and its expiry. While it is `restoring` its SSH sessions end and no new
+one is admitted. DigitalOcean restores the droplet; Mason powers it on if
+it is off and, once SSH answers against the machine's own host key (the
+disk is its own), puts it back in the state it was in (`ready`, or
+`init-failed` with its old reason). If SSH does not answer within 15
+minutes the machine becomes `init-failed`, `Restore from <ts-id> left the
+machine unreachable`, and stays so until its TTL. A failed restore action
+also puts the machine back, so the machine's `state` alone cannot tell a
+failed restore from a done one. Every machine answer therefore carries its
+latest restore:
+
+```ts
+import type { TestMachineRestore } from "@mason/api";
+
+export const restore: TestMachineRestore = {
+  id: 1,
+  snapshot: "ts-abcdefghij",
+  state: "done",
+  startedAt: 1796030400000,
+  endedAt: 1796030520000,
+};
+```
+
+`state` is `running`, `done` or `failed` (with `reason`: the provider's
+sentence, `Restore from <ts-id> left the machine unreachable`, or `The
+machine was destroyed during the restore`). `done` means the action
+completed and the machine answered SSH and is back in its prior state. A
+caller waits until the machine is out of `restoring` and `restore.state` is
+not `running`. A machine never restored has no `restore`.
+
+- **Refusals:** the provider takes no snapshots (409); an unknown snapshot,
+  or a name no available or creating snapshot has (404 `No snapshot <s>`);
+  a machine busy with a snapshot or another restore (409 `Test machine <id>
+  is busy: …`); a machine that is not `ready` or `init-failed` (409); a
+  snapshot that is not `available` (409 `Snapshot <id> is <state>`); a
+  snapshot of another machine (422 `Snapshot <id> is of test machine
+  <other>, not <id>`). A restore costs nothing: the budget is not checked.
+- **Use.** An accepted restore sets the snapshot's `expiresAt` to now plus
+  its TTL; a refused one does not. While it runs, the snapshot is in use (409
+  to delete) and the machine is busy (409 to snapshot).
+- **A master restart.** The restore's DigitalOcean action id is saved as
+  soon as it is posted; a restarted master resumes waiting for it (or finds
+  it in the droplet's action list) and finishes the restore as it would have.
+  A restore whose action was never posted fails, `The master restarted
+  before the action was sent`, and the machine is put back.
+- **Audit.** Each accepted restore writes `testMachine.restore`, with the
+  machine as target and the caller's label as `via`.
+
+### Making a machine from a snapshot
+
+**`POST /api/v2/test-machines`** with `fromSnapshot` (an id, or the name of
+an available snapshot) makes a new test machine on that snapshot's disk.
+Any caller with `testMachines.lease` may use any snapshot, whoever took it.
+`platform` may then be left out: the machine's platform is the snapshot's.
+Given, its `os` and `arch` must be the snapshot's and its range must hold
+the snapshot's version, else 422 `Snapshot <id> is ubuntu 24.04 x64, which
+does not satisfy debian@>=12`. The other fields keep their rules.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"fromSnapshot":"before-upgrade","ttlMinutes":60,"purpose":"bisect"}' \
+  "$MASON/api/v2/test-machines"
+```
+
+```ts
+import type { TestMachineRequest } from "@mason/api";
+
+export const request: TestMachineRequest = {
+  fromSnapshot: "before-upgrade",
+  ttlMinutes: 60,
+  purpose: "bisect",
+};
+```
+
+- **Resolution.** The machine is made in the snapshot's cloud account, in
+  one of the snapshot's regions that the account's catalog offers now, with
+  the request's minimums and flags and a disk at least the snapshot's
+  minimum (`minDiskGb`). It does not need the platform's base image to be
+  in the catalog any more; `lts` holds for an LTS snapshot only. No region
+  offered is 422 `No region of snapshot <id> is offered now`; no size or
+  capability that fits is the usual 422 sentence. The account without a key
+  is 409 `Snapshot <id>'s cloud account <a> has no key`, and one that
+  `testMachines.accounts` no longer names 409 `Snapshot <id>'s cloud account
+  <a> is not in testMachines.accounts`.
+- **Refusals,** after the request and budget checks: an unknown snapshot,
+  a deleted one, or a name no live snapshot has is 404 `No snapshot <s>`;
+  one that is not `available` is 409 `Snapshot <id> is <state>`. The
+  snapshot is checked again as the machine is written, so a delete that
+  lands while the create resolves makes it 409 with nothing written.
+- **The machine** is an ordinary test machine, answered 201: its own id,
+  machine key and host key (the first-boot script replaces the snapshot's),
+  its own TTL, spend and owner, and no address pair unless it asks for
+  one. It runs no init script unless the request carries one, so without
+  one it goes from `creating` to `ready`. Its answer carries `fromSnapshot`,
+  the snapshot's id; a machine made from a base image has none.
+- **Use.** An accepted create sets the snapshot's `expiresAt` to now plus
+  its TTL; a refused one does not. While the machine is `creating`, the
+  snapshot is in use (409 to delete).
+- **Audit.** `testMachine.create` with the machine as target, and
+  `testSnapshot.use` with the snapshot as target, each with the caller's
+  label as `via`.
+
+### Expiry, the reaper and spend
+
+A snapshot's TTL is its `ttlHours`, else `testMachines.snapshotTtlHours`
+(168 by default), at most 720 hours. Taking it, a restore from it and a
+machine made from it each set its `expiresAt` to now plus that TTL, so the
+TTL measures the time since the snapshot was last used: a shared snapshot
+in use stays, one nobody uses expires. Reading and listing do not renew it.
+
+The master's reaper (every 30 s) deletes:
+
+- **expired snapshots**: an `available` snapshot past its `expiresAt`, and
+  not in use (a restore running from it, or a machine being made from it),
+  becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
+  is `testSnapshot.delete` with `via` `reaper ttl`. A `failed` snapshot
+  holds no disk and is left as it is.
+- **failed deletes**: a `deleting` snapshot whose provider delete failed is
+  tried again each tick; after 10 failed attempts the master's log names it
+  on each tick.
+- **orphans**: DigitalOcean snapshots named `mason-tm-<master>-…`, in the
+  accounts snapshots were taken in, that no `creating`, `available` or
+  `deleting` snapshot names, once two listings a tick apart both show them
+  (audit `testSnapshot.delete`, the provider's name as target, `via`
+  `reaper orphan`). A snapshot still being taken, also one a restart left
+  open, is never an orphan. The pools' snapshots (`mason-pool-…`) are not
+  touched.
+
+Snapshots have no owner: revoking the key that took one, or disabling its
+account, deletes nothing.
+
+Snapshot storage is billed to the Mason instance as a whole: each
+snapshot costs its `sizeGb` × $0.06 a month, from when it became
+`available` until it is `deleted`, counted in `cloud.monthlyBudget` with
+the pools and test machines. A snapshot is refused once that budget is
+spent; a restore costs nothing and is not. `GET
+/api/v2/test-machines/spend` answers the month's snapshots as one
+`snapshots: {count, dollars}` line beside the per-key or per-project rows,
+and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
+
+### mason machine snapshot and mason snapshot
+
+`mason machine snapshot <machine> [--name n] [--ttl <duration>] [--live |
+--stop] [--no-wait] [--json]` prints the snapshot's id, then each state
+until it is `available` (exit 0) or `failed` (exit 1). `--ttl` is a
+duration (`90m`, `2h`) or whole days (`7d`), rounded up to whole hours.
+With `--stop` it then waits until the machine is out of `snapshotting` and
+prints `machine <state>`: exit 0 when the machine is back in its prior state,
+1 with `Snapshot failed: <reason>`, `The machine did not come back:
+<reason>` or `Test machine <id> is <state>` otherwise. `--no-wait` prints
+the id alone. A master lost during the wait is exit 1, `Lost the master; the
+snapshot goes on: mason snapshot show <id>` (or, waiting for a `stop`
+snapshot's machine, `…; the machine is resuming: mason machine show
+<machine>`).
+
+```sh
+mason machine snapshot tm-abcdefghij --stop --name before-upgrade --ttl 2d
+```
+
+```
+ts-abcdefghij
+creating
+available
+machine ready
+```
+
+`mason machine restore <machine> <s> [--no-wait] [--json]` prints
+`restoring: restore <n> from <ts-id>`, then waits until the machine is out
+of `restoring` and that restore has ended, prints `machine <state>`, and
+judges by the restore alone: `done` is exit 0 (also for an `init-failed`
+machine put back `init-failed`); `failed` is exit 1, `Restore failed:
+<reason>`. Another restore after it is exit 1, `Another restore replaced
+this one: mason machine show <machine>`; a master lost during the wait is
+exit 1, `Lost the master; the restore goes on: mason machine show
+<machine>`. `mason machine show` prints a `restore` line (`<ts-id>
+<state>`, and the reason when it failed).
+
+```sh
+mason machine restore tm-abcdefghij before-upgrade
+```
+
+```
+restoring: restore 1 from ts-abcdefghij
+machine ready
+```
+
+`mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>]
+[…]` makes a machine from a snapshot; the platform argument is optional
+with the flag (and `--arch` and `--lts` need it). With no `--init` it
+prints the id, `creating` and `ready`. `mason machine show` prints a `from
+snapshot` line when the machine has one.
+
+```sh
+mason machine create --from-snapshot before-upgrade --ttl 1h
+```
+
+```
+tm-cdefghijkl
+creating
+ready
+```
+
+`mason snapshot list [--machine id] [--deleted] [--json]` prints every
+snapshot (id, name, machine, platform, region, size in GB, state, expiry,
+creator); `mason snapshot show <s> [--json]` one; `mason snapshot delete
+<s> [--no-wait]` deletes one and waits until it is `deleted`. `<s>` is a
+snapshot id (`ts-…`), or the name of a snapshot being taken or available;
+use the id for a failed or deleting one. All of them run over HTTPS only; a
+control socket is exit 2.

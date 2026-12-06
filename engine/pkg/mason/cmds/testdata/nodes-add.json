@@ -1,0 +1,53 @@
+{
+  "argv": [
+    "nodes",
+    "add",
+    "--address",
+    "127.0.0.1:19215",
+    "--key",
+    "golden-pairing-key"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "nodes.add",
+      "args": {
+        "address": "127.0.0.1:19215",
+        "key": "golden-pairing-key"
+      }
+    },
+    "result": {
+      "fingerprint": "mldsa65:goldenWorkerFingerprint0000000000000000000",
+      "role": "worker",
+      "name": "golden",
+      "host": "127.0.0.1",
+      "port": 19215,
+      "type": "",
+      "labels": [],
+      "slots": 1,
+      "connected": false
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/nodes",
+      "body": {
+        "address": "127.0.0.1:19215",
+        "key": "golden-pairing-key"
+      },
+      "status": 201,
+      "answer": {
+        "fingerprint": "mldsa65:goldenWorkerFingerprint0000000000000000000",
+        "role": "worker",
+        "name": "golden",
+        "host": "127.0.0.1",
+        "port": 19215,
+        "type": "",
+        "labels": [],
+        "slots": 1,
+        "connected": false
+      }
+    }
+  ]
+}

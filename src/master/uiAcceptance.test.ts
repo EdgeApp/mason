@@ -287,17 +287,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       'the builds, people and group on the host',
     )
     wrapper = path.join(root, 'browser')
-    const pins = [
-      ...[c.master, host].map((node) =>
-        node.web!.certificate!.pin.replace(/^sha256\/\//, ''),
-      ),
-      spki(identity.certificate),
-    ].join(',')
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh\nexec ${quote(browserBin)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)} "$@"\n`,
-      { mode: 0o700 },
-    )
+    trust()
     const require = createRequire(import.meta.url)
     // The client root is the npm package, or the maestro-d checkout holding it.
     const client = [
@@ -314,6 +304,26 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     await c?.close()
     await identity?.close()
   })
+
+  /**
+   * Writes the browser wrapper: Chrome trusting the suite's master's and
+   * host's certificates, the identity fixture's, and each given node's (a
+   * case's own cluster serves its own identity certificates). Each attach
+   * starts a fresh Chrome from it, so it applies from the next one.
+   */
+  const trust = (...nodes: RunningNode[]): void => {
+    const pins = [
+      ...[c.master, host, ...nodes].map((node) =>
+        node.web!.certificate!.pin.replace(/^sha256\/\//, ''),
+      ),
+      spki(identity.certificate),
+    ].join(',')
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nexec ${quote(browserBin!)} --host-resolver-rules=${quote('MAP identity.example.test 127.0.0.1')} --ignore-certificate-errors-spki-list=${quote(pins)} "$@"\n`,
+      { mode: 0o700 },
+    )
+  }
 
   /** A fresh Chrome (its own profile) at a window size, on a node's origin. */
   const browser = async (
@@ -897,7 +907,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  it('E3 a tester keeps the navigation, with only Install apps and Devices, on every page of both nodes, at phone width and on a desktop; a developer lands on Projects & apps on the master', async () => {
+  it('E3 a tester keeps the navigation, with only Install apps, Devices and Test devices, on every page of both nodes, at phone width and on a desktop; a developer lands on Projects & apps on the master', async () => {
     const db = c.master.master!.database.db
     const alpha = Number(
       db.prepare('SELECT id FROM apps WHERE slug=?').get(ALPHA)!.id,
@@ -936,12 +946,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.script(
         "if (location.pathname !== '/apps' || !/^\\?platform=\\w+$/.test(location.search)) throw new Error('Home is ' + location.pathname + location.search)",
       )
-      await menu(b, phone, ['/apps*', '/devices'])
+      await menu(b, phone, ['/apps*', '/devices', '/test-devices'])
       if (node === 'master' && !phone)
         await b.shot('master-home-tester-after.png')
       await b.open('/apps')
       await b.visible('Choose an app to browse recent builds')
-      await menu(b, phone, ['/apps*', '/devices'])
+      await menu(b, phone, ['/apps*', '/devices', '/test-devices'])
       if (node === 'host' && phone)
         await b.shot('host-tester-install-after.png')
       await b.tap(`a.m-list__row[href^="/apps/${alpha}?"]`)
@@ -954,14 +964,14 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.script(
         "if (!document.cookie.split('; ').includes('mason-platform=android')) throw new Error('The platform was not remembered: ' + document.cookie)",
       )
-      await menu(b, phone, ['/apps*', '/devices'])
+      await menu(b, phone, ['/apps*', '/devices', '/test-devices'])
       await b.tap('a.m-list__row[href*="/branches/"]')
       await b.visible('^Android builds · newest first$')
       await settled(
         b,
         "if (![...document.querySelectorAll('main .m-catalog-build .m-btn')].some((b) => b.textContent.endsWith('Install'))) throw new Error('No Install on ' + location.pathname)",
       )
-      await menu(b, phone, ['/apps*', '/devices'])
+      await menu(b, phone, ['/apps*', '/devices', '/test-devices'])
       if (phone) await b.shot(`${node}-tester-branch-after.png`)
       if (node === 'host' && phone) {
         // The keyboard on the phone layout: from the top, Tab walks the skip
@@ -1019,7 +1029,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'Android and desktop apps can be downloaded without iOS device registration|Device registration is being configured',
       )
       await heading(b, 'Devices')
-      await menu(b, phone, ['/apps', '/devices*'])
+      await menu(b, phone, ['/apps', '/devices*', '/test-devices'])
       if (node === 'host' && phone)
         await b.shot('host-tester-devices-after.png')
       // Install apps opens on the remembered platform.
@@ -1031,12 +1041,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       // Your account on both nodes.
       await b.open('/account')
       await b.visible('^Your account$')
-      await menu(b, phone, ['/apps', '/devices'])
+      await menu(b, phone, ['/apps', '/devices', '/test-devices'])
       // To her, projects do not exist.
       await b.open('/projects')
       await b.visible('There is no such page')
       await heading(b, 'Not found')
-      await menu(b, phone, ['/apps', '/devices'])
+      await menu(b, phone, ['/apps', '/devices', '/test-devices'])
     }
     for (const size of ['390x844', '1280x860']) {
       const phone = size === '390x844'
@@ -1062,13 +1072,19 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await d.visible('their latest builds and runs')
       // The web app's sidebar, at /: Projects & apps is current.
       await d.script(
-        `const items = [...document.querySelectorAll('.m-sidebar nav[aria-label="Destinations"] a')].map((a) => a.getAttribute('href') + (a.getAttribute('aria-current') === 'page' ? '*' : '')).join(); if (items !== ${JSON.stringify(['/projects*', '/artifacts', '/apps', '/devices'].join())}) throw new Error('The sidebar is ' + items + ' on ' + location.pathname); if (location.pathname !== '/') throw new Error('Home is ' + location.pathname)`,
+        `const items = [...document.querySelectorAll('.m-sidebar nav[aria-label="Destinations"] a')].map((a) => a.getAttribute('href') + (a.getAttribute('aria-current') === 'page' ? '*' : '')).join(); if (items !== ${JSON.stringify(['/projects*', '/artifacts', '/apps', '/devices', '/test-devices'].join())}) throw new Error('The sidebar is ' + items + ' on ' + location.pathname); if (location.pathname !== '/') throw new Error('Home is ' + location.pathname)`,
       )
       await d.shot('master-home-developer-after.png')
       await d.tap('.m-sidebar a[href="/apps"]')
       await d.visible('Choose an app to browse recent builds')
       await heading(d, 'Install apps')
-      await menu(d, false, ['/projects', '/artifacts', '/apps*', '/devices'])
+      await menu(d, false, [
+        '/projects',
+        '/artifacts',
+        '/apps*',
+        '/devices',
+        '/test-devices',
+      ])
     } finally {
       await d.close()
     }
@@ -2435,6 +2451,144 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
+  it('N8 test devices: a manager shares a device on the Nodes tab and it appears on Devices within 5 s; a tester sees no Nodes tab; the host shows Devices only', async () => {
+    const binary = path.resolve(
+      process.env.MASON_ENGINE_BIN ?? 'dist/engine/bin/mason-engine',
+    )
+    if (!existsSync(binary))
+      throw new Error(`mason-engine not found: ${binary}`)
+    const n8 = await cluster(path.join(root, 'n8'), {
+      engine: {
+        binary,
+        env: {
+          ...process.env,
+          MASON_ENGINE_DISCOVERY: 'mock',
+          MAESTRO_D_MOCK_DEVICES: 'n8-1,n8-2',
+        },
+      },
+    })
+    const log = 'test-devices-n8.log'
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    try {
+      const n8Host = await n8.startHost('n8-host')
+      const master = n8.master.master!
+      await master.settings.set(localOperator, 'host', {
+        origin: origin(n8Host),
+        workerOrigin: n8Host.web!.url,
+      })
+      const p = clientParameters(
+        Buffer.from('n8-tess'.padEnd(16, '-')).toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Tess Tester',
+        username: 'tess',
+        role: 'tester',
+        emails: ['tess@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.tess!, p),
+          clientParameters: p,
+        },
+      })
+      await n8.until(
+        () =>
+          n8Host
+            .host!.cache.db.prepare(
+              "SELECT 1 FROM accounts WHERE name='Tess Tester'",
+            )
+            .get() != null,
+        20_000,
+        'Tess on the host',
+      )
+      trust(n8.master, n8Host)
+      // The tester's Devices tab is open, live, before anything is shared.
+      const tester = await browser('mason-n8-tess', n8.master, '1280x860')
+      pages.push(tester)
+      await masterSignIn(tester, 'tess', PASSWORDS.tess!)
+      await tester.visible('Install apps')
+      await tester.open('/test-devices')
+      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        'document.querySelector(\'nav[aria-label="Test devices"]\') == null && document.querySelector(\'[data-device^="n8-1@"]\') == null',
+        'Devices only, without n8-1',
+      )
+      note('tester: Devices only; n8-1 not listed before sharing')
+      // A tester asking for Nodes gets Devices.
+      await tester.open('/test-devices?tab=nodes')
+      await tester.visible('No shared devices')
+      await holds(
+        tester,
+        "!document.body.textContent.includes('Found on')",
+        'no Nodes tab for a tester',
+      )
+      // The manager shares n8-1 on the master's own engine.
+      const manager = await browser('mason-n8-paul', n8.master, '1440x900')
+      pages.push(manager)
+      await masterSignIn(manager, 'paul', PASSWORDS.paul!)
+      await manager.visible('Projects & apps')
+      await manager.open('/test-devices?tab=nodes')
+      await manager.visible('master')
+      await holds(
+        manager,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await manager.tap('.m-list__row button')
+      await manager.visible('Found on')
+      await holds(
+        manager,
+        'document.querySelector(\'button[aria-label^="Share n8-1"]\') != null && document.querySelector(\'button[aria-label^="Share n8-2"]\') != null',
+        'n8-1 and n8-2 found',
+      )
+      await manager.tap('button[aria-label^="Share n8-1"]')
+      await press(manager, 'Save', 'dialog[open]')
+      const saved = Date.now()
+      await holds(
+        tester,
+        'document.querySelector(\'[data-device^="n8-1@"]\') != null',
+        'n8-1 on the tester’s open Devices tab',
+      )
+      const took = Date.now() - saved
+      note(
+        `n8-1 appeared on the tester's open Devices tab ${took} ms after Save`,
+      )
+      assert(took <= 5000, `n8-1 appeared after ${took} ms`)
+      await holds(
+        manager,
+        "document.querySelector('dialog[open]')?.textContent.includes('Applied')",
+        'the editor says Applied',
+      )
+      await manager.shot('test-devices-n8-nodes.png')
+      // n8-2 is never shared.
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await holds(
+        tester,
+        'document.querySelector(\'[data-device^="n8-2@"]\') == null',
+        'n8-2 never listed',
+      )
+      await tester.shot('test-devices-n8-tester.png')
+      note('n8-2 never listed')
+      // The host: Devices only, the same shared device, for a tester.
+      const onHost = await browser('mason-n8-host', n8Host, '1280x860')
+      pages.push(onHost)
+      await hostSignIn(onHost, 'tess', PASSWORDS.tess!, '/test-devices')
+      await holds(
+        onHost,
+        "location.pathname === '/test-devices' && document.querySelector('nav[aria-label=\"Test devices\"]') == null && (document.querySelector('table[aria-label=\"Shared devices\"]') != null || document.body.textContent.includes('No shared devices')) && document.querySelector('[data-device^=\"n8-2@\"]') == null",
+        'the host’s Devices tab, without Nodes',
+      )
+      await onHost.shot('test-devices-n8-host.png')
+      // The harness's nodes run no mesh: the host's engine lists only its own.
+      note('host: Devices only, its own engine’s listing, n8-2 not')
+    } finally {
+      for (const page of pages) await page.close()
+      await n8.close()
+    }
+  })
+
   it('E12 a person signs in through a provider on the master (OpenID Connect) and on the host (OAuth 2), and the shell is theirs on both', async () => {
     const master = c.master.master!
     const settings = master.settings
@@ -2740,6 +2894,147 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
     } finally {
       await b.close()
+    }
+  })
+
+  it('N9 the worker’s page: a developer opens it through a device ticket and reads its two runs, the master connected and no engine; a tester has no Runs', async () => {
+    const master = c.master.master!
+    const n9 = await c.startWorker({ name: 'n9', labels: ['n9'], setup: false })
+    const fingerprint = c.fingerprints.get('n9')!
+    const pages: Browser[] = []
+    try {
+      const repo = c.repo('fixtures/pages')
+      repo.commit(
+        {
+          'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('page', { triggers: [{ request: true }] }, (w) => {
+    w.stage('page', { on: { labels: ['n9'] }, run: page })
+  })
+}
+export async function page(ctx: Stage) {
+  ctx.log.info('on the worker n9')
+}
+`,
+        },
+        'master',
+        'Pages Masonfile',
+      )
+      master.saveProject(localOperator, 'pages', {
+        name: 'Pages',
+        repository: repo.url,
+        rules: [{ pattern: 'master', mode: 'request' }],
+        apps: [],
+      })
+      for (let n = 0; n < 2; n++) {
+        const created = await c.api('POST', '/api/v2/runs', {
+          project: 'pages',
+          branch: 'master',
+          workflow: 'page',
+        })
+        assert.equal(created.status, 202, created.text)
+        const done = await c.until(
+          () => {
+            const run = master.run(created.json.id) as Json
+            return ['succeeded', 'failed', 'cancelled', 'unstable'].includes(
+              run.status,
+            )
+              ? run
+              : undefined
+          },
+          120_000,
+          `pages run ${n + 1}`,
+        )
+        assert.equal(done.status, 'succeeded', master.scheduler.logs(done.id))
+      }
+      await c.until(
+        () => n9.worker!.journal.recentStages().length === 2,
+        30_000,
+        'both stages in n9’s recent runs',
+      )
+      assert.deepEqual(
+        n9
+          .worker!.journal.recentStages()
+          .map((run) => [run.project, run.stage]),
+        [
+          ['pages', 'page'],
+          ['pages', 'page'],
+        ],
+      )
+      trust(n9)
+      const ticket = `/device-ticket?node=${encodeURIComponent(fingerprint)}&next=%2F`
+      const hop = async (b: Browser): Promise<void> => {
+        await b.open(ticket)
+        await holds(
+          b,
+          `location.origin === ${JSON.stringify(origin(n9))} && document.querySelector('h1')?.textContent === 'This worker'`,
+          'the worker’s page through the ticket',
+        )
+      }
+      const developer = await browser('mason-n9-dev', c.master, '1440x900')
+      pages.push(developer)
+      await masterSignIn(developer, 'dev', PASSWORDS.dev!)
+      await holds(developer, "location.pathname !== '/sign-in'", 'signed in')
+      await hop(developer)
+      await holds(
+        developer,
+        'document.querySelectorAll(\'[aria-label="Recent runs"] [data-run]\').length === 2',
+        'both runs in Recent',
+      )
+      await developer.visible('Connected')
+      await developer.visible('This worker runs no device engine')
+      await developer.visible('Dev Developer')
+      await holds(
+        developer,
+        "[...document.querySelectorAll('[aria-label=\"Recent runs\"] [data-run]')].every((row) => row.textContent.includes('pages · page') && row.textContent.includes('master') && row.textContent.includes('Succeeded'))",
+        'each run’s project, stage, branch and result',
+      )
+      await developer.shot('worker-page-runs.png')
+      // The three widths of screens.test.ts, each a fresh browser through the ticket.
+      for (const [width, height] of [
+        [390, 844],
+        [834, 1194],
+        [1440, 900],
+      ] as const) {
+        const sized = await browser(
+          `mason-n9-${width}`,
+          c.master,
+          `${width}x${height}`,
+        )
+        pages.push(sized)
+        await masterSignIn(sized, 'dev', PASSWORDS.dev!)
+        await holds(sized, "location.pathname !== '/sign-in'", 'signed in')
+        await hop(sized)
+        await holds(
+          sized,
+          'document.querySelectorAll(\'[aria-label="Recent runs"] [data-run]\').length === 2',
+          `both runs at ${width}`,
+        )
+        await holds(
+          sized,
+          'document.documentElement.scrollWidth <= innerWidth',
+          `no horizontal scroll at ${width}`,
+        )
+        await sized.shot(`worker-page-${width}.png`)
+        await sized.close()
+      }
+      // A tester: the page, no Runs section.
+      const tester = await browser('mason-n9-tess', c.master, '1440x900')
+      pages.push(tester)
+      await masterSignIn(tester, 'tess', PASSWORDS.tess!)
+      await holds(tester, "location.pathname !== '/sign-in'", 'signed in')
+      await hop(tester)
+      await tester.visible('Connected')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await holds(
+        tester,
+        "![...document.querySelectorAll('h2')].some((h) => h.textContent === 'Runs')",
+        'no Runs section for a tester',
+      )
+    } finally {
+      for (const page of pages) await page.close()
     }
   })
 })

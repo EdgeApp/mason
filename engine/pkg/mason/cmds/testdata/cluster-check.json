@@ -1,0 +1,48 @@
+{
+  "argv": [
+    "cluster",
+    "check"
+  ],
+  "exit": 1,
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cluster.check",
+      "args": {}
+    },
+    "result": {
+      "master": {
+        "version": "1.2.2",
+        "revision": 25
+      },
+      "nodes": [
+        {
+          "name": "worker",
+          "role": "worker",
+          "fingerprint": "mldsa65:goldenWorkerFingerprint0000000000000000000",
+          "linked": true,
+          "version": "1.2.2",
+          "problems": []
+        },
+        {
+          "name": "host",
+          "role": "host",
+          "fingerprint": "mldsa65:goldenHostFingerprint00000000000000000000",
+          "linked": false,
+          "version": "1.2.1",
+          "cache": {
+            "revision": 20,
+            "lag": 5,
+            "outbox": 2,
+            "refused": 1
+          },
+          "problems": [
+            "not linked",
+            "runs Mason 1.2.1, the master 1.2.2"
+          ]
+        }
+      ],
+      "green": false
+    }
+  }
+}

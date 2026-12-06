@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "backup"
+  ],
+  "exit": 1,
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "backup",
+      "args": {}
+    },
+    "result": {
+      "configured": false,
+      "backedUp": false
+    }
+  }
+}

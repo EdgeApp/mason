@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type express from 'express'
@@ -19,13 +19,19 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { LOCKOUT, MasterAuth, SetupGate, SignInRefused } from './auth.js'
 import { MasterDatabase } from './database.js'
 import { createPasswordRecord } from './passwords.js'
-import { asForwardRequest, isAccountChange, isRunAction } from './forward.js'
+import {
+  asForwardRequest,
+  isAccountChange,
+  isRunAction,
+  isRunRead,
+} from './forward.js'
 import { policy, type Action } from './permissions.js'
 import { localOperator, roles, type Role } from './roles.js'
 import { masterApp } from './web.js'
 import { seedSecret } from '../test/secrets.js'
 import { assertShell } from '../test/webShell.js'
 import { NO_HOST_ERROR } from '../shared/api/index.js'
+import { ProviderError, type CloudProvider } from './cloud/digitalocean.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -117,13 +123,34 @@ const sessionCookie = (reply: Reply): string => {
   return `__Host-mason-master=${match[1]}`
 }
 
+/**
+ * The suite's DigitalOcean: every call is refused as the real API refuses
+ * the fake key the cloud-budget test stores, so no request leaves the
+ * machine. It records each call.
+ */
+const refusedCalls: string[] = []
+const refusingDigitalOcean = new Proxy({} as CloudProvider, {
+  get: (_target, name): unknown =>
+    name === 'then' || name === 'supportsSnapshots'
+      ? undefined
+      : async (): Promise<never> => {
+          refusedCalls.push(String(name))
+          throw new ProviderError(
+            'DigitalOcean GET /v2/account: 401 Unable to authenticate you',
+            'auth',
+          )
+        },
+})
+
 describe('Master sign-in, setup, people and permissions', function () {
   this.timeout(180_000)
   let c: Cluster
   let host: RunningNode
   const admin = localOperator
   before(async () => {
-    c = await cluster(root('accounts-'))
+    c = await cluster(root('accounts-'), {
+      masterOptions: { cloud: { provider: () => refusingDigitalOcean } },
+    })
     host = await c.startHost('host')
   })
   after(async () => {
@@ -564,6 +591,20 @@ describe('Master sign-in, setup, people and permissions', function () {
         (await request(node, 'GET', '/sign-in', { cookie })).status,
         303,
       )
+      // Signed in already, sign-in goes on to a device ticket, and to / otherwise.
+      for (const [from, to] of [
+        ['/device-ticket?node=w', '/device-ticket?node=w'],
+        ['/projects', '/'],
+      ] as const) {
+        const reply = await request(
+          node,
+          'GET',
+          `/sign-in?return=${encodeURIComponent(from)}`,
+          { cookie },
+        )
+        assert.equal(reply.status, 303, from)
+        assert.equal(reply.headers.get('location'), to, from)
+      }
     } finally {
       await node.close()
     }
@@ -1209,16 +1250,18 @@ describe('Master sign-in, setup, people and permissions', function () {
     // Host: an empty worker address is left out by the form, and accepted.
     const host = await c.api('PUT', '/api/v2/settings/host', {
       origin: 'https://builds.example.test',
-      offlineGraceHours: 48,
     })
     assert.equal(host.status, 200, host.text)
     assert.equal(host.json.workerOrigin, undefined)
-    assert.equal(host.json.offlineGraceHours, 48)
+    const cluster = await c.api('PUT', '/api/v2/settings/cluster', {
+      offlineGraceHours: 48,
+    })
+    assert.equal(cluster.status, 200, cluster.text)
+    assert.equal(cluster.json.offlineGraceHours, 48)
     assert.match(
       (
         await c.api('PUT', '/api/v2/settings/host', {
           origin: 'http://insecure.example.test',
-          offlineGraceHours: 48,
         })
       ).json.error,
       /https/i,
@@ -1460,6 +1503,19 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/session',
       'GET /api/v2/session',
       'DELETE /api/v2/session',
+      // mason login's start and poll (M3 of P2).
+      'POST /api/v2/cli/login',
+      'POST /api/v2/cli/login/token',
+    ]
+    // A signed-in person's routes, which every key is answered 401: the
+    // CLI sign-in's read, approve and deny (cliLogin.test.ts checks roles),
+    // and a device ticket.
+    const personal = [
+      'GET /api/v2/cli/login/:code',
+      'POST /api/v2/cli/login/:code/approve',
+      'POST /api/v2/cli/login/:code/deny',
+      // A device ticket opens a worker for a person (deviceTickets.test.ts).
+      'POST /api/v2/device-tickets',
     ]
     const table: Record<string, Action> = {
       'GET /api/v2/settings/backup': 'settings.read',
@@ -1492,11 +1548,17 @@ describe('Master sign-in, setup, people and permissions', function () {
       'PUT /api/v2/settings/signIn/methods/:id': 'signIn.change',
       'DELETE /api/v2/settings/signIn/methods/:id': 'signIn.change',
       'PUT /api/v2/settings/cloud/budget': 'settings.change',
+      'GET /api/v2/settings/cloud/deviceFarm': 'settings.read',
+      'PUT /api/v2/settings/cloud/deviceFarm': 'settings.change',
       'PUT /api/v2/settings/nodeTypes/:type': 'settings.change',
       'DELETE /api/v2/settings/nodeTypes/:type': 'settings.change',
       'POST /api/v2/storage/disk': 'settings.change',
       'POST /api/v2/storage/locations/:id/use': 'settings.change',
       'DELETE /api/v2/storage/locations/:id': 'settings.change',
+      'POST /api/v2/test-storage': 'testStorage.use',
+      'GET /api/v2/test-storage': 'testStorage.use',
+      'GET /api/v2/test-storage/:name': 'testStorage.use',
+      'DELETE /api/v2/test-storage/:name': 'testStorage.use',
       'GET /api/v2/people': 'people.read',
       'POST /api/v2/people': 'people.change',
       'GET /api/v2/people/:id': 'people.read',
@@ -1570,6 +1632,30 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/apple/signing': 'settings.read',
       'GET /api/v2/cloud/accounts/:id/domains': 'nodes.read',
       'GET /api/v2/cloud/budget': 'settings.read',
+      // Test machines: a manager reaches the route (the refusing stub
+      // answers 502 for the platforms), a developer is refused first.
+      'GET /api/v2/test-machines/platforms': 'testMachines.lease',
+      // The rest: a manager's key is 404 (an unknown id), 400 ({} to
+      // create) or 200; a developer's is refused before the id or body.
+      'POST /api/v2/test-machines': 'testMachines.lease',
+      'GET /api/v2/test-machines': 'testMachines.lease',
+      'GET /api/v2/test-machines/spend': 'testMachines.lease',
+      'GET /api/v2/test-machines/:id': 'testMachines.lease',
+      'GET /api/v2/test-machines/:id/logs': 'testMachines.lease',
+      'DELETE /api/v2/test-machines/:id': 'testMachines.lease',
+      'POST /api/v2/test-machines/:id/ssh-certificate': 'testMachines.lease',
+      'GET /api/v2/addresses': 'testMachines.lease',
+      'POST /api/v2/addresses': 'testMachines.manage',
+      'GET /api/v2/addresses/candidates': 'testMachines.manage',
+      'DELETE /api/v2/addresses/:name': 'testMachines.manage',
+      'POST /api/v2/test-machines/:id/address': 'testMachines.lease',
+      'DELETE /api/v2/test-machines/:id/address': 'testMachines.lease',
+      'GET /api/v2/addresses/spend': 'testMachines.lease',
+      'POST /api/v2/test-machines/:id/snapshots': 'testMachines.lease',
+      'GET /api/v2/snapshots': 'testMachines.lease',
+      'GET /api/v2/snapshots/:id': 'testMachines.lease',
+      'DELETE /api/v2/snapshots/:id': 'testMachines.lease',
+      'POST /api/v2/test-machines/:id/restore': 'testMachines.lease',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',
       'GET /api/v2/catalog/apps/:id': 'builds.read',
@@ -1582,13 +1668,35 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/devices/:id/:action': 'devices.register',
       'GET /api/v2/settings/:area': 'settings.read',
       'PUT /api/v2/settings/:area': 'settings.change',
+      'GET /api/v2/logs/opensearch': 'settings.read',
+      // It may send a stored password to any URL: administrators only.
+      'POST /api/v2/logs/opensearch/check': 'signIn.change',
+      // Create on DigitalOcean and Delete cluster: administrators only.
+      'GET /api/v2/logs/opensearch/options': 'signIn.change',
+      'POST /api/v2/logs/opensearch/provision': 'signIn.change',
+      'DELETE /api/v2/logs/opensearch/provisioned': 'signIn.change',
       'GET /api/v2/keys': 'keys.read',
+      'GET /api/v2/keys/permissions': 'keys.create',
       'POST /api/v2/keys': 'keys.create',
       'DELETE /api/v2/keys/:id': 'keys.revoke',
       'GET /api/v2/nodes': 'nodes.read',
+      'GET /api/v2/mesh': 'nodes.read',
       'POST /api/v2/nodes': 'nodes.change',
       'PUT /api/v2/nodes/:fingerprint': 'nodes.change',
       'DELETE /api/v2/nodes/:fingerprint': 'nodes.change',
+      // It changes device ids cluster-wide: nodes.change and hosts.change.
+      'POST /api/v2/nodes/:fingerprint/mesh-name': 'hosts.change',
+      // A node's device configuration (nodeDevices.test.ts).
+      'GET /api/v2/nodes/:fingerprint/devices': 'testDevices.manage',
+      'PUT /api/v2/nodes/:fingerprint/devices': 'testDevices.manage',
+      'PUT /api/v2/nodes/:fingerprint/devices/:id': 'testDevices.manage',
+      'DELETE /api/v2/nodes/:fingerprint/devices/:id': 'testDevices.manage',
+      // Build WebDriverAgent again (wda.test.ts).
+      'POST /api/v2/nodes/:fingerprint/wda/build': 'testDevices.manage',
+      // Lease holders' names (principals.test.ts).
+      'GET /api/v2/principals': 'testDevices.read',
+      // The workers "Open node" reaches (nodeDevices.test.ts).
+      'GET /api/v2/device-workers': 'testDevices.read',
       'GET /api/v2/apple/certificates': 'apple.change',
       'POST /api/v2/apple/certificates': 'apple.change',
       'DELETE /api/v2/apple/certificates/:id': 'apple.change',
@@ -1599,12 +1707,17 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/apple/session/resend': 'apple.change',
       'GET /api/v2/apple/setup': 'apple.change',
       'POST /api/v2/apple/setup': 'apple.change',
+      // The audit log needs testDevices.read and audit.read, a manager's.
+      'GET /api/v2/logs/device-commands': 'audit.read',
+      'GET /api/v2/logs/ssh-sessions': 'audit.read',
+      'GET /api/v2/logs/system': 'audit.read',
+      'GET /api/v2/logs/status': 'audit.read',
       'POST /api/v2/apple/teams/:team/connection': 'apple.change',
     }
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(
       [...new Set(registered)].sort(),
-      [...open, ...Object.keys(table)].sort(),
+      [...open, ...personal, ...Object.keys(table)].sort(),
     )
     const keys = Object.fromEntries(
       roles.map((role) => [
@@ -1633,6 +1746,21 @@ describe('Master sign-in, setup, people and permissions', function () {
         )
         const allowed = roles.indexOf(role) >= roles.indexOf(policy[action])
         if ((reply.status === 403) === allowed)
+          failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
+      }
+    }
+    // The platforms route asked the suite's DigitalOcean, which refused.
+    assert(refusedCalls.includes('platforms'), refusedCalls.join(' '))
+    for (const route of personal) {
+      const [method, pathname] = route.split(' ') as [string, string]
+      for (const role of roles) {
+        const reply = await c.api(
+          method,
+          pathname.replace(':code', 'ABCD-EFGH'),
+          method === 'GET' ? undefined : {},
+          keys[role],
+        )
+        if (reply.status !== 401)
           failures.push(`${route} as ${role}: ${reply.status} ${reply.text}`)
       }
     }
@@ -2219,11 +2347,40 @@ export async function one(ctx: Stage) { return 1 }
         path: '/api/queue?x=1',
       },
     )
+    // The CLI's version, for the master's gate (M3 of P2).
+    assert.equal(
+      asForwardRequest({
+        method: 'GET',
+        path: '/api/queue',
+        cliVersion: '1'.repeat(64),
+      }).cliVersion,
+      '1'.repeat(64),
+    )
+    for (const bad of ['1'.repeat(65), '1.2.3\r\nx: y', '1.2.3\n', 7])
+      assert.throws(
+        () =>
+          asForwardRequest({
+            method: 'GET',
+            path: '/api/queue',
+            cliVersion: bad,
+          }),
+        /Invalid cliVersion/,
+      )
     assert(isRunAction('POST', '/api/v2/runs'))
     assert(isRunAction('POST', '/api/v2/runs/abc/approve?x=1'))
     assert(isRunAction('POST', '/api/jobs/abc/cancel'))
     assert(!isRunAction('GET', '/api/v2/runs'))
     assert(!isRunAction('POST', '/api/v2/keys'))
+    // The reads a host session may make: a run's logs, and the device
+    // workers the Test devices page's "Open node" reads; nothing beside them.
+    assert(isRunRead('GET', '/api/v2/runs/abc/logs'))
+    assert(isRunRead('GET', '/api/v2/device-workers'))
+    assert(isRunRead('GET', '/api/v2/device-workers?x=1'))
+    assert(!isRunRead('POST', '/api/v2/device-workers'))
+    assert(!isRunRead('GET', '/api/v2/device-workers/abc'))
+    assert(!isRunRead('GET', '/api/v2/device-workersx'))
+    assert(!isRunRead('GET', '/api/v2/nodes'))
+    assert(!isRunRead('GET', '/api/v2/test-devices/devices'))
     // A person's own record, through the host (M4).
     assert(isAccountChange('PUT', '/api/v2/people/12'))
     assert(isAccountChange('PUT', '/api/v2/people/12?x=1'))
@@ -2327,156 +2484,99 @@ export async function one(ctx: Stage) { return 1 }
     })
     await c.api('POST', '/api/v2/backups', {})
     assert.equal(typeof (await backup()).lastFailure.error, 'string')
-    // `mason backup` exits 1 on a failure.
+    // The `backup` control command reports a failure as not backed up.
+    const failed = (await controlRequest(c.master.dir, 'backup')) as Json
+    assert.equal(failed.backedUp, false)
+    assert.equal(typeof failed.lastFailure.error, 'string')
+    // `backup` is the mason CLI's now; masond only points there.
     const out = cliIO()
-    assert.equal(await nodeMain(['backup', '--data', c.master.dir], out), 1)
-    assert.match(out.lines.join('\n'), /The backup failed/)
     assert.equal(
       await nodeMain(['backup', 'now', '--data', c.master.dir], out),
       1,
     )
+    assert.deepEqual(out.lines, [
+      '`backup` is a mason command now: run `mason backup …`',
+    ])
   })
 
   it('U13.3 mason people, mason groups and mason api act through the control socket and the API', async () => {
     const dir = c.master.dir
-    const json = (name: string, value: unknown): string => {
-      const file = path.join(c.root, name)
-      writeFileSync(file, JSON.stringify(value))
-      return file
-    }
-    const run = async (
-      ...args: string[]
-    ): Promise<{ code: number; text: string }> => {
-      const out = cliIO()
-      const code = await nodeMain(args, out)
-      return { code, text: out.lines.join('\n') }
-    }
-    const added = await run(
-      'people',
-      'add',
-      '--file',
-      json('p.json', {
+    const added = (await controlRequest(dir, 'people.add', {
+      value: {
         name: 'CLI person',
         emails: ['cli.person@example.test'],
         role: 'tester',
-      }),
-      '--data',
-      dir,
-    )
-    assert.equal(added.code, 0, added.text)
-    const id = String(JSON.parse(added.text).id)
+      },
+    })) as Json
+    assert.equal(added.name, 'CLI person')
+    const id = Number(added.id)
+    assert(Number.isInteger(id))
     assert.match(
-      (await run('people', 'list', '--data', dir)).text,
+      JSON.stringify(await controlRequest(dir, 'people.list')),
       /CLI person/,
     )
-    assert.match(
+    assert.equal(
       (
-        await run(
-          'people',
-          'set',
+        (await controlRequest(dir, 'people.set', {
           id,
-          '--file',
-          json('q.json', { name: 'CLI renamed' }),
-          '--data',
-          dir,
-        )
-      ).text,
+          value: { name: 'CLI renamed' },
+        })) as Json
+      ).name,
+      'CLI renamed',
+    )
+    assert.equal(await controlRequest(dir, 'people.remove', { id }), null)
+    assert.doesNotMatch(
+      JSON.stringify(await controlRequest(dir, 'people.list')),
       /CLI renamed/,
     )
-    assert.match(
-      (await run('people', 'remove', id, '--data', dir)).text,
-      /Removed/,
-    )
-    const group = await run(
-      'groups',
-      'add',
-      '--file',
-      json('g.json', { name: 'CLI group' }),
-      '--data',
-      dir,
-    )
-    const groupId = String(JSON.parse(group.text).id)
-    assert.match(
+    const group = (await controlRequest(dir, 'groups.add', {
+      value: { name: 'CLI group' },
+    })) as Json
+    const groupId = Number(group.id)
+    assert(Number.isInteger(groupId))
+    assert.equal(
       (
-        await run(
-          'groups',
-          'set',
-          groupId,
-          '--file',
-          json('h.json', { name: 'CLI group 2' }),
-          '--data',
-          dir,
-        )
-      ).text,
-      /CLI group 2/,
+        (await controlRequest(dir, 'groups.set', {
+          id: groupId,
+          value: { name: 'CLI group 2' },
+        })) as Json
+      ).name,
+      'CLI group 2',
     )
     assert.match(
-      (await run('groups', 'list', '--data', dir)).text,
+      JSON.stringify(await controlRequest(dir, 'groups.list')),
       /CLI group 2/,
     )
     assert.equal(
-      (await run('groups', 'remove', groupId, '--data', dir)).code,
-      0,
+      await controlRequest(dir, 'groups.remove', { id: groupId }),
+      null,
     )
-    const usage = await run('people', 'set', '--data', dir)
-    assert.equal(usage.code, 1)
-    assert.match(usage.text, /Usage: mason people/)
-    // `mason api` with a key file, at the local master's address and pin.
+    // These are the mason CLI's now; masond only points there.
+    for (const command of ['people', 'groups', 'api']) {
+      const out = cliIO()
+      assert.equal(await nodeMain([command, 'set', '--data', dir], out), 1)
+      assert.deepEqual(out.lines, [
+        `\`${command}\` is a mason command now: run \`mason ${command} …\``,
+      ])
+    }
+    // An API key reaches the master's API with its role's permissions.
     const developer = master().keys.create(admin, { role: 'developer' }).token
-    const keyFile = path.join(c.root, 'dev.key')
-    writeFileSync(keyFile, developer + '\n', { mode: 0o600 })
-    const projects = await run(
-      'api',
-      'GET',
-      '/api/v2/projects',
-      '--key-file',
-      keyFile,
-      '--data',
-      dir,
-    )
-    assert.equal(projects.code, 0, projects.text)
-    assert(Array.isArray(JSON.parse(projects.text)))
-    const refused = await run(
-      'api',
-      'PUT',
-      '/api/v2/settings/github',
-      '--file',
-      json('s.json', {}),
-      '--key-file',
-      keyFile,
-      '--data',
-      dir,
-    )
-    assert.equal(refused.code, 1)
+    const projects = await request(c.master, 'GET', '/api/v2/projects', {
+      bearer: developer,
+    })
+    assert.equal(projects.status, 200, projects.text)
+    assert(Array.isArray(projects.json))
+    const refused = await request(c.master, 'PUT', '/api/v2/settings/github', {
+      body: {},
+      bearer: developer,
+    })
+    assert.equal(refused.status, 403, refused.text)
     assert.match(refused.text, /Not allowed for the developer role/)
-    const status = (await controlRequest(dir, 'status')) as {
-      web: string
-      pin: string
-    }
-    process.env.MASON_API_KEY = developer
-    try {
-      const explicit = await run(
-        'api',
-        'delete',
-        '/api/v2/keys/x',
-        '--url',
-        status.web.replace(/\/\/[^:]+:/, '//127.0.0.1:'),
-        '--pin',
-        status.pin,
-      )
-      assert.equal(explicit.code, 1)
-      assert.match(explicit.text, /Not allowed/)
-    } finally {
-      delete process.env.MASON_API_KEY
-    }
-    assert.match(
-      (await run('api', 'GET', '/api/v2/projects', '--data', dir)).text,
-      /Give an API key/,
-    )
-    assert.match(
-      (await run('api', 'GET', 'projects', '--key-file', keyFile)).text,
-      /Usage: mason api/,
-    )
+    const deleted = await request(c.master, 'DELETE', '/api/v2/keys/x', {
+      bearer: developer,
+    })
+    assert.equal(deleted.status, 403, deleted.text)
+    assert.match(deleted.text, /Not allowed/)
   })
 
   it('U13.5 the host refuses a session request without a readable proof or origin, and answers 502 when the master refuses to forward', async () => {

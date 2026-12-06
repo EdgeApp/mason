@@ -89,6 +89,16 @@ export const NAV: readonly NavItem[] = [
   ),
   item(
     'Cluster',
+    'testDevices',
+    'Test devices',
+    'Test',
+    'monitoring',
+    '/test-devices',
+    'testDevices.read',
+    'tester',
+  ),
+  item(
+    'Cluster',
     'nodes',
     'Nodes',
     'Nodes',
@@ -106,6 +116,17 @@ export const NAV: readonly NavItem[] = [
     'cloud',
     '/cloud',
     'settings.read',
+    'manager',
+    true,
+  ),
+  item(
+    'Cluster',
+    'logs',
+    'Logs',
+    'Logs',
+    'receipt_long',
+    '/logs',
+    'audit.read',
     'manager',
     true,
   ),
@@ -165,9 +186,10 @@ export const served = (entry: NavItem, node: 'master' | 'host'): boolean =>
 
 /** The destinations a viewer may open on this node, in order. */
 export function navFor(
-  node: 'master' | 'host',
+  node: 'master' | 'host' | 'worker',
   permissions: readonly Permission[],
 ): NavItem[] {
+  if (node === 'worker') return []
   return NAV.filter(
     (entry) => served(entry, node) && permissions.includes(entry.permission),
   )

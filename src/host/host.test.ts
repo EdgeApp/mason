@@ -34,6 +34,8 @@ import { named, xcodeRoutes } from './web.js'
 import { HostRuntime, newerPart } from './runtime.js'
 import { DatabaseSync } from 'node:sqlite'
 import { LinkError, type Link } from '../link/link.js'
+import { localOperator } from '../master/roles.js'
+import { WebSocket } from 'ws'
 import { Outbox } from './outbox.js'
 import { HostCache } from './cache.js'
 import { hostMasonfileCommits } from './reads.js'
@@ -344,7 +346,7 @@ describe('Host cache schema', () => {
             .prepare("SELECT value FROM host_meta WHERE key='host_schema'")
             .get() as { value: string }
         ).value,
-        '11',
+        '12',
       )
       // Schema 9: the key verifiers, kept on a replay, and a revision of 0,
       // so the next sync is a snapshot that brings every key.
@@ -1579,17 +1581,17 @@ describe('Host cache, sign-in and offline serving', function () {
     await master.releases.add(release('0.2.0'))
     master.releases.setCurrent('0.2.0')
     // The host still syncs (a later change arrives) but serves no install files.
-    const before = master.settings.value('host') as Record<string, unknown>
-    await master.settings.set(admin, 'host', {
+    const before = master.settings.value('cluster') as Record<string, unknown>
+    await master.settings.set(admin, 'cluster', {
       ...before,
       offlineGraceHours: 71,
     })
     await c.until(
-      () => runtime().cache.host()?.offlineGraceHours === 71,
+      () => runtime().cache.offlineGraceHours() === 71,
       5000,
       'the host synced',
     )
-    await master.settings.set(admin, 'host', before)
+    await master.settings.set(admin, 'cluster', before)
     // Their addresses are no files: signed out, they send to sign in.
     for (const route of [
       '/install.sh',
@@ -1602,98 +1604,105 @@ describe('Host cache, sign-in and offline serving', function () {
     assert(!existsSync(path.join(host.dir, 'storage', 'releases')))
   })
 
-  it('U10.14 mirrors the first Xcode a node downloads on the host, and nodes install it from there once Apple’s session lapses', async () => {
-    const master = c.master.master!
-    await master.settings.set(admin, 'nodeTypes', {
-      'mac-xcode': { software: { xcode: ['26.1'] } },
-    })
-    assert.equal(
-      (
-        await master.appleSignIn(
-          admin,
-          'builds@example.com',
-          'Apple-Password-9',
-        )
-      ).state,
-      'needsCode',
-    )
-    assert.equal((await master.appleCode(admin, apple.code)).state, 'signedIn')
-    await c.until(
-      () => existsSync(path.join(mac.applications, 'Xcode-26.1.app')),
-      20000,
-      'Xcode from Apple',
-    )
-    await c.until(
-      () => existsSync(runtime().xcodeFile('26.1')),
-      10000,
-      'the mirror on the host',
-    )
-    assert.equal(
-      readFileSync(runtime().xcodeFile('26.1'), 'utf8'),
-      'xcode:26.1:17B55',
-    )
-    assert.equal(apple.downloadCookies.length, 1)
-    // Apple's session lapses; a new node gets the version from the host with the master's grant.
-    apple.expire()
-    await master.apple.check()
-    assert.notEqual(master.apple.status().state, 'signedIn')
-    const authorization = master.hosts.mirrorAuthorization('26.1')!
-    assert(authorization.pin != null)
-    assert.match(authorization.url, /\/xcode\/Xcode-26\.1\.xip\?grant=/)
-    const direct = await pinnedFetch(authorization.url, {}, authorization.pin)
-    assert.equal(await direct.text(), 'xcode:26.1:17B55')
-    assert.equal(
-      (
-        await pinnedFetch(
-          authorization.url.replace(/grant=.*/, 'grant=forged.sig'),
-          {},
-          authorization.pin,
-        )
-      ).status,
-      403,
-    )
-    assert.equal(
-      (
-        await pinnedFetch(
-          authorization.url.replace('26.1.xip', '26.2.xip'),
-          {},
-          authorization.pin,
-        )
-      ).status,
-      403,
-    )
-    const spare = root()
-    const second = new FakeMac(path.join(spare, 'mac2'))
-    writeFileSync(path.join(spare, 'mac2-helper.sock'), '')
-    fakeXcode(path.join(second.applications, 'Xcode.app'), '26.0.1', '17A400')
-    await c.startWorker({
-      name: 'mac2',
-      type: 'mac-xcode',
-      workerOptions: {
-        applications: second.applications,
-        systemRun: second.run,
-        helper: second.helper,
-        helperSocket: path.join(spare, 'mac2-helper.sock'),
-      },
-    })
-    await c.until(
-      () => existsSync(path.join(second.applications, 'Xcode-26.1.app')),
-      20000,
-      'Xcode from the mirror',
-    )
-    assert.equal(
-      apple.downloadCookies.length,
-      1,
-      'the second node never went to Apple',
-    )
-    // An expired grant is refused.
-    runtime().advanceClock(2 * 3_600_000)
-    assert.equal(
-      (await pinnedFetch(authorization.url, {}, authorization.pin)).status,
-      403,
-    )
-    runtime().resetClock()
-  })
+  // Darwin only: the fixture worker reports this computer's OS, and must be a Mac.
+  ;(process.platform === 'darwin' ? it : it.skip)(
+    'U10.14 mirrors the first Xcode a node downloads on the host, and nodes install it from there once Apple’s session lapses',
+    async () => {
+      const master = c.master.master!
+      await master.settings.set(admin, 'nodeTypes', {
+        'mac-xcode': { software: { xcode: ['26.1'] } },
+      })
+      assert.equal(
+        (
+          await master.appleSignIn(
+            admin,
+            'builds@example.com',
+            'Apple-Password-9',
+          )
+        ).state,
+        'needsCode',
+      )
+      assert.equal(
+        (await master.appleCode(admin, apple.code)).state,
+        'signedIn',
+      )
+      await c.until(
+        () => existsSync(path.join(mac.applications, 'Xcode-26.1.app')),
+        20000,
+        'Xcode from Apple',
+      )
+      await c.until(
+        () => existsSync(runtime().xcodeFile('26.1')),
+        10000,
+        'the mirror on the host',
+      )
+      assert.equal(
+        readFileSync(runtime().xcodeFile('26.1'), 'utf8'),
+        'xcode:26.1:17B55',
+      )
+      assert.equal(apple.downloadCookies.length, 1)
+      // Apple's session lapses; a new node gets the version from the host with the master's grant.
+      apple.expire()
+      await master.apple.check()
+      assert.notEqual(master.apple.status().state, 'signedIn')
+      const authorization = master.hosts.mirrorAuthorization('26.1')!
+      assert(authorization.pin != null)
+      assert.match(authorization.url, /\/xcode\/Xcode-26\.1\.xip\?grant=/)
+      const direct = await pinnedFetch(authorization.url, {}, authorization.pin)
+      assert.equal(await direct.text(), 'xcode:26.1:17B55')
+      assert.equal(
+        (
+          await pinnedFetch(
+            authorization.url.replace(/grant=.*/, 'grant=forged.sig'),
+            {},
+            authorization.pin,
+          )
+        ).status,
+        403,
+      )
+      assert.equal(
+        (
+          await pinnedFetch(
+            authorization.url.replace('26.1.xip', '26.2.xip'),
+            {},
+            authorization.pin,
+          )
+        ).status,
+        403,
+      )
+      const spare = root()
+      const second = new FakeMac(path.join(spare, 'mac2'))
+      writeFileSync(path.join(spare, 'mac2-helper.sock'), '')
+      fakeXcode(path.join(second.applications, 'Xcode.app'), '26.0.1', '17A400')
+      await c.startWorker({
+        name: 'mac2',
+        type: 'mac-xcode',
+        workerOptions: {
+          applications: second.applications,
+          systemRun: second.run,
+          helper: second.helper,
+          helperSocket: path.join(spare, 'mac2-helper.sock'),
+        },
+      })
+      await c.until(
+        () => existsSync(path.join(second.applications, 'Xcode-26.1.app')),
+        20000,
+        'Xcode from the mirror',
+      )
+      assert.equal(
+        apple.downloadCookies.length,
+        1,
+        'the second node never went to Apple',
+      )
+      // An expired grant is refused.
+      runtime().advanceClock(2 * 3_600_000)
+      assert.equal(
+        (await pinnedFetch(authorization.url, {}, authorization.pin)).status,
+        403,
+      )
+      runtime().resetClock()
+    },
+  )
 
   it('U10.4 answers unavailable pages, missing files and the waiting host plainly', async () => {
     const anonymous = browser()
@@ -1784,6 +1793,74 @@ describe('Host cache, sign-in and offline serving', function () {
     server.close()
   })
 
+  it('carries the host’s SSH WebSocket to the master over ssh.forward, beside /live, and answers 503 while the master is away', async () => {
+    const master = c.master.master!
+    const made = master.keys.create(localOperator, {
+      name: 'host-ssh',
+      role: 'manager',
+      permissions: ['testMachines.lease'],
+    })
+    const base = c.hosts.get('host')!.web!.url.replace(/^http/, 'ws')
+    /** The upgrade's status, then how the socket closed. */
+    const dial = async (
+      pathname: string,
+      authorization?: string,
+    ): Promise<{
+      status: number
+      body?: string
+      code?: number
+      reason?: string
+    }> => {
+      const ws = new WebSocket(base + pathname, {
+        rejectUnauthorized: false,
+        headers: authorization == null ? {} : { authorization },
+      })
+      ws.on('error', () => undefined)
+      return await new Promise((resolve) => {
+        ws.once('unexpected-response', (_req, res) => {
+          let body = ''
+          res.on('data', (chunk: Buffer) => (body += chunk.toString()))
+          res.on('end', () => {
+            resolve({ status: res.statusCode ?? 0, body })
+            ws.terminate()
+          })
+        })
+        ws.once('open', () => {
+          if (pathname === '/live') {
+            ws.close()
+            resolve({ status: 101 })
+            return
+          }
+          ws.once('close', (code, reason) =>
+            resolve({ status: 101, code, reason: reason.toString() }),
+          )
+        })
+      })
+    }
+    const bearer = `Bearer ${made.token}`
+    // The master answers through the host: the upgrade, then its refusal.
+    assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa', bearer), {
+      status: 101,
+      code: 1008,
+      reason: '404 No test machine tm-aaaaaaaaaa',
+    })
+    assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa'), {
+      status: 401,
+      body: 'SSH needs an API key: Authorization: Bearer <key>\n',
+    })
+    assert.equal((await dial('/live', bearer)).status, 101)
+    assert.equal((await dial('/other', bearer)).status, 404)
+    await c.drop('host', 1000, async () => {
+      await c.until(() => !runtime().online(), 2000, 'offline')
+      assert.deepEqual(await dial('/api/v2/ssh/tm-aaaaaaaaaa', bearer), {
+        status: 503,
+        body: 'The Mason master is unreachable; retry later\n',
+      })
+    })
+    await c.until(() => runtime().online(), 10000, 'online')
+    master.keys.revoke(localOperator, made.id)
+  })
+
   it('U10.5 test endpoints move the host clock and open a session, only with --test-endpoints', async () => {
     const { controlRequest } = await import('../node/control.js')
     const before = runtime().now()
@@ -1817,7 +1894,7 @@ describe('Host cache, sign-in and offline serving', function () {
       /HTTPS/,
     )
     await assert.rejects(
-      settings.set(admin, 'host', { origin: ORIGIN, offlineGraceHours: 0 }),
+      settings.set(admin, 'cluster', { offlineGraceHours: 0 }),
     )
     const shown = settings.get(admin, 'signIn') as Json
     assert(
@@ -1859,12 +1936,12 @@ describe('Host cache, sign-in and offline serving', function () {
     await settings.set(admin, 'host', {
       origin: ORIGIN,
       workerOrigin: 'https://workers.example.test',
-      offlineGraceHours: 24,
     })
+    await settings.set(admin, 'cluster', { offlineGraceHours: 24 })
     await c.until(
-      () => runtime().cache.host()?.offlineGraceHours === 24,
+      () => runtime().cache.offlineGraceHours() === 24,
       2000,
-      'the host setting on the host',
+      'the cluster setting on the host',
     )
     assert.equal(
       runtime().cache.host()!.workerOrigin,

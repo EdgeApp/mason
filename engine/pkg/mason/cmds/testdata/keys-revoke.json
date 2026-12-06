@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "keys",
+    "revoke",
+    "5fa8556fa2762e9f37a8832628c27482"
+  ],
+  "apiArgv": [
+    "keys",
+    "revoke",
+    "1f9f4da6adb6de5cfea63e5f825c319a"
+  ],
+  "control": {
+    "request": {
+      "command": "keys.revoke",
+      "args": {
+        "id": "5fa8556fa2762e9f37a8832628c27482"
+      }
+    },
+    "result": null
+  },
+  "api": [
+    {
+      "method": "DELETE",
+      "path": "/api/v2/keys/1f9f4da6adb6de5cfea63e5f825c319a",
+      "status": 200,
+      "answer": null
+    }
+  ]
+}

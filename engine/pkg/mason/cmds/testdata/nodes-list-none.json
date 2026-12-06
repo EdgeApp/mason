@@ -1,0 +1,22 @@
+{
+  "argv": [
+    "nodes",
+    "list"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "nodes.list",
+      "args": {}
+    },
+    "result": []
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/nodes",
+      "status": 200,
+      "answer": []
+    }
+  ]
+}

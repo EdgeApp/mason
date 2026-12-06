@@ -1,0 +1,639 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'mocha'
+import {
+  digitalOceanPlatforms,
+  isLts,
+  listPlatforms,
+  noneAnswered,
+  NoPlatform,
+  platformOfSlug,
+  resolve,
+  snapshotOffers,
+  type DigitalOceanPages,
+  type OfferFilter,
+  type PlatformRequest,
+  type Resolved,
+} from './catalog.js'
+import type {
+  Capabilities,
+  MachineProvider,
+  PlatformCatalog,
+  PlatformOffer,
+} from './providers.js'
+
+/** A recorded images page (trimmed): six families, an unslugged and an ARM image. */
+const images: DigitalOceanPages['images'] = [
+  {
+    slug: 'gpu-h100x1-base',
+    name: 'NVIDIA AI/ML Ready Image',
+    distribution: 'Ubuntu',
+    regions: ['nyc1'],
+  },
+  {
+    slug: 'rockylinux-9-x64',
+    name: 'Rocky Linux 9 x64',
+    distribution: 'Rocky Linux',
+    regions: ['nyc1', 'ams3'],
+  },
+  {
+    slug: 'fedora-44-x64',
+    name: '44 x64',
+    distribution: 'Fedora',
+    regions: ['nyc1'],
+  },
+  {
+    slug: 'debian-12-x64',
+    name: '12 x64',
+    distribution: 'Debian',
+    regions: ['nyc1', 'ams3'],
+  },
+  {
+    slug: 'almalinux-9-x64',
+    name: 'AlmaLinux 9',
+    distribution: 'AlmaLinux',
+    regions: ['nyc1'],
+  },
+  {
+    slug: 'centos-stream-9-x64',
+    name: '9 Stream x64',
+    distribution: 'CentOS',
+    regions: ['nyc1'],
+  },
+  {
+    slug: 'ubuntu-22-04-x64',
+    name: '22.04 (LTS) x64',
+    distribution: 'Ubuntu',
+    regions: ['nyc1', 'ams3'],
+  },
+  {
+    slug: 'ubuntu-24-04-x64',
+    name: '24.04 (LTS) x64',
+    distribution: 'Ubuntu',
+    regions: ['nyc1', 'ams3'],
+  },
+  {
+    slug: 'ubuntu-24-10-x64',
+    name: '24.10 x64',
+    distribution: 'Ubuntu',
+    regions: ['nyc1', 'ams3'],
+  },
+  // Only in ams3: a region without the image offers none.
+  {
+    slug: 'ubuntu-25-04-x64',
+    name: '25.04 x64',
+    distribution: 'Ubuntu',
+    regions: ['ams3'],
+  },
+  { slug: null, name: 'Custom', distribution: 'Unknown', regions: ['nyc1'] },
+  {
+    slug: 'ubuntu-24-04-arm64',
+    name: '24.04 arm64',
+    distribution: 'Ubuntu',
+    regions: ['nyc1'],
+  },
+]
+const size = (
+  slug: string,
+  vcpus: number,
+  memory: number,
+  disk: number,
+  price: number,
+  regions = ['nyc1', 'ams3', 'sfo1'],
+  available = true,
+): DigitalOceanPages['sizes'][number] => ({
+  slug,
+  vcpus,
+  memory,
+  disk,
+  price_monthly: price * 672,
+  price_hourly: price,
+  regions,
+  available,
+})
+const pages: DigitalOceanPages = {
+  regions: [
+    { slug: 'nyc1', name: 'New York 1', available: true },
+    { slug: 'sfo1', name: 'San Francisco 1', available: false },
+    { slug: 'ams3', name: 'Amsterdam 3', available: true },
+  ],
+  sizes: [
+    size('s-1vcpu-512mb-10gb', 1, 512, 10, 0.00595),
+    size('s-2vcpu-4gb', 2, 4096, 80, 0.03571),
+    // Cheaper, and unavailable: never offered.
+    size('s-2vcpu-4gb-gone', 2, 4096, 80, 0.001, ['nyc1', 'ams3'], false),
+    size('s-4vcpu-8gb', 4, 8192, 160, 0.07143),
+    size('s-4vcpu-8gb-big', 4, 8192, 320, 0.09),
+  ],
+  images,
+}
+
+const all: Capabilities = { publicIp: true, addressPair: true, snapshot: true }
+const provider = (
+  name: string,
+  catalog: PlatformCatalog,
+  account?: string,
+): MachineProvider => ({
+  name,
+  ...(account == null ? {} : { account }),
+  platforms: async (): Promise<PlatformCatalog> => catalog,
+  create: async (): Promise<never> => {
+    throw new Error('not here')
+  },
+  get: async () => undefined,
+  destroy: async () => undefined,
+  priceHourly: async () => 0,
+  list: async () => [],
+})
+const digitalocean = (
+  catalog = digitalOceanPlatforms(pages),
+): MachineProvider => provider('digitalocean', catalog, 'do')
+/** A provider and its catalog, for `resolve`, which reads the answered list. */
+const answered = (
+  ...entries: Array<[MachineProvider, PlatformCatalog]>
+): {
+  answered: Array<{ provider: MachineProvider; catalog: PlatformCatalog }>
+} => ({
+  answered: entries.map(([entry, catalog]) => ({ provider: entry, catalog })),
+})
+const doCatalog = digitalOceanPlatforms(pages)
+const doOnly = answered([digitalocean(doCatalog), doCatalog])
+const ask = (
+  request: Partial<PlatformRequest> & { os: string },
+  from = doOnly,
+  regions?: string[],
+): Resolved => resolve({ version: '*', ...request }, from, regions)
+const refused = (fn: () => unknown, sentence: string): void =>
+  assert.throws(fn, (error: Error) => {
+    assert(error instanceof NoPlatform)
+    assert.equal(error.message, sentence)
+    return true
+  })
+
+describe('The DigitalOcean platform catalog and resolution', () => {
+  it('parses each distribution family from its slug; LTS is Ubuntu’s even .04', () => {
+    assert.deepEqual(platformOfSlug('ubuntu-24-04-x64'), {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      lts: true,
+    })
+    assert.deepEqual(platformOfSlug('debian-12-x64'), {
+      os: 'debian',
+      version: '12',
+      arch: 'x64',
+    })
+    assert.deepEqual(platformOfSlug('centos-stream-9-x64'), {
+      os: 'centos-stream',
+      version: '9',
+      arch: 'x64',
+    })
+    assert.equal(platformOfSlug('rockylinux-9-x64')?.os, 'rockylinux')
+    assert.equal(platformOfSlug('almalinux-9-x64')?.os, 'almalinux')
+    assert.equal(platformOfSlug('fedora-44-x64')?.version, '44')
+    assert.equal(platformOfSlug('ubuntu-24-04-arm64'), undefined)
+    assert.equal(platformOfSlug('gpu-h100x1-base'), undefined)
+    assert(isLts('ubuntu', '22.04'))
+    assert(isLts('ubuntu', '24.04'))
+    assert(!isLts('ubuntu', '24.10'))
+    assert(!isLts('ubuntu', '25.04'))
+    assert(!isLts('debian', '12'))
+    assert(!isLts('ubuntu', '24'))
+  })
+
+  it('offers each image in each available region that has it, with the sizes there, and counts what it skips', () => {
+    const { offers, skipped } = doCatalog
+    assert.equal(skipped, 3)
+    const families = [...new Set(offers.map((offer) => offer.os))].sort()
+    assert.deepEqual(families, [
+      'almalinux',
+      'centos-stream',
+      'debian',
+      'fedora',
+      'rockylinux',
+      'ubuntu',
+    ])
+    assert(offers.every((offer) => offer.region !== 'sfo1'))
+    assert(offers.every((offer) => offer.reach === 'inbound'))
+    assert(offers.every((offer) => offer.arch === 'x64'))
+    assert.deepEqual(
+      offers
+        .filter((offer) => offer.os === 'ubuntu' && offer.version === '25.04')
+        .map((offer) => offer.region),
+      ['ams3'],
+    )
+    const debian = offers.find((offer) => offer.os === 'debian')!
+    assert.equal(debian.lts, undefined)
+    assert.deepEqual(debian.capabilities, all)
+    assert.deepEqual(
+      debian.sizes.map((entry) => entry.slug),
+      ['s-1vcpu-512mb-10gb', 's-2vcpu-4gb', 's-4vcpu-8gb', 's-4vcpu-8gb-big'],
+    )
+    assert.deepEqual(debian.sizes[0], {
+      slug: 's-1vcpu-512mb-10gb',
+      cores: 1,
+      memoryGb: 0.5,
+      diskGb: 10,
+      priceHourly: 0.00595,
+    })
+    // A region with no size there offers nothing.
+    assert.deepEqual(
+      digitalOceanPlatforms({
+        ...pages,
+        sizes: [size('x', 1, 1024, 10, 1, ['ams3'])],
+      })
+        .offers.map((offer) => offer.region)
+        .filter((region) => region === 'nyc1'),
+      [],
+    )
+    // An image without its region list is offered in every region.
+    assert.equal(
+      digitalOceanPlatforms({
+        ...pages,
+        images: [{ slug: 'debian-13-x64', name: '13', distribution: 'Debian' }],
+      }).offers.length,
+      2,
+    )
+  })
+
+  it('lists each platform once, its capabilities the union over regions and its providers', () => {
+    const fixtureCatalog: PlatformCatalog = {
+      offers: [
+        {
+          os: 'ubuntu',
+          version: '24.04',
+          arch: 'x64',
+          lts: true,
+          image: 'vm-a',
+          region: 'fixture',
+          sizes: [
+            { slug: 'vm-a', cores: 2, memoryGb: 4, diskGb: 40, priceHourly: 0 },
+          ],
+          capabilities: { publicIp: false, addressPair: true, snapshot: false },
+          reach: 'inbound',
+          entry: 'vm-a',
+        },
+      ],
+      skipped: 0,
+    }
+    const fixture = provider('fixture', fixtureCatalog)
+    const both = listPlatforms(
+      answered([fixture, fixtureCatalog], [digitalocean(doCatalog), doCatalog]),
+    )
+    assert.deepEqual(
+      both.map((platform) => `${platform.os} ${platform.version}`),
+      [
+        'almalinux 9',
+        'centos-stream 9',
+        'debian 12',
+        'fedora 44',
+        'rockylinux 9',
+        'ubuntu 25.04',
+        'ubuntu 24.10',
+        'ubuntu 24.04',
+        'ubuntu 22.04',
+      ],
+    )
+    assert.deepEqual(
+      both.find((platform) => platform.version === '24.04'),
+      {
+        os: 'ubuntu',
+        version: '24.04',
+        arch: 'x64',
+        lts: true,
+        capabilities: all,
+        providers: ['fixture', 'digitalocean do'],
+      },
+    )
+    assert.equal(
+      both.find((platform) => platform.os === 'debian')!.lts,
+      undefined,
+    )
+  })
+
+  it('resolves the newest version in range, LTS when asked, and the cheapest size meeting the minimums', () => {
+    const newest = ask({ os: 'ubuntu', version: '>=24.04 <26' })
+    assert.equal(newest.answer.version, '25.04')
+    assert.equal(newest.answer.region, 'ams3')
+    assert.equal(newest.answer.size, 's-1vcpu-512mb-10gb')
+    assert.equal(newest.provider.account, 'do')
+    assert.equal(newest.offer.image, 'ubuntu-25-04-x64')
+    const lts = ask({ os: 'ubuntu', version: '>=24.04 <26', lts: true })
+    assert.equal(lts.answer.version, '24.04')
+    const sized = ask({
+      os: 'ubuntu',
+      version: '^24',
+      lts: true,
+      minCores: 2,
+      minMemoryGb: 4,
+    })
+    // The unavailable cheaper size is never offered.
+    assert.deepEqual(sized.answer, {
+      version: '24.04',
+      provider: 'digitalocean do',
+      region: 'nyc1',
+      size: 's-2vcpu-4gb',
+      cores: 2,
+      memoryGb: 4,
+      diskGb: 80,
+      priceHourly: 0.03571,
+      capabilities: all,
+    })
+    assert.equal(
+      ask({ os: 'debian', minDiskGb: 200 }).answer.size,
+      's-4vcpu-8gb-big',
+    )
+    assert.equal(
+      ask({ os: 'debian', minMemoryGb: 8 }).answer.size,
+      's-4vcpu-8gb',
+    )
+  })
+
+  it('breaks price ties by the regions setting, then the provider order, then the provider’s region order', () => {
+    assert.equal(ask({ os: 'debian' }).answer.region, 'nyc1')
+    assert.equal(ask({ os: 'debian' }, doOnly, ['ams3']).answer.region, 'ams3')
+    assert.equal(
+      ask({ os: 'debian' }, doOnly, ['lon1', 'nyc1']).answer.region,
+      'nyc1',
+    )
+    const second = digitalOceanPlatforms({
+      ...pages,
+      regions: [{ slug: 'fra1', name: 'Frankfurt 1', available: true }],
+      sizes: [size('s-1vcpu-512mb-10gb', 1, 512, 10, 0.00595, ['fra1'])],
+      images: [{ slug: 'debian-12-x64', name: '12', distribution: 'Debian' }],
+    })
+    const two = answered(
+      [provider('digitalocean', second, 'two'), second],
+      [digitalocean(doCatalog), doCatalog],
+    )
+    assert.equal(ask({ os: 'debian' }, two).answer.provider, 'digitalocean two')
+    assert.equal(ask({ os: 'debian' }, two, ['ams3']).answer.region, 'ams3')
+  })
+
+  it('keeps only regions with every capability the request sets', () => {
+    const marked: PlatformCatalog = {
+      offers: doCatalog.offers.map(
+        (offer): PlatformOffer =>
+          offer.region === 'nyc1'
+            ? { ...offer, capabilities: { ...all, addressPair: false } }
+            : offer,
+      ),
+      skipped: 0,
+    }
+    const from = answered([digitalocean(marked), marked])
+    assert.equal(ask({ os: 'debian' }, from).answer.region, 'nyc1')
+    const paired = ask({ os: 'debian', addressPair: true }, from)
+    assert.equal(paired.answer.region, 'ams3')
+    assert.equal(paired.answer.capabilities.addressPair, true)
+    assert.equal(
+      ask({ os: 'debian', publicIp: true, snapshot: true }, from).answer.region,
+      'nyc1',
+    )
+    const none: PlatformCatalog = {
+      offers: doCatalog.offers.map((offer) => ({
+        ...offer,
+        capabilities: { ...all, snapshot: false },
+      })),
+      skipped: 0,
+    }
+    refused(
+      () =>
+        ask(
+          { os: 'debian', snapshot: true },
+          answered([digitalocean(none), none]),
+        ),
+      'No region offers snapshot for debian 12',
+    )
+  })
+
+  it('refuses with the reason that cut the last candidate', () => {
+    refused(
+      () => ask({ os: 'debian', version: '>=99' }),
+      'No platform satisfies debian@>=99',
+    )
+    refused(() => ask({ os: 'windows' }), 'No platform satisfies windows@*')
+    refused(
+      () => ask({ os: 'debian', version: '12', lts: true }),
+      'No platform satisfies debian@12 (LTS)',
+    )
+    refused(
+      () => ask({ os: 'ubuntu', arch: 'arm64' }),
+      'No platform satisfies ubuntu@* on arm64',
+    )
+    refused(
+      () => ask({ os: 'ubuntu', version: '24.04', minCores: 64 }),
+      'No size has 64 cores for ubuntu 24.04',
+    )
+    refused(
+      () => ask({ os: 'ubuntu', version: '24.04', minMemoryGb: 128 }),
+      'No size has 128 GB of memory for ubuntu 24.04',
+    )
+    refused(
+      () => ask({ os: 'ubuntu', version: '24.04', minDiskGb: 500 }),
+      'No size has 500 GB of disk for ubuntu 24.04',
+    )
+    refused(
+      () => ask({ os: 'ubuntu' }, answered()),
+      'No platform satisfies ubuntu@*',
+    )
+    assert.throws(
+      () => ask({ os: 'ubuntu', version: 'latest' }),
+      /Version range latest is invalid/,
+    )
+  })
+
+  it('narrows the offers by an accept filter after the capability flags, and refuses with its sentence', () => {
+    // ams3 is dearer than nyc1 for every size, and only ams3 has a free pair.
+    const dearer: PlatformCatalog = {
+      offers: doCatalog.offers.map(
+        (offer): PlatformOffer =>
+          offer.region === 'ams3'
+            ? {
+                ...offer,
+                sizes: offer.sizes.map((entry) => ({
+                  ...entry,
+                  priceHourly: entry.priceHourly * 2,
+                })),
+              }
+            : offer,
+      ),
+      skipped: 0,
+    }
+    const from = answered([digitalocean(dearer), dearer])
+    const seen: string[] = []
+    const ams3: OfferFilter = {
+      holds: (entry, offer): boolean => {
+        seen.push(`${entry.account} ${offer.region}`)
+        return offer.region === 'ams3'
+      },
+      refusal: (platform): string =>
+        `No free address pair in a region that offers ${platform}`,
+    }
+    // Without a filter, resolution is what it was: the cheaper region.
+    assert.deepEqual(
+      resolve({ os: 'debian', version: '*' }, from, [], undefined),
+      resolve({ os: 'debian', version: '*' }, from),
+    )
+    assert.equal(ask({ os: 'debian' }, from).answer.region, 'nyc1')
+    const paired = resolve(
+      { os: 'debian', version: '*', addressPair: true },
+      from,
+      [],
+      ams3,
+    )
+    assert.equal(paired.answer.region, 'ams3')
+    assert.deepEqual(seen.sort(), ['do ams3', 'do nyc1'])
+    // publicIp alone needs no pair: the cheaper region still wins.
+    assert.equal(
+      ask({ os: 'debian', publicIp: true }, from).answer.region,
+      'nyc1',
+    )
+    // The filter runs after the flags: a flag no region has is its own sentence.
+    const noPair: PlatformCatalog = {
+      offers: doCatalog.offers.map((offer) => ({
+        ...offer,
+        capabilities: { ...all, addressPair: false },
+      })),
+      skipped: 0,
+    }
+    refused(
+      () =>
+        resolve(
+          { os: 'debian', version: '*', addressPair: true },
+          answered([digitalocean(noPair), noPair]),
+          [],
+          ams3,
+        ),
+      'No region offers addressPair for debian 12',
+    )
+    const nowhere: OfferFilter = { ...ams3, holds: (): boolean => false }
+    refused(
+      () =>
+        resolve(
+          { os: 'debian', version: '*', addressPair: true },
+          from,
+          [],
+          nowhere,
+        ),
+      'No free address pair in a region that offers debian 12',
+    )
+  })
+
+  it('skips a fixture entry without publicIp when the request asks for it', () => {
+    const vm: PlatformCatalog = {
+      offers: [
+        {
+          os: 'debian',
+          version: '12',
+          arch: 'x64',
+          image: 'vm',
+          region: 'fixture',
+          sizes: [
+            { slug: 'vm', cores: 1, memoryGb: 1, diskGb: 10, priceHourly: 0 },
+          ],
+          capabilities: {
+            publicIp: false,
+            addressPair: false,
+            snapshot: false,
+          },
+          reach: 'inbound',
+          entry: 'vm',
+        },
+      ],
+      skipped: 0,
+    }
+    const from = answered(
+      [provider('fixture', vm), vm],
+      [digitalocean(doCatalog), doCatalog],
+    )
+    assert.equal(ask({ os: 'debian' }, from).answer.provider, 'fixture')
+    assert.equal(
+      ask({ os: 'debian', publicIp: true }, from).answer.provider,
+      'digitalocean do',
+    )
+  })
+
+  it('names the first failed provider when none answered', () => {
+    assert.equal(
+      noneAnswered([
+        {
+          provider: 'digitalocean',
+          account: 'a',
+          kind: 'auth',
+          reason: 'DigitalOcean GET /regions: 401 no',
+        },
+        { provider: 'fixture', kind: 'other', reason: 'later' },
+      ]),
+      'No test-machine provider answered: digitalocean a: DigitalOcean GET /regions: 401 no',
+    )
+    assert.equal(
+      noneAnswered([{ provider: 'fixture', kind: 'other', reason: 'gone' }]),
+      'No test-machine provider answered: fixture: gone',
+    )
+  })
+
+  it('offers a snapshot’s platform in each of its regions the catalog lists, with that region’s sizes and capabilities, and its id as image', () => {
+    const marked: PlatformCatalog = {
+      offers: doCatalog.offers.map(
+        (offer): PlatformOffer =>
+          offer.region === 'ams3'
+            ? { ...offer, capabilities: { ...all, addressPair: false } }
+            : offer,
+      ),
+      skipped: 0,
+    }
+    const snapshot = {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      regions: ['ams3', 'sfo1', 'lon1', 'nyc1'],
+      image: '7123456',
+    }
+    const offers = snapshotOffers(marked, snapshot)
+    // sfo1 is unavailable and lon1 unknown: left out; the snapshot's order kept.
+    assert.deepEqual(
+      offers.map((offer) => offer.region),
+      ['ams3', 'nyc1'],
+    )
+    const nyc1 = doCatalog.offers.find((offer) => offer.region === 'nyc1')!
+    assert.deepEqual(offers[1], {
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      lts: true,
+      image: '7123456',
+      region: 'nyc1',
+      sizes: nyc1.sizes,
+      capabilities: all,
+      reach: 'inbound',
+    })
+    assert.equal(offers[0]!.capabilities.addressPair, false)
+    // Copies: changing an offer leaves the catalog alone.
+    offers[1]!.sizes[0]!.priceHourly = 99
+    assert.notEqual(nyc1.sizes[0]!.priceHourly, 99)
+    // No base image of the platform is needed, and lts is isLts's.
+    const old = snapshotOffers(marked, {
+      ...snapshot,
+      version: '25.04',
+      regions: ['nyc1'],
+    })
+    assert.equal(old.length, 1)
+    assert.equal('lts' in old[0]!, false)
+    assert.deepEqual(
+      snapshotOffers(marked, { ...snapshot, regions: ['lon1'] }),
+      [],
+    )
+    // resolve reads them as any offers: the disk floor, the capabilities.
+    const from = answered([digitalocean(marked), { offers, skipped: 0 }])
+    const resolved = ask(
+      { os: 'ubuntu', version: '24.04', minDiskGb: 100 },
+      from,
+    )
+    assert.equal(resolved.offer.image, '7123456')
+    assert.equal(resolved.size.slug, 's-4vcpu-8gb')
+    assert.equal(
+      ask({ os: 'ubuntu', version: '24.04', addressPair: true }, from).offer
+        .region,
+      'nyc1',
+    )
+  })
+})

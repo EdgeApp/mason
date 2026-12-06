@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "releases",
+    "list"
+  ],
+  "control": {
+    "request": {
+      "command": "releases.list",
+      "args": {}
+    },
+    "result": []
+  }
+}

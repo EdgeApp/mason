@@ -1,0 +1,8 @@
+CA  sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e  made 2026-11-30T00:53:20.000Z  master mason-master  backed up
+NAME          ROLE    ADDRESS  VERSION  CERTIFICATE-UNTIL         CONNECTED
+mason-master  master  -        1.2.2    2026-12-03T01:03:20.000Z  yes
+mason-host    host    -        1.2.2    -                         yes
+mason-old     worker  -        0.9.4    -                         no
+    mason-old refused: another major version
+Revoked:
+  7c41d2e3f405162738495a6b7c8d9eaf  mason-gone  revoked 2026-11-30T01:10:00.000Z  until 2026-12-03T00:50:00.000Z

@@ -6,7 +6,7 @@ import {
   type ServerResponse,
 } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { presignV4, signV4 } from '../host/storage.js'
+import { presignV4, signV4 } from '../shared/aws/sigv4.js'
 
 /** Credentials and bucket the fake S3 server accepts. */
 export interface FakeS3Options {

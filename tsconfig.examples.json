@@ -10,7 +10,10 @@
     "verbatimModuleSyntax": true,
     "types": ["node"],
     "baseUrl": ".",
-    "paths": { "@mason/types": ["types/mason/index.d.ts"] }
+    "paths": {
+      "@edge.app/mason-types": ["types/mason/index.d.ts"],
+      "@mason/types": ["types/mason/index.d.ts"]
+    }
   },
   "include": ["test/masonfile-examples/**/*.ts", "types/mason/index.d.ts"]
 }

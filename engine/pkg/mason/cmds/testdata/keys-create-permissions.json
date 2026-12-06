@@ -1,0 +1,76 @@
+{
+  "argv": [
+    "keys",
+    "create",
+    "--role",
+    "developer",
+    "--name",
+    "golden-listed",
+    "--permissions",
+    "testDevices.read,testDevices.lease",
+    "--out",
+    "g.key"
+  ],
+  "control": {
+    "request": {
+      "command": "keys.create",
+      "args": {
+        "role": "developer",
+        "name": "golden-listed",
+        "projects": [],
+        "branches": [],
+        "permissions": [
+          "testDevices.read",
+          "testDevices.lease"
+        ]
+      }
+    },
+    "result": {
+      "id": "7c1e0a3b9d2f4e6a8b0c1d2e3f405162",
+      "name": "golden-listed",
+      "role": "developer",
+      "projects": [],
+      "branches": [],
+      "createdAt": 1796013396800,
+      "revoked": false,
+      "format": "v1",
+      "permissions": [
+        "testDevices.read",
+        "testDevices.lease"
+      ],
+      "token": "mason_v1_7c1e0a3b9d2f4e6a8b0c1d2e3f405162.0000000000000000000000000000000000000000000"
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/keys",
+      "body": {
+        "role": "developer",
+        "name": "golden-listed",
+        "projects": [],
+        "branches": [],
+        "permissions": [
+          "testDevices.read",
+          "testDevices.lease"
+        ]
+      },
+      "status": 201,
+      "answer": {
+        "id": "2a4c6e8f0b1d3f5a7c9e0b2d4f6a8c0e",
+        "name": "golden-listed",
+        "role": "developer",
+        "projects": [],
+        "branches": [],
+        "createdAt": 1796013396813,
+        "revoked": false,
+        "format": "v1",
+        "permissions": [
+          "testDevices.read",
+          "testDevices.lease"
+        ],
+        "token": "mason_v1_2a4c6e8f0b1d3f5a7c9e0b2d4f6a8c0e.0000000000000000000000000000000000000000000"
+      }
+    }
+  ]
+}

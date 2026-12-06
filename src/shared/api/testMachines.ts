@@ -1,0 +1,375 @@
+import {
+  asArray,
+  asBoolean,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asValue,
+} from 'cleaners'
+
+/**
+ * `GET /api/v2/test-machines/platforms`, master only (`testMachines.lease`):
+ * every platform the test-machine providers offer. With
+ * `?request=<os>@<range>` and the minimums and flags below it also answers
+ * the request's resolution, or 422 when nothing satisfies it.
+ */
+export const TEST_MACHINE_PLATFORMS_PATH = '/api/v2/test-machines/platforms'
+
+/** The platforms route's query: what `mason machine platforms` sends. */
+export interface TestMachinePlatformsQuery {
+  /** `<os>@<range>`, the range as `versions.ts` reads it; `<os>` alone is any version. */
+  request?: string
+  arch?: string
+  lts?: boolean
+  minCores?: number
+  minMemoryGb?: number
+  minDiskGb?: number
+  publicIp?: boolean
+  addressPair?: boolean
+  snapshot?: boolean
+}
+
+/** What a provider can do for a machine: a public address, an address pair, snapshots. */
+export interface TestMachineCapabilities {
+  publicIp: boolean
+  addressPair: boolean
+  snapshot: boolean
+}
+
+/** A platform the providers offer. */
+export interface TestMachinePlatform {
+  os: string
+  version: string
+  arch: string
+  /** Ubuntu's long-term releases; absent for other systems. */
+  lts?: boolean
+  /** The union over the regions that offer it. */
+  capabilities: TestMachineCapabilities
+  /** The providers that offer it: `digitalocean <account>`, `fixture`. */
+  providers: string[]
+}
+
+/** The exact platform, provider, region and size a request resolves to. */
+export interface TestMachineResolution {
+  version: string
+  provider: string
+  region: string
+  size: string
+  cores: number
+  memoryGb: number
+  diskGb: number
+  /** Dollars per hour. */
+  priceHourly: number
+  /** The region's. */
+  capabilities: TestMachineCapabilities
+}
+
+/** A provider that did not answer this request, and why; the reason never holds a token. */
+export interface TestMachineProviderFailure {
+  provider: string
+  account?: string
+  /** The provider error's kind: `auth`, `unavailable`, `rate`, `other`, … */
+  kind: string
+  reason: string
+}
+
+/** What the platforms route answers. */
+export interface TestMachinePlatforms {
+  platforms: TestMachinePlatform[]
+  /** Provider images that are not a platform: no slug, another arch, another shape. */
+  skipped: number
+  failed: TestMachineProviderFailure[]
+  resolution?: TestMachineResolution
+}
+
+/** A 422 (nothing satisfies the request) or 502 (no provider answered). */
+export interface TestMachinePlatformsRefusal {
+  error: string
+  failed: TestMachineProviderFailure[]
+}
+
+export const asTestMachineCapabilities = asObject<TestMachineCapabilities>({
+  publicIp: asBoolean,
+  addressPair: asBoolean,
+  snapshot: asBoolean,
+})
+
+export const asTestMachineProviderFailure =
+  asObject<TestMachineProviderFailure>({
+    provider: asString,
+    account: asOptional(asString),
+    kind: asString,
+    reason: asString,
+  })
+
+export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
+  platforms: asArray(
+    asObject({
+      os: asString,
+      version: asString,
+      arch: asString,
+      lts: asOptional(asBoolean),
+      capabilities: asTestMachineCapabilities,
+      providers: asArray(asString),
+    }),
+  ),
+  skipped: asNumber,
+  failed: asArray(asTestMachineProviderFailure),
+  resolution: asOptional(
+    asObject({
+      version: asString,
+      provider: asString,
+      region: asString,
+      size: asString,
+      cores: asNumber,
+      memoryGb: asNumber,
+      diskGb: asNumber,
+      priceHourly: asNumber,
+      capabilities: asTestMachineCapabilities,
+    }),
+  ),
+})
+
+/** `/api/v2/test-machines`: create (POST) and list (GET, `?all=1` for every machine). */
+export const TEST_MACHINES_PATH = '/api/v2/test-machines'
+
+/** `GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`. */
+export const TEST_MACHINE_SPEND_PATH = '/api/v2/test-machines/spend'
+
+/**
+ * A test machine's state. `snapshotting` and `restoring` hold a machine
+ * while a stop snapshot or a restore runs: no SSH session is admitted.
+ */
+export type TestMachineState =
+  | 'creating'
+  | 'initializing'
+  | 'ready'
+  | 'init-failed'
+  | 'destroying'
+  | 'destroyed'
+  | 'snapshotting'
+  | 'restoring'
+
+/**
+ * What `POST /api/v2/test-machines` takes. `platform` may be left out only
+ * with `fromSnapshot`; given with it, it must match the snapshot's.
+ */
+export interface TestMachineRequest {
+  platform?: {
+    os: string
+    /** A version range; `*` when absent. */
+    version?: string
+    /** `x64` when absent. */
+    arch?: string
+    lts?: boolean
+  }
+  minCores?: number
+  minMemoryGb?: number
+  minDiskGb?: number
+  /** 5 to `testMachines.maxTtlMinutes` (10080 when unset). */
+  ttlMinutes: number
+  /** 1–200 characters. */
+  purpose: string
+  /** Up to 10, each 1–60 characters of DigitalOcean's tag rule. */
+  labels?: string[]
+  /** A script starting with `#!`, at most 1 MiB, run as root once the machine answers. */
+  initScript?: string
+  publicIp?: boolean
+  addressPair?: boolean
+  snapshot?: boolean
+  /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
+  addressPairName?: string
+  /**
+   * Makes the machine on a snapshot's disk: a snapshot id (`ts-…`), or the
+   * name of a snapshot being taken or available. Its platform is the
+   * snapshot's, and its region one of the snapshot's.
+   */
+  fromSnapshot?: string
+}
+
+/** A test machine as every route answers it: never a key, token or script. */
+export interface TestMachine {
+  id: string
+  platform: { os: string; version: string; arch: string }
+  cores: number
+  memoryGb: number
+  diskGb: number
+  region: string
+  /** `digitalocean <account>` or `fixture`. */
+  provider: string
+  capabilities: TestMachineCapabilities
+  /** The address pair it holds, while it holds one. */
+  addressPair?: { name: string; ip: string }
+  state: TestMachineState
+  /** Why it failed or was destroyed: `ttl`, `stuck`, an init failure, … */
+  reason?: string
+  purpose: string
+  labels: string[]
+  /** The caller that made it: `key:<id>`, `account:<id>` or `local operator`. */
+  owner: string
+  createdAt: number
+  readyAt?: number
+  expiresAt: number
+  destroyedAt?: number
+  /** The init script's SHA-256, kept after the script is deleted. */
+  initSha256?: string
+  initExit?: number
+  /**
+   * The machine's latest restore from a snapshot of itself, absent when it
+   * has none. `done` means the action completed and the machine answered
+   * SSH and is back in the state it was in; a failed restore also puts the
+   * machine back, so its `state` alone cannot tell the two apart.
+   */
+  restore?: TestMachineRestore
+  /** The snapshot (`ts-…`) the machine was made from, absent when none. */
+  fromSnapshot?: string
+}
+
+/** A restore of a test machine in place, as the machine's answer carries it. */
+export interface TestMachineRestore {
+  id: number
+  /** The snapshot it restores from (`ts-…`). */
+  snapshot: string
+  state: 'running' | 'done' | 'failed'
+  /** Why it failed. */
+  reason?: string
+  startedAt: number
+  endedAt?: number
+}
+
+/** `GET /api/v2/test-machines/:id/logs?after=<seq>`: the init script's output after a chunk. */
+export interface TestMachineLogs {
+  state: TestMachineState
+  chunks: Array<{ seq: number; at: number; data: string }>
+  /** The script has finished, or will never run: no more chunks come. */
+  done: boolean
+}
+
+/** One row of the spend answer: a key (an owner label) or a project (`none` for none). */
+export interface TestMachineSpendRow {
+  key?: string
+  project?: string
+  machines: number
+  hours: number
+  dollars: number
+}
+
+/**
+ * The spend answer's instance-wide line: the snapshots of test machines
+ * stored in the month and their storage, billed to the Mason instance as
+ * a whole, the same for every caller.
+ */
+export interface TestMachineSpendSnapshots {
+  count: number
+  dollars: number
+}
+
+/** What the spend route answers. */
+export interface TestMachineSpend {
+  /** `YYYY-MM`, UTC. */
+  month: string
+  by: 'key' | 'project'
+  rows: TestMachineSpendRow[]
+  /** The machines' dollars: the rows' sum. */
+  total: number
+  snapshots: TestMachineSpendSnapshots
+}
+
+export const asTestMachineState = asValue(
+  'creating',
+  'initializing',
+  'ready',
+  'init-failed',
+  'destroying',
+  'destroyed',
+  'snapshotting',
+  'restoring',
+)
+
+export const asTestMachine = asObject<TestMachine>({
+  id: asString,
+  platform: asObject({ os: asString, version: asString, arch: asString }),
+  cores: asNumber,
+  memoryGb: asNumber,
+  diskGb: asNumber,
+  region: asString,
+  provider: asString,
+  capabilities: asTestMachineCapabilities,
+  addressPair: asOptional(asObject({ name: asString, ip: asString })),
+  state: asTestMachineState,
+  reason: asOptional(asString),
+  purpose: asString,
+  labels: asArray(asString),
+  owner: asString,
+  createdAt: asNumber,
+  readyAt: asOptional(asNumber),
+  expiresAt: asNumber,
+  destroyedAt: asOptional(asNumber),
+  initSha256: asOptional(asString),
+  initExit: asOptional(asNumber),
+  restore: asOptional(
+    asObject<TestMachineRestore>({
+      id: asNumber,
+      snapshot: asString,
+      state: asValue('running', 'done', 'failed'),
+      reason: asOptional(asString),
+      startedAt: asNumber,
+      endedAt: asOptional(asNumber),
+    }),
+  ),
+  fromSnapshot: asOptional(asString),
+})
+
+export const asTestMachines = asArray(asTestMachine)
+
+export const asTestMachineLogs = asObject<TestMachineLogs>({
+  state: asTestMachineState,
+  chunks: asArray(asObject({ seq: asNumber, at: asNumber, data: asString })),
+  done: asBoolean,
+})
+
+export const asTestMachineSpend = asObject<TestMachineSpend>({
+  month: asString,
+  by: asValue('key', 'project'),
+  rows: asArray(
+    asObject({
+      key: asOptional(asString),
+      project: asOptional(asString),
+      machines: asNumber,
+      hours: asNumber,
+      dollars: asNumber,
+    }),
+  ),
+  total: asNumber,
+  snapshots: asObject({ count: asNumber, dollars: asNumber }),
+})
+
+/**
+ * `POST /api/v2/test-machines/:id/ssh-certificate`'s answer: an OpenSSH
+ * user certificate for the key sent (principal: the machine id), and the
+ * relay's host key to pin. Times are milliseconds since the epoch.
+ */
+export interface TestMachineSshCertificate {
+  /** `ssh-ed25519-cert-v01@openssh.com <base64> <key id>`. */
+  certificate: string
+  serial: number
+  validAfter: number
+  validBefore: number
+  /** The user to log in as: the machine id. */
+  user: string
+  /** The relay's host key, an OpenSSH public line. */
+  relayHostKey: string
+  /** Why the certificate may not outlive a restore: the CA is not backed up. */
+  warning?: string
+}
+
+export const asTestMachineSshCertificate = asObject<TestMachineSshCertificate>({
+  certificate: asString,
+  serial: asNumber,
+  validAfter: asNumber,
+  validBefore: asNumber,
+  user: asString,
+  relayHostKey: asString,
+  warning: asOptional(asString),
+})

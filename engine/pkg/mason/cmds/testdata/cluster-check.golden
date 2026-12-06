@@ -1,0 +1,6 @@
+Master  Mason 1.2.2, revision 25
+✓ worker worker  linked · Mason 1.2.2
+✗ host   host  NOT LINKED · Mason 1.2.1 · cache 20 (5 behind), outbox 2, refused 1
+    host not linked
+    host runs Mason 1.2.1, the master 1.2.2
+Something needs a person.

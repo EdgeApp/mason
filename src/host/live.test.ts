@@ -8,6 +8,7 @@ import { SESSION_COOKIE } from '../auth/routes.js'
 import { Link } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
 import { serveLive, serveLiveStream, type LiveFrame } from '../master/live.js'
+import { isSshPath } from '../master/relay/websocket.js'
 import type { Actor } from '../master/roles.js'
 import {
   LIVE_MAX_SUBSCRIPTIONS,
@@ -17,6 +18,7 @@ import {
 import { FakeLiveSource, liveRun, liveStage } from '../test/fakeLiveSource.js'
 import { hostLive } from './live.js'
 import type { HostRuntime } from './runtime.js'
+import { serveHostSsh } from './sshForward.js'
 
 const token = 'a'.repeat(43)
 /** Bearer headers in a key's token format. */
@@ -407,5 +409,56 @@ describe('The host’s live socket', () => {
     const old = await connect()
     assert(typeof old !== 'number')
     assert.equal(await old.closed, 4000)
+  })
+  it('still upgrades /live beside the host’s /api/v2/ssh/:id, each path to its own handler', async () => {
+    // A master that serves live pages again, after the test before.
+    link()
+    const both = createServer((_req, res) => res.end())
+    const pages = serveLive(both, hostLive(fakeHost), {
+      others: isSshPath,
+      pingMs: 50,
+    })
+    const ssh = serveHostSsh(both, { host: fakeHost })
+    await new Promise<void>((resolve) => both.listen(0, '127.0.0.1', resolve))
+    const at = `127.0.0.1:${(both.address() as { port: number }).port}`
+    try {
+      const socket = await connect({ ...page, origin: `http://${at}` }, at)
+      assert(typeof socket !== 'number')
+      socket.ws.send(
+        JSON.stringify({ subscribe: 'run', run: 'r', stage: 'build' }),
+      )
+      assert.equal(
+        (await socket.next((frame) => frame.event === 'log')).event,
+        'log',
+      )
+      socket.ws.close()
+      // The SSH path is the SSH handler's: a page's cookie is no key there.
+      const refused = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`ws://${at}/api/v2/ssh/tm-aaaaaaaaaa`, {
+          headers: { cookie: page.cookie },
+        })
+        ws.on('error', () => undefined)
+        ws.once('unexpected-response', (_req, res) => {
+          resolve(res.statusCode ?? 0)
+          ws.terminate()
+        })
+      })
+      assert.equal(refused, 401)
+      // Any other path is still /live's to refuse.
+      const other = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`ws://${at}/other`)
+        ws.on('error', () => undefined)
+        ws.once('unexpected-response', (_req, res) => {
+          resolve(res.statusCode ?? 0)
+          ws.terminate()
+        })
+      })
+      assert.equal(other, 404)
+    } finally {
+      ssh.close()
+      pages.close()
+      both.closeAllConnections()
+      await new Promise<void>((resolve) => both.close(() => resolve()))
+    }
   })
 })

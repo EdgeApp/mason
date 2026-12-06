@@ -48,6 +48,7 @@ import {
   type StepRecord,
 } from './stage.js'
 import { StepChannel, type Port } from './steps.js'
+import { stdinFailure, stoppableScript, stopped } from '../test/stdinError.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -1343,6 +1344,7 @@ export async function main(ctx: Stage) {
   results.allowed = (await ctx.sh('exit 4', { allowFailure: true })).code
   results.exec = (await ctx.exec('printf', ['%s-%s', 'a', 'b'])).stdout
   results.input = (await ctx.sh('cat', { input: 'from stdin' })).stdout
+  results.unread = (await ctx.sh('echo unread', { input: 'y\\n'.repeat(512 * 1024) })).stdout
   results.cwd = (await ctx.sh('mkdir -p sub && cd sub && pwd')).stdout.trim().endsWith('/sub')
   results.inSub = (await ctx.sh('pwd', { cwd: 'sub' })).stdout.trim().endsWith('/sub')
   results.colour = (await ctx.sh('echo $FORCE_COLOR')).stdout.trim()
@@ -1377,6 +1379,8 @@ export async function main(ctx: Stage) {
     assert.equal(value.allowed, 4)
     assert.equal(value.exec, 'a-b')
     assert.equal(value.input, 'from stdin')
+    // A command that exits before reading a large input raises no EPIPE.
+    assert.equal(value.unread, 'unread\n')
     assert.equal(value.cwd, true)
     assert.equal(value.inSub, true)
     assert.equal(value.colour, '1')
@@ -2299,5 +2303,43 @@ describe('pipeline context helpers', () => {
       other.retry(3, async () => await Promise.reject(new Error('once'))),
       /once/,
     )
+  })
+
+  it('stops a command whose stdin fails, and fails its step with that error once it has exited', async () => {
+    const dir = root()
+    const notes: unknown[] = []
+    const channel = new StepChannel({
+      send: (message): boolean => {
+        notes.push(message)
+        return true
+      },
+      on: (): undefined => undefined,
+      off: (): undefined => undefined,
+    })
+    const ctx = createContext(
+      snapshot(dir, path.join(dir, 'M.ts')),
+      channel,
+      new AbortController().signal,
+      {},
+    )
+    const error = Object.assign(new Error('write EIO'), { code: 'EIO' })
+    const undo = stdinFailure(dir, 'stage input', error)
+    try {
+      await assert.rejects(
+        ctx.sh(stoppableScript(dir), {
+          input: 'stage input',
+          quiet: true,
+          timeout: '20s',
+        }),
+        (thrown) => {
+          assert.strictEqual(thrown, error)
+          assert(stopped(dir), 'the command ended before its step failed')
+          return true
+        },
+      )
+    } finally {
+      undo()
+    }
+    assert.match(JSON.stringify(notes.at(-1)), /"status":"failed"/)
   })
 })

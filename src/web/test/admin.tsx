@@ -62,6 +62,30 @@ export const nomacAccount = (
   ...fields,
 })
 
+/** An AWS account for Device Farm, checked 5 minutes ago and OK, its project not made yet. */
+export const awsAccount = (
+  fields: Partial<CloudAccountView> = {},
+): CloudAccountView => ({
+  id: 'df',
+  name: 'Device Farm',
+  provider: 'aws',
+  key: { set: true },
+  adminKeyed: true,
+  accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+  region: 'us-west-2',
+  deviceFarmProject: 'mason',
+  check: {
+    state: 'ok',
+    checkedAt: NOW - 5 * MINUTE,
+    aws: {
+      trialMinutes: { total: 1000, remaining: 600 },
+      unmeteredDevices: { ANDROID: 0, IOS: 1 },
+      project: { name: 'mason', missing: true },
+    },
+  },
+  ...fields,
+})
+
 /** Every app, the third disabled. */
 export const appsFixture = (): AppItem[] => [
   { id: 1, name: 'TeamStation', slug: 'app.teamstation.app', enabled: true },

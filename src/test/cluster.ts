@@ -9,6 +9,7 @@ import {
 import { baseEnvironment } from '../builder/config.js'
 import type { MasterOptions } from '../master/runtime.js'
 import { startNode, type NodeOptions, type RunningNode } from '../node/serve.js'
+import type { EngineOptions } from '../node/engine.js'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { listHeads } from '../master/github.js'
@@ -87,6 +88,21 @@ export class FakeRepo {
   }
 }
 
+/**
+ * A test node's engine environment: `env` (the process's by default) with
+ * `MAESTRO_D_HOME` at `<root>/<name>-maestro-d`, which does not exist, so
+ * the node's first-boot seed never reads the test machine's own maestro-d
+ * hub, its home or its LaunchAgent plist (a non-default home's label is
+ * suffixed).
+ */
+export function isolatedEngineEnv(
+  root: string,
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...env, MAESTRO_D_HOME: path.join(root, `${name}-maestro-d`) }
+}
+
 export interface WorkerSpec {
   name: string
   /** Where the worker finds Xcodes and downloads tools. */
@@ -97,6 +113,8 @@ export interface WorkerSpec {
   setup?: boolean
   slots?: number
   workspaceRoots?: string[]
+  /** The public origin it reports for device tickets (`--web-origin`). */
+  webOrigin?: string
 }
 
 export interface Cluster {
@@ -151,8 +169,27 @@ export async function cluster(
     coWorker?: boolean
     master?: Partial<NodeOptions>
     masterOptions?: NodeOptions['masterOptions']
+    /** The master node's printer, which its own lines go through; quiet by default. */
+    print?: (line: string) => void
+    /**
+     * Runs a device engine on the master, every worker and every host, each
+     * with its own daemon home `<root>/<name>-daemon` and maestro-d home
+     * `<root>/<name>-maestro-d` (absent); off by default.
+     */
+    engine?: Omit<EngineOptions, 'home'>
   } = {},
 ): Promise<Cluster> {
+  const engineFor = (name: string): Pick<NodeOptions, 'engine'> =>
+    options.engine == null
+      ? {}
+      : {
+          engine: {
+            ...options.engine,
+            home: path.join(root, `${name}-daemon`),
+            // The seed never reads this machine's own maestro-d hub.
+            env: isolatedEngineEnv(root, name, options.engine.env),
+          },
+        }
   const repos = new Map<string, FakeRepo>()
   const remote: MasterOptions['remote'] = async (repository) => {
     const repo = [...repos.values()].find(
@@ -176,6 +213,7 @@ export async function cluster(
     ...(options.coWorker
       ? { coWorker: true, workerOptions: { systemRun: quietMac() } }
       : {}),
+    ...engineFor('master'),
     ...options.master,
     masterOptions: {
       remote,
@@ -191,7 +229,8 @@ export async function cluster(
       ...options.masterOptions,
     },
   }
-  let master = await startNode(masterOptions, quiet)
+  const masterPrint = options.print ?? quiet
+  let master = await startNode(masterOptions, masterPrint)
   const parameters = clientParameters('0f'.repeat(16), DEFAULT_PASSWORD_COSTS)
   const setup = await createFirstAdmin(
     master.master!.database,
@@ -226,10 +265,13 @@ export async function cluster(
       {
         role: 'worker',
         data: path.join(root, spec.name),
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
+        ...engineFor(spec.name),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
+        ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {
           flushMs: 50,
@@ -297,6 +339,7 @@ export async function cluster(
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
+        ...engineFor(name),
         ...(hostSpec.testEndpoints ? { testEndpoints: true } : {}),
         ...(hostSpec.web == null
           ? {}
@@ -389,7 +432,7 @@ export async function cluster(
     },
     async restartMaster() {
       await master.close()
-      master = await startNode(masterOptions, quiet)
+      master = await startNode(masterOptions, masterPrint)
       for (const name of workers.keys())
         await until(
           () => master.master!.registry.link(fingerprints.get(name)!),

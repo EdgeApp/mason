@@ -1032,10 +1032,10 @@ describe('Master and host pages for runs, projects, nodes, settings and people',
       'worker',
     ])
     // Where invitation links open is an administrator's to change; a manager
-    // reads it, with how long the host serves from its cache.
+    // reads it, and how long the host serves from its cache.
     const hostSetting = await read('/api/v2/settings/host')
     assert.equal(hostSetting.origin, origin(host))
-    assert.equal(hostSetting.offlineGraceHours, 72)
+    assert.equal((await read('/api/v2/settings/cluster')).offlineGraceHours, 72)
     const permissions = async (role: string): Promise<string[]> =>
       (await read('/api/v2/session', signIn(role))).permissions
     assert(!(await permissions('manager')).includes('signIn.change'))

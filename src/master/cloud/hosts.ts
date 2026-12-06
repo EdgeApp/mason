@@ -127,6 +127,8 @@ export interface CloudHostsOptions {
   /** Whether an origin answers with a certificate this computer trusts. */
   trusted?: (origin: string) => Promise<boolean>
   linkPort?: number
+  /** The mesh port its machines' engines listen on, open to everyone (mutual TLS guards it). */
+  meshPort?: number
   /** The release its hosts follow: the master's own by default. */
   version?: string
   /** How long a host has to come back on the release it was asked for. */
@@ -420,9 +422,14 @@ export class CloudHosts {
     return `${role === 'host' ? TAG : NODE_TAG}-${this.options.masterId}-${name}`
   }
 
+  /**
+   * A DigitalOcean account's provider. Any other account (AWS, NoMac) has
+   * none here, so its key never goes to DigitalOcean.
+   */
   provider(account: string): CloudProvider | undefined {
-    const key = this.options.account(account)?.key
-    if (key == null) return undefined
+    const stored = this.options.account(account)
+    if (stored?.provider !== 'digitalocean') return undefined
+    const key = stored.key
     let provider = this.providers.get(key)
     if (provider == null) {
       provider = (
@@ -435,7 +442,7 @@ export class CloudHosts {
   }
 
   /** The provider of the host or permanent node with this fingerprint. */
-  providerOf(fingerprint: string): string | undefined {
+  providerKindOf(fingerprint: string): string | undefined {
     const row = this.db
       .prepare(
         "SELECT provider FROM cloud_hosts WHERE fingerprint=? AND state<>'removed'",
@@ -543,6 +550,7 @@ export class CloudHosts {
         now,
         now,
       )
+    this.options.master.edited()
     void this.reconcile(input.name).catch(() => undefined)
     return this.get(input.name)!
   }
@@ -588,6 +596,7 @@ export class CloudHosts {
         now,
         now,
       )
+    this.options.master.edited()
     void this.reconcile(input.name, 'worker').catch(() => undefined)
     return this.get(input.name, 'worker')!
   }
@@ -815,7 +824,9 @@ export class CloudHosts {
   /**
    * A host's firewall opens the web ports to all, and SSH and the link port
    * to the master's address, so the master's network can reach the host
-   * with the operator's keys; a node's opens only the link port.
+   * with the operator's keys; a node's opens only the link port. Both open
+   * the mesh port to everyone, so a node that cannot be dialed can dial
+   * them: it answers nothing without a cluster certificate.
    */
   private async firewall(
     name: string,
@@ -841,6 +852,7 @@ export class CloudHosts {
               ...(role === 'host' ? [{ port: 22, sources: [master] }] : []),
               { port: this.options.linkPort ?? 9310, sources: [master] },
             ]),
+        { port: this.options.meshPort ?? 9330, sources: ['0.0.0.0/0', '::/0'] },
       ],
       this.tag(name, role),
     )
@@ -1081,6 +1093,7 @@ export class CloudHosts {
         ? {}
         : { space_owned: 0, space_key_id: null, space_secret: null }),
     })
+    this.options.master.edited()
     return reconcile ? await this.reconcile(name) : this.get(name)!
   }
 
@@ -1102,6 +1115,7 @@ export class CloudHosts {
         `Type the ${roleWord(role)}'s name, ${name}, to remove it`,
       )
     this.update(name, { state: 'removing' })
+    this.options.master.edited()
     const provider = this.provider(row.account)
     if (provider != null) {
       if (row.provider_id != null) await provider.destroy(row.provider_id)
@@ -1128,6 +1142,7 @@ export class CloudHosts {
       await this.options.hostSettings.set(undefined)
     this.firewallFor.delete(name)
     this.update(name, { state: 'removed' })
+    this.options.master.edited()
     this.log(`Removed ${roleWord(role)} ${name}`)
   }
 }

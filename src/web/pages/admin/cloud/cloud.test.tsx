@@ -3,6 +3,7 @@ import { cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import type { CloudAccountView } from '../../../../shared/api/cloud.js'
 import {
+  awsAccount,
   crumbs,
   doAccount,
   heading,
@@ -16,7 +17,7 @@ import {
   text,
 } from '../../../test/admin.js'
 import { until } from '../../../test/render.js'
-import { checkStatus, checkWords, credit } from './Cloud.js'
+import { checkStatus, checkWords, credit, KEY_HELP, lastFour } from './Cloud.js'
 
 afterEach(() => cleanup())
 
@@ -51,7 +52,9 @@ describe('Cloud', () => {
     })
     await heading('Cloud')
     assert.equal(crumbs().at(-1), 'Cloud')
-    screen.getByText('The provider accounts cloud pools and hosts are made in.')
+    screen.getByText(
+      'The provider accounts cloud pools, hosts and Device Farm phones run in.',
+    )
     const main = await screen.findByRole('region', { name: 'DigitalOcean' })
     assert.match(text(main), /DigitalOcean · do-main/)
     within(main).getByText(
@@ -125,7 +128,7 @@ describe('Cloud', () => {
     openAdmin('/cloud', { [ACCOUNTS]: [] })
     await screen.findByRole('heading', { name: 'No cloud accounts yet.' })
     screen.getByText(
-      'Add a DigitalOcean or NoMac account to make pools and a host in.',
+      'Add a DigitalOcean or NoMac account to make pools and a host in, or an AWS account for Device Farm.',
     )
   })
 
@@ -228,6 +231,7 @@ describe('Cloud', () => {
       name: 'Replace the key of Staging',
     })
     within(sheet).getByText(/never shown again/)
+    assert.equal(within(sheet).queryByLabelText('New access key ID'), null)
     const field = within(sheet).getByLabelText(
       'New API key',
     ) as HTMLInputElement
@@ -326,7 +330,7 @@ describe('Cloud', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'Add a cloud account',
     })
-    within(sheet).getByText(/nmk_…/)
+    within(sheet).getByText(/personal access token/)
     fireEvent.click(within(sheet).getByRole('button', { name: 'Add account' }))
     await within(sheet).findByText('Enter a name.')
     within(sheet).getByText('Enter the API key.')
@@ -335,12 +339,13 @@ describe('Cloud', () => {
     ) as HTMLSelectElement
     assert.deepEqual(
       [...provider.options].map((option) => option.text),
-      ['DigitalOcean', 'NoMac'],
+      ['DigitalOcean', 'NoMac', 'Amazon Web Services'],
     )
     const name = within(sheet).getByLabelText('Name') as HTMLInputElement
     assert.equal(name.placeholder, 'DigitalOcean')
     fireEvent.change(provider, { target: { value: 'nomac' } })
     assert.equal(name.placeholder, 'NoMac')
+    within(sheet).getByText(/nmk_…/)
     fireEvent.change(name, { target: { value: ' Mac farm ' } })
     const key = within(sheet).getByLabelText('API key') as HTMLInputElement
     assert.equal(key.type, 'password')
@@ -381,5 +386,230 @@ describe('Cloud', () => {
       (within(again).getByLabelText('Name') as HTMLInputElement).value,
       '',
     )
+  })
+
+  it('shows an AWS account’s key id’s last four, region, project and its check, never a secret', async () => {
+    const arn =
+      'arn:aws:devicefarm:us-west-2:111122223333:project:00000000-0000-4000-8000-000000000001'
+    openAdmin('/cloud', {
+      [ACCOUNTS]: [
+        awsAccount(),
+        awsAccount({
+          id: 'df2',
+          name: 'Farm two',
+          accessKeyId: 'AKIAIOSFODNN7EXAMPL2',
+          region: undefined,
+          deviceFarmProject: arn,
+          check: {
+            state: 'ok',
+            checkedAt: NOW - 60_000,
+            aws: { unmeteredDevices: {}, project: { name: 'farm', arn } },
+          },
+        }),
+        awsAccount({
+          id: 'df3',
+          name: 'Farm three',
+          deviceFarmProject: undefined,
+          check: {
+            state: 'refused',
+            checkedAt: NOW - 60_000,
+            message: 'Device Farm refused the key',
+          },
+        }),
+      ],
+    })
+    const farm = await screen.findByRole('region', { name: 'Device Farm' })
+    assert.match(text(farm), /Amazon Web Services · df/)
+    assert.deepEqual([...farm.querySelectorAll('dt, dd')].map(text), [
+      'Access key',
+      '…MPLE',
+      'Region',
+      'us-west-2',
+      'Device Farm project',
+      'mason',
+      'Trial minutes',
+      '600 of 1000 left',
+      'Unmetered devices',
+      '0 android, 1 ios',
+      'Project',
+      'mason (made on first use)',
+    ])
+    // AWS accounts make no host, so they carry no keying notice.
+    assert.equal(within(farm).queryByText(/administrator/), null)
+    within(farm).getByRole('button', { name: 'Check Device Farm' })
+    assert.deepEqual(
+      [...card('Farm two').querySelectorAll('dt, dd')].map(text),
+      [
+        'Access key',
+        '…MPL2',
+        'Region',
+        'us-west-2',
+        'Device Farm project',
+        arn,
+        'Unmetered devices',
+        'none',
+        'Project',
+        'farm',
+      ],
+    )
+    const three = card('Farm three')
+    within(three).getByText('mason', { selector: 'dd' })
+    within(three).getByText('Key refused', { selector: '.m-banner__title' })
+    within(three).getByText('Device Farm refused the key')
+    // The full key id and the secret are never on the page.
+    assert(!document.body.textContent!.includes('AKIAIOSFODNN7EXAMPLE'))
+    assert.equal(lastFour('AKIAIOSFODNN7EXAMPLE'), '…MPLE')
+    assert.match(KEY_HELP.aws, /devicefarm:GetAccountSettings/)
+  })
+
+  it('adds an AWS account: its fields only for AWS, sent with the secret; Replace key asks for the secret access key and takes a new key id', async () => {
+    const post = recorder((body) => ({
+      status: 201,
+      body: awsAccount({
+        id: (body as { name: string }).name.toLowerCase().replace(/ /g, '-'),
+        name: (body as { name: string }).name,
+        check: undefined,
+      }),
+    }))
+    const put = recorder((body) => ({
+      status: 200,
+      body: awsAccount({
+        id: 'farm',
+        name: 'Farm',
+        accessKeyId:
+          (body as { accessKeyId?: string }).accessKeyId ??
+          'AKIAIOSFODNN7EXAMPLE',
+        check: undefined,
+      }),
+    }))
+    openAdmin('/cloud', {
+      [ACCOUNTS]: [],
+      'POST /api/v2/cloud/accounts': post.reply,
+      'PUT /api/v2/cloud/accounts/farm/key': put.reply,
+    })
+    const open = async (): Promise<HTMLElement> => {
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Add account' }),
+      )
+      return await screen.findByRole('dialog', { name: 'Add a cloud account' })
+    }
+    let sheet = await open()
+    assert.equal(within(sheet).queryByLabelText('Access key ID'), null)
+    assert.equal(within(sheet).queryByLabelText('Region'), null)
+    fireEvent.change(within(sheet).getByLabelText('Provider'), {
+      target: { value: 'aws' },
+    })
+    within(sheet).getByText(/devicefarm:\*/)
+    const name = within(sheet).getByLabelText('Name') as HTMLInputElement
+    assert.equal(name.placeholder, 'Amazon Web Services')
+    const id = within(sheet).getByLabelText('Access key ID') as HTMLInputElement
+    const secret = within(sheet).getByLabelText(
+      'Secret access key',
+    ) as HTMLInputElement
+    assert.equal(secret.type, 'password')
+    const region = within(sheet).getByLabelText('Region') as HTMLInputElement
+    assert.equal(region.placeholder, 'us-west-2')
+    const project = within(sheet).getByLabelText(
+      'Device Farm project',
+    ) as HTMLInputElement
+    assert.equal(project.placeholder, 'mason')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add account' }))
+    await within(sheet).findByText('Enter the access key ID.')
+    within(sheet).getByText('Enter the secret access key.')
+    assert.deepEqual(post.bodies, [])
+    fireEvent.change(name, { target: { value: 'Farm' } })
+    fireEvent.change(id, { target: { value: ' AKIAIOSFODNN7EXAMPLE ' } })
+    fireEvent.change(secret, { target: { value: 'the-secret' } })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add account' }))
+    await screen.findByText('Farm added')
+    // Blank region and project are the master's defaults.
+    assert.deepEqual(post.bodies, [
+      {
+        provider: 'aws',
+        name: 'Farm',
+        key: 'the-secret',
+        accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      },
+    ])
+    const added = await screen.findByRole('region', { name: 'Farm' })
+    assert.equal(
+      within(added).getByText('Device Farm project').nextSibling!.textContent,
+      'mason',
+    )
+    sheet = await open()
+    fireEvent.change(within(sheet).getByLabelText('Provider'), {
+      target: { value: 'aws' },
+    })
+    for (const [label, value] of [
+      ['Name', 'Farm 2'],
+      ['Access key ID', 'AKIAIOSFODNN7EXAMPLE'],
+      ['Secret access key', 'another'],
+      ['Region', 'eu-central-1'],
+      ['Device Farm project', 'mason-e2e'],
+    ] as const)
+      fireEvent.change(within(sheet).getByLabelText(label), {
+        target: { value },
+      })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add account' }))
+    await screen.findByText('Farm 2 added')
+    assert.deepEqual(post.bodies[1], {
+      provider: 'aws',
+      name: 'Farm 2',
+      key: 'another',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      region: 'eu-central-1',
+      deviceFarmProject: 'mason-e2e',
+    })
+    // Back to DigitalOcean, the AWS fields go and are not sent.
+    sheet = await open()
+    fireEvent.change(within(sheet).getByLabelText('Provider'), {
+      target: { value: 'aws' },
+    })
+    fireEvent.change(within(sheet).getByLabelText('Access key ID'), {
+      target: { value: 'AKIAIOSFODNN7EXAMPLE' },
+    })
+    fireEvent.change(within(sheet).getByLabelText('Provider'), {
+      target: { value: 'digitalocean' },
+    })
+    assert.equal(within(sheet).queryByLabelText('Access key ID'), null)
+    fireEvent.change(within(sheet).getByLabelText('Name'), {
+      target: { value: 'Ocean' },
+    })
+    fireEvent.change(within(sheet).getByLabelText('API key'), {
+      target: { value: 'dop_v1_x' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add account' }))
+    await until(() => post.bodies.length === 3)
+    assert.deepEqual(post.bodies[2], {
+      provider: 'digitalocean',
+      name: 'Ocean',
+      key: 'dop_v1_x',
+    })
+    await until(() => screen.queryByRole('dialog') == null)
+    // Replacing an AWS account's key asks for its secret access key.
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'Replace the key of Farm' })[0]!,
+    )
+    const replace = await screen.findByRole('dialog', {
+      name: 'Replace the key of Farm',
+    })
+    within(replace).getByText(/Leave it empty to keep the one ending …MPLE/)
+    // AWS gives a new key id with each new secret: both are sent.
+    fireEvent.change(within(replace).getByLabelText('New access key ID'), {
+      target: { value: ' AKIAI44QH8DHBEXAMPLE ' },
+    })
+    fireEvent.change(within(replace).getByLabelText('New secret access key'), {
+      target: { value: 'the-new-secret' },
+    })
+    fireEvent.click(
+      within(replace).getByRole('button', { name: 'Replace key' }),
+    )
+    await screen.findByText('The key of Farm is replaced')
+    assert.deepEqual(put.bodies, [
+      { key: 'the-new-secret', accessKeyId: 'AKIAI44QH8DHBEXAMPLE' },
+    ])
+    // No secret is ever rendered.
+    assert(!document.body.textContent!.includes('the-secret'))
+    assert(!document.body.textContent!.includes('the-new-secret'))
   })
 })

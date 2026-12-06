@@ -12,7 +12,15 @@ import {
   TAB_BAR_MAX,
   tabBar,
 } from './navigation.js'
-import { hostProfile, masterProfile, profileFor } from './NodeProfile.js'
+import {
+  asAnyNodeInfo,
+  hostProfile,
+  masterProfile,
+  profileFor,
+  workerProfile,
+} from './NodeProfile.js'
+import { routesFor } from './routes.js'
+import { visibleTabs } from '../pages/testDevices/tabs.js'
 
 const labels = (
   node: 'master' | 'host',
@@ -28,8 +36,10 @@ describe('Navigation per node and role', () => {
         'Build:Artifacts',
         'Distribute:Install apps',
         'Distribute:Devices',
+        'Cluster:Test devices',
         'Cluster:Nodes',
         'Cluster:Cloud',
+        'Cluster:Logs',
         'Admin:People',
         'Admin:Groups',
         'Admin:Settings',
@@ -39,12 +49,17 @@ describe('Navigation per node and role', () => {
   })
 
   it('gives each role on the master what its permissions open', () => {
-    assert.deepEqual(labels('master', 'tester'), ['Install apps', 'Devices'])
+    assert.deepEqual(labels('master', 'tester'), [
+      'Install apps',
+      'Devices',
+      'Test devices',
+    ])
     assert.deepEqual(labels('master', 'developer'), [
       'Projects & apps',
       'Artifacts',
       'Install apps',
       'Devices',
+      'Test devices',
     ])
     const all = NAV.map((entry) => entry.label)
     assert.deepEqual(labels('master', 'manager'), all)
@@ -52,13 +67,39 @@ describe('Navigation per node and role', () => {
   })
 
   it('never lists the master’s administration on the host, whatever the role', () => {
-    assert.deepEqual(labels('host', 'tester'), ['Install apps', 'Devices'])
+    assert.deepEqual(labels('host', 'tester'), [
+      'Install apps',
+      'Devices',
+      'Test devices',
+    ])
     assert.deepEqual(labels('host', 'admin'), [
       'Projects & apps',
       'Artifacts',
       'Install apps',
       'Devices',
+      'Test devices',
     ])
+  })
+
+  it('M4 lists Logs last in Cluster for audit.read, on the master only', () => {
+    const cluster = (
+      items: readonly { section: string; label: string }[],
+    ): string[] =>
+      items.filter((e) => e.section === 'Cluster').map((e) => e.label)
+    assert.deepEqual(cluster(NAV), ['Test devices', 'Nodes', 'Cloud', 'Logs'])
+    const logs = navItem('logs')!
+    assert.deepEqual(
+      [logs.href, logs.permission, logs.least, logs.masterOnly, logs.icon],
+      ['/logs', 'audit.read', 'manager', true, 'receipt_long'],
+    )
+    // Hidden without audit.read, even with everything else a manager has.
+    const noAudit = permissionsOf('manager').filter((p) => p !== 'audit.read')
+    assert(!navFor('master', noAudit).some((e) => e.key === 'logs'))
+    assert(!labels('master', 'developer').includes('Logs'))
+    // Hidden on the host for a manager, who holds audit.read.
+    assert(permissionsOf('manager').includes('audit.read'))
+    assert(!labels('host', 'manager').includes('Logs'))
+    assert(labels('master', 'manager').includes('Logs'))
   })
 
   it('groups by section, dropping empty ones', () => {
@@ -66,13 +107,13 @@ describe('Navigation per node and role', () => {
       navSections(navFor('master', permissionsOf('admin'))).map(
         (s) => `${s.section} ${s.items.length}`,
       ),
-      ['Build 2', 'Distribute 2', 'Cluster 2', 'Admin 4'],
+      ['Build 2', 'Distribute 2', 'Cluster 4', 'Admin 4'],
     )
     assert.deepEqual(
       navSections(navFor('host', permissionsOf('tester'))).map(
         (s) => s.section,
       ),
-      ['Distribute'],
+      ['Distribute', 'Cluster'],
     )
   })
 
@@ -87,8 +128,10 @@ describe('Navigation per node and role', () => {
       [
         'Artifacts',
         'Devices',
+        'Test devices',
         'Nodes',
         'Cloud',
+        'Logs',
         'People',
         'Groups',
         'Settings',
@@ -98,9 +141,17 @@ describe('Navigation per node and role', () => {
     for (const node of ['master', 'host'] as const) {
       const developer = tabBar(navFor(node, permissionsOf('developer')))
       assert.deepEqual(shorts(developer.tabs), ['Projects', 'Install'], node)
-      assert.deepEqual(shorts(developer.more), ['Artifacts', 'Devices'], node)
+      assert.deepEqual(
+        shorts(developer.more),
+        ['Artifacts', 'Devices', 'Test'],
+        node,
+      )
       const tester = tabBar(navFor(node, permissionsOf('tester')))
-      assert.deepEqual(shorts(tester.tabs), ['Install', 'Devices'], node)
+      assert.deepEqual(
+        shorts(tester.tabs),
+        ['Install', 'Devices', 'Test'],
+        node,
+      )
       assert.deepEqual(tester.more, [], node)
     }
     // Three or fewer: every one a tab, no More.
@@ -108,9 +159,10 @@ describe('Navigation per node and role', () => {
     assert.deepEqual(shorts(three.tabs), ['Projects', 'Artifacts', 'Install'])
     assert.deepEqual(three.more, [])
     // Without Projects or Install apps, the first two, and More the rest.
-    const admin2 = tabBar(NAV.slice(4))
+    const admin2 = tabBar(NAV.slice(5))
     assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Cloud'])
     assert.deepEqual(shorts(admin2.more), [
+      'Logs',
       'People',
       'Groups',
       'Settings',
@@ -162,5 +214,28 @@ describe('Node profiles', () => {
       '/auth/login?return=%2F_web%2Fapps%3Fplatform%3Dios',
     )
     assert.equal(host.clusterChips || host.secrets || host.admin, false)
+  })
+
+  it('gives a worker its own profile: no sign-in of its own, no admin, no nav or routes', () => {
+    const node = {
+      role: 'worker',
+      version: '0.9.0',
+      state: 'waitingForMaster',
+      cli: { oldest: '0.9.0' },
+    } as const
+    assert.deepEqual(JSON.parse(JSON.stringify(asAnyNodeInfo(node))), node)
+    assert.equal(asAnyNodeInfo(nodeInfo('host')).role, 'host')
+    const worker = profileFor(node)
+    assert.deepEqual(
+      { ...worker, signIn: undefined },
+      { ...workerProfile('0.9.0'), signIn: undefined },
+    )
+    assert.equal(worker.role, 'worker')
+    assert.equal(worker.name, 'Mason Worker')
+    assert.equal(worker.signIn('/?x=1'), '/?x=1')
+    assert.equal(worker.clusterChips || worker.secrets || worker.admin, false)
+    assert.deepEqual(navFor('worker', permissionsOf('admin')), [])
+    assert.deepEqual(routesFor('worker'), [])
+    assert.deepEqual(visibleTabs('worker', permissionsOf('admin')), [])
   })
 })

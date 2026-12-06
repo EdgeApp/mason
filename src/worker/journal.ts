@@ -16,7 +16,46 @@ export interface JournalRun {
   result?: unknown
 }
 
-const SCHEMA = 1
+/** A stage run this worker ran, for its page: what `recent_runs` keeps, and a running one. */
+export interface JournalStageRun {
+  key: string
+  project: string
+  branch: string
+  runId: string
+  stage: string
+  started: number
+  result?: string
+  finished?: number
+}
+
+/** How many reported stage runs `recent_runs` keeps. */
+export const RECENT_RUNS = 20
+
+const SCHEMA = 3
+
+type Row = { [name: string]: unknown }
+
+/** A stage assignment's summary (its project, run and stage), from the redacted copy the journal keeps; none for a setup run. */
+function stageSummary(
+  kind: unknown,
+  assignment: unknown,
+):
+  | { project: string; branch: string; runId: string; stage: string }
+  | undefined {
+  if (kind !== 'stage' || assignment == null || typeof assignment !== 'object')
+    return undefined
+  const value = assignment as {
+    project?: unknown
+    stage?: unknown
+    run?: { id?: unknown; branch?: unknown }
+  }
+  return {
+    project: String(value.project ?? ''),
+    branch: String(value.run?.branch ?? ''),
+    runId: String(value.run?.id ?? ''),
+    stage: String(value.stage ?? ''),
+  }
+}
 
 /**
  * The worker's crash-recovery state in `worker.sqlite`: what it runs, the
@@ -48,6 +87,35 @@ export class Journal {
         ) STRICT;
         CREATE TABLE state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         PRAGMA user_version = 1;
+      `)
+    // The worker's copy of the keys its listener accepts (AuthReplica):
+    // digests, roles and lists, never a token; accounts gain their names
+    // in version 3, for the worker's page.
+    if (version < 2)
+      db.exec(`
+        CREATE TABLE auth_keys (
+          id TEXT PRIMARY KEY, hash TEXT NOT NULL, role TEXT NOT NULL, permissions TEXT,
+          projects TEXT NOT NULL, branches TEXT NOT NULL, format TEXT NOT NULL,
+          creator INTEGER, expires_at INTEGER
+        ) STRICT;
+        CREATE TABLE auth_accounts (
+          id INTEGER PRIMARY KEY, role TEXT NOT NULL, disabled INTEGER NOT NULL,
+          removed_at INTEGER
+        ) STRICT;
+        CREATE TABLE auth_settings (area TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        PRAGMA user_version = 2;
+      `)
+    // The stage runs the worker reported, newest 20, for its page.
+    if (version < 3)
+      db.exec(`
+        ALTER TABLE auth_accounts ADD COLUMN name TEXT;
+        CREATE TABLE recent_runs (
+          key TEXT PRIMARY KEY, project TEXT NOT NULL, branch TEXT NOT NULL,
+          run_id TEXT NOT NULL, stage TEXT NOT NULL, result TEXT NOT NULL,
+          started INTEGER NOT NULL, finished INTEGER NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 3;
       `)
   }
 
@@ -133,9 +201,89 @@ export class Journal {
       .run(JSON.stringify(result), Date.now(), key)
   }
 
+  /**
+   * The master has the run's result: its records go, and a stage run's
+   * summary joins `recent_runs`, which keeps the newest `RECENT_RUNS`.
+   */
   reported(key: string): void {
-    this.db.prepare("UPDATE runs SET status='reported' WHERE key=?").run(key)
-    this.db.prepare('DELETE FROM records WHERE key=?').run(key)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT kind,assignment,result,created,finished FROM runs WHERE key=?',
+        )
+        .get(key) as Row | undefined
+      const summary =
+        row == null
+          ? undefined
+          : stageSummary(row.kind, JSON.parse(String(row.assignment)))
+      if (row != null && summary != null) {
+        const result =
+          row.result == null
+            ? undefined
+            : (JSON.parse(String(row.result)) as { status?: unknown })
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO recent_runs(key,project,branch,run_id,stage,result,started,finished) VALUES(?,?,?,?,?,?,?,?)',
+          )
+          .run(
+            key,
+            summary.project,
+            summary.branch,
+            summary.runId,
+            summary.stage,
+            String(result?.status ?? 'interrupted'),
+            Number(row.created),
+            Number(row.finished ?? Date.now()),
+          )
+        this.db
+          .prepare(
+            'DELETE FROM recent_runs WHERE key NOT IN (SELECT key FROM recent_runs ORDER BY finished DESC, key DESC LIMIT ?)',
+          )
+          .run(RECENT_RUNS)
+      }
+      this.db.prepare("UPDATE runs SET status='reported' WHERE key=?").run(key)
+      this.db.prepare('DELETE FROM records WHERE key=?').run(key)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  /** The stage runs running now, oldest first; setup runs are left out. */
+  currentStages(): JournalStageRun[] {
+    return this.db
+      .prepare(
+        "SELECT key,kind,assignment,created FROM runs WHERE status='running' AND kind='stage' ORDER BY created",
+      )
+      .all()
+      .flatMap((row) => {
+        const summary = stageSummary(
+          row.kind,
+          JSON.parse(String(row.assignment)),
+        )
+        return summary == null
+          ? []
+          : [{ key: String(row.key), ...summary, started: Number(row.created) }]
+      })
+  }
+
+  /** The reported stage runs `recent_runs` keeps, newest first. */
+  recentStages(): JournalStageRun[] {
+    return this.db
+      .prepare('SELECT * FROM recent_runs ORDER BY finished DESC, key DESC')
+      .all()
+      .map((row) => ({
+        key: String(row.key),
+        project: String(row.project),
+        branch: String(row.branch),
+        runId: String(row.run_id),
+        stage: String(row.stage),
+        started: Number(row.started),
+        result: String(row.result),
+        finished: Number(row.finished),
+      }))
   }
 
   /** Forgets reported runs older than a day. */

@@ -1,6 +1,7 @@
 import {
   asArray,
   asBoolean,
+  asNumber,
   asObject,
   asOptional,
   asString,
@@ -36,7 +37,39 @@ export interface NodeInfo {
   testEndpoints: boolean
   /** The GitHub repository and version of the release this node runs. */
   release?: { repository: string; version: string }
+  /** The oldest `mason` CLI this node accepts (`src/shared/cliVersion.ts`); a node before P2 names none. */
+  cli?: { oldest: string }
+  /** The node's device engine (`mason-engine`), when it runs one; a node before P3 names none. */
+  engine?: NodeEngineInfo
 }
+
+/** A node's device engine in `NodeInfo`. */
+export interface NodeEngineInfo {
+  state:
+    | 'starting'
+    | 'running'
+    | 'restarting'
+    | 'failed'
+    | 'missing'
+    | 'stopped'
+  /** Starts after the first, in total since masond started: never reset. */
+  restarts: number
+  /** The engine's version, once read. */
+  version?: string
+}
+
+export const asNodeEngineInfo = asObject<NodeEngineInfo>({
+  state: asValue(
+    'starting',
+    'running',
+    'restarting',
+    'failed',
+    'missing',
+    'stopped',
+  ),
+  restarts: asNumber,
+  version: asOptional(asString),
+})
 
 export const asSignInProvider = asObject<SignInProvider>({
   id: asString,
@@ -56,4 +89,42 @@ export const asNodeInfo = asObject<NodeInfo>({
   state: asValue('ok', 'waitingForMaster', 'maintenance'),
   testEndpoints: asBoolean,
   release: asOptional(asObject({ repository: asString, version: asString })),
+  cli: asOptional(asObject({ oldest: asString })),
+  engine: asOptional(asNodeEngineInfo),
+})
+
+/**
+ * A worker's `GET /api/v2/node` on its own listener (`masond worker
+ * --port`, 9320 by default), the one route it answers anonymously. Behind
+ * a device ticket's session or a key it serves its own page (the web app
+ * with `workerProfile`), `/api/v2/test-devices` and the page's reads.
+ */
+export interface WorkerNodeInfo {
+  role: 'worker'
+  /** The Mason version the worker runs. */
+  version: string
+  /**
+   * `ok` while its link to the master is up and its copy of the master's
+   * keys has been synced on it; `waitingForMaster` before that (before its
+   * first sync, every credential is 503) and while the link is down, when
+   * the worker still honours its copy for the cluster's offline grace;
+   * `offlineGraceOver` once that has passed, when it answers 503 to every
+   * credential.
+   */
+  state: 'ok' | 'waitingForMaster' | 'offlineGraceOver'
+  /** The GitHub repository and version of the release this worker runs. */
+  release?: { repository: string; version: string }
+  /** The oldest `mason` CLI this worker accepts. */
+  cli: { oldest: string }
+  /** The worker's device engine, when it runs one. */
+  engine?: NodeEngineInfo
+}
+
+export const asWorkerNodeInfo = asObject<WorkerNodeInfo>({
+  role: asValue('worker'),
+  version: asString,
+  state: asValue('ok', 'waitingForMaster', 'offlineGraceOver'),
+  release: asOptional(asObject({ repository: asString, version: asString })),
+  cli: asObject({ oldest: asString }),
+  engine: asOptional(asNodeEngineInfo),
 })

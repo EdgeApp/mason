@@ -52,9 +52,12 @@ import { a as again } from './a.ts'
       'export' + ' '.repeat(megabyte),
       'import(' + ' '.repeat(megabyte),
     ]) {
-      const started = Date.now()
+      // The process's CPU time, not the wall clock: under load the scan waits
+      // for a CPU, and only the work it does tells linear from not.
+      const started = process.cpuUsage()
       localImports(text)
-      assert(Date.now() - started < 2000, text.slice(0, 20))
+      const { user, system } = process.cpuUsage(started)
+      assert((user + system) / 1000 < 2000, text.slice(0, 20))
     }
     // An unterminated block comment hides the rest; one ending keeps it.
     assert.deepEqual(

@@ -108,11 +108,14 @@ describe('The React app on a node', () => {
     )
   })
 
-  it('lets the shell start the password worker, and nothing compile WebAssembly but the worker', () => {
+  it('lets the shell start the password worker and play the viewer’s blob: media, and nothing compile WebAssembly but the worker', () => {
     assert.equal(
       shellContentSecurityPolicy,
-      `${contentSecurityPolicy}; worker-src 'self'`,
+      `${contentSecurityPolicy}; worker-src 'self'; media-src blob:`,
     )
+    // Only the shell plays media: no other policy names it.
+    assert(!contentSecurityPolicy.includes('media-src'))
+    assert(!masterContentSecurityPolicy.includes('media-src'))
     assert.doesNotMatch(shellContentSecurityPolicy, /wasm-unsafe-eval/)
   })
 
@@ -276,6 +279,10 @@ describe('The React app on a node', () => {
       (await get(onMaster, '/nodes')).location,
       '/sign-in?return=%2Fnodes',
     )
+    assert.equal(
+      (await get(onHost, '/cli/login?code=ABCD-EFGH')).location,
+      '/sign-in?return=%2Fcli%2Flogin%3Fcode%3DABCD-EFGH',
+    )
     assert.equal((await get(onMaster, '/')).location, '/sign-in')
     assert.equal((await get(onMaster, '/sign-in')).status, 200)
     assert.equal(
@@ -287,6 +294,9 @@ describe('The React app on a node', () => {
     assert.equal((await get(onMaster, '/artifacts')).status, 403)
     assert.equal((await get(onMaster, '/projects/x/runs')).status, 404)
     assert.equal((await get(onMaster, '/account')).status, 200)
+    // `mason login`'s approval opens for every signed-in role, on both nodes.
+    for (const origin of [onMaster, onHost])
+      assert.equal((await get(origin, '/cli/login?code=ABCD-EFGH')).status, 200)
     // What the page names is the node's to check, after the permission.
     role = 'developer'
     asked.length = 0
@@ -318,6 +328,20 @@ describe('The React app on a node', () => {
       const reply = await get(onHost, route, method)
       assert.deepEqual([reply.status, reply.text], [404, 'Not found'], route)
     }
+    // M4: the Logs page on the master only, Test commands on both, each
+    // for audit.read (a manager or an admin), 403 for a developer.
+    role = 'developer'
+    for (const [origin, route] of [
+      [onMaster, '/logs'],
+      [onMaster, '/test-devices/commands'],
+      [onHost, '/test-devices/commands?device=d1%40w1'],
+    ] as const)
+      assert.equal((await get(origin, route)).status, 403, route)
+    role = 'admin'
+    assert.equal((await get(onMaster, '/logs?flow=f1')).status, 200)
+    assert.equal((await get(onHost, '/logs')).status, 404)
+    for (const origin of [onMaster, onHost])
+      assert.equal((await get(origin, '/test-devices/commands')).status, 200)
     // Every page the master serves is in the table once.
     const paths = PAGE_ROUTES.flatMap((route) =>
       Array.isArray(route.path) ? route.path : [route.path],

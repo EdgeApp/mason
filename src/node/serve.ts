@@ -1,16 +1,21 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
-import type { Server } from 'node:http'
+import type { RequestListener, Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { hostname, networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { Duplex } from 'node:stream'
 import { asObject, asOptional, asString } from 'cleaners'
 import { hostApp } from '../host/web.js'
 import { hostLive } from '../host/live.js'
+import { serveHostSsh } from '../host/sshForward.js'
 import { HostRuntime, type HostOptions } from '../host/runtime.js'
 import { recordIdentity } from '../master/identity.js'
 import { masterApp } from '../master/web.js'
 import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
+import { meshRelayOpen } from '../master/meshRelay.js'
+import { serveSsh } from '../master/relay/websocket.js'
+import { liveOthers, serveReach } from '../master/relay/outbound.js'
 import {
   applyPendingRestore,
   PENDING_RESTORE,
@@ -47,7 +52,7 @@ import {
 } from './web.js'
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import type { Server as HttpsServer } from 'node:https'
-import { Link, type MethodTable } from '../link/link.js'
+import { Link, streamDuplex, type MethodTable } from '../link/link.js'
 import { Pairing, serveNodeLinks, type NodeLinks } from '../link/nodeSide.js'
 import { requestUpdate } from './update.js'
 import { memoryPair } from '../link/wire.js'
@@ -55,9 +60,48 @@ import type { NodeRegistry } from '../master/nodes.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
+import { workerApp, workerSessionKey } from '../worker/web.js'
+import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
+import {
+  EngineSupervisor,
+  nodeName,
+  type EngineOptions,
+  type EngineStatus,
+} from './engine.js'
+import { MeshMember, savedMeshName, type MeshRelayOpen } from './mesh.js'
+import { openLogsDb } from './logsDb.js'
+import { LogOutbox, OUTBOX_BOUND_BYTES } from './logOutbox.js'
+import { AuditPump } from './auditPump.js'
+import { LogForwarder, logNodeMethods } from './logForwarder.js'
+import {
+  daemonLogPath,
+  SystemLogCapture,
+  SystemLogRing,
+  SystemLogTail,
+} from './systemLog.js'
+import { LocalTail } from './localTail.js'
+import type { QueueGate } from '../master/logs/ingest.js'
+import { TestDevicesNode } from './testDevicesConfig.js'
+import { recordSeed } from './testDevicesSeed.js'
+import type { DiscoveredDevice, WdaBuilt } from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
-export const defaultPorts = { master: 9300, host: 9200, link: 9310 }
+export const defaultPorts = {
+  master: 9300,
+  host: 9200,
+  link: 9310,
+  worker: 9320,
+  /** The engine's cluster mesh listener, on every role. */
+  mesh: 9330,
+}
+
+/**
+ * The port a node's web listener takes: `--port` when given, otherwise its
+ * role's default (a master with a co-worker is a master).
+ */
+export function webPortFor(role: Role, port?: number): number {
+  return port ?? defaultPorts[role]
+}
 
 export interface NodeOptions {
   role: Role
@@ -66,14 +110,24 @@ export interface NodeOptions {
   data: string
   port?: number
   linkPort?: number
+  /** The port of the engine's cluster mesh listener; `defaultPorts.mesh` by default. */
+  meshPort?: number
   listen?: string
   /** The link listener's address when it differs from `listen` (a host whose web port is behind a local TLS terminator). */
   linkListen?: string
   webCert?: string
   webKey?: string
   webPlain?: boolean
+  /**
+   * A worker's public origin, `https://<name>[:<port>]`, which it reports to
+   * its master for device tickets in place of its listener's own address:
+   * for a worker behind a TLS terminator, or reached at another name.
+   */
+  webOrigin?: string
   newKey?: boolean
   testEndpoints?: boolean
+  /** Tests: the version the web listener answers and judges CLIs by, in place of this release's. */
+  webVersion?: string
   /** Methods the master accepts from each peer role (later milestones add them). */
   masterMethods?: (role: 'worker' | 'host') => MethodTable
   /** Methods a worker or host accepts from its master. */
@@ -104,6 +158,8 @@ export interface NodeOptions {
     | 'log'
     | 'syncPageBytes'
     | 'pageHoldMs'
+    | 'backupTimers'
+    | 'testMachines'
   >
   pollMs?: number
   /**
@@ -115,6 +171,13 @@ export interface NodeOptions {
   slots?: number
   /** Host internals for tests: the clock and the OIDC transport. */
   hostOptions?: Pick<HostOptions, 'now' | 'transport' | 'storageFetch'>
+  /**
+   * Runs `mason-engine serve` beside the node (masond's role commands set
+   * it); a co-worker uses its master's. Without it no engine starts.
+   */
+  engine?: EngineOptions
+  /** Tests: the most `data` a worker's or host's log outbox holds before it drops system lines. */
+  logOutboxBound?: number
   /** Worker internals for tests. */
   workerOptions?: Pick<
     WorkerOptions,
@@ -154,10 +217,18 @@ export interface NodeStatus {
   master?: string
   setup?: 'waiting' | 'configured'
   testEndpoints?: boolean
+  /** A master's backups in one line (`Backups.summary()`), once they are configured. */
+  backup?: string
   /** What needs a person, such as the Apple ID's two-factor code. */
   notices?: string[]
   /** A host's cache: whether its master's link is up, and how current it is. */
   sync?: { online: boolean; revision: number; syncedAt?: number }
+  /** The node's device engine, when it runs one. */
+  engine?: EngineStatus
+  /** Why the engine is not in the cluster mesh: it refused the last push. */
+  mesh?: string
+  /** That refusal was the engine's failed mesh bind: another node holds its mesh port. */
+  meshBindFailed?: boolean
 }
 
 export interface RunningNode {
@@ -180,6 +251,24 @@ export interface RunningNode {
   worker?: WorkerRuntime
   /** On a host: its cache and what it serves from it. */
   host?: HostRuntime
+  /** The node's `mason-engine`, when it runs one. */
+  engine?: EngineSupervisor
+  /** Its member of the cluster mesh. */
+  mesh: MeshMember
+  /** Its `logs.sqlite` outbox: audit records (and system lines, when shipped) on their way to the store. */
+  logOutbox: LogOutbox
+  /** On a node with an engine: the reader of its audit records. */
+  auditPump?: AuditPump
+  /** On a worker or host: the sender of its outbox to the master. */
+  logForwarder?: LogForwarder
+  /** Its system-log lines into the outbox, when the master turns shipping on. */
+  systemLog: SystemLogCapture
+  /** Its own system log, which the master reads over the link (`logs.tail`). */
+  systemLogTail: SystemLogTail
+  /** With an engine: the short local tail kept while logs are shipped. */
+  localTail?: LocalTail
+  /** Its side of its device configuration: the master's pushes, discovery, the seed. */
+  testDevices: TestDevicesNode
   status(): NodeStatus
   close(): Promise<void>
 }
@@ -239,6 +328,22 @@ export function masterConfigured(db: DatabaseSync): boolean {
 }
 
 /**
+ * A web listener's own address: `listen`, else (and for a wildcard bind,
+ * which no browser can open) the computer's host name.
+ */
+export function webAddress(
+  scheme: 'http' | 'https',
+  listen: string | undefined,
+  port: number,
+): string {
+  const host =
+    listen == null || listen === '0.0.0.0' || listen === '::'
+      ? hostname()
+      : listen
+  return `${scheme}://${host.includes(':') ? `[${host}]` : host}:${port}`
+}
+
+/**
  * Addresses a listener can be reached at, for the operator to copy: the host
  * name and every non-internal address, leaving out link-local IPv6 ones.
  */
@@ -291,9 +396,18 @@ function boundPort(server: Server): number {
 /** Starts a node: takes the data directory, then serves its roles. */
 export async function startNode(
   options: NodeOptions,
-  log: (line: string) => void = console.log,
+  print: (line: string) => void = console.log,
   handlers: Record<string, ControlHandler> = {},
 ): Promise<RunningNode> {
+  // Every line is printed, kept for the node's own tail, and kept as a
+  // system-log line while the master asks for them.
+  let capture: SystemLogCapture | undefined
+  const ring = new SystemLogRing()
+  const log = (line: string): void => {
+    print(line)
+    ring.push(line)
+    capture?.line(line)
+  }
   if (options.coWorker && options.role !== 'master')
     throw new Error('--worker is only for a master')
   const dir = prepareDataDir(options.data)
@@ -326,10 +440,145 @@ export async function startNode(
       databases.set(name, db)
       cleanup.push(() => db.close())
     }
+    // The audit log's own database, on every role, never in a backup.
+    const logsDb = openLogsDb(dir, options.role)
+    cleanup.push(() => logsDb.close())
+    const logOutbox = new LogOutbox(
+      logsDb,
+      options.role === 'master'
+        ? {}
+        : { boundBytes: options.logOutboxBound ?? OUTBOX_BOUND_BYTES },
+    )
+    // The device engine starts before the web listener and, as cleanup runs
+    // in reverse, stops after it.
+    let engine: EngineSupervisor | undefined
+    // A master's Device Farm is pushed to its own engine at each READY.
+    let deviceFarmReady: (() => void) | undefined
+    // The engine joins the cluster mesh on its mesh port, at the link
+    // listener's address (a master's web address), under its saved name.
+    const meshPort = options.meshPort ?? defaultPorts.mesh
+    const meshHost = options.linkListen ?? options.listen ?? ''
+    // A link to a peer listed `via: relay` goes through the master: over
+    // this node's link, or, on the master, in process. Both are assigned
+    // below, once the link and the master exist.
+    let relayOpen: MeshRelayOpen = async () => {
+      throw new Error('The node is not linked to its master')
+    }
+    const meshMember = new MeshMember({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      port: meshPort,
+      relay: async (peer, kind): Promise<Duplex> => await relayOpen(peer, kind),
+      log,
+    })
+    await meshMember.listenRelay()
+    cleanup.push(async () => await meshMember.closeRelay())
+    const logName = (): string =>
+      engine?.name ?? savedMeshName(dir) ?? nodeName()
+    // The node's own system log, which the master reads over the link.
+    const systemLogTail = new SystemLogTail({
+      data: dir,
+      role: options.role,
+      node: logName,
+      ring,
+      engineHome: (): string | undefined => engine?.home,
+    })
+    // On the master, the send queue's bound (LogShipping's), once it runs:
+    // its own lines are dropped and its engine's records held at the bound.
+    let queueGate: QueueGate | undefined
+    const systemLog = new SystemLogCapture({
+      outbox: logOutbox,
+      node: logName,
+      role: options.role,
+      drop: (): boolean => queueGate?.decide('system', 'master') === 'drop',
+      daemonLog: (): string | undefined =>
+        engine == null ? undefined : daemonLogPath(engine.home),
+      log,
+    })
+    capture = systemLog
+    cleanup.push(() => {
+      systemLog.stop()
+      capture = undefined
+    })
+    let auditPump: AuditPump | undefined
+    // The short local tail while logs are shipped: the engine's log limit
+    // and the service log's trim (set by the master's LogShipping).
+    let localTail: LocalTail | undefined
+    // Where its discovery reports go: the master's link, or in process on a master.
+    let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
+      false
+    // Where a WebDriverAgent build's end goes, the same way.
+    let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
+    const testDevicesNode = new TestDevicesNode({
+      dir,
+      engine: (): EngineSupervisor | undefined => engine,
+      report: (devices): boolean => reportTo(devices),
+      built: (event): boolean => builtTo(event),
+      log,
+    })
+    cleanup.push(() => testDevicesNode.stop())
+    if (options.engine != null) {
+      const saved = savedMeshName(dir)
+      const tail = new LocalTail({
+        dir,
+        role: options.role,
+        engine: (): EngineSupervisor | undefined => engine,
+        log,
+        ...(options.engine.clock == null
+          ? {}
+          : { clock: options.engine.clock }),
+      })
+      localTail = tail
+      const supervisor = new EngineSupervisor(
+        dir,
+        {
+          ...(saved == null ? {} : { name: saved }),
+          meshListen: `${meshHost.includes(':') ? `[${meshHost}]` : meshHost}:${meshPort}`,
+          masonVersion: version,
+          auditDir: path.join(dir, 'engine', 'audit'),
+          ...options.engine,
+          onReady: (): void => {
+            options.engine?.onReady?.()
+            meshMember.ready()
+            deviceFarmReady?.()
+            auditPump?.wake()
+            tail.engineReady()
+            testDevicesNode.ready()
+          },
+        },
+        log,
+      )
+      engine = supervisor
+      cleanup.push(async () => await supervisor.stop())
+      // Cleanup runs in reverse: the tail stops just before the engine, so
+      // nothing reaches it after its SIGTERM.
+      cleanup.push(() => tail.stop())
+      // The first boot of this release records what this machine's
+      // maestro-d hub shared, before the engine is spawned; a later start
+      // puts the saved configuration back in place.
+      try {
+        recordSeed(dir, options.engine.env ?? process.env)
+      } catch (error) {
+        log(
+          `testDevices: could not record the first-boot seed: ${(error as Error).message}`,
+        )
+      }
+      testDevicesNode.start()
+      supervisor.start()
+      // The engine's records go into the outbox; on the master, the store drains it.
+      const pump = new AuditPump({
+        engine: supervisor,
+        outbox: logOutbox,
+        log,
+        hold: (): boolean => queueGate?.atBound() === true,
+      })
+      auditPump = pump
+      pump.start()
+      cleanup.push(() => pump.stop())
+    }
+    const engineStatus = (): EngineStatus | undefined => engine?.status()
     const webOptions: WebOptions = {
-      port:
-        options.port ??
-        (options.role === 'host' ? defaultPorts.host : defaultPorts.master),
+      port: webPortFor(options.role, options.port),
       ...(options.listen == null ? {} : { listen: options.listen }),
       ...(options.webCert == null ? {} : { webCert: options.webCert }),
       ...(options.webKey == null ? {} : { webKey: options.webKey }),
@@ -338,6 +587,30 @@ export async function startNode(
     const testEndpoints = options.testEndpoints === true
     let web: RunningNode['web']
     let link: RunningNode['link']
+    /** Serves `app` on the web listener, closed with the node. */
+    const serveWeb = async (
+      app: RequestListener,
+      certificate: WebCertificate | undefined,
+    ): Promise<Server> => {
+      const server = await listenWeb(app, certificate, webOptions)
+      cleanup.push(
+        () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections()
+            server.close(() => resolve())
+          }),
+      )
+      web = {
+        server,
+        url: webAddress(
+          certificate == null ? 'http' : 'https',
+          options.listen,
+          boundPort(server),
+        ),
+        ...(certificate == null ? {} : { certificate }),
+      }
+      return server
+    }
     let setupCode: string | undefined
     const masterDb = databases.get('master.sqlite')
     const master =
@@ -355,10 +628,23 @@ export async function startNode(
               : { redialBaseMs: options.redialBaseMs }),
             onConfigured: (): void => clearSetupCode(dir),
             testEndpoints: options.testEndpoints === true,
+            // The master's own lines (resource events among them) go
+            // through the node's log: printed by its printer, and kept as
+            // its system log, in its ring and captured for shipping.
+            log,
             linkLog: log,
             ...options.masterOptions,
             scratch: privateScratch(dir),
             dir,
+            logOutbox,
+            systemLogTail,
+            // Its engine's mesh listener; a master without an engine has none.
+            ...(engine == null ? {} : { meshPort }),
+            ...(engine == null || ['', '0.0.0.0', '::'].includes(meshHost)
+              ? {}
+              : { meshHost }),
+            // The master's own process follows LogShipping's flags.
+            onLogConfigure: (flags): void => localTail?.apply(flags),
           })
     // The identity is kept in the database, so a restored master is the same
     // master; a database holding another master's identity is refused.
@@ -398,6 +684,11 @@ export async function startNode(
           ? masterApp({
               role: 'master',
               testEndpoints,
+              engine: engineStatus,
+              testDevices: (): EngineSupervisor | undefined => engine,
+              ...(options.webVersion == null
+                ? {}
+                : { version: options.webVersion }),
               configured,
               master,
               setupCode: (): string | undefined =>
@@ -427,18 +718,16 @@ export async function startNode(
           : hostApp({
               role: 'host',
               testEndpoints,
+              engine: engineStatus,
+              testDevices: (): EngineSupervisor | undefined => engine,
+              ...(options.webVersion == null
+                ? {}
+                : { version: options.webVersion }),
               ...(hostRuntime == null ? {} : { host: hostRuntime }),
             })
-      const server = await listenWeb(app, certificate, webOptions)
+      const server = await serveWeb(app, certificate)
       // Requests the host forwards reach the same app on an owner-only socket.
       if (master != null) await master.forwarder.listen(app, dir)
-      cleanup.push(
-        () =>
-          new Promise<void>((resolve) => {
-            server.closeAllConnections()
-            server.close(() => resolve())
-          }),
-      )
       // The live pages' socket, closed before the listener so pages reconnect.
       const accept =
         master != null
@@ -446,18 +735,40 @@ export async function startNode(
           : hostRuntime == null
             ? undefined
             : hostLive(hostRuntime, { testEndpoints })
+      // The SSH WebSocket shares the listener, on the master into its relay
+      // and on a host over its link; /live leaves its path alone. A host
+      // with no runtime has no /live, so its SSH handler answers every path.
+      const ssh =
+        master != null
+          ? serveSsh(server, {
+              keys: master.keys,
+              machines: master.testMachines,
+              relay: master.relay,
+            })
+          : serveHostSsh(server, {
+              ...(hostRuntime == null ? {} : { host: hostRuntime }),
+            })
+      cleanup.push(() => ssh.close())
+      // An outbound machine's agent opens its link on the master's listener.
+      if (master != null) {
+        const reach = serveReach(server, {
+          machines: master.testMachines,
+          reaches: master.reaches,
+        })
+        cleanup.push(() => reach.close())
+      }
       if (accept != null) {
-        const live = serveLive(server, accept)
+        const live = serveLive(server, accept, {
+          others: liveOthers(master != null),
+        })
         cleanup.push(() => live.close())
       }
-      const scheme = certificate == null ? 'http' : 'https'
-      const host = options.listen ?? hostname()
-      web = {
-        server,
-        url: `${scheme}://${host.includes(':') ? `[${host}]` : host}:${boundPort(server)}`,
-        ...(certificate == null ? {} : { certificate }),
-      }
-      if (hostRuntime != null)
+      if (master != null && web != null)
+        master.web = {
+          url: web.url,
+          ...(certificate == null ? {} : { pin: certificate.pin }),
+        }
+      if (hostRuntime != null && web != null)
         hostRuntime.web = {
           url: web.url,
           ...(certificate == null ? {} : { pin: certificate.pin }),
@@ -479,7 +790,46 @@ export async function startNode(
       link = { server, port: boundPort(server) }
     }
     let pairing: Pairing | undefined
+    /** The paired master's identity key, which signs device tickets; none before pairing. */
+    const pairedMasterKey = (): KeyObject | undefined => {
+      const paired = pairing?.master()
+      return paired == null
+        ? undefined
+        : createPublicKey({
+            key: Buffer.from(paired.publicKey, 'base64'),
+            format: 'der',
+            type: 'spki',
+          })
+    }
     let links: NodeLinks | undefined
+    // A worker's or host's records go to the master over the link.
+    const logForwarder =
+      options.role === 'master'
+        ? undefined
+        : new LogForwarder({
+            outbox: logOutbox,
+            link: (): Link | undefined => workerLink(),
+            log,
+          })
+    if (logForwarder != null) {
+      logForwarder.start()
+      cleanup.push(() => logForwarder.stop())
+    }
+    // An outbox over its bound with records it never drops says so hourly.
+    const outboxNotice = setInterval(
+      () => {
+        const notice = logOutbox.notice()
+        if (notice != null) log(notice)
+      },
+      60 * 60 * 1000,
+    )
+    outboxNotice.unref()
+    cleanup.push(() => clearInterval(outboxNotice))
+    const logMethods = logNodeMethods({
+      capture: systemLog,
+      tail: systemLogTail,
+      ...(localTail == null ? {} : { localTail }),
+    })
     let worker: WorkerRuntime | undefined
     let workerLink: () => Link | undefined = () => undefined
     const workerDb = databases.get('worker.sqlite')
@@ -512,18 +862,77 @@ export async function startNode(
       const running = worker
       cleanup.push(async () => await running.stop())
     }
+    // A worker keeps a copy of its master's keys for its own listener; a
+    // co-worker has no listener, so it keeps none.
+    let replicaLink: ReplicaLink | undefined
+    let workerWeb: { url: string; pin?: string } | undefined
+    if (workerDb != null && options.role === 'worker') {
+      const running = new ReplicaLink(new AuthReplica(workerDb), {
+        link: (): Link | undefined => workerLink(),
+        web: (): typeof workerWeb => workerWeb,
+        log,
+      })
+      replicaLink = running
+      cleanup.push(() => running.stop())
+    }
+    // A worker's own listener, for its engine's API; a co-worker's engine is
+    // served by its master's. Builds never need it: when its port cannot be
+    // bound (another process holds it), the worker still links and builds,
+    // and says so in its log and its status. A bad --web-cert still stops
+    // the start, as it does on every role.
+    let webNotice: string | undefined
+    if (options.role === 'worker') {
+      const certificate = webCertificate(identity, webOptions)
+      try {
+        await serveWeb(
+          workerApp({
+            link: (): Link | undefined => workerLink(),
+            ...(replicaLink == null ? {} : { replica: replicaLink.replica }),
+            masterKey: pairedMasterKey,
+            fingerprint: identity.fingerprint,
+            sessionKey: workerSessionKey(dir),
+            engine: engineStatus,
+            testDevices: (): EngineSupervisor | undefined => engine,
+            ...(worker == null ? {} : { journal: worker.journal }),
+            ...(options.webVersion == null
+              ? {}
+              : { version: options.webVersion }),
+          }),
+          certificate,
+        )
+        // Device tickets send browsers to this address: the worker's
+        // public origin when it names one.
+        if (web != null)
+          workerWeb = {
+            url: options.webOrigin ?? web.url,
+            ...(certificate == null ? {} : { pin: certificate.pin }),
+          }
+      } catch (error) {
+        webNotice = workerWebNotice(webOptions.port, error)
+        log(webNotice)
+      }
+    }
     let localAssignment:
       | { name: string; type: string; labels: string[] }
       | undefined
     const workerMethods = (): MethodTable => ({
       requests: {
         ...worker?.methods().requests,
+        ...meshMember.methods().requests,
+        ...testDevicesNode.methods().requests,
         ...options.nodeMethods?.requests,
+        ...logMethods.requests,
       },
-      events: { ...options.nodeMethods?.events },
+      events: {
+        ...replicaLink?.methods().events,
+        ...meshMember.methods().events,
+        ...options.nodeMethods?.events,
+        ...logMethods.events,
+      },
       streams: {
         ...worker?.methods().streams,
         ...options.nodeMethods?.streams,
+        ...logMethods.streams,
       },
     })
     if (link != null) {
@@ -538,19 +947,28 @@ export async function startNode(
             : {
                 requests: {
                   ...hostRuntime?.methods().requests,
+                  ...meshMember.methods().requests,
+                  ...testDevicesNode.methods().requests,
                   ...options.nodeMethods?.requests,
+                  ...logMethods.requests,
                 },
                 events: {
                   ...hostRuntime?.methods().events,
+                  ...meshMember.methods().events,
                   ...options.nodeMethods?.events,
+                  ...logMethods.events,
                 },
                 streams: {
                   ...hostRuntime?.methods().streams,
                   ...options.nodeMethods?.streams,
+                  ...logMethods.streams,
                 },
               },
-        onLink: () => {
+        onLink: (opened) => {
+          testDevicesNode.linkUp()
           worker?.flushSoon()
+          logForwarder?.connected()
+          replicaLink?.connected(opened)
           void hostRuntime
             ?.connected()
             .catch((error: unknown) =>
@@ -565,8 +983,13 @@ export async function startNode(
           worker?.trustMaster()
         },
         log,
-        onRemoved: () =>
-          log('Removed by its master; start with --new-key to pair it again.'),
+        onRemoved: () => {
+          log('Removed by its master; start with --new-key to pair it again.')
+          // Its mesh key and state go, and its engine leaves the mesh.
+          meshMember.clear()
+          // Its secrets and configuration go, and its engine shares nothing.
+          testDevicesNode.clear()
+        },
         onUpdate: (version) => {
           const requested = requestUpdate(dir, options.role, version, {
             ...(options.updaterExists == null
@@ -583,6 +1006,24 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
+      reportTo = (devices): boolean => {
+        const current = nodeLinks.current()
+        if (current == null || current.closed) return false
+        current.event('testDevices.discovered', { devices })
+        return true
+      }
+      builtTo = (event): boolean => {
+        const current = nodeLinks.current()
+        if (current == null || current.closed) return false
+        current.event('testDevices.wdaBuilt', event)
+        return true
+      }
+      relayOpen = async (peer, kind): Promise<Duplex> => {
+        const current = nodeLinks.current()
+        if (current == null)
+          throw new Error('The node is not linked to its master')
+        return streamDuplex(current.openStream('mesh.relay', { peer, kind }))
+      }
     }
     let registry: NodeRegistry | undefined
     let localWorker: Link | undefined
@@ -591,6 +1032,26 @@ export async function startNode(
       registry = nodes
       const running = master
       cleanup.push(async () => await running.stop())
+      // Its engine's relayed links are opened in process.
+      relayOpen = async (peer, kind): Promise<Duplex> => {
+        const name = running.meshCa.row()?.masterName
+        if (name == null) throw new Error('The mesh has no CA yet')
+        return await meshRelayOpen(running, name, peer, kind)
+      }
+      // The master's own engine is a member too, fed in process.
+      running.mesh.attachLocal({
+        apply: (update): void => {
+          meshMember.apply(update)
+        },
+        certificate: (): string | undefined => meshMember.saved()?.certificate,
+        listing: async () => await engineListing(engine),
+      })
+      // Only the master's own engine holds Device Farm's credentials: they
+      // cross its admin socket at every READY and change, never a file.
+      if (engine != null) {
+        running.deviceFarm.attach(engine)
+        deviceFarmReady = (): void => running.deviceFarm.ready()
+      }
       if (options.coWorker) {
         const [masterWire, workerWire] = memoryPair()
         const methods = workerMethods()
@@ -614,7 +1075,35 @@ export async function startNode(
         workerLink = (): Link | undefined => (local.closed ? undefined : local)
         await nodes.attachLocal(masterWire, identity.fingerprint, hostname())
       }
+      // The master's own lines ship when its nodes' do, within the queue's bound.
+      master.logs.onShipping((on) => systemLog.setEnabled(on))
+      queueGate = master.logShipping.bound
       master.start(options.pollMs)
+      // The master's own engine is configured under its fingerprint, in process.
+      if (engine != null) {
+        reportTo = (devices): boolean => {
+          running.nodeDevices.discovered(identity.fingerprint, { devices })
+          return true
+        }
+        builtTo = (event): boolean => {
+          running.wda.built(identity.fingerprint, event)
+          return true
+        }
+        void running.nodeDevices
+          .attachLocal({
+            apply: async (config) => await testDevicesNode.apply(config),
+            seed: async () => await testDevicesNode.seedAnswer(),
+            endLeases: async (devices) =>
+              await testDevicesNode.endLeases(devices),
+            wdaBuild: async (request) =>
+              await testDevicesNode.wdaBuild(request),
+          })
+          .catch((error: unknown) =>
+            log(
+              `testDevices: the master's own engine was not configured: ${(error as Error)?.message ?? String(error)}`,
+            ),
+          )
+      }
     }
     if (options.role === 'master' && !configured())
       setupCode = newSetupCode(dir)
@@ -648,9 +1137,15 @@ export async function startNode(
                 : { syncedAt: hostRuntime.cache.syncedAt()! }),
             },
           }),
-      ...(master == null || master.notices().length === 0
-        ? {}
-        : { notices: master.notices() }),
+      ...backupLine(master),
+      ...(engine == null ? {} : { engine: engine.status() }),
+      ...(meshMember.status() == null ? {} : { mesh: meshMember.status()! }),
+      ...(meshMember.bindFailed() ? { meshBindFailed: true } : {}),
+      ...noticesOf([
+        ...(webNotice == null ? [] : [webNotice]),
+        ...(master?.notices() ?? []),
+        ...(logOutbox.notice() == null ? [] : [logOutbox.notice()!]),
+      ]),
     })
     const nodeHandlers: Record<string, ControlHandler> = {
       ...(master == null
@@ -735,6 +1230,15 @@ export async function startNode(
       ...(registry == null ? {} : { registry }),
       ...(master == null ? {} : { master }),
       ...(hostRuntime == null ? {} : { host: hostRuntime }),
+      ...(engine == null ? {} : { engine }),
+      mesh: meshMember,
+      logOutbox,
+      ...(auditPump == null ? {} : { auditPump }),
+      ...(logForwarder == null ? {} : { logForwarder }),
+      systemLog,
+      systemLogTail,
+      ...(localTail == null ? {} : { localTail }),
+      testDevices: testDevicesNode,
       ...(pairing == null ? {} : { pairing }),
       ...(links == null ? {} : { links }),
       ...(localWorker == null ? {} : { localWorker }),
@@ -746,6 +1250,102 @@ export async function startNode(
     await close()
     throw error
   }
+}
+
+/**
+ * The device ids and the devices of live leases the engine lists on its
+ * admin socket, with the mesh peers it is linked to and those its merged
+ * listing could not reach (`unreachable`): a peer not linked, or
+ * unreachable, has no devices in the listing. Undefined when the engine is
+ * not running or does not answer.
+ */
+export async function engineListing(
+  engine: EngineSupervisor | undefined,
+): Promise<
+  | {
+      devices: string[]
+      leases: string[]
+      linked: string[]
+      unreachable: string[]
+    }
+  | undefined
+> {
+  if (engine == null || engine.status().state !== 'running') return undefined
+  try {
+    // The links first: a peer that links after this is counted as not
+    // listed, and one that drops after it is named unreachable below.
+    const hub = await engine.admin('GET', '/v1/hub')
+    const devices = await engine.admin('GET', '/v1/devices')
+    // Asked now, not from the mesh's fan-out cache: a lease released
+    // through another node would still be counted.
+    const leases = await engine.admin('GET', '/v1/leases', {
+      headers: { 'Cache-Control': 'no-cache' },
+    })
+    if (hub.status !== 200 || devices.status !== 200 || leases.status !== 200)
+      return undefined
+    const devicesBody = JSON.parse(devices.body) as {
+      devices?: Array<{ id?: unknown }>
+      unreachable?: Array<{ hub?: unknown }>
+    }
+    const leasesBody = JSON.parse(leases.body) as {
+      leases?: Array<{ device?: unknown }>
+      unreachable?: Array<{ hub?: unknown }>
+    }
+    const hubs = (list: Array<{ hub?: unknown }> | undefined): string[] =>
+      (list ?? []).flatMap((peer) =>
+        typeof peer.hub === 'string' ? [peer.hub] : [],
+      )
+    return {
+      devices: (devicesBody.devices ?? []).flatMap((device) =>
+        typeof device.id === 'string' ? [device.id] : [],
+      ),
+      leases: (leasesBody.leases ?? []).flatMap((lease) =>
+        typeof lease.device === 'string' ? [lease.device] : [],
+      ),
+      linked: (
+        (
+          JSON.parse(hub.body) as {
+            hub?: { peers?: Array<{ name?: unknown; state?: unknown }> }
+          }
+        ).hub?.peers ?? []
+      ).flatMap((peer) =>
+        typeof peer.name === 'string' && peer.state === 'linked'
+          ? [peer.name]
+          : [],
+      ),
+      unreachable: [
+        ...new Set([
+          ...hubs(devicesBody.unreachable),
+          ...hubs(leasesBody.unreachable),
+        ]),
+      ],
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** `NodeStatus.notices`, when there are any. */
+function noticesOf(notices: string[]): { notices?: string[] } {
+  return notices.length === 0 ? {} : { notices }
+}
+
+/**
+ * A worker whose web listener did not start: it links and builds, but
+ * serves no `/api/v2/test-devices` until it is restarted with a free port.
+ */
+export function workerWebNotice(port: number, error: unknown): string {
+  const reason =
+    (error as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE'
+      ? `port ${port} is in use`
+      : ((error as Error | undefined)?.message ?? String(error))
+  return `The worker’s web listener did not start (${reason}): /api/v2/test-devices is unavailable, and builds still run. Restart the worker with --port to use another port.`
+}
+
+/** `NodeStatus.backup`, on a master whose backups are configured. */
+function backupLine(master: Master | undefined): { backup?: string } {
+  const backup = master?.backups.summary()
+  return backup == null ? {} : { backup }
 }
 
 /** Status read from a data directory without a running node. */

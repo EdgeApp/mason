@@ -1,7 +1,19 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { asArray, asObject, asOptional, asString } from 'cleaners'
+import {
+  isPermission,
+  permissions,
+  type Permission,
+} from '../shared/permissions.js'
 import { integer, text } from '../validation.js'
-import { allow, allowRole, scoped } from './permissions.js'
+import {
+  actorPermissions,
+  allow,
+  allowRole,
+  permissionsOf,
+  scoped,
+} from './permissions.js'
 import type { MasterDatabase } from './database.js'
 import {
   asRole,
@@ -77,6 +89,124 @@ export interface MasterKey {
   revoked: boolean
   /** `builder` keys are imported 64-hex builder tokens. */
   format: 'v1' | 'builder'
+  /** The key's permission list, when it has one: it narrows the key's role. */
+  permissions?: Permission[]
+}
+
+/** A permission's name; an unknown one is refused. */
+export function asPermission(value: unknown): Permission {
+  if (!isPermission(value))
+    throw new Error(`Unknown permission ${String(value)}`)
+  return value
+}
+
+/**
+ * A permission list: known names, at least one, without duplicates, in the
+ * shared list's order.
+ */
+export function asPermissionList(value: unknown): Permission[] {
+  const listed = asArray(asPermission)(value)
+  if (listed.length === 0)
+    throw new Error(
+      "A permission list needs at least one permission; leave it out for the role's permissions",
+    )
+  return permissions.filter((name) => listed.includes(name))
+}
+
+/**
+ * A stored or relayed permission list (`api_keys.permissions`,
+ * `host_keys.permissions`, a worker's `auth_keys.permissions`): NULL is
+ * none. A name this release does not know (a newer master's) is dropped,
+ * which only narrows the list; a key is still refused one at creation.
+ */
+export function storedPermissions(value: unknown): Permission[] | undefined {
+  if (value == null) return undefined
+  return knownPermissions(asArray(asString)(JSON.parse(String(value))))
+}
+
+/** The names in a replicated or relayed list that this release knows; the rest only narrow it. */
+export const knownPermissions = (names: readonly string[]): Permission[] =>
+  names.filter(isPermission)
+
+/** A key as a copy of the master's keys holds it: the host's `host_keys`, a worker's `auth_keys`. */
+export interface CopiedKeyRow {
+  id: string
+  hash: string
+  role: string
+  projects: string
+  branches: string
+  creator: number | null
+  expires_at: number | null
+  permissions: string | null
+}
+
+/** A key that a copy of the master's keys accepts. */
+export interface CopiedKey {
+  id: string
+  /** Its role, no higher than its creator's current role. */
+  role: Role
+  creator?: number
+  scopes: { projects: string[]; branches: string[] }
+  permissions?: Permission[]
+}
+
+/**
+ * A bearer token against a copy of the master's keys, by the one rule the
+ * host and every worker decide keys with: found by its id (or a builder
+ * token's digest) in `tables.keys`, compared in fixed time, not expired,
+ * and no higher than its creator's current role in `tables.accounts`.
+ * `malformed` is a token of neither form, `unknown` no such key (revoked
+ * keys are absent) or the wrong secret, and `expired` one past its time.
+ * Throws `Forbidden` when its creator is disabled, removed or unknown.
+ */
+export function copiedKey(
+  db: DatabaseSync,
+  tables:
+    | { keys: 'host_keys'; accounts: 'accounts' }
+    | { keys: 'auth_keys'; accounts: 'auth_accounts' },
+  token: unknown,
+  now: number,
+): CopiedKey | 'malformed' | 'unknown' | 'expired' {
+  const lookup = tokenLookup(token)
+  if (lookup == null) return 'malformed'
+  const row = (
+    lookup.by === 'id'
+      ? db
+          .prepare(`SELECT * FROM ${tables.keys} WHERE id=? AND format='v1'`)
+          .get(lookup.id)
+      : db
+          .prepare(
+            `SELECT * FROM ${tables.keys} WHERE hash=? AND format='builder'`,
+          )
+          .get(lookup.digest)
+  ) as CopiedKeyRow | undefined
+  // The comparison runs before the missing row is noticed: known and
+  // unknown keys take the same time.
+  const matches = digestMatches(lookup.digest, row?.hash)
+  if (row == null || !matches) return 'unknown'
+  if (row.expires_at != null && row.expires_at <= now) return 'expired'
+  const role = creatorLimitedRole(
+    asRole(row.role),
+    row.creator,
+    row.creator == null
+      ? undefined
+      : (db
+          .prepare(`SELECT * FROM ${tables.accounts} WHERE id=?`)
+          .get(row.creator) as
+          | { role: string; disabled: unknown; removed_at?: unknown }
+          | undefined),
+  )
+  const permissions = storedPermissions(row.permissions)
+  return {
+    id: row.id,
+    role,
+    ...(row.creator == null ? {} : { creator: Number(row.creator) }),
+    scopes: {
+      projects: JSON.parse(row.projects) as string[],
+      branches: JSON.parse(row.branches) as string[],
+    },
+    ...(permissions == null ? {} : { permissions }),
+  }
 }
 
 const asRow = asObject({
@@ -91,6 +221,8 @@ const asRow = asObject({
   projects: asString,
   branches: asString,
   format: asString,
+  permissions: (value: unknown): Permission[] | undefined =>
+    storedPermissions(value),
 })
 function publicKey(row: ReturnType<typeof asRow>): MasterKey {
   return {
@@ -103,6 +235,7 @@ function publicKey(row: ReturnType<typeof asRow>): MasterKey {
     ...(row.expires_at == null ? {} : { expiresAt: row.expires_at }),
     revoked: row.revoked === 1,
     format: row.format === 'builder' ? 'builder' : 'v1',
+    ...(row.permissions == null ? {} : { permissions: row.permissions }),
   }
 }
 
@@ -112,6 +245,7 @@ export const asKeyRequest = asObject({
   projects: asOptional(asArray(text(160)), []),
   branches: asOptional(asArray(text(200)), []),
   expiresAt: asOptional(integer()),
+  permissions: asOptional(asPermissionList),
 })
 
 /** API keys: one table for every role, distribution and builder keys alike. */
@@ -139,6 +273,25 @@ export class MasterKeys {
       )
         throw new Forbidden('A key cannot have wider scopes than its creator')
     }
+    // A list only narrows: it is within the key's role and its creator's
+    // own permissions, and a listed creator cannot make an unlisted key,
+    // which would act with its whole role.
+    if (request.permissions == null) {
+      if (actor.permissions != null)
+        throw new Forbidden(
+          'A key with a permission list can only make keys with a list',
+        )
+    } else {
+      const ofRole = permissionsOf(request.role)
+      const refused = request.permissions.find((name) => !ofRole.includes(name))
+      if (refused != null)
+        throw new Forbidden(`The ${request.role} role cannot use ${refused}`)
+      const own = actorPermissions(actor)
+      if (request.permissions.some((name) => !own.includes(name)))
+        throw new Forbidden(
+          'A key cannot have permissions its creator does not have',
+        )
+    }
     if (request.expiresAt != null && request.expiresAt <= this.master.now())
       throw new Error('Expiry is in the past')
     const id = randomBytes(16).toString('hex')
@@ -147,7 +300,7 @@ export class MasterKeys {
     this.master.transaction(() => {
       this.db
         .prepare(
-          'INSERT INTO api_keys(id,hash,name,apps,created_at,expires_at,role,projects,branches,format,creator,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO api_keys(id,hash,name,apps,created_at,expires_at,role,projects,branches,format,creator,created_by,permissions) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
         )
         .run(
           id,
@@ -162,6 +315,9 @@ export class MasterKeys {
           'v1',
           actor.accountId ?? null,
           actor.label,
+          request.permissions == null
+            ? null
+            : JSON.stringify(request.permissions),
         )
       this.master.audit(actor, 'key.create', id)
       this.master.change('key', id)
@@ -260,6 +416,7 @@ export class MasterKeys {
       label: `key:${key.id}`,
       scopes: { projects: key.projects, branches: key.branches },
       ...(row?.creator == null ? {} : { creator: Number(row.creator) }),
+      ...(key.permissions == null ? {} : { permissions: key.permissions }),
     }
   }
 }

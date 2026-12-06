@@ -1,6 +1,8 @@
 import {
   asArray,
   asBoolean,
+  asEither,
+  asNull,
   asNumber,
   asObject,
   asOptional,
@@ -51,6 +53,12 @@ export interface NodeView {
   checklist: unknown[]
   /** What it reported of itself. */
   inventory?: unknown
+  /** Its name in the cluster mesh; null until it has one, and for the in-process worker. */
+  meshName?: string | null
+  /** Its engine's mesh port, as it reported it; null until it does. */
+  meshPort?: number | null
+  /** The devices its configuration shares (Test devices). */
+  sharedDevices?: number
   /**
    * Who removes it, when not a person: the master's own worker (`master`),
    * a cloud pool that retires its machine (`pool`), or Cloud, which made it
@@ -62,12 +70,53 @@ export interface NodeView {
 /** Who removes a node a person may not remove from the Nodes page. */
 export type NodeManager = 'master' | 'pool' | 'cloud'
 
+/** One account's (or every account's) Device Farm use this month. */
+export interface DeviceFarmMonth {
+  /** Dollars: closed sessions at their price, running ones for their minutes so far. */
+  dollars: number
+  minutes: number
+  sessions: number
+  /** Sessions still running. */
+  running: number
+}
+
 /** What `GET /api/v2/cloud/budget` answers. */
 export interface CloudBudget {
-  /** Dollars a month the pools may spend. */
+  /** Dollars a month the pools, test machines, test storage and Device Farm may spend together. */
   monthly: number
   /** Why pools stop growing, once they near or pass the budget. */
   notice?: string
+  /**
+   * Dollars spent this month across pools, test machines and their
+   * snapshots, test storage, and Device Farm.
+   */
+  spent?: number
+  /** The pools' share of `spent`: their machines and snapshots. */
+  pools?: number
+  /** The test machines' share of `spent`, their snapshots' storage included. */
+  testMachines?: number
+  /** Test storage's share of `spent`: its Spaces' stored bytes. */
+  testStorage?: number
+  /**
+   * Dollars creates have reserved and not yet written as their own rows
+   * (a test machine's first hour, two minutes); absent while none is held.
+   */
+  pending?: number
+  /**
+   * This month's dollars for the address pool's unassigned reserved IPs,
+   * outside `spent` and the budget.
+   */
+  addressPairs?: number
+  /** This month's Device Farm share, in all and by `aws` account. */
+  deviceFarm?: DeviceFarmMonth & {
+    byAccount: Record<
+      string,
+      DeviceFarmMonth & {
+        /** The account's own monthly Device Farm cap; null: none. */
+        monthlyBudget: number | null
+      }
+    >
+  }
 }
 
 /** What Settings → Apple shows. */
@@ -144,13 +193,41 @@ export const asNodeView = asObject<NodeView>({
   stage: asOptional(asString),
   checklist: asArray(asUnknown),
   inventory: asUnknown,
+  meshName: asOptional(asString),
+  meshPort: asOptional(asNumber),
+  sharedDevices: asOptional(asNumber),
   managedBy: asOptional(asValue('master', 'pool', 'cloud')),
 })
 export const asNodeViews = asArray(asNodeView)
 
+const deviceFarmMonthShape = {
+  dollars: asNumber,
+  minutes: asNumber,
+  sessions: asNumber,
+  running: asNumber,
+}
+export const asDeviceFarmMonth = asObject<DeviceFarmMonth>(deviceFarmMonthShape)
+
 export const asCloudBudget = asObject<CloudBudget>({
   monthly: asNumber,
   notice: asOptional(asString),
+  spent: asOptional(asNumber),
+  pools: asOptional(asNumber),
+  testMachines: asOptional(asNumber),
+  testStorage: asOptional(asNumber),
+  pending: asOptional(asNumber),
+  addressPairs: asOptional(asNumber),
+  deviceFarm: asOptional(
+    asObject({
+      ...deviceFarmMonthShape,
+      byAccount: asRecord(
+        asObject({
+          ...deviceFarmMonthShape,
+          monthlyBudget: asEither(asNumber, asNull),
+        }),
+      ),
+    }),
+  ),
 })
 
 export const asCloudDomains = asArray(asString)

@@ -10,12 +10,9 @@ import type { Accounts } from '../auth/accounts.js'
 import { sessionContext } from '../auth/routes.js'
 import { formatTypes } from '../catalog/install.js'
 import type { Stream } from '../link/link.js'
-import {
-  creatorLimitedRole,
-  digestMatches,
-  tokenLookup,
-} from '../master/keys.js'
+import { copiedKey, knownPermissions } from '../master/keys.js'
 import { allowRole, covers, scoped } from '../master/permissions.js'
+import type { Permission } from '../shared/permissions.js'
 import { shownLabel } from '../master/requesters.js'
 import { asRole, Forbidden, type Role } from '../master/roles.js'
 import {
@@ -47,6 +44,8 @@ export interface BuildsViewer {
   scopes?: { projects: string[]; branches: string[] }
   /** For the download log: `account:<id>` or `key:<id>`. */
   label: string
+  /** A key's permission list, when it has one: it narrows the role. */
+  permissions?: Permission[]
 }
 
 /** A refusal with its HTTP status; its message is the answer's `error`. */
@@ -104,10 +103,21 @@ export function asViewer(value: unknown): BuildsViewer {
   const scopes = input.scopes as
     | { projects?: unknown; branches?: unknown }
     | undefined
+  const permissions = input.permissions
+  if (
+    permissions != null &&
+    (!Array.isArray(permissions) ||
+      permissions.some((name) => typeof name !== 'string'))
+  )
+    throw new Refused(400, 'Invalid viewer permissions')
   return {
     role,
     label,
     ...(account == null ? {} : { account: Number(account) }),
+    // A newer master's names this host does not know are dropped: they only narrow.
+    ...(permissions == null
+      ? {}
+      : { permissions: knownPermissions(permissions as string[]) }),
     ...(scopes == null
       ? {}
       : {
@@ -287,59 +297,24 @@ export class HostBuilds {
    * creator's, with its scopes; refused like the master refuses it.
    */
   keyViewer(header: string): BuildsViewer {
-    const lookup = tokenLookup(/^Bearer (\S+)$/.exec(header)?.[1])
-    const unknown = new Refused(401, 'An API key is required')
-    if (lookup == null) throw unknown
-    const row = (
-      lookup.by === 'id'
-        ? this.db
-            .prepare("SELECT * FROM host_keys WHERE id=? AND format='v1'")
-            .get(lookup.id)
-        : this.db
-            .prepare(
-              "SELECT * FROM host_keys WHERE hash=? AND format='builder'",
-            )
-            .get(lookup.digest)
-    ) as
-      | {
-          id: string
-          hash: string
-          role: string
-          projects: string
-          branches: string
-          creator: number | null
-          expires_at: number | null
-        }
-      | undefined
-    const matches = digestMatches(lookup.digest, row?.hash)
-    if (row == null || !matches) {
-      // Upgraded to a cache that keeps keys, the host has none until its
-      // first sync since: it is waiting, not refusing the key.
-      if (!this.options.cache.keysSynced())
-        throw new Refused(503, 'This Mason host is waiting for its master')
-      throw unknown
-    }
-    if (row.expires_at != null && row.expires_at <= this.options.now())
-      throw unknown
-    const role = creatorLimitedRole(
-      asRole(row.role),
-      row.creator,
-      row.creator == null
-        ? undefined
-        : (this.db
-            .prepare('SELECT role,disabled FROM accounts WHERE id=?')
-            .get(row.creator) as
-            | { role: string; disabled: number }
-            | undefined),
+    const key = copiedKey(
+      this.db,
+      { keys: 'host_keys', accounts: 'accounts' },
+      /^Bearer (\S+)$/.exec(header)?.[1],
+      this.options.now(),
     )
+    // Upgraded to a cache that keeps keys, the host has none until its
+    // first sync since: it is waiting, not refusing the key.
+    if (key === 'unknown' && !this.options.cache.keysSynced())
+      throw new Refused(503, 'This Mason host is waiting for its master')
+    if (typeof key === 'string')
+      throw new Refused(401, 'An API key is required')
     return {
-      role,
-      label: `key:${row.id}`,
-      ...(row.creator == null ? {} : { account: Number(row.creator) }),
-      scopes: {
-        projects: JSON.parse(row.projects) as string[],
-        branches: JSON.parse(row.branches) as string[],
-      },
+      role: key.role,
+      label: `key:${key.id}`,
+      ...(key.creator == null ? {} : { account: key.creator }),
+      ...(key.permissions == null ? {} : { permissions: key.permissions }),
+      scopes: key.scopes,
     }
   }
 

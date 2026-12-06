@@ -369,6 +369,81 @@ describe('Cloud pools', () => {
     )
   })
 
+  it('reads this month’s spend and the test machines’ share when the master answers them', async () => {
+    openNodes({
+      [PATHS.budget]: {
+        monthly: 200,
+        spent: 12.5,
+        testMachines: 2.25,
+        // The address pool is reported beside the budget, not in spent.
+        addressPairs: 3.75,
+      },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$12\.50 of \$200: test machines \$2\.25\./,
+    )
+    assert.equal(within(card).queryByText(/Monthly budget: /), null)
+    within(card).getByText('Budget $200 / month')
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Add a pool on DigitalOcean' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    within(sheet).getByText(
+      'Monthly budget across pools, test machines, test storage and Device Farm: $200.',
+    )
+  })
+
+  it('U3.10 names every kind’s share the master answers, and pending only while a reservation is live', async () => {
+    const shares = {
+      monthly: 200,
+      spent: 20.5,
+      pools: 10,
+      testMachines: 5,
+      testStorage: 1.5,
+      deviceFarm: {
+        dollars: 2,
+        minutes: 12,
+        sessions: 2,
+        running: 0,
+        byAccount: {},
+      },
+    }
+    openNodes({ [PATHS.budget]: { ...shares, pending: 2 } })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$20\.50 of \$200: pools \$10\.00, test machines \$5\.00, test storage \$1\.50, Device Farm \$2\.00, pending \$2\.00\.$/,
+    )
+    cleanup()
+    openNodes({ [PATHS.budget]: shares })
+    const after = await poolsCard()
+    await within(after).findByText(
+      /This month: \$20\.50 of \$200: pools \$10\.00, test machines \$5\.00, test storage \$1\.50, Device Farm \$2\.00\.$/,
+    )
+  })
+
+  it('reads spend under a cent to a hundredth of a cent, so minutes of a machine never read as none', async () => {
+    openNodes({
+      [PATHS.budget]: { monthly: 200, spent: 0.000383, testMachines: 0.00002 },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$0\.0004 of \$200: test machines under \$0\.0001\./,
+    )
+  })
+
+  it('reads no spend this month as $0.00', async () => {
+    openNodes({
+      [PATHS.budget]: { monthly: 200, spent: 0, testMachines: 0 },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(
+      /This month: \$0\.00 of \$200: test machines \$0\.00\./,
+    )
+  })
+
   it('adds a DigitalOcean pool from the large sheet', async () => {
     const add = held()
     const app = openNodes({ [`POST ${PATHS.pools}`]: add.reply })
@@ -381,7 +456,9 @@ describe('Cloud pools', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'Add a pool on DigitalOcean',
     })
-    within(sheet).getByText('Monthly budget across all pools: $200.')
+    within(sheet).getByText(
+      'Monthly budget across pools, test machines, test storage and Device Farm: $200.',
+    )
     assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
       'Machine',
       'Capacity and retirement',
@@ -661,6 +738,43 @@ describe('Cloud pools', () => {
     await within(failed).findByRole('button', {
       name: 'Add a pool on DigitalOcean',
     })
+  })
+
+  it('offers no pool on an AWS account, and with only an AWS account says to add one', async () => {
+    const aws = doAccount({
+      id: 'df',
+      name: 'Device Farm',
+      provider: 'aws',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      region: 'us-west-2',
+      deviceFarmProject: 'mason',
+    })
+    const app = openNodes({
+      [PATHS.accounts]: [doAccount(), nomacAccount(), aws],
+    })
+    const card = await poolsCard()
+    await within(card).findByRole('button', {
+      name: 'Add a pool on DigitalOcean',
+    })
+    within(card).getByRole('button', { name: 'Add a pool on NoMac' })
+    assert.equal(
+      within(card).queryByRole('button', { name: 'Add a pool on Device Farm' }),
+      null,
+    )
+    assert.equal(within(card).queryByText(/to make pools\./), null)
+    assert(
+      app.node.requests.every((request) => !request.includes('/accounts/df/')),
+      app.node.requests.join('\n'),
+    )
+    cleanup()
+    const only = openNodes({ [PATHS.accounts]: [aws] })
+    const alone = await poolsCard()
+    await within(alone).findByText(/to make pools\./)
+    assert.equal(
+      within(alone).queryByRole('button', { name: /Add a pool on/ }),
+      null,
+    )
+    assert(only.node.requests.every((request) => !request.includes('/df/')))
   })
 
   it('keeps a stored pool value the catalog no longer lists', async () => {

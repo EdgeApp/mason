@@ -1,0 +1,84 @@
+# The engine's binaries (engine/, maestro-d) for every platform, and
+# mason-engine and mason for macOS and Linux. Run through
+# `make engine-snapshot`, which exports ENGINE_VERSION and MASON_VERSION.
+# Nothing is released.
+version: 2
+
+project_name: maestro-d
+dist: dist/goreleaser
+
+snapshot:
+  version_template: '{{ .Env.ENGINE_VERSION }}-SNAPSHOT-{{ .ShortCommit }}'
+
+builds:
+  - &client
+    id: maestro-d
+    dir: engine
+    main: ./cmd/maestro-d
+    binary: maestro-d
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/devicelab-dev/maestro-runner/pkg/version.Version={{ .Env.ENGINE_VERSION }} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit={{ .ShortCommit }} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate={{ .Date }}
+
+  - <<: *client
+    id: maestro-d-hub
+    main: ./cmd/maestro-d-hub
+    binary: maestro-d-hub
+
+  # Mason's hub engine, which runs only where Mason's service does.
+  - <<: *client
+    id: mason-engine
+    main: ./cmd/mason-engine
+    binary: mason-engine
+    goos:
+      - linux
+      - darwin
+
+  # Mason's command line, stamped with Mason's version. Mason ships macOS
+  # and Linux only, and the CLI reads file owners through syscall.Stat_t.
+  - <<: *client
+    id: mason
+    main: ./cmd/mason
+    binary: mason
+    goos:
+      - linux
+      - darwin
+    ldflags:
+      - -s -w -X github.com/devicelab-dev/maestro-runner/pkg/version.Version={{ .Env.ENGINE_VERSION }} -X github.com/devicelab-dev/maestro-runner/pkg/version.Commit={{ .ShortCommit }} -X github.com/devicelab-dev/maestro-runner/pkg/version.BuildDate={{ .Date }} -X github.com/devicelab-dev/maestro-runner/pkg/mason.Version={{ .Env.MASON_VERSION }}
+
+archives:
+  - formats: [tar.gz]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    # Windows has no mason-engine or mason, so its archive holds two
+    # binaries fewer.
+    allow_different_binary_count: true
+    # The engine's own licence and docs, not Mason's at the root.
+    files:
+      - src: engine/LICENSE
+        strip_parent: true
+      - src: engine/README.md
+        strip_parent: true
+      - src: engine/CHANGELOG.md
+        strip_parent: true
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  disable: true
+
+release:
+  disable: true

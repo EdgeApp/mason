@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   symlinkSync,
   utimesSync,
@@ -146,18 +147,55 @@ describe('Pruning installed releases', () => {
     assert(Array.isArray(processCommands()))
   })
 
-  it('installTarball (worker updates) keeps the new release and the one that ran before it', async () => {
-    const prefix = prefixWith(['0.1.0', '0.2.0', '0.3.0'], '0.3.0')
+  it('prunes releases of the 2.x layout (bin/masond and a root mason link) beside 1.x ones', () => {
+    const prefix = prefixWith(['0.1.0', '0.2.0'], '0.2.0')
+    // Newer, in the 2.x layout: no root launcher file, but bin/masond, and
+    // a root mason link to bin/mason.
+    for (const [i, name] of ['2.0.0', '2.0.1', '2.1.0'].entries()) {
+      mkdirSync(path.join(prefix, name, 'bin'), { recursive: true })
+      writeFileSync(path.join(prefix, name, 'bin', 'masond'), '#!/bin/sh\n')
+      if (name !== '2.0.1')
+        symlinkSync(path.join('bin', 'mason'), path.join(prefix, name, 'mason'))
+      writeFileSync(path.join(prefix, name, '.sha256'), 'digest\n')
+      const at = new Date(Date.UTC(2026, 1, 1 + i))
+      utimesSync(path.join(prefix, name), at, at)
+    }
+    assert.deepEqual(pruneReleases(prefix, ['2.1.0', '2.0.1'], idle).removed, [
+      '0.1.0',
+      '0.2.0',
+      '2.0.0',
+    ])
+    assert.deepEqual(listed(prefix), ['2.0.1', '2.1.0', 'current'])
+  })
+
+  /** A release tarball holding these entries, each a small file. */
+  function tarballWith(version: string, entries: string[]): string {
     const source = scratch()
-    const root = path.join(source, 'mason-0.4.0')
-    mkdirSync(path.join(root, 'lib'), { recursive: true })
-    writeFileSync(path.join(root, 'mason'), '#!/bin/sh\n')
-    writeFileSync(path.join(root, 'lib', 'cli.js'), '')
-    const tarball = path.join(source, 'mason-0.4.0.tar.gz')
-    execFileSync('tar', ['-czf', tarball, '-C', source, 'mason-0.4.0'])
+    const root = path.join(source, `mason-${version}`)
+    for (const entry of entries) {
+      mkdirSync(path.dirname(path.join(root, entry)), { recursive: true })
+      writeFileSync(path.join(root, entry), '#!/bin/sh\n', { mode: 0o755 })
+    }
+    if (entries.includes('bin/mason'))
+      symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
+    const tarball = path.join(source, `mason-${version}.tar.gz`)
+    execFileSync('tar', ['-czf', tarball, '-C', source, `mason-${version}`])
+    return tarball
+  }
+  const entryPoints = [
+    'bin/masond',
+    'bin/mason',
+    'bin/mason-engine',
+    'lib/cli.js',
+  ]
+
+  it('installTarball (worker updates) keeps the new release and the one that ran before it, and links mason and masond', async () => {
+    const prefix = prefixWith(['0.1.0', '0.2.0', '0.3.0'], '0.3.0')
+    const tarball = tarballWith('0.4.0', entryPoints)
+    const bindir = path.join(scratch(), 'bin')
     await installTarball(
       tarball,
-      { prefix, bindir: path.join(source, 'bin') },
+      { prefix, bindir },
       {
         version: '0.4.0',
         platform: 'darwin-arm64',
@@ -167,5 +205,52 @@ describe('Pruning installed releases', () => {
     assert.equal(currentRelease(prefix), '0.4.0')
     assert.deepEqual(listed(prefix), ['0.3.0', '0.4.0', 'current'])
     assert(existsSync(path.join(prefix, '0.4.0', 'lib', 'cli.js')))
+    assert.deepEqual(readdirSync(bindir).sort(), ['mason', 'masond'])
+    for (const program of ['mason', 'masond'])
+      assert.equal(
+        readlinkSync(path.join(bindir, program)),
+        path.join(prefix, 'current', 'bin', program),
+      )
+  })
+
+  it('installTarball refuses a tarball missing any of the four entry points', async () => {
+    const prefix = prefixWith(['0.3.0'], '0.3.0')
+    for (const missing of entryPoints) {
+      const tarball = tarballWith(
+        '0.4.0',
+        entryPoints.filter((entry) => entry !== missing),
+      )
+      await assert.rejects(
+        installTarball(
+          tarball,
+          { prefix, bindir: path.join(scratch(), 'bin') },
+          {
+            version: '0.4.0',
+            platform: 'darwin-arm64',
+            sha256: await fileSha256(tarball),
+          },
+        ),
+        new RegExp(
+          `The tarball is not a Mason release: it has no ${missing.replace('/', '\\/')}$`,
+        ),
+        missing,
+      )
+      // Nothing of it is left, and the running release stays current.
+      assert.deepEqual(listed(prefix), ['0.3.0', 'current'])
+    }
+    // A 1.x tarball (only the root launcher and lib/) names all three binaries.
+    const old = tarballWith('0.4.0', ['mason', 'lib/cli.js'])
+    await assert.rejects(
+      installTarball(
+        old,
+        { prefix, bindir: path.join(scratch(), 'bin') },
+        {
+          version: '0.4.0',
+          platform: 'darwin-arm64',
+          sha256: await fileSha256(old),
+        },
+      ),
+      /it has no bin\/masond, bin\/mason, bin\/mason-engine$/,
+    )
   })
 })

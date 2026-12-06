@@ -1,0 +1,17 @@
+{
+  "comment": "X-Mason-Principal golden: the Go verifier and masond's TypeScript signer both check it. The key is a fixture, not a secret.",
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "payload": {
+    "sub": "key:7",
+    "role": "developer",
+    "perms": [
+      "testDevices.read",
+      "testDevices.lease"
+    ],
+    "node": "scratch",
+    "iat": 1764540000,
+    "exp": 1764540060
+  },
+  "now": 1764540010,
+  "header": "v1.eyJzdWIiOiJrZXk6NyIsInJvbGUiOiJkZXZlbG9wZXIiLCJwZXJtcyI6WyJ0ZXN0RGV2aWNlcy5yZWFkIiwidGVzdERldmljZXMubGVhc2UiXSwibm9kZSI6InNjcmF0Y2giLCJpYXQiOjE3NjQ1NDAwMDAsImV4cCI6MTc2NDU0MDA2MH0.MLvcmPZ4IfqJEAQuG-g0MMg-uw5odZIiNmawEd0mvnQ"
+}

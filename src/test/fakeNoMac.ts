@@ -14,6 +14,22 @@ import { quietMac } from './fakeMac.js'
 
 const { Server: SshServer, utils } = ssh2
 
+/**
+ * An ed25519 key pair that ssh2 can read back. ssh2 1.17.0's keygen writes a
+ * "Malformed OpenSSH private key" about once in a few hundred pairs, so a
+ * pair that does not parse is made again.
+ */
+export function sshKeyPair(): { private: string; public: string } {
+  for (;;) {
+    const pair = utils.generateKeyPairSync('ed25519')
+    if (
+      !(utils.parseKey(pair.private) instanceof Error) &&
+      !(utils.parseKey(pair.public) instanceof Error)
+    )
+      return pair
+  }
+}
+
 interface FakeSession {
   id: string
   state: 'provisioning' | 'ready' | 'stopping' | 'stopped' | 'failed'
@@ -65,7 +81,7 @@ export class FakeNoMac {
   fetch: typeof fetch = fetch
   ca = ''
   private server: Server | undefined
-  private readonly hostKey = utils.generateKeyPairSync('ed25519')
+  private readonly hostKey = sshKeyPair()
   private readonly tokens = new Map<string, string>()
   private readonly byKey = new Map<string, string>()
 
@@ -336,6 +352,7 @@ export class FakeNoMac {
       {
         role: 'worker',
         data,
+        port: 0,
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,

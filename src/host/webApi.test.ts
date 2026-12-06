@@ -49,6 +49,7 @@ import type { RunningNode } from '../node/serve.js'
 import type { Role } from '../shared/permissions.js'
 import { WebSocket } from 'ws'
 import { version } from '../version.js'
+import { CLI_VERSION_HEADER, oldestCliVersion } from '../shared/cliVersion.js'
 import type { HostRuntime } from './runtime.js'
 import { hostSessionApi } from './sessionApi.js'
 import { hostApp } from './web.js'
@@ -235,6 +236,67 @@ describe('Host web API: node and session', function () {
     })
     await c.until(() => runtime().online(), 10000, 'online')
     assert.equal((await b.send('GET', '/api/v2/node')).json.state, 'ok')
+  })
+
+  it('M3 the host names the oldest mason CLI it accepts and refuses older or other-major ones with 426, before anything else', async () => {
+    const oldest = oldestCliVersion(version)
+    const [major, minor] = oldest.split('.').map(Number) as [number, number]
+    const b = browser()
+    const node = await b.send('GET', '/api/v2/node', {
+      headers: { [CLI_VERSION_HEADER]: '0.0.1' },
+    })
+    assert.equal(node.status, 200)
+    assert.deepEqual(asNodeInfo(node.json).cli, { oldest })
+    // The host's own routes and the forwarded ones alike.
+    for (const route of ['/api/v2/session', '/api/v2/projects']) {
+      assert.equal((await b.send('GET', route)).status, 401, route)
+      assert.equal(
+        (
+          await b.send('GET', route, {
+            headers: { [CLI_VERSION_HEADER]: oldest },
+          })
+        ).status,
+        401,
+        route,
+      )
+      const other = await b.send('GET', route, {
+        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+      })
+      assert.equal(other.status, 426, route)
+      assert.deepEqual(other.json, {
+        error: `This mason CLI (${major + 1}.0.0) speaks Mason ${major + 1}; this host runs ${version}. Run \`mason update\`.`,
+        oldest,
+        version,
+      })
+      if (minor > 0) {
+        const older = await b.send('GET', route, {
+          headers: { [CLI_VERSION_HEADER]: `${major}.${minor - 1}.0` },
+        })
+        assert.equal(older.status, 426, route)
+        assert.match(older.json.error, /is older than the oldest host/)
+      }
+      const bad = await b.send('GET', route, {
+        headers: { [CLI_VERSION_HEADER]: 'x' },
+      })
+      assert.equal(bad.status, 426, route)
+    }
+    // Waiting for its master, it still judges the CLI.
+    const server = hostApp({ role: 'host', testEndpoints: false }).listen(
+      0,
+      '127.0.0.1',
+    )
+    await new Promise((resolve) => server.once('listening', resolve))
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const waiting = await fetch(`${base}/api/v2/session`, {
+        headers: { [CLI_VERSION_HEADER]: `${major + 1}.0.0` },
+      })
+      assert.equal(waiting.status, 426)
+      const info = asNodeInfo(await (await fetch(`${base}/api/v2/node`)).json())
+      assert.deepEqual(info.cli, { oldest })
+    } finally {
+      server.close()
+    }
   })
 
   it('GET /api/v2/node on a host still waiting for its master', async () => {
@@ -943,6 +1005,26 @@ describe('Host web API: the pages’ reads, from its cache', function () {
     }
   })
 
+  it('refuses a test-machine create over the 512 KB it forwards, with its own sentence', async () => {
+    const script = '#!/bin/bash\n' + '#'.repeat(600_000)
+    const body = {
+      platform: { os: 'ubuntu' },
+      ttlMinutes: 30,
+      purpose: 'through the host',
+      initScript: script,
+    }
+    const reply = await post(
+      '/api/v2/test-machines',
+      { key: f.keys.manager },
+      body,
+    )
+    assert.equal(reply.status, 413, reply.text)
+    assert.equal(
+      reply.json.error,
+      'The request is over the 512 KB a host forwards; send it to the master directly',
+    )
+  })
+
   it('answers a disabled project 404 on its pages and its reads, on either node', async () => {
     const m = f.c.master.master!
     const cache = host.host!.cache.db
@@ -994,5 +1076,40 @@ describe('Host web API: the pages’ reads, from its cache', function () {
     } finally {
       m.projects.remove(localOperator, 'dormant')
     }
+  })
+
+  it('forwards an audit-log read to the master for a key and for a signed-in session, which the master checks for audit.read', async () => {
+    const routes = [
+      '/api/v2/logs/device-commands',
+      '/api/v2/logs/ssh-sessions',
+      '/api/v2/logs/status',
+    ]
+    for (const route of routes) {
+      const key = await get(route, { key: f.keys.manager })
+      assert.equal(key.status, 200, `${route}: ${key.text}`)
+      for (const role of ['manager', 'admin'] as const) {
+        const session = await get(route, as(role))
+        assert.equal(session.status, 200, `${route} ${role}: ${session.text}`)
+      }
+      // The master refuses the account's role.
+      for (const role of ['tester', 'developer'] as const) {
+        const refused = await get(route, as(role))
+        assert.equal(refused.status, 403, `${route} ${role}: ${refused.text}`)
+      }
+      assert.equal((await get(route, { key: f.keys.developer })).status, 403)
+    }
+    assert.equal(
+      (await get('/api/v2/logs/status', as('manager'))).json.systemSource,
+      'link',
+    )
+    // A session's write to the audit log is refused by the host itself.
+    const write = await post('/api/v2/logs/status', as('manager'))
+    assert.equal(write.status, 403, write.text)
+    assert.match(
+      write.json.error,
+      /A host session may only read run logs and the audit log/,
+    )
+    // No session and no key: sign in first.
+    assert.equal((await get('/api/v2/logs/status', {})).status, 401)
   })
 })

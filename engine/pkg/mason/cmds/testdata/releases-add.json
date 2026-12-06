@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "releases",
+    "add",
+    "/tmp/golden-release"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "releases.add",
+      "args": {
+        "dir": "/tmp/golden-release"
+      }
+    },
+    "result": "1.2.3"
+  }
+}

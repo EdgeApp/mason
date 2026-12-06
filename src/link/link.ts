@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { Duplex } from 'node:stream'
 import type { Frame, Wire } from './wire.js'
 
 /** Link protocol major version; peers with another major are refused. */
@@ -222,6 +223,111 @@ export class Stream extends EventEmitter {
     this.emit('abort', reason)
     this.link.forgetStream(this.id)
   }
+}
+
+/** How long a bridge's open side may take to write and read its end once the other side has closed cleanly. */
+export const BRIDGE_TAIL_MS = 10_000
+
+/**
+ * Pipes two duplexes both ways until both directions have ended. A side
+ * that ends cleanly hands its last bytes and its end to the other, and the
+ * bridge closes once that one has written them and read its own end (or
+ * after `tailMs`), so the tail (a TLS peer's last frames and its
+ * close_notify) is never cut by a destroy. An error, or a side closing
+ * without ending, closes both at once. `done` is called once, with both
+ * sides destroyed; the answer closes the bridge now.
+ */
+export function bridgeDuplexes(
+  a: Duplex,
+  b: Duplex,
+  done: () => void,
+  tailMs = BRIDGE_TAIL_MS,
+): () => void {
+  let closed = false
+  let tail: NodeJS.Timeout | undefined
+  const close = (): void => {
+    if (closed) return
+    closed = true
+    clearTimeout(tail)
+    a.destroy()
+    b.destroy()
+    done()
+  }
+  let ended = 0
+  for (const [side, other] of [
+    [a, b],
+    [b, a],
+  ] as const) {
+    side.on('error', close)
+    side.once('close', () => {
+      if (!side.readableEnded) {
+        close()
+        return
+      }
+      ended += 1
+      if (ended === 2) {
+        close()
+        return
+      }
+      // Its pipe from the other side is gone: what the other still reads
+      // has nowhere to go, so it is read only to reach its end.
+      other.resume()
+      tail = setTimeout(close, tailMs)
+    })
+  }
+  a.pipe(b)
+  b.pipe(a)
+  return close
+}
+
+/**
+ * A link stream as a Node duplex, for code that takes a socket. What the
+ * duplex is written goes out paced by the stream's credit; what arrives is
+ * granted back only as the duplex's reader takes it, so a slow reader
+ * slows the writer at the other end. Ending the duplex ends the stream's
+ * sending. Destroying it before both ends have finished aborts the stream,
+ * and an abort destroys the duplex.
+ */
+export function streamDuplex(stream: Stream): Duplex {
+  stream.holdCredit()
+  let owed = 0
+  let sent = false
+  let received = false
+  const duplex = new Duplex({
+    read(): void {
+      if (owed === 0) return
+      const bytes = owed
+      owed = 0
+      stream.grant(bytes)
+    },
+    write(chunk: Buffer, _encoding, done): void {
+      stream.write(chunk).then(
+        () => done(),
+        (error: Error) => done(error),
+      )
+    },
+    final(done): void {
+      sent = true
+      stream.end()
+      done()
+    },
+    destroy(error, done): void {
+      if (!sent || !received) stream.abort(error?.message ?? 'Stream closed')
+      done(error)
+    },
+  })
+  stream.on('data', (chunk: Buffer) => {
+    if (duplex.push(chunk)) stream.grant(chunk.length)
+    else owed += chunk.length
+  })
+  stream.once('end', () => {
+    received = true
+    duplex.push(null)
+  })
+  stream.once('abort', (reason: string) => {
+    duplex.destroy(new LinkError(reason, 'closed'))
+  })
+  return duplex
 }
 
 export interface LinkOptions {

@@ -1,0 +1,27 @@
+{
+  "argv": [
+    "settings",
+    "get",
+    "backup"
+  ],
+  "control": {
+    "request": {
+      "command": "settings.get",
+      "args": {
+        "area": "backup"
+      }
+    },
+    "result": {}
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/settings/backup",
+      "status": 200,
+      "answer": {
+        "configured": false,
+        "backedUp": false
+      }
+    }
+  ]
+}

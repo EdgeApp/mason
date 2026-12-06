@@ -61,14 +61,42 @@ export function port(
   return out
 }
 
+/**
+ * A worker's `--web-origin`: an `https` origin, no path, query or
+ * credentials, as browsers will be sent to it.
+ */
+export function webOrigin(value: string): string {
+  let url: URL | undefined
+  try {
+    url = new URL(value)
+  } catch {
+    url = undefined
+  }
+  if (
+    url == null ||
+    url.protocol !== 'https:' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== ''
+  )
+    throw new Error(
+      '--web-origin must be an https origin, such as https://worker.example.com',
+    )
+  return url.origin
+}
+
 const roleValued = [
   '--data',
   '--port',
   '--link-port',
+  '--mesh-port',
   '--listen',
   '--link-listen',
   '--web-cert',
   '--web-key',
+  '--web-origin',
   '--user',
   '--slots',
   '--pairing-file',
@@ -109,12 +137,16 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
   const options: NodeOptions = {
     role,
     data: resolveDataDir(single(args, '--data')),
+    // Every role runs its device engine, with the defaults.
+    engine: {},
   }
   if (args.flags.has('--worker')) options.coWorker = true
   const portValue = port(single(args, '--port'), '--port')
   if (portValue != null) options.port = portValue
   const linkPort = port(single(args, '--link-port'), '--link-port')
   if (linkPort != null) options.linkPort = linkPort
+  const meshPort = port(single(args, '--mesh-port'), '--mesh-port')
+  if (meshPort != null) options.meshPort = meshPort
   for (const [flag, key] of [
     ['--listen', 'listen'],
     ['--link-listen', 'linkListen'],
@@ -131,16 +163,30 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     options.slots = Number(slots)
   }
   if (args.flags.has('--web-plain')) options.webPlain = true
+  const origin = single(args, '--web-origin')
+  if (origin != null) {
+    if (role !== 'worker') throw new Error('--web-origin is for a worker')
+    options.webOrigin = webOrigin(origin)
+  }
+  // A worker's session cookie is Secure, so a browser sent to a plain
+  // http address never keeps it: a plain listener sits behind a terminator,
+  // whose https origin the worker reports instead.
+  if (role === 'worker' && options.webPlain && options.webOrigin == null)
+    throw new Error(
+      '--web-plain on a worker needs --web-origin, the https origin its TLS terminator serves',
+    )
   if (args.flags.has('--new-key')) options.newKey = true
   if (args.flags.has('--test-endpoints')) options.testEndpoints = true
   const serviceArgs: string[] = []
   for (const name of [
     '--port',
     '--link-port',
+    '--mesh-port',
     '--listen',
     '--link-listen',
     '--web-cert',
     '--web-key',
+    '--web-origin',
     '--slots',
   ])
     for (const value of args.values.get(name) ?? [])

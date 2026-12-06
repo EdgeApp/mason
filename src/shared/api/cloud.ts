@@ -1,6 +1,7 @@
 import {
   asArray,
   asBoolean,
+  asEither,
   asNumber,
   asObject,
   asOptional,
@@ -23,7 +24,7 @@ export const cloudAccountPath = (id: string): string =>
 export const cloudCatalogPath = (id: string): string =>
   `${CLOUD_ACCOUNTS_PATH}/${encodeURIComponent(id)}/catalog`
 
-export type CloudProviderName = 'digitalocean' | 'nomac'
+export type CloudProviderName = 'digitalocean' | 'nomac' | 'aws'
 
 /** What the last check of an account's key found. */
 export interface CloudAccountCheck {
@@ -39,6 +40,15 @@ export interface CloudAccountCheck {
     concurrency: number
     spendingBlocked: boolean
   }
+  /** An `aws` account's Device Farm, in us-west-2. */
+  aws?: {
+    /** The account's Device Farm free trial, when it has one. */
+    trialMinutes?: { total: number; remaining: number }
+    /** Unmetered remote-access device slots, by platform (ANDROID, IOS). */
+    unmeteredDevices: Record<string, number>
+    /** The project; a name not made yet is made on first use. */
+    project: { name: string; arn: string } | { name: string; missing: true }
+  }
 }
 
 /** A cloud account as `GET /api/v2/cloud/accounts` lists it: the key only as set, and its last check. */
@@ -49,6 +59,12 @@ export interface CloudAccountView {
   key: { set: boolean }
   /** Whether an administrator entered its key, so a host may be made in it. */
   adminKeyed: boolean
+  /** An `aws` account's access key id (`key` is its secret access key). */
+  accessKeyId?: string
+  /** An `aws` account's region, `us-west-2` by default. */
+  region?: string
+  /** An `aws` account's Device Farm project: a name or a project ARN, `mason` by default. */
+  deviceFarmProject?: string
   /** The last check, if any; the list never checks again. */
   check?: CloudAccountCheck
 }
@@ -66,7 +82,39 @@ export interface CloudCatalog {
   images: Array<{ slug: string; name: string }>
 }
 
-export const asCloudProviderName = asValue('digitalocean', 'nomac')
+/** What `GET …/catalog` answers for the `aws` account Device Farm uses: the models the master's engine can launch. */
+export interface DeviceFarmCatalog {
+  models: Array<{
+    /** `df:<platform>:<slug>:<os>`. */
+    id: string
+    arn: string
+    platform: string
+    name: string
+    osVersion: string
+    formFactor?: string
+    manufacturer?: string
+    availability?: string
+    available: boolean
+  }>
+}
+
+export const asCloudProviderName = asValue('digitalocean', 'nomac', 'aws')
+
+export const asDeviceFarmCatalog = asObject<DeviceFarmCatalog>({
+  models: asArray(
+    asObject({
+      id: asString,
+      arn: asString,
+      platform: asString,
+      name: asString,
+      osVersion: asString,
+      formFactor: asOptional(asString),
+      manufacturer: asOptional(asString),
+      availability: asOptional(asString),
+      available: asBoolean,
+    }),
+  ),
+})
 
 export const asCloudAccountCheck = asObject<CloudAccountCheck>({
   state: asValue('ok', 'refused', 'timeout', 'unavailable', 'error'),
@@ -83,6 +131,18 @@ export const asCloudAccountCheck = asObject<CloudAccountCheck>({
       spendingBlocked: asBoolean,
     }),
   ),
+  aws: asOptional(
+    asObject({
+      trialMinutes: asOptional(
+        asObject({ total: asNumber, remaining: asNumber }),
+      ),
+      unmeteredDevices: asObject(asNumber),
+      project: asEither(
+        asObject({ name: asString, arn: asString }),
+        asObject({ name: asString, missing: asValue(true) }),
+      ),
+    }),
+  ),
 })
 
 export const asCloudAccountView = asObject<CloudAccountView>({
@@ -91,6 +151,9 @@ export const asCloudAccountView = asObject<CloudAccountView>({
   provider: asCloudProviderName,
   key: asObject({ set: asBoolean }),
   adminKeyed: asBoolean,
+  accessKeyId: asOptional(asString),
+  region: asOptional(asString),
+  deviceFarmProject: asOptional(asString),
   check: asOptional(asCloudAccountCheck),
 })
 export const asCloudAccountViews = asArray(asCloudAccountView)

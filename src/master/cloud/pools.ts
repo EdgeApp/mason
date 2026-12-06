@@ -4,7 +4,7 @@ import type { MasterDatabase } from '../database.js'
 import type { NodeRegistry } from '../nodes.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
 import type { Duplex } from 'node:stream'
-import type { CloudAccount } from './accounts.js'
+import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -16,7 +16,18 @@ import {
   type ProviderMachine,
 } from './digitalocean.js'
 import { SETUP_LABEL } from '../../pipeline/graph.js'
+import { asDeviceFarmSetting, type DeviceFarmSetting } from './deviceFarm.js'
 import { compareSemver } from '../../release/install.js'
+import {
+  budgetSpent,
+  budgetUnreadable,
+  hoursWithin,
+  monthEnd,
+  monthStart,
+  type CloudSpend,
+  type SpendRow,
+  type SpendSource,
+} from '../machines/spend.js'
 
 /** One pool: machines of one node type, made on demand and reused like in-house computers. */
 export interface PoolSetting {
@@ -38,9 +49,11 @@ export interface PoolSetting {
 }
 
 export interface CloudSetting {
-  /** Dollars per calendar month across all pools. */
+  /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage, Device Farm). */
   monthlyBudget: number
   pools: PoolSetting[]
+  /** The `aws` account that serves Device Farm, and each account's limits. */
+  deviceFarm?: DeviceFarmSetting
 }
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -84,6 +97,11 @@ function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
       typeof input.account === 'string'
         ? `pool.account: no cloud account named ${input.account}`
         : 'pool.account names a cloud account',
+    )
+  // The account's own provider decides, whatever the input says.
+  if (account.provider !== 'digitalocean' && account.provider !== 'nomac')
+    throw new Error(
+      `${typeof input.name === 'string' ? `pool ${input.name}` : 'pool'}: account ${account.id} is an AWS account; pools use DigitalOcean or NoMac accounts`,
     )
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
@@ -131,7 +149,7 @@ export function refusalBackoff(error: unknown): number {
  * The `cloud` settings area: the monthly budget and the pools, each naming
  * one of `accounts`. Provider keys live in cloud accounts, not here.
  */
-/** The cloud pools' monthly budget in dollars when none is set. */
+/** The one monthly cloud budget in dollars when none is set. */
 export const DEFAULT_MONTHLY_BUDGET = 200
 
 /** The short name a cloud machine's node name carries, by its provider. */
@@ -149,7 +167,7 @@ export function providerLabel(name: string, provider?: string): string {
 
 export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
   return {
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
       if (value.token != null)
         throw new Error(
@@ -170,7 +188,18 @@ export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
           throw new Error(`Pool ${pool.name} is listed twice`)
         names.add(pool.name)
       }
-      return { monthlyBudget: budget, pools }
+      // A value without deviceFarm keeps the stored one.
+      const deviceFarm = asDeviceFarmSetting(
+        value.deviceFarm === undefined
+          ? (previous as { deviceFarm?: unknown } | undefined)?.deviceFarm
+          : value.deviceFarm,
+        known,
+      )
+      return {
+        monthlyBudget: budget,
+        pools,
+        deviceFarm,
+      } as unknown as SettingValue
     },
   }
 }
@@ -215,7 +244,7 @@ export interface PoolsOptions {
   /** A cloud account's key, by its ID. */
   accountKey: (account: string) => string | undefined
   /** A cloud account's provider, by its ID. */
-  accountProvider?: (account: string) => 'digitalocean' | 'nomac' | undefined
+  accountProvider?: (account: string) => CloudProviderName | undefined
   /** The master's NoMac SSH key, and NoMac's API and gateway for tests. */
   nomac?: Omit<NoMacOptions, 'sshKey'> & {
     sshKey?: NoMacOptions['sshKey']
@@ -238,9 +267,18 @@ export interface PoolsOptions {
   masterId: string
   /** The link port machines listen on. */
   linkPort?: number
+  /** The mesh port their engines listen on, open to everyone (mutual TLS guards it). */
+  meshPort?: number
   tickMs?: number
+  /**
+   * Every cloud spend source, the pools' among them: the budget is checked
+   * against its total. The pools' own spend when absent.
+   */
+  spend?: CloudSpend
   /** How long a machine may take to boot and pair. */
   pairTimeoutMs?: number
+  /** After each pass, with the month's spend known: Device Farm's budget gate. */
+  afterPass?: () => void
   log?: (line: string) => void
 }
 
@@ -287,15 +325,6 @@ export function nomacLimits(pool: {
 /** Cloud machines are x86-64 Linux droplets. */
 const machinePlatform = 'linux-x64'
 
-const monthStart = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
-}
-const monthEnd = (now: number): number => {
-  const date = new Date(now)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
-}
-
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -338,23 +367,31 @@ export class Pools {
     return `${TAG}-${this.options.masterId}`
   }
 
-  /** The provider of a cloud account, while the account has a key. */
-  private provider(
-    account: string | null | undefined,
-  ): CloudProvider | undefined {
+  /**
+   * The provider of a cloud account, while the account has a key: NoMac for
+   * a NoMac account, DigitalOcean for a DigitalOcean one (or when the
+   * account's provider is not known, as in tests), and none for any other,
+   * so no other account's key ever reaches DigitalOcean. One instance per
+   * key, which test machines share; DigitalOcean's measures its page cache
+   * with the master's clock.
+   */
+  providerOf(account: string | null | undefined): CloudProvider | undefined {
     if (account == null) return undefined
+    const kind = this.options.accountProvider?.(account)
+    if (kind != null && kind !== 'digitalocean' && kind !== 'nomac')
+      return undefined
     const token = this.options.accountKey(account)
     if (token == null) return undefined
     let provider = this.providers.get(token)
     if (provider == null) {
       const nomac = this.options.nomac
       provider =
-        this.options.accountProvider?.(account) === 'nomac' &&
-        nomac?.sshKey != null
+        kind === 'nomac' && nomac?.sshKey != null
           ? new NoMac(token, { ...nomac, sshKey: nomac.sshKey })
           : (
               this.options.provider ??
-              ((value: string): CloudProvider => new DigitalOcean(value))
+              ((value: string): CloudProvider =>
+                new DigitalOcean(value, undefined, undefined, () => this.now()))
             )(token)
       this.providers.set(token, provider)
     }
@@ -409,7 +446,7 @@ export class Pools {
   }
 
   /** The provider a pool machine was made with, by its node's fingerprint. */
-  providerOf(fingerprint: string): string | undefined {
+  providerKindOf(fingerprint: string): string | undefined {
     const row = this.db
       .prepare(
         "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
@@ -505,11 +542,36 @@ export class Pools {
     await this.ticking
   }
 
-  /** This month's spend: machine time at each size's price, plus snapshot storage. */
+  /**
+   * The pools' own spend this month: machine time at each size's price,
+   * plus snapshot storage. The budget's figure is `CloudSpend`'s total,
+   * which adds every other source.
+   */
   async spend(now = this.now()): Promise<number> {
-    const start = monthStart(now)
-    const end = Math.min(now, monthEnd(now))
-    let total = 0
+    const rows = await this.spendRows(
+      monthStart(now),
+      Math.min(now, monthEnd(now)),
+    )
+    return rows.reduce((sum, row) => sum + row.dollars, 0)
+  }
+
+  /** The pools' spend source: the code `spend` totals, one row per machine and snapshot. */
+  spendSource(): SpendSource {
+    return {
+      kind: 'pools',
+      spends: (start): boolean =>
+        this.db
+          .prepare(
+            'SELECT 1 FROM cloud_machines WHERE destroyed_at IS NULL OR destroyed_at>? UNION ALL SELECT 1 FROM cloud_snapshots WHERE deleted_at IS NULL OR deleted_at>? LIMIT 1',
+          )
+          .get(start, start) != null,
+      rows: async (start, end): Promise<SpendRow[]> =>
+        await this.spendRows(start, end),
+    }
+  }
+
+  private async spendRows(start: number, end: number): Promise<SpendRow[]> {
+    const out: SpendRow[] = []
     for (const row of this.db
       .prepare(
         'SELECT pool,account,size,created_at,destroyed_at FROM cloud_machines WHERE created_at<? AND (destroyed_at IS NULL OR destroyed_at>?)',
@@ -522,45 +584,69 @@ export class Pools {
       destroyed_at: number | null
     }>) {
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.provider(
+      const provider = this.providerOf(
         row.account ?? this.pool(row.pool)?.account,
       )
       if (provider == null) continue
-      const hours =
-        (Math.min(row.destroyed_at ?? end, end) -
-          Math.max(row.created_at, start)) /
-        3_600_000
-      total += Math.max(0, hours) * (await provider.priceHourly(row.size))
+      const hours = hoursWithin(
+        row.created_at,
+        row.destroyed_at ?? end,
+        start,
+        end,
+      )
+      out.push({
+        kind: 'pools',
+        owner: `pool ${row.pool}`,
+        hours,
+        dollars: hours * (await provider.priceHourly(row.size)),
+      })
     }
-    const month = monthEnd(now) - start
+    const monthHours = (monthEnd(start) - start) / 3_600_000
     for (const row of this.db
       .prepare(
-        'SELECT size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+        'SELECT pool,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
       )
       .all(end, start) as Array<{
+      pool: string
       size_gb: number
       created_at: number
       deleted_at: number | null
     }>) {
       const share =
-        (Math.min(row.deleted_at ?? end, end) -
-          Math.max(row.created_at, start)) /
-        month
-      total += Math.max(0, share) * row.size_gb * SNAPSHOT_GB_MONTH
+        hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
+        monthHours
+      out.push({
+        kind: 'pools',
+        owner: `pool ${row.pool}`,
+        dollars: share * row.size_gb * SNAPSHOT_GB_MONTH,
+      })
     }
-    return total
+    return out
   }
 
   private spent: { at: number; dollars: number } | undefined
-  private budgetReason(): string | undefined {
+  /** Why the last pass could not read the spend; the budget stays closed until one can. */
+  private spendFailure: string | undefined
+  /** The month's spend as the last pass found it. */
+  spentDollars(): number | undefined {
+    return this.spent?.dollars
+  }
+  /**
+   * Why the one budget is closed, as of the last pass: spent, or not read.
+   * Device Farm's gate reads it too.
+   */
+  budgetReason(): string | undefined {
+    if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
-    if (this.spent != null && this.spent.dollars >= budget)
-      return `The monthly cloud budget of $${budget} is spent`
+    // A $0 budget is spent before any pass has read the spend.
+    if (budget === 0 || (this.spent != null && this.spent.dollars >= budget))
+      return budgetSpent(budget)
     return undefined
   }
   /** The budget warning, for the master's notices. */
   notice(): string | undefined {
+    if (this.spendFailure != null) return this.spendFailure
     const budget =
       this.options.setting()?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
     if (this.spent == null || budget === 0) return this.budgetReason()
@@ -583,7 +669,7 @@ export class Pools {
       return { reason: backoff.reason, serving: false }
     const budget = this.budgetReason()
     if (budget != null) return { reason: budget, serving: false }
-    if (this.provider(pool.account) == null)
+    if (this.providerOf(pool.account) == null)
       return {
         reason: `The ${pool.name} pool's cloud account ${pool.account} is gone: add it on the Cloud page`,
         serving: false,
@@ -639,7 +725,7 @@ export class Pools {
       )
       .get(session) as MachineRow | undefined
     const provider =
-      row == null ? undefined : this.provider(this.accountOf(row))
+      row == null ? undefined : this.providerOf(this.accountOf(row))
     if (!(provider instanceof NoMac))
       throw new Error(`No NoMac machine for ${host}`)
     return await provider.tunnel(session, port)
@@ -699,7 +785,7 @@ export class Pools {
     { at: number; catalog: Catalog }
   >()
   async catalog(account: string): Promise<Catalog | undefined> {
-    const provider = this.provider(account)
+    const provider = this.providerOf(account)
     if (provider?.catalog == null) return undefined
     const cached = this.catalogs.get(account)
     if (cached != null && this.now() - cached.at < 600_000)
@@ -757,7 +843,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
   }
 
   private async create(pool: PoolSetting, installer: Installer): Promise<void> {
-    const provider = this.provider(pool.account)
+    const provider = this.providerOf(pool.account)
     if (provider == null) return
     const now = this.now()
     const id = Number(
@@ -961,7 +1047,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
    * previous snapshot.
    */
   async retire(row: MachineRow, why: string): Promise<void> {
-    const provider = this.provider(this.accountOf(row))
+    const provider = this.providerOf(this.accountOf(row))
     if (
       provider == null ||
       row.provider_id == null ||
@@ -1062,21 +1148,56 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       )
       .finally(() => {
         this.ticking = undefined
+        if (!this.stopped) this.options.afterPass?.()
       }))
   }
 
+  /**
+   * Reads this month's spend across every source: the pools', test
+   * machines' and more. A spend that cannot be read closes the budget, so
+   * no machine is made on a figure that may be short, until a pass reads it.
+   */
+  private async measure(): Promise<void> {
+    try {
+      const dollars =
+        this.options.spend == null
+          ? await this.spend()
+          : await this.options.spend.total(this.now())
+      this.spent = { at: this.now(), dollars }
+      this.spendFailure = undefined
+    } catch (error) {
+      const reason = budgetUnreadable((error as Error).message)
+      if (reason !== this.spendFailure) this.log(reason)
+      this.spendFailure = reason
+    }
+  }
+
   private async pass(): Promise<void> {
-    if (this.stopped || this.accounts().length === 0) return
-    this.spent = { at: this.now(), dollars: await this.spend() }
-    const overBudget = this.budgetReason() != null
+    if (this.stopped) return
+    if (this.accounts().length === 0) {
+      // No pool, but other spend (test machines and their snapshots, test
+      // storage, Device Farm) still draws on the one budget: its warning
+      // shows without a pool. Nothing spending this month is $0 spent, so an
+      // earlier month's warning or failure goes.
+      if (this.options.spend?.spends() === true) await this.measure()
+      else {
+        this.spent = undefined
+        this.spendFailure = undefined
+      }
+      return
+    }
+    await this.measure()
+    // Only a read spend past the budget retires machines; one that cannot be
+    // read stops new machines (demand) and leaves the running ones alone.
+    const overBudget = this.spendFailure == null && this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {
-      const provider = this.provider(account)
+      const provider = this.providerOf(account)
       if (provider != null) await this.firewall(account, provider)
     }
     for (const row of this.machines()) {
       if (this.stopped) return
       if (row.state === 'creating') continue
-      const provider = this.provider(this.accountOf(row))
+      const provider = this.providerOf(this.accountOf(row))
       if (provider == null) continue
       if (row.state === 'pairing') {
         await this.pair(row, provider)
@@ -1106,7 +1227,11 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     }
   }
 
-  /** The link port admits only the master's current public address. */
+  /**
+   * The link port admits only the master's current public address; the
+   * mesh port admits everyone, so a node that cannot be dialed can dial
+   * the pool's machines (it answers nothing without a cluster certificate).
+   */
   private async firewall(
     account: string,
     provider: CloudProvider,
@@ -1116,12 +1241,15 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     if (address == null || address === this.firewallFor.get(account)) return
     await provider.firewall(
       `mason-pools-${this.options.masterId}`,
-      [{ port: this.options.linkPort ?? 9310, sources: [address] }],
+      [
+        { port: this.options.linkPort ?? 9310, sources: [address] },
+        { port: this.options.meshPort ?? 9330, sources: ['0.0.0.0/0', '::/0'] },
+      ],
       this.tag(),
     )
     this.firewallFor.set(account, address)
     this.log(
-      `Cloud firewall of account ${account} admits the link port from ${address}`,
+      `Cloud firewall of account ${account} admits the link port from ${address} and the mesh port from anywhere`,
     )
   }
 
@@ -1134,7 +1262,7 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     let machines = 0
     let snapshots = 0
     for (const account of this.accounts()) {
-      const provider = this.provider(account)
+      const provider = this.providerOf(account)
       if (provider == null) continue
       const rows = this.machines().filter(
         (row) => this.accountOf(row) === account,

@@ -4,10 +4,18 @@ import ssh2 from 'ssh2'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ControlHandler } from '../node/control.js'
 import type { Identity } from '../node/identity.js'
-import type { MethodTable, Stream } from '../link/link.js'
+import type { Link, MethodTable, Stream } from '../link/link.js'
+import { parseAddress } from '../link/network.js'
+import type {
+  DiscoveredDevice,
+  WdaBuildRequest,
+  WdaStatus,
+} from '../shared/api/testDevices.js'
 import { createFirstAdmin } from '../setup/setup.js'
 import { MasterDatabase } from './database.js'
 import { MasterKeys } from './keys.js'
+import { WorkerAuth } from './workerAuth.js'
+import { deviceTicketMethods } from './deviceTickets.js'
 import { MasterAuth } from './auth.js'
 import { Forwarder } from './forward.js'
 import { People } from './people.js'
@@ -18,8 +26,8 @@ import { appleArea, AppleService } from '../apple/service.js'
 import type { DeveloperPortal } from '../apple/profiles.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { backupArea, Backups, type BackupSetting } from './backup.js'
-import { IN_PROCESS, NodeRegistry } from './nodes.js'
+import { Backups, type BackupSetting, type BackupTimers } from './backup.js'
+import { IN_PROCESS, NodeRegistry, type NodeRecord } from './nodes.js'
 import type { NodeManager } from '../shared/api/admin.js'
 import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
@@ -64,19 +72,55 @@ import {
 import { RuntimeStore } from './runtimes.js'
 import {
   cloudArea,
+  DEFAULT_MONTHLY_BUDGET,
   Pools,
   providerLabel,
   type CloudSetting,
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
+import { MachineProviders, type MachineProvider } from './machines/providers.js'
+import {
+  fixtureProviderFrom,
+  type FixtureProvider,
+} from './machines/fixtureProvider.js'
+import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
+import { TestSnapshots } from './machines/snapshots.js'
+import { Reaper, reaperTick } from './machines/reaper.js'
+import { AddressPairs } from './addresses/pairs.js'
+import { addressPairsArea } from './addresses/settings.js'
+import { withAddressPairs } from './addresses/capabilities.js'
+import { BudgetRefusal, CloudSpend } from './machines/spend.js'
+import { OnwardConnections, sshKeyPair } from './relay/onward.js'
+import {
+  auditRecords,
+  relayRecordsOf,
+  type RelayRecords,
+} from './relay/records.js'
+import { SshRelay } from './relay/relay.js'
+import { acceptForwardedSsh } from './relay/websocket.js'
+import { OutboundReaches } from './relay/outbound.js'
+import { SshCa, sshCaArea } from './relay/sshCa.js'
+import {
+  testMachinesArea,
+  type TestMachinesSetting,
+} from './machines/settings.js'
 import {
   cloudAccountsArea,
   CloudAccounts,
   type CloudAccount,
   type CloudAccountsOptions,
+  type CloudProviderName,
 } from './cloud/accounts.js'
+import type { CloudProvider } from './cloud/digitalocean.js'
 import { HostDns } from './cloud/dns.js'
+import {
+  changeDeviceFarm,
+  DEFAULT_DEVICE_FARM,
+  DeviceFarm,
+  type DeviceFarmPushOptions,
+} from './cloud/deviceFarm.js'
+import type { DeviceFarmView } from '../shared/api/settings.js'
 import { HostSpace, type SpaceStorage } from './cloud/hostSpace.js'
 import { CloudHosts, type CloudHostsOptions } from './cloud/hosts.js'
 import { hostView } from './cloudHostsApi.js'
@@ -92,6 +136,7 @@ import type { CertificateView } from '../apple/certificates.js'
 import { Changes } from './changes.js'
 import { HostLinks } from './hosts.js'
 import {
+  clusterArea,
   hostArea,
   hostProjection,
   masterArea,
@@ -101,9 +146,35 @@ import {
   type StorageSetting,
 } from './hostSettings.js'
 import { StorageLocations } from './storageLocations.js'
+import {
+  TestStorage,
+  testStorageArea,
+  TestStorageUnavailable,
+} from './testStorage.js'
 import { Artifacts } from './artifacts.js'
 import type { Graph } from '../pipeline/graph.js'
 import { Secrets } from './secrets.js'
+import { MeshCa } from './meshCa.js'
+import { ClusterMesh, MeshRefusal, relayed } from './mesh.js'
+import { MeshRelay, meshRelayMethods } from './meshRelay.js'
+import type {
+  MeshMemberView,
+  MeshRenamePreview,
+  MeshStatus,
+} from '../shared/api/mesh.js'
+import { memoryLogsDb } from '../node/logsDb.js'
+import { LogOutbox } from '../node/logOutbox.js'
+import { LogService } from './logs/ingest.js'
+import { SshSessionRecorder } from './logs/sshSessions.js'
+import { resourceEventLines } from './resourceEvents.js'
+import { LinkSystemLogSource } from './logs/systemSource.js'
+import type { SystemLogTail } from '../node/systemLog.js'
+import { logServiceHost, type LogFlags } from './logs/host.js'
+import { LogShipping } from './logs/shipping.js'
+import { hostname } from 'node:os'
+import { NodeDevices } from './nodeDevices.js'
+import { WdaSigning } from './wda.js'
+import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
 const sshUtils = ssh2.utils
 
@@ -126,10 +197,20 @@ export interface MasterOptions {
   scratch?: string
   /** The data directory: mirrors, stashes and logs live under it. */
   dir?: string
+  /** The port of the master's own engine's mesh listener (`--mesh-port`); none without an engine. */
+  meshPort?: number
+  /** The address that listener is bound to, when it is one address; the relay reaches it on loopback otherwise. */
+  meshHost?: string
   /** Push attempts before a backup fails. */
   backupAttempts?: number
+  /** The timers scheduled backups wait on; tests capture them to drive the master's fake clock. */
+  backupTimers?: BackupTimers
   /** Where the master's own messages go; the console by default. */
   log?: (line: string) => void
+  /** The outbox in the master's `logs.sqlite`; one in memory when none is given (tests). */
+  logOutbox?: LogOutbox
+  /** The master's own system log, which `GET /api/v2/logs/system` reads in process. */
+  systemLogTail?: SystemLogTail
   /** Where the master logs its links' closes; `log` by default. */
   linkLog?: (line: string) => void
   /** How mirrors reach a repository; the GitHub connection otherwise. */
@@ -185,34 +266,75 @@ export interface MasterOptions {
     endpoint?: (region: string) => string
     fetch?: typeof fetch
     wait?: (ms: number) => Promise<void>
+    /** The regions test storage looks a new Space's name up in; every Spaces region by default. */
+    regions?: string[]
+  }
+  /** Test storage's reaper interval, for tests. */
+  testStorage?: { tickMs?: number }
+  /** Test-machine internals for tests: a fixture provider, timings, the reaper's tick. */
+  testMachines?: {
+    fixture?: MachineProvider
+    timings?: Pick<
+      TestMachinesOptions,
+      'retryMs' | 'stuckMs' | 'initTimeoutMs' | 'sleep'
+    >
+    reaperMs?: number
+    /** Where the SSH relay records certificates and sessions; the audit log by default. */
+    relayRecords?: RelayRecords
   }
   /** How the master checks cloud accounts: a fake provider API in tests. */
   cloudAccounts?: Pick<
     CloudAccountsOptions,
     'fetch' | 'endpoints' | 'timeoutMs'
   >
+  /** Device Farm's timings, shortened in tests. */
+  deviceFarm?: Pick<
+    DeviceFarmPushOptions,
+    'debounceMs' | 'retryMs' | 'reconcileMs' | 'catalogMs' | 'log'
+  >
+  /**
+   * The master's own process's log flags, each time LogShipping sets the
+   * nodes': system-line shipping on with OpenSearch and the local tail's size.
+   */
+  onLogConfigure?: (flags: LogFlags) => void
 }
 
 /**
  * The master's SSH key for NoMac Macs, made once and kept in its database,
- * so a restored master reaches the same Macs' gateway as before.
+ * so a restored master reaches the same Macs' gateway as before. Only a key
+ * ssh2 can parse is kept: one it cannot (a master before PI kept the odd
+ * one) could never sign, so it is replaced, and the next session's create
+ * carries the new public half.
  */
-function nomacKey(database: MasterDatabase): {
+export function nomacKey(
+  database: MasterDatabase,
+  log: (line: string) => void,
+): {
   privateKey: string
   publicKey: string
 } {
   const row = database.db
     .prepare("SELECT value FROM meta WHERE key='nomac_ssh_key'")
     .get() as { value: string } | undefined
-  if (row != null)
-    return JSON.parse(row.value) as { privateKey: string; publicKey: string }
-  const pair = sshUtils.generateKeyPairSync('ed25519', {
-    comment: 'mason-master',
-  })
+  if (row != null) {
+    const kept = JSON.parse(row.value) as {
+      privateKey: string
+      publicKey: string
+    }
+    if (
+      !(sshUtils.parseKey(kept.privateKey) instanceof Error) &&
+      !(sshUtils.parseKey(kept.publicKey) instanceof Error)
+    )
+      return kept
+  }
+  const pair = sshKeyPair('mason-master')
   const key = { privateKey: pair.private, publicKey: pair.public }
   database.db
-    .prepare("INSERT INTO meta(key,value) VALUES('nomac_ssh_key',?)")
+    .prepare(
+      "INSERT INTO meta(key,value) VALUES('nomac_ssh_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    )
     .run(JSON.stringify(key))
+  if (row != null) log('NoMac SSH key unreadable; replaced')
   return key
 }
 
@@ -270,19 +392,63 @@ export class Master {
   readonly nodeStates: NodeStates
   readonly changes: Changes
   readonly hosts: HostLinks
+  /** The workers' key replicas: `worker.sync`, and pushes on change. */
+  readonly workerAuth: WorkerAuth
   readonly pools: Pools
+  /** The providers test machines are made in, in order. */
+  readonly machineProviders: MachineProviders
+  /** The pool of DNS/IP address pairs test machines can be given. */
+  readonly addressPairs: AddressPairs
+  /** Every source of cloud spend, under one monthly budget. */
+  readonly cloudSpend: CloudSpend
+  readonly testMachines: TestMachines
+  /** Snapshots of test machines: the Mason instance's, shared by every lease caller. */
+  readonly testSnapshots: TestSnapshots
+  /** Ends machines past their TTL, stuck ones and orphans. */
+  readonly reaper: Reaper
+  /** The master's onward SSH connections to test machines. */
+  readonly onward: OnwardConnections
+  /** The SSH user CA and the relay's host key. */
+  readonly sshCa: SshCa
+  /** The SSH relay every client reaches a test machine through. */
+  readonly relay: SshRelay
+  /** The cluster mesh's links that pass through the master: to and from test machines no peer can dial. */
+  readonly meshRelay: MeshRelay
+  /** The links outbound machines' agents open to the master. */
+  readonly reaches = new OutboundReaches()
+  /** The master's own web listener, once it listens: its origin and certificate pin. */
+  web: { url: string; pin?: string } | undefined
+  /** The fixture provider, on a `--test-endpoints` master given `MASON_TEST_MACHINES`. */
+  private readonly fixtureProvider: MachineProvider | undefined
+  /** Device Farm on the master's own engine: the push, the ledger, the settings view. */
+  readonly deviceFarm: DeviceFarm
   readonly cloudAccounts: CloudAccounts
   readonly cloudHosts: CloudHosts
   /** Makes DigitalOcean Spaces and their keys, for hosts and for storage. */
   readonly hostSpace: HostSpace
   /** This master's short id, in the names of its cloud resources. */
   readonly masterId: string
+  /** Test Spaces, each with a key scoped to it (`/api/v2/test-storage`). */
+  readonly testStorage: TestStorage
   readonly appleSetup: AppleSetup
   readonly artifacts: Artifacts
   readonly storageLocations: StorageLocations
   readonly backups: Backups
   /** Project secrets: variants, their audit, and changes gated on a pushed backup. */
   readonly secrets: Secrets
+  /** The cluster mesh's CA, saved after its backup is pushed, or unbacked with a warning. */
+  readonly meshCa: MeshCa
+  /** Mesh names' certificates, their renewal, and `GET /api/v2/mesh`. */
+  readonly mesh: ClusterMesh
+  /** The audit log: the outbox, the nodes' deliveries, the store and its 30 days. */
+  readonly logs: LogService
+  /** The system-log source that reads each node over the link: the logs' default. */
+  private readonly linkLogSource: LinkSystemLogSource
+  /** Where log records are kept: the local store or OpenSearch, and the switch between them. */
+  readonly logShipping: LogShipping
+  /** Every node's device configuration, its push and the first-boot seed. */
+  readonly nodeDevices: NodeDevices
+  readonly wda: WdaSigning
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
   private stopped = false
@@ -298,6 +464,8 @@ export class Master {
   /** The Apple ID the teams were read for. */
   private appleListedFor: string | undefined
   private compaction: NodeJS.Timeout | undefined
+  /** The hourly re-firewall of a provisioned OpenSearch cluster. */
+  private logShippingTimer: NodeJS.Timeout | undefined
   constructor(
     db: DatabaseSync,
     readonly identity: Identity,
@@ -317,17 +485,35 @@ export class Master {
         : { transport: options.providerFetch }),
     })
     this.registry = new NodeRegistry(db, identity, {
-      // A NoMac Mac is reached through NoMac's SSH gateway.
-      transport: (host, port): (() => Promise<Duplex>) | undefined =>
-        host.startsWith('nomac:')
-          ? async (): Promise<Duplex> => await this.pools.tunnel(host, port)
-          : undefined,
+      // A NoMac Mac is reached through NoMac's SSH gateway, a test machine
+      // no peer can dial through the SSH relay.
+      transport: (host, port): (() => Promise<Duplex>) | undefined => {
+        if (host.startsWith('nomac:'))
+          return async (): Promise<Duplex> =>
+            await this.pools.tunnel(host, port)
+        const machine = relayed({ host })
+        return machine == null
+          ? undefined
+          : async (): Promise<Duplex> => await this.relay.forward(machine, port)
+      },
       methods: (role): MethodTable =>
         mergeMethods(
           role === 'worker'
-            ? mergeMethods(this.scheduler.methods(), this.nodeStates.methods())
-            : this.hosts.methods(),
-          options.methods?.(role) ?? {},
+            ? mergeMethods(
+                mergeMethods(
+                  this.scheduler.methods(),
+                  this.nodeStates.methods(),
+                ),
+                this.workerAuth.methods(),
+              )
+            : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
+          mergeMethods(
+            mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
+            mergeMethods(
+              mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
+              meshRelayMethods(this),
+            ),
+          ),
         ),
       ...(options.heartbeatMs == null
         ? {}
@@ -338,6 +524,25 @@ export class Master {
       log: (line): void =>
         (this.options.linkLog ?? this.options.log ?? console.log)(line),
     })
+    this.logs = new LogService(
+      options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
+      {
+        registry: this.registry,
+        log: (line): void => (this.options.log ?? console.log)(line),
+        members: (): MeshMemberView[] => this.mesh.status().members,
+        self: (): string => this.identity.fingerprint,
+        now: this.database.now,
+      },
+    )
+    // System-log reads go to the node itself until a source replaces this one.
+    this.linkLogSource = new LinkSystemLogSource({
+      members: (): MeshMemberView[] => this.mesh.status().members,
+      link: (fingerprint): Link | undefined => this.registry.link(fingerprint),
+      ...(options.systemLogTail == null
+        ? {}
+        : { local: options.systemLogTail }),
+    })
+    this.logs.useSystemSource(this.linkLogSource)
     this.projects = new Projects(this.database)
     this.jobs = new Jobs(this.database, this.projects)
     this.buildNumbers = new BuildNumbers(this.database, () =>
@@ -565,28 +770,95 @@ export class Master {
       },
     })
     this.settings.register('host', hostArea)
+    this.settings.register('cluster', {
+      ...clusterArea,
+      // A new offlineGraceHours gives every connected member a new certificate.
+      changed: (): void => {
+        if (!this.stopped) this.mesh.check()
+      },
+    })
     this.cloudAccounts = new CloudAccounts({
       settings: this.settings,
       now: this.database.now,
       ...options.cloudAccounts,
+      // Device Farm's fake in end-to-end runs, as the engine's.
+      endpoints: {
+        ...(process.env.MAESTRO_D_DEVICEFARM_ENDPOINT == null
+          ? {}
+          : { aws: process.env.MAESTRO_D_DEVICEFARM_ENDPOINT }),
+        ...options.cloudAccounts?.endpoints,
+      },
     })
-    this.settings.register(
-      'cloudAccounts',
-      cloudAccountsArea(
+    this.settings.register('cloudAccounts', {
+      ...cloudAccountsArea(
         (id) => [
           ...this.pools
             .pools()
             .filter((pool) => pool.account === id)
             .map((pool) => `pool ${pool.name}`),
           ...this.cloudHosts.usedBy(id),
+          ...this.testStorage.usedBy(id),
+          ...this.testMachines.usedBy(id),
+          ...((
+            this.settings.value('testMachines') as
+              | TestMachinesSetting
+              | undefined
+          )?.accounts?.includes(id) === true
+            ? ['the testMachines setting']
+            : []),
+          ...this.addressPairs.usedBy(id),
+          ...this.deviceFarmUsers(id),
         ],
         (id) => this.cloudHosts.list().some((row) => row.account === id),
       ),
+      // A new key for the account Device Farm uses is pushed to the engine.
+      changed: (): void => this.deviceFarm.changed(),
+    })
+    this.settings.register('cloud', {
+      ...cloudArea(() => this.cloudAccounts.all()),
+      changed: (): void => this.deviceFarm.changed(),
+    })
+    this.settings.register(
+      'testStorage',
+      testStorageArea(() => this.cloudAccounts.all()),
     )
     this.settings.register(
-      'cloud',
-      cloudArea(() => this.cloudAccounts.all()),
+      'testMachines',
+      testMachinesArea(() => this.cloudAccounts.all()),
     )
+    this.fixtureProvider =
+      options.testMachines?.fixture ??
+      fixtureProviderFrom(
+        options.testEndpoints === true,
+        process.env,
+        (): string[] =>
+          (
+            this.database.db
+              .prepare(
+                "SELECT provider_id FROM test_machines WHERE provider='fixture' AND provider_id IS NOT NULL AND state<>'destroyed'",
+              )
+              .all() as Array<{ provider_id: string }>
+          ).map((row) => row.provider_id),
+      )
+    this.machineProviders = new MachineProviders({
+      fixture: (): MachineProvider | undefined => this.fixtureProvider,
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      providerOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+      wrap: (provider): MachineProvider =>
+        withAddressPairs(provider, this.addressPairs),
+    })
+    this.settings.register('addressPairs', addressPairsArea)
+    this.addressPairs = new AddressPairs({
+      database: this.database,
+      settings: this.settings,
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      providerOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.storageLocations = new StorageLocations(this.database, this.settings)
     // Every Space new builds go to becomes a storage location that stays.
     this.settings.register('storage', {
@@ -596,7 +868,13 @@ export class Master {
       },
     })
     this.settings.register('signIn', signInArea)
-    this.settings.register('master', masterArea)
+    this.settings.register('master', {
+      ...masterArea,
+      // The master's origin is its mesh address.
+      changed: (): void => {
+        if (!this.stopped) this.mesh.schedulePush()
+      },
+    })
     this.backups = new Backups({
       master: this.database,
       dir,
@@ -615,15 +893,129 @@ export class Master {
       ...(options.backupAttempts == null
         ? {}
         : { attempts: options.backupAttempts }),
+      ...(options.backupTimers == null ? {} : { timers: options.backupTimers }),
+      log: options.log ?? ((line): void => console.log(line)),
     })
+    // Every settings edit backs up within the debounce: audited writes, and
+    // the node and cloud-host writes that call edited() themselves.
+    this.database.edits.add(() => {
+      this.backups.touch()
+    })
+    this.registry.on('edited', () => {
+      this.database.edited()
+    })
+    // Test storage, address pairs and snapshots: one system line per committed audit row.
+    this.database.audited.add(
+      resourceEventLines(this.database, (line): void =>
+        (this.options.log ?? console.log)(line),
+      ),
+    )
     this.secrets = new Secrets(this.database, this.backups)
-    this.settings.register('backup', {
-      ...backupArea,
-      changed: (): void => {
-        // The key is made when backups are first configured.
-        this.backups.key()
+    const meshLog = (line: string): void => {
+      ;(options.log ?? console.log)(line)
+    }
+    this.meshCa = new MeshCa({
+      master: this.database,
+      backups: this.backups,
+      fingerprint: identity.fingerprint,
+      log: meshLog,
+      ...(options.backupTimers == null ? {} : { timers: options.backupTimers }),
+      onSaved: (): void => {
+        if (!this.stopped) this.mesh.check()
       },
     })
+    this.mesh = new ClusterMesh({
+      master: this.database,
+      registry: this.registry,
+      ca: this.meshCa,
+      fingerprint: identity.fingerprint,
+      graceHours: (): number =>
+        Number(this.settings.value('cluster')?.offlineGraceHours ?? 72),
+      ...(options.dir == null ? {} : { dataDir: options.dir }),
+      ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
+      origin: (): string | undefined => {
+        const origin = this.settings.value('master')?.origin
+        return typeof origin === 'string' ? origin : undefined
+      },
+      log: meshLog,
+    })
+    this.settings.register('backup', this.backups.area())
+    this.settings.register('sshCa', sshCaArea)
+    this.sshCa = new SshCa({
+      database: this.database,
+      settings: this.settings,
+      backups: this.backups,
+    })
+    // The log store: LogShipping drives P7's LogService, whose drain waits
+    // for LogShipping's start to choose the store.
+    this.logShipping = new LogShipping({
+      host: logServiceHost(this.logs, { linkSource: this.linkLogSource }),
+      setting: (): SettingValue | undefined =>
+        this.settings.value('logShipping'),
+      save: async (actor, input): Promise<unknown> =>
+        await this.settings.set(actor, 'logShipping', input),
+      audit: (actor, action, target): void => {
+        this.database.audit(actor, action, target)
+      },
+      testEndpoints: options.testEndpoints === true,
+      ...(options.onLogConfigure == null
+        ? {}
+        : { onLogConfigure: options.onLogConfigure }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      now: this.database.now,
+      provision: {
+        account: (id): CloudAccount | undefined => this.cloudAccounts.get(id),
+        masterId: (): string => this.masterId,
+      },
+    })
+    this.settings.register('logShipping', this.logShipping.area())
+    // Every writer into the master's outbox follows the send queue's bound.
+    this.logs.bound = this.logShipping.bound
+    this.nodeDevices = new NodeDevices({
+      master: this.database,
+      registry: this.registry,
+      settings: this.settings,
+      fingerprint: identity.fingerprint,
+      own: (): { name: string; meshName?: string } => {
+        const meshName = this.meshCa.row()?.masterName
+        return {
+          name: meshName ?? hostname(),
+          ...(meshName == null ? {} : { meshName }),
+        }
+      },
+      // WebDriverAgent's team for a node that shares an iPhone, its
+      // status, and its signing after each push.
+      wda: (fingerprint): { teamId: string; bundleId: string } | undefined =>
+        this.wda.pushed(fingerprint),
+      wdaStatus: (fingerprint): WdaStatus | undefined =>
+        this.wda.status(fingerprint),
+      pushed: (fingerprint): void => {
+        if (!this.stopped) void this.wda.check(fingerprint)
+      },
+      // "Open node" on the Test devices page: a worker's reported address.
+      workerWeb: (fingerprint): { url: string } | undefined =>
+        this.workerAuth.web(fingerprint),
+      log: (line): void => (options.log ?? console.log)(line),
+    })
+    // The engine settings and the test secrets reach nodes in their pushes.
+    this.settings.register(
+      'testDevices',
+      testDevicesArea({
+        teams: () => this.appleSigning.teams(),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
+    this.settings.register(
+      'testSecrets',
+      testSecretsArea({
+        usedBy: (name) => this.nodeDevices.usedBy(name),
+        changed: () => {
+          if (!this.stopped) this.nodeDevices.pushAll()
+        },
+      }),
+    )
     this.releases = new Releases(
       this.database,
       path.join(dir, 'releases'),
@@ -640,6 +1032,18 @@ export class Master {
       } catch {
         return undefined
       }
+    })
+    this.workerAuth = new WorkerAuth({
+      master: this.database,
+      registry: this.registry,
+      changes: this.changes,
+      log: (line): void => (this.options.log ?? console.log)(line),
+      ...(this.options.syncPageBytes == null
+        ? {}
+        : { syncPageBytes: this.options.syncPageBytes }),
+      ...(this.options.pageHoldMs == null
+        ? {}
+        : { pageHoldMs: this.options.pageHoldMs }),
     })
     this.hosts = new HostLinks({
       master: this.database,
@@ -665,6 +1069,13 @@ export class Master {
       },
       live: (params, stream): void => {
         masterLiveStream(this, params, stream)
+      },
+      ssh: (params, stream): void => {
+        acceptForwardedSsh(
+          { keys: this.keys, machines: this.testMachines, relay: this.relay },
+          params,
+          stream,
+        )
       },
       password: {
         parameters: (username): unknown => this.auth.parameters(username),
@@ -716,6 +1127,52 @@ export class Master {
       scheduler: this.scheduler,
       log: (line): void => (this.options.log ?? console.log)(line),
     })
+    this.wda = new WdaSigning({
+      master: this.database,
+      apple: this.appleSigning,
+      provisioning: this.provisioning,
+      setting: (): { appleTeam?: string; wdaBundlePrefix?: string } =>
+        (this.settings.value('testDevices') ?? {}) as {
+          appleTeam?: string
+          wdaBundlePrefix?: string
+        },
+      iphones: (fingerprint): DiscoveredDevice[] =>
+        this.nodeDevices.sharedIphones(fingerprint),
+      fingerprint: identity.fingerprint,
+      link: (fingerprint): Link | undefined => this.registry.link(fingerprint),
+      local: (): ((request: WdaBuildRequest) => Promise<unknown>) | undefined =>
+        this.nodeDevices.localWdaBuild(),
+      macOS: (fingerprint): boolean | undefined => {
+        if (fingerprint === identity.fingerprint)
+          return process.platform === 'darwin'
+        const row = this.database.db
+          .prepare('SELECT inventory FROM worker_inventory WHERE fingerprint=?')
+          .get(fingerprint) as { inventory: string } | undefined
+        if (row == null) return undefined
+        try {
+          const os = (JSON.parse(row.inventory) as { os?: string }).os
+          return os == null ? undefined : os === 'macos'
+        } catch {
+          return undefined
+        }
+      },
+      node: (fingerprint): { name: string; version?: string } => {
+        if (fingerprint === identity.fingerprint)
+          return { name: this.meshCa.row()?.masterName ?? hostname() }
+        const node = this.registry.get(fingerprint)
+        return {
+          name: node?.name ?? fingerprint,
+          ...(node == null ? {} : { version: node.version }),
+        }
+      },
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.registry.on('disconnected', (fingerprint: string) => {
+      this.wda.linkDown(fingerprint)
+    })
+    this.registry.on('removed', (fingerprint: string) => {
+      if (fingerprint !== identity.fingerprint) this.wda.forget(fingerprint)
+    })
     // Names this master's cloud resources, so a shared provider account's
     // other masters are left alone; a restored master keeps it.
     const masterId = createHash('sha256')
@@ -723,15 +1180,20 @@ export class Master {
       .digest('hex')
       .slice(0, 10)
     this.masterId = masterId
+    this.cloudSpend = new CloudSpend({
+      now: (): number => this.database.now(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
     this.pools = new Pools({
       master: this.database,
       masterId,
+      spend: this.cloudSpend,
       registry: this.registry,
       setting: (): CloudSetting | undefined =>
         this.settings.value('cloud') as CloudSetting | undefined,
       accountKey: (account): string | undefined =>
         this.cloudAccounts.get(account)?.key,
-      accountProvider: (account): 'digitalocean' | 'nomac' | undefined =>
+      accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
       busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
       github: (): { repository: string; version: string } | undefined =>
@@ -743,14 +1205,123 @@ export class Master {
         return response.ok ? (await response.text()).trim() : undefined
       },
       log: (line): void => console.log(line),
+      afterPass: (): void => this.deviceFarm.gate(),
       ...options.cloud,
       // A test's NoMac API and gateway, always with the master's own SSH key.
       nomac: {
         ...options.cloud?.nomac,
         sshKey: (): { privateKey: string; publicKey: string } =>
-          nomacKey(this.database),
+          nomacKey(this.database, (line) =>
+            (this.options.log ?? console.log)(line),
+          ),
       },
     })
+    this.cloudSpend.register(this.pools.spendSource())
+    this.onward = new OnwardConnections()
+    this.testMachines = new TestMachines({
+      database: this.database,
+      providers: this.machineProviders,
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      budget: (): number =>
+        (this.settings.value('cloud') as CloudSetting | undefined)
+          ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,
+      spend: this.cloudSpend,
+      onward: this.onward,
+      masterId,
+      log: (line): void => (this.options.log ?? console.log)(line),
+      // An outbound entry's agent dials the origin its fixture names, else
+      // the master's own, pinned to the master's web certificate.
+      outbound: (offer): { origin: string; pin: string } => ({
+        origin:
+          (this.fixtureProvider as FixtureProvider | undefined)?.masterOrigin?.(
+            offer.entry ?? '',
+          ) ??
+          this.web?.url ??
+          '',
+        pin: this.web?.pin ?? '',
+      }),
+      outboundStream: async (id): Promise<Duplex> =>
+        await Promise.resolve(this.reaches.take(id)),
+      addresses: (): AddressPairs => this.addressPairs,
+      ...options.testMachines?.timings,
+    })
+    this.addressPairs.listen(this.testMachines)
+    this.cloudSpend.register(this.testMachines.spendSource())
+    this.testSnapshots = new TestSnapshots({
+      database: this.database,
+      machines: this.testMachines,
+      providers: this.machineProviders,
+      cloudOf: (account): CloudProvider | undefined =>
+        this.pools.providerOf(account),
+      setting: (): TestMachinesSetting | undefined =>
+        this.settings.value('testMachines') as TestMachinesSetting | undefined,
+      budget: (): number =>
+        (this.settings.value('cloud') as CloudSetting | undefined)
+          ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET,
+      spend: this.cloudSpend,
+      masterId,
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.cloudSpend.register(this.testSnapshots.spendSource())
+    this.relay = new SshRelay({
+      database: this.database,
+      keys: this.keys,
+      machines: this.testMachines,
+      ca: this.sshCa,
+      records:
+        options.testMachines?.relayRecords ??
+        relayRecordsOf(
+          auditRecords(this.database, (line): void =>
+            (this.options.log ?? console.log)(line),
+          ),
+          new SshSessionRecorder({
+            outbox: this.logs.outbox,
+            node: (): string =>
+              this.meshCa.row()?.masterName ?? this.identity.fingerprint,
+          }),
+        ),
+      away: (machine): string | undefined =>
+        this.reaches.away(this.testMachines.row(machine)),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    this.reaches.attach(this.testMachines)
+    this.meshRelay = new MeshRelay({
+      nodes: (): NodeRecord[] => this.registry.list(),
+      masterName: (): string | undefined => this.meshCa.row()?.masterName,
+      forward: async (machine, port): Promise<Duplex> =>
+        await this.relay.forward(machine, port),
+      machines: this.testMachines,
+      ...(options.meshPort == null ? {} : { meshPort: options.meshPort }),
+      ...(options.meshHost == null ? {} : { meshHost: options.meshHost }),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      now: this.database.now,
+    })
+    this.reaper = new Reaper({
+      now: (): number => this.database.now(),
+      tickMs:
+        options.testMachines?.reaperMs ??
+        reaperTick(options.testEndpoints === true),
+      log: (line): void => (this.options.log ?? console.log)(line),
+    })
+    for (const source of this.testMachines.reapSources())
+      this.reaper.register(source)
+    // After P10's sources, so a throwing address source never stops theirs.
+    this.reaper.register(this.addressPairs.reapSource())
+    for (const source of this.testSnapshots.reapSources())
+      this.reaper.register(source)
+    this.deviceFarm = new DeviceFarm({
+      db: this.database.db,
+      now: this.database.now,
+      setting: (): NonNullable<CloudSetting['deviceFarm']> =>
+        this.deviceFarmSetting(),
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      budgetReason: (): string | undefined => this.pools.budgetReason(),
+      log: (line): void => (this.options.log ?? console.log)(line),
+      ...options.deviceFarm,
+    })
+    // Device Farm's sessions count against the one cloud budget.
+    this.cloudSpend.register(this.deviceFarm.spendSource())
     this.appleSetup = new AppleSetup({
       web: (): AppleWeb | undefined =>
         this.apple.ready()
@@ -855,6 +1426,37 @@ export class Master {
       log: (line): void => console.log(line),
       ...options.cloudHosts,
     })
+    this.testStorage = new TestStorage({
+      master: this.database,
+      masterId,
+      setting: (): SettingValue | undefined =>
+        this.settings.value('testStorage'),
+      accounts: (): CloudAccount[] => this.cloudAccounts.all(),
+      provider: (account): CloudProvider | undefined =>
+        this.cloudHosts.provider(account),
+      spaces: this.spacesOptions,
+      // The one budget, read live as a test-machine create reads it.
+      // A spent budget is test storage's 409, one that cannot be read its 503.
+      budgetRefusal: async (): Promise<string | undefined> => {
+        const budget =
+          (this.settings.value('cloud') as CloudSetting | undefined)
+            ?.monthlyBudget ?? DEFAULT_MONTHLY_BUDGET
+        try {
+          await this.cloudSpend.checkBudget(budget, 'testStorage', 0)
+          return undefined
+        } catch (error) {
+          if (!(error instanceof BudgetRefusal)) throw error
+          if (error.status === 409) return error.message
+          throw new TestStorageUnavailable(error.message)
+        }
+      },
+      ...(options.testStorage?.tickMs == null
+        ? {}
+        : { tickMs: options.testStorage.tickMs }),
+      log: options.log ?? ((line): void => console.log(line)),
+    })
+    // Test storage's stored bytes count against the one cloud budget.
+    this.cloudSpend.register(this.testStorage.spendSource())
     this.updates = new Updates(
       this.registry,
       this.releases,
@@ -897,8 +1499,16 @@ export class Master {
     this.retention.start()
     this.updates.start()
     this.hosts.start()
+    this.workerAuth.start()
     this.pools.start()
+    this.testMachines.start()
+    // The start pass reconciles the pool before the reaper's first tick.
+    this.addressPairs.start()
+    // In the background: an action may run for up to an hour.
+    void this.testSnapshots.recover()
+    this.reaper.start()
     this.cloudHosts.start()
+    this.testStorage.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.
     this.expiry = setInterval(
       () => {
@@ -915,7 +1525,9 @@ export class Master {
       60 * 60 * 1000,
     )
     this.compaction.unref()
-    // Hourly backups once configured; a weekly reminder until they work.
+    // A backup a stopped master still owed, then hourly backups once
+    // configured; a weekly reminder until they work.
+    this.backups.start()
     this.backupTimer = setInterval(
       () => {
         if (!this.stopped) void this.backupTick()
@@ -925,6 +1537,25 @@ export class Master {
     this.backupTimer.unref()
     this.provisioning.start()
     this.apple.start()
+    // The mesh CA, then the master's own mesh certificate and its renewal,
+    // and each member's at its link up.
+    this.mesh.listen()
+    this.mesh.start()
+    this.nodeDevices.listen()
+    this.wda.start()
+    void this.meshCa.ensure()
+    // Records drain into the store, and what is 30 days old goes, now and hourly.
+    this.logs.start()
+    // The log store in use; an unreachable OpenSearch does not stop the master.
+    void this.logShipping.start()
+    // A provisioned cluster's firewall follows the master's public address.
+    this.logShippingTimer = setInterval(
+      () => {
+        if (!this.stopped) void this.logShipping.tick()
+      },
+      60 * 60 * 1000,
+    )
+    this.logShippingTimer.unref()
     for (const warning of this.appleSigning.startupWarnings())
       (this.options.log ?? console.log)(warning)
     void this.apple.check().catch(() => undefined)
@@ -1235,11 +1866,33 @@ export class Master {
     this.retention.stop()
     this.updates.stop()
     this.hosts.stop()
+    this.workerAuth.stop()
     clearInterval(this.expiry)
+    await this.reaper.stop()
+    // Before the relay and the machines end the onward connections, and
+    // before the database closes: no snapshot task writes after it.
+    await this.testSnapshots.stop()
+    this.relay.stop()
+    this.meshRelay.stop()
+    await this.testMachines.stop()
+    // The last teardowns' pair releases are written before the backup.
+    await this.addressPairs.stop()
+    // The links end after the database may have closed: nothing records it.
+    this.reaches.removeAllListeners()
+    this.reaches.close()
     await this.pools.stop()
+    await this.deviceFarm.stop()
     await this.cloudHosts.stop()
+    await this.testStorage.stop()
     clearInterval(this.compaction)
     clearInterval(this.backupTimer)
+    this.mesh.stop()
+    this.meshCa.stop()
+    await this.logs.stop()
+    clearInterval(this.logShippingTimer)
+    await this.logShipping.stop()
+    this.nodeDevices.stop()
+    this.wda.stop()
     // A change waiting on its backup is applied before the database closes.
     await this.backups.stop()
     this.provisioning.stop()
@@ -1294,17 +1947,55 @@ export class Master {
     const apple = this.apple.status()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
+    const ca = this.sshCa.notice()
+    const mesh = this.configured() ? this.meshCa.notice() : undefined
     return [
       ...(backup == null ? [] : [backup]),
+      ...(mesh == null ? [] : [mesh]),
       ...this.appleSigning.notices(),
       ...(apple.notice == null ? [] : [apple.notice]),
       ...(cloud == null ? [] : [cloud]),
+      ...this.testStorage.notices(),
+      ...(ca == null ? [] : [ca]),
+      ...this.deviceFarm.notices(),
+      ...this.logShipping.notices(),
     ]
+  }
+
+  /** `cloud.deviceFarm` as stored, or off. */
+  deviceFarmSetting(): NonNullable<CloudSetting['deviceFarm']> {
+    return (
+      (this.settings.value('cloud') as CloudSetting | undefined)?.deviceFarm ??
+      DEFAULT_DEVICE_FARM
+    )
+  }
+
+  /** What of Device Farm uses a cloud account: the active account, and an account with limits. */
+  private deviceFarmUsers(id: string): string[] {
+    const setting = this.deviceFarmSetting()
+    if (setting.account === id) return ['Device Farm']
+    return setting.limits[id] == null ? [] : ['Device Farm limits']
+  }
+
+  /** `PUT /api/v2/settings/cloud/deviceFarm` and `cloud.deviceFarm.set`: one change of the `deviceFarm` field, the rest of the area kept. */
+  async changeDeviceFarm(
+    actor: Actor,
+    change: unknown,
+  ): Promise<DeviceFarmView> {
+    allow(actor, 'settings.change')
+    await this.settings.set(actor, 'cloud', {
+      ...(this.settings.value('cloud') ?? {}),
+      deviceFarm: changeDeviceFarm(this.deviceFarmSetting(), change),
+    })
+    // The answer shows the engine after the push, not before it.
+    await this.deviceFarm.settle()
+    return await this.deviceFarm.view(actor)
   }
 
   /** The hourly backup, and the weekly reminder while there is none. */
   async backupTick(): Promise<void> {
     this.auth.prune()
+    this.mesh.prune()
     if (!this.configured()) return
     if (this.backups.status().configured)
       await this.backups.backup().catch(() => undefined)
@@ -1376,8 +2067,8 @@ export class Master {
     if (node == null) return undefined
     const provider = node.host.startsWith('nomac:')
       ? 'nomac'
-      : (this.pools.providerOf(fingerprint) ??
-        this.cloudHosts.providerOf(fingerprint))
+      : (this.pools.providerKindOf(fingerprint) ??
+        this.cloudHosts.providerKindOf(fingerprint))
     return providerLabel(node.name, provider)
   }
 
@@ -1387,7 +2078,7 @@ export class Master {
     if (node == null) return undefined
     if (node.host === IN_PROCESS) return 'master'
     if (this.pools.owns(fingerprint)) return 'pool'
-    if (this.cloudHosts.providerOf(fingerprint) != null) return 'cloud'
+    if (this.cloudHosts.providerKindOf(fingerprint) != null) return 'cloud'
     return undefined
   }
 
@@ -1510,6 +2201,29 @@ export class Master {
     return this.options.spaces ?? {}
   }
 
+  /**
+   * The fingerprint of the member a word names: its current mesh name, its
+   * full fingerprint, or `master`; never a node's `name`, which is a label
+   * two nodes may share.
+   */
+  meshMemberOf(word: string): string {
+    if (word === 'master' || word === this.meshCa.row()?.masterName)
+      return this.identity.fingerprint
+    const node = this.registry
+      .list()
+      .find(
+        (entry) =>
+          entry.host !== IN_PROCESS &&
+          (entry.meshName === word || entry.fingerprint === word),
+      )
+    if (node != null) return node.fingerprint
+    if (word === this.identity.fingerprint) return word
+    throw new MeshRefusal(
+      `No member has the mesh name or fingerprint ${word}`,
+      404,
+    )
+  }
+
   /** Operator commands; the control socket proves ownership of the data directory. */
   controlHandlers(): Record<string, ControlHandler> {
     const actor = localOperator
@@ -1537,13 +2251,30 @@ export class Master {
         this.projects.remove(actor, String(args.slug ?? ''))
         return null
       },
-      'nodes.add': async (args) =>
-        await this.registry.add(
-          String(args.address ?? ''),
-          String(args.key ?? ''),
-        ),
+      'nodes.add': async (args): Promise<NodeRecord> => {
+        const address = String(args.address ?? '')
+        // As over the API: a node behind a test machine pairs only through
+        // a live machine the caller may reach.
+        let machine: string | undefined
+        try {
+          machine = relayed(parseAddress(address))
+        } catch {
+          // The pairing itself reports an address that does not parse.
+        }
+        if (machine != null && !this.relay.reaches(actor, machine))
+          throw new Error(`No test machine ${machine}`)
+        return await this.registry.add(address, String(args.key ?? ''))
+      },
       'nodes.list': () => this.registry.list(),
       'cluster.check': async () => await clusterCheck(this),
+      'mesh.status': (): MeshStatus => this.mesh.status(),
+      'nodes.meshName': async (args): Promise<MeshRenamePreview> =>
+        await this.mesh.rename(
+          actor,
+          this.meshMemberOf(String(args.node ?? '')),
+          args.meshName,
+          args.confirm === true,
+        ),
       'nodes.set': async (args): Promise<unknown> => {
         const node = this.registry
           .list()
@@ -1590,6 +2321,9 @@ export class Master {
         await this.cloudAccounts.remove(actor, String(args.id ?? ''))
         return null
       },
+      'cloud.deviceFarm.get': async () => await this.deviceFarm.view(actor),
+      'cloud.deviceFarm.set': async (args) =>
+        await this.changeDeviceFarm(actor, args.value),
       'cloud.hosts.list': () => this.cloudHosts.list().map(hostView),
       'cloud.hosts.add': async (args) =>
         hostView(await this.cloudHosts.create(args.value)),

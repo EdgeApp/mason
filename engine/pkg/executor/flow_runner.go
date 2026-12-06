@@ -1,0 +1,2001 @@
+package executor
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/aicheck"
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/report"
+)
+
+// FlowRunner executes a single flow.
+type FlowRunner struct {
+	ctx         context.Context
+	flow        flow.Flow
+	detail      *report.FlowDetail
+	driver      core.Driver
+	config      RunnerConfig
+	indexWriter *report.IndexWriter
+	flowWriter  *report.FlowWriter
+	script      *ScriptEngine
+	depth       int // Nesting depth for runFlow reporting
+	flowIdx     int // Current flow index (0-based)
+	totalFlows  int // Total number of flows
+	// Step counters
+	stepsPassed  int
+	stepsFailed  int
+	stepsSkipped int
+	// Sub-command tracking for compound steps (runFlow, repeat, retry)
+	subCommands []report.Command
+	// Effective wait-for-idle timeout (0 = disabled, used to skip settle)
+	waitForIdleTimeout int
+	// Active runFlow timeout label (e.g. "3s") for enriching sub-step errors
+	runFlowTimeout string
+	// maestro-d: startRecording/stopRecording through screen capture (recording.go)
+	rec stepRecording
+	// maestro-d: the device's traffic shaper, nil when the host has none (trafficshape.go)
+	shaper TrafficShaper
+	// maestro-d: the AI checks' models and keys, nil for none (aicheck.go)
+	ai *aicheck.Checker
+	// maestro-d: what this runner set that its session's end must undo (cleanup.go)
+	undo sessionUndo
+	// maestro-d: the running startSampler samplers (devicesteps.go)
+	samplers *samplerSet
+	// maestro-d: the call's step recorder, nil when none (steprecord.go);
+	// recordedByCaller tells executeNestedStep that executeLocked records
+	// the step it is about to run.
+	stepRec          *callRecorder
+	recordedByCaller bool
+}
+
+// Run executes the flow and returns the result.
+func (fr *FlowRunner) Run() FlowResult {
+	script := NewScriptEngine()
+	defer script.Close()
+	script.ImportSystemEnv()
+	return fr.runWithScript(script)
+}
+
+// runWithScript accepts the caller's environment and file access policy.
+func (fr *FlowRunner) runWithScript(script *ScriptEngine) FlowResult {
+	flowStart := time.Now()
+
+	logger.Info("=== Starting flow: %s ===", fr.detail.Name)
+	logger.Info("Flow file: %s", fr.flow.SourcePath)
+	logger.Info("Total steps: %d", len(fr.flow.Steps))
+
+	// Create flow writer for this flow's updates
+	fr.flowWriter = report.NewFlowWriter(fr.detail, fr.config.OutputDir, fr.indexWriter)
+
+	fr.script = script
+
+	// Set parent context on driver so element-finding respects cancellation
+	fr.driver.SetContext(fr.ctx)
+
+	// Apply CLI environment variables (from -e flags)
+	// These take precedence over system env, but flow-level env takes precedence over these
+	fr.script.SetVariables(fr.config.Env)
+
+	// Set flow directory for relative path resolution
+	if fr.flow.SourcePath != "" {
+		fr.script.SetFlowDir(filepath.Dir(fr.flow.SourcePath))
+	}
+
+	// Set platform in JS engine
+	if info := fr.driver.GetPlatformInfo(); info != nil {
+		fr.script.SetPlatform(info.Platform)
+	}
+
+	fr.script.applyFlowVariables(&fr.flow.Config)
+
+	// Apply commandTimeout if specified - overrides driver's default find timeout
+	if fr.flow.Config.CommandTimeout > 0 {
+		fr.driver.SetFindTimeout(fr.flow.Config.CommandTimeout)
+	}
+
+	// Apply the global condition-check timeout for when:/while: checks. 0 keeps
+	// the engine's fast default; --condition-timeout / config overrides it (#110).
+	fr.script.SetConditionTimeout(fr.config.ConditionTimeout)
+
+	// Apply waitForIdleTimeout with priority:
+	// Flow config > CLI flag > Workspace config > Cap file > Default (5000ms)
+	// fr.config.WaitForIdleTimeout already has CLI > Workspace > Cap > Default applied
+	// Here we apply flow-level override if specified
+	waitForIdleTimeout := fr.config.WaitForIdleTimeout
+	if fr.flow.Config.WaitForIdleTimeout != nil {
+		waitForIdleTimeout = *fr.flow.Config.WaitForIdleTimeout // flow override (highest priority)
+	}
+	fr.waitForIdleTimeout = waitForIdleTimeout
+	if err := fr.driver.SetWaitForIdleTimeout(waitForIdleTimeout); err != nil {
+		// Log warning but continue - some drivers don't support this
+		_ = err // ignore error, just continue
+	}
+
+	// Apply typingFrequency with priority: Flow config > CLI flag > Default (0 = WDA default 60)
+	if configurer, ok := core.Unwrap(fr.driver).(core.TypingFrequencyConfigurer); ok {
+		typingFrequency := fr.config.TypingFrequency
+		if fr.flow.Config.TypingFrequency != nil {
+			typingFrequency = *fr.flow.Config.TypingFrequency
+		}
+		_ = configurer.SetTypingFrequency(typingFrequency)
+	}
+
+	// Ensure a WDA session exists before execution starts.
+	// If launchApp runs later, it reuses this session and updates settings.
+	// Use Unwrap to reach through wrapper layers (e.g. FlutterDriver).
+	innerDriver := core.Unwrap(fr.driver)
+	// Let the driver inspect the flow before session creation. The WDA
+	// driver uses this to register XCTest's alert monitor only when the
+	// flow contains a launchApp step (matches maestro's behavior of
+	// auto-handling permission alerts only when permissions are configured).
+	if preparer, ok := innerDriver.(core.FlowAware); ok {
+		preparer.PrepareForFlow(fr.collectStepsForPrepare())
+	}
+	if ensurer, ok := innerDriver.(core.SessionEnsurer); ok {
+		// Expand ${VAR} placeholders in top-level appId so CLI -e variables
+		// substitute correctly (the YAML's appId field doesn't go through
+		// ExpandStep — that runs on step selectors, not flow config).
+		appID := fr.script.ExpandVariables(fr.flow.Config.EffectiveAppID())
+		if appID != "" {
+			if err := ensurer.EnsureSession(appID); err != nil {
+				logger.Warn("failed to ensure session: %v", err)
+			}
+		}
+	}
+
+	// Notify flow start
+	flowName := fr.detail.Name
+	flowFile := filepath.Base(fr.flow.SourcePath)
+	if fr.config.OnFlowStart != nil {
+		fr.config.OnFlowStart(fr.flowIdx, fr.totalFlows, flowName, flowFile)
+	}
+
+	// Mark flow as started
+	fr.flowWriter.Start()
+	defer func() { _ = fr.finishRecording() }() // maestro-d: a recording left running ends with the flow
+
+	// Declared before the recording defer below so that defer can read the
+	// outcome — a recording kept only on failure cannot know, at the time it
+	// starts, whether it will be wanted.
+	flowStatus := report.StatusPassed
+
+	// --record: capture the whole flow, onFlowComplete hooks included — this
+	// defer is registered before theirs, so it runs after them. Best-effort
+	// throughout: a driver that can't record must not fail the flow.
+	if fr.config.Record {
+		if recorder, ok := innerDriver.(core.ScreenRecorder); ok {
+			if err := recorder.StartScreenRecording(); err != nil {
+				logger.Warn("--record: %v — continuing without recording", err)
+			} else {
+				defer func() {
+					target := fr.flowWriter.RecordingTarget()
+					if !recordingSaved("--record", recorder.StopScreenRecording(target)) { // maestro-d: a recording that ended early is still saved
+						return
+					}
+					// A recording can only be made while the flow runs, so
+					// on-failure retention is a decision taken afterwards:
+					// record everything, keep what turned out to matter.
+					if fr.config.RecordMode == "on-failure" && flowStatus == report.StatusPassed {
+						if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+							logger.Warn("--video on-failure: could not discard the recording: %v", err)
+						}
+						return
+					}
+					fr.flowWriter.SetVideo()
+				}()
+			}
+		} else {
+			logger.Warn("--record: the %s driver does not support screen recording", fr.config.DriverName)
+		}
+	}
+
+	// Reset any console / page-error noise captured before the first step
+	// ran. The CDP browser driver subscribes to Runtime events during
+	// construction and the initial navigation to cfg.URL fires events
+	// before the user's flow begins — we don't want those polluting the
+	// flow's report or double-counting alongside the launchApp navigation.
+	// No-op for drivers that don't implement consoleLogReporter.
+	resetConsoleLogs(fr.driver)
+
+	// Execute all steps
+	var flowError string
+
+	// Execute onFlowComplete in defer (runs even on failure)
+	defer func() {
+		if len(fr.flow.Config.OnFlowComplete) > 0 {
+			for _, step := range fr.flow.Config.OnFlowComplete {
+				fr.executeNestedStep(step) // Ignore failures in cleanup
+			}
+		}
+	}()
+
+	// Execute onFlowStart hooks
+	if len(fr.flow.Config.OnFlowStart) > 0 {
+		for _, step := range fr.flow.Config.OnFlowStart {
+			result := fr.executeNestedStep(step)
+			if !result.Success && !step.IsOptional() {
+				// onFlowStart failed - fail the flow
+				errMsg := fmt.Sprintf("onFlowStart failed: %v", result.Error)
+				fr.flowWriter.End(report.StatusFailed, errMsg)
+				if fr.config.OnFlowEnd != nil {
+					fr.config.OnFlowEnd(flowName, false, time.Since(flowStart).Milliseconds(), errMsg)
+				}
+				return FlowResult{
+					ID:           fr.detail.ID,
+					Name:         fr.detail.Name,
+					SourceFile:   fr.flow.SourcePath,
+					Status:       report.StatusFailed,
+					Duration:     time.Since(flowStart).Milliseconds(),
+					Error:        errMsg,
+					StepsTotal:   fr.stepsPassed + fr.stepsFailed + fr.stepsSkipped,
+					StepsPassed:  fr.stepsPassed,
+					StepsFailed:  fr.stepsFailed,
+					StepsSkipped: fr.stepsSkipped,
+				}
+			}
+		}
+	}
+
+	// Pause between top-level steps (--step-delay / flow stepDelay, flow wins).
+	stepDelay := fr.config.StepDelay
+	if fr.flow.Config.StepDelay != nil {
+		stepDelay = *fr.flow.Config.StepDelay
+	}
+
+	for i, step := range fr.flow.Steps {
+		if i > 0 && stepDelay > 0 {
+			select {
+			case <-time.After(time.Duration(stepDelay) * time.Millisecond):
+			case <-fr.ctx.Done():
+			}
+		}
+		// Check context cancellation
+		if fr.ctx.Err() != nil {
+			fr.flowWriter.SkipRemainingCommands(i)
+			flowStatus = report.StatusSkipped
+			flowError = "execution cancelled"
+			break
+		}
+
+		// Execute step
+		stepStatus, stepError, stepDuration := fr.executeStep(i, step)
+
+		// Notify step complete
+		if fr.config.OnStepComplete != nil {
+			fr.config.OnStepComplete(i, step.Describe(), stepStatus == report.StatusPassed, stepDuration, stepError)
+		}
+
+		// Track step counts (compound steps like runFlow/repeat/retry don't count themselves,
+		// their sub-steps are counted individually in executeNestedStep)
+		isCompoundStep := false
+		switch step.(type) {
+		case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+			isCompoundStep = true
+		}
+		if !isCompoundStep {
+			switch stepStatus {
+			case report.StatusPassed:
+				fr.stepsPassed++
+			case report.StatusFailed:
+				fr.stepsFailed++
+			case report.StatusSkipped:
+				fr.stepsSkipped++
+			}
+		}
+
+		// Handle step result
+		if stepStatus == report.StatusFailed {
+			if step.IsOptional() {
+				// Optional step failure doesn't fail flow
+				continue
+			}
+			// Required step failed - skip remaining and fail flow
+			fr.flowWriter.SkipRemainingCommands(i + 1)
+			// Count remaining non-compound steps as skipped
+			for j := i + 1; j < len(fr.flow.Steps); j++ {
+				switch fr.flow.Steps[j].(type) {
+				case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+					// Compound steps don't count themselves
+				default:
+					fr.stepsSkipped++
+				}
+			}
+			flowStatus = report.StatusFailed
+			flowError = stepError
+			break
+		}
+	}
+
+	// Pull console / page error entries from the driver (web only).
+	// Any driver that exposes ConsoleLogReport() — the CDP browser driver
+	// does today, others return nothing — surfaces its captured entries
+	// into the flow report so users see JS errors without writing an
+	// explicit `assertNoJSErrors` / `getConsoleLogs` step.
+	consoleLogs := collectConsoleLogs(fr.driver)
+	if len(consoleLogs) > 0 {
+		fr.flowWriter.SetConsoleLogs(consoleLogs)
+	}
+
+	// Opt-in stricter mode: fail the flow if the captured console contains
+	// any error / exception entries. Equivalent to running `assertNoJSErrors`
+	// at flow end, without requiring the user to add the step explicitly.
+	// Only takes effect when the flow's `failOnConsoleError: true` config is
+	// set AND the flow didn't already fail for another reason (we don't want
+	// to flip status from failed back to a different failure shape).
+	if fr.flow.Config.FailOnConsoleError && flowStatus != report.StatusFailed {
+		if msg := jsErrorSummary(consoleLogs); msg != "" {
+			flowStatus = report.StatusFailed
+			flowError = msg
+		}
+	}
+
+	// Mark flow as complete. Pass the flow-level error so the report picks
+	// up failures that didn't originate from a command (e.g.
+	// failOnConsoleError or runFlow timeout) — End() falls back to this
+	// when no command-level error is present.
+	fr.flowWriter.End(flowStatus, flowError)
+
+	// Calculate duration
+	flowDuration := time.Since(flowStart).Milliseconds()
+
+	// Notify flow end
+	if fr.config.OnFlowEnd != nil {
+		fr.config.OnFlowEnd(flowName, flowStatus == report.StatusPassed, flowDuration, flowError)
+	}
+
+	logger.Info("=== Flow completed: %s (status: %s, duration: %dms, passed: %d, failed: %d, skipped: %d) ===",
+		flowName, flowStatus, flowDuration, fr.stepsPassed, fr.stepsFailed, fr.stepsSkipped)
+
+	return FlowResult{
+		ID:           fr.detail.ID,
+		Name:         fr.detail.Name,
+		SourceFile:   fr.flow.SourcePath,
+		Status:       flowStatus,
+		Duration:     flowDuration,
+		Error:        flowError,
+		StepsTotal:   fr.stepsPassed + fr.stepsFailed + fr.stepsSkipped,
+		StepsPassed:  fr.stepsPassed,
+		StepsFailed:  fr.stepsFailed,
+		StepsSkipped: fr.stepsSkipped,
+	}
+}
+
+// executeStep executes a single step and updates the report.
+// Returns status, error message, and duration in milliseconds.
+func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, string, int64) {
+	stepStart := time.Now()
+	recArgs := fr.stepRec.asWritten(step) // maestro-d: the step as written (steprecord.go)
+
+	logger.Debug("Executing step %d: %s", idx, step.Describe())
+
+	// Mark step as started
+	fr.flowWriter.CommandStart(idx)
+
+	// Step-level platform gate: a step with `platform: ios|android|web` runs
+	// only on that platform and is skipped elsewhere (Maestro #1353).
+	if gate := step.PlatformGate(); gate != "" {
+		if info := fr.driver.GetPlatformInfo(); info != nil && !strings.EqualFold(info.Platform, gate) {
+			logger.Debug("Skipping step %d: platform gate %q != driver platform %q", idx, gate, info.Platform)
+			fr.flowWriter.CommandEnd(idx, report.StatusSkipped, nil, nil, report.CommandArtifacts{})
+			return report.StatusSkipped, "", time.Since(stepStart).Milliseconds()
+		}
+	}
+
+	// Determine what artifacts to capture
+	captureAlways := fr.config.Artifacts == ArtifactAlways
+	captureOnFailure := fr.config.Artifacts == ArtifactOnFailure
+
+	// Capture before screenshot if configured
+	var artifacts report.CommandArtifacts
+	if captureAlways {
+		artifacts = fr.captureArtifacts(idx, "before")
+	}
+
+	// Expand variables in step before execution
+	fr.script.ExpandStep(step)
+
+	// Execute step - route to appropriate handler
+	var result *core.CommandResult
+
+	switch s := step.(type) {
+	// JS/Scripting steps - handled by ScriptEngine
+	case *flow.DefineVariablesStep:
+		result = fr.script.ExecuteDefineVariables(s)
+	case *flow.RunScriptStep:
+		result = fr.script.ExecuteRunScript(s)
+	case *flow.RunShellStep:
+		result = fr.executeRunShell(s)
+	case *flow.EvalScriptStep:
+		result = fr.script.ExecuteEvalScript(s)
+	case *flow.AssertTrueStep:
+		result = fr.script.ExecuteAssertTrue(s)
+	case *flow.AssertConditionStep:
+		result = fr.script.ExecuteAssertCondition(fr.ctx, s, fr.driver)
+
+	// Flow control steps - handled by FlowRunner
+	// Clear sub-commands before compound step execution
+	case *flow.RepeatStep:
+		fr.subCommands = nil
+		result = fr.executeRepeat(s)
+	case *flow.RetryStep:
+		fr.subCommands = nil
+		result = fr.executeRetry(s)
+	case *flow.RunFlowStep:
+		fr.subCommands = nil
+		result = fr.executeRunFlow(s)
+
+	// App lifecycle steps - inject flow's appId/url if not specified.
+	// ExpandStep above runs BEFORE the config copy, so any ${VAR} in the
+	// flow's top-level `appId:` would otherwise leak through unexpanded.
+	// Re-expand after the copy so CLI -e variables substitute correctly.
+	case *flow.LaunchAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+	case *flow.StopAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+	case *flow.KillAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+	case *flow.ClearStateStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+	case *flow.SetPermissionsStep:
+		// Same defaulting as the steps above. Without it a `setPermissions`
+		// that omits appId — the form the docs show, since the flow already
+		// declares one — reached the driver with an empty app and failed.
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+
+	// EvalBrowserScript - execute JS in browser, store output variable
+	case *flow.EvalBrowserScriptStep:
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// RunBrowserScript - execute JS file in browser, store output variable
+	case *flow.RunBrowserScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// EvalWebViewScript - execute JS in mobile WebView, store output variable
+	case *flow.EvalWebViewScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// RunWebViewScript - execute JS file in mobile WebView, store output variable
+	case *flow.RunWebViewScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// GetConsoleLogs - execute and store output variable
+	case *flow.GetConsoleLogsStep:
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// GetCookies - execute and store output variable
+	case *flow.GetCookiesStep:
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// WaitForRequest - execute and store output variable (request body)
+	case *flow.WaitForRequestStep:
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+
+	// CopyTextFrom - delegate to driver and sync copied text to script engine
+	case *flow.CopyTextFromStep:
+		fr.script.ExpandStep(step) // Expand variables in selector
+		result = fr.driver.Execute(step)
+		if result.Success && result.Data != nil {
+			if text, ok := result.Data.(string); ok {
+				fr.script.SetCopiedText(text)
+			}
+		}
+
+	// TakeScreenshot - delegate to driver, then save the returned PNG data
+	case *flow.TakeScreenshotStep:
+		var reportPath string
+		result, reportPath = fr.executeTakeScreenshot(s, idx)
+		if reportPath != "" {
+			artifacts.ScreenshotAfter = reportPath
+		}
+
+	case *flow.AssertScreenshotStep:
+		result = fr.executeAssertScreenshot(s)
+
+	case *flow.AssertWithAIStep, *flow.AssertNoDefectsWithAIStep: // maestro-d: the waterfall, for every driver (aicheck.go)
+		result = fr.executeAICheck(step)
+
+	case *flow.StartRecordingStep, *flow.StopRecordingStep: // maestro-d: through screen capture when the driver has it
+		result = fr.executeRecordingStep(step)
+	case *flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep: // maestro-d: refused on iOS (unsupported.go)
+		result = fr.executeAirplaneStep(step)
+	case *flow.SetTrafficShapeStep, *flow.ResetTrafficShapeStep: // maestro-d: the host's shaping call (trafficshape.go)
+		result = fr.executeTrafficShapeStep(step)
+	case *flow.SetStatusBarStep: // maestro-d: refused where nothing can override it (devicesteps.go)
+		result = fr.executeStatusBarStep(s)
+	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
+		result = fr.executeDensityStep(step)
+	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
+		result = fr.executeSamplerStep(step)
+	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
+		result = fr.executePointerStep(step)
+	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
+		result = fr.executePointerHoldStep(step)
+	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
+		result = fr.executeJavascriptDialogStep(step)
+
+	// PasteText - use in-memory copiedText first, clipboard as fallback
+	case *flow.PasteTextStep:
+		text := fr.script.GetCopiedText()
+		if text != "" {
+			// Use stored copiedText (like Maestro does)
+			inputStep := &flow.InputTextStep{Text: text}
+			result = fr.driver.Execute(inputStep)
+			if result.Success {
+				result.Message = fmt.Sprintf("Pasted text: %s", text)
+			}
+		} else {
+			// Fallback to clipboard
+			result = fr.driver.Execute(step)
+		}
+
+	// Tap steps - apply repeat/delay/retry/settle options
+	case *flow.TapOnStep, *flow.DoubleTapOnStep, *flow.LongPressOnStep:
+		opts, _ := extractTapOptions(step)
+		result = fr.executeTapWithOptions(step, opts)
+
+	// All other steps - delegate to driver
+	default:
+		result = fr.driver.Execute(step)
+	}
+	redactResult(step, result)
+
+	stepDuration := time.Since(stepStart).Milliseconds()
+
+	// Determine status and error
+	var status report.Status
+	var errorInfo *report.Error
+	var errorMsg string
+
+	if result.Success {
+		status = report.StatusPassed
+		logger.Debug("Step %d completed successfully (%dms): %s", idx, stepDuration, step.Describe())
+	} else {
+		status = report.StatusFailed
+		errorInfo = commandResultToError(result)
+		if errorInfo != nil {
+			errorMsg = errorInfo.Message
+		}
+		// Enrich error with WebView/CDP context
+		if errorInfo != nil {
+			cdpAvailable := false
+			if provider, ok := fr.driver.(core.CDPStateProvider); ok {
+				if cdp := provider.CDPState(); cdp != nil && cdp.Available {
+					enrichErrorWithCDP(errorInfo, cdp)
+					cdpAvailable = true
+				}
+			}
+			// If CDP is not available, do an on-demand WebView check.
+			// This is ~30ms (accessibility tree scan) — acceptable on failure.
+			if !cdpAvailable {
+				if detector, ok := fr.driver.(core.WebViewDetector); ok {
+					if wv, err := detector.DetectWebView(); err == nil && wv != nil {
+						enrichErrorWithWebView(errorInfo, wv)
+					}
+				}
+			}
+		}
+		logger.Error("Step %d failed (%dms): %s - Error: %s", idx, stepDuration, step.Describe(), errorMsg)
+	}
+
+	// Capture after screenshot (on failure or always)
+	shouldCaptureAfter := captureAlways || (captureOnFailure && !result.Success)
+	if shouldCaptureAfter {
+		afterArtifacts := fr.captureArtifacts(idx, "after")
+		artifacts.ScreenshotAfter = afterArtifacts.ScreenshotAfter
+		artifacts.ViewHierarchy = afterArtifacts.ViewHierarchy
+	}
+
+	// Convert element info
+	var element *report.Element
+	if result.Element != nil {
+		element = commandResultToElement(result)
+	}
+
+	// Update report - use CommandEndWithSubs for compound steps
+	switch step.(type) {
+	case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+		fr.flowWriter.CommandEndWithSubs(idx, status, element, errorInfo, artifacts, fr.subCommands)
+		fr.subCommands = nil // Clear after use
+	default:
+		fr.flowWriter.CommandEnd(idx, status, element, errorInfo, artifacts)
+	}
+
+	fr.stepRec.record(fr.depth, fr.script, step, recArgs, result, stepStart) // maestro-d
+	return status, errorMsg, stepDuration
+}
+
+func (fr *FlowRunner) executeTakeScreenshot(
+	step *flow.TakeScreenshotStep,
+	commandIndex int,
+) (*core.CommandResult, string) {
+	result := fr.driver.Execute(step)
+	if !result.Success {
+		return result, ""
+	}
+
+	data, ok := result.Data.([]byte)
+	if !ok || len(data) == 0 {
+		return result, ""
+	}
+
+	requestedPath := ""
+	if step.Path != "" {
+		requestedPath = fr.script.ResolvePath(step.Path)
+		if filepath.Ext(requestedPath) == "" {
+			requestedPath += ".png"
+		}
+		if err := os.MkdirAll(filepath.Dir(requestedPath), 0o755); err != nil {
+			err = fmt.Errorf("create screenshot directory for %q: %w", requestedPath, err)
+			return &core.CommandResult{Success: false, Error: err, Message: err.Error()}, ""
+		}
+		if err := os.WriteFile(requestedPath, data, 0o644); err != nil {
+			err = fmt.Errorf("write screenshot %q: %w", requestedPath, err)
+			return &core.CommandResult{Success: false, Error: err, Message: err.Error()}, ""
+		}
+	}
+
+	reportName := ""
+	if step.Path != "" {
+		reportName = filepath.Base(step.Path)
+	}
+	reportPath, reportErr := fr.flowWriter.SaveNamedScreenshot(commandIndex, reportName, data)
+	if reportErr != nil {
+		logger.Warn("Failed to save screenshot report artifact: %v", reportErr)
+	}
+
+	if requestedPath != "" {
+		result.Message = fmt.Sprintf("Screenshot saved: %s", requestedPath)
+	} else if reportErr == nil {
+		result.Message = fmt.Sprintf("Screenshot saved: %s", filepath.Base(reportPath))
+	}
+	return result, reportPath
+}
+
+// screenshotSettleThreshold matches waitForAnimationToEnd: two frames within
+// 0.5% of each other count as the same frame.
+const screenshotSettleThreshold = 0.005
+
+// screenshotSettleTimeout bounds the wait. A screen that never settles — a
+// spinner, a video, a blinking caret — must not hang the step, so this falls
+// through to comparing whatever was captured last rather than failing.
+// A variable so tests can exercise the give-up path without a real wait.
+var screenshotSettleTimeout = 2 * time.Second
+
+// captureSettledScreenshot re-captures until two consecutive frames agree,
+// which is what makes a screenshot comparison reproducible: capturing mid
+// animation produces a baseline nothing will ever match again, and the
+// resulting failure looks like a real visual regression.
+//
+// The drivers already do this for waitForAnimationToEnd; assertScreenshot was
+// simply never wired to it. Doing it here covers every driver at once.
+func (fr *FlowRunner) captureSettledScreenshot(step *flow.AssertScreenshotStep) *core.CommandResult {
+	deadline := time.Now().Add(screenshotSettleTimeout)
+
+	result := fr.driver.Execute(step)
+	if !result.Success {
+		return result
+	}
+	prev, ok := result.Data.([]byte)
+	if !ok || len(prev) == 0 {
+		return result // let the caller report the empty-capture error
+	}
+
+	for time.Now().Before(deadline) {
+		next := fr.driver.Execute(step)
+		if !next.Success {
+			return result // a failed re-capture is not worse than the frame we hold
+		}
+		curr, ok := next.Data.([]byte)
+		if !ok || len(curr) == 0 {
+			return result
+		}
+		if core.ImageDifference(prev, curr) <= screenshotSettleThreshold {
+			return next
+		}
+		prev = curr
+		result = next
+	}
+	return result
+}
+
+func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *core.CommandResult {
+	wantsOutcome := step.RequireBaseline || step.CaptureOut != ""
+	outcome := core.ScreenshotOutcome{}
+	var capturedData []byte
+	// Once a caller opted into the outcome, every result carries it (with the
+	// capture path, when the frame was written) in place of the raw PNG.
+	data := func() any {
+		if wantsOutcome {
+			return outcome
+		}
+		return capturedData
+	}
+	fail := func(err error, msg string) *core.CommandResult {
+		failed := &core.CommandResult{Success: false, Error: err, Message: msg}
+		if wantsOutcome {
+			failed.Data = outcome
+		}
+		return failed
+	}
+
+	result := fr.captureSettledScreenshot(step)
+	if !result.Success {
+		if wantsOutcome {
+			failed := *result
+			failed.Data = outcome
+			return &failed
+		}
+		return result
+	}
+
+	capturedData, ok := result.Data.([]byte)
+	if !ok || len(capturedData) == 0 {
+		err := fmt.Errorf("screenshot capture returned no image data")
+		return fail(err, err.Error())
+	}
+
+	referencePath := fr.script.ResolvePath(step.Path)
+	if filepath.Ext(referencePath) == "" {
+		referencePath += ".png"
+	}
+
+	if step.CaptureOut != "" {
+		capturePath, err := fr.writeCapture(step.CaptureOut, capturedData, referencePath)
+		if err != nil {
+			return fail(err, err.Error())
+		}
+		outcome.CapturePath = capturePath
+	}
+	if len(step.Mask) > 0 && step.CropOn != nil {
+		err := fmt.Errorf("assertScreenshot cannot combine mask with cropOn")
+		return fail(err, err.Error())
+	}
+
+	// Reject a reference path that escapes both the flow directory and the
+	// project root — a baseline/diff must not be written outside the workspace
+	// via `..` traversal (Maestro #3459).
+	if err := validateArtifactPath(referencePath, fr.script.FlowDir()); err != nil && !fr.script.PolicyAllows(referencePath) { // maestro-d: caller policy roots
+		return fail(err, err.Error())
+	}
+
+	referenceData, err := os.ReadFile(referencePath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			err = fmt.Errorf("read reference screenshot %q: %w", referencePath, err)
+			return fail(err, err.Error())
+		}
+		// --update-screenshots is how a suite that always sets requireBaseline
+		// records a new baseline, so it writes a missing one too.
+		if step.RequireBaseline && !fr.config.UpdateScreenshots {
+			outcome.Code = core.BaselineMissingCode
+			err := fmt.Errorf("%s: no reference screenshot at %s", core.BaselineMissingCode, referencePath)
+			return fail(err, err.Error())
+		}
+		if writeErr := writeScreenshotBaseline(referencePath, capturedData); writeErr != nil {
+			return fail(writeErr, writeErr.Error())
+		}
+		outcome.Code = core.BaselineCreatedCode
+		return &core.CommandResult{
+			Success: true,
+			Message: fmt.Sprintf("Baseline screenshot created: %s", referencePath),
+			Data:    data(),
+		}
+	}
+
+	if fr.config.UpdateScreenshots {
+		if writeErr := writeScreenshotBaseline(referencePath, capturedData); writeErr != nil {
+			return fail(writeErr, writeErr.Error())
+		}
+		outcome.Code = core.BaselineUpdatedCode
+		return &core.CommandResult{
+			Success: true,
+			Message: fmt.Sprintf("Baseline screenshot updated: %s", referencePath),
+			Data:    data(),
+		}
+	}
+
+	comparedReference, comparedCapture := referenceData, capturedData
+	if len(step.Mask) > 0 {
+		var maskErr error
+		comparedReference, comparedCapture, maskErr = fr.applyScreenshotMasks(step, referenceData, capturedData)
+		if maskErr != nil {
+			return fail(maskErr, maskErr.Error())
+		}
+	}
+
+	// A reference and capture of different sizes never match. A caller reading
+	// the outcome still gets a diff of the screen that grew, and its numbers,
+	// from both padded to a common canvas, but the step fails whatever the
+	// padded percentage says.
+	referenceSize, capturedSize, sizeMismatch := screenshotSizes(comparedReference, comparedCapture)
+	if wantsOutcome && sizeMismatch {
+		outcome.Code = core.SizeMismatchCode
+		if step.CropOn == nil {
+			padded, paddedCapture, padErr := core.PadToCommonSize(comparedReference, comparedCapture)
+			if padErr == nil {
+				comparedReference, comparedCapture = padded, paddedCapture
+			}
+		}
+	}
+
+	stats, err := core.CompareImages(comparedReference, comparedCapture)
+	if err != nil {
+		// A comparison that never ran writes no diff image, so any _diff.png
+		// left by an earlier run stays on disk — and it shows the *previous*
+		// failure, or none at all. Users following the "check the diff image"
+		// hint then see a picture that looks identical to the capture and
+		// conclude the runner is lying (#138). Clear it so the artifact can't
+		// contradict the error beside it.
+		diffPath := fr.script.DiffPath(referencePath) // maestro-d: caller policy outputs
+		if rmErr := os.Remove(diffPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			logger.Warn("Failed to remove stale screenshot diff %s: %v", diffPath, rmErr)
+		}
+		err = fmt.Errorf("compare screenshot with %q: %w", referencePath, err)
+		msg := err.Error()
+		if step.CropOn != nil {
+			// A cropped baseline is only ever as stable as the element's
+			// rendered size, so name that cause rather than leaving the user to
+			// guess why two runs of the same flow disagree on dimensions.
+			msg += " — the cropOn element rendered at a different size than when" +
+				" the baseline was captured; re-record it with --update-screenshots" +
+				" if the new size is correct"
+		}
+		return fail(err, msg)
+	}
+	matchPercentage := stats.MatchPercentage
+	outcome.MatchPercentage = stats.MatchPercentage
+	outcome.DifferingPixels = stats.DifferingPixels
+	outcome.TotalPixels = stats.TotalPixels
+
+	if sizeMismatch || matchPercentage < step.ThresholdPercentage {
+		diffPath := fr.script.DiffPath(referencePath) // maestro-d: caller policy outputs
+		diffHint := ""
+		if writeErr := core.WriteScreenshotDiff(comparedReference, comparedCapture, diffPath); writeErr != nil {
+			logger.Warn("Failed to write screenshot diff: %v", writeErr)
+		} else {
+			diffHint = fmt.Sprintf(". Check the diff image at %s", diffPath)
+			outcome.DiffPath = diffPath
+		}
+		// Print enough decimals that a near-miss can't render as "100.00% is
+		// below threshold 100.00%", and name the differing pixel count so a
+		// sub-rounding difference is legible as a real one (#138).
+		decimals := core.MatchDecimals(matchPercentage, step.ThresholdPercentage)
+		pixels := fmt.Sprintf(
+			"%d of %d pixels differ",
+			stats.DifferingPixels,
+			stats.TotalPixels,
+		)
+		err = fmt.Errorf(
+			"screenshot match %.*f%% is below threshold %.*f%% (%s)",
+			decimals, matchPercentage,
+			decimals, step.ThresholdPercentage,
+			pixels,
+		)
+		if sizeMismatch {
+			err = fmt.Errorf(
+				"screenshot size mismatch: expected %dx%d, actual %dx%d (%.*f%% match on a common canvas, %s)",
+				referenceSize.X, referenceSize.Y, capturedSize.X, capturedSize.Y,
+				decimals, matchPercentage, pixels,
+			)
+			return fail(err, err.Error()+diffHint)
+		}
+		return fail(err, fmt.Sprintf(
+			"Screenshot mismatch: %.*f%% match (threshold: %.*f%%, %s)%s",
+			decimals, matchPercentage,
+			decimals, step.ThresholdPercentage,
+			pixels,
+			diffHint,
+		))
+	}
+
+	return &core.CommandResult{
+		Success: true,
+		Message: fmt.Sprintf(
+			"Screenshot matches: %.2f%% (threshold: %.2f%%)",
+			matchPercentage,
+			step.ThresholdPercentage,
+		),
+		Data: data(),
+	}
+}
+
+// screenshotSizes reads both images' sizes and whether they differ. An image
+// whose size cannot be read is left for the comparison to report.
+func screenshotSizes(reference, capture []byte) (image.Point, image.Point, bool) {
+	referenceSize, err := core.ImageSize(reference)
+	if err != nil {
+		return image.Point{}, image.Point{}, false
+	}
+	capturedSize, err := core.ImageSize(capture)
+	if err != nil {
+		return image.Point{}, image.Point{}, false
+	}
+	return referenceSize, capturedSize, referenceSize != capturedSize
+}
+
+// writeCapture stores the settled frame where the caller asked, under the same
+// workspace rule the reference obeys. A caller policy has already rewritten a
+// remote or client caller's path as an output, under its outputs directory.
+// It refuses the step's reference and diff files: a capture written over the
+// reference would be compared with itself and match, and lose the baseline.
+//
+// A path that names one of those files only on this file system (a different
+// case on a case-folding one, or through a linked directory) is told apart
+// before the write only when the file exists. Otherwise the write creates it,
+// and a missing baseline would then read back as the capture: so after the
+// write, a step file that did not exist before and is now the capture is
+// removed again, and the capture refused.
+func (fr *FlowRunner) writeCapture(path string, data []byte, referencePath string) (string, error) {
+	capturePath := fr.script.ResolvePath(path)
+	if filepath.Ext(capturePath) == "" {
+		capturePath += ".png"
+	}
+	if err := validateArtifactPath(capturePath, fr.script.FlowDir()); err != nil && !fr.script.PolicyAllows(capturePath) { // maestro-d: caller policy roots
+		return "", err
+	}
+	owns := []struct {
+		name, path string
+		existed    bool
+	}{
+		{name: "reference", path: referencePath},
+		{name: "diff", path: fr.script.DiffPath(referencePath)}, // maestro-d: caller policy outputs
+	}
+	refuse := func(name, ownPath string) error {
+		return fmt.Errorf("captureOut %q is the step's %s screenshot %q; write the capture elsewhere", path, name, ownPath)
+	}
+	for i, own := range owns {
+		if sameFile(capturePath, own.path) {
+			return "", refuse(own.name, own.path)
+		}
+		_, err := os.Stat(own.path)
+		owns[i].existed = err == nil
+	}
+	if err := os.MkdirAll(filepath.Dir(capturePath), 0o755); err != nil {
+		return "", fmt.Errorf("create capture directory for %q: %w", capturePath, err)
+	}
+	if err := os.WriteFile(capturePath, data, 0o644); err != nil {
+		return "", fmt.Errorf("write capture %q: %w", capturePath, err)
+	}
+	for _, own := range owns {
+		if !own.existed && sameFile(capturePath, own.path) {
+			if err := os.Remove(own.path); err != nil {
+				logger.Warn("Failed to remove capture written as %s screenshot %s: %v", own.name, own.path, err)
+			}
+			return "", refuse(own.name, own.path)
+		}
+	}
+	return capturePath, nil
+}
+
+// sameFile reports whether a and b name one file: the same cleaned path, or,
+// when both exist, the same file reached another way (a link, or a case-folding
+// file system).
+func sameFile(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ai, aErr := os.Stat(a)
+	bi, bErr := os.Stat(b)
+	return aErr == nil && bErr == nil && os.SameFile(ai, bi)
+}
+
+func (fr *FlowRunner) locateMask(sel flow.Selector) (*core.ElementInfo, error) {
+	if locator, ok := fr.driver.(core.ElementLocator); ok {
+		element, err := locator.LocateElement(sel)
+		if err != nil {
+			return nil, err
+		}
+		if element == nil {
+			return nil, fmt.Errorf("no element")
+		}
+		return element, nil
+	}
+	found := fr.driver.Execute(&flow.AssertVisibleStep{
+		BaseStep: flow.BaseStep{StepType: flow.StepAssertVisible},
+		Selector: sel,
+	})
+	if !found.Success || found.Element == nil {
+		return nil, fmt.Errorf("%s", found.Message)
+	}
+	return found.Element, nil
+}
+
+// applyScreenshotMasks resolves each mask to its element and masks both images
+// alike. A mask that matches nothing fails, rather than comparing unmasked.
+func (fr *FlowRunner) applyScreenshotMasks(
+	step *flow.AssertScreenshotStep,
+	reference, capture []byte,
+) ([]byte, []byte, error) {
+	bounds := make([]core.Bounds, 0, len(step.Mask))
+	for i := range step.Mask {
+		element, err := fr.locateMask(step.Mask[i])
+		if err != nil {
+			return nil, nil, fmt.Errorf("mask %d: element not found: %w", i, err)
+		}
+		// Empty bounds would mask nothing and let the comparison pass or fail
+		// for the wrong reason, so they are an error and never a quiet no-op.
+		if element.Bounds.Width <= 0 || element.Bounds.Height <= 0 {
+			return nil, nil, fmt.Errorf("mask %d: element has empty bounds", i)
+		}
+		bounds = append(bounds, element.Bounds)
+	}
+	width, height, err := core.ScreenshotSpace(fr.driver)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mask: screenshot size: %w", err)
+	}
+	maskedReference, err := core.MaskImage(reference, bounds, width, height)
+	if err != nil {
+		return nil, nil, err
+	}
+	maskedCapture, err := core.MaskImage(capture, bounds, width, height)
+	if err != nil {
+		return nil, nil, err
+	}
+	return maskedReference, maskedCapture, nil
+}
+
+// validateArtifactPath rejects a screenshot baseline/diff path that escapes
+// the workspace via `..` traversal. It is permitted to live under the flow
+// directory or under the project root (cwd) — so a shared `../baselines`
+// layout still works — but not above both (Maestro #3459). A path is only
+// rejected when it demonstrably escapes; if neither root can be resolved the
+// path is allowed (fail-open, since this is defense-in-depth for local YAML).
+func validateArtifactPath(path, flowDir string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil
+	}
+	abs = filepath.Clean(abs)
+
+	within := func(root string) bool {
+		if root == "" {
+			return false
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return false
+		}
+		rel, err := filepath.Rel(absRoot, abs)
+		if err != nil {
+			return false
+		}
+		return rel == "." || !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".."
+	}
+
+	if within(flowDir) {
+		return nil
+	}
+	if cwd, err := os.Getwd(); err == nil && within(cwd) {
+		return nil
+	}
+	// If we couldn't establish any root to compare against, don't block.
+	if flowDir == "" {
+		if _, err := os.Getwd(); err != nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("screenshot path %q escapes the workspace (path traversal not allowed)", path)
+}
+
+func writeScreenshotBaseline(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create screenshot baseline directory for %q: %w", path, err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("write screenshot baseline %q: %w", path, err)
+	}
+	return nil
+}
+
+// maxPrepareScanDepth bounds runFlow expansion during pre-session scanning so a
+// cyclic or deeply nested subflow graph can't loop forever.
+const maxPrepareScanDepth = 10
+
+// collectStepsForPrepare returns the steps a FlowAware driver should inspect
+// before session creation, in execution order: the onFlowStart hook steps
+// followed by the body, with runFlow subflows (inline and file-based) expanded
+// inline. This lets the WDA driver find the launchApp that actually launches the
+// app — and its permissions — even when it lives in onFlowStart or a runFlow
+// subflow, instead of only the main body (#108). On a physical iOS device that
+// gap left defaultAlertAction empty, so system permission dialogs weren't
+// auto-accepted and could wedge the device; it also diverged from the simulator.
+//
+// onFlowStart comes first so a driver that takes the first launchApp selects the
+// one reached first at runtime. runFlow wrappers are dropped and their children
+// inlined; file-based subflows are parsed best-effort (parse errors are ignored
+// here — they surface during execution). A visited set + depth cap guard cycles.
+func (fr *FlowRunner) collectStepsForPrepare() []flow.Step {
+	var out []flow.Step
+	seen := make(map[string]bool)
+
+	var expand func(steps []flow.Step, depth int)
+	expand = func(steps []flow.Step, depth int) {
+		if depth > maxPrepareScanDepth {
+			return
+		}
+		for _, s := range steps {
+			rf, ok := s.(*flow.RunFlowStep)
+			if !ok {
+				out = append(out, s)
+				continue
+			}
+			// Inline subflow steps are already parsed.
+			if len(rf.Steps) > 0 {
+				expand(rf.Steps, depth+1)
+			}
+			// File-based subflow: parse it to reach its launchApp.
+			if rf.File != "" {
+				path := fr.script.ResolvePath(rf.File)
+				if !seen[path] {
+					seen[path] = true
+					if sub, err := flow.ParseFile(path); err == nil {
+						expand(sub.Steps, depth+1)
+					}
+				}
+			}
+		}
+	}
+
+	expand(fr.flow.Config.OnFlowStart, 0)
+	expand(fr.flow.Steps, 0)
+	return out
+}
+
+// executeRepeat handles repeat step execution.
+func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
+	hasWhile := step.While.Visible != nil || step.While.NotVisible != nil || step.While.Script != ""
+
+	defaultTimes := 1
+	if hasWhile && step.Times == "" {
+		defaultTimes = 1000 // Max iterations for while loops without explicit times
+	}
+	times, err := fr.script.ParseIntStrict(step.Times, defaultTimes)
+	if err != nil {
+		return &core.CommandResult{
+			Success: false,
+			Error:   err,
+			Message: fmt.Sprintf("repeat: invalid 'times' value: %v", err),
+		}
+	}
+	if times <= 0 {
+		times = 1
+	}
+
+	for i := 0; i < times; i++ {
+		// Check context
+		if fr.ctx.Err() != nil {
+			return &core.CommandResult{
+				Success: false,
+				Error:   fr.ctx.Err(),
+				Message: "Repeat cancelled",
+			}
+		}
+
+		// Check while condition. Expand a fresh copy of the condition each
+		// iteration: step.While keeps the pristine ${...} template so a loop
+		// body that mutates the interpolated variable is picked up next pass
+		// (in-place expansion would replace the template after iteration 1).
+		if hasWhile {
+			whileCond := step.While
+			fr.script.ExpandCondition(&whileCond)
+			if !fr.script.CheckCondition(fr.ctx, whileCond, fr.driver) {
+				break // Condition no longer met
+			}
+		}
+
+		// Execute nested steps
+		for _, nestedStep := range step.Steps {
+			result := fr.executeNestedStep(nestedStep)
+			if !result.Success && !nestedStep.IsOptional() {
+				return result
+			}
+		}
+
+		// Brief settle delay for while loops — gives the UI/accessibility tree
+		// time to update after actions before re-checking the condition
+		if hasWhile {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+
+	return &core.CommandResult{
+		Success: true,
+		Message: fmt.Sprintf("Repeat completed (%d iterations)", times),
+	}
+}
+
+// executeRetry handles retry step execution.
+func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
+	maxRetries, err := fr.script.ParseIntStrict(step.MaxRetries, 3)
+	if err != nil {
+		return &core.CommandResult{
+			Success: false,
+			Error:   err,
+			Message: fmt.Sprintf("retry: invalid 'maxRetries' value: %v", err),
+		}
+	}
+
+	// Apply env variables with restore
+	defer fr.script.withEnvVars(step.Env)()
+
+	// If file is specified, load and execute that flow
+	if step.File != "" && len(step.Steps) == 0 {
+		filePath := fr.script.ResolvePath(step.File)
+		subFlow, err := flow.ParseFile(filePath)
+		if err != nil {
+			return &core.CommandResult{
+				Success: false,
+				Error:   err,
+				Message: fmt.Sprintf("Failed to parse flow file: %s", filePath),
+			}
+		}
+		return fr.executeSubFlowWithRetry(*subFlow, maxRetries)
+	}
+
+	// Execute inline steps with retry
+	var lastErr error
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if fr.ctx.Err() != nil {
+			return &core.CommandResult{
+				Success: false,
+				Error:   fr.ctx.Err(),
+				Message: "Retry cancelled",
+			}
+		}
+
+		success := true
+		for _, nestedStep := range step.Steps {
+			result := fr.executeNestedStep(nestedStep)
+			if !result.Success && !nestedStep.IsOptional() {
+				lastErr = result.Error
+				success = false
+				break
+			}
+		}
+
+		if success {
+			return &core.CommandResult{
+				Success: true,
+				Message: fmt.Sprintf("Retry succeeded on attempt %d", attempt),
+			}
+		}
+	}
+
+	return &core.CommandResult{
+		Success: false,
+		Error:   lastErr,
+		Message: fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+	}
+}
+
+// executeRunFlow handles runFlow step execution.
+func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult {
+	// Check when condition. When false, prefer the else branch over skipping
+	// if one was provided.
+	if step.When != nil {
+		if !fr.script.CheckCondition(fr.ctx, *step.When, fr.driver) {
+			if step.ElseFile != "" || len(step.ElseSteps) > 0 {
+				return fr.executeRunFlowElse(step)
+			}
+			return &core.CommandResult{
+				Success: true,
+				Message: "Skipped (when condition not met)",
+			}
+		}
+	}
+
+	// Apply runFlow timeout if specified
+	if step.TimeoutMs > 0 {
+		timeout := time.Duration(step.TimeoutMs) * time.Millisecond
+		ctx, cancel := context.WithTimeout(fr.ctx, timeout)
+		defer cancel()
+		origCtx := fr.ctx
+		origTimeout := fr.runFlowTimeout
+		fr.ctx = ctx
+		fr.runFlowTimeout = timeout.String()
+		fr.driver.SetContext(ctx)
+		defer func() {
+			fr.ctx = origCtx
+			fr.runFlowTimeout = origTimeout
+			fr.driver.SetContext(origCtx)
+		}()
+	}
+
+	// Report nested flow start
+	if fr.config.OnNestedFlowStart != nil && step.File != "" {
+		fr.config.OnNestedFlowStart(fr.depth+1, "Run "+step.File)
+	}
+
+	// Increment depth for nested execution
+	fr.depth++
+	defer func() { fr.depth-- }()
+
+	// Apply env variables with restore
+	defer fr.script.withEnvVars(step.Env)()
+
+	// Format timeout limit for error messages
+	timeoutLimit := ""
+	if step.TimeoutMs > 0 {
+		timeoutLimit = (time.Duration(step.TimeoutMs) * time.Millisecond).String()
+	}
+
+	// Execute inline steps if present
+	if len(step.Steps) > 0 {
+		var lastStep string
+		for _, nestedStep := range step.Steps {
+			if fr.ctx.Err() != nil {
+				msg := fmt.Sprintf("runFlow timed out (%s timeout) — last completed: %s", timeoutLimit, lastStep)
+				return &core.CommandResult{
+					Success: false,
+					Error:   fmt.Errorf("%s", msg),
+					Message: msg,
+				}
+			}
+			lastStep = nestedStep.Describe()
+			result := fr.executeNestedStep(nestedStep)
+			if !result.Success && !nestedStep.IsOptional() {
+				return fr.wrapRunFlowTimeout(result, step, lastStep, timeoutLimit)
+			}
+		}
+		return &core.CommandResult{
+			Success: true,
+			Message: "Inline flow completed",
+		}
+	}
+
+	// Load and execute external flow file
+	if step.File == "" {
+		return &core.CommandResult{
+			Success: false,
+			Error:   fmt.Errorf("no flow file or commands specified"),
+			Message: "runFlow requires file or inline steps",
+		}
+	}
+
+	filePath := fr.script.ResolvePath(step.File)
+	subFlow, err := flow.ParseFile(filePath)
+	if err != nil {
+		return &core.CommandResult{
+			Success: false,
+			Error:   err,
+			Message: fmt.Sprintf("Failed to parse flow file: %s", filePath),
+		}
+	}
+
+	result := fr.executeSubFlow(*subFlow)
+	if !result.Success {
+		return fr.wrapRunFlowTimeout(result, step, "", timeoutLimit)
+	}
+	return result
+}
+
+// executeRunFlowElse runs the fallback branch of a runFlow step (the `else:`
+// or `elseCommands:` block) when the `when:` condition evaluated false.
+// Mirrors the body of executeRunFlow for the else inputs — same depth bump,
+// env handling, timeout propagation, and sub-flow loading semantics.
+func (fr *FlowRunner) executeRunFlowElse(step *flow.RunFlowStep) *core.CommandResult {
+	// Apply runFlow timeout if specified (same as main branch).
+	if step.TimeoutMs > 0 {
+		timeout := time.Duration(step.TimeoutMs) * time.Millisecond
+		ctx, cancel := context.WithTimeout(fr.ctx, timeout)
+		defer cancel()
+		origCtx := fr.ctx
+		origTimeout := fr.runFlowTimeout
+		fr.ctx = ctx
+		fr.runFlowTimeout = timeout.String()
+		fr.driver.SetContext(ctx)
+		defer func() {
+			fr.ctx = origCtx
+			fr.runFlowTimeout = origTimeout
+			fr.driver.SetContext(origCtx)
+		}()
+	}
+
+	if fr.config.OnNestedFlowStart != nil && step.ElseFile != "" {
+		fr.config.OnNestedFlowStart(fr.depth+1, "Run "+step.ElseFile+" (else)")
+	}
+
+	fr.depth++
+	defer func() { fr.depth-- }()
+
+	defer fr.script.withEnvVars(step.Env)()
+
+	timeoutLimit := ""
+	if step.TimeoutMs > 0 {
+		timeoutLimit = (time.Duration(step.TimeoutMs) * time.Millisecond).String()
+	}
+
+	// Inline else steps take precedence over ElseFile when both are set.
+	if len(step.ElseSteps) > 0 {
+		var lastStep string
+		for _, nestedStep := range step.ElseSteps {
+			if fr.ctx.Err() != nil {
+				msg := fmt.Sprintf("runFlow else timed out (%s timeout) — last completed: %s", timeoutLimit, lastStep)
+				return &core.CommandResult{
+					Success: false,
+					Error:   fmt.Errorf("%s", msg),
+					Message: msg,
+				}
+			}
+			lastStep = nestedStep.Describe()
+			result := fr.executeNestedStep(nestedStep)
+			if !result.Success && !nestedStep.IsOptional() {
+				return fr.wrapRunFlowTimeout(result, step, lastStep, timeoutLimit)
+			}
+		}
+		return &core.CommandResult{
+			Success: true,
+			Message: "Else branch completed",
+		}
+	}
+
+	if step.ElseFile == "" {
+		return &core.CommandResult{
+			Success: false,
+			Error:   fmt.Errorf("runFlow else: no fallback file or steps specified"),
+			Message: "runFlow else requires file or inline steps",
+		}
+	}
+
+	filePath := fr.script.ResolvePath(step.ElseFile)
+	subFlow, err := flow.ParseFile(filePath)
+	if err != nil {
+		return &core.CommandResult{
+			Success: false,
+			Error:   err,
+			Message: fmt.Sprintf("Failed to parse else flow file: %s", filePath),
+		}
+	}
+
+	result := fr.executeSubFlow(*subFlow)
+	if !result.Success {
+		return fr.wrapRunFlowTimeout(result, step, "", timeoutLimit)
+	}
+	return result
+}
+
+// wrapRunFlowTimeout replaces cryptic context errors with a clear timeout message
+// when a runFlow step fails due to its timeout expiring.
+func (fr *FlowRunner) wrapRunFlowTimeout(result *core.CommandResult, step *flow.RunFlowStep, lastStep, timeoutLimit string) *core.CommandResult {
+	if timeoutLimit == "" || fr.ctx.Err() == nil {
+		return result // not a timeout — return original error
+	}
+
+	// Build informative message: include timeout value, flow file, and what was running
+	var msg string
+	if step.File != "" {
+		msg = fmt.Sprintf("runFlow '%s' timed out (%s timeout)", step.File, timeoutLimit)
+	} else {
+		msg = fmt.Sprintf("runFlow timed out (%s timeout)", timeoutLimit)
+	}
+	if lastStep != "" {
+		msg += fmt.Sprintf(" while executing: %s", lastStep)
+	}
+
+	return &core.CommandResult{
+		Success: false,
+		Error:   fmt.Errorf("%s", msg),
+		Message: msg,
+	}
+}
+
+// enrichTimeoutError replaces cryptic "context deadline exceeded" in sub-step errors
+// with a message that references the active runFlow timeout.
+func (fr *FlowRunner) enrichTimeoutError(result *core.CommandResult) *core.CommandResult {
+	timeout := fr.runFlowTimeout
+	enriched := *result // shallow copy
+
+	reason := fmt.Sprintf("runFlow timeout (%s) exceeded", timeout)
+
+	if enriched.Error != nil {
+		orig := enriched.Error.Error()
+		// Replace the cryptic Go context error with timeout context
+		cleaned := strings.ReplaceAll(orig, "context deadline exceeded", reason)
+		if cleaned == orig {
+			// No replacement happened — append the timeout info
+			cleaned = orig + " (" + reason + ")"
+		}
+		enriched.Error = fmt.Errorf("%s", cleaned)
+	}
+
+	if enriched.Message != "" {
+		enriched.Message = strings.ReplaceAll(enriched.Message, "context deadline exceeded", reason)
+	}
+
+	return &enriched
+}
+
+// executeNestedStep executes a step without report tracking (for nested execution).
+func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
+	start := time.Now()
+	var result *core.CommandResult
+	// maestro-d: record this step unless executeLocked records it; the
+	// steps nested inside it still record (steprecord.go).
+	byCaller := fr.recordedByCaller
+	fr.recordedByCaller = false
+	var recArgs map[string]any
+	if !byCaller {
+		recArgs = fr.stepRec.asWritten(step)
+	}
+
+	// For nested compound steps, we need to track their sub-commands separately
+	var nestedSubCommands []report.Command
+	isCompoundStep := false
+	switch step.(type) {
+	case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+		isCompoundStep = true
+		// Save parent's subCommands and start fresh for this nested compound step
+		parentSubCommands := fr.subCommands
+		fr.subCommands = nil
+		defer func() {
+			nestedSubCommands = fr.subCommands
+			fr.subCommands = parentSubCommands
+		}()
+	}
+
+	switch s := step.(type) {
+	case *flow.DefineVariablesStep:
+		result = fr.script.ExecuteDefineVariables(s)
+	case *flow.RunScriptStep:
+		result = fr.script.ExecuteRunScript(s)
+	case *flow.EvalScriptStep:
+		result = fr.script.ExecuteEvalScript(s)
+	case *flow.AssertTrueStep:
+		result = fr.script.ExecuteAssertTrue(s)
+	case *flow.AssertConditionStep:
+		result = fr.script.ExecuteAssertCondition(fr.ctx, s, fr.driver)
+	case *flow.RepeatStep:
+		result = fr.executeRepeat(s)
+	case *flow.RetryStep:
+		result = fr.executeRetry(s)
+	case *flow.RunFlowStep:
+		fr.script.ExpandStep(step)
+		result = fr.executeRunFlow(s)
+
+	// App lifecycle steps - inject flow's appId if not specified.
+	// Mirrors executeStep so hooks (onFlowStart/onFlowComplete) and other nested
+	// invocations resolve the default appId the same way as top-level steps.
+	case *flow.LaunchAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	case *flow.StopAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	case *flow.KillAppStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	case *flow.SetPermissionsStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	case *flow.ClearStateStep:
+		if s.AppID == "" {
+			s.AppID = fr.flow.Config.EffectiveAppID()
+		}
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	case *flow.TakeScreenshotStep:
+		fr.script.ExpandStep(step)
+		result, _ = fr.executeTakeScreenshot(s, len(fr.subCommands))
+	case *flow.AssertScreenshotStep:
+		fr.script.ExpandStep(step)
+		result = fr.executeAssertScreenshot(s)
+	case *flow.AssertWithAIStep, *flow.AssertNoDefectsWithAIStep: // maestro-d: the waterfall, for every driver (aicheck.go)
+		fr.script.ExpandStep(step)
+		result = fr.executeAICheck(step)
+	case *flow.StartRecordingStep, *flow.StopRecordingStep: // maestro-d: through screen capture when the driver has it
+		fr.script.ExpandStep(step)
+		result = fr.executeRecordingStep(step)
+	case *flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep: // maestro-d: refused on iOS (unsupported.go)
+		fr.script.ExpandStep(step)
+		result = fr.executeAirplaneStep(step)
+	case *flow.SetTrafficShapeStep, *flow.ResetTrafficShapeStep: // maestro-d: the host's shaping call (trafficshape.go)
+		result = fr.executeTrafficShapeStep(step)
+	case *flow.SetStatusBarStep: // maestro-d: refused where nothing can override it (devicesteps.go)
+		result = fr.executeStatusBarStep(s)
+	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
+		result = fr.executeDensityStep(step)
+	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
+		result = fr.executeSamplerStep(step)
+	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
+		fr.script.ExpandStep(step)
+		result = fr.executePointerStep(step)
+	case *flow.PointerDownStep, *flow.PointerMoveStep, *flow.PointerUpStep, *flow.KeyDownStep, *flow.KeyUpStep: // maestro-d: held between steps (pointerhold.go)
+		fr.script.ExpandStep(step)
+		result = fr.executePointerHoldStep(step)
+	case *flow.JavascriptDialogStep, *flow.AnswerJavascriptDialogStep: // maestro-d: the browser's dialogs (jsdialog.go)
+		fr.script.ExpandStep(step)
+		result = fr.executeJavascriptDialogStep(step)
+	case *flow.EvalBrowserScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.RunBrowserScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.EvalWebViewScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.RunWebViewScriptStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.GetConsoleLogsStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.GetCookiesStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.WaitForRequestStep:
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		if result.Success && s.Output != "" {
+			if val, ok := result.Data.(string); ok {
+				fr.script.SetVariable(s.Output, val)
+			}
+		}
+	case *flow.CopyTextFromStep:
+		// Expand variables before driver execution
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+		// Sync copied text to script engine
+		if result.Success && result.Data != nil {
+			if text, ok := result.Data.(string); ok {
+				fr.script.SetCopiedText(text)
+			}
+		}
+	case *flow.TapOnStep, *flow.DoubleTapOnStep, *flow.LongPressOnStep:
+		fr.script.ExpandStep(step)
+		opts, _ := extractTapOptions(step)
+		result = fr.executeTapWithOptions(step, opts)
+
+	default:
+		// Expand variables before driver execution
+		fr.script.ExpandStep(step)
+		result = fr.driver.Execute(step)
+	}
+	redactResult(step, result)
+
+	duration := time.Since(start).Milliseconds()
+
+	// Enrich sub-step errors with runFlow timeout context
+	if !result.Success && fr.runFlowTimeout != "" && fr.ctx.Err() != nil {
+		result = fr.enrichTimeoutError(result)
+	}
+
+	// Track nested step counts (compound steps like runFlow/repeat/retry don't count themselves)
+	if !isCompoundStep {
+		if result.Success {
+			fr.stepsPassed++
+		} else {
+			fr.stepsFailed++
+		}
+	}
+
+	// Report nested step progress
+	if fr.config.OnNestedStep != nil && fr.depth > 0 {
+		errMsg := ""
+		if !result.Success && result.Error != nil {
+			errMsg = result.Error.Error()
+		}
+		fr.config.OnNestedStep(fr.depth, step.Describe(), result.Success, duration, errMsg)
+	}
+
+	// Add to parent's sub-commands for report
+	status := report.StatusPassed
+	if !result.Success {
+		status = report.StatusFailed
+	}
+
+	now := time.Now()
+	cmd := report.Command{
+		ID:        fmt.Sprintf("sub-%d", len(fr.subCommands)),
+		Index:     len(fr.subCommands),
+		Type:      string(step.Type()),
+		Label:     step.Label(),
+		YAML:      step.Describe(),
+		Status:    status,
+		StartTime: &start,
+		EndTime:   &now,
+		Duration:  &duration,
+	}
+
+	// Add error info if failed
+	if !result.Success && result.Error != nil {
+		cmd.Error = &report.Error{
+			Type:    "execution",
+			Message: result.Error.Error(),
+		}
+	}
+
+	// Add nested sub-commands for compound steps
+	if isCompoundStep {
+		cmd.SubCommands = nestedSubCommands
+	}
+
+	fr.subCommands = append(fr.subCommands, cmd)
+
+	if !byCaller {
+		fr.stepRec.record(fr.depth, fr.script, step, recArgs, result, start) // maestro-d
+	}
+	return result
+}
+
+// executeSubFlow executes a sub-flow without separate report tracking.
+func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
+	// Save current flow dir
+	prevDir := fr.script.flowDir
+	if subFlow.SourcePath != "" {
+		fr.script.SetFlowDir(filepath.Dir(subFlow.SourcePath))
+	}
+	defer func() { fr.script.flowDir = prevDir }()
+
+	// Apply sub-flow env
+	defer fr.script.withEnvVars(subFlow.Config.Env)()
+
+	// Execute steps
+	var lastStepDesc string
+	for _, step := range subFlow.Steps {
+		if fr.ctx.Err() != nil {
+			msg := "Sub-flow cancelled"
+			if lastStepDesc != "" {
+				msg = fmt.Sprintf("Sub-flow cancelled after: %s", lastStepDesc)
+			}
+			return &core.CommandResult{
+				Success: false,
+				Error:   fr.ctx.Err(),
+				Message: msg,
+			}
+		}
+		lastStepDesc = step.Describe()
+
+		// Inject subflow's appId/url into app lifecycle steps (same as executeStep does for main flow)
+		switch s := step.(type) {
+		case *flow.LaunchAppStep:
+			if s.AppID == "" {
+				s.AppID = subFlow.Config.EffectiveAppID()
+			}
+		case *flow.StopAppStep:
+			if s.AppID == "" {
+				s.AppID = subFlow.Config.EffectiveAppID()
+			}
+		case *flow.KillAppStep:
+			if s.AppID == "" {
+				s.AppID = subFlow.Config.EffectiveAppID()
+			}
+		case *flow.ClearStateStep:
+			if s.AppID == "" {
+				s.AppID = subFlow.Config.EffectiveAppID()
+			}
+		}
+
+		result := fr.executeNestedStep(step)
+		if !result.Success && !step.IsOptional() {
+			return result
+		}
+	}
+
+	return &core.CommandResult{
+		Success: true,
+		Message: fmt.Sprintf("Sub-flow '%s' completed", subFlow.Config.Name),
+	}
+}
+
+// executeSubFlowWithRetry executes a sub-flow with retry logic.
+func (fr *FlowRunner) executeSubFlowWithRetry(subFlow flow.Flow, maxRetries int) *core.CommandResult {
+	var lastErr error
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if fr.ctx.Err() != nil {
+			return &core.CommandResult{
+				Success: false,
+				Error:   fr.ctx.Err(),
+				Message: "Retry cancelled",
+			}
+		}
+
+		result := fr.executeSubFlow(subFlow)
+		if result.Success {
+			return &core.CommandResult{
+				Success: true,
+				Message: fmt.Sprintf("Retry succeeded on attempt %d", attempt),
+			}
+		}
+		lastErr = result.Error
+	}
+
+	return &core.CommandResult{
+		Success: false,
+		Error:   lastErr,
+		Message: fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+	}
+}
+
+// captureArtifacts captures screenshots and hierarchy.
+func (fr *FlowRunner) captureArtifacts(cmdIdx int, timing string) report.CommandArtifacts {
+	var artifacts report.CommandArtifacts
+
+	// Capture screenshot
+	if data, err := fr.driver.Screenshot(); err == nil && len(data) > 0 {
+		path, saveErr := fr.flowWriter.SaveScreenshot(cmdIdx, timing, data)
+		if saveErr == nil {
+			if timing == "before" {
+				artifacts.ScreenshotBefore = path
+			} else {
+				artifacts.ScreenshotAfter = path
+			}
+		}
+	}
+
+	// Capture hierarchy on failure
+	if timing == "after" {
+		if data, err := fr.driver.Hierarchy(); err == nil && len(data) > 0 {
+			path, saveErr := fr.flowWriter.SaveViewHierarchy(cmdIdx, data)
+			if saveErr == nil {
+				artifacts.ViewHierarchy = path
+			}
+		}
+	}
+
+	return artifacts
+}
+
+// consoleLogReporter is a duck-typed interface drivers can optionally
+// implement to surface browser console / page error entries into the flow
+// report. The CDP browser driver implements it (see
+// pkg/driver/browser/cdp). Mobile / native drivers don't, and that's fine
+// — the type assertion fails and we leave ConsoleLogs nil.
+//
+// ClearConsoleLogReport is called at the start of each top-level flow so
+// noise captured during driver construction (initial navigation before any
+// user step ran) doesn't pollute the flow's report.
+type consoleLogReporter interface {
+	ConsoleLogReport() []report.ConsoleLog
+	ClearConsoleLogReport()
+}
+
+// collectConsoleLogs extracts console entries from a driver if it
+// implements consoleLogReporter, returning nil otherwise.
+func collectConsoleLogs(d core.Driver) []report.ConsoleLog {
+	provider, ok := core.Unwrap(d).(consoleLogReporter)
+	if !ok {
+		return nil
+	}
+	return provider.ConsoleLogReport()
+}
+
+// resetConsoleLogs clears the driver's captured-console buffer if it
+// supports it. Called at flow start so pre-flow events (driver
+// construction's initial navigation) are discarded — only events the
+// flow's own steps trigger are included in the per-flow report.
+func resetConsoleLogs(d core.Driver) {
+	if provider, ok := core.Unwrap(d).(consoleLogReporter); ok {
+		provider.ClearConsoleLogReport()
+	}
+}
+
+// jsErrorSummary returns a human-readable string listing the error- and
+// exception-level entries in a captured console buffer, or "" if there are
+// none. Used by the failOnConsoleError flow config to produce the failure
+// message. Mirrors what `assertNoJSErrors` produces.
+func jsErrorSummary(logs []report.ConsoleLog) string {
+	if len(logs) == 0 {
+		return ""
+	}
+	var errs []string
+	for _, e := range logs {
+		if e.Level == "error" || e.Level == "exception" {
+			errs = append(errs, fmt.Sprintf("[%s] %s", e.Level, e.Message))
+		}
+	}
+	if len(errs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("failOnConsoleError: %d JS error(s) detected:\n%s",
+		len(errs), strings.Join(errs, "\n"))
+}

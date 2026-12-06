@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "runs",
+    "list",
+    "--status",
+    "failed"
+  ],
+  "control": {
+    "request": {
+      "command": "runs.list",
+      "args": {
+        "status": "failed"
+      }
+    },
+    "result": []
+  },
+  "api": [
+    {
+      "method": "GET",
+      "path": "/api/v2/runs?status=failed",
+      "status": 200,
+      "answer": []
+    }
+  ]
+}

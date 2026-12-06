@@ -13,7 +13,7 @@ import { PAGE_ROUTES } from './routes.js'
 afterEach(() => cleanup())
 
 describe('The app’s routes', () => {
-  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps and Devices', () => {
+  it('draws every page itself: Projects & apps, Artifacts, Search, the run page, the project pages, administration, Install apps, Devices and Test devices', () => {
     assert.deepEqual(
       PAGE_ROUTES.map((route) => route.path),
       [
@@ -41,8 +41,29 @@ describe('The app’s routes', () => {
         '/apps/:appId/branches/:branchKey',
         '/devices',
         '/devices/complete/:token',
+        '/cli/login',
+        '/logs',
+        '/test-devices/commands',
+        '/test-devices',
       ],
     )
+    // The Logs page is the master's; Test commands is on both (M4 of P7).
+    const logs = PAGE_ROUTES.find((route) => route.path === '/logs')!
+    assert.deepEqual(
+      [logs.masterOnly, logs.permission, logs.least],
+      [true, 'audit.read', 'manager'],
+    )
+    const commands = PAGE_ROUTES.find(
+      (route) => route.path === '/test-devices/commands',
+    )!
+    assert.deepEqual(
+      [commands.masterOnly, commands.permission],
+      [false, 'audit.read'],
+    )
+    // Approve sign-in is on both nodes (M3 of P2).
+    const cli = PAGE_ROUTES.find((route) => route.path === '/cli/login')!
+    assert.equal(cli.masterOnly, false)
+    assert.equal(cli.permission, undefined)
   })
 
   it('opens Install apps from `/` for a tester on either node, naming the platform in the address', async () => {

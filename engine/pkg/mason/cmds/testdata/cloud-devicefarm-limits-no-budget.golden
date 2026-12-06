@@ -1,0 +1,5 @@
+Device Farm: account df
+Engine: not set up on the master's engine
+df  Device Farm  active  max 2 devices, idle release 2 min, sessions 10 min, $0.17/min, no monthly cap  this month: $0.51, 3.0 min, 1 session
+df2  Second farm  defaults  max 2 devices, idle release 10 min, sessions 150 min, $0.17/min, no monthly cap  this month: $0.00, 0.0 min, 0 sessions
+This month: $0.51, 3.0 min, 1 session

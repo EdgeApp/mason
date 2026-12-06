@@ -7,7 +7,10 @@ each the same `mason` program:
   runs, build numbers and the Apple and GitHub credentials. It dials every
   other node over an authenticated WebSocket link and decides what runs where.
 - **workers** run Masonfile stages. They keep no configuration of their own;
-  the master tells each one which tools its node type needs.
+  the master tells each one which tools its node type needs. Each keeps a
+  copy of the master's API keys (digests only) for its test-device
+  listener, which it honours for the cluster's offline grace (72 hours by
+  default) while the master is away.
 - the **host** serves the catalog, installs, device registration and sign-in
   from a replicated cache, and keeps serving builds while the master is away.
   It holds no secrets. The master serves the same Install apps and Devices
@@ -16,7 +19,8 @@ each the same `mason` program:
 
 The Masonfile reference, with every option and the stage API, is
 [docs/masonfile.md](docs/masonfile.md). The master's HTTP API is
-[docs/api.md](docs/api.md).
+[docs/api.md](docs/api.md). Moving a maestro-d client to Mason 2.0 is
+[docs/migrating-to-mason.md](docs/migrating-to-mason.md).
 
 Nodes link only to the master. Workers report their stages and logs over
 their link, and the files a stage publishes, saves or fetches travel over it
@@ -26,14 +30,21 @@ stages publish, and forwards its pages' requests for live run updates.
 
 ## Installing
 
-A release needs no Node.js or npm. One command on each computer installs
-Mason and starts its role as a service:
+A release needs no Node.js or npm. It has two programs. `masond` is the
+service: it runs a node (`master`, `worker` or `host`), installs it as a
+service, sets it up, imports, updates and reports its state. `mason` is the
+command line: it signs in to a master or host (`mason login`), manages the
+cluster (`mason nodes`, `mason projects`, `mason runs`, `mason keys`,
+`mason cluster check`, `mason backup`, …), downloads builds, and runs
+Maestro flows on this computer's devices (`mason test`). `mason` hands the
+service's commands to `masond`, so `mason status` runs `masond status`.
+One command on each computer installs both and starts its role as a service:
 
 ```sh
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- master
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- worker
 curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- host
-mason status        # role, state, version, fingerprint, web address
+masond status       # role, state, version, fingerprint, web address
 ```
 
 A cluster needs a master and at least one worker; a host is needed to serve
@@ -46,14 +57,22 @@ this same release on them.
   that account's `~/.mason`. Run as root with no other account, Linux uses a
   `mason` system user instead; on macOS the service needs a logged-in account
   for Xcode and keychains.
-- Words after the role go to `mason <role> --install`: `master --worker` (the
+- Words after the role go to `masond <role> --install`: `master --worker` (the
   master also runs stages), `master --port 9400`, `host --port 8443 --link-port 9420`.
-  The defaults are 9300 for the master, 9200 for the host's web and 9310 for
-  links.
+  The defaults are 9300 for the master, 9200 for the host's web, 9320 for a
+  worker's web (`masond worker --port`), 9310 for links and 9330 for the
+  device engines' cluster mesh (`--mesh-port`).
 - `--version <x.y.z>` installs another release; without a role it installs only
-  the program, and `sudo mason <role> --install` starts it later.
-- `… | bash -s -- uninstall worker` stops the service and removes the program
-  (`/opt/mason`, `/usr/local/bin/mason`); the data directory is kept.
+  the programs, and `sudo masond <role> --install` starts it later.
+- `… | bash -s -- uninstall worker` stops the service and removes the programs
+  (`/opt/mason`, `/usr/local/bin/mason` and `/usr/local/bin/masond`); the data
+  directory is kept.
+- `… | bash -s -- --cli` installs only `mason`, from the release's CLI archive
+  (checked against `SHA256SUMS.cli`), in `/opt/mason-cli`, or `~/.mason/cli`
+  and `~/.local/bin/mason` with `--user`. It takes no role, and `mason update`
+  updates it to the latest release (or `--version <x.y.z>`), never to an older
+  one, keeping the release that ran before. `… | bash -s -- --cli uninstall`
+  removes it; an uninstall removes only the links into its own install.
 
 ### A worker on the master's computer
 
@@ -63,20 +82,49 @@ master's database and every secret in it. A worker that runs only trusted
 work (signing, say) on the same computer is better installed under an account
 of its own. The installer's own `--user` means "no sudo" and does not apply
 here, so this takes two steps: the one-line install of the master puts the
-`mason` program in place, then
+programs in place, then
 
 ```sh
 sudo useradd --system --create-home --home-dir /home/mason-node --shell /usr/sbin/nologin mason-node
-sudo mason worker --install --user mason-node --listen 127.0.0.1 --link-port 9310
+sudo masond worker --install --user mason-node --listen 127.0.0.1 --link-port 9310 --mesh-port 9331
 ```
 
 installs the worker as that account, with its data in `/home/mason-node/.mason`,
-listening on loopback so only the master on that computer reaches it. Pair it
+listening on loopback so only the master on that computer reaches it, with a
+mesh port of its own, since the master's engine already holds 9330. Pair it
 with the address `127.0.0.1:9310` and the pairing key the install prints (it is
-also in the worker's first log lines). Without `--user`, `sudo mason worker
+also in the worker's first log lines). Without `--user`, `sudo masond worker
 --install` installs for the account that ran `sudo`, and reuses that account's
 `~/.mason`, which on the master's computer is the master's own: the worker
 then refuses to start because the directory is in use.
+
+Every node also runs a device engine, `mason-engine`, whose home is
+`MASON_DAEMON_HOME`, else `~/.mason/daemon`, and one home holds one engine.
+Two nodes of one account on one computer (a master and a host, each with its
+own `--data`) need a `MASON_DAEMON_HOME` each in the environment they start
+with. Otherwise the second node's engine fails at every start, its test
+devices answer 503, and `masond status` shows `failed (… last exit
+code=HUB_RUNNING a hub is already running in <home>: give each masond node
+on this computer its own MASON_DAEMON_HOME …)`. Nodes under accounts of
+their own, as above, have homes of their own. Each node on one computer also
+needs its own `--mesh-port` (a host beside the master: `--mesh-port 9331`),
+since two engines cannot share one; otherwise the second's `masond status`
+shows `Mesh: not joined: mesh listener …:9330: address already in use;
+give each masond node on this computer its own --mesh-port`. A service
+installed by a release without the mesh carries no `--mesh-port`: install the
+second node's service again with one.
+
+Nodes need no device configuration of their own. Which test devices a node
+shares, their names and limits, and the cluster's engine settings live on
+the master (`PUT /api/v2/nodes/<fingerprint>/devices`, see
+[docs/api.md](docs/api.md#node-device-configuration)), which pushes each node
+its configuration; a node shares nothing until a manager adds a device. An
+upgraded node keeps the devices its maestro-d hub shared: its first start of
+this release reads the hub's `--share-device`, `--share-tv`, per-device
+`--lease-max` and `config.json` devices (a node of an earlier Mason 2.0,
+which shared every local device, keeps sharing them), and the master takes
+them as that node's configuration. Others stay unshared until a manager
+adds them.
 
 A host on a public server can leave TLS to a terminator on the same machine,
 such as Caddy with `builds.example.test { reverse_proxy 127.0.0.1:9200 }`:
@@ -84,17 +132,21 @@ its web port then serves plain HTTP on loopback, while the link stays on Mason's
 own TLS for the master to reach:
 
 ```sh
-sudo mason host --install --listen 127.0.0.1 --port 9200 --web-plain --link-listen 0.0.0.0 --link-port 9310
+sudo masond host --install --listen 127.0.0.1 --port 9200 --web-plain --link-listen 0.0.0.0 --link-port 9310
 ```
+
+A worker behind a terminator also names the origin browsers reach it at, which
+its master puts in device tickets: `--web-origin https://worker.example.test`.
+A worker refuses `--web-plain` without it, since its session cookie needs HTTPS.
 
 On first start the master prints a six-digit setup code. Create the first
 administrator in the browser at the master's address, or from its terminal:
 
 ```sh
-mason setup --username ada --password-stdin --api-key-out ~/.mason/admin.key
+masond setup --username ada --password-stdin --api-key-out ~/.mason/admin.key
 ```
 
-`mason update` installs a newer release on a node and restarts its services,
+`masond update` installs a newer release on a node and restarts its services,
 then asks the root helper (`mason-helper`, or `app.mason.helper` on macOS) to
 restart into it once the requests it is serving are done; a helper that does
 not answer is restarted by its service manager as root, and the update says
@@ -153,12 +205,12 @@ non-zero until everything is green. A host the master made on a cloud
 provider shows as updating to the master's release while it does.
 
 A host the master made on a cloud provider follows the master's release.
-After `mason update` on the master, the master asks the host over its link to
+After `masond update` on the master, the master asks the host over its link to
 update; the host writes the request in its data directory and a root unit
 that `--install` set up (`mason-host-update.path`) installs that release and
 restarts it. No SSH is involved. The Nodes page shows the host as
 **updating** until it links again on the release, or the reason it could not.
-A host installed before this has no such unit: run `sudo mason update` on it
+A host installed before this has no such unit: run `sudo masond update` on it
 once, or recreate it.
 
 ## Signing in
@@ -276,7 +328,7 @@ existing behavior.
 Apple's annual device allowance still applies. Removing an account association
 does not disable the device at Apple, recover a device slot, or revoke downloaded
 apps. Use the Apple developer account to manage that separate device lifecycle.
-See `src/devices/NOTICE.md` for Zealot and DeviceKit attribution.
+See `NOTICE` at the repository root for Zealot and DeviceKit attribution.
 
 ## Projects
 
@@ -308,9 +360,12 @@ edit, replace and delete them there and see the audit, and developers see
 their names and configs. Each change is to one variant, made on the tab or
 through `/api/v2/projects/<slug>/secrets` (a file up to 5 MiB), and is pushed
 in an encrypted backup before it is saved, so changing secrets needs backups
-configured. Every view and change is audited. A host forwards an API request
-of at most 512 KB, a file of about 380 KiB once in base64, so send a larger
-file to the master directly.
+configured. Every other settings change is backed up within two minutes by
+default (the `backup` setting's `debounceSeconds`), and the master checks
+hourly for anything else that changed; a backup with nothing new pushes
+nothing. Every view and change is audited. A host forwards an API request of
+at most 512 KB, a file of about 380 KiB once in base64, so send a larger file
+to the master directly.
 
 ## Pipelines
 
@@ -334,15 +389,17 @@ own duration.
 ## Pulling builds
 
 Scripts download published builds with an API key, from the host or the
-master:
+master, with `mason` signed in to it (`mason login`) or with curl:
 
 ```sh
+mason builds list --project phones --target host
+mason builds download 41 --target host
 curl -sS -H "Authorization: Bearer $KEY" "$HOST/api/v2/builds?project=phones&latest=1"
 curl -sS -L -OJ -H "Authorization: Bearer $KEY" "$HOST/api/v2/builds/41/download"
 ```
 
 The host answers from its own copy of the builds and its storage, so it
-keeps serving while the master is offline, up to the host's offline grace
+keeps serving while the master is offline, up to the cluster's offline grace
 window; the master relays the same requests to the host. A download is the
 file with its SHA-256 in `ETag` and `Repr-Digest`, or a five-minute signed
 link when the build is stored in a Space. Developers and up see every app's
@@ -355,15 +412,15 @@ The master imports the existing distribution and builder databases before
 its first setup and the host imports the distribution's build files:
 
 ```sh
-mason import --distribution distribution.sqlite --builder builder.sqlite
-mason host import --distribution distribution.sqlite --storage /srv/mason/storage
+masond import --distribution distribution.sqlite --builder builder.sqlite
+masond host import --distribution distribution.sqlite --storage /srv/mason/storage
 ```
 
 Where a build-number sequence should continue from numbers issued elsewhere,
 set its last number on the project's page (or `POST /api/v2/build-numbers/seed`).
 
 Existing sessions, devices, keys and builds carry over; upload keys do not,
-since the cluster has no Zealot upload API (`mason import` reports how many it
+since the cluster has no Zealot upload API (`masond import` reports how many it
 skipped). Builds are published only by pipeline stages, through `ctx.publish`.
 Script-format Masonfiles keep running but cannot publish; a project moves to
 a pipeline Masonfile when it is ready.
@@ -372,7 +429,74 @@ The standalone distribution server (`mason serve --config`), its upload
 and admin keys (`mason keys create|list|revoke --config`, `mason keys
 import`) and the standalone builder (`mason builder …`) are retired: the
 cluster replaces them. The maintenance commands that read the old
-distribution database stay: `mason migrate|prune|status|accounts --config
+distribution database stay: `masond migrate|prune|status|accounts --config
 <file>`, `admin-grant`, `admin-revoke`, `rewrite-teamstation-subjects` and
 `devices-inspect --config <file>` (which backfills device metadata from
 retained IPAs).
+
+Clients of standalone maestro-d (scripts, agents, JavaScript callers and
+end-to-end runners) move to Mason 2.0 as
+[docs/migrating-to-mason.md](docs/migrating-to-mason.md) says: the
+`mason` spelling of each command, signing in to a target, the renamed
+variables and files, the JavaScript client and what Mason 2.0 removed.
+
+## Licence
+
+Mason is licensed under the Apache License, Version 2.0: see `LICENSE`. The
+third-party works it includes, and their licences, are listed in `NOTICE`.
+
+## The engine
+
+`engine/` holds Mason's device engine: maestro-d (maestro-runner plus its
+daemon and hub), imported with `git subtree` and its history kept. It is
+its own Go module, `github.com/devicelab-dev/maestro-runner`, which the
+root `go.work` uses, so `go` commands work from the root or from `engine/`.
+Later 3.4.x fixes come in from maestro-d with a subtree pull:
+
+```sh
+git subtree pull --prefix=engine https://github.com/EdgeApp/maestro-d.git maestro-d-v<VERSION>
+git rev-parse 'HEAD^2' > engine/.maestro-d-import
+git commit -m 'Record the maestro-d import' engine/.maestro-d-import
+```
+
+After the pull, write the pulled maestro-d commit, the merge's second parent,
+to `engine/.maestro-d-import`, in the merge commit itself or in the commit
+right after it. When the pull stops on conflicts, write
+`git rev-parse MERGE_HEAD` there before committing the resolution, so the
+record lands in the merge commit. `make engine-cover` measures the lines changed since the merge
+whose second parent is the recorded commit, and fails, naming the file, when
+the file is missing or no merge matches.
+
+The tree under `engine/` is already maestro-d 4.0, whose daemon is split
+into `pkg/hubd` and `pkg/cli/hubcmd` with two binaries, so such a pull
+merges a 3.4.x fix into the 4.0 layout: it conflicts across `pkg/daemon`
+and `pkg/cli`, and each conflict is resolved toward the 4.0 layout, with the
+fix moved to where 4.0 keeps that code.
+
+maestro-d's own workflows (`engine/.github/`) and `engine/.goreleaser.yml`
+are deleted here, since GitHub runs only the root's workflows and the root
+`.goreleaser.yml` replaces it. When a pull edits one of them, keep the
+deletion.
+
+The root `Makefile` drives the engine:
+
+| Target                    | What it does                                                                                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `make engine-build`       | `maestro-d`, `maestro-d-hub`, `mason-engine` and `mason` in `dist/engine/bin`, the drivers in `dist/engine/drivers`; nothing in `~/.maestro-d` |
+| `make engine-gen-check`   | checks the generated command tables are current                                                                                                |
+| `make engine-vet`         | `go vet`                                                                                                                                       |
+| `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                                                                |
+| `make engine-test`        | the Go suite, with the race detector                                                                                                           |
+| `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90%                                         |
+| `make engine-import-test` | tests the import lookup behind `engine-cover` on fixture histories                                                                             |
+| `make engine-make-test`   | checks (dry runs) that `make` and `make build` in `engine/` write nothing outside the checkout                                                 |
+| `make engine-snapshot`    | goreleaser's snapshot build for Linux, macOS and Windows into `dist/goreleaser`; nothing is published                                          |
+| `make engine-check`       | gen-check, vet, lint, test, import-test and make-test                                                                                          |
+
+The binaries report the engine's version, `Version` in
+`engine/pkg/version`.
+
+Mason's CI runs the engine's checks on every push: the `engine` job runs
+gen-check, the build, vet, lint, the Go suite and the JavaScript library's
+tests on Linux, `engine-windows` the Windows file-lock tests, and
+`engine-release-build` the snapshot build.

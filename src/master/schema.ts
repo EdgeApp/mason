@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 36
+export const MASTER_SCHEMA = 47
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -817,9 +817,189 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     ) STRICT;`),
   // 36: a worker with no slots is disabled, so slots may be 0. SQLite
   // cannot change a column's check, so the table is copied.
+  (db): void => allowNoSlots(db),
+  // 37–46 are Mason 2.0's. 2.0.0-dev.1 numbered them 36–45, before 1.2.2's
+  // 36 came first; 47 gives its databases that 36.
+  // 37: a backup whose contents match the last pushed one is recorded as
+  // unchanged, and each run keeps the keyed digest of what it backed up.
+  // SQLite cannot widen a CHECK, so the table is rebuilt with its rows and
+  // ids; they keep a null digest, so the first backup after it pushes.
+  (db): void => addBackupDigest(db),
+  // 38: a key may carry a permission list, and the offline grace moves
+  // from the host setting to the cluster's.
+  (db): void => migrateClusterSetting(db),
+  // 39: test Spaces, each with a key scoped to it; the key's id, never its
+  // secret. Deleted rows are kept for the month's spend and the record.
+  // `made` is 1 once the create found the name free and sent its PUT: only
+  // then may a teardown delete a bucket of that name.
+  (db): void => createTestStorage(db),
+  // 40: test machines, asked for by platform, and their init scripts'
+  // output; the SSH certificates the relay issued for them (configuration:
+  // `machine` is the id as text, with no foreign key into the hourly
+  // machines). Rows are never deleted, so an id is never reused. Replaying
+  // an older schema number finds the tables already made. It also makes
+  // 39's test_storage: a Machines-lane database has test_machines and no
+  // test_storage.
+  (db): void => {
+    createTestStorage(db)
+    createTestMachines(db)
+  },
+  // 41: address pairs' assignments: a row per claim of a pool pair by a test
+  // machine, per span the pair's reserved IP was on a droplet outside Mason
+  // (`outside`), and per span the reserved IP was gone (`gone`). Rows are
+  // never deleted. At most one open row per pair, and at most one open claim
+  // per machine.
+  // It also makes 39's test_storage: a Pairs-lane database has
+  // address_assignments and no test_storage, and a Snapshots-lane one has
+  // neither.
+  (db): void => {
+    createTestStorage(db)
+    createAddressAssignments(db)
+  },
+  // 42: the cluster mesh: its CA (one row, saved after its backup is
+  // pushed, or unbacked without backups), the mesh certificates it issues,
+  // and each node's mesh name and port. Existing nodes keep a NULL name
+  // until their first link up names them from the handshake's host name.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS mesh_ca (
+      id INTEGER PRIMARY KEY CHECK(id=1), master_name TEXT NOT NULL,
+      certificate TEXT NOT NULL, private_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS mesh_certificates (
+      serial TEXT PRIMARY KEY, node_fingerprint TEXT NOT NULL,
+      mesh_name TEXT NOT NULL, public_key TEXT NOT NULL,
+      not_before INTEGER NOT NULL, not_after INTEGER NOT NULL,
+      issued_at INTEGER NOT NULL, revoked_at INTEGER
+    ) STRICT;`)
+    const columns = db.prepare('PRAGMA table_info(nodes)').all()
+    // Replaying an older schema number keeps the columns in place.
+    if (!columns.some((column) => column.name === 'mesh_name'))
+      db.exec('ALTER TABLE nodes ADD COLUMN mesh_name TEXT')
+    if (!columns.some((column) => column.name === 'mesh_port'))
+      db.exec('ALTER TABLE nodes ADD COLUMN mesh_port INTEGER')
+  },
+  // 43: snapshots of test machines. A machine is held `snapshotting` or
+  // `restoring` and records the snapshot it was made from; SQLite cannot
+  // widen a CHECK, so `test_machines` is rebuilt with its rows (and
+  // `test_machine_output` with it, to move its reference). Snapshots and
+  // restores keep the provider's action id, so a restarted master resumes
+  // the action. Rows are never deleted, so ids are never reused. It first
+  // makes 40's tables: a Cloud-lane database (the mesh and Device Farm) has
+  // none.
+  (db): void => {
+    createTestMachines(db)
+    migrateTestSnapshots(db)
+  },
+  // 44: Device Farm's sessions, one row per session the master's engine
+  // started: its account, holder and billed minutes, priced at the
+  // account's price per minute when it began.
   (db): void =>
     db.exec(`
-    CREATE TABLE nodes_36 (
+    CREATE TABLE IF NOT EXISTS device_farm_sessions (
+      ref TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      device TEXT NOT NULL,
+      model TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      holder TEXT,
+      started_at INTEGER NOT NULL,
+      released_at INTEGER,
+      metered_minutes REAL,
+      total_minutes REAL,
+      estimated INTEGER NOT NULL DEFAULT 0,
+      price_per_minute REAL NOT NULL
+    ) STRICT;`),
+  // 45: each node's device configuration, the master's own engine's under
+  // the master's fingerprint: the devices it shares (a device with no row
+  // is not shared) and its engine's own settings. Neither references
+  // `nodes`: a master with no co-worker has no row there for its engine.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS node_devices (
+      node TEXT NOT NULL, device TEXT NOT NULL, name TEXT,
+      description TEXT NOT NULL DEFAULT '', capabilities TEXT, shaping TEXT,
+      lease_max_seconds INTEGER,
+      unshare_after_lease INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (node, device)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS node_engines (
+      node TEXT PRIMARY KEY, settings TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) STRICT;`)
+  },
+  // 46: each Device Farm session's own session length, its account's when
+  // it began; a row from before has none and is priced under the
+  // account's current one.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(device_farm_sessions)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'session_minutes'))
+      db.exec(
+        'ALTER TABLE device_farm_sessions ADD COLUMN session_minutes REAL',
+      )
+  },
+  // 47: a database 2.0.0-dev.1 made is at 45 without 1.2.2's 36, so its
+  // nodes still refuse 0 slots; any other database's already allow it. One
+  // that 1.2.2 took to 36 before 2.0.0-dev.1 ran took that 36 for its own
+  // backup digest, which it never ran: 37 runs again for it.
+  (db): void => {
+    allowNoSlots(db)
+    addBackupDigest(db)
+  },
+]
+
+/**
+ * Migrations 37 and 47: `backup_runs` rebuilt so a run may be `unchanged`
+ * and keep its content digest. Replaying either finds it rebuilt.
+ */
+function addBackupDigest(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(backup_runs)').all()
+  // Replaying an older schema number finds the table already rebuilt.
+  if (columns.some((column) => column.name === 'content_digest')) return
+  db.exec(`
+  CREATE TABLE backup_runs_copy (
+    id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed','unchanged')),
+    kind TEXT NOT NULL DEFAULT 'commit' CHECK(kind IN ('commit','orphan')),
+    commit_sha TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1,
+    auth TEXT, content_digest TEXT
+  ) STRICT;
+  INSERT INTO backup_runs_copy(id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth)
+    SELECT id,started_at,finished_at,status,kind,commit_sha,error,attempts,auth FROM backup_runs;
+  DROP TABLE backup_runs;
+  ALTER TABLE backup_runs_copy RENAME TO backup_runs;`)
+}
+
+/**
+ * Migrations 36 and 47: `nodes` copied so slots may be 0, with the mesh
+ * columns when it has them. Nodes that already allow 0 are left alone, so
+ * replaying either changes nothing.
+ */
+function allowNoSlots(db: DatabaseSync): void {
+  const nodes = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='nodes'",
+    )
+    .get() as { sql: string } | undefined
+  if (nodes == null || !nodes.sql.includes('BETWEEN 1 AND 64')) return
+  const present = new Set(
+    (
+      db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>
+    ).map((column) => column.name),
+  )
+  const mesh = [
+    ['mesh_name', 'mesh_name TEXT'],
+    ['mesh_port', 'mesh_port INTEGER'],
+  ].filter(([name]) => present.has(name!))
+  const columns = [
+    'id,fingerprint,public_key,certificate_hash,role,host,port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots',
+    ...mesh.map(([name]) => name),
+  ].join(',')
+  db.exec(`
+    CREATE TABLE nodes_copy (
       id INTEGER PRIMARY KEY,
       fingerprint TEXT NOT NULL UNIQUE,
       public_key TEXT NOT NULL,
@@ -835,16 +1015,192 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       last_seen INTEGER,
       removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
       slots INTEGER NOT NULL DEFAULT 1 CHECK(slots BETWEEN 0 AND 64),
-      workspace_roots TEXT NOT NULL DEFAULT '[]'
+      workspace_roots TEXT NOT NULL DEFAULT '[]'${mesh.map(([, definition]) => `,\n      ${definition}`).join('')}
     ) STRICT;
-    INSERT INTO nodes_36(id,fingerprint,public_key,certificate_hash,role,host,
-      port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots)
-      SELECT id,fingerprint,public_key,certificate_hash,role,host,
-      port,name,type,labels,version,added_at,last_seen,removed,slots,workspace_roots
-      FROM nodes;
+    INSERT INTO nodes_copy(${columns}) SELECT ${columns} FROM nodes;
     DROP TABLE nodes;
-    ALTER TABLE nodes_36 RENAME TO nodes;`),
-]
+    ALTER TABLE nodes_copy RENAME TO nodes;`)
+}
+
+/**
+ * Migration 40's test machines, their output and the relay's SSH
+ * certificates, which 43 replays before its rebuild.
+ */
+function createTestMachines(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_machine_output (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS ssh_certificates (
+      serial INTEGER PRIMARY KEY, machine TEXT NOT NULL, principal TEXT NOT NULL,
+      key_fingerprint TEXT NOT NULL, valid_after INTEGER NOT NULL,
+      valid_before INTEGER NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
+    ) STRICT;`)
+}
+
+/** Migration 41's address pair assignments and their indexes. */
+function createAddressAssignments(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS address_assignments (
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL,
+      account TEXT NOT NULL, machine TEXT, droplet TEXT,
+      state TEXT NOT NULL CHECK(state IN ('pending','assigned','outside','gone','released')),
+      claimed_by TEXT NOT NULL,
+      via TEXT NOT NULL CHECK(via IN ('request','create','reconcile')),
+      created_at INTEGER NOT NULL, assigned_at INTEGER, released_at INTEGER,
+      release_via TEXT CHECK(release_via IN ('request','destroy','ttl','stuck','create-failed','host-key-mismatch','outside','missed','failed','reconcile','removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_pair
+      ON address_assignments(name) WHERE state IN ('pending','assigned','outside','gone');
+    CREATE UNIQUE INDEX IF NOT EXISTS address_assignments_open_machine
+      ON address_assignments(machine) WHERE state IN ('pending','assigned');`)
+}
+
+/** Migration 39's test Spaces table and index, which 40 and 41 replay. */
+function createTestStorage(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS test_storage (
+      name TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      region TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      key_id TEXT,
+      owner TEXT NOT NULL,
+      owner_label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('creating','ready','deleting','deleted')),
+      error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      delete_reason TEXT CHECK(delete_reason IN ('deleted','expired','ownerGone','abandoned','missing','failedCreate')),
+      bytes INTEGER NOT NULL DEFAULT 0,
+      measured_at INTEGER,
+      made INTEGER NOT NULL DEFAULT 0 CHECK(made IN (0,1))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_storage_state ON test_storage(state, expires_at);`)
+}
+
+/**
+ * Migration 43, in the migration's transaction with foreign keys on.
+ * Replaying it on a database that already has `from_snapshot` rebuilds
+ * nothing.
+ */
+function migrateTestSnapshots(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(test_machines)').all()
+  if (!columns.some((column) => column.name === 'from_snapshot'))
+    db.exec(`
+    ALTER TABLE test_machines RENAME TO test_machines_old;
+    CREATE TABLE test_machines (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, creator_account INTEGER, project TEXT,
+      purpose TEXT NOT NULL, labels TEXT NOT NULL, request TEXT NOT NULL,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      provider TEXT NOT NULL, account TEXT, region TEXT NOT NULL, size TEXT NOT NULL,
+      cores INTEGER NOT NULL, memory_gb REAL NOT NULL, disk_gb REAL NOT NULL,
+      price_hourly REAL NOT NULL, capabilities TEXT NOT NULL,
+      reach TEXT NOT NULL CHECK(reach IN ('inbound','outbound')),
+      provider_id TEXT, address TEXT, port INTEGER, host_key TEXT NOT NULL,
+      machine_key TEXT NOT NULL, reach_token_hash TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','initializing','ready','init-failed','snapshotting','restoring','destroying','destroyed')),
+      reason TEXT, init_script TEXT, init_sha256 TEXT, init_exit INTEGER,
+      created_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER NOT NULL,
+      destroyed_at INTEGER, from_snapshot TEXT
+    ) STRICT;
+    INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at)
+      SELECT id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,provider_id,address,port,host_key,machine_key,reach_token_hash,state,reason,init_script,init_sha256,init_exit,created_at,ready_at,expires_at,destroyed_at FROM test_machines_old;
+    CREATE TABLE test_machine_output_new (
+      machine TEXT NOT NULL REFERENCES test_machines(id), seq INTEGER NOT NULL,
+      at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(machine, seq)
+    ) STRICT;
+    INSERT INTO test_machine_output_new(machine,seq,at,data)
+      SELECT machine,seq,at,data FROM test_machine_output;
+    DROP TABLE test_machine_output;
+    DROP TABLE test_machines_old;
+    ALTER TABLE test_machine_output_new RENAME TO test_machine_output;`)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS test_machines_state ON test_machines(state);
+    CREATE INDEX IF NOT EXISTS test_machines_owner ON test_machines(owner);
+    CREATE TABLE IF NOT EXISTS test_snapshots (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, machine TEXT NOT NULL,
+      creator TEXT NOT NULL, creator_account INTEGER,
+      provider TEXT NOT NULL, account TEXT,
+      provider_id TEXT, provider_name TEXT NOT NULL, action_id TEXT,
+      os TEXT NOT NULL, version TEXT NOT NULL, arch TEXT NOT NULL,
+      size TEXT NOT NULL, region TEXT NOT NULL, regions TEXT,
+      size_gb REAL, min_disk_gb REAL,
+      mode TEXT NOT NULL CHECK(mode IN ('live','stop')),
+      prior_state TEXT,
+      state TEXT NOT NULL CHECK(state IN ('creating','available','failed','deleting','deleted')),
+      reason TEXT, ttl_hours INTEGER,
+      created_at INTEGER NOT NULL, completed_at INTEGER, expires_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      deleted_via TEXT CHECK(deleted_via IN ('request','ttl')),
+      delete_attempts INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS test_snapshots_live_name
+      ON test_snapshots(name) WHERE state IN ('creating','available');
+    CREATE INDEX IF NOT EXISTS test_snapshots_machine ON test_snapshots(machine);
+    CREATE INDEX IF NOT EXISTS test_snapshots_state ON test_snapshots(state);
+    CREATE TABLE IF NOT EXISTS test_restores (
+      id INTEGER PRIMARY KEY, machine TEXT NOT NULL, snapshot TEXT NOT NULL,
+      actor TEXT NOT NULL, prior_state TEXT NOT NULL, action_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('running','done','failed')),
+      reason TEXT, started_at INTEGER NOT NULL, ended_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_restores_machine ON test_restores(machine);`)
+}
+
+/**
+ * Migration 38: `api_keys.permissions` (NULL: no list), and the `host`
+ * setting's `offlineGraceHours` moved to a `cluster` row, the rest of
+ * `host` kept. With no host row, no cluster row is written: the area's
+ * default answers. The host hears of both rows through the change log.
+ */
+function migrateClusterSetting(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(api_keys)').all()
+  // Replaying an older schema number keeps the column in place.
+  if (!columns.some((column) => column.name === 'permissions'))
+    db.exec('ALTER TABLE api_keys ADD COLUMN permissions TEXT')
+  const row = db
+    .prepare(
+      "SELECT value,updated_at,updated_by FROM settings WHERE area='host'",
+    )
+    .get() as
+    | { value: string; updated_at: number; updated_by: string }
+    | undefined
+  if (row == null) return
+  const host = JSON.parse(row.value) as Record<string, unknown>
+  if (!('offlineGraceHours' in host)) return
+  const { offlineGraceHours, ...rest } = host
+  db.prepare(
+    "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('cluster',?,?,?) ON CONFLICT(area) DO NOTHING",
+  ).run(JSON.stringify({ offlineGraceHours }), row.updated_at, row.updated_by)
+  db.prepare("UPDATE settings SET value=? WHERE area='host'").run(
+    JSON.stringify(rest),
+  )
+  const change = db.prepare(
+    "INSERT INTO change_log(entity,key,operation,at) VALUES('setting',?,'put',?)",
+  )
+  change.run('cluster', Date.now())
+  change.run('host', Date.now())
+}
 
 /** Moves `account_addresses` into `account_emails` (migration 34). */
 function migrateEmails(db: DatabaseSync): void {

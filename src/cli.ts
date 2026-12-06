@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { backfillDevices } from './devices/backfill.js'
 import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'

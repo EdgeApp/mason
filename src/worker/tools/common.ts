@@ -17,6 +17,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { open as openZip, type Entry, type ZipFile } from 'yauzl'
 import { baseEnvironment } from '../../builder/config.js'
+import { watchStdin } from '../../childInput.js'
 
 const run = promisify(execFile)
 
@@ -252,7 +253,9 @@ export async function step(
           context.log(stdout.endsWith('\n') ? stdout : stdout + '\n')
         if (stderr !== '')
           context.log(stderr.endsWith('\n') ? stderr : stderr + '\n')
-        if (error != null)
+        const failure = stdinFailure()
+        if (failure != null) reject(failure)
+        else if (error != null)
           reject(
             new Error(
               `${path.basename(file)} exited with ${String(error.code ?? error.message)}`,
@@ -261,6 +264,10 @@ export async function step(
         else resolve()
       },
     )
+    // A stdin error other than EPIPE or ECONNRESET stops the step's program;
+    // the callback above, which runs once it has exited, fails the step with
+    // that error.
+    const stdinFailure = watchStdin(child.stdin, () => child.kill())
     if (input != null) child.stdin?.end(input)
     else child.stdin?.end()
   })

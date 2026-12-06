@@ -26,8 +26,8 @@ const MAX_FRAME = 8 * 1024 * 1024
 const PAGE_BACKLOG = 1024 * 1024
 /** Live streams one link carries at once. */
 export const MAX_LIVE_STREAMS = 256
-/** A bearer header with a key's token: `mason_v1_<id>.<secret>`, or an imported builder token. */
-const BEARER =
+/** A bearer header with a key's token: `mason_v1_<id>.<secret>`, or an imported builder token. The only credential the host passes on, here and to ssh.forward. */
+export const BEARER =
   /^Bearer (mason_v1_[a-f0-9]{32}\.[A-Za-z0-9_-]{43}|[a-f0-9]{64})$/
 /** Why a master that serves no live pages (an older one) refuses the stream. */
 const UNSERVED = /(^live is not allowed$)|does not serve live pages/

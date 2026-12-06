@@ -253,12 +253,19 @@ describe('Node identity and data directory', function () {
         'worker',
         '--data',
         dir,
+        '--port',
+        '0',
         '--link-port',
         '0',
         '--listen',
         '127.0.0.1',
       ],
-      { stdio: ['ignore', 'pipe', 'inherit'] },
+      {
+        stdio: ['ignore', 'pipe', 'inherit'],
+        // A worker runs its device engine; this one finds none, so no
+        // mason-engine a build left in the checkout ever starts here.
+        env: { ...process.env, MASON_ENGINE_BIN: path.join(dir, 'no-engine') },
+      },
     )
     let output = ''
     child.stdout.setEncoding('utf8')
@@ -332,6 +339,35 @@ describe('Node identity and data directory', function () {
       writeFileSync(path.join(dir, 'control.sock'), 'not a socket')
       await assert.rejects(serveControl(dir, {}), /not a socket/)
     } finally {
+      rmSync(short, { recursive: true, force: true })
+    }
+  })
+
+  it('holds the owner-only umask only while the control socket binds', async () => {
+    // process.umask(mask) returns the mask it replaces: read and put back.
+    const currentUmask = (): number => {
+      const mask = process.umask(0o022)
+      process.umask(mask)
+      return mask
+    }
+    const short = mkdtempSync(path.join(realpathSync('/tmp'), 'mason-'))
+    const previous = process.umask(0o022)
+    let server: Awaited<ReturnType<typeof serveControl>> | undefined
+    try {
+      const dir = prepareDataDir(path.join(short, 'd'))
+      const starting = serveControl(dir, {})
+      // The socket is bound; 'listening' is still to come. What the process
+      // makes meanwhile (a backup's scratch directory) keeps its own umask.
+      const during = currentUmask()
+      mkdirSync(path.join(short, 'meanwhile'))
+      server = await starting
+      assert.equal(during, 0o022)
+      assert.equal(currentUmask(), 0o022)
+      assert.equal(statSync(path.join(short, 'meanwhile')).mode & 0o777, 0o755)
+      assert.equal(lstatSync(server.path).mode & 0o777, 0o600)
+    } finally {
+      await server?.close()
+      process.umask(previous)
       rmSync(short, { recursive: true, force: true })
     }
   })

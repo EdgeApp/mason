@@ -1,0 +1,62 @@
+{
+  "argv": [
+    "cloud",
+    "accounts",
+    "check",
+    "nomac-golden"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "cloud.accounts.check",
+      "args": {
+        "id": "nomac-golden"
+      }
+    },
+    "result": {
+      "id": "nomac-golden",
+      "name": "Golden",
+      "provider": "nomac",
+      "key": {
+        "set": true
+      },
+      "adminKeyed": true,
+      "check": {
+        "state": "ok",
+        "checkedAt": 1796000000000,
+        "nomac": {
+          "credit": 12.345,
+          "spendableSeconds": 3600,
+          "concurrency": 2,
+          "spendingBlocked": false
+        }
+      }
+    }
+  },
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/v2/cloud/accounts/nomac-golden/check",
+      "status": 200,
+      "answer": {
+        "id": "nomac-golden",
+        "name": "Golden",
+        "provider": "nomac",
+        "key": {
+          "set": true
+        },
+        "adminKeyed": true,
+        "check": {
+          "state": "ok",
+          "checkedAt": 1796000000000,
+          "nomac": {
+            "credit": 12.345,
+            "spendableSeconds": 3600,
+            "concurrency": 2,
+            "spendingBlocked": false
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "releases",
+    "list"
+  ],
+  "synthetic": true,
+  "control": {
+    "request": {
+      "command": "releases.list",
+      "args": {}
+    },
+    "result": [
+      {
+        "version": "1.2.2",
+        "platforms": [
+          "darwin-arm64",
+          "linux-x64"
+        ],
+        "current": true
+      },
+      {
+        "version": "1.2.1",
+        "platforms": [
+          "linux-x64"
+        ],
+        "current": false
+      }
+    ]
+  }
+}

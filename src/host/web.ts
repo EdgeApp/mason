@@ -12,7 +12,9 @@ import {
 } from '../auth/routes.js'
 import { LinkError, type Link } from '../link/link.js'
 import type { Session } from '../auth/accounts.js'
-import { forwardRoutes } from './forward.js'
+import { forwardRoutes, sessionRequestProven } from './forward.js'
+import { hostDeviceTicketRoutes } from './deviceTickets.js'
+import { hostPrincipalsApi } from './principals.js'
 import { deviceCallbackRoutes } from '../devices/routes.js'
 import { nodeWebApp, type WebAppContext } from '../node/webApp.js'
 import { storedDetails } from '../master/projectDetails.js'
@@ -40,7 +42,11 @@ import {
   type PageNode,
   type PageSubject,
 } from '../node/webRoutes.js'
-import { hostReader } from './reads.js'
+import { hostAuthenticate, hostReader } from './reads.js'
+import type { Actor } from '../master/roles.js'
+import { testDevicesRoutes } from '../node/testDevices.js'
+import { cliVersionGate } from '../shared/cliVersion.js'
+import { version } from '../version.js'
 
 /** The signed-in person's role on the host, from its cache. */
 function hostRole(host: HostRuntime, req: express.Request): Role | undefined {
@@ -339,7 +345,44 @@ function unavailable(
   res.status(503).type('text/plain').send(text)
 }
 
-const WAITING = 'This Mason host is waiting for its master.'
+/** Why a host with no master yet answers 503. */
+export const WAITING = 'This Mason host is waiting for its master.'
+
+/**
+ * The caller of the host's test devices: a key from the host's replica or a
+ * host session, as for its reads; a session's request that changes
+ * something also needs a same-origin `Origin` and its `x-mason-csrf` proof,
+ * as the forwarder asks.
+ */
+function hostTestDevicesAuth(host: HostRuntime): express.RequestHandler {
+  const authenticate = hostAuthenticate(host)
+  return (req, res, next) => {
+    authenticate(req, res, () => {
+      const actor = res.locals.actor as Actor
+      if (
+        !actor.label.startsWith('account:') ||
+        req.method === 'GET' ||
+        req.method === 'HEAD'
+      ) {
+        next()
+        return
+      }
+      const context = sessionContext(req, host.accounts)
+      if (
+        context == null ||
+        !sessionRequestProven(
+          req,
+          context.session.csrf,
+          req.get('x-mason-csrf'),
+        )
+      ) {
+        res.status(403).json({ error: 'Invalid request proof' })
+        return
+      }
+      next()
+    })
+  }
+}
 
 /** The host's public web listener: catalog, installs and sign-in from its cache. */
 export function hostApp(
@@ -349,12 +392,23 @@ export function hostApp(
   const host = context.host
   // Before every gate: the web app reads it while the host waits or is in maintenance.
   app.use(nodeInfoRoutes(() => hostNodeInfo(host, context)))
+  // A CLI this host does not accept is 426 before anything else; one it
+  // forwards meets the master's gate as well.
+  app.use(cliVersionGate('host', context.version ?? version))
   if (host == null) {
     app.use((req, res) => {
       unavailable(req, res, WAITING)
     })
     return app
   }
+  // The device engine's API is this host's own, never forwarded to the
+  // master, and comes before any body parser: bodies stream through.
+  app.use(
+    testDevicesRoutes({
+      engine: () => context.testDevices?.(),
+      authenticate: hostTestDevicesAuth(host),
+    }),
+  )
   // Webhooks are relayed or kept for the master even past the grace window, and
   // stages upload and fetch artifacts by their tokens and grants.
   app.use(host.webhooks.routes())
@@ -367,6 +421,10 @@ export function hostApp(
   app.use(host.builds.routes(host.accounts))
   app.use(readApi(hostReader(host, context)))
   app.use(hostCatalogApi(host))
+  // Tickets for worker pages: the host's session, minted by the master.
+  app.use(hostDeviceTicketRoutes(host))
+  // Lease holders' names, from the cache.
+  app.use(hostPrincipalsApi(host))
   app.use(forwardRoutes(host))
   app.use((req, res, next) => {
     if (host.cache.host() == null) {
