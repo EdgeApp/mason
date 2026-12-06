@@ -15,3 +15,7 @@ masonConfig.json
 npm/mason-cli/dist/
 npm/mason/dist/
 types/mason/dist/
+# The UDM conditioner's coverage venv and Python caches
+/.venv-udm/
+.coverage
+__pycache__/

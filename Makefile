@@ -1,7 +1,7 @@
 # Mason's engine: maestro-d, imported at engine/ with git subtree. These
 # targets drive engine/ from the root and pin the tools they use.
 
-.PHONY: engine-build engine-make-test engine-gen-check engine-vet engine-lint engine-test engine-cover engine-import-test engine-snapshot engine-check
+.PHONY: engine-build engine-make-test engine-gen-check engine-vet engine-lint engine-test engine-cover engine-import-test engine-snapshot engine-check udm-test udm-cover
 
 # The binaries report the engine's own version, not Mason's tags.
 ENGINE_VERSION := $(shell sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' engine/pkg/version/version.go)
@@ -79,3 +79,21 @@ engine-snapshot:
 	$(GORELEASER) release --snapshot --clean
 
 engine-check: engine-gen-check engine-vet engine-lint engine-test engine-import-test engine-make-test
+
+# The UDM conditioner (udm-conditioner/): a stdlib-only Python package. Both
+# targets put its src/ on the path, and -t makes the tests importable as
+# tests.*, so no test edits sys.path.
+UDM_TESTS := -m unittest discover -s udm-conditioner/tests -t udm-conditioner
+UDM_VENV := .venv-udm
+
+udm-test:
+	PYTHONPATH=udm-conditioner/src python3 $(UDM_TESTS)
+
+$(UDM_VENV)/bin/coverage:
+	python3 -m venv $(UDM_VENV)
+	$(UDM_VENV)/bin/pip install --quiet coverage
+
+# Branch coverage of udm-conditioner/src, failing under 90%.
+udm-cover: $(UDM_VENV)/bin/coverage
+	PYTHONPATH=udm-conditioner/src $(UDM_VENV)/bin/coverage run --branch --source udm-conditioner/src $(UDM_TESTS)
+	$(UDM_VENV)/bin/coverage report --fail-under=90

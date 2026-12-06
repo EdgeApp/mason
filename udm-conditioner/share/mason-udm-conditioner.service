@@ -1,0 +1,17 @@
+[Unit]
+Description=Mason UDM conditioner - per-device network shaping on the test VLANs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# COND_IFACES (the test VLAN bridges, never br0) and COND_PORT, written by setup.
+EnvironmentFile=/persistent/mason-udm-conditioner/env
+ExecStart=/persistent/mason-udm-conditioner/current/bin/mason-udm-conditioner serve
+# A stopped conditioner leaves nothing behind on the gateway: no hooks, no IFB devices.
+ExecStopPost=/persistent/mason-udm-conditioner/current/bin/mason-udm-conditioner --teardown
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

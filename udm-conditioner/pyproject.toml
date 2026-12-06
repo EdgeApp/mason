@@ -1,0 +1,19 @@
+# The release build stamps version from ../package.json.
+[project]
+name = "mason-udm-conditioner"
+version = "2.0.0"
+description = "Per-device network shaping on a UniFi Dream Machine, paired with Mason"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+license = { text = "Apache-2.0" }
+
+[project.scripts]
+mason-udm-conditioner = "mason_udm_conditioner.__main__:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

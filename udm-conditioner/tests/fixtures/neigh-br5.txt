@@ -1,0 +1,3 @@
+10.10.5.10 lladdr AA:BB:CC:00:00:01 REACHABLE
+10.10.5.11 lladdr aa:bb:cc:00:00:02 STALE
+10.10.5.99  FAILED
