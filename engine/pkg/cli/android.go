@@ -231,7 +231,7 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 		PlatformName: "Android",
 		DeviceName:   info.Model,
 	}
-	if err := client.CreateSession(caps); err != nil {
+	if err := startUIA2Session(client, caps, cfg); err != nil {
 		logger.Error("Failed to create session: %v", err)
 		if stopErr := dev.StopUIAutomator2(); stopErr != nil {
 			logger.Warn("failed to stop UIAutomator2 after session failure: %v", stopErr)
@@ -240,31 +240,6 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 	}
 	logger.Info("Session created successfully: %s", client.SessionID())
 	printSetupSuccess("Session created")
-
-	// Set waitForIdle timeout - configurable via --wait-for-idle-timeout or config.yaml
-	// Default is 5000ms which balances speed and reliability
-	// Set to 0 to disable (faster but may miss animations)
-	//
-	// enableMultiWindows=true makes the server's page source and element search
-	// span ALL accessibility windows, not just the focused one. Without it,
-	// content in a separate window — AlertDialogs, permission prompts, and
-	// Material ExposedDropdownMenu / Spinner popups (ListPopupWindow) — is
-	// invisible, so tapOn an item reports "no such element" even though it is on
-	// screen (issue #93). Stock Maestro's instrumentation always traverses all
-	// windows; this aligns the uiautomator2 driver with that behavior.
-	if err := client.SetAppiumSettings(map[string]interface{}{
-		"waitForIdleTimeout": cfg.WaitForIdleTimeout,
-		"enableMultiWindows": true,
-	}); err != nil {
-		fmt.Printf("  %s⚠%s Warning: failed to set appium settings: %v\n", color(colorYellow), color(colorReset), err)
-	}
-
-	// Enable server-side element polling (implicitWait=100ms).
-	// Each FindElement call polls on-device for up to 100ms before returning,
-	// catching elements that appear mid-animation without extra round-trips.
-	if err := client.SetImplicitWait(100 * time.Millisecond); err != nil {
-		fmt.Printf("  %s⚠%s Warning: failed to set implicit wait: %v\n", color(colorYellow), color(colorReset), err)
-	}
 
 	// 5. Query app version and build number from device if appId is known
 	appVersion, appBuild := "", ""
@@ -311,6 +286,7 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 		AppBuild:     appBuild,
 	}
 	driver := uia2driver.New(client, platformInfo, dev)
+	driver.SetSessionRecovery(uia2RecoveryHook(client, caps, cfg, uia2RestartFunc(dev, uia2Cfg)))
 
 	// Cleanup function (silent)
 	cleanup := func() {
@@ -323,6 +299,120 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 	}
 
 	return driver, cleanup, nil
+}
+
+// uia2SessionClient is what startUIA2Session and the session-recovery hook
+// need of a UiAutomator2 client; *uiautomator2.Client satisfies it.
+type uia2SessionClient interface {
+	Status() (bool, error)
+	CreateSession(caps uiautomator2.Capabilities) error
+	SetAppiumSettings(settings map[string]interface{}) error
+	SetImplicitWait(timeout time.Duration) error
+	FindElements(strategy, selector string) ([]*uiautomator2.Element, error)
+}
+
+// startUIA2Session creates the UiAutomator2 session and configures it: the
+// attach's own setup, and the session-recovery hook's when it brings a
+// session back. Only the session's creation can fail it; the settings and
+// the implicit wait warn.
+func startUIA2Session(client uia2SessionClient, caps uiautomator2.Capabilities, cfg *RunConfig) error {
+	if err := client.CreateSession(caps); err != nil {
+		return err
+	}
+
+	// Set waitForIdle timeout - configurable via --wait-for-idle-timeout or config.yaml
+	// Default is 5000ms which balances speed and reliability
+	// Set to 0 to disable (faster but may miss animations)
+	//
+	// enableMultiWindows=true makes the server's page source and element search
+	// span ALL accessibility windows, not just the focused one. Without it,
+	// content in a separate window — AlertDialogs, permission prompts, and
+	// Material ExposedDropdownMenu / Spinner popups (ListPopupWindow) — is
+	// invisible, so tapOn an item reports "no such element" even though it is on
+	// screen (issue #93). Stock Maestro's instrumentation always traverses all
+	// windows; this aligns the uiautomator2 driver with that behavior.
+	if err := client.SetAppiumSettings(map[string]interface{}{
+		"waitForIdleTimeout": cfg.WaitForIdleTimeout,
+		"enableMultiWindows": true,
+	}); err != nil {
+		logger.Warn("failed to set appium settings: %v", err)
+		fmt.Printf("  %s⚠%s Warning: failed to set appium settings: %v\n", color(colorYellow), color(colorReset), err)
+	}
+
+	// Enable server-side element polling (implicitWait=100ms).
+	// Each FindElement call polls on-device for up to 100ms before returning,
+	// catching elements that appear mid-animation without extra round-trips.
+	if err := client.SetImplicitWait(100 * time.Millisecond); err != nil {
+		logger.Warn("failed to set implicit wait: %v", err)
+		fmt.Printf("  %s⚠%s Warning: failed to set implicit wait: %v\n", color(colorYellow), color(colorReset), err)
+	}
+	return nil
+}
+
+// uia2RecoveryProbeID is an id no app has: looking it up goes through the
+// session and UiAutomation, and answers an empty list while both work.
+const uia2RecoveryProbeID = "mason:id/recovery-probe"
+
+// uia2RecoveryHook is the uiautomator2 driver's session-recovery hook
+// (Driver.SetSessionRecovery), run after a uiautomator dump. /status alone
+// does not show a working server: it is answered without UiAutomation or the
+// session, so a ready status is followed by a lookup through the session.
+//   - ready, and the lookup answers: nothing to do;
+//   - not ready, or the lookup fails: the session is created again;
+//   - /status unreachable (the dump or a stop ended the instrumentation):
+//     restart brings the server back on the same address, then the session
+//     is created again. A restart error is returned before any session.
+func uia2RecoveryHook(client uia2SessionClient, caps uiautomator2.Capabilities, cfg *RunConfig, restart func() error) func() error {
+	return func() error {
+		ready, err := client.Status()
+		switch {
+		case err != nil:
+			logger.Warn("uiautomator2: server unreachable after uiautomator dump (%v); restarting the instrumentation", err)
+			if err := restart(); err != nil {
+				return fmt.Errorf("restart UIAutomator2: %w", err)
+			}
+		case !ready:
+			logger.Warn("uiautomator2: server not ready after uiautomator dump (status not ready); creating the session again")
+		default:
+			_, probeErr := client.FindElements("id", uia2RecoveryProbeID)
+			if probeErr == nil {
+				return nil
+			}
+			logger.Warn("uiautomator2: server not ready after uiautomator dump (%v); creating the session again", probeErr)
+		}
+		if err := startUIA2Session(client, caps, cfg); err != nil {
+			return fmt.Errorf("create session: %w", err)
+		}
+		logger.Info("uiautomator2: session created again after uiautomator dump")
+		return nil
+	}
+}
+
+// uia2Device is what uia2RestartFunc needs of the attached device;
+// *device.AndroidDevice satisfies it.
+type uia2Device interface {
+	StartUIAutomator2(cfg device.UIAutomator2Config) error
+	IsUIAutomator2Running() bool
+	SocketPath() string
+	LocalPort() int
+}
+
+// uia2RestartFunc restarts the UiAutomator2 instrumentation with the
+// attach's configuration on the address the attach used, so the attach's
+// client, whose dialer or base URL is that address, reaches the new server.
+func uia2RestartFunc(dev uia2Device, uia2Cfg device.UIAutomator2Config) func() error {
+	restartCfg := uia2Cfg
+	restartCfg.SocketPath = dev.SocketPath()
+	restartCfg.LocalPort = dev.LocalPort()
+	return func() error {
+		if err := dev.StartUIAutomator2(restartCfg); err != nil {
+			return err
+		}
+		if !dev.IsUIAutomator2Running() {
+			return fmt.Errorf("UIAutomator2 server not responding after restart")
+		}
+		return nil
+	}
 }
 
 // noAndroidDevicesMessage explains what to do about having no usable device.
