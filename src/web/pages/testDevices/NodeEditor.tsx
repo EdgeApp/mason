@@ -429,6 +429,10 @@ export function NodeEditor({
               {applied != null && (
                 <StatusPill status={applied.status} label={applied.label} />
               )}
+              {/* The Xcode first: a failed build's error can be long. */}
+              {wda != null && view.wda?.xcode != null && (
+                <span className="m-secondary">{view.wda.xcode}</span>
+              )}
               {wda != null && (
                 <StatusPill status={wda.status} label={wda.label} />
               )}

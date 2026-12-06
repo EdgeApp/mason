@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { describe, it } from 'mocha'
+import type { XcodeInstall } from '../worker/tools/versions.js'
+import {
+  chooseXcode,
+  installedXcodes,
+  readIphoneSdk,
+  type InstalledXcode,
+} from './xcodeChoice.js'
+
+const root = (name: string): string =>
+  mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
+
+function xcode(version: string, sdk: string, beta = false): InstalledXcode {
+  const app = `/Applications/Xcode-${version}${beta ? '-beta' : ''}.app`
+  return {
+    name: `Xcode ${version}${beta ? ' beta' : ''}`,
+    version,
+    path: app,
+    beta,
+    sdk,
+    developerDir: `${app}/Contents/Developer`,
+  }
+}
+
+const chosen = (
+  xcodes: InstalledXcode[],
+  ios: string[],
+): string | undefined => {
+  const choice = chooseXcode(xcodes, ios, 'kefir')
+  return 'xcode' in choice ? choice.xcode.path : undefined
+}
+
+describe('The Xcode a node builds WebDriverAgent with', () => {
+  it('is the newest whose iPhoneOS SDK covers every shared iPhone', () => {
+    const x26 = xcode('26.6', '26.6')
+    const x27 = xcode('27.1', '27.1')
+    assert.equal(chosen([x26, x27], ['26.6']), x27.path)
+    assert.equal(chosen([x27, x26], ['26.6']), x27.path)
+    // A patch release of iOS needs only its major.minor.
+    assert.equal(chosen([x26], ['26.6.1']), x26.path)
+    // Two iOS versions: the one that covers both.
+    assert.equal(chosen([x26, x27], ['18.6', '27.1']), x27.path)
+  })
+
+  it('names the Xcode each uncovered iOS version needs when none covers them all', () => {
+    const xcodes = [xcode('26.6', '26.6'), xcode('27.1', '27.1')]
+    assert.deepEqual(chooseXcode(xcodes, ['26.6', '27.2'], 'kefir'), {
+      needs: [{ ios: '27.2', sdk: '27.2' }],
+      message:
+        'No Xcode on kefir builds for iOS 27.2: install Xcode 27.2 or newer (Settings → Nodes)',
+    })
+    assert.deepEqual(chooseXcode(xcodes, ['27.2', '99.0.1'], 'kefir'), {
+      needs: [
+        { ios: '27.2', sdk: '27.2' },
+        { ios: '99.0.1', sdk: '99.0' },
+      ],
+      message:
+        'No Xcode on kefir builds for iOS 27.2: install Xcode 27.2 or newer; for iOS 99.0.1: install Xcode 99.0 or newer (Settings → Nodes)',
+    })
+  })
+
+  it('takes a release before a beta of the same SDK, and the newest across SDKs even when it is a beta', () => {
+    const release = xcode('27.1', '27.1')
+    const beta = xcode('27.1', '27.1', true)
+    assert.equal(chosen([beta, release], ['26.6']), release.path)
+    assert.equal(chosen([release, beta], ['26.6']), release.path)
+    const newerBeta = xcode('27.1', '27.1', true)
+    assert.equal(
+      chosen([xcode('26.6', '26.6'), newerBeta], ['26.6']),
+      newerBeta.path,
+    )
+    // A beta alone that covers is the choice.
+    assert.equal(chosen([beta], ['27.0']), beta.path)
+    // Same SDK and both releases: the newer Xcode, then the path.
+    const a = { ...xcode('27.1', '27.1'), path: '/Applications/Xcode-a.app' }
+    const b = { ...xcode('27.1.1', '27.1'), path: '/Applications/Xcode-b.app' }
+    assert.equal(chosen([a, b], ['26.6']), b.path)
+    const c = { ...a, path: '/Applications/Xcode-c.app' }
+    assert.equal(chosen([c, a], ['26.6']), a.path)
+  })
+
+  it('with no Xcode at all, every iOS version is uncovered; an iOS version that does not read as one asks nothing', () => {
+    assert.deepEqual(chooseXcode([], ['26.6'], 'mini'), {
+      needs: [{ ios: '26.6', sdk: '26.6' }],
+      message:
+        'No Xcode on mini builds for iOS 26.6: install Xcode 26.6 or newer (Settings → Nodes)',
+    })
+    assert.equal(
+      chosen([xcode('26.6', '26.6')], ['unknown', '17']),
+      '/Applications/Xcode-26.6.app',
+    )
+    // An Xcode whose SDK does not read as a version is never chosen.
+    assert.equal(chosen([xcode('26.6', 'n/a')], ['17.0']), undefined)
+  })
+
+  it('lists each installed Xcode with its SDK, read once per app and version; one whose SDK cannot be read is skipped', async () => {
+    const installs: XcodeInstall[] = [
+      { version: '26.6', build: '17F1', path: '/A/Xcode.app', beta: false },
+      { version: '27.1', build: '27A1', path: '/A/Xcode-27.1.app', beta: true },
+      { version: '25.0', build: '25A1', path: '/A/Xcode-25.app', beta: false },
+      { version: '24.0', build: '24A1', path: '/A/Xcode-24.app', beta: false },
+    ]
+    const reads: string[] = []
+    const cache = new Map<string, Promise<string | undefined>>()
+    const readSdk = async (developerDir: string): Promise<string> => {
+      reads.push(developerDir)
+      if (developerDir.startsWith('/A/Xcode-25.app'))
+        throw new Error('xcodebuild: error: SDK "iphoneos" cannot be located')
+      if (developerDir.startsWith('/A/Xcode-24.app')) return 'garbage'
+      return developerDir.includes('27.1') ? '27.1' : '26.5'
+    }
+    const listed = await installedXcodes({
+      scan: () => installs,
+      readSdk,
+      cache,
+    })
+    assert.deepEqual(listed, [
+      {
+        name: 'Xcode 26.6',
+        version: '26.6',
+        path: '/A/Xcode.app',
+        beta: false,
+        sdk: '26.5',
+        developerDir: '/A/Xcode.app/Contents/Developer',
+      },
+      {
+        name: 'Xcode 27.1 beta',
+        version: '27.1',
+        path: '/A/Xcode-27.1.app',
+        beta: true,
+        sdk: '27.1',
+        developerDir: '/A/Xcode-27.1.app/Contents/Developer',
+      },
+    ])
+    assert.equal(reads.length, 4)
+    // Read again: nothing is asked; a new version at the same path is.
+    await installedXcodes({ scan: () => installs, readSdk, cache })
+    assert.equal(reads.length, 4)
+    await installedXcodes({
+      scan: () => [{ ...installs[0]!, version: '26.7' }],
+      readSdk,
+      cache,
+    })
+    assert.equal(reads.length, 5)
+  })
+
+  it('reads an SDK with xcodebuild and that Xcode’s DEVELOPER_DIR, and scans /Applications by default', async () => {
+    const dir = root('xcode-choice-')
+    const bin = path.join(dir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(
+      path.join(bin, 'xcodebuild'),
+      [
+        '#!/bin/sh',
+        'case "$DEVELOPER_DIR" in */Broken.app/*) exit 1;; esac',
+        'echo "$* from $DEVELOPER_DIR"',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    const previous = process.env.PATH
+    process.env.PATH = `${bin}:${previous ?? ''}`
+    try {
+      assert.equal(
+        await readIphoneSdk('/Applications/X.app/Contents/Developer'),
+        '-version -sdk iphoneos SDKVersion from /Applications/X.app/Contents/Developer',
+      )
+      await assert.rejects(
+        readIphoneSdk('/Applications/Broken.app/Contents/Developer'),
+      )
+      // The default scan and reader: whatever this machine has, each with an SDK that reads.
+      for (const found of await installedXcodes({ cache: new Map() }))
+        assert.fail(
+          `the fake xcodebuild reads no SDK, yet ${found.path} was listed`,
+        )
+    } finally {
+      process.env.PATH = previous
+    }
+  })
+})

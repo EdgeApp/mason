@@ -83,6 +83,8 @@ export interface FakeEngineStart {
   seed?: boolean
   /** Its `PATH`, which masond's adb path puts a directory first on. */
   path?: string
+  /** Its `DEVELOPER_DIR`, which masond's Xcode choice sets. */
+  developerDir?: string
 }
 
 /**
@@ -950,6 +952,9 @@ async function serve(argv: string[]): Promise<void> {
       ),
     ),
     ...(process.env.PATH == null ? {} : { path: process.env.PATH }),
+    ...(process.env.DEVELOPER_DIR == null
+      ? {}
+      : { developerDir: process.env.DEVELOPER_DIR }),
   }
   let principalKey: Buffer | undefined
   if (existsSync(keyFile)) {

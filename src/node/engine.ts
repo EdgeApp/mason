@@ -357,10 +357,12 @@ export class EngineSupervisor {
   private healthTimer: unknown
   private stopping = false
   private exited: Promise<void> = Promise.resolve()
-  /** The engine stopped by `restartAs` or `setPathPrefix`, which starts again at once. */
+  /** The engine stopped by `restartAs`, `setPathPrefix` or `setDeveloperDir`, which starts again at once. */
   private renaming: ChildProcess | undefined
   /** The directory masond puts first on the engine's `PATH`. */
   private pathPrefix: string | undefined
+  /** The Xcode the engine runs with (`DEVELOPER_DIR`), over the inherited one. */
+  private developerDir: string | undefined
   private readonly meshListen: string | undefined
   /** The masond socket the engine's relay transport dials, `meshRelaySocket(dir)`. */
   private readonly meshRelay: string
@@ -653,6 +655,7 @@ export class EngineSupervisor {
         env.PATH == null || env.PATH === ''
           ? this.pathPrefix
           : `${this.pathPrefix}${path.delimiter}${env.PATH}`
+    if (this.developerDir != null) env.DEVELOPER_DIR = this.developerDir
     return env
   }
 
@@ -669,10 +672,31 @@ export class EngineSupervisor {
   setPathPrefix(dir: string | undefined, restart: boolean): void {
     if (dir === this.pathPrefix) return
     this.pathPrefix = dir
-    if (!restart || this.child == null || this.stopping) return
-    this.log(
-      `engine: restarting with ${dir ?? 'no adb directory'} first on PATH`,
-    )
+    if (restart) this.restartWith(`${dir ?? 'no adb directory'} first on PATH`)
+  }
+
+  /** The Xcode the engine runs with (`DEVELOPER_DIR`), when masond chose one. */
+  get xcodeDeveloperDir(): string | undefined {
+    return this.developerDir
+  }
+
+  /**
+   * Runs the engine with this Xcode's `DEVELOPER_DIR` (the node's
+   * WebDriverAgent choice, for `xcodebuild test-without-building` and
+   * `devicectl`), over the one masond inherited, or with the inherited
+   * one again. With `restart`, a running engine stops and a new one starts
+   * at once with it; otherwise the next start takes it.
+   */
+  setDeveloperDir(dir: string | undefined, restart: boolean): void {
+    if (dir === this.developerDir) return
+    this.developerDir = dir
+    if (restart) this.restartWith(`DEVELOPER_DIR=${dir ?? 'the inherited one'}`)
+  }
+
+  /** Stops a running engine so that a new one starts at once, with `what` said in the log. */
+  private restartWith(what: string): void {
+    if (this.child == null || this.stopping) return
+    this.log(`engine: restarting with ${what}`)
     this.renaming = this.child
     this.terminate(this.child)
   }
