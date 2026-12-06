@@ -71,7 +71,10 @@ describe('A project’s Runs and builds', () => {
     )
     screen.getByText('3 latest')
     assert.equal(screen.queryByRole('button', { name: 'Show more' }), null)
-    assert.equal(document.title, 'Fixture · Runs and builds · Mason')
+    await until(
+      () => document.title === 'Fixture · Runs and builds · Mason',
+      'the title',
+    )
   })
 
   it('opens a branch: its runs without the branch column, and its crumb', async () => {

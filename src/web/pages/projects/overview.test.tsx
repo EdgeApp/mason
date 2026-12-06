@@ -31,7 +31,7 @@ describe('A project’s Overview', () => {
       current: 'Overview',
     })
     assert.deepEqual(crumbs(), ['Mason Master', 'Projects & apps', 'Fixture'])
-    assert.equal(document.title, 'Fixture · Mason')
+    await until(() => document.title === 'Fixture · Mason', 'the title')
   })
 
   it('lists the app IDs with their names, platforms, Apple team and pages', async () => {
