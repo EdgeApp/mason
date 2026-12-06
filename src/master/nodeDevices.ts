@@ -434,6 +434,8 @@ export class NodeDevices {
       pushed?: (fingerprint: string) => void
       /** The web address a worker reported, which a device ticket opens. */
       workerWeb?: (fingerprint: string) => { url: string } | undefined
+      /** This cluster's own Mason hosts, which every node's installApp may download from. */
+      masonHosts?: () => string[]
       log: (line: string) => void
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
@@ -874,7 +876,13 @@ export class NodeDevices {
         leaseMaxSeconds,
         reservationLeadSeconds: setting.reservationLeadHours * 3600,
         ...(wda == null ? {} : { wda }),
-        installAppHosts: [...setting.installAppHosts],
+        // The cluster's own hosts always, and the setting's others.
+        installAppHosts: [
+          ...new Set([
+            ...(this.options.masonHosts?.() ?? []),
+            ...setting.installAppHosts,
+          ]),
+        ].sort(),
         ...(setting.aiMaxBudgetUsdPerCall == null
           ? {}
           : { aiMaxBudgetUsdPerCall: setting.aiMaxBudgetUsdPerCall }),

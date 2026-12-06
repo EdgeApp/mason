@@ -56,6 +56,16 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+/* One host per line: a host too long for the width wraps under its own
+   bullet, never into what reads as a second host. */
+.m-settings__hosts {
+  margin: 0;
+  padding-left: var(--m-space-5);
+  list-style: disc;
+}
+.m-settings__hosts li {
+  overflow-wrap: anywhere;
+}
 
 /* GitHub: the three ways, as a choice. */
 .m-settings__choice {

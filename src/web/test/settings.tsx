@@ -464,6 +464,7 @@ export const settingsReplies = (): Record<string, Reply> => ({
     teams: [{ id: 'EDGE123456', name: 'Edge', state: 'ready' }],
     automatic: { id: 'EDGE123456', name: 'Edge' },
     signedIn: true,
+    masonHosts: ['kefir', 'mason.example.test'],
   },
   [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
 })

@@ -186,6 +186,11 @@ export interface TestDevicesContext {
   goneFallback?: { id: string; name: string }
   /** Whether the Apple ID is signed in. */
   signedIn: boolean
+  /**
+   * This cluster's own Mason hosts, which every node lets installApp
+   * download from besides the setting's `installAppHosts`.
+   */
+  masonHosts: string[]
 }
 
 /** The `testSecrets` settings area as a read shows it: no value, ever. */
@@ -459,6 +464,7 @@ export const asTestDevicesContext = asObject<TestDevicesContext>({
   automatic: asOptional(asTeamName),
   goneFallback: asOptional(asTeamName),
   signedIn: asBoolean,
+  masonHosts: asOptional(asArray(asString), () => []),
 })
 
 const asSecretSet = asObject<SecretSet>({ set: asBoolean })
