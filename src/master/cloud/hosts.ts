@@ -137,6 +137,8 @@ export interface CloudHostsOptions {
   /** How soon a host still being made is reconciled again. */
   settleMs?: number
   log?: (line: string) => void
+  /** A host or node row was written: made, changed or removed. */
+  changed?: () => void
 }
 
 /** The Space part of reconciling a host. */
@@ -491,6 +493,7 @@ export class CloudHosts {
         >),
         name,
       )
+    this.options.changed?.()
   }
 
   /** Records a new host and starts making it; a master has one host. */
@@ -551,6 +554,7 @@ export class CloudHosts {
         now,
       )
     this.options.master.edited()
+    this.options.changed?.()
     void this.reconcile(input.name).catch(() => undefined)
     return this.get(input.name)!
   }
@@ -597,6 +601,7 @@ export class CloudHosts {
         now,
       )
     this.options.master.edited()
+    this.options.changed?.()
     void this.reconcile(input.name, 'worker').catch(() => undefined)
     return this.get(input.name, 'worker')!
   }

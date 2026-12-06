@@ -122,7 +122,7 @@ import {
 } from './cloud/deviceFarm.js'
 import type { DeviceFarmView } from '../shared/api/settings.js'
 import { HostSpace, type SpaceStorage } from './cloud/hostSpace.js'
-import { CloudHosts, type CloudHostsOptions } from './cloud/hosts.js'
+import { CloudHosts, fqdn, type CloudHostsOptions } from './cloud/hosts.js'
 import { hostView } from './cloudHostsApi.js'
 import {
   AppleSetup,
@@ -173,6 +173,7 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices } from './nodeDevices.js'
+import { masonHosts } from './masonHosts.js'
 import { WdaSigning } from './wda.js'
 import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
@@ -229,6 +230,11 @@ export interface MasterOptions {
   appleEndpoints?: AppleEndpoints
   /** Whether the master runs with `--test-endpoints`: only then may Apple base URLs be set. */
   testEndpoints?: boolean
+  /**
+   * The names nodes reach the master at (`reachableHosts` of its web
+   * listener), which every node lets installApp download from.
+   */
+  ownHosts?: string[]
   /** How the master reaches Apple's API; a fake in tests. */
   appleFetch?: typeof fetch
   /** Waits between Apple API retries; instant in tests. */
@@ -463,6 +469,8 @@ export class Master {
   private appleListedTeams: SetupTeam[] | undefined
   /** The Apple ID the teams were read for. */
   private appleListedFor: string | undefined
+  /** `masonHosts()` as last pushed, as JSON; unset while the master is made. */
+  private lastMasonHosts: string | undefined
   private compaction: NodeJS.Timeout | undefined
   /** The hourly re-firewall of a provisioned OpenSearch cluster. */
   private logShippingTimer: NodeJS.Timeout | undefined
@@ -769,7 +777,11 @@ export class Master {
         this.noteMissingAppleTeams()
       },
     })
-    this.settings.register('host', hostArea)
+    // The host's origins are hosts every node lets installApp download from.
+    this.settings.register('host', {
+      ...hostArea,
+      changed: (): void => this.masonHostsChanged(),
+    })
     this.settings.register('cluster', {
       ...clusterArea,
       // A new offlineGraceHours gives every connected member a new certificate.
@@ -870,9 +882,11 @@ export class Master {
     this.settings.register('signIn', signInArea)
     this.settings.register('master', {
       ...masterArea,
-      // The master's origin is its mesh address.
+      // The master's origin is its mesh address, and one of the hosts
+      // every node lets installApp download from.
       changed: (): void => {
         if (!this.stopped) this.mesh.schedulePush()
+        this.masonHostsChanged()
       },
     })
     this.backups = new Backups({
@@ -995,6 +1009,7 @@ export class Master {
       // "Open node" on the Test devices page: a worker's reported address.
       workerWeb: (fingerprint): { url: string } | undefined =>
         this.workerAuth.web(fingerprint),
+      masonHosts: (): string[] => this.masonHosts(),
       log: (line): void => (options.log ?? console.log)(line),
     })
     // The engine settings and the test secrets reach nodes in their pushes.
@@ -1421,8 +1436,15 @@ export class Master {
         ...(options.spaces?.wait == null ? {} : { wait: options.spaces.wait }),
       })),
       log: (line): void => console.log(line),
+      // A cloud host's DNS name and address are hosts every node lets
+      // installApp download from.
+      changed: (): void => this.masonHostsChanged(),
       ...options.cloudHosts,
     })
+    // A host-role node added, edited or removed changes them too.
+    this.registry.on('edited', () => this.masonHostsChanged())
+    this.registry.on('removed', () => this.masonHostsChanged())
+    this.lastMasonHosts = JSON.stringify(this.masonHosts())
     this.testStorage = new TestStorage({
       master: this.database,
       masterId,
@@ -1801,6 +1823,37 @@ export class Master {
         : (process.env.GITHUB_TOKEN ?? undefined),
       this.options.scratch ?? '/tmp',
     )
+  }
+
+  /**
+   * This cluster's own Mason hosts, which every node lets installApp
+   * download from whatever the `testDevices` setting lists: the master's
+   * origin and own names, the host-role nodes, the cloud hosts' DNS names
+   * and addresses, and the host's origins.
+   */
+  masonHosts(): string[] {
+    return masonHosts({
+      masterOrigin: this.settings.value('master')?.origin as string | undefined,
+      ownHosts: this.options.ownHosts ?? [],
+      hostNodes: this.registry
+        .list()
+        .filter((node) => node.role === 'host')
+        .map((node) => node.host),
+      cloudHosts: this.cloudHosts.list().map((row) => ({
+        dns: fqdn(row),
+        address: row.address,
+      })),
+      hostOrigins: this.settings.value('host') ?? {},
+    })
+  }
+
+  /** Pushes every node again when `masonHosts()` changed since the last push. */
+  private masonHostsChanged(): void {
+    if (this.stopped || this.lastMasonHosts == null) return
+    const now = JSON.stringify(this.masonHosts())
+    if (now === this.lastMasonHosts) return
+    this.lastMasonHosts = now
+    this.nodeDevices.pushAll()
   }
 
   /** The teams whose App Store Connect key is stored, by team ID. */

@@ -64,7 +64,10 @@ describe('Settings → Test devices', () => {
     assert.equal(within(section).queryByRole('button', { name: 'Edit' }), null)
     assert.equal(value(section, /^Reservation lead/), '24')
     assert.equal(value(section, /^AI budget/), '2')
-    assert.equal(value(section, /^installApp hosts/), 'a.example')
+    assert.equal(
+      value(section, /^Other hosts installApp may download from/),
+      'a.example',
+    )
     assert.equal(
       (
         within(section).getByRole('checkbox', {
@@ -107,7 +110,11 @@ describe('Settings → Test devices', () => {
     type(section, /^Lease maximum/, '120')
     type(section, /^Reservation lead/, '48')
     type(section, /^AI budget/, '0.5')
-    type(section, /^installApp hosts/, 'example.com, cdn.example.com')
+    type(
+      section,
+      /^Other hosts installApp may download from/,
+      'example.com, cdn.example.com',
+    )
     fireEvent.change(within(section).getByLabelText(/^Apple team/), {
       target: { value: 'EDGE123456' },
     })
@@ -127,6 +134,61 @@ describe('Settings → Test devices', () => {
         installAppHosts: ['example.com', 'cdn.example.com'],
       },
     ])
+  })
+
+  it("lists the cluster's Mason hosts read-only above the other hosts installApp may download from", async () => {
+    openSettings({}, 'manager')
+    const section = await card(/^Test devices/)
+    const hosts = await within(section).findByRole('group', {
+      name: 'This cluster’s Mason hosts',
+    })
+    await within(hosts).findByText('kefir, mason.example.test')
+    within(hosts).getByText(
+      'Always allowed: the master, the host and the cloud hosts.',
+    )
+    // Not a field: nothing to type in, nothing sent.
+    assert.equal(within(hosts).queryByRole('textbox'), null)
+    const field = within(section).getByLabelText(
+      /^Other hosts installApp may download from/,
+    ) as HTMLInputElement
+    assert.equal(field.value, '')
+    within(section).getByText(
+      'A test can install a build from a URL. Nodes download only from this cluster’s Mason hosts and the hosts listed here.',
+    )
+    assert(
+      hosts.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'the Mason hosts come first',
+    )
+  })
+
+  it('says when there are no Mason hosts, or they cannot be read', async () => {
+    openSettings(
+      {
+        [TEST_DEVICES_CONTEXT]: {
+          teams: [],
+          signedIn: false,
+          masonHosts: [],
+        },
+      },
+      'manager',
+    )
+    let section = await card(/^Test devices/)
+    let hosts = await within(section).findByRole('group', {
+      name: 'This cluster’s Mason hosts',
+    })
+    await within(hosts).findByText('None')
+    cleanup()
+    openSettings(
+      {
+        [TEST_DEVICES_CONTEXT]: { status: 500, body: { error: 'boom' } },
+      },
+      'manager',
+    )
+    section = await card(/^Test devices/)
+    hosts = await within(section).findByRole('group', {
+      name: 'This cluster’s Mason hosts',
+    })
+    await within(hosts).findByText(/^They could not be read: /)
   })
 
   it('picks the Apple team: stored-key teams, keyless teams disabled, a gone team kept and marked', async () => {

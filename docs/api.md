@@ -3793,14 +3793,27 @@ tab asks to move it to Test secrets (`literalCredential`).
 The `testDevices` settings area holds what every node's engine is
 configured with, pushed with each configuration:
 
-| Field                   | Meaning                                                                                            |
-| ----------------------- | -------------------------------------------------------------------------------------------------- |
-| `leaseMaxMinutes`       | The longest lease, 1–10080 (default 480).                                                          |
-| `reservationLeadHours`  | How far ahead a reservation may start, 1–720 (default 24).                                         |
-| `appleTeam`             | The Apple team (a team of the `apple` area) WebDriverAgent is signed with.                         |
-| `aiChecks`              | Whether nodes get the AI-check keys (default `false`).                                             |
-| `aiMaxBudgetUsdPerCall` | The most one AI check may spend (not negative).                                                    |
-| `installAppHosts`       | The hosts a URL `installApp` may download from: host names without scheme, port, path or wildcard. |
+| Field                   | Meaning                                                                                              |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| `leaseMaxMinutes`       | The longest lease, 1–10080 (default 480).                                                            |
+| `reservationLeadHours`  | How far ahead a reservation may start, 1–720 (default 24).                                           |
+| `appleTeam`             | The Apple team (a team of the `apple` area) WebDriverAgent is signed with.                           |
+| `aiChecks`              | Whether nodes get the AI-check keys (default `false`).                                               |
+| `aiMaxBudgetUsdPerCall` | The most one AI check may spend (not negative).                                                      |
+| `installAppHosts`       | Other hosts a URL `installApp` may download from: host names without scheme, port, path or wildcard. |
+
+A node always lets a URL `installApp` download from this cluster's own
+Mason hosts, whatever `installAppHosts` lists: the host name of the
+`master` area's `origin`; the names nodes reach the master at (its
+`--listen` address, else its host name and every non-internal,
+non-link-local interface address, read when masond starts); the address
+of every node whose role is `host`; every cloud host's DNS name and
+address; and the host names of the `host` area's `origin` and
+`workerOrigin`. Each node's pushed `installApp.allowHosts` is those and
+`installAppHosts` together, and every node is pushed again when one of
+them changes. `installAppHosts` holds only the others; a node's first-boot
+seed adds its hub's hosts there. A redirect is still followed only to an
+allowed host or, over https, to a DigitalOcean Space.
 
 The only per-node engine setting is its adb path, in its configuration.
 Changing the area needs `settings.change` and `testDevices.manage`.
@@ -3814,14 +3827,15 @@ stored before is ignored, never returned, and dropped by the next write.
 
 `GET /api/v2/test-devices/settings-context` (master only,
 `testDevices.manage`) answers what Settings → Test devices offers for
-`appleTeam`:
+`appleTeam`, and the hosts every node always allows:
 
-| Field          | Meaning                                                                                                                                                                                                                    |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Field          | Meaning                                                                                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `teams`        | `[{ "id", "name", "state" }]`: each team with a stored key (`ready`, by name); while the Apple ID is signed in, each of its teams without one (`noKey`, set up in Settings → Apple); the stored `appleTeam` when it no longer has a key (`gone`). |
-| `automatic`    | `{ "id", "name" }`: with no team chosen, the only stored team, which WebDriverAgent uses.                                                                                                                                  |
-| `goneFallback` | `{ "id", "name" }`: with a `gone` choice, the team WebDriverAgent signs with instead (the only stored team), if any.                                                                                                       |
-| `signedIn`     | Whether the Apple ID is signed in.                                                                                                                                                                                         |
+| `automatic`    | `{ "id", "name" }`: with no team chosen, the only stored team, which WebDriverAgent uses.                                                                                                                                                         |
+| `goneFallback` | `{ "id", "name" }`: with a `gone` choice, the team WebDriverAgent signs with instead (the only stored team), if any.                                                                                                                              |
+| `signedIn`     | Whether the Apple ID is signed in.                                                                                                                                                                                                                |
+| `masonHosts`   | The cluster's own Mason hosts (above), sorted: what every node allows besides `installAppHosts`.                                                                                                                                                  |
 
 An Apple error reading the Apple ID's teams leaves out the `noKey` teams.
 
