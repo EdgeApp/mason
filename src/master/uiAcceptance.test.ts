@@ -3072,6 +3072,126 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
+  it("N11 the cluster's Mason hosts: listed read-only on Settings → Test devices and in the master engine's installApp.allowHosts with the setting empty, and a host origin removed leaves both within 5 s", async () => {
+    const binary = path.resolve(
+      process.env.MASON_ENGINE_BIN ?? 'dist/engine/bin/mason-engine',
+    )
+    if (!existsSync(binary))
+      throw new Error(`mason-engine not found: ${binary}`)
+    const n11 = await cluster(path.join(root, 'n11'), {
+      engine: {
+        binary,
+        env: {
+          ...process.env,
+          MASON_ENGINE_DISCOVERY: 'mock',
+          MAESTRO_D_MOCK_DEVICES: 'n11-1',
+        },
+      },
+    })
+    const log = 'mason-hosts-n11.log'
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    /** The master engine's pushed `installApp.allowHosts`. */
+    const allowed = (): string[] | undefined => {
+      const file = path.join(n11.root, 'master-daemon', 'config.json')
+      if (!existsSync(file)) return undefined
+      return (
+        JSON.parse(readFileSync(file, 'utf8')) as {
+          installApp?: { allowHosts?: string[] }
+        }
+      ).installApp?.allowHosts
+    }
+    try {
+      const n11Host = await n11.startHost('n11-host')
+      const master = n11.master.master!
+      // As N8 sets them, the host's origin by another of its names.
+      const port = new URL(n11Host.web!.url).port
+      await master.settings.set(localOperator, 'host', {
+        origin: `https://localhost:${port}`,
+        workerOrigin: n11Host.web!.url,
+      })
+      assert.deepEqual(
+        master.settings.value('testDevices')?.installAppHosts ?? [],
+        [],
+      )
+      const want = ['127.0.0.1', 'localhost']
+      assert.deepEqual(master.masonHosts(), want)
+      await n11.until(
+        () => JSON.stringify(allowed()) === JSON.stringify(want) || undefined,
+        5000,
+        "the master engine's allowHosts",
+      )
+      note(`config.json installApp.allowHosts: ${JSON.stringify(allowed())}`)
+      trust(n11.master, n11Host)
+      const b = await browser('mason-n11', n11.master, '1440x900')
+      pages.push(b)
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      const group = "document.querySelector('#testDevices [role=group]')"
+      const label =
+        "[...document.querySelectorAll('#testDevices label')].find((l) => l.textContent.startsWith('Other hosts installApp may download from'))"
+      const card = async (hosts: string): Promise<void> => {
+        await b.open(`/settings?hosts=${hosts}#testDevices`)
+        await holds(
+          b,
+          `${group}?.querySelector('.m-t-mono')?.textContent === ${JSON.stringify(hosts)}`,
+          `the card lists ${hosts}`,
+        )
+      }
+      await card('127.0.0.1, localhost')
+      assert.equal(
+        await value(
+          b,
+          `${group}.querySelector('.m-field__label').textContent + ' | ' + ${group}.querySelector('.m-field__help').textContent`,
+        ),
+        'This cluster’s Mason hosts | Always allowed: the master, the host and the cloud hosts.',
+      )
+      // Read-only, above the field for the others, which is empty.
+      assert.equal(
+        await value(
+          b,
+          `${group}.querySelector('input, textarea, select') == null && Boolean(${group}.compareDocumentPosition(${label}) & Node.DOCUMENT_POSITION_FOLLOWING) && document.getElementById(${label}.htmlFor).value === ''`,
+        ),
+        'true',
+      )
+      assert.equal(
+        await value(
+          b,
+          `${label}.closest('.m-field').querySelector('.m-field__help').textContent`,
+        ),
+        'A test can install a build from a URL. Nodes download only from this cluster’s Mason hosts and the hosts listed here.',
+      )
+      await b.script(
+        `document.querySelector('#testDevices').scrollIntoView({ block: 'start' })`,
+      )
+      await b.shot('settings-mason-hosts-n11.png')
+      note('card: This cluster’s Mason hosts 127.0.0.1, localhost')
+      // The host's origin by that name removed: gone from both within 5 s.
+      const removed = Date.now()
+      await master.settings.set(localOperator, 'host', {
+        origin: origin(n11Host),
+        workerOrigin: n11Host.web!.url,
+      })
+      await n11.until(
+        () =>
+          JSON.stringify(allowed()) === JSON.stringify(['127.0.0.1']) ||
+          undefined,
+        5000,
+        "localhost leaving the engine's allowHosts",
+      )
+      await card('127.0.0.1')
+      const took = Date.now() - removed
+      note(
+        `localhost left config.json and the card ${took} ms after the change`,
+      )
+      assert(took <= 5000, `took ${took} ms`)
+    } finally {
+      for (const page of pages) await page.close()
+      await n11.close()
+    }
+  })
+
   it('N9 the worker’s page: a developer opens it through a device ticket and reads its two runs, the master connected and no engine; a tester has no Runs', async () => {
     const master = c.master.master!
     const n9 = await c.startWorker({ name: 'n9', labels: ['n9'], setup: false })

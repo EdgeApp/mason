@@ -1,9 +1,16 @@
 // Settings → Test devices, for testDevices.manage: the engine settings every
 // node gets with its configuration — the lease maximum, the reservation
 // lead, the Apple team WebDriverAgent is signed with, AI checks and their
-// budget, and the hosts a url installApp may download from. Every value is
+// budget, and the hosts a url installApp may download from besides this
+// cluster's own Mason hosts, which it shows read-only. Every value is
 // shown ready to edit; Save and Cancel appear once one changes.
-import { useState, type FormEvent, type JSX, type ReactNode } from 'react'
+import {
+  useId,
+  useState,
+  type FormEvent,
+  type JSX,
+  type ReactNode,
+} from 'react'
 import { Link } from 'react-router'
 import {
   asTestDevicesContext,
@@ -165,6 +172,40 @@ function TeamField({
   )
 }
 
+/** The hosts every node allows whatever the setting lists, read-only. */
+function MasonHosts({
+  context,
+}: {
+  context: Resource<TestDevicesContext>
+}): JSX.Element {
+  const id = useId()
+  const hosts = context.data?.masonHosts
+  return (
+    <div
+      className="m-field"
+      role="group"
+      aria-labelledby={`${id}-label`}
+      aria-describedby={`${id}-help`}
+    >
+      <span className="m-field__label" id={`${id}-label`}>
+        This cluster’s Mason hosts
+      </span>
+      <p className="m-t-mono">
+        {hosts == null
+          ? context.error == null
+            ? 'Reading…'
+            : `They could not be read: ${context.error.message}`
+          : hosts.length === 0
+            ? 'None'
+            : hosts.join(', ')}
+      </p>
+      <p className="m-field__help" id={`${id}-help`}>
+        Always allowed: the master, the host and the cloud hosts.
+      </p>
+    </div>
+  )
+}
+
 function TestDevicesForm({
   setting,
   context,
@@ -260,12 +301,15 @@ function TestDevicesForm({
           autoComplete="off"
           mono
         />
+      </div>
+      <div className="m-stack">
+        <MasonHosts context={context} />
         <TextInput
-          label="installApp hosts"
+          label="Other hosts installApp may download from"
           optional
           value={fields.hosts}
           onChange={set('hosts')}
-          help="Hosts a url installApp may download from, comma-separated."
+          help="A test can install a build from a URL. Nodes download only from this cluster’s Mason hosts and the hosts listed here."
           autoComplete="off"
           mono
           verbatim

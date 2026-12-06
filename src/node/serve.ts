@@ -157,6 +157,7 @@ export interface NodeOptions {
     | 'now'
     | 'log'
     | 'syncPageBytes'
+    | 'ownHosts'
     | 'pageHoldMs'
     | 'backupTimers'
     | 'testMachines'
@@ -344,20 +345,25 @@ export function webAddress(
 }
 
 /**
- * Addresses a listener can be reached at, for the operator to copy: the host
- * name and every non-internal address, leaving out link-local IPv6 ones.
+ * The names a listener can be reached at: its `listen` address when that is
+ * one address, else the host name and every non-internal address, leaving
+ * out link-local IPv6 ones. Interfaces are read when it is called.
  */
-export function reachableAddresses(port: number, listen?: string): string[] {
-  const format = (address: string): string =>
-    `${address.includes(':') ? `[${address}]` : address}:${port}`
-  if (listen != null && listen !== '0.0.0.0' && listen !== '::')
-    return [format(listen)]
-  const out = new Set<string>([format(hostname())])
+export function reachableHosts(listen?: string): string[] {
+  if (listen != null && listen !== '0.0.0.0' && listen !== '::') return [listen]
+  const out = new Set<string>([hostname()])
   for (const list of Object.values(networkInterfaces()))
     for (const entry of list ?? [])
       if (!entry.internal && !/^fe80:/i.test(entry.address))
-        out.add(format(entry.address))
+        out.add(entry.address)
   return [...out]
+}
+
+/** Addresses a listener can be reached at, for the operator to copy: `reachableHosts` with the port. */
+export function reachableAddresses(port: number, listen?: string): string[] {
+  return reachableHosts(listen).map(
+    (address) => `${address.includes(':') ? `[${address}]` : address}:${port}`,
+  )
 }
 
 async function listenLink(
@@ -628,6 +634,9 @@ export async function startNode(
               : { redialBaseMs: options.redialBaseMs }),
             onConfigured: (): void => clearSetupCode(dir),
             testEndpoints: options.testEndpoints === true,
+            // The names nodes reach the master at, which they always let
+            // installApp download from; read once, as the link's are.
+            ownHosts: reachableHosts(options.listen),
             // The master's own lines (resource events among them) go
             // through the node's log: printed by its printer, and kept as
             // its system log, in its ring and captured for shipping.
