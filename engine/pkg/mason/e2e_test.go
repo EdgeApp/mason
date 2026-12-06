@@ -149,6 +149,9 @@ func TestE2E_MasonBinary(t *testing.T) {
 		!strings.Contains(r.stdout, "without a terminal it renames only with --yes") {
 		t.Errorf("nodes --help:\n%s", r.stdout)
 	}
+	if r = e.ok("conditioners", "--help"); !strings.Contains(r.stdout, "mason conditioners remove <name|id>") {
+		t.Errorf("conditioners --help:\n%s", r.stdout)
+	}
 
 	// The daemon: started, running, stopped, all under MASON_DAEMON_HOME.
 	if r = e.run(nil, "", "daemon", "status"); r.code != 3 {

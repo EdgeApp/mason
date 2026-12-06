@@ -17,6 +17,8 @@ import {
 } from './sign.js'
 
 const TIMEOUT_MS = 15_000
+/** How long a TCP and TLS connect may take before it is abandoned. */
+export const CONNECT_TIMEOUT_MS = 10_000
 const agents = new Map<string, Agent>()
 
 /** A status other than 2xx from the conditioner, with its `error`. */
@@ -39,10 +41,15 @@ export function derHash(raw: Buffer): string {
  * An agent that trusts only the server whose certificate hashes to
  * `certHash`. The certificate is self-signed, so the chain is not checked:
  * the TLS socket is opened here and the peer's certificate compared with the
- * pin before any request byte is written.
+ * pin before any request byte is written. A connect that has not finished
+ * within `connectTimeoutMs` (a gateway that drops packets) is destroyed.
  */
-export function conditionerAgent(certHash: string): Agent {
-  let agent = agents.get(certHash)
+export function conditionerAgent(
+  certHash: string,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+): Agent {
+  const cached = `${certHash} ${connectTimeoutMs}`
+  let agent = agents.get(cached)
   if (agent != null) return agent
   agent = new Agent({
     connect: (options, callback): void => {
@@ -50,6 +57,7 @@ export function conditionerAgent(certHash: string): Agent {
       const done = (error: Error | null): void => {
         if (settled) return
         settled = true
+        clearTimeout(timer)
         if (error == null) callback(null, socket)
         else {
           socket.destroy()
@@ -76,9 +84,17 @@ export function conditionerAgent(certHash: string): Agent {
         )
       })
       socket.once('error', (error) => done(error))
+      // Called only after this returns: `done` runs on the socket's events.
+      const timer = setTimeout(() => {
+        done(
+          new Error(
+            `Timed out connecting to the conditioner at ${options.hostname}:${options.port}`,
+          ),
+        )
+      }, connectTimeoutMs)
     },
   })
-  agents.set(certHash, agent)
+  agents.set(cached, agent)
   return agent
 }
 

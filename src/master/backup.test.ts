@@ -481,7 +481,8 @@ describe('The content digest of a snapshot', function () {
       INSERT INTO automatic_branches(project_id,branch,last_checked,observed_commit) VALUES(1,'master',1,'abc');
       INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,last_seen) VALUES('fp','pk','ch','worker','127.0.0.1',1,'w1',0,1);
       INSERT INTO worker_inventory(fingerprint,inventory,quarantine,updated) VALUES('fp','{"freeDisk":1}',NULL,1);
-      INSERT INTO test_storage(name,account,region,endpoint,key_id,owner,owner_label,state,created_at,expires_at,bytes,measured_at) VALUES('ts-space','do','sfo3','https://sfo3.digitaloceanspaces.com','DO00KEY','account:1','Ann','ready',0,1,10,1);`)
+      INSERT INTO test_storage(name,account,region,endpoint,key_id,owner,owner_label,state,created_at,expires_at,bytes,measured_at) VALUES('ts-space','do','sfo3','https://sfo3.digitaloceanspaces.com','DO00KEY','account:1','Ann','ready',0,1,10,1);
+      INSERT INTO conditioners(name,host,port,cert_hash,root_key,version,interfaces,added_at,last_seen) VALUES('UDM 10.10.7.1','10.10.7.1',10443,'ch','rk','2.0.0','[]',0,1);`)
     database.change('project', 'app')
     const key = randomBytes(32)
     let copies = 0
@@ -516,6 +517,12 @@ describe('The content digest of a snapshot', function () {
       ],
       ["a node's name", "UPDATE nodes SET name='w2'"],
       ["a test Space's state", "UPDATE test_storage SET state='deleting'"],
+      ["a conditioner's name", "UPDATE conditioners SET name='VM gateway'"],
+      [
+        "a conditioner's root key, re-paired",
+        "UPDATE conditioners SET root_key='rk2',cert_hash='ch2'",
+      ],
+      ['a conditioner removed', 'UPDATE conditioners SET removed=1'],
       ["a worker's quarantine", "UPDATE worker_inventory SET quarantine='x'"],
       [
         'a quarantined worker',
@@ -546,6 +553,10 @@ describe('The content digest of a snapshot', function () {
       ],
       ['nodes.last_seen', 'UPDATE nodes SET last_seen=2'],
       [
+        "a conditioner's health poll",
+        `UPDATE conditioners SET last_seen=2,version='2.0.1',interfaces='[{"name":"br5"}]',last_error='unreachable'`,
+      ],
+      [
         'test_storage.bytes and measured_at',
         'UPDATE test_storage SET bytes=4096,measured_at=2',
       ],
@@ -573,6 +584,7 @@ describe('The content digest of a snapshot', function () {
       nodes: ['last_seen'],
       worker_inventory: ['inventory', 'updated'],
       test_storage: ['bytes', 'measured_at'],
+      conditioners: ['last_seen', 'version', 'interfaces', 'last_error'],
     })
     // Another backup key, another digest.
     assert.notEqual(contentDigest(copy(), randomBytes(32)), base)

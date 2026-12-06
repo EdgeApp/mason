@@ -4,11 +4,12 @@ import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:https'
-import type { AddressInfo } from 'node:net'
+import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
+import { fetch } from 'undici'
 import { certificateHash, createCertificate } from '../node/certificate.js'
 import {
   conditionerAgent,
@@ -311,6 +312,27 @@ describe('conditioner client', () => {
       }),
       /Signature does not match/,
     )
+  })
+
+  it('abandons a connect that does not finish within the timeout', async () => {
+    // A TCP listener that never answers the TLS handshake.
+    const silent = createNetServer(() => {})
+    silent.listen(0, '127.0.0.1')
+    await once(silent, 'listening')
+    const port = (silent.address() as AddressInfo).port
+    try {
+      await assert.rejects(
+        fetch(`https://127.0.0.1:${port}/v1/health`, {
+          dispatcher: conditionerAgent(goodHash, 50),
+        }),
+        (error: Error) =>
+          /Timed out connecting to the conditioner at 127\.0\.0\.1:\d+/.test(
+            String((error.cause as Error)?.message),
+          ),
+      )
+    } finally {
+      silent.close()
+    }
   })
 
   it('builds URLs from host:port only', () => {

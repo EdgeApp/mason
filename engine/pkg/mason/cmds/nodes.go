@@ -51,6 +51,16 @@ type nodeAnswer struct {
 	MeshName                                       raw
 }
 
+// pairedAnswer is the part of nodes.add's answer that names what was
+// paired: a UDM conditioner's has kind "udm-conditioner"; a node's has no
+// kind.
+type pairedAnswer struct {
+	Kind        raw
+	Conditioner struct {
+		Name, CertHash, Host, Port raw
+	}
+}
+
 func nodes(env Env, argv []string) error {
 	action, rest := "", []string{}
 	if len(argv) > 0 {
@@ -77,9 +87,23 @@ func nodes(env Env, argv []string) error {
 			return err
 		}
 		body := map[string]string{"address": address, "key": key}
-		var node nodeAnswer
-		if err := r.call("nodes.add", body, "POST", "/api/v2/nodes", body, &node); err != nil {
+		var answer raw
+		if err := r.call("nodes.add", body, "POST", "/api/v2/nodes", body, &answer); err != nil {
 			return err
+		}
+		// A masonudm1: key pairs a UDM conditioner, whose answer names its kind.
+		var paired pairedAnswer
+		if err := json.Unmarshal(answer, &paired); err != nil {
+			return fmt.Errorf("the pairing answer is not an object: %w", err)
+		}
+		if isString(paired.Kind, "udm-conditioner") {
+			c := paired.Conditioner
+			_, err = fmt.Fprintf(env.Stdout, "Paired udm-conditioner %s (%s) at %s:%s\n", text(c.Name), text(c.CertHash), text(c.Host), text(c.Port))
+			return err
+		}
+		var node nodeAnswer
+		if err := json.Unmarshal(answer, &node); err != nil {
+			return fmt.Errorf("the pairing answer is not an object: %w", err)
 		}
 		_, err = fmt.Fprintf(env.Stdout, "Paired %s %s (%s) at %s:%s\n", text(node.Role), text(node.Name), text(node.Fingerprint), text(node.Host), text(node.Port))
 		return err
