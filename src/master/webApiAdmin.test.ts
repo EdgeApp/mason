@@ -22,6 +22,7 @@ import {
   asRegistrationAnswer,
   asSecretsBackups,
 } from '../shared/api/index.js'
+import { asTestDevicesContext } from '../shared/api/testDevices.js'
 import type { Role } from '../shared/permissions.js'
 import {
   ALPHA,
@@ -286,6 +287,54 @@ describe('Master web API: administration, Install apps and Devices', function ()
         disconnected: [],
       },
     )
+  })
+
+  it('GET /api/v2/test-devices/settings-context: the teams Settings → Test devices offers, for testDevices.manage; a bundle prefix is 400', async () => {
+    const route = '/api/v2/test-devices/settings-context'
+    await matrix(route, ['manager', 'admin'])
+    const db = master.master!.database.db
+    const store = (area: string, value: unknown): void => {
+      db.prepare(
+        'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,0,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value',
+      ).run(area, JSON.stringify(value), 'test')
+    }
+    const before = {
+      apple: master.master!.settings.value('apple'),
+      testDevices: master.master!.settings.value('testDevices'),
+    }
+    try {
+      store('apple', {
+        ...(before.apple ?? {}),
+        teams: { ABCDE12345: { keyId: 'K1', name: 'Edge' } },
+      })
+      store('testDevices', { ...before.testDevices, appleTeam: 'GONE000000' })
+      assert.deepEqual(
+        shape(asTestDevicesContext, (await get(route, as('manager'))).json),
+        {
+          teams: [
+            { id: 'ABCDE12345', name: 'Edge', state: 'ready' },
+            { id: 'GONE000000', name: 'GONE000000', state: 'gone' },
+          ],
+          goneFallback: { id: 'ABCDE12345', name: 'Edge' },
+          signedIn: false,
+        },
+      )
+      const put = await f.request(
+        master,
+        'PUT',
+        '/api/v2/settings/testDevices',
+        as('manager'),
+        { leaseMaxMinutes: 60, wdaBundlePrefix: 'com.example' },
+      )
+      assert.equal(put.status, 400, put.text)
+      assert.equal(
+        put.json.error,
+        "wdaBundlePrefix is no longer a setting: WebDriverAgent's bundle id is <team id, lowercased>.mason.wda",
+      )
+    } finally {
+      store('apple', before.apple ?? {})
+      store('testDevices', before.testDevices ?? {})
+    }
   })
 
   it('GET /api/v2/settings/nodeTypes: each stored type in this release’s shape, an invalid one left out', async () => {

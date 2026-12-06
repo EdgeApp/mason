@@ -204,11 +204,8 @@ async function unit(
     master: database,
     apple: service,
     provisioning,
-    setting: (): { appleTeam?: string; wdaBundlePrefix?: string } =>
-      (settings.value('testDevices') ?? {}) as {
-        appleTeam?: string
-        wdaBundlePrefix?: string
-      },
+    setting: (): { appleTeam?: string } =>
+      (settings.value('testDevices') ?? {}) as { appleTeam?: string },
     iphones: (fingerprint): DiscoveredDevice[] =>
       devices.sharedIphones(fingerprint),
     fingerprint: OWN,
@@ -543,7 +540,7 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     )
   })
 
-  it('is needsTeam with several teams and no choice, and builds with the team chosen; the only team is the default', async () => {
+  it('is needsTeam with several teams and no choice, and builds with the team chosen under its own bundle id, a stored prefix ignored; the only team is the default', async () => {
     const u = await unit({ teams: 2 })
     u.macOS.set('mldsa65:w', true)
     const link = await u.connect('mldsa65:w')
@@ -556,19 +553,40 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     })
     assert.equal(link.builds().length, 0)
     assert.equal(u.wda.pushed('mldsa65:w'), undefined)
-    await u.settings.set(admin, 'testDevices', {
-      appleTeam: TEAM2,
-      wdaBundlePrefix: 'com.example.lab',
-    })
+    // A prefix stored before the setting was dropped changes nothing.
+    u.database.db
+      .prepare(
+        'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(area) DO UPDATE SET value=excluded.value',
+      )
+      .run(
+        'testDevices',
+        JSON.stringify({
+          appleTeam: TEAM2,
+          wdaBundlePrefix: 'com.example.lab',
+        }),
+        1,
+        'test',
+      )
+    u.devices.pushAll()
+    void u.wda.check('mldsa65:w')
     await until(() => link.builds().length === 1, 20_000, 'a build')
+    const bundleId = `${TEAM2.toLowerCase()}.mason.wda`
     assert.equal(link.builds()[0]!.teamId, TEAM2)
-    assert.equal(link.builds()[0]!.bundleId, 'com.example.lab.mason.wda')
-    assert.deepEqual(u.wda.pushed('mldsa65:w'), {
-      teamId: TEAM2,
-      bundleId: 'com.example.lab.mason.wda',
-    })
+    assert.equal(link.builds()[0]!.bundleId, bundleId)
+    assert.equal(link.builds()[0]!.profile.bundleId, `${bundleId}.xctrunner`)
+    assert.deepEqual(u.wda.pushed('mldsa65:w'), { teamId: TEAM2, bundleId })
     assert.equal(wdaBundleId(TEAM), `${TEAM.toLowerCase()}.mason.wda`)
-    assert.equal(wdaBundleId(TEAM, 'org.x'), 'org.x.mason.wda')
+    // The chosen team's key removed: the only team left signs instead.
+    const apple = u.settings.value('apple') as {
+      teams: Record<string, unknown>
+    }
+    await u.settings.set(admin, 'apple', {
+      ...apple,
+      teams: Object.fromEntries(
+        Object.entries(apple.teams).filter(([team]) => team !== TEAM2),
+      ),
+    })
+    assert.equal(u.wda.team(), TEAM)
     // No team at all says where to add one.
     const none = await unit()
     await none.settings.set(admin, 'apple', { teams: {} })

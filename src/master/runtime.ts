@@ -1131,11 +1131,8 @@ export class Master {
       master: this.database,
       apple: this.appleSigning,
       provisioning: this.provisioning,
-      setting: (): { appleTeam?: string; wdaBundlePrefix?: string } =>
-        (this.settings.value('testDevices') ?? {}) as {
-          appleTeam?: string
-          wdaBundlePrefix?: string
-        },
+      setting: (): { appleTeam?: string } =>
+        (this.settings.value('testDevices') ?? {}) as { appleTeam?: string },
       iphones: (fingerprint): DiscoveredDevice[] =>
         this.nodeDevices.sharedIphones(fingerprint),
       fingerprint: identity.fingerprint,

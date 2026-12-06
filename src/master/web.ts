@@ -24,7 +24,7 @@ import type { NodeInfo } from '../shared/api/index.js'
 import { version } from '../version.js'
 import { engineInfo } from '../node/engine.js'
 import { secretsApi } from './secretsApi.js'
-import { adminApi } from './adminApi.js'
+import { adminApi, testDevicesContextApi } from './adminApi.js'
 import { masterReader, nodeViews } from './reads.js'
 import { readApi } from '../node/readApi.js'
 import { masterCatalogApi, masterCatalogShell } from './catalogPages.js'
@@ -86,6 +86,8 @@ export function masterApp(context: MasterWebContext): express.Express {
   // Every other /api/ request from a CLI this master does not accept is 426,
   // also one the host forwarded (it carries the CLI's version).
   app.use(cliVersionGate('master', context.version ?? version))
+  // Settings → Test devices' read, the one master route under the engine's prefix.
+  app.use(testDevicesContextApi(master))
   // The device engine's API, before any body parser: bodies stream through.
   app.use(
     testDevicesRoutes({
