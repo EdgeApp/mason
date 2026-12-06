@@ -748,6 +748,54 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     u.wda.forget('mldsa65:w')
   })
 
+  it('names the Xcode the build used from its end, and a build no Xcode could make is failed with which Xcode it needs', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    const event = u.wda.methods().events['testDevices.wdaBuilt']!
+    event(
+      {
+        buildId: link.builds()[0]!.buildId,
+        builds: [{ osVersion: '26.6', digest: 'c'.repeat(64) }],
+        xcode: 'Xcode 27.1',
+        at: 1,
+      },
+      link as unknown as Link,
+    )
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'ready')
+    assert.equal(u.devices.view('mldsa65:w').wda!.xcode, 'Xcode 27.1')
+    // Building again keeps the last Xcode until the end says otherwise.
+    await u.wda.check('mldsa65:w', { force: true })
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'building')
+    // A failed build with an Xcode names it with the error.
+    event(
+      {
+        buildId: link.builds()[1]!.buildId,
+        error: 'xcodebuild failed (exit 70):\nno destination',
+        xcode: 'Xcode 27.2 beta',
+        at: 2,
+      },
+      link as unknown as Link,
+    )
+    assert.equal(u.devices.view('mldsa65:w').wda!.state, 'failed')
+    assert.equal(u.devices.view('mldsa65:w').wda!.xcode, 'Xcode 27.2 beta')
+    // No Xcode: failed with the node's sentence, and no Xcode named.
+    await u.wda.check('mldsa65:w', { force: true })
+    const needs =
+      'No Xcode on w builds for iOS 99.0: install Xcode 99.0 or newer (Settings → Nodes)'
+    event(
+      { buildId: link.builds()[2]!.buildId, error: needs, at: 3 },
+      link as unknown as Link,
+    )
+    const status = u.devices.view('mldsa65:w').wda!
+    assert.equal(status.state, 'failed')
+    assert.equal(status.error, needs)
+    assert.equal(status.xcode, undefined)
+    assert(!('xcode' in status))
+  })
+
   it('builds the master’s own engine in process', async () => {
     const u = await unit()
     u.macOS.set(OWN, true)
@@ -1225,7 +1273,8 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
       )
       assert.equal(put.status, 200, put.text)
       // The worker answered and its build ended: on Linux it is not a Mac;
-      // on a Mac the fake engine's directory has no WebDriverAgent project.
+      // on a Mac the fake engine's directory has no WebDriverAgent project
+      // (or, on a Mac with no Xcode for the iPhone's iOS, that comes first).
       const ended = await c.until(
         () => {
           const wda = master.nodeDevices.view(fp).wda
@@ -1237,7 +1286,7 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
       assert.match(
         ended.error!,
         process.platform === 'darwin'
-          ? /The engine's WebDriverAgent project was not found at .*drivers\/ios\/WebDriverAgent/
+          ? /The engine's WebDriverAgent project was not found at .*drivers\/ios\/WebDriverAgent|^No Xcode on /
           : /builds on macOS only/,
       )
       assert.equal(ended.team, TEAM)
@@ -1249,7 +1298,13 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
       const again = await c.api('POST', route, {}, tokens.manager)
       assert.deepEqual([again.status, again.json], [200, { started: true }])
       await master.wda.check(fp)
-      assert.equal(master.nodeDevices.view(fp).wda?.state, 'failed')
+      // The worker's engine may be restarting with the Xcode the first
+      // build chose: this build waits for its listing, then ends.
+      await c.until(
+        () => master.nodeDevices.view(fp).wda?.state === 'failed' || undefined,
+        45_000,
+        'the second build’s end',
+      )
     })
   })
 })

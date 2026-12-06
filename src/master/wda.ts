@@ -576,6 +576,10 @@ export class WdaSigning {
       return
     clearTimeout(state.timer)
     const name = this.options.node(fingerprint).name
+    // The Xcode this build used; a build that found none names none.
+    const previous = { ...state.status }
+    delete previous.xcode
+    const xcode = event.xcode == null ? {} : { xcode: event.xcode }
     if (event.error != null || event.builds == null) {
       this.options.log(`WebDriverAgent: the build on ${name} failed`)
       this.set(fingerprint, {
@@ -583,7 +587,8 @@ export class WdaSigning {
         ...(state.key == null ? {} : { key: state.key }),
         buildId: event.buildId,
         status: {
-          ...state.status,
+          ...previous,
+          ...xcode,
           state: 'failed',
           error: (event.error ?? 'The build sent no builds').slice(0, 4000),
         },
@@ -597,7 +602,8 @@ export class WdaSigning {
         ...(state.key == null ? {} : { key: state.key }),
         buildId: event.buildId,
         status: {
-          ...state.status,
+          ...previous,
+          ...xcode,
           builds: event.builds,
           state: 'ready',
         },
