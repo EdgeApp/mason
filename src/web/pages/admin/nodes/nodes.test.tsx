@@ -20,9 +20,20 @@ import {
   pending,
   workerNode,
 } from '../../../test/nodes.js'
-import { nodeFacts, nodeSummary, nodeTools } from './nodeCards.js'
+import { asPairAnswer } from '../../../../shared/api/conditioners.js'
+import {
+  conditionerAddress,
+  nodeFacts,
+  nodeSummary,
+  nodeTools,
+} from './nodeCards.js'
 import { nodeTypeSummary } from './nodeTypes.js'
-import { installCommand, listOf } from './parts.js'
+import {
+  conditionerBridges,
+  conditionerInstallCommand,
+  installCommand,
+  listOf,
+} from './parts.js'
 
 afterEach(() => cleanup())
 
@@ -247,6 +258,9 @@ describe('Pair a node', () => {
       'curl -fsSL https://github.com/EdgeApp/mason/releases/download/v0.6.0/install.sh | bash -s -- --version 0.6.0 worker',
     )
     within(sheet).getByText('It prints the pairing key.')
+    within(sheet).getByText(
+      'Add a node, which Mason can use for building, signing, and testing apps, or any other pipeline tasks. Run the following commands to start Mason on a Linux or macOS computer (Windows coming).',
+    )
     within(sheet).getByRole('button', {
       name: 'Copy: the worker install command',
     })
@@ -338,6 +352,202 @@ describe('Pair a node', () => {
     })
     fireEvent.click(within(discard).getByRole('button', { name: 'Discard' }))
     await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+  })
+})
+
+/** A conditioner's pairing key, as `mason-udm-conditioner pairing-key` prints it. */
+const UDM_KEY = `masonudm1:${'h'.repeat(43)}.${'s'.repeat(43)}`
+
+describe('Pair a conditioner', () => {
+  it('words the conditioner install command, with the bridges only when they are given', () => {
+    const release = { repository: 'EdgeApp/mason', version: '2.0.0' }
+    assert.equal(
+      conditionerInstallCommand(release, ''),
+      'curl -fsSL https://github.com/EdgeApp/mason/releases/download/v2.0.0/install.sh | bash -s -- --version 2.0.0 udm-conditioner',
+    )
+    assert.equal(
+      conditionerInstallCommand(release, 'br5:test1,br6:test2'),
+      "curl -fsSL https://github.com/EdgeApp/mason/releases/download/v2.0.0/install.sh | bash -s -- --version 2.0.0 udm-conditioner --ifaces 'br5:test1,br6:test2'",
+    )
+    assert.deepEqual(conditionerBridges(''), { bridges: '' })
+    assert.deepEqual(conditionerBridges(' br5:test1 , br6,, '), {
+      bridges: 'br5:test1,br6',
+    })
+    for (const bad of [
+      'br5:a:b',
+      ':test1',
+      "br5:it's",
+      'br5 br6',
+      'a'.repeat(16),
+    ])
+      assert.match(
+        (conditionerBridges(bad) as { error: string }).error,
+        /is not a bridge\[:label\] entry/,
+        bad,
+      )
+    assert.match(
+      (conditionerBridges('br5,br0:lan') as { error: string }).error,
+      /^br0 is the main LAN/,
+    )
+    assert.equal(conditionerAddress(' 10.10.7.1 '), '10.10.7.1:10443')
+    assert.equal(conditionerAddress('udm.lan'), 'udm.lan:10443')
+    assert.equal(conditionerAddress('[fd00::1]'), '[fd00::1]:10443')
+    assert.equal(conditionerAddress('10.10.7.1:10444'), '10.10.7.1:10444')
+    assert.equal(conditionerAddress('[fd00::1]:10443'), '[fd00::1]:10443')
+    assert.deepEqual(
+      asPairAnswer({
+        kind: 'udm-conditioner',
+        conditioner: { id: 1, name: 'UDM 10.10.7.1' },
+      }),
+      { name: 'UDM 10.10.7.1' },
+    )
+    assert.deepEqual(asPairAnswer({ name: 'linux-3', role: 'worker' }), {
+      name: 'linux-3',
+    })
+    assert.deepEqual(asPairAnswer({}), { name: undefined })
+  })
+
+  it('adapts the sheet to a masonudm1: key: no type or labels, the gateway’s install step, and :10443 appended', async () => {
+    const pair = held()
+    const app = openNodes({
+      [`POST ${PATHS.nodes}`]: pair.reply,
+      [PATHS.conditioners]: [],
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair a node' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Pair a node' })
+    const address = within(sheet).getByLabelText(
+      'Address and port',
+    ) as HTMLInputElement
+    const key = within(sheet).getByLabelText('Pairing key')
+    assert.equal(address.placeholder, '192.168.1.20:9310')
+    // A worker's key keeps the worker form.
+    fireEvent.change(key, { target: { value: 'mason1:abc' } })
+    within(sheet).getByLabelText(/^Node type/)
+    within(sheet).getByLabelText(/^Labels/)
+    within(sheet).getByText('Install and start Mason as a worker')
+    within(sheet).getByRole('button', { name: 'Pair node' })
+    // A conditioner's key, pasted with spaces around it.
+    fireEvent.change(key, { target: { value: ` ${UDM_KEY} ` } })
+    assert.equal(within(sheet).queryByLabelText(/^Node type/), null)
+    assert.equal(within(sheet).queryByLabelText(/^Labels/), null)
+    assert.equal(
+      within(sheet).queryByText('Install and start Mason as a worker'),
+      null,
+    )
+    assert.equal(address.placeholder, '10.10.7.1:10443')
+    within(sheet).getByText('Install the conditioner')
+    within(sheet).getByText(
+      'Add a UDM conditioner, which shapes the network of the test devices on the gateway’s test networks. Install it on the gateway, then pair it with the key it prints.',
+    )
+    assert.match(
+      text(sheet),
+      /On the gateway \(UDM Pro\), signed in over SSH as root\. It installs the conditioner 0\.6\.0, the master’s version, from GitHub, and starts it as a systemd service\. It runs as root, so it asks for no password\./,
+    )
+    within(sheet).getByText(
+      'A first install needs the bridges. Leave the field empty to upgrade a gateway that already runs the conditioner, 1.x included: setup keeps its interfaces. It prints the pairing key.',
+    )
+    within(sheet).getByText(
+      'curl -fsSL https://github.com/EdgeApp/mason/releases/download/v0.6.0/install.sh | bash -s -- --version 0.6.0 udm-conditioner',
+    )
+    within(sheet).getByRole('button', {
+      name: 'Copy: the conditioner install command',
+    })
+    const bridges = within(sheet).getByLabelText(
+      /^Test network bridges/,
+    ) as HTMLInputElement
+    assert.equal(bridges.placeholder, 'br5:test1,br6:test2')
+    fireEvent.change(bridges, { target: { value: 'br0' } })
+    within(sheet).getByText(
+      'br0 is the main LAN, which the conditioner never shapes: name only the test networks’ bridges.',
+    )
+    fireEvent.change(bridges, { target: { value: 'br5:test1,br6:test2' } })
+    assert.equal(within(sheet).queryByRole('alert'), null)
+    within(sheet).getByText(
+      "curl -fsSL https://github.com/EdgeApp/mason/releases/download/v0.6.0/install.sh | bash -s -- --version 0.6.0 udm-conditioner --ifaces 'br5:test1,br6:test2'",
+    )
+    const button = within(sheet).getByRole('button', {
+      name: 'Pair conditioner',
+    })
+    fireEvent.click(button)
+    await within(sheet).findByText('Enter the gateway’s address.')
+    fireEvent.change(address, { target: { value: '10.10.1.17' } })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(pair.body(), {
+      address: '10.10.1.17:10443',
+      key: UDM_KEY,
+    })
+    const reads = app.node.requests.filter(
+      (r) => r === `GET ${PATHS.conditioners}`,
+    ).length
+    pair.answer(201, {
+      kind: 'udm-conditioner',
+      conditioner: {
+        id: 1,
+        name: 'UDM 10.10.1.17',
+        host: '10.10.1.17',
+        port: 10443,
+        certHash: 'h',
+        version: '2.0.0',
+      },
+    })
+    await screen.findByText('UDM 10.10.1.17 paired')
+    await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
+    await until(
+      () =>
+        app.node.requests.filter((r) => r === `GET ${PATHS.conditioners}`)
+          .length > reads,
+      'the conditioners read again',
+    )
+  })
+
+  it('sends an address with a port as typed, keeps a refusal, and says when there is no release', async () => {
+    const pair = held()
+    openNodes({
+      [PATHS.node]: nodeInfo('master'),
+      [`POST ${PATHS.nodes}`]: pair.reply,
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair a node' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Pair a node' })
+    fireEvent.change(within(sheet).getByLabelText('Pairing key'), {
+      target: { value: UDM_KEY },
+    })
+    within(sheet).getByText('Install the conditioner')
+    within(sheet).getByText(
+      'This master runs no GitHub release of Mason, so there is no install command to give.',
+    )
+    assert.equal(within(sheet).queryByLabelText(/^Test network bridges/), null)
+    fireEvent.change(within(sheet).getByLabelText('Address and port'), {
+      target: { value: '10.10.7.1:10444' },
+    })
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Pair conditioner' }),
+    )
+    await until(() => pair.body() != null, 'the request')
+    assert.deepEqual(pair.body(), { address: '10.10.7.1:10444', key: UDM_KEY })
+    pair.answer(409, {
+      error:
+        'The conditioner at 10.10.7.1:10444 is already paired; run `mason-udm-conditioner --new-key` on the gateway, then pair with the key it prints',
+    })
+    await within(sheet).findByText(/is already paired; run/)
+    // A pairing answer without a name still says it paired.
+    cleanup()
+    const unnamed = held()
+    openNodes({ [`POST ${PATHS.nodes}`]: unnamed.reply })
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair a node' }))
+    const again = await screen.findByRole('dialog', { name: 'Pair a node' })
+    fireEvent.change(within(again).getByLabelText('Pairing key'), {
+      target: { value: UDM_KEY },
+    })
+    fireEvent.change(within(again).getByLabelText('Address and port'), {
+      target: { value: '10.10.7.1' },
+    })
+    fireEvent.click(
+      within(again).getByRole('button', { name: 'Pair conditioner' }),
+    )
+    await until(() => unnamed.body() != null, 'the request')
+    unnamed.answer(201, {})
+    await screen.findByText('The conditioner paired')
   })
 })
 

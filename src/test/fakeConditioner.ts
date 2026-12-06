@@ -45,6 +45,9 @@ export class FakeConditioner {
   readonly keyPuts: string[][] = []
   version: string
   interfaces: unknown[]
+  /** What its signed health reports: devices shaped now, and its slots. */
+  activeCount: number | undefined = 0
+  maxSlots: number | undefined = 64
   badProof: boolean
   private secret = randomNonce(32)
   private root: Buffer | undefined
@@ -221,8 +224,8 @@ export class FakeConditioner {
         paired: true,
         pairedAt: '2026-12-05T00:00:00Z',
         interfaces: this.interfaces,
-        activeCount: 0,
-        maxSlots: 64,
+        activeCount: this.activeCount,
+        maxSlots: this.maxSlots,
       })
     if (route === 'PUT /v1/keys' && master) {
       const { keyIds } = JSON.parse(raw.toString()) as { keyIds: string[] }

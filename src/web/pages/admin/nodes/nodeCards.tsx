@@ -5,6 +5,11 @@ import { asUnknown } from 'cleaners'
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
+  asPairAnswer,
+  CONDITIONER_PORT,
+  isConditionerKey,
+} from '../../../../shared/api/conditioners.js'
+import {
   asNamed,
   nodePath,
   SETUP_LABEL,
@@ -28,6 +33,7 @@ import { useToast } from '../../../ui/Toast.js'
 import {
   CardError,
   CardLoading,
+  ConditionerInstallStep,
   InstallStep,
   listOf,
   NODE_TYPE,
@@ -403,7 +409,22 @@ export function EditNodeSheet({
   )
 }
 
-/** Pair a node: install it, then its address, key, and optionally its type and labels. */
+/**
+ * A conditioner's address as it is paired: `:10443` appended to a host typed
+ * without a port (a bracketed IPv6 address too); one with a port as typed.
+ */
+export const conditionerAddress = (address: string): string => {
+  const typed = address.trim()
+  return typed.includes(':') && !/^\[[^\]]*\]$/.test(typed)
+    ? typed
+    : `${typed}:${CONDITIONER_PORT}`
+}
+
+/**
+ * Pair a node: install it, then its address, key, and optionally its type
+ * and labels. A `masonudm1:` key pairs a UDM conditioner instead: the sheet
+ * gives the gateway's install command, and asks only its address.
+ */
 export function PairNodeSheet({
   open,
   release,
@@ -418,7 +439,13 @@ export function PairNodeSheet({
   const client = useApi()
   const toast = useToast()
   const submit = useSubmit()
-  const blank = { address: '', key: '', type: '', labels: SETUP_LABEL }
+  const blank = {
+    address: '',
+    key: '',
+    type: '',
+    labels: SETUP_LABEL,
+    bridges: '',
+  }
   const [form, setForm] = useState(blank)
   const [errors, setErrors] = useState<{
     address?: string
@@ -426,6 +453,7 @@ export function PairNodeSheet({
     type?: string
   }>({})
   const dirty = JSON.stringify(form) !== JSON.stringify(blank)
+  const conditioner = isConditionerKey(form.key)
   const close = (): void => {
     setForm(blank)
     setErrors({})
@@ -436,10 +464,14 @@ export function PairNodeSheet({
     event.preventDefault()
     const wrong = {
       ...(form.address.trim() === ''
-        ? { address: 'Enter the node’s address and port.' }
+        ? {
+            address: conditioner
+              ? 'Enter the gateway’s address.'
+              : 'Enter the node’s address and port.',
+          }
         : {}),
       ...(form.key.trim() === '' ? { key: 'Enter the pairing key.' } : {}),
-      ...(form.type !== '' && !NODE_TYPE.test(form.type)
+      ...(!conditioner && form.type !== '' && !NODE_TYPE.test(form.type)
         ? {
             type: 'Up to 64 letters, digits, dots, dashes and underscores.',
           }
@@ -447,19 +479,25 @@ export function PairNodeSheet({
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
-    const body: NodePairing = {
-      address: form.address.trim(),
-      key: form.key.trim(),
-      ...(form.type === '' ? {} : { type: form.type }),
-      labels: listOf(form.labels),
-    }
+    // A conditioner pairs with its address and key only.
+    const body: NodePairing = conditioner
+      ? { address: conditionerAddress(form.address), key: form.key.trim() }
+      : {
+          address: form.address.trim(),
+          key: form.key.trim(),
+          ...(form.type === '' ? {} : { type: form.type }),
+          labels: listOf(form.labels),
+        }
     let name: string | undefined
     if (
       await submit.run(async () => {
-        name = (await client.post(NODES_PATH, asNamed, { body })).name
+        name = (await client.post(NODES_PATH, asPairAnswer, { body })).name
       })
     ) {
-      toast({ text: `${name ?? 'The node'} paired`, icon: 'lan' })
+      toast({
+        text: `${name ?? (conditioner ? 'The conditioner' : 'The node')} paired`,
+        icon: 'lan',
+      })
       close()
       onPaired()
     }
@@ -482,23 +520,31 @@ export function PairNodeSheet({
             icon="lan"
             busy={submit.busy}
           >
-            Pair node
+            {conditioner ? 'Pair conditioner' : 'Pair node'}
           </Button>
         </>
       )}
     >
       <p className="m-t-subhead m-secondary m-nodes__flush">
-        Add a node, which Mason can use for building, signing, and testing apps,
-        or any other pipeline tasks. Run the following commands to start Mason
-        on a Linux or macOS computer (Windows coming).
+        {conditioner
+          ? 'Add a UDM conditioner, which shapes the network of the test devices on the gateway’s test networks. Install it on the gateway, then pair it with the key it prints.'
+          : 'Add a node, which Mason can use for building, signing, and testing apps, or any other pipeline tasks. Run the following commands to start Mason on a Linux or macOS computer (Windows coming).'}
       </p>
       <form noValidate id="node-pair" onSubmit={(e) => void pair(e)}>
         <ol className="m-howto">
-          <InstallStep
-            release={release}
-            role="worker"
-            where="On the new computer."
-          />
+          {conditioner ? (
+            <ConditionerInstallStep
+              release={release}
+              bridges={form.bridges}
+              onBridges={(bridges) => setForm({ ...form, bridges })}
+            />
+          ) : (
+            <InstallStep
+              release={release}
+              role="worker"
+              where="On the new computer."
+            />
+          )}
           <li>
             <div>
               <span className="m-t-headline">Pair it here</span>
@@ -510,7 +556,11 @@ export function PairNodeSheet({
                 mono
                 verbatim
                 autoComplete="off"
-                placeholder="192.168.1.20:9310"
+                placeholder={
+                  conditioner
+                    ? `10.10.7.1:${CONDITIONER_PORT}`
+                    : '192.168.1.20:9310'
+                }
                 error={errors.address}
               />
               <TextInput
@@ -524,28 +574,32 @@ export function PairNodeSheet({
                 placeholder="mason1:…"
                 error={errors.key}
               />
-              <TextInput
-                label="Node type"
-                optional
-                value={form.type}
-                onChange={(type) => setForm({ ...form, type })}
-                mono
-                verbatim
-                autoComplete="off"
-                placeholder="linux-x86"
-                help="The type a Masonfile selects it by."
-                error={errors.type}
-              />
-              <TextInput
-                label="Labels"
-                optional
-                value={form.labels}
-                onChange={(labels) => setForm({ ...form, labels })}
-                mono
-                verbatim
-                autoComplete="off"
-                help={`Comma-separated. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
-              />
+              {!conditioner && (
+                <>
+                  <TextInput
+                    label="Node type"
+                    optional
+                    value={form.type}
+                    onChange={(type) => setForm({ ...form, type })}
+                    mono
+                    verbatim
+                    autoComplete="off"
+                    placeholder="linux-x86"
+                    help="The type a Masonfile selects it by."
+                    error={errors.type}
+                  />
+                  <TextInput
+                    label="Labels"
+                    optional
+                    value={form.labels}
+                    onChange={(labels) => setForm({ ...form, labels })}
+                    mono
+                    verbatim
+                    autoComplete="off"
+                    help={`Comma-separated. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
+                  />
+                </>
+              )}
               <SubmitError submit={submit} />
             </div>
           </li>

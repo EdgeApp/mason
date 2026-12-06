@@ -159,6 +159,8 @@ describe('ConditionerRegistry', function () {
         certHash: fake.certHash,
         version: '2.0.0',
         interfaces: fake.interfaces,
+        activeCount: null,
+        maxSlots: null,
         addedAt: 0,
         lastSeen: 0,
         lastError: null,
@@ -395,6 +397,7 @@ describe('ConditionerRegistry', function () {
     assert.deepEqual(view.interfaces, fake.interfaces)
     assert(view.lastSeen != null)
     assert.equal(view.lastError, null)
+    assert.deepEqual([view.activeCount, view.maxSlots], [0, 64])
     assert.deepEqual(fake.keyPuts, [[], []])
     assert.equal(
       fake.requests.filter((q) => q.path === '/v1/health')[0]!.keyId,
@@ -405,13 +408,17 @@ describe('ConditionerRegistry', function () {
     view = r.registry.get(1)!
     assert.match(view.lastError!, new RegExp(GONE))
     assert.equal(view.version, '2.0.1')
+    assert.deepEqual([view.activeCount, view.maxSlots], [null, null])
     await fake.start()
     // A health answer without the fields leaves them empty.
     fake.version = undefined as unknown as string
     fake.interfaces = undefined as unknown as unknown[]
+    fake.activeCount = 3
+    fake.maxSlots = undefined
     await r.registry.poll(1)
     view = r.registry.get(1)!
     assert.equal(view.lastError, null)
+    assert.deepEqual([view.activeCount, view.maxSlots], [null, null])
     assert.equal(view.version, null)
     assert.equal(view.interfaces, null)
     // The poll is not a settings edit.

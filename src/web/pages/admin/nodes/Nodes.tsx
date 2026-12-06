@@ -1,6 +1,7 @@
 // Nodes, on the master for managers and administrators (screen-09-nodes,
 // screen-09b-nodes-host): the paired nodes with their checklists and Edit,
-// Pair a node, the cloud nodes and pools in the main column; the host in
+// Pair a node (a worker, or a UDM conditioner by its `masonudm1:` key), the
+// UDM conditioners, the cloud nodes and pools in the main column; the host in
 // every state, its storage and the node types in the aside. Pairing and
 // editing need `nodes.change`; the host's making, reconciling and removal
 // `hosts.change` (administrators); cloud nodes, pools and the host's Space
@@ -11,6 +12,10 @@ import {
   CLOUD_BUDGET_PATH,
   NODES_PATH,
 } from '../../../../shared/api/admin.js'
+import {
+  asConditionerViews,
+  CONDITIONERS_PATH,
+} from '../../../../shared/api/conditioners.js'
 import {
   asCloudAccountViews,
   CLOUD_ACCOUNTS_PATH,
@@ -35,6 +40,7 @@ import { Page } from '../../../layout/Page.js'
 import { useShell } from '../../../layout/ShellContext.js'
 import { Button } from '../../../ui/Button.js'
 import { CloudNodesCard } from './cloudNodes.js'
+import { ConditionersSection } from './conditioners.js'
 import { HostCard } from './host.js'
 import { EditNodeSheet, NodeList, PairNodeSheet } from './nodeCards.js'
 import { NodeTypesCard } from './nodeTypes.js'
@@ -54,6 +60,7 @@ export function NodesPage(): JSX.Element {
   const nodes = useResource(NODES_PATH, asNodeCards, {
     invalidatedBy: ['status'],
   })
+  const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)
   const hosts = useResource(CLOUD_HOSTS_PATH, asCloudMachines)
   const cloudNodes = useResource(CLOUD_NODES_PATH, asCloudMachines)
   const pools = useResource(CLOUD_POOLS_PATH, asPools)
@@ -98,6 +105,11 @@ export function NodesPage(): JSX.Element {
             onPair={() => setPairing(true)}
             onEdit={setEditing}
           />
+          <ConditionersSection
+            read={conditioners}
+            canChange={allowed.nodes}
+            onChanged={conditioners.reload}
+          />
           <CloudNodesCard
             read={cloudNodes}
             accounts={accounts.data ?? []}
@@ -137,7 +149,10 @@ export function NodesPage(): JSX.Element {
             open={pairing}
             release={release}
             onClose={() => setPairing(false)}
-            onPaired={nodes.reload}
+            onPaired={() => {
+              nodes.reload()
+              conditioners.reload()
+            }}
           />
           <EditNodeSheet
             node={editing}

@@ -3,7 +3,10 @@
  * `mason-udm-conditioner pairing-key` prints on the gateway.
  */
 
-export const CONDITIONER_KEY_PREFIX = 'masonudm1:'
+export {
+  CONDITIONER_KEY_PREFIX,
+  isConditionerKey,
+} from '../shared/api/conditioners.js'
 
 const KEY = /^masonudm1:([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/
 
@@ -12,13 +15,6 @@ export interface ConditionerPairingKey {
   certHash: string
   /** 32 random bytes, base64url: proves the master holds the printed key. */
   secret: string
-}
-
-/** Whether `key` is meant as a conditioner key, whether or not it is valid. */
-export function isConditionerKey(key: unknown): boolean {
-  return (
-    typeof key === 'string' && key.trim().startsWith(CONDITIONER_KEY_PREFIX)
-  )
 }
 
 export function parseConditionerKey(key: unknown): ConditionerPairingKey {

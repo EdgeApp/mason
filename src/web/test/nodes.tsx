@@ -2,6 +2,7 @@
 // host and nodes, pools, the budget, accounts, catalogs, node types and the
 // host setting), and the app opened at /nodes for a role.
 import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
+import type { ConditionerView } from '../../shared/api/conditioners.js'
 import type { CloudMachine, NodeCard, Pool } from '../../shared/api/nodes.js'
 import type { Role } from '../../shared/permissions.js'
 import {
@@ -91,6 +92,28 @@ export const hostNode = (fields: Partial<NodeCard> = {}): NodeCard =>
     inventory: undefined,
     ...fields,
   })
+
+/** A UDM conditioner the master paired, read a moment ago, both bridges hooked. */
+export const conditionerView = (
+  fields: Partial<ConditionerView> = {},
+): ConditionerView => ({
+  id: 1,
+  name: 'UDM lab',
+  host: '10.10.7.1',
+  port: 10443,
+  certHash: 'q0lW0iT9wJ3S8x9Pq2X8m5bQe1a6dVjzK4yR7uN2c0E',
+  version: '2.0.0',
+  interfaces: [
+    { name: 'br5', ssid: 'test1', present: true, hooked: true },
+    { name: 'br6', ssid: 'test2', present: true, hooked: true },
+  ],
+  activeCount: 1,
+  maxSlots: 64,
+  addedAt: NOW - 86_400_000,
+  lastSeen: NOW - 20_000,
+  lastError: null,
+  ...fields,
+})
 
 /** The cloud host, ready, with a DNS name and a Space. */
 export const cloudHost = (
@@ -239,6 +262,7 @@ export const nodeTypes = {
 
 export const PATHS = {
   nodes: '/api/v2/nodes',
+  conditioners: '/api/v2/conditioners',
   hosts: '/api/v2/cloud/hosts',
   cloudNodes: '/api/v2/cloud/nodes',
   pools: '/api/v2/cloud/pools',

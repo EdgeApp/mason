@@ -35,6 +35,10 @@ import { startNode, type RunningNode } from '../node/serve.js'
 import { digest } from '../store.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { DF_KEY_ID, DF_SECRET } from '../test/deviceFarmMaster.js'
+import {
+  fakeConditioner,
+  type FakeConditioner,
+} from '../test/fakeConditioner.js'
 import { FakeDeviceFarm } from '../test/fakeDeviceFarm.js'
 import { fakeEngineBinary } from '../test/fakeEngine.js'
 import { seedSecret } from '../test/secrets.js'
@@ -525,6 +529,7 @@ describe('Every Mason screen at three widths', function () {
   let gate: string
   let deviceFarm: FakeDeviceFarm | undefined
   let farmEngine: EngineSupervisor | undefined
+  let gateway: FakeConditioner | undefined
   const fixtures: Record<string, string> = {}
   const people: Record<string, number> = {}
   /** One line per capture: screen, width, the page's final address and heading. */
@@ -569,6 +574,17 @@ describe('Every Mason screen at three widths', function () {
       workerOrigin: host.web!.url,
     })
     await master.settings.set(localOperator, 'nodeTypes', { mac: {} })
+    // A paired UDM conditioner shaping one device, read once, for the
+    // Nodes page's UDM conditioners card.
+    gateway = await fakeConditioner()
+    gateway.activeCount = 1
+    const paired = await master.conditioners.pair(
+      localOperator,
+      gateway.address,
+      gateway.key,
+    )
+    master.conditioners.rename(localOperator, paired.id, 'UDM lab')
+    await master.conditioners.poll(paired.id)
     // An `aws` account serving Device Farm on a fake engine attached as
     // serve.ts attaches the master's own, with one closed session this month.
     await master.cloudAccounts.add(localOperator, {
@@ -900,6 +916,7 @@ describe('Every Mason screen at three widths', function () {
     await c?.close()
     await farmEngine?.stop()
     await deviceFarm?.close()
+    await gateway?.stop()
   })
 
   /** A screen's path with its fixtures filled in. */

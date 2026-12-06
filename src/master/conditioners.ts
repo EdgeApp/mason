@@ -11,6 +11,11 @@ import {
 } from '../conditioner/client.js'
 import { parseConditionerKey } from '../conditioner/pairingKey.js'
 import { nodeKey as deriveNodeKey } from '../conditioner/sign.js'
+import {
+  CONDITIONER_KIND,
+  type ConditionerPaired,
+  type ConditionerView,
+} from '../shared/api/conditioners.js'
 import type { MasterDatabase } from './database.js'
 import { can } from './permissions.js'
 import { Forbidden, type Actor } from './roles.js'
@@ -18,8 +23,8 @@ import { Forbidden, type Actor } from './roles.js'
 /** How often each conditioner's signed health is read, and its key list sent. */
 export const CONDITIONER_POLL_MS = 60_000
 
-/** The `kind` of `POST /api/v2/nodes`'s answer to a `masonudm1:` key. */
-export const CONDITIONER_KIND = 'udm-conditioner'
+export { CONDITIONER_KIND }
+export type { ConditionerPaired, ConditionerView }
 
 /** A refusal with the HTTP status the API answers it with. */
 export class ConditionerRefusal extends Error {
@@ -30,31 +35,6 @@ export class ConditionerRefusal extends Error {
     super(message)
     this.name = 'ConditionerRefusal'
   }
-}
-
-/** A paired conditioner, as the API and the control socket list it. */
-export interface ConditionerView {
-  id: number
-  name: string
-  host: string
-  port: number
-  certHash: string
-  /** From the last signed health (or the pairing). */
-  version: string | null
-  interfaces: unknown[] | null
-  addedAt: number
-  lastSeen: number | null
-  /** Why the last health poll failed; null once one succeeds. */
-  lastError: string | null
-}
-
-/** `POST /api/v2/nodes`' answer to a conditioner key. */
-export interface ConditionerPaired {
-  kind: typeof CONDITIONER_KIND
-  conditioner: Pick<
-    ConditionerView,
-    'id' | 'name' | 'host' | 'port' | 'certHash' | 'version'
-  >
 }
 
 interface Row {
@@ -147,6 +127,14 @@ export class ConditionerRegistry {
   private syncPending = false
   /** The key list last sent to each conditioner, joined. */
   private readonly sent = new Map<number, string>()
+  /**
+   * Each conditioner's shaped devices and slots from its last signed health:
+   * shown on its card, not stored, since they change with every lease.
+   */
+  private readonly load = new Map<
+    number,
+    { activeCount: number; maxSlots: number }
+  >()
 
   constructor(private readonly options: ConditionerRegistryOptions) {}
 
@@ -179,6 +167,8 @@ export class ConditionerRegistry {
         row.interfaces == null
           ? null
           : (JSON.parse(row.interfaces) as unknown[]),
+      activeCount: this.load.get(row.id)?.activeCount ?? null,
+      maxSlots: this.load.get(row.id)?.maxSlots ?? null,
       addedAt: row.added_at,
       lastSeen: row.last_seen,
       lastError: row.last_error,
@@ -348,6 +338,7 @@ export class ConditionerRegistry {
       this.options.database.audit(actor, 'conditioner.remove', String(id))
     })
     this.sent.delete(id)
+    this.load.delete(id)
   }
 
   /** A node's signing key for the conditioner, derived from its root key. */
@@ -445,13 +436,17 @@ export class ConditionerRegistry {
   async poll(id: number): Promise<void> {
     const row = this.row(id)
     if (row == null) return
-    let health: { version?: unknown; interfaces?: unknown }
+    let health: {
+      version?: unknown
+      interfaces?: unknown
+      activeCount?: unknown
+      maxSlots?: unknown
+    }
     try {
-      health = ((await this.call(row, 'GET', '/v1/health')) ?? {}) as {
-        version?: unknown
-        interfaces?: unknown
-      }
+      health = ((await this.call(row, 'GET', '/v1/health')) ??
+        {}) as typeof health
     } catch (error) {
+      this.load.delete(id)
       this.db
         .prepare(
           'UPDATE conditioners SET last_error=? WHERE id=? AND removed=0',
@@ -471,6 +466,15 @@ export class ConditionerRegistry {
           : null,
         id,
       )
+    if (
+      typeof health.activeCount === 'number' &&
+      typeof health.maxSlots === 'number'
+    )
+      this.load.set(id, {
+        activeCount: health.activeCount,
+        maxSlots: health.maxSlots,
+      })
+    else this.load.delete(id)
     await this.syncQuietly(id)
   }
 
