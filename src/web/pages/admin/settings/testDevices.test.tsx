@@ -7,16 +7,28 @@ import {
   openSettings,
   recorder,
   TEST_DEVICES,
+  TEST_DEVICES_CONTEXT,
   TEST_SECRETS,
   toasted,
 } from '../../../test/settings.js'
 import { keptSecrets } from './testSecrets.js'
-import { testDevicesInput, testDevicesLines } from './testDevices.js'
 
 afterEach(() => cleanup())
 
 const type = (scope: HTMLElement, label: RegExp, value: string): void => {
   fireEvent.change(within(scope).getByLabelText(label), { target: { value } })
+}
+
+/** A field's value, or undefined before it is drawn. */
+const value = (scope: HTMLElement, label: RegExp): string | undefined =>
+  (within(scope).queryByLabelText(label) as HTMLInputElement | null)?.value
+
+/** The Apple team picker's options as they read, none before it is drawn. */
+const optionNames = (scope: HTMLElement): string[] => {
+  const select = within(scope).queryByLabelText(
+    /^Apple team/,
+  ) as HTMLSelectElement | null
+  return [...(select?.options ?? [])].map((option) => option.textContent ?? '')
 }
 
 const stored = {
@@ -32,13 +44,58 @@ const stored = {
 }
 
 describe('Settings → Test devices', () => {
-  it('reads the engine settings and writes them for testDevices.manage', async () => {
+  it('shows every value ready to edit, with Save and Cancel only once one changes', async () => {
     const write = recorder((body) => ({ status: 200, body }))
-    openSettings({ [`PUT ${TEST_DEVICES}`]: write.reply }, 'manager')
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          aiChecks: true,
+          aiMaxBudgetUsdPerCall: 2,
+          installAppHosts: ['a.example'],
+        },
+        [`PUT ${TEST_DEVICES}`]: write.reply,
+      },
+      'manager',
+    )
     const section = await card(/^Test devices/)
-    await within(section).findByText('Lease maximum: 480 minutes')
-    within(section).getByText('Apple team for test devices: none')
-    fireEvent.click(within(section).getByRole('button', { name: 'Edit' }))
+    await within(section).findByDisplayValue('480')
+    assert.equal(within(section).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(value(section, /^Reservation lead/), '24')
+    assert.equal(value(section, /^AI budget/), '2')
+    assert.equal(value(section, /^installApp hosts/), 'a.example')
+    assert.equal(
+      (
+        within(section).getByRole('checkbox', {
+          name: 'AI checks on',
+        }) as HTMLInputElement
+      ).checked,
+      true,
+    )
+    await until(
+      () =>
+        value(section, /^Apple team/) === '' &&
+        optionNames(section)[0] === 'Automatic (Edge)',
+      'the teams',
+    )
+    assert.equal(section.textContent!.includes('bundle prefix'), false)
+    assert.equal(within(section).queryByRole('button', { name: 'Save' }), null)
+    assert.equal(
+      within(section).queryByRole('button', { name: 'Cancel' }),
+      null,
+    )
+    // A change shows Save and Cancel; Cancel puts the stored value back.
+    type(section, /^Lease maximum/, '60')
+    within(section).getByRole('button', { name: 'Save' })
+    fireEvent.click(within(section).getByRole('button', { name: 'Cancel' }))
+    assert.equal(value(section, /^Lease maximum/), '480')
+    assert.equal(within(section).queryByRole('button', { name: 'Save' }), null)
+    // Back to the stored value by hand: nothing to save.
+    type(section, /^Lease maximum/, '60')
+    type(section, /^Lease maximum/, '480')
+    assert.equal(within(section).queryByRole('button', { name: 'Save' }), null)
+    // Errors are said by field; nothing is sent.
     type(section, /^Lease maximum/, '0')
     type(section, /^Reservation lead/, '721')
     type(section, /^AI budget/, '-1')
@@ -49,24 +106,154 @@ describe('Settings → Test devices', () => {
     assert.equal(write.bodies.length, 0)
     type(section, /^Lease maximum/, '120')
     type(section, /^Reservation lead/, '48')
-    type(section, /^Apple team/, 'TEAM123456')
     type(section, /^AI budget/, '0.5')
     type(section, /^installApp hosts/, 'example.com, cdn.example.com')
+    fireEvent.change(within(section).getByLabelText(/^Apple team/), {
+      target: { value: 'EDGE123456' },
+    })
     fireEvent.click(
       within(section).getByRole('checkbox', { name: 'AI checks on' }),
     )
     fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
     await toasted('Test devices saved')
+    // The whole setting, with no bundle prefix.
     assert.deepEqual(write.bodies, [
       {
         leaseMaxMinutes: 120,
         reservationLeadHours: 48,
-        appleTeam: 'TEAM123456',
-        aiChecks: true,
+        appleTeam: 'EDGE123456',
+        aiChecks: false,
         aiMaxBudgetUsdPerCall: 0.5,
         installAppHosts: ['example.com', 'cdn.example.com'],
       },
     ])
+  })
+
+  it('picks the Apple team: stored-key teams, keyless teams disabled, a gone team kept and marked', async () => {
+    const stored = {
+      leaseMaxMinutes: 480,
+      reservationLeadHours: 24,
+      appleTeam: 'GONE000000',
+      aiChecks: false,
+      installAppHosts: [],
+    }
+    let current: Record<string, unknown> = stored
+    const write = recorder((body) => {
+      current = body as Record<string, unknown>
+      return { status: 200, body }
+    })
+    const context = {
+      teams: [
+        { id: 'EDGE123456', name: 'Edge', state: 'ready' },
+        { id: 'LAB0000001', name: 'Lab', state: 'noKey' },
+        { id: 'GONE000000', name: 'GONE000000', state: 'gone' },
+      ],
+      goneFallback: { id: 'EDGE123456', name: 'Edge' },
+      signedIn: true,
+    }
+    openSettings(
+      {
+        [TEST_DEVICES]: () => new Response(JSON.stringify(current)),
+        [TEST_DEVICES_CONTEXT]: context,
+        [`PUT ${TEST_DEVICES}`]: write.reply,
+      },
+      'manager',
+    )
+    const section = await card(/^Test devices/)
+    await until(() => optionNames(section).length === 4, 'the teams')
+    assert.deepEqual(optionNames(section), [
+      'None',
+      'Edge — EDGE123456',
+      'Lab — LAB0000001 (set up in Settings → Apple)',
+      'GONE000000 — no longer available (WebDriverAgent uses Edge — EDGE123456)',
+    ])
+    assert.equal(value(section, /^Apple team/), 'GONE000000')
+    const lab = within(section).getByRole('option', {
+      name: /^Lab/,
+    }) as HTMLOptionElement
+    assert.equal(lab.disabled, true)
+    // Another field saved with the gone team selected sends it unchanged.
+    type(section, /^Lease maximum/, '90')
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    await until(() => write.bodies.length === 1, 'the save')
+    assert.deepEqual(write.bodies[0], {
+      ...stored,
+      leaseMaxMinutes: 90,
+    })
+    await until(
+      () =>
+        value(section, /^Lease maximum/) === '90' &&
+        within(section).queryByRole('button', { name: 'Save' }) == null,
+      'the saved value read again',
+    )
+    assert.equal(value(section, /^Apple team/), 'GONE000000')
+    // Choosing a team saves its id.
+    fireEvent.change(within(section).getByLabelText(/^Apple team/), {
+      target: { value: 'EDGE123456' },
+    })
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    await until(() => write.bodies.length === 2, 'the second save')
+    assert.equal(
+      (write.bodies[1] as { appleTeam: string }).appleTeam,
+      'EDGE123456',
+    )
+  })
+
+  it('says when a gone team leaves WebDriverAgent with no team, and links to Settings → Apple when no team has a key', async () => {
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          appleTeam: 'GONE000000',
+          aiChecks: false,
+          installAppHosts: [],
+        },
+        [TEST_DEVICES_CONTEXT]: {
+          teams: [
+            { id: 'LAB0000001', name: 'Lab', state: 'noKey' },
+            { id: 'GONE000000', name: 'GONE000000', state: 'gone' },
+          ],
+          signedIn: true,
+        },
+      },
+      'manager',
+    )
+    const section = await card(/^Test devices/)
+    const link = await within(section).findByRole('link', {
+      name: 'Set up a team in Settings → Apple',
+    })
+    assert.equal(link.getAttribute('href'), '/settings#apple-session')
+    assert.equal(
+      (within(section).getByLabelText(/^Apple team/) as HTMLSelectElement)
+        .disabled,
+      true,
+    )
+    assert.deepEqual(optionNames(section), [
+      'None',
+      'Lab — LAB0000001 (set up in Settings → Apple)',
+      'GONE000000 — no longer available (WebDriverAgent has no team)',
+    ])
+  })
+
+  it('keeps the stored team when the teams cannot be read', async () => {
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          appleTeam: 'EDGE123456',
+          aiChecks: false,
+          installAppHosts: [],
+        },
+        [TEST_DEVICES_CONTEXT]: { status: 500, body: { error: 'Boom' } },
+      },
+      'manager',
+    )
+    const section = await card(/^Test devices/)
+    await within(section).findByText(/The Apple teams could not be read/)
+    assert.deepEqual(optionNames(section), ['None', 'EDGE123456'])
+    assert.equal(value(section, /^Apple team/), 'EDGE123456')
   })
 
   it('is shown only with testDevices.manage', async () => {
@@ -88,40 +275,6 @@ describe('Settings → Test devices', () => {
     await screen.findByRole('navigation', { name: 'Settings sections' })
     assert.equal(document.getElementById('testDevices') == null, true)
     assert.equal(document.getElementById('testSecrets') == null, true)
-  })
-
-  it('says each setting as a line', () => {
-    assert.deepEqual(
-      testDevicesLines({
-        leaseMaxMinutes: 60,
-        reservationLeadHours: 1,
-        appleTeam: 'T',
-        wdaBundlePrefix: 'com.example',
-        aiChecks: true,
-        aiMaxBudgetUsdPerCall: 2,
-        installAppHosts: ['a.example'],
-      }),
-      [
-        'Lease maximum: 60 minutes',
-        'Reservation lead: 1 hours',
-        'Apple team for test devices: T',
-        'WebDriverAgent bundle prefix: com.example',
-        'AI checks: on, up to $2 a call',
-        'installApp hosts: a.example',
-      ],
-    )
-    assert.equal(
-      testDevicesInput({
-        leaseMax: '1',
-        lead: '1',
-        team: '',
-        prefix: 'p',
-        ai: false,
-        budget: '',
-        hosts: '',
-      }).value?.wdaBundlePrefix,
-      'p',
-    )
   })
 })
 

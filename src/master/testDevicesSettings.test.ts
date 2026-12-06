@@ -9,7 +9,10 @@ import { localOperator, type Actor } from './roles.js'
 import { Settings } from './settings.js'
 import {
   installAppHost,
+  NO_BUNDLE_PREFIX,
   testDevicesArea,
+  testDevicesContext,
+  type TestDevicesContextSource,
   testSecretsArea,
   TEST_DEVICES_DEFAULTS,
   withoutScreen,
@@ -49,7 +52,6 @@ describe('The testDevices and testSecrets settings areas', function () {
       leaseMaxMinutes: 60,
       reservationLeadHours: 2,
       appleTeam: 'ABCDE12345',
-      wdaBundlePrefix: 'test.example',
       aiChecks: true,
       aiMaxBudgetUsdPerCall: 0,
       installAppHosts: ['Builds.Example.Test', 'builds.example.test', '[::1]'],
@@ -58,7 +60,6 @@ describe('The testDevices and testSecrets settings areas', function () {
       leaseMaxMinutes: 60,
       reservationLeadHours: 2,
       appleTeam: 'ABCDE12345',
-      wdaBundlePrefix: 'test.example',
       aiChecks: true,
       aiMaxBudgetUsdPerCall: 0,
       installAppHosts: ['builds.example.test', '::1'],
@@ -74,8 +75,6 @@ describe('The testDevices and testSecrets settings areas', function () {
         /reservationLeadHours is a whole number from 1 to 720/,
       ],
       [{ appleTeam: 'ZZZZZ00000' }, /is not one of the Apple teams/],
-      [{ wdaBundlePrefix: 'bad prefix' }, /reverse-DNS prefix/],
-      [{ wdaBundlePrefix: 'a'.repeat(101) }, /reverse-DNS prefix/],
       [{ aiMaxBudgetUsdPerCall: -1 }, /must not be negative/],
       [{ aiChecks: 'yes' }, /aiChecks is true or false/],
       [
@@ -92,14 +91,10 @@ describe('The testDevices and testSecrets settings areas', function () {
     for (const [input, error] of refused)
       await assert.rejects(s.set(manager, 'testDevices', input), error)
     assert.equal(installAppHost('Host.Test ', 0), 'host.test')
-    // Unset team and prefix: left out.
-    assert.deepEqual(
-      await s.set(manager, 'testDevices', {
-        appleTeam: '',
-        wdaBundlePrefix: '',
-      }),
-      { ...TEST_DEVICES_DEFAULTS },
-    )
+    // Unset team: left out.
+    assert.deepEqual(await s.set(manager, 'testDevices', { appleTeam: '' }), {
+      ...TEST_DEVICES_DEFAULTS,
+    })
     // testDevices.manage besides settings.change.
     await assert.rejects(
       s.set(developer, 'testDevices', {}),
@@ -108,6 +103,165 @@ describe('The testDevices and testSecrets settings areas', function () {
     await assert.rejects(
       s.set(listed, 'testDevices', {}),
       /permission list does not include testDevices.manage/,
+    )
+  })
+
+  it('testDevices: a WebDriverAgent bundle prefix is refused, and one stored before is never shown and dropped by the next save', async () => {
+    const teams = ['ABCDE12345', 'FGHIJ67890']
+    const database = new MasterDatabase(
+      new DatabaseSync(path.join(root(), 'master.sqlite')),
+    )
+    const s = new Settings(database)
+    s.register('testDevices', testDevicesArea({ teams: () => teams }))
+    for (const prefix of ['com.example', '', null])
+      await assert.rejects(
+        s.set(manager, 'testDevices', { wdaBundlePrefix: prefix }),
+        (error: Error) => error.message === NO_BUNDLE_PREFIX,
+      )
+    assert.equal(
+      NO_BUNDLE_PREFIX,
+      "wdaBundlePrefix is no longer a setting: WebDriverAgent's bundle id is <team id, lowercased>.mason.wda",
+    )
+    database.db
+      .prepare(
+        'INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,?,?)',
+      )
+      .run(
+        'testDevices',
+        JSON.stringify({
+          ...TEST_DEVICES_DEFAULTS,
+          appleTeam: 'ABCDE12345',
+          wdaBundlePrefix: 'com.example',
+        }),
+        1,
+        'test',
+      )
+    const read = s.get(manager, 'testDevices')
+    assert.equal('wdaBundlePrefix' in read, false)
+    assert.equal(read.appleTeam, 'ABCDE12345')
+    // The page sends back what it read: the stored prefix is gone.
+    await s.set(manager, 'testDevices', { ...read, leaseMaxMinutes: 60 })
+    assert.deepEqual(s.value('testDevices'), {
+      ...TEST_DEVICES_DEFAULTS,
+      leaseMaxMinutes: 60,
+      appleTeam: 'ABCDE12345',
+    })
+    // The chosen team's key removed: the same team is kept with a new
+    // lease maximum, another team without a key is refused as before.
+    teams.splice(0, 1)
+    assert.deepEqual(
+      await s.set(manager, 'testDevices', {
+        ...read,
+        leaseMaxMinutes: 90,
+      }),
+      {
+        ...TEST_DEVICES_DEFAULTS,
+        leaseMaxMinutes: 90,
+        appleTeam: 'ABCDE12345',
+      },
+    )
+    await assert.rejects(
+      s.set(manager, 'testDevices', { appleTeam: 'ZZZZZ00000' }),
+      /ZZZZZ00000 is not one of the Apple teams in Settings → Apple/,
+    )
+    // Changing away from the gone team leaves it unchosen for good.
+    await s.set(manager, 'testDevices', { appleTeam: 'FGHIJ67890' })
+    await assert.rejects(
+      s.set(manager, 'testDevices', { appleTeam: 'ABCDE12345' }),
+      /is not one of the Apple teams/,
+    )
+  })
+
+  it('the Test devices context: stored teams ready, keyless Apple ID teams, a gone choice and the team WebDriverAgent falls back to', async () => {
+    const source = (
+      over: Partial<TestDevicesContextSource> = {},
+    ): TestDevicesContextSource => ({
+      storedTeams: () => ({
+        FGHIJ67890: { name: 'Zeta' },
+        ABCDE12345: { name: 'Edge' },
+        KLMNO11111: {},
+      }),
+      chosen: () => undefined,
+      signedIn: () => false,
+      appleIdTeams: async () => [],
+      ...over,
+    })
+    // Signed out: the stored teams only, by name (an unnamed one by its id).
+    assert.deepEqual(await testDevicesContext(source()), {
+      teams: [
+        { id: 'ABCDE12345', name: 'Edge', state: 'ready' },
+        { id: 'KLMNO11111', name: 'KLMNO11111', state: 'ready' },
+        { id: 'FGHIJ67890', name: 'Zeta', state: 'ready' },
+      ],
+      signedIn: false,
+    })
+    // Signed in: the Apple ID's teams without a key, after them.
+    const signedIn = source({
+      storedTeams: () => ({ ABCDE12345: { name: 'Edge' } }),
+      signedIn: () => true,
+      appleIdTeams: async () => [
+        { id: 'ABCDE12345', name: 'Edge' },
+        { id: 'QRSTU22222', name: 'Lab' },
+        { id: 'PQRST33333', name: 'Agency' },
+      ],
+    })
+    assert.deepEqual(await testDevicesContext(signedIn), {
+      teams: [
+        { id: 'ABCDE12345', name: 'Edge', state: 'ready' },
+        { id: 'PQRST33333', name: 'Agency', state: 'noKey' },
+        { id: 'QRSTU22222', name: 'Lab', state: 'noKey' },
+      ],
+      automatic: { id: 'ABCDE12345', name: 'Edge' },
+      signedIn: true,
+    })
+    // An Apple error leaves only the stored teams.
+    assert.deepEqual(
+      (
+        await testDevicesContext({
+          ...signedIn,
+          appleIdTeams: async () => {
+            throw new Error('Apple is down')
+          },
+        })
+      ).teams,
+      [{ id: 'ABCDE12345', name: 'Edge', state: 'ready' }],
+    )
+    // A chosen team: no automatic.
+    assert.equal(
+      (await testDevicesContext({ ...signedIn, chosen: () => 'ABCDE12345' }))
+        .automatic,
+      undefined,
+    )
+    // A chosen team no longer stored is gone, with the only team as the fallback.
+    assert.deepEqual(
+      await testDevicesContext({
+        ...signedIn,
+        chosen: () => 'QRSTU22222',
+      }),
+      {
+        teams: [
+          { id: 'ABCDE12345', name: 'Edge', state: 'ready' },
+          { id: 'PQRST33333', name: 'Agency', state: 'noKey' },
+          { id: 'QRSTU22222', name: 'Lab', state: 'gone' },
+        ],
+        goneFallback: { id: 'ABCDE12345', name: 'Edge' },
+        signedIn: true,
+      },
+    )
+    // With several stored teams, or none, nothing falls back.
+    const several = await testDevicesContext(
+      source({ chosen: () => 'GONE000000' }),
+    )
+    assert.deepEqual(several.teams.at(-1), {
+      id: 'GONE000000',
+      name: 'GONE000000',
+      state: 'gone',
+    })
+    assert.equal(several.goneFallback, undefined)
+    assert.equal(several.automatic, undefined)
+    assert.deepEqual(
+      await testDevicesContext(source({ storedTeams: () => ({}) })),
+      { teams: [], signedIn: false },
     )
   })
 

@@ -1,40 +1,24 @@
 // Settings → Test devices, for testDevices.manage: the engine settings every
 // node gets with its configuration — the lease maximum, the reservation
-// lead, the Apple team WebDriverAgent is signed with and its bundle prefix,
-// AI checks and their budget, and the hosts a url installApp may download
-// from.
-import { useState, type FormEvent, type JSX } from 'react'
+// lead, the Apple team WebDriverAgent is signed with, AI checks and their
+// budget, and the hosts a url installApp may download from. Every value is
+// shown ready to edit; Save and Cancel appear once one changes.
+import { useState, type FormEvent, type JSX, type ReactNode } from 'react'
+import { Link } from 'react-router'
 import {
+  asTestDevicesContext,
   asTestDevicesSetting,
+  TEST_DEVICES_CONTEXT_PATH,
   TEST_DEVICES_SETTINGS_PATH,
+  type TestDevicesContext,
   type TestDevicesSetting,
 } from '../../../../shared/api/testDevices.js'
 import { useApi } from '../../../api/context.js'
-import { useResource } from '../../../hooks/useResource.js'
+import { useResource, type Resource } from '../../../hooks/useResource.js'
 import { Button } from '../../../ui/Button.js'
-import { CheckboxInput, TextInput } from '../../../ui/Field.js'
+import { CheckboxInput, SelectInput, TextInput } from '../../../ui/Field.js'
 import { useToast } from '../../../ui/Toast.js'
 import { Failure, listOf, Read, SettingsCard, useActions } from './parts.js'
-
-/** The settings as the card says them, one line each. */
-export function testDevicesLines(setting: TestDevicesSetting): string[] {
-  return [
-    `Lease maximum: ${setting.leaseMaxMinutes} minutes`,
-    `Reservation lead: ${setting.reservationLeadHours} hours`,
-    `Apple team for test devices: ${setting.appleTeam ?? 'none'}`,
-    `WebDriverAgent bundle prefix: ${setting.wdaBundlePrefix ?? 'the team’s'}`,
-    `AI checks: ${setting.aiChecks ? 'on' : 'off'}${
-      setting.aiMaxBudgetUsdPerCall == null
-        ? ''
-        : `, up to $${setting.aiMaxBudgetUsdPerCall} a call`
-    }`,
-    `installApp hosts: ${
-      setting.installAppHosts.length === 0
-        ? 'none'
-        : setting.installAppHosts.join(', ')
-    }`,
-  ]
-}
 
 /** Whole numbers from `low` to `high`, or undefined. */
 const whole = (text: string, low: number, high: number): number | undefined => {
@@ -43,16 +27,33 @@ const whole = (text: string, low: number, high: number): number | undefined => {
   return value >= low && value <= high ? value : undefined
 }
 
-/** The form's value, or its errors by field. */
-export function testDevicesInput(fields: {
+/** The form's fields as text, from a stored value. */
+export interface Fields {
   leaseMax: string
   lead: string
   team: string
-  prefix: string
   ai: boolean
   budget: string
   hosts: string
-}): { value?: TestDevicesSetting; errors: Record<string, string> } {
+}
+
+const fieldsOf = (setting: TestDevicesSetting): Fields => ({
+  leaseMax: String(setting.leaseMaxMinutes),
+  lead: String(setting.reservationLeadHours),
+  team: setting.appleTeam ?? '',
+  ai: setting.aiChecks,
+  budget:
+    setting.aiMaxBudgetUsdPerCall == null
+      ? ''
+      : String(setting.aiMaxBudgetUsdPerCall),
+  hosts: setting.installAppHosts.join(', '),
+})
+
+/** The form's value, or its errors by field. */
+export function testDevicesInput(fields: Fields): {
+  value?: TestDevicesSetting
+  errors: Record<string, string>
+} {
   const errors: Record<string, string> = {}
   const leaseMaxMinutes = whole(fields.leaseMax, 1, 10080)
   if (leaseMaxMinutes == null)
@@ -72,10 +73,7 @@ export function testDevicesInput(fields: {
     value: {
       leaseMaxMinutes: leaseMaxMinutes!,
       reservationLeadHours: reservationLeadHours!,
-      ...(fields.team.trim() === '' ? {} : { appleTeam: fields.team.trim() }),
-      ...(fields.prefix.trim() === ''
-        ? {}
-        : { wdaBundlePrefix: fields.prefix.trim() }),
+      ...(fields.team === '' ? {} : { appleTeam: fields.team }),
       aiChecks: fields.ai,
       ...(budget == null ? {} : { aiMaxBudgetUsdPerCall: budget }),
       installAppHosts: listOf(fields.hosts),
@@ -83,41 +81,120 @@ export function testDevicesInput(fields: {
   }
 }
 
+/** A team as the picker says it: its name and ID. */
+const named = (team: { id: string; name: string }): string =>
+  team.name === team.id ? team.id : `${team.name} — ${team.id}`
+
+/**
+ * The Apple team picker's choices: Automatic (the only stored team) or
+ * None, the teams with a stored key, the Apple ID's teams without one
+ * (disabled), and a chosen team that is gone, marked. With the teams not
+ * read, the stored choice alone.
+ */
+export function teamOptions(
+  context: TestDevicesContext | undefined,
+  chosen: string,
+): Array<{ value: string; label: string; disabled?: boolean }> {
+  const out: Array<{ value: string; label: string; disabled?: boolean }> = [
+    {
+      value: '',
+      label:
+        context?.automatic == null
+          ? 'None'
+          : `Automatic (${context.automatic.name})`,
+    },
+  ]
+  for (const team of context?.teams ?? [])
+    if (team.state === 'ready') out.push({ value: team.id, label: named(team) })
+    else if (team.state === 'noKey')
+      out.push({
+        value: team.id,
+        label: `${named(team)} (set up in Settings → Apple)`,
+        disabled: true,
+      })
+    else
+      out.push({
+        value: team.id,
+        label: `${team.id} — no longer available (${
+          context?.goneFallback == null
+            ? 'WebDriverAgent has no team'
+            : `WebDriverAgent uses ${named(context.goneFallback)}`
+        })`,
+      })
+  if (chosen !== '' && !out.some((option) => option.value === chosen))
+    out.push({ value: chosen, label: chosen })
+  return out
+}
+
+const TEAM_HELP =
+  'WebDriverAgent is signed with it for every shared iPhone. Teams with an App Store Connect key in Settings → Apple.'
+
+function TeamField({
+  context,
+  value,
+  onChange,
+}: {
+  context: Resource<TestDevicesContext>
+  value: string
+  onChange: (value: string) => void
+}): JSX.Element {
+  const read = context.data
+  const ready = read?.teams.some((team) => team.state === 'ready') ?? false
+  let help: ReactNode = TEAM_HELP
+  if (read == null)
+    help =
+      context.error == null
+        ? 'Reading the Apple teams…'
+        : `The Apple teams could not be read: ${context.error.message}`
+  else if (!ready)
+    help = (
+      <Link to="/settings#apple-session">
+        Set up a team in Settings → Apple
+      </Link>
+    )
+  return (
+    <SelectInput
+      label="Apple team for test devices"
+      value={value}
+      onChange={onChange}
+      options={teamOptions(read, value)}
+      help={help}
+      disabled={!ready}
+      mono
+    />
+  )
+}
+
 function TestDevicesForm({
   setting,
-  done,
-  cancel,
+  context,
+  saved,
 }: {
   setting: TestDevicesSetting
-  done: () => void
-  cancel: () => void
+  context: Resource<TestDevicesContext>
+  saved: () => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const actions = useActions()
-  const [leaseMax, setLeaseMax] = useState(String(setting.leaseMaxMinutes))
-  const [lead, setLead] = useState(String(setting.reservationLeadHours))
-  const [team, setTeam] = useState(setting.appleTeam ?? '')
-  const [prefix, setPrefix] = useState(setting.wdaBundlePrefix ?? '')
-  const [ai, setAi] = useState(setting.aiChecks)
-  const [budget, setBudget] = useState(
-    setting.aiMaxBudgetUsdPerCall == null
-      ? ''
-      : String(setting.aiMaxBudgetUsdPerCall),
-  )
-  const [hosts, setHosts] = useState(setting.installAppHosts.join(', '))
+  const stored = fieldsOf(setting)
+  const [fields, setFields] = useState(stored)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const set =
+    <K extends keyof Fields>(field: K) =>
+    (value: Fields[K]): void =>
+      setFields((current) => ({ ...current, [field]: value }))
+  const changed = (Object.keys(stored) as Array<keyof Fields>).some(
+    (field) => fields[field] !== stored[field],
+  )
+  const cancel = (): void => {
+    setFields(stored)
+    setErrors({})
+    actions.clear()
+  }
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
-    const input = testDevicesInput({
-      leaseMax,
-      lead,
-      team,
-      prefix,
-      ai,
-      budget,
-      hosts,
-    })
+    const input = testDevicesInput(fields)
     setErrors(input.errors)
     if (input.value == null) return
     const ok = await actions.run('testDevices', async () => {
@@ -127,7 +204,7 @@ function TestDevicesForm({
     })
     if (!ok) return
     toast({ text: 'Test devices saved', icon: 'check_circle' })
-    done()
+    saved()
   }
   return (
     <form
@@ -136,11 +213,14 @@ function TestDevicesForm({
       noValidate
       onSubmit={(event) => void submit(event)}
     >
+      <p className="m-t-callout m-secondary">
+        What every node’s engine gets with its configuration.
+      </p>
       <div className="m-formsection__grid">
         <TextInput
           label="Lease maximum (minutes)"
-          value={leaseMax}
-          onChange={setLeaseMax}
+          value={fields.leaseMax}
+          onChange={set('leaseMax')}
           error={errors.leaseMax}
           help="The longest lease any device takes. 1–10080."
           inputMode="numeric"
@@ -150,8 +230,8 @@ function TestDevicesForm({
         />
         <TextInput
           label="Reservation lead (hours)"
-          value={lead}
-          onChange={setLead}
+          value={fields.lead}
+          onChange={set('lead')}
           error={errors.lead}
           help="How far ahead a device may be reserved. 1–720."
           inputMode="numeric"
@@ -159,37 +239,22 @@ function TestDevicesForm({
           mono
           required
         />
-        <TextInput
-          label="Apple team for test devices"
-          optional
-          value={team}
-          onChange={setTeam}
-          help="One of Settings → Apple ID’s teams: WebDriverAgent is signed with it for every shared iPhone."
-          autoComplete="off"
-          mono
-          verbatim
-        />
-        <TextInput
-          label="WebDriverAgent bundle prefix"
-          optional
-          value={prefix}
-          onChange={setPrefix}
-          help="Empty: the team, lowercased."
-          autoComplete="off"
-          mono
-          verbatim
+        <TeamField
+          context={context}
+          value={fields.team}
+          onChange={set('team')}
         />
         <CheckboxInput
           label="AI checks on"
-          checked={ai}
-          onChange={setAi}
+          checked={fields.ai}
+          onChange={set('ai')}
           help="Nodes get the AI keys from Test secrets."
         />
         <TextInput
           label="AI budget per call (USD)"
           optional
-          value={budget}
-          onChange={setBudget}
+          value={fields.budget}
+          onChange={set('budget')}
           error={errors.budget}
           inputMode="decimal"
           autoComplete="off"
@@ -198,8 +263,8 @@ function TestDevicesForm({
         <TextInput
           label="installApp hosts"
           optional
-          value={hosts}
-          onChange={setHosts}
+          value={fields.hosts}
+          onChange={set('hosts')}
           help="Hosts a url installApp may download from, comma-separated."
           autoComplete="off"
           mono
@@ -207,19 +272,21 @@ function TestDevicesForm({
         />
       </div>
       <Failure actions={actions} name="testDevices" />
-      <div className="m-form__actions">
-        <Button variant="secondary" onClick={cancel}>
-          Cancel
-        </Button>
-        <Button
-          variant="primary"
-          type="submit"
-          icon="check"
-          busy={actions.busy === 'testDevices'}
-        >
-          Save
-        </Button>
-      </div>
+      {changed && (
+        <div className="m-form__actions">
+          <Button variant="secondary" onClick={cancel}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            icon="check"
+            busy={actions.busy === 'testDevices'}
+          >
+            Save
+          </Button>
+        </div>
+      )}
     </form>
   )
 }
@@ -227,50 +294,22 @@ function TestDevicesForm({
 /** Settings → Test devices. */
 export function TestDevicesCard(): JSX.Element {
   const read = useResource(TEST_DEVICES_SETTINGS_PATH, asTestDevicesSetting)
-  const [editing, setEditing] = useState(false)
+  const context = useResource(TEST_DEVICES_CONTEXT_PATH, asTestDevicesContext)
   return (
-    <SettingsCard
-      id="testDevices"
-      icon="monitoring"
-      title="Test devices"
-      actions={
-        !editing &&
-        read.data != null && (
-          <Button
-            variant="tinted"
-            size="sm"
-            icon="edit"
-            onClick={() => setEditing(true)}
-          >
-            Edit
-          </Button>
-        )
-      }
-    >
+    <SettingsCard id="testDevices" icon="monitoring" title="Test devices">
       <Read read={read} what="The test devices settings">
-        {(setting) =>
-          editing ? (
-            <TestDevicesForm
-              setting={setting}
-              cancel={() => setEditing(false)}
-              done={() => {
-                setEditing(false)
-                read.reload()
-              }}
-            />
-          ) : (
-            <div className="m-card__body m-stack">
-              <p className="m-t-callout m-secondary">
-                What every node’s engine gets with its configuration.
-              </p>
-              <ul className="m-settings__readonly m-t-callout">
-                {testDevicesLines(setting).map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </div>
-          )
-        }
+        {(setting) => (
+          <TestDevicesForm
+            // A new stored value starts the form again from it.
+            key={JSON.stringify(setting)}
+            setting={setting}
+            context={context}
+            saved={() => {
+              read.reload()
+              context.reload()
+            }}
+          />
+        )}
       </Read>
     </SettingsCard>
   )
