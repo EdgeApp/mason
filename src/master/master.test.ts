@@ -3165,10 +3165,10 @@ describe('Master database, setup and import', function () {
         )
       // A name is what a person reads: spaces and other punctuation are fine.
       const named = await api(node, 'PUT', route, admin, {
-        name: 'Jack3 signer (mason-node)',
+        name: 'Build signer (mason-node)',
       })
       assert.equal(named.status, 200, JSON.stringify(named.json))
-      assert.equal(named.json.name, 'Jack3 signer (mason-node)')
+      assert.equal(named.json.name, 'Build signer (mason-node)')
       // A host takes only a name: pairing it with a worker's fields is
       // refused before it pairs, so it can still pair with a name alone.
       const host = await startNode(
