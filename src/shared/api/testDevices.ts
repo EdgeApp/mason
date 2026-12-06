@@ -117,6 +117,8 @@ export interface WdaStatus {
   /** `pending`: no build was started since the master started (the node is offline, or not pushed yet). */
   state: 'ready' | 'building' | 'failed' | 'needsTeam' | 'pending'
   error?: string
+  /** The Xcode the last build used (`Xcode 27.1`), from its end. */
+  xcode?: string
 }
 
 /** What a node answered for its last configuration. */
@@ -271,6 +273,8 @@ export interface WdaBuilt {
   buildId: string
   builds?: Array<{ osVersion: string; digest: string }>
   error?: string
+  /** The Xcode the build used (`Xcode 27.1`); absent when none could build. */
+  xcode?: string
   at: number
 }
 
@@ -303,6 +307,7 @@ export const asWdaBuilt = asObject<WdaBuilt>({
     asArray(asObject({ osVersion: asString, digest: asString })),
   ),
   error: asOptional(asString),
+  xcode: asOptional(asString),
   at: asNumber,
 })
 
@@ -410,6 +415,7 @@ const asWdaStatus = asObject<WdaStatus>({
   builds: asArray(asObject({ osVersion: asString, digest: asString })),
   state: asValue('ready', 'building', 'failed', 'needsTeam', 'pending'),
   error: asOptional(asString),
+  xcode: asOptional(asString),
 })
 
 export const asNodeDevicesView = asObject<NodeDevicesView>({

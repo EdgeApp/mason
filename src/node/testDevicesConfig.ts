@@ -58,6 +58,11 @@ import {
   removedMarker,
   testDevicesDir,
 } from './testDevicesSeed.js'
+import {
+  chooseXcode,
+  installedXcodes,
+  type InstalledXcode,
+} from './xcodeChoice.js'
 
 /** How often the node reads its engine's devices for its discovery report. */
 export const DISCOVERY_MS = 5000
@@ -179,6 +184,10 @@ export class TestDevicesNode {
   private wdaRunning: Promise<void> | undefined
   /** The `buildId` of the WebDriverAgent build that runs, named in a refusal. */
   private wdaRunningId: string | undefined
+  /** The engine's last listing, read by the discovery poll. */
+  private lastListing: DiscoveredDevice[] | undefined
+  /** A new Xcode for the engine, waiting for a listing with no lease. */
+  private pendingDeveloperDir: string | undefined
   constructor(
     private readonly options: {
       /** The node's data directory. */
@@ -193,6 +202,8 @@ export class TestDevicesNode {
       built?: (event: WdaBuilt) => boolean
       /** The tools the WebDriverAgent build runs, and where. */
       wda?: WdaBuildTools
+      /** How long a build waits for a starting or restarting engine's devices (30 s). */
+      engineWaitMs?: number
     },
   ) {
     this.state = this.readState()
@@ -206,6 +217,10 @@ export class TestDevicesNode {
   }
   private get secretsDir(): string {
     return path.join(this.options.dir, 'test-secrets')
+  }
+  /** `<data>/test-devices/xcode.json`: the Xcode the last WebDriverAgent build chose. */
+  private get xcodePath(): string {
+    return path.join(this.stateDir, 'xcode.json')
   }
   private home(): string | undefined {
     return this.options.engine()?.home
@@ -239,13 +254,17 @@ export class TestDevicesNode {
   }
 
   /**
-   * At masond's start, before the engine is spawned: the adb path's
+   * At masond's start, before the engine is spawned: the Xcode the last
+   * WebDriverAgent build chose is its `DEVELOPER_DIR`, the adb path's
    * directory goes first on its `PATH`, and `config.json` is rewritten
    * from `state.json` when they differ (a local edit does not stick).
    */
   start(): void {
     const engine = this.options.engine()
-    if (engine == null || this.state == null) return
+    if (engine == null) return
+    const xcode = this.savedXcode()
+    if (xcode != null) engine.setDeveloperDir(xcode.developerDir, false)
+    if (this.state == null) return
     engine.setPathPrefix(adbDirectory(this.state.adbPath), false)
     this.rewriteConfig()
   }
@@ -566,7 +585,7 @@ export class TestDevicesNode {
     )
     // One shared iPhone per iOS version: the build is per version.
     const versions = new Map<string, string>()
-    for (const device of (await this.ownDevices()) ?? [])
+    for (const device of (await this.settledDevices()) ?? [])
       if (
         device.platform === 'ios' &&
         device.kind === 'device' &&
@@ -601,9 +620,87 @@ export class TestDevicesNode {
     return { buildId: request.buildId, started: true }
   }
 
+  /**
+   * The engine's devices; while the engine cannot list them yet (it is
+   * starting, or restarting as it does with a new Xcode just after a
+   * build), its listing once it can, up to `engineWaitMs`.
+   */
+  private async settledDevices(): Promise<DiscoveredDevice[] | undefined> {
+    const deadline = Date.now() + (this.options.engineWaitMs ?? 30_000)
+    for (;;) {
+      const devices = await this.ownDevices()
+      if (devices != null) return devices
+      const state = this.options.engine()?.status().state
+      if (
+        (state !== 'starting' &&
+          state !== 'restarting' &&
+          state !== 'running') ||
+        Date.now() >= deadline ||
+        this.stopped
+      )
+        return undefined
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+
   /** Waits for a WebDriverAgent build that is running, if one is. */
   async wdaIdle(): Promise<void> {
     await this.wdaRunning
+  }
+
+  /** `xcode.json`'s choice, if it reads as one. */
+  private savedXcode(): { developerDir: string } | undefined {
+    const text = readText(this.xcodePath)
+    if (text == null) return undefined
+    try {
+      const saved = JSON.parse(text) as { developerDir?: unknown }
+      return typeof saved.developerDir === 'string' && saved.developerDir !== ''
+        ? { developerDir: saved.developerDir }
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The engine runs with the Xcode a build chose: saved in `xcode.json`
+   * for masond's next start, and applied now with a restart when the
+   * engine's last listing shows no lease, else at the first discovery
+   * poll that shows none. `xcode-select` is never run.
+   */
+  private useXcode(xcode: InstalledXcode): void {
+    const engine = this.options.engine()
+    if (engine == null) return
+    const saved = this.savedXcode()
+    if (saved?.developerDir !== xcode.developerDir) {
+      mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
+      writeAtomic(
+        this.xcodePath,
+        JSON.stringify({
+          name: xcode.name,
+          path: xcode.path,
+          sdk: xcode.sdk,
+          developerDir: xcode.developerDir,
+          at: Date.now(),
+        }) + '\n',
+      )
+    }
+    if (engine.xcodeDeveloperDir === xcode.developerDir) {
+      this.pendingDeveloperDir = undefined
+      return
+    }
+    this.pendingDeveloperDir = xcode.developerDir
+    this.applyXcode(this.lastListing)
+  }
+
+  /** Applies a waiting Xcode choice when this listing shows no lease. */
+  private applyXcode(listing: DiscoveredDevice[] | undefined): void {
+    const dir = this.pendingDeveloperDir
+    const engine = this.options.engine()
+    if (dir == null || engine == null || listing == null) return
+    if (listing.some((device) => device.lease != null)) return
+    this.pendingDeveloperDir = undefined
+    engine.setDeveloperDir(dir, true)
   }
 
   private async buildWda(
@@ -615,6 +712,9 @@ export class TestDevicesNode {
     const tools = this.options.wda ?? {}
     const run = tools.run ?? runCommand
     const xcodebuild = tools.xcodebuild ?? runXcodebuild
+    const xcodes =
+      tools.xcodes ??
+      (async (): Promise<InstalledXcode[]> => await installedXcodes())
     const remove =
       tools.remove ??
       ((target: string): void => {
@@ -627,7 +727,18 @@ export class TestDevicesNode {
     let keychain: string | undefined
     let profiles: string[] = []
     let event: WdaBuilt
+    let chosen: InstalledXcode | undefined
     try {
+      // The newest Xcode whose iPhoneOS SDK covers every shared iPhone's
+      // iOS; with none, the build ends here with which Xcode each needs.
+      const iosVersions = versions.map(([osVersion]) => osVersion)
+      const choice = chooseXcode(await xcodes(), iosVersions, this.nodeLabel())
+      if ('needs' in choice) throw new Error(choice.message)
+      chosen = choice.xcode
+      const env = { ...process.env, DEVELOPER_DIR: chosen.developerDir }
+      log(
+        `WebDriverAgent: building with ${chosen.name} (${chosen.path}, iPhoneOS SDK ${chosen.sdk}) for iOS ${iosVersions.join(', ')}`,
+      )
       const copy = path.join(scratch, 'WebDriverAgent')
       if (!existsSync(path.join(project, 'WebDriverAgent.xcodeproj')))
         throw new Error(
@@ -668,7 +779,7 @@ export class TestDevicesNode {
         `WebDriverAgent: building in the keychain ${keychainPath}, with the profile ${request.profile.name}`,
       )
       const xcodeMajor = parseXcodeMajor(
-        await xcodebuild(['-version']).catch(() => ''),
+        await xcodebuild(['-version'], undefined, env).catch(() => ''),
       )
       const builds: Array<{ osVersion: string; digest: string }> = []
       for (const [osVersion, udid] of versions) {
@@ -689,6 +800,7 @@ export class TestDevicesNode {
             xcodeMajor,
           }),
           path.join(scratch, `build-ios${osVersion}.log`),
+          env,
         )
         const xctestrun = findXctestrun(derivedData)
         if (xctestrun == null)
@@ -704,11 +816,17 @@ export class TestDevicesNode {
         })
         log(`WebDriverAgent: built for iOS ${osVersion} in ${buildDir}`)
       }
-      event = { buildId: request.buildId, builds, at: Date.now() }
+      event = {
+        buildId: request.buildId,
+        builds,
+        xcode: chosen.name,
+        at: Date.now(),
+      }
     } catch (error) {
       event = {
         buildId: request.buildId,
         error: (error as Error)?.message ?? String(error),
+        ...(chosen == null ? {} : { xcode: chosen.name }),
         at: Date.now(),
       }
       log(`WebDriverAgent: the build failed: ${event.error}`)
@@ -739,6 +857,15 @@ export class TestDevicesNode {
           : `WebDriverAgent: removed the build keychain; not removed: ${left.join('; ')}`,
       )
     }
+    // The engine runs WebDriverAgent with the same Xcode.
+    if (chosen != null)
+      try {
+        this.useXcode(chosen)
+      } catch (error) {
+        log(
+          `WebDriverAgent: could not save the Xcode choice: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
     if (this.options.built?.(event) !== true)
       log('WebDriverAgent: the master is away; it did not hear the build end')
   }
@@ -783,6 +910,8 @@ export class TestDevicesNode {
     try {
       const devices = await this.ownDevices()
       if (devices == null) return
+      this.lastListing = devices
+      this.applyXcode(devices)
       const text = JSON.stringify(devices)
       if (!force && text === this.lastReport) return
       if (this.options.report(devices)) this.lastReport = text
@@ -1058,8 +1187,14 @@ export interface WdaBuildTools {
   platform?: NodeJS.Platform
   /** `security`, `openssl` and `plutil`. */
   run?: Command
-  /** `xcodebuild`: its output to `log` (rejecting with the last lines), or answered for `-version`. */
-  xcodebuild?: (args: string[], log?: string) => Promise<string>
+  /** `xcodebuild` with `env` (the chosen Xcode's `DEVELOPER_DIR`): its output to `log` (rejecting with the last lines), or answered for `-version`. */
+  xcodebuild?: (
+    args: string[],
+    log?: string,
+    env?: NodeJS.ProcessEnv,
+  ) => Promise<string>
+  /** The installed Xcodes with their iPhoneOS SDKs (`installedXcodes()` by default). */
+  xcodes?: () => Promise<InstalledXcode[]>
   /** The home whose profile folders Xcode reads: the node user's. */
   userHome?: string
   /** Removes the build's project copy (`rmSync`, recursive and forced, by default). */
@@ -1247,13 +1382,14 @@ function tail(file: string, lines: number): string {
 export async function runXcodebuild(
   args: string[],
   log?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   if (log == null)
     return await new Promise((resolve, reject) => {
       execFile(
         'xcodebuild',
         args,
-        { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+        { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, env },
         (error, stdout) => {
           if (error != null) reject(error)
           else resolve(stdout)
@@ -1265,6 +1401,7 @@ export async function runXcodebuild(
     await new Promise<void>((resolve, reject) => {
       const child = spawn('xcodebuild', args, {
         stdio: ['ignore', fd, fd],
+        env,
       })
       child.on('error', reject)
       child.on('exit', (code, signal) => {

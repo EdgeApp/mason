@@ -744,6 +744,53 @@ describe('mason-engine supervision', function () {
       await bare.stop()
     })
 
+    it('a chosen Xcode is the engine’s DEVELOPER_DIR over the inherited one: set before a start it waits, set with a restart it restarts the engine once', async () => {
+      const spawn = fakeSpawn()
+      const clock = new FakeClock()
+      const inherited = '/Library/Developer/CommandLineTools'
+      const { engine, lines } = supervisor('xcode', {
+        binary: '/opt/mason-engine',
+        spawn,
+        clock,
+        random: () => 0.5,
+        env: { PATH: '/usr/bin:/bin', DEVELOPER_DIR: inherited },
+      })
+      const xcode27 = '/Applications/Xcode-27.1.app/Contents/Developer'
+      // Before the first start: the start takes it, nothing restarts.
+      engine.setDeveloperDir(xcode27, true)
+      assert.equal(engine.xcodeDeveloperDir, xcode27)
+      engine.start()
+      const first = spawn.children[0]!
+      assert.equal(first.options.env!.DEVELOPER_DIR, xcode27)
+      first.line('READY socket=a front=b pid=1')
+      await until(() => engine.status().state === 'running')
+      // The same Xcode does nothing; another restarts once, at once.
+      engine.setDeveloperDir(xcode27, true)
+      assert.deepEqual(first.kills, [])
+      const xcode26 = '/Applications/Xcode.app/Contents/Developer'
+      engine.setDeveloperDir(xcode26, true)
+      assert.deepEqual(first.kills, ['SIGTERM'])
+      await until(() => spawn.children.length === 2)
+      const second = spawn.children[1]!
+      assert.equal(second.options.env!.DEVELOPER_DIR, xcode26)
+      assert.equal(second.options.env!.PATH, '/usr/bin:/bin')
+      assert(lines.includes(`engine: restarting with DEVELOPER_DIR=${xcode26}`))
+      second.line('READY socket=a front=b pid=2')
+      await until(() => engine.status().state === 'running')
+      // Without a restart the next start takes it: none is the inherited one.
+      engine.setDeveloperDir(undefined, false)
+      assert.deepEqual(second.kills, [])
+      engine.setPathPrefix('/opt/adb', true)
+      await until(() => spawn.children.length === 3)
+      assert.equal(spawn.children[2]!.options.env!.DEVELOPER_DIR, inherited)
+      spawn.children[2]!.line('READY socket=a front=b pid=3')
+      await until(() => engine.status().state === 'running')
+      await engine.stop()
+      // Stopped: a change restarts nothing.
+      engine.setDeveloperDir(xcode27, true)
+      assert.equal(spawn.children.length, 3)
+    })
+
     it('a READY read after its engine exited leaves the next engine alone: its key stays and it is not counted as running', async () => {
       // The stopped engine's last line reaches masond after its exit.
       const spawn = fakeSpawn((_signal, child) => {
