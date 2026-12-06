@@ -1951,6 +1951,8 @@ describe('Backup coverage of the 1.x master schema', function () {
           settings,
           fingerprint: c.master.identity.fingerprint,
           own: (): { name: string } => ({ name: 'restored' }),
+          // The same cluster's Mason hosts, as the restored master reads them.
+          masonHosts: (): string[] => master.masonHosts(),
           log: (): undefined => undefined,
         })
         await devices.linkUp(fingerprint, link as unknown as Link)

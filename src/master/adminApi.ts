@@ -75,6 +75,7 @@ export function testDevicesContextApi(master: Master): Router {
         signedIn: () => master.apple.status().state === 'signedIn',
         // Read within 15 s serves again, so Apple is not asked on every read.
         appleIdTeams: async () => await master.appleSetup.recentTeams(15_000),
+        masonHosts: () => master.masonHosts(),
       })
     }),
   )
