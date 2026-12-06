@@ -31,6 +31,8 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import type { SetupTeam } from './apple/accountSetup.js'
+import type { AppleStatus } from './apple/developerDownloads.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -2586,6 +2588,225 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       for (const page of pages) await page.close()
       await n8.close()
+    }
+  })
+
+  it('N10 Settings → Test devices shows every value in place, saves only once a value changes, and picks the Apple team from the teams with a key', async () => {
+    const master = c.master.master!
+    const db = master.database.db
+    const store = (area: string, value: unknown): void => {
+      db.prepare(
+        "INSERT INTO settings(area,value,updated_at,updated_by) VALUES(?,?,0,'test') ON CONFLICT(area) DO UPDATE SET value=excluded.value",
+      ).run(area, JSON.stringify(value))
+    }
+    const earlier = {
+      apple: master.settings.value('apple') ?? {},
+      testDevices: master.settings.value('testDevices') ?? {},
+    }
+    const EDGE = 'EDGE123456'
+    const LAB = 'LAB0000001'
+    const teams = (...ids: string[]): Record<string, unknown> =>
+      Object.fromEntries(
+        ids.map((id) => [
+          id,
+          { keyId: `K${id}`, name: id === EDGE ? 'Edge' : 'Lab' },
+        ]),
+      )
+    store('apple', { ...earlier.apple, teams: teams(EDGE, LAB) })
+    store('testDevices', {
+      leaseMaxMinutes: 480,
+      reservationLeadHours: 24,
+      aiChecks: false,
+      installAppHosts: [],
+    })
+    /** A field of the card by its label's first words, as a CSS-free script expression. */
+    const field = (label: string): string =>
+      `document.getElementById([...document.querySelectorAll('#testDevices label')].find((l) => l.textContent.startsWith(${JSON.stringify(label)})).htmlFor)`
+    const buttons = (): string =>
+      "[...document.querySelectorAll('#testDevices button')].map((b) => b.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim())"
+    const options = `[...${field('Apple team')}.options].map((o) => o.textContent + (o.disabled ? ' [disabled]' : ''))`
+    /** A CSS selector for that field (React's ids are not CSS identifiers). */
+    const css = async (b: Browser, label: string): Promise<string> =>
+      `[id="${await value(b, `${field(label)}.id`)}"]`
+    // The signed-in Apple ID, as the settings context and Settings → Apple
+    // read it: Edge (with a stored key) and Kiosk (without one).
+    // Own properties over the prototype's methods, deleted to sign out.
+    const apple = master.apple as unknown as Record<string, unknown>
+    const setup = master.appleSetup as unknown as Record<string, unknown>
+    const signIn = (): void => {
+      const listed: SetupTeam[] = [
+        { id: EDGE, name: 'Edge', connect: true, paired: true },
+        { id: 'KIOSK00001', name: 'Kiosk', connect: true, paired: true },
+      ]
+      apple.status = (): AppleStatus => ({
+        appleId: 'builds@example.com',
+        state: 'signedIn',
+      })
+      setup.teams = async (): Promise<SetupTeam[]> => listed
+      setup.recentTeams = async (): Promise<SetupTeam[]> => listed
+      setup.keyNames = async (): Promise<Record<string, never>> => ({})
+    }
+    const signOut = (): void => {
+      delete apple.status
+      delete setup.teams
+      delete setup.recentTeams
+      delete setup.keyNames
+    }
+    const pages: Browser[] = []
+    let loads = 0
+    /** Loads the page afresh (a new query: the same address would only scroll). */
+    const open = async (b: Browser): Promise<void> => {
+      await b.open(`/settings?load=${++loads}#testDevices`)
+      await holds(
+        b,
+        `document.querySelector('#testDevices form') != null && ${field('Apple team')}.options.length > 1`,
+        'the card with its teams',
+      )
+    }
+    /** The picker drawn open across the card, every choice in view, and the card's frame beside the shot. */
+    const shoot = async (b: Browser, name: string): Promise<void> => {
+      await b.script(
+        `const s = ${field('Apple team')}; s.size = s.options.length; s.style.height = 'auto'; s.closest('.m-field').style.gridColumn = '1 / -1'; s.scrollIntoView({ block: 'center' })`,
+      )
+      writeFileSync(
+        path.join(artifacts!, `${name}.frame.json`),
+        await value(
+          b,
+          "JSON.stringify((({ left, top, width, height }) => ({ left: left + scrollX, top: top + scrollY, width, height, ratio: devicePixelRatio }))(document.querySelector('#testDevices').getBoundingClientRect()))",
+        ),
+      )
+      await b.shot(`${name}.png`)
+    }
+    try {
+      for (const [size, suffix] of [
+        ['1440x900', ''],
+        ['390x844', '-phone'],
+      ] as const) {
+        const b = await browser(`mason-n10${suffix}`, c.master, size)
+        pages.push(b)
+        await masterSignIn(b, 'paul', PASSWORDS.paul!)
+        await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+        store('testDevices', {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          aiChecks: false,
+          installAppHosts: [],
+        })
+        store('apple', { ...earlier.apple, teams: teams(EDGE, LAB) })
+        await open(b)
+        // Every value in a field, no Edit, no Save or Cancel.
+        assert.equal(await value(b, `${field('Lease maximum')}.value`), '480')
+        assert.equal(await value(b, `${field('Reservation lead')}.value`), '24')
+        assert.equal(await value(b, `${field('Apple team')}.value`), '')
+        assert.equal(
+          await value(
+            b,
+            `${buttons()}.filter((t) => ['Edit', 'Save', 'Cancel'].includes(t)).join()`,
+          ),
+          '',
+        )
+        assert.equal(
+          await value(b, `${options}.join('|')`),
+          'None|Edge — EDGE123456|Lab — LAB0000001',
+        )
+        // A change shows Save and Cancel; Cancel puts the value back.
+        await fill(b, await css(b, 'Lease maximum'), '60')
+        await holds(
+          b,
+          `${buttons()}.includes('Save') && ${buttons()}.includes('Cancel')`,
+          'Save and Cancel',
+        )
+        await press(b, 'Cancel', '#testDevices')
+        await holds(
+          b,
+          `${field('Lease maximum')}.value === '480' && !${buttons()}.includes('Save')`,
+          'the stored value back, no Save',
+        )
+        // The second team chosen, saved, and selected after a reload.
+        await fill(b, await css(b, 'Apple team'), LAB)
+        await press(b, 'Save', '#testDevices')
+        await holds(b, `!${buttons()}.includes('Save')`, 'saved')
+        assert.equal(
+          (master.settings.value('testDevices') as Json).appleTeam,
+          LAB,
+        )
+        await open(b)
+        assert.equal(await value(b, `${field('Apple team')}.value`), LAB)
+        // Lab's key removed: it stays chosen, marked, and the lease maximum still saves.
+        store('apple', { ...earlier.apple, teams: teams(EDGE) })
+        await open(b)
+        assert.equal(await value(b, `${field('Apple team')}.value`), LAB)
+        assert.equal(
+          await value(b, `${options}.join('|')`),
+          'None|Edge — EDGE123456|LAB0000001 — no longer available (WebDriverAgent uses Edge — EDGE123456)',
+        )
+        await fill(b, await css(b, 'Lease maximum'), '90')
+        await press(b, 'Save', '#testDevices')
+        await holds(
+          b,
+          `!${buttons()}.includes('Save')`,
+          'saved with the gone team',
+        )
+        assert.deepEqual(
+          [
+            (master.settings.value('testDevices') as Json).leaseMaxMinutes,
+            (master.settings.value('testDevices') as Json).appleTeam,
+          ],
+          [90, LAB],
+        )
+        // Signed in to an Apple ID whose Kiosk team has no key: Kiosk is
+        // listed disabled, and the gone team's mark is said in full below
+        // the closed select.
+        signIn()
+        await open(b)
+        assert.equal(
+          await value(b, `${options}.join('|')`),
+          'None|Edge — EDGE123456|Kiosk — KIOSK00001 (set up in Settings → Apple) [disabled]|LAB0000001 — no longer available (WebDriverAgent uses Edge — EDGE123456)',
+        )
+        await holds(
+          b,
+          `document.querySelector('#testDevices').textContent.includes('LAB0000001 is no longer available: WebDriverAgent uses Edge — EDGE123456.')`,
+          'the gone team’s mark below the select',
+        )
+        await shoot(b, `settings-team-picker${suffix}`)
+        // No team chosen with one team stored: Automatic (Edge).
+        await open(b)
+        await fill(b, await css(b, 'Apple team'), '')
+        await press(b, 'Save', '#testDevices')
+        await holds(b, `!${buttons()}.includes('Save')`, 'saved with no team')
+        await open(b)
+        assert.equal(
+          await value(b, `${options}.join('|')`),
+          'Automatic (Edge)|Edge — EDGE123456|Kiosk — KIOSK00001 (set up in Settings → Apple) [disabled]',
+        )
+        await shoot(b, `settings-team-automatic${suffix}`)
+        signOut()
+        // No team with a key: the select is disabled, with the link to Settings → Apple.
+        store('apple', { ...earlier.apple, teams: {} })
+        await b.open(`/settings?load=${++loads}#testDevices`)
+        await holds(
+          b,
+          `document.querySelector('#testDevices form') != null && ${field('Apple team')}.disabled && document.querySelector('#testDevices a[href="/settings#apple-session"]')?.textContent === 'Set up a team in Settings → Apple'`,
+          'the disabled picker with its link',
+        )
+        await b.script(
+          `document.querySelector('#testDevices').scrollIntoView({ block: 'start' })`,
+        )
+        // The card's box in page pixels, so the proof can be framed on it.
+        writeFileSync(
+          path.join(artifacts!, `settings-team-none${suffix}.frame.json`),
+          await value(
+            b,
+            "JSON.stringify((({ left, top, width, height }) => ({ left: left + scrollX, top: top + scrollY, width, height, ratio: devicePixelRatio }))(document.querySelector('#testDevices').getBoundingClientRect()))",
+          ),
+        )
+        await b.shot(`settings-team-none${suffix}.png`)
+      }
+    } finally {
+      signOut()
+      for (const page of pages) await page.close()
+      store('apple', earlier.apple)
+      store('testDevices', earlier.testDevices)
     }
   })
 

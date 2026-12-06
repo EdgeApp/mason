@@ -351,8 +351,13 @@ export function FileInput({
 export interface SelectInputProps extends Frame {
   value: string
   onChange: (value: string) => void
-  /** The choices: a value and its words, or a plain value shown as itself. */
-  options: ReadonlyArray<string | { value: string; label: string }>
+  /**
+   * The choices: a value and its words, or a plain value shown as itself.
+   * A `disabled` choice is listed but cannot be chosen.
+   */
+  options: ReadonlyArray<
+    string | { value: string; label: string; disabled?: boolean }
+  >
   id?: string
   name?: string
   mono?: boolean
@@ -398,10 +403,14 @@ export function SelectInput({
           {options.map((option) => {
             const entry =
               typeof option === 'string'
-                ? { value: option, label: option }
+                ? { value: option, label: option, disabled: false }
                 : option
             return (
-              <option key={entry.value} value={entry.value}>
+              <option
+                key={entry.value}
+                value={entry.value}
+                disabled={entry.disabled === true || undefined}
+              >
                 {entry.label}
               </option>
             )

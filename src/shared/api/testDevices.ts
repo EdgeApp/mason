@@ -29,6 +29,8 @@ export const PRINCIPALS_PATH = '/api/v2/principals'
 
 /** `/api/v2/settings/testDevices`, the cluster's engine settings. */
 export const TEST_DEVICES_SETTINGS_PATH = '/api/v2/settings/testDevices'
+/** `GET /api/v2/test-devices/settings-context`: what Settings → Test devices offers (master only). */
+export const TEST_DEVICES_CONTEXT_PATH = '/api/v2/test-devices/settings-context'
 /** `/api/v2/settings/testSecrets`, the secrets nodes cache. */
 export const TEST_SECRETS_SETTINGS_PATH = '/api/v2/settings/testSecrets'
 
@@ -157,10 +159,33 @@ export interface TestDevicesSetting {
   leaseMaxMinutes: number
   reservationLeadHours: number
   appleTeam?: string
-  wdaBundlePrefix?: string
   aiChecks: boolean
   aiMaxBudgetUsdPerCall?: number
   installAppHosts: string[]
+}
+
+/** A team the Apple team picker lists. */
+export interface TestDevicesTeam {
+  id: string
+  name: string
+  /**
+   * `ready`: its App Store Connect key is stored. `noKey`: a team of the
+   * signed-in Apple ID with no stored key, set up in Settings → Apple.
+   * `gone`: the stored choice, no longer a team with a key.
+   */
+  state: 'ready' | 'noKey' | 'gone'
+}
+
+/** `GET /api/v2/test-devices/settings-context`. */
+export interface TestDevicesContext {
+  /** Every team the picker lists, stored-key teams first, by name. */
+  teams: TestDevicesTeam[]
+  /** The team WebDriverAgent uses with no choice: the only stored team. */
+  automatic?: { id: string; name: string }
+  /** With a `gone` choice: the team WebDriverAgent signs with instead, if any. */
+  goneFallback?: { id: string; name: string }
+  /** Whether the Apple ID is signed in. */
+  signedIn: boolean
 }
 
 /** The `testSecrets` settings area as a read shows it: no value, ever. */
@@ -416,10 +441,24 @@ export const asTestDevicesSetting = asObject<TestDevicesSetting>({
   leaseMaxMinutes: asNumber,
   reservationLeadHours: asNumber,
   appleTeam: asOptional(asString),
-  wdaBundlePrefix: asOptional(asString),
   aiChecks: asBoolean,
   aiMaxBudgetUsdPerCall: asOptional(asNumber),
   installAppHosts: asArray(asString),
+})
+
+const asTeamName = asObject({ id: asString, name: asString })
+
+export const asTestDevicesContext = asObject<TestDevicesContext>({
+  teams: asArray(
+    asObject<TestDevicesTeam>({
+      id: asString,
+      name: asString,
+      state: asValue('ready', 'noKey', 'gone'),
+    }),
+  ),
+  automatic: asOptional(asTeamName),
+  goneFallback: asOptional(asTeamName),
+  signedIn: asBoolean,
 })
 
 const asSecretSet = asObject<SecretSet>({ set: asBoolean })
