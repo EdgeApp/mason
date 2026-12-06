@@ -3798,13 +3798,32 @@ configured with, pushed with each configuration:
 | `leaseMaxMinutes`       | The longest lease, 1–10080 (default 480).                                                          |
 | `reservationLeadHours`  | How far ahead a reservation may start, 1–720 (default 24).                                         |
 | `appleTeam`             | The Apple team (a team of the `apple` area) WebDriverAgent is signed with.                         |
-| `wdaBundlePrefix`       | WebDriverAgent's bundle id prefix (reverse DNS); the team's id, lowercased, when unset.            |
 | `aiChecks`              | Whether nodes get the AI-check keys (default `false`).                                             |
 | `aiMaxBudgetUsdPerCall` | The most one AI check may spend (not negative).                                                    |
 | `installAppHosts`       | The hosts a URL `installApp` may download from: host names without scheme, port, path or wildcard. |
 
 The only per-node engine setting is its adb path, in its configuration.
 Changing the area needs `settings.change` and `testDevices.manage`.
+`appleTeam` must be a team with a stored App Store Connect key, else 400
+`<team> is not one of the Apple teams in Settings → Apple`; a team already
+stored whose key was since removed is kept when sent again unchanged, so
+the other fields still save. `wdaBundlePrefix` is no longer a field: a
+write that has it is 400 `wdaBundlePrefix is no longer a setting:
+WebDriverAgent's bundle id is <team id, lowercased>.mason.wda`, and one
+stored before is ignored, never returned, and dropped by the next write.
+
+`GET /api/v2/test-devices/settings-context` (master only,
+`testDevices.manage`) answers what Settings → Test devices offers for
+`appleTeam`:
+
+| Field          | Meaning                                                                                                                                                                                                                    |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `teams`        | `[{ "id", "name", "state" }]`: each team with a stored key (`ready`, by name); while the Apple ID is signed in, each of its teams without one (`noKey`, set up in Settings → Apple); the stored `appleTeam` when it no longer has a key (`gone`). |
+| `automatic`    | `{ "id", "name" }`: with no team chosen, the only stored team, which WebDriverAgent uses.                                                                                                                                  |
+| `goneFallback` | `{ "id", "name" }`: with a `gone` choice, the team WebDriverAgent signs with instead (the only stored team), if any.                                                                                                       |
+| `signedIn`     | Whether the Apple ID is signed in.                                                                                                                                                                                         |
+
+An Apple error reading the Apple ID's teams leaves out the `noKey` teams.
 
 ### Test secrets
 
@@ -3838,9 +3857,8 @@ Apple team, so no node needs a signing identity of its own. The team is
 `testDevices.appleTeam`, or the `apple` area's only team when it is unset;
 with several teams and no choice the node's `wda` status is `needsTeam`
 (`Choose a team for test devices`) and nothing is built. The bundle id is
-`<prefix>.mason.wda`, the prefix being `testDevices.wdaBundlePrefix` or the
-team's id, lowercased; the runner Xcode makes is
-`<prefix>.mason.wda.xctrunner`.
+the team's id, lowercased, then `.mason.wda` (`abcde12345.mason.wda`); the
+runner Xcode makes is `<team id, lowercased>.mason.wda.xctrunner`.
 
 When a node shares an iPhone, its push names the team (`engine.wda`), and
 its engine uses that team and bundle id for every iOS attach, whatever team
@@ -3851,7 +3869,7 @@ a caller sends. After that push the master, through App Store Connect:
 2. keeps a current development certificate with its private key, creating
    one when the team has none;
 3. reads the team's devices again and keeps a development profile for
-   `<prefix>.mason.wda.xctrunner` covering them, made again when the
+   `<team id, lowercased>.mason.wda.xctrunner` covering them, made again when the
    devices, the certificate or the capabilities change or it expires within
    14 days.
 

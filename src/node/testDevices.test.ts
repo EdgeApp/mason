@@ -871,6 +871,30 @@ describe('/api/v2/test-devices on master and host', function () {
           assert.deepEqual(await reply.json(), { error: 'Not found' })
         }
       }
+      // Settings → Test devices' read is the master's own; the host's proxy refuses it.
+      const context = await send(
+        node(),
+        'GET',
+        '/settings-context',
+        bearer('admin').headers,
+      )
+      if (role === 'host') {
+        assert.equal(context.status, 404)
+        assert.deepEqual(await context.json(), { error: 'Not found' })
+      } else {
+        assert.equal(context.status, 200)
+        assert.equal(
+          ((await context.json()) as { signedIn: boolean }).signedIn,
+          false,
+        )
+        const developer = await send(
+          node(),
+          'GET',
+          '/settings-context',
+          bearer('developer').headers,
+        )
+        assert.equal(developer.status, 403)
+      }
       // Device Farm's admin routes, even for an administrator.
       for (const [method, route] of [
         ['GET', '/cloud/devicefarm'],

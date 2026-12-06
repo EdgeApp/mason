@@ -9,6 +9,7 @@ import {
   StepperInput,
   TextAreaInput,
 } from './Field.js'
+import { userEvent } from '@testing-library/user-event'
 import {
   draftKey,
   FormDisclosure,
@@ -118,6 +119,44 @@ describe('The form fields', () => {
       screen.getByRole('alert').textContent?.includes('Choose a region'),
       true,
     )
+  })
+
+  it('lists a disabled option that cannot be chosen', async () => {
+    const chosen: string[] = []
+    render(
+      <SelectInput
+        label="Team"
+        value=""
+        options={[
+          { value: '', label: 'None' },
+          { value: 'A', label: 'Edge — A' },
+          {
+            value: 'B',
+            label: 'Lab — B (set up in Settings → Apple)',
+            disabled: true,
+          },
+        ]}
+        onChange={(value) => chosen.push(value)}
+      />,
+    )
+    const select = screen.getByRole('combobox', { name: /Team/ })
+    const lab = screen.getByRole('option', {
+      name: /^Lab/,
+    }) as HTMLOptionElement
+    assert.equal(lab.disabled, true)
+    assert.equal(lab.hasAttribute('disabled'), true)
+    assert.equal(
+      (screen.getByRole('option', { name: 'Edge — A' }) as HTMLOptionElement)
+        .disabled,
+      false,
+    )
+    const user = userEvent.setup()
+    // Choosing it does nothing, as in a browser.
+    await user.selectOptions(select, 'B').catch(() => undefined)
+    assert.equal((select as HTMLSelectElement).value, '')
+    assert.deepEqual(chosen, [])
+    await user.selectOptions(select, 'A')
+    assert.deepEqual(chosen, ['A'])
   })
 
   it('draws a text area and a checkbox with help', () => {

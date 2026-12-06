@@ -1,4 +1,8 @@
-import type { TestDevicesSetting } from '../shared/api/testDevices.js'
+import type {
+  TestDevicesContext,
+  TestDevicesSetting,
+  TestDevicesTeam,
+} from '../shared/api/testDevices.js'
 import { keepSecret, type SettingsArea, type SettingValue } from './settings.js'
 
 /** The engine's own defaults: `DefaultLeaseMax` 8 h, `DefaultReservationLead` 24 h. */
@@ -49,10 +53,33 @@ export function installAppHost(value: unknown, index: number): string {
   return host.replace(/^\[|\]$/g, '')
 }
 
+/** What a `PUT` of a WebDriverAgent bundle prefix is answered. */
+export const NO_BUNDLE_PREFIX =
+  "wdaBundlePrefix is no longer a setting: WebDriverAgent's bundle id is <team id, lowercased>.mason.wda"
+
+const TEST_DEVICES_FIELDS = [
+  'leaseMaxMinutes',
+  'reservationLeadHours',
+  'appleTeam',
+  'aiChecks',
+  'aiMaxBudgetUsdPerCall',
+  'installAppHosts',
+]
+
+/** A stored value without the fields the area no longer has (`wdaBundlePrefix`). */
+const current = (value: SettingValue): SettingValue =>
+  Object.fromEntries(
+    Object.entries(value).filter(([field]) =>
+      TEST_DEVICES_FIELDS.includes(field),
+    ),
+  )
+
 /**
  * The `testDevices` area: the engine settings every node gets in its
  * configuration. Changing it needs `testDevices.manage` besides
- * `settings.change`. `appleTeam` must be one of the `apple` area's teams.
+ * `settings.change`. `appleTeam` must be one of the `apple` area's teams,
+ * or the team already stored (a team whose key was since removed is kept
+ * until changed, never newly chosen).
  */
 export function testDevicesArea(options: {
   teams: () => string[]
@@ -61,25 +88,17 @@ export function testDevicesArea(options: {
   return {
     permission: 'testDevices.manage',
     defaults: { ...TEST_DEVICES_DEFAULTS },
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       if (input == null || typeof input !== 'object' || Array.isArray(input))
         throw new Error('Expected the testDevices settings object')
       const value = input as Record<string, unknown>
-      for (const field of Object.keys(value))
-        if (
-          ![
-            'leaseMaxMinutes',
-            'reservationLeadHours',
-            'appleTeam',
-            'wdaBundlePrefix',
-            'aiChecks',
-            'aiMaxBudgetUsdPerCall',
-            'installAppHosts',
-          ].includes(field)
-        )
+      for (const field of Object.keys(value)) {
+        if (field === 'wdaBundlePrefix') throw new Error(NO_BUNDLE_PREFIX)
+        if (!TEST_DEVICES_FIELDS.includes(field))
           throw new Error(
             `The testDevices settings have no field ${field.slice(0, 40)}`,
           )
+      }
       const out: SettingValue = {
         leaseMaxMinutes: integerIn(
           value.leaseMaxMinutes ?? TEST_DEVICES_DEFAULTS.leaseMaxMinutes,
@@ -101,24 +120,13 @@ export function testDevicesArea(options: {
       if (value.appleTeam != null && value.appleTeam !== '') {
         if (
           typeof value.appleTeam !== 'string' ||
-          !options.teams().includes(value.appleTeam)
+          (!options.teams().includes(value.appleTeam) &&
+            value.appleTeam !== previous?.appleTeam)
         )
           throw new Error(
             `${String(value.appleTeam).slice(0, 40)} is not one of the Apple teams in Settings → Apple`,
           )
         out.appleTeam = value.appleTeam
-      }
-      if (value.wdaBundlePrefix != null && value.wdaBundlePrefix !== '') {
-        const prefix = value.wdaBundlePrefix
-        if (
-          typeof prefix !== 'string' ||
-          prefix.length > 100 ||
-          !/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/.test(prefix)
-        )
-          throw new Error(
-            'wdaBundlePrefix is a reverse-DNS prefix: dot-separated letters, digits and -, at most 100 characters',
-          )
-        out.wdaBundlePrefix = prefix
       }
       if (value.aiMaxBudgetUsdPerCall != null) {
         const budget = value.aiMaxBudgetUsdPerCall
@@ -140,7 +148,68 @@ export function testDevicesArea(options: {
       ]
       return out
     },
+    // A WebDriverAgent bundle prefix stored before it was refused is never shown.
+    redact: current,
     ...(options.changed == null ? {} : { changed: options.changed }),
+  }
+}
+
+/** What `testDevicesContext` reads from the master. */
+export interface TestDevicesContextSource {
+  /** The `apple` area's teams with a stored key, by team ID. */
+  storedTeams: () => Record<string, { name?: string }>
+  /** The stored `testDevices.appleTeam`, if any. */
+  chosen: () => string | undefined
+  signedIn: () => boolean
+  /** The signed-in Apple ID's teams; rejects when Apple cannot be read. */
+  appleIdTeams: () => Promise<Array<{ id: string; name: string }>>
+}
+
+/**
+ * `GET /api/v2/test-devices/settings-context`: the teams the Apple team
+ * picker offers. Stored-key teams are `ready`; while the Apple ID is
+ * signed in, its other teams are `noKey` (an Apple error leaves them out);
+ * a stored choice with no key any more is `gone`. `automatic` and
+ * `goneFallback` are the team `WdaSigning.team()` falls back to: the only
+ * stored team.
+ */
+export async function testDevicesContext(
+  source: TestDevicesContextSource,
+): Promise<TestDevicesContext> {
+  const stored = source.storedTeams()
+  const byName = (
+    a: { id: string; name: string },
+    b: { id: string; name: string },
+  ): number => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+  const ready: TestDevicesTeam[] = Object.entries(stored)
+    .map(([id, key]) => ({ id, name: key.name ?? id, state: 'ready' as const }))
+    .sort(byName)
+  const chosen = source.chosen()
+  const gone = chosen != null && stored[chosen] == null
+  const signedIn = source.signedIn()
+  const listed = signedIn ? await source.appleIdTeams().catch(() => []) : []
+  const noKey: TestDevicesTeam[] = listed
+    .filter((team) => stored[team.id] == null && team.id !== chosen)
+    .map((team) => ({
+      id: team.id,
+      name: team.name,
+      state: 'noKey' as const,
+    }))
+    .sort(byName)
+  const only =
+    ready.length === 1 ? { id: ready[0]!.id, name: ready[0]!.name } : undefined
+  const goneName = listed.find((team) => team.id === chosen)?.name ?? chosen
+  return {
+    teams: [
+      ...ready,
+      ...noKey,
+      ...(gone
+        ? [{ id: chosen, name: goneName!, state: 'gone' as const }]
+        : []),
+    ],
+    ...(chosen == null && only != null ? { automatic: only } : {}),
+    ...(gone && only != null ? { goneFallback: only } : {}),
+    signedIn,
   }
 }
 

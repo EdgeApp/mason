@@ -27,9 +27,9 @@ export const WDA_BUILD_TIMEOUT_MS = 30 * 60 * 1000
 /** How often the team's certificate and profile are checked again. */
 export const WDA_RENEW_MS = 6 * 60 * 60 * 1000
 
-/** The WebDriverAgent bundle id: `<prefix>.mason.wda`, the prefix being the setting or the team, lowercased. */
-export function wdaBundleId(team: string, prefix?: string): string {
-  return `${prefix == null || prefix === '' ? team.toLowerCase() : prefix}.mason.wda`
+/** The WebDriverAgent bundle id: the team's id, lowercased, then `.mason.wda`. */
+export function wdaBundleId(team: string): string {
+  return `${team.toLowerCase()}.mason.wda`
 }
 
 const sha256 = (text: string): string =>
@@ -53,7 +53,7 @@ interface NodeWda {
  * shares a physical iPhone or iPad, the master (through `AppleService`,
  * no Apple command-line call) registers the device's UDID with the chosen
  * team, keeps a development certificate with its key and a development
- * profile for `<prefix>.mason.wda.xctrunner` covering the team's devices,
+ * profile for `<team>.mason.wda.xctrunner` covering the team's devices,
  * then asks the node to build WebDriverAgent with them
  * (`testDevices.wdaBuild`, answered at once) and follows the build to its
  * `testDevices.wdaBuilt` event. It checks again every six hours and when
@@ -92,8 +92,8 @@ export class WdaSigning {
           device: { udid: string; product: string; name: string | null },
         ): Promise<boolean>
       }
-      /** The `testDevices` area's team choice and bundle prefix. */
-      setting: () => { appleTeam?: string; wdaBundlePrefix?: string }
+      /** The `testDevices` area's team choice. */
+      setting: () => { appleTeam?: string }
       /** The physical iPhones and iPads a node shares, as it last reported them. */
       iphones: (fingerprint: string) => DiscoveredDevice[]
       /** The master's own fingerprint, whose engine builds in process. */
@@ -141,7 +141,7 @@ export class WdaSigning {
       return undefined
     return {
       teamId: team,
-      bundleId: wdaBundleId(team, this.options.setting().wdaBundlePrefix),
+      bundleId: wdaBundleId(team),
     }
   }
 
@@ -328,7 +328,7 @@ export class WdaSigning {
       this.forget(fingerprint)
       return
     }
-    const bundleId = wdaBundleId(team, this.options.setting().wdaBundlePrefix)
+    const bundleId = wdaBundleId(team)
     const shape = JSON.stringify([
       team,
       bundleId,

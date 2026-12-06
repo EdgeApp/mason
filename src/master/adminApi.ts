@@ -3,6 +3,11 @@ import { actorOf, apiErrors, authenticate, json } from './api.js'
 import { allow } from './permissions.js'
 import { appleSigning } from './reads.js'
 import type { Master } from './runtime.js'
+import { testDevicesContext } from './testDevicesSettings.js'
+import {
+  TEST_DEVICES_CONTEXT_PATH,
+  type TestDevicesContext,
+} from '../shared/api/testDevices.js'
 import {
   APPLE_SIGNING_PATH,
   APPS_PATH,
@@ -48,4 +53,31 @@ export function apps(master: Master): AppItem[] {
       slug: String(row.slug),
       enabled: Number(row.enabled) === 1,
     }))
+}
+
+/**
+ * `GET /api/v2/test-devices/settings-context`: the teams Settings → Test
+ * devices offers. Mounted before the device engine's proxy, which owns the
+ * rest of `/api/v2/test-devices/` and answers this path 404 (on the host).
+ */
+export function testDevicesContextApi(master: Master): Router {
+  const router = Router()
+  router.use(TEST_DEVICES_CONTEXT_PATH, authenticate(master))
+  router.get(
+    TEST_DEVICES_CONTEXT_PATH,
+    json(async (_req, res): Promise<TestDevicesContext> => {
+      allow(actorOf(res), 'testDevices.manage')
+      return await testDevicesContext({
+        storedTeams: () => master.storedAppleTeams(),
+        chosen: () =>
+          (master.settings.value('testDevices') as { appleTeam?: string })
+            ?.appleTeam,
+        signedIn: () => master.apple.status().state === 'signedIn',
+        // Read within 15 s serves again, so Apple is not asked on every read.
+        appleIdTeams: async () => await master.appleSetup.recentTeams(15_000),
+      })
+    }),
+  )
+  router.use(TEST_DEVICES_CONTEXT_PATH, apiErrors)
+  return router
 }
