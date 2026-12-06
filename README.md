@@ -73,6 +73,22 @@ this same release on them.
   updates it to the latest release (or `--version <x.y.z>`), never to an older
   one, keeping the release that ran before. `… | bash -s -- --cli uninstall`
   removes it; an uninstall removes only the links into its own install.
+- `… | bash -s -- udm-conditioner --ifaces br5:test1,br6:test2`, run on a
+  UniFi Dream Machine Pro, installs Mason's UDM conditioner (per-device
+  network shaping on the gateway's test VLANs; see
+  [udm-conditioner/README.md](udm-conditioner/README.md)) from the release's
+  `mason-udm-conditioner-<version>-any.tar.gz`, checked against
+  `SHA256SUMS.udm`. It holds no Python: the gateway's `python3` runs it. It
+  lives in `/persistent/mason-udm-conditioner`, migrates a 1.x
+  `udm-conditioner`, and ends by printing a `masonudm1:` pairing key. Running
+  it again upgrades in place, keeping the certificate, the pairing and the
+  active shapes. The service survives a UniFi OS update by itself: an update
+  keeps `/etc/systemd/system` and `/persistent`. When the gateway has
+  `/data/on_boot.d` (unifi-common's on-boot runner), it also installs a hook
+  there that puts the service back at boot should an update ever remove it;
+  without one, re-run the command if that happens.
+  `… | bash -s -- uninstall udm-conditioner` removes the service and the hook
+  and keeps `/persistent/mason-udm-conditioner`.
 
 ### A worker on the master's computer
 

@@ -1,10 +1,15 @@
-"""mason-udm-conditioner [serve | pairing-key | --new-key | --teardown | --version | --help]
+"""mason-udm-conditioner [serve | pairing-key | --new-key | --teardown | setup | restore | uninstall |
+                       --version | --help]
 
 serve (the default) builds the shaping tree on the bridges COND_IFACES names, reapplies the shapes
 saved before the last stop, and serves the API over HTTPS. While unpaired it logs the pairing key.
 pairing-key prints the key to paste into Mason, or which master the conditioner is paired to.
 --new-key forgets that master and prints a new key; the running service takes it at once.
 --teardown removes the hooks and IFB devices, as the unit's ExecStopPost does.
+setup [--ifaces <bridge[:label],…>] [--port <n>] [--new-key], which Mason's install.sh runs, installs
+this release as the service, with the on_boot.d hook when /data/on_boot.d exists, and prints the
+pairing key. restore, which the hook runs, puts the unit back if a UniFi OS update removed it. uninstall
+removes the service and the hook and keeps /persistent/mason-udm-conditioner.
 
 Environment:
   COND_IFACES  bridges to shape, each with an optional label: br5:test-a,br6:test-b (required)
@@ -20,7 +25,7 @@ import os
 import sys
 import threading
 
-from . import VERSION, api, tc
+from . import VERSION, api, setup, tc
 from .auth import Auth
 from .devices import DEFAULT_LEASES
 from .shaper import DEFAULT_STATE, Shaper, log
@@ -29,7 +34,8 @@ from .validate import as_ifaces
 
 ROOT = "/persistent/mason-udm-conditioner"
 DEFAULT_PORT = 10443
-USAGE = "usage: mason-udm-conditioner [serve | pairing-key | --new-key | --teardown | --version | --help]"
+USAGE = ("usage: mason-udm-conditioner [serve | pairing-key | --new-key | --teardown | setup | restore | uninstall"
+         " | --version | --help]")
 
 
 def as_port(raw):
@@ -89,6 +95,12 @@ def main(argv=None, env=None):
     argv = sys.argv[1:] if argv is None else argv
     env = os.environ if env is None else env
     command = argv[0] if argv else "serve"
+    if command in ("setup", "restore", "uninstall"):
+        try:
+            return setup.main(command, argv[1:], env)
+        except (setup.SetupError, ValueError, OSError) as e:
+            print(e, file=sys.stderr)
+            return 1
     if len(argv) > 1:
         print(USAGE, file=sys.stderr)
         return 2

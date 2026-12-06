@@ -63,7 +63,12 @@ async function buildProduct(
   await ctx.exec('node', args)
   const files = await ctx.fs.glob(
     product === 'mason'
-      ? [`${out}/mason-*.tar.gz`, `${out}/install.sh`, `${out}/SHA256SUMS`]
+      ? [
+          `${out}/mason-*.tar.gz`,
+          `${out}/install.sh`,
+          `${out}/SHA256SUMS`,
+          `${out}/SHA256SUMS.udm`,
+        ]
       : [`${out}/mason-cli-*.tar.gz`, `${out}/SHA256SUMS.cli`],
   )
   await ctx.artifacts.save(product === 'mason' ? 'mason' : 'mason-cli', files)
@@ -79,7 +84,8 @@ export async function buildCli(ctx: Stage): Promise<void> {
 }
 
 /**
- * Uploads both archive families to the GitHub release `v<version>`, tagged
+ * Uploads both archive families, and the UDM conditioner's `-any` tarball
+ * with `SHA256SUMS.udm`, to the GitHub release `v<version>`, tagged
  * at the run's commit, with title and notes `Mason <version>`; a prerelease
  * is never latest. `src/release/githubPublish.ts` publishes over GitHub's
  * REST API with Node alone (no gh, no build): it creates a draft, uploads
@@ -89,11 +95,19 @@ export async function buildCli(ctx: Stage): Promise<void> {
 export async function publishGitHub(ctx: Stage): Promise<void> {
   await ctx.unstash('mason')
   await ctx.unstash('cli')
-  const masonTarballs = await ctx.fs.glob('dist/mason/mason-*.tar.gz')
+  // The service family's glob also matches the UDM conditioner's tarball,
+  // which is one for every platform (`-any`).
+  const udmTarballs = await ctx.fs.glob(
+    'dist/mason/mason-udm-conditioner-*-any.tar.gz',
+  )
+  const masonTarballs = (await ctx.fs.glob('dist/mason/mason-*.tar.gz')).filter(
+    (file) => !udmTarballs.includes(file),
+  )
   const cliTarballs = await ctx.fs.glob('dist/cli/mason-cli-*.tar.gz')
   const sums = await ctx.fs.glob([
     'dist/mason/install.sh',
     'dist/mason/SHA256SUMS',
+    'dist/mason/SHA256SUMS.udm',
     'dist/cli/SHA256SUMS.cli',
   ])
   if (masonTarballs.length !== platforms.length)
@@ -104,9 +118,13 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
     throw new Error(
       `expected ${platforms.length} Mason CLI tarballs, found ${cliTarballs.length}`,
     )
-  if (sums.length !== 3)
+  if (udmTarballs.length !== 1)
     throw new Error(
-      `expected install.sh and both checksum files, found ${sums.length}`,
+      `expected one UDM conditioner tarball, found ${udmTarballs.length}`,
+    )
+  if (sums.length !== 4)
+    throw new Error(
+      `expected install.sh and the three checksum files, found ${sums.length}`,
     )
   const pkg = JSON.parse(await ctx.fs.read('package.json')) as {
     version: string
@@ -131,6 +149,7 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
       `Mason ${version}`,
       ...(prerelease ? ['--prerelease'] : []),
       ...masonTarballs,
+      ...udmTarballs,
       ...sums,
       ...cliTarballs,
     ],

@@ -55,6 +55,7 @@ import {
   releaseMain,
   releaseVersion,
   tarballName,
+  udmTarballName,
 } from './build.js'
 import type { NpmPackOptions } from './npmPack.js'
 import {
@@ -441,9 +442,11 @@ describe('Releases, install.sh and updates', function () {
       [
         'SHA256SUMS',
         'SHA256SUMS.cli',
+        'SHA256SUMS.udm',
         'install.sh',
         ...fixturePlatforms.map((p) => cliArchiveName('2.99.1', p as never)),
         ...fixturePlatforms.map((p) => tarballName('2.99.1', p as never)),
+        udmTarballName('2.99.1'),
       ].sort(),
     )
     for (const name of [
@@ -597,7 +600,93 @@ describe('Releases, install.sh and updates', function () {
     assert(!list.includes('mason-2.99.1/lib/test/'))
   })
 
-  it('U9.1 refuses a checkout without LICENSE or NOTICE before any download', async () => {
+  it('U9.1 builds the UDM conditioner tarball, with no Python in it, and SHA256SUMS.udm beside SHA256SUMS', () => {
+    const out = releases['2.99.1']!
+    const name = udmTarballName('2.99.1')
+    // Its own sums file, over that tarball alone; SHA256SUMS, which 1.x
+    // masters and the other installs read, does not list it.
+    assert.equal(
+      readFileSync(path.join(out, 'SHA256SUMS.udm'), 'utf8'),
+      `${sha256(path.join(out, name))}  ${name}\n`,
+    )
+    assert(!readFileSync(path.join(out, 'SHA256SUMS'), 'utf8').includes('udm'))
+    const modules = readdirSync(
+      path.join(repo, 'udm-conditioner', 'src', 'mason_udm_conditioner'),
+    )
+      .filter((file) => file.endsWith('.py'))
+      .sort()
+    assert(modules.includes('setup.py') && modules.includes('__main__.py'))
+    const top = 'mason-udm-conditioner-2.99.1'
+    const list = execFileSync('tar', ['-tvzf', path.join(out, name)], {
+      encoding: 'utf8',
+    })
+      .trim()
+      .split('\n')
+    const files = list
+      .filter((line) => !line.startsWith('d'))
+      .map((line) => line.slice(line.indexOf(`${top}/`)))
+      .sort()
+    assert.deepEqual(
+      files,
+      [
+        `${top}/LICENSE`,
+        `${top}/NOTICE`,
+        `${top}/README.md`,
+        `${top}/bin/mason-udm-conditioner`,
+        ...modules.map((file) => `${top}/lib/mason_udm_conditioner/${file}`),
+        `${top}/pyproject.toml`,
+        `${top}/share/10-mason-udm-conditioner.sh`,
+        `${top}/share/mason-udm-conditioner.service`,
+      ].sort(),
+    )
+    // No interpreter, no bytecode and nothing but the package's own files.
+    assert.deepEqual(
+      files.filter((file) =>
+        /(^|\/)python[^/]*$|\.pyc$|__pycache__/.test(file),
+      ),
+      [],
+    )
+    for (const runnable of [
+      'bin/mason-udm-conditioner',
+      'share/10-mason-udm-conditioner.sh',
+    ])
+      assert.match(
+        list.find((line) => line.endsWith(`${top}/${runnable}`)) ?? '',
+        /^-rwxr-xr-x/,
+        runnable,
+      )
+    assert.deepEqual(appleDouble(path.join(out, name)), [])
+    // The package and pyproject.toml carry the release's version.
+    const unpacked = root()
+    execFileSync('tar', ['-xzf', path.join(out, name), '-C', unpacked])
+    assert.match(
+      readFileSync(
+        path.join(unpacked, top, 'lib', 'mason_udm_conditioner', '__init__.py'),
+        'utf8',
+      ),
+      /^VERSION = "2\.99\.1"$/m,
+    )
+    assert.match(
+      readFileSync(path.join(unpacked, top, 'pyproject.toml'), 'utf8'),
+      /^version = "2\.99\.1"$/m,
+    )
+    // The checkout itself is left as it was.
+    assert.doesNotMatch(
+      readFileSync(
+        path.join(
+          repo,
+          'udm-conditioner',
+          'src',
+          'mason_udm_conditioner',
+          '__init__.py',
+        ),
+        'utf8',
+      ),
+      /2\.99\.1/,
+    )
+  })
+
+  it('U9.1 refuses a checkout without LICENSE, NOTICE or udm-conditioner/ before any download', async () => {
     // nodejs.org in miniature, counting what is asked of it.
     let requests = 0
     const counted = await serve(dist, () => {
@@ -605,7 +694,7 @@ describe('Releases, install.sh and updates', function () {
       return false
     })
     try {
-      for (const missing of ['NOTICE', 'LICENSE']) {
+      for (const missing of ['NOTICE', 'LICENSE', 'udm-conditioner']) {
         const checkout = root()
         cpSync(path.join(repo, 'lib'), path.join(checkout, 'lib'), {
           recursive: true,
@@ -630,11 +719,18 @@ describe('Releases, install.sh and updates', function () {
             binaries,
           }),
           (error: Error) => {
-            assert.match(
-              error.message,
-              /LICENSE and NOTICE must be at the root/,
-            )
-            assert(error.message.endsWith(checkout), error.message)
+            if (missing === 'udm-conditioner')
+              assert.equal(
+                error.message,
+                `${checkout} has no udm-conditioner/ to release`,
+              )
+            else {
+              assert.match(
+                error.message,
+                /LICENSE and NOTICE must be at the root/,
+              )
+              assert(error.message.endsWith(checkout), error.message)
+            }
             return true
           },
           `no ${missing}`,
@@ -1011,6 +1107,177 @@ describe('Releases, install.sh and updates', function () {
       assert.notEqual(refused.status, 0)
       assert.match(refused.out, /is not a Mason install/)
       assert(existsSync(path.join(home, 'other')))
+    })
+
+    it('U9.1 installs the udm-conditioner role from the -any tarball checked against SHA256SUMS.udm, runs its setup, and uninstalls keeping the prefix', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'persistent-udm')
+      const bin = path.join(home, 'bin')
+      const record = path.join(home, 'sudo.log')
+      const sudo = path.join(home, 'fake-sudo')
+      writeFileSync(sudo, `#!/bin/sh\necho "$*" >> '${record}'\n`)
+      chmodSync(sudo, 0o755)
+      const env = { MASON_PREFIX: prefix, MASON_BIN: bin, MASON_SUDO: sudo }
+      // A tarball that does not match SHA256SUMS.udm is refused before
+      // anything is written under the prefix.
+      tampered.add(udmTarballName('2.99.2'))
+      try {
+        const bad = await bash(
+          ['udm-conditioner', '--ifaces', 'br5:test1'],
+          env,
+          home,
+        )
+        assert.notEqual(bad.status, 0)
+        assert.match(
+          bad.out,
+          /checksum mismatch for mason-udm-conditioner-2\.99\.2-any\.tar\.gz: refusing to install it/,
+        )
+        assert.deepEqual(existsSync(prefix) ? readdirSync(prefix) : [], [])
+        assert(!existsSync(record), 'no setup ran')
+      } finally {
+        tampered.clear()
+      }
+      // With a recording sudo: the release lands in <prefix>/releases/<v>,
+      // and the words after the role go to its setup, as root.
+      const installed = await bash(
+        ['udm-conditioner', '--ifaces', 'br5:test1,br6:test2'],
+        env,
+        home,
+      )
+      assert.equal(installed.status, 0, installed.out)
+      const dest = path.join(prefix, 'releases', '2.99.2')
+      assert.match(
+        installed.out,
+        new RegExp(
+          `Installed the Mason UDM conditioner 2\\.99\\.2 in ${dest}\n`,
+        ),
+      )
+      assert.equal(
+        readFileSync(record, 'utf8'),
+        `${dest}/bin/mason-udm-conditioner setup --ifaces br5:test1,br6:test2\n`,
+      )
+      // setup points current; install.sh links nothing.
+      assert.deepEqual(readdirSync(prefix), ['releases'])
+      assert(!existsSync(bin), 'no links')
+      assert.deepEqual(readdirSync(dest).sort(), [
+        '.sha256',
+        'LICENSE',
+        'NOTICE',
+        'README.md',
+        'bin',
+        'lib',
+        'pyproject.toml',
+        'release',
+        'share',
+      ])
+      assert.deepEqual(readdirSync(path.join(dest, 'release')).sort(), [
+        'SHA256SUMS.udm',
+        'install.sh',
+        udmTarballName('2.99.2'),
+      ])
+      assert.equal(
+        execFileSync('find', [prefix, '-name', 'python*'], {
+          encoding: 'utf8',
+        }),
+        '',
+      )
+      // Run again, the release is kept and setup runs again.
+      const again = await bash(['udm-conditioner'], env, home)
+      assert.equal(again.status, 0, again.out)
+      assert.match(
+        again.out,
+        /The Mason UDM conditioner 2\.99\.2 is already installed in /,
+      )
+      assert.match(
+        readFileSync(record, 'utf8'),
+        new RegExp(`${dest}/bin/mason-udm-conditioner setup\\n$`),
+      )
+      // A system install, as a master's is.
+      for (const flag of ['--user', '--cli']) {
+        const refused = await bash([flag, 'udm-conditioner'], env, home)
+        assert.equal(refused.status, 1, refused.out)
+        assert.match(
+          refused.out,
+          flag === '--user'
+            ? /a udm-conditioner service needs root: leave out --user/
+            : /--cli installs only the command line: a udm-conditioner service/,
+        )
+      }
+      // With a pass-through sudo and a temporary gateway root, setup really
+      // runs: current, env and the unit appear under the root.
+      const gateway = path.join(home, 'gateway')
+      const systemctl = path.join(home, 'systemctl')
+      const calls = path.join(home, 'systemctl.log')
+      writeFileSync(systemctl, `#!/bin/sh\necho "$*" >> '${calls}'\n`)
+      chmodSync(systemctl, 0o755)
+      const passThrough = path.join(home, 'pass-sudo')
+      writeFileSync(passThrough, '#!/bin/sh\nexec "$@"\n')
+      chmodSync(passThrough, 0o755)
+      const persist = path.join(gateway, 'persistent', 'mason-udm-conditioner')
+      const real = {
+        MASON_PREFIX: persist,
+        MASON_BIN: bin,
+        MASON_SUDO: passThrough,
+        MASON_UDM_ROOT: gateway,
+        MASON_UDM_SYSTEMCTL: systemctl,
+      }
+      const setup = await bash(
+        ['udm-conditioner', '--ifaces', 'br5:test1'],
+        real,
+        home,
+      )
+      assert.equal(setup.status, 0, setup.out)
+      assert.match(setup.out, /Pairing key: masonudm1:[\w-]{43}\.[\w-]{43}\n/)
+      assert.match(setup.out, /There is no \/data\/on_boot\.d/)
+      assert.equal(
+        readlinkSync(path.join(persist, 'current')),
+        path.join('releases', '2.99.2'),
+      )
+      assert.match(
+        readFileSync(path.join(persist, 'env'), 'utf8'),
+        /^COND_IFACES=br5:test1$/m,
+      )
+      const unit = path.join(
+        gateway,
+        'etc',
+        'systemd',
+        'system',
+        'mason-udm-conditioner.service',
+      )
+      assert.match(
+        readFileSync(unit, 'utf8'),
+        new RegExp(
+          `ExecStart=${persist}/current/bin/mason-udm-conditioner serve`,
+        ),
+      )
+      assert.match(
+        readFileSync(calls, 'utf8'),
+        /^restart mason-udm-conditioner$/m,
+      )
+      // With unifi-common's /data/on_boot.d, running it again (an upgrade in
+      // place) adds the boot hook, and uninstall removes it.
+      const bootDir = path.join(gateway, 'data', 'on_boot.d')
+      mkdirSync(bootDir, { recursive: true })
+      const hooked = await bash(['udm-conditioner'], real, home)
+      assert.equal(hooked.status, 0, hooked.out)
+      const hook = path.join(bootDir, '10-mason-udm-conditioner.sh')
+      assert.equal(statSync(hook).mode & 0o777, 0o755)
+      assert.match(hooked.out, /Installed the boot hook /)
+      const removed = await bash(['uninstall', 'udm-conditioner'], real, home)
+      assert.equal(removed.status, 0, removed.out)
+      assert(!existsSync(unit), 'the unit is removed')
+      assert(!existsSync(hook), 'the boot hook is removed')
+      for (const kept of ['current', 'cert.pem', 'key.pem', 'env', 'state'])
+        assert(existsSync(path.join(persist, kept)), kept)
+      assert.match(removed.out, /is kept/)
+      const notInstalled = await bash(
+        ['uninstall', 'udm-conditioner'],
+        { ...real, MASON_PREFIX: path.join(home, 'nothing') },
+        home,
+      )
+      assert.equal(notInstalled.status, 1)
+      assert.match(notInstalled.out, /is not a Mason UDM conditioner install/)
     })
 
     it('U9.1 --cli installs only the CLI archive under its own prefix, checked against SHA256SUMS.cli, and links only mason', async () => {
@@ -2728,8 +2995,11 @@ describe('Releases, install.sh and updates', function () {
         'EdgeApp/mason',
       ])
       assert(published[0]!.includes(path.join(out, 'SHA256SUMS')))
-      // Both builds are in the release: the CLI archive and its sums too.
+      // Both builds are in the release: the CLI archive and its sums too,
+      // and the UDM conditioner's tarball and its sums.
       assert(published[0]!.includes(path.join(out, 'SHA256SUMS.cli')))
+      assert(published[0]!.includes(path.join(out, 'SHA256SUMS.udm')))
+      assert(published[0]!.includes(path.join(out, udmTarballName(current))))
       assert(
         published[0]!.includes(
           path.join(out, cliArchiveName(current, here as never)),
@@ -2824,6 +3094,9 @@ describe('Releases, install.sh and updates', function () {
       assert(!existsSync(path.join(cliOut, 'SHA256SUMS')))
       assert(!existsSync(path.join(cliOut, 'install.sh')))
       assert(!existsSync(path.join(cliOut, tarballName(current, 'linux-x64'))))
+      // The UDM conditioner ships with the service release only.
+      assert(!existsSync(path.join(cliOut, udmTarballName(current))))
+      assert(!existsSync(path.join(cliOut, 'SHA256SUMS.udm')))
       const modules = path.join(work, 'tiny-modules')
       mkdirSync(path.join(modules, 'leftpad'), { recursive: true })
       writeFileSync(path.join(modules, 'leftpad', 'LICENSE'), 'MIT\n')
@@ -2855,6 +3128,13 @@ describe('Releases, install.sh and updates', function () {
       const sums = readFileSync(path.join(masonOut, 'SHA256SUMS'), 'utf8')
       assert(sums.includes(tarballName(current, 'linux-x64')))
       assert(sums.includes('install.sh'))
+      // What the Masonfile's mason stage saves and its github stage uploads.
+      assert(existsSync(path.join(masonOut, udmTarballName(current))))
+      assert.match(
+        readFileSync(path.join(masonOut, 'SHA256SUMS.udm'), 'utf8'),
+        new RegExp(`^[0-9a-f]{64}  ${udmTarballName(current)}\\n$`),
+      )
+      assert(!sums.includes('udm'))
       const bad = path.join(work, 'bad-product')
       await assert.rejects(
         releaseMain(['--out', bad, '--product', 'nope'], repo),

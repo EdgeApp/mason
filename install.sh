@@ -7,6 +7,7 @@
 #   curl -fsSL …/install.sh | bash -s -- uninstall worker # stop it and remove Mason
 #   curl -fsSL …/install.sh | bash -s -- --cli --user     # only the mason command line
 #   curl -fsSL …/install.sh | bash -s -- --cli --user uninstall
+#   curl -fsSL …/install.sh | bash -s -- udm-conditioner --ifaces br5:test1,br6:test2
 #
 # A release installs two programs: mason, the command line (Go), and masond,
 # the service (master, worker, host), linked side by side. master, worker
@@ -16,6 +17,15 @@
 # `masond <role> --install` (`master --worker`, `host --port 8443`).
 # uninstall <role> removes the service and the programs and keeps the data;
 # --cli uninstall removes a CLI install.
+#
+# udm-conditioner, run as root on a UniFi Dream Machine, installs Mason's UDM
+# conditioner from the release's mason-udm-conditioner-<v>-any tarball
+# (checked against SHA256SUMS.udm; no Python inside, the gateway's python3
+# runs it) under /persistent/mason-udm-conditioner/releases/<v>, then passes
+# the words after it to `mason-udm-conditioner setup` (--ifaces is needed on
+# a first install), which points current at it, starts the service and
+# prints the pairing key. uninstall udm-conditioner removes the service and
+# its boot hook and keeps /persistent/mason-udm-conditioner.
 #
 # Options: --version <x.y.z>   a release other than the latest
 #          --user              install under ~/.mason/app and ~/.local/bin, without sudo
@@ -45,7 +55,7 @@ while [[ $# -gt 0 ]]; do
     --cli) cli=1; shift ;;
     --print-version) print_version=1; shift ;;
     uninstall) [[ -z $role && $uninstall == 0 ]] || { echo "install.sh: uninstall comes before the role" >&2; exit 2; }; uninstall=1; shift ;;
-    master | worker | host)
+    master | worker | host | udm-conditioner)
       if [[ -n $role ]]; then role_args+=("$1"); else role=$1; fi
       shift ;;
     *)
@@ -55,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
-[[ $uninstall == 0 || -n $role || $cli == 1 ]] || fail "uninstall needs the role: uninstall master, worker or host (or --cli uninstall)"
+[[ $uninstall == 0 || -n $role || $cli == 1 ]] || fail "uninstall needs the role: uninstall master, worker, host or udm-conditioner (or --cli uninstall)"
 [[ -z $role || $cli == 0 ]] || fail "--cli installs only the command line: a $role service needs the full release, so leave out --cli"
 [[ -z $role || $user == 0 ]] || fail "a $role service needs root: leave out --user"
 [[ $print_version == 0 || ( -z $role && $uninstall == 0 ) ]] || fail "--print-version installs and uninstalls nothing: leave out the role and uninstall"
@@ -65,24 +75,41 @@ as_admin() {
   if [[ $(id -u) == 0 ]]; then "$@"; else ${MASON_SUDO:-sudo} "$@"; fi
 }
 
-case $(uname -s) in
-  Darwin) os=darwin ;;
-  Linux) os=linux ;;
-  *) fail "Mason runs on macOS and Linux, not $(uname -s)" ;;
-esac
-case $(uname -m) in
-  arm64 | aarch64) arch=arm64 ;;
-  x86_64 | amd64) arch=x64 ;;
-  *) fail "unsupported CPU $(uname -m)" ;;
-esac
-platform=$os-$arch
+udm=0
+[[ $role != udm-conditioner ]] || udm=1
+if [[ $udm == 1 ]]; then
+  # Python run by the gateway's own python3: one tarball for every platform.
+  platform=any
+else
+  case $(uname -s) in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    *) fail "Mason runs on macOS and Linux, not $(uname -s)" ;;
+  esac
+  case $(uname -m) in
+    arm64 | aarch64) arch=arm64 ;;
+    x86_64 | amd64) arch=x64 ;;
+    *) fail "unsupported CPU $(uname -m)" ;;
+  esac
+  platform=$os-$arch
+fi
 
-if [[ $cli == 1 ]]; then
+if [[ $udm == 1 ]]; then
+  # The UDM conditioner: the Python package and its unit and boot hook.
+  kind=mason-udm-conditioner
+  what='UDM conditioner tarball'
+  sums=SHA256SUMS.udm
+  programs=()
+  launcher=bin/mason-udm-conditioner
+  user_prefix=''
+  system_prefix=/persistent/mason-udm-conditioner
+elif [[ $cli == 1 ]]; then
   # The CLI archive: bin/mason and its drivers.
   kind=mason-cli
   what='CLI archive'
   sums=SHA256SUMS.cli
   programs=(mason)
+  launcher=bin/mason
   user_prefix=.mason/cli
   system_prefix=/opt/mason-cli
 else
@@ -90,6 +117,7 @@ else
   what=tarball
   sums=SHA256SUMS
   programs=(mason masond)
+  launcher=bin/mason
   user_prefix=.mason/app
   system_prefix=/opt/mason
 fi
@@ -113,6 +141,14 @@ else
   else
     as_root=(sudo)
   fi
+fi
+
+if [[ $uninstall == 1 && $udm == 1 ]]; then
+  # setup's own uninstall: the service and the boot hook go; the certificate,
+  # the pairing, env and the releases stay in the prefix.
+  [[ -x $prefix/current/$launcher ]] || fail "$prefix is not a Mason UDM conditioner install"
+  as_admin "$prefix/current/$launcher" uninstall
+  exit 0
 fi
 
 if [[ $uninstall == 1 ]]; then
@@ -188,11 +224,13 @@ if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$work/$tarball
 else actual=$(shasum -a 256 "$work/$tarball" | awk '{print $1}'); fi
 [[ -n $expected && $expected == "$actual" ]] || fail "checksum mismatch for $tarball: refusing to install it"
 
-dest=$prefix/$release
+# The conditioner keeps its releases beside its certificate, state and env.
+if [[ $udm == 1 ]]; then dest=$prefix/releases/$release; else dest=$prefix/$release; fi
 # A 1.x release (an older master installing its own version) has only the
 # root mason launcher, which also runs the service.
-if [[ ( -x $dest/bin/mason || -x $dest/mason ) && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]]; then
-  echo "Mason $release is already installed in $dest"
+if [[ ( -x $dest/$launcher || -x $dest/mason ) && -f $dest/.sha256 && $(cat "$dest/.sha256") == "$actual" ]]; then
+  if [[ $udm == 1 ]]; then echo "The Mason UDM conditioner $release is already installed in $dest"
+  else echo "Mason $release is already installed in $dest"; fi
 else
   ${as_root[@]+"${as_root[@]}"} mkdir -p "$prefix"
   ${as_root[@]+"${as_root[@]}"} rm -rf "$dest.partial"
@@ -204,8 +242,16 @@ else
   echo "$actual" | ${as_root[@]+"${as_root[@]}"} tee "$dest.partial/.sha256" >/dev/null
   ${as_root[@]+"${as_root[@]}"} rm -rf "$dest"
   ${as_root[@]+"${as_root[@]}"} mv "$dest.partial" "$dest"
-  if [[ $cli == 1 ]]; then echo "Installed the Mason CLI $release in $dest"
+  if [[ $udm == 1 ]]; then echo "Installed the Mason UDM conditioner $release in $dest"
+  elif [[ $cli == 1 ]]; then echo "Installed the Mason CLI $release in $dest"
   else echo "Installed Mason $release in $dest"; fi
+fi
+if [[ $udm == 1 ]]; then
+  # setup points current at the release only once it compiles, so a failed
+  # setup leaves the running release in place; no links in $bindir.
+  echo
+  as_admin "$dest/$launcher" setup ${role_args[@]+"${role_args[@]}"}
+  exit 0
 fi
 # Services run $prefix/current/bin/masond (1.x ones $prefix/current/mason,
 # a link to bin/mason), so an update only repoints these links.
