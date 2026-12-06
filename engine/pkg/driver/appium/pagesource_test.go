@@ -461,38 +461,6 @@ func TestMatchesText(t *testing.T) {
 	}
 }
 
-func TestLooksLikeRegex(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"hello", false},
-		{"hello.*world", true}, // .* is regex
-		{"hello.+world", true}, // .+ is regex
-		{"hello.?world", true}, // .? is regex
-		{"hello.world", false}, // standalone period is NOT regex (domain-like)
-		{"[abc]", true},
-		{"a+b", true},
-		{"a?b", true},
-		{"a|b", true},
-		{"^start", true},
-		{"end$", true},
-		{"(group)", true},
-		{`a\*b`, true},                  // escaped metachar is regex syntax (#136)
-		{"mastodon.social", false},      // domain name
-		{"Join mastodon.social", false}, // button text with domain
-		{"v1.2.3", false},               // version number
-		{"file.txt", false},             // filename
-	}
-
-	for _, tt := range tests {
-		result := looksLikeRegex(tt.input)
-		if result != tt.expected {
-			t.Errorf("looksLikeRegex(%s) = %v, expected %v", tt.input, result, tt.expected)
-		}
-	}
-}
-
 func TestMatchesID(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -681,5 +649,43 @@ func TestGetClickableElement(t *testing.T) {
 	result = GetClickableElement(nil)
 	if result != nil {
 		t.Errorf("Expected nil for nil input, got %v", result)
+	}
+}
+
+// TestMatchesTextBackslashEscapes checks that a selector with an RE2 escape is
+// a regex: `Welcome to\nFinancial Freedom` (a backslash and n, as single-quoted
+// YAML gives it) matches two-line text (EdgeApp/mason#20).
+func TestMatchesTextBackslashEscapes(t *testing.T) {
+	const pattern = `Welcome to\nFinancial Freedom`
+	cases := []struct {
+		name    string
+		pattern string
+		texts   []string
+		want    bool
+	}{
+		{"newline in text", pattern, []string{"Welcome to\nFinancial Freedom", "", ""}, true},
+		{"newline in content-desc", pattern, []string{"", "Welcome to\nFinancial Freedom", ""}, true},
+		{"a space is not a newline", pattern, []string{"Welcome to Financial Freedom", "", ""}, false},
+		{"the literal pattern text", pattern, []string{pattern}, true},
+		{"plain dotted text", "mastodon.social", []string{"Join MASTODON.SOCIAL"}, true},
+		{"plain text", "Hello World", []string{"", "say hello world"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := matchesText(c.pattern, c.texts...); got != c.want {
+				t.Errorf("matchesText(%q, %q) = %v, want %v", c.pattern, c.texts, got, c.want)
+			}
+		})
+	}
+}
+
+func TestFilterBySelectorBackslashEscapes(t *testing.T) {
+	elements := []*ParsedElement{
+		{Text: "Welcome to\nFinancial Freedom"},
+		{Text: "Welcome to Financial Freedom"},
+	}
+	result := FilterBySelector(elements, flow.Selector{Text: `Welcome to\nFinancial Freedom`}, "android")
+	if len(result) != 1 || result[0] != elements[0] {
+		t.Fatalf("FilterBySelector kept %d elements, want the two-line text alone", len(result))
 	}
 }

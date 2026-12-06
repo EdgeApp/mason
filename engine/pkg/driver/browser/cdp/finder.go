@@ -277,11 +277,15 @@ func (d *Driver) findByText(sel flow.Selector) (*rod.Element, *core.ElementInfo,
 	text := sel.Text
 
 	// If text looks like a regex pattern, delegate to regex matching
-	if looksLikeRegex(text) {
+	if core.LooksLikeRegex(text) {
 		regexSel := sel
 		regexSel.TextRegex = text
 		regexSel.Text = ""
-		return d.findByTextRegex(regexSel)
+		// An escape JavaScript reads differently (\A, \Q…\E, \p…) is matched
+		// by RE2 alone, never by the textContent fallback's RegExp. Like
+		// Maestro's exact-text clause, the text also matches itself, so
+		// 'C:\temp\new' still finds a paragraph holding those backslashes.
+		return d.findByRegex(regexSel, core.JSRegexReadsAlike(text), true)
 	}
 
 	if nth := sel.EffectiveNth(); nth > 0 {
@@ -446,8 +450,17 @@ func (d *Driver) findByTextContains(sel flow.Selector) (*rod.Element, *core.Elem
 	return d.resolveAXNodes(matches, sel, fmt.Sprintf("textContains '%s'", text))
 }
 
-// findByTextRegex finds elements whose accessible name matches a regex pattern.
+// findByTextRegex finds elements whose accessible name matches a regex
+// pattern, falling back to a JavaScript textContent match.
 func (d *Driver) findByTextRegex(sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
+	return d.findByRegex(sel, true, false)
+}
+
+// findByRegex finds elements whose accessible name matches sel.TextRegex with
+// Go's RE2. With literal, a name equal to sel.TextRegex also matches. With
+// jsFallback, a miss falls back to findByJSRegex, which matches leaf
+// textContent with a JavaScript RegExp (or, with literal, the pattern itself).
+func (d *Driver) findByRegex(sel flow.Selector, jsFallback, literal bool) (*rod.Element, *core.ElementInfo, error) {
 	re, err := regexp.Compile(sel.TextRegex)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid textRegex pattern %q: %w", sel.TextRegex, err)
@@ -470,14 +483,20 @@ func (d *Driver) findByTextRegex(sel flow.Selector) (*rod.Element, *core.Element
 	var matches []*proto.AccessibilityAXNode
 	for i := range result.Nodes {
 		node := result.Nodes[i]
-		if node.Name != nil && re.MatchString(node.Name.Value.Str()) {
+		if node.Name == nil {
+			continue
+		}
+		if name := node.Name.Value.Str(); re.MatchString(name) || literal && name == sel.TextRegex {
 			matches = append(matches, node)
 		}
 	}
 
 	if len(matches) == 0 {
+		if !jsFallback {
+			return nil, nil, fmt.Errorf("no element found for textRegex '%s'", sel.TextRegex)
+		}
 		// Fallback: JS textContent regex match
-		return d.findByJSTextRegex(sel.TextRegex, re, sel)
+		return d.findByJSRegex(sel.TextRegex, literal, sel)
 	}
 
 	return d.resolveAXNodes(matches, sel, fmt.Sprintf("textRegex '%s'", sel.TextRegex))
@@ -575,20 +594,27 @@ func (d *Driver) findByJSTextContains(text string, sel flow.Selector) (*rod.Elem
 	return elem, info, nil
 }
 
-// findByJSTextRegex finds elements using JS textContent regex as fallback.
-func (d *Driver) findByJSTextRegex(pattern string, re *regexp.Regexp, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
-	_ = re // regex already validated by caller
-	jsCode := `(pattern) => {
+// findByJSRegex finds a leaf element whose textContent matches pattern with a
+// JavaScript RegExp or, with literal, equals pattern. With literal it also
+// tries the placeholder, as the native drivers' matchesText does with hintText.
+func (d *Driver) findByJSRegex(pattern string, literal bool, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
+	jsCode := `(pattern, literal) => {
 		const re = new RegExp(pattern);
 		const all = document.querySelectorAll('*');
 		for (const el of all) {
-			if (el.children.length === 0 && el.textContent && re.test(el.textContent)) {
+			if (el.children.length !== 0) continue;
+			if (el.textContent &&
+				(re.test(el.textContent) || (literal && el.textContent.trim() === pattern))) {
+				return el;
+			}
+			const ph = literal ? (el.getAttribute('placeholder') || '') : '';
+			if (ph && (re.test(ph) || ph === pattern)) {
 				return el;
 			}
 		}
 		return null;
 	}`
-	obj, err := d.evalRetry(rod.Eval(jsCode, pattern).ByObject())
+	obj, err := d.evalRetry(rod.Eval(jsCode, pattern, literal).ByObject())
 	if err != nil {
 		return nil, nil, fmt.Errorf("JS textRegex failed: %w", err)
 	}
@@ -1000,43 +1026,4 @@ func cssEscape(s string) string {
 		}
 	}
 	return b.String()
-}
-
-// looksLikeRegex returns true if the text contains regex metacharacters.
-// Matches the behavior of the mobile drivers (uiautomator2, devicelab, WDA).
-func looksLikeRegex(text string) bool {
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if i > 0 && text[i-1] == '\\' {
-			// A backslash-escaped metacharacter is regex syntax (\. matches a
-			// literal dot, \$ a literal $), so the whole pattern is a regex.
-			// Classifying it as literal would match the backslash verbatim and
-			// never hit an element whose text has no backslash (#136).
-			switch c {
-			case '.', '*', '+', '?', '[', ']', '{', '}', '|', '(', ')', '^', '$', '\\':
-				return true
-			}
-			continue
-		}
-		switch c {
-		case '.':
-			if i+1 < len(text) {
-				next := text[i+1]
-				if next == '*' || next == '+' || next == '?' {
-					return true
-				}
-			}
-		case '*', '+', '?', '[', ']', '{', '}', '|', '(', ')':
-			return true
-		case '^':
-			if i == 0 {
-				return true
-			}
-		case '$':
-			if i == len(text)-1 {
-				return true
-			}
-		}
-	}
-	return false
 }

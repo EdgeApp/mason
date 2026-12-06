@@ -473,7 +473,7 @@ func (d *Driver) findElementDirect(sel flow.Selector) (*core.ElementInfo, error)
 	// Try ID first
 	if sel.ID != "" {
 		if d.platform == "ios" {
-			if looksLikeRegex(sel.ID) {
+			if core.LooksLikeRegex(sel.ID) {
 				// Use predicate string with MATCHES for regex patterns
 				escaped := escapeIOSPredicateString(sel.ID)
 				predicate := fmt.Sprintf(`name MATCHES "%s"`, escaped)
@@ -486,7 +486,7 @@ func (d *Driver) findElementDirect(sel flow.Selector) (*core.ElementInfo, error)
 				}
 			}
 		} else {
-			if looksLikeRegex(sel.ID) {
+			if core.LooksLikeRegex(sel.ID) {
 				// Regex ID: use page source (Appium's UiAutomator calls are slow when element absent)
 				return d.findElementByPageSource(sel)
 			}
@@ -517,7 +517,7 @@ func (d *Driver) findElementDirect(sel flow.Selector) (*core.ElementInfo, error)
 			// Android: use UiAutomator selectors (much faster than page source)
 			escaped := escapeUIAutomatorString(sel.Text)
 
-			if looksLikeRegex(sel.Text) {
+			if core.LooksLikeRegex(sel.Text) {
 				// Use textMatches for regex patterns
 				uiSelector := fmt.Sprintf(`new UiSelector().textMatches("%s")`, escaped)
 				if elemID, err := d.client.FindElement("-android uiautomator", uiSelector); err == nil && elemID != "" {
@@ -738,7 +738,7 @@ func textNarrowedFurther(sel flow.Selector) bool {
 // strategies before its case-insensitive ones see to.
 func (d *Driver) findElementForTapDirect(sel flow.Selector) (*core.ElementInfo, error) {
 	// A regex has no UiAutomator form that agrees with Go's: page source decides.
-	if looksLikeRegex(sel.Text) {
+	if core.LooksLikeRegex(sel.Text) {
 		return d.findElementByPageSource(sel)
 	}
 	tiers := androidTextTiers(sel.Text)

@@ -693,7 +693,7 @@ func (d *Driver) findElementForTapWithContext(ctx context.Context, sel flow.Sele
 			// NSPredicate does have MATCHES, but its ICU dialect is not Go's,
 			// and having two matchers disagree about what a pattern means is
 			// the bug underneath this one. One matcher decides.
-			if looksLikeRegex(sel.Text) {
+			if core.LooksLikeRegex(sel.Text) {
 				if info, err := d.findElementByPageSourceOnce(sel); err == nil {
 					return info, nil
 				}
@@ -956,7 +956,7 @@ func (d *Driver) findElementByWDA(sel flow.Selector) (*core.ElementInfo, error) 
 
 	// Try class chain for accessibility ID
 	if sel.ID != "" {
-		if looksLikeRegex(sel.ID) {
+		if core.LooksLikeRegex(sel.ID) {
 			// Regex id: match against name via MATCHES.
 			query := fmt.Sprintf("**/XCUIElementTypeAny[`name MATCHES '%s'%s`]", sel.ID, stateFilter)
 			if elemID, err := d.client.FindElement("class chain", query); err == nil && elemID != "" {

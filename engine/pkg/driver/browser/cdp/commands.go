@@ -617,6 +617,10 @@ func (d *Driver) assertVisibleCount(sel flow.Selector, expected, timeoutMs int) 
 	}
 
 	selectorType, selectorValue := jsSelectorTypeValue(sel)
+	if selectorType == "" {
+		err := fmt.Errorf("assertVisible count with text %q is not supported on web — its escape %s is read differently by the browser's JavaScript matcher, which counts the matches", sel.Text, core.JSUnlikeEscape(sel.Text))
+		return errorResult(err, err.Error())
+	}
 	if selectorValue == "" {
 		err := fmt.Errorf("no selector specified")
 		return errorResult(err, err.Error())
@@ -681,6 +685,12 @@ func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.Command
 	selectorType, selectorValue := jsSelectorTypeValue(step.Selector)
 	desc := step.Selector.DescribeQuoted()
 
+	// A selector the JS helper cannot serve is polled Go-side: handing an
+	// empty type to waitForNotVisible would match nothing and pass.
+	if selectorType == "" {
+		return d.waitUntilNotVisible(step.Selector, timeoutMs)
+	}
+
 	// Use the JS RAF-based polling: runs inside the browser, no CDP round-trips.
 	// Resolves within ~16ms of element disappearing.
 	// ByPromise() tells Rod to await the JS Promise before returning.
@@ -730,8 +740,14 @@ func jsSelectorTypeValue(sel flow.Selector) (string, string) {
 	case sel.TextContains != "":
 		return "textContains", sel.TextContains
 	case sel.Text != "":
-		if looksLikeRegex(sel.Text) {
-			return "textRegex", sel.Text
+		if core.LooksLikeRegex(sel.Text) {
+			if !core.JSRegexReadsAlike(sel.Text) {
+				// The JS helper's RegExp would read an RE2-only escape
+				// (\A, \Q…\E, \p…) as something else; the Go finder matches it.
+				return "", ""
+			}
+			// textPattern: the regex, or the text itself (Maestro's exact-text clause).
+			return "textPattern", sel.Text
 		}
 		return "text", sel.Text
 	default:

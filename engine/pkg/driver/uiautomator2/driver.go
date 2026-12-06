@@ -468,7 +468,7 @@ func buildClickableOnlyStrategies(sel flow.Selector) ([]LocatorStrategy, error) 
 	stateFilters := buildStateFilters(sel)
 
 	if sel.Text != "" {
-		if looksLikeRegex(sel.Text) {
+		if core.LooksLikeRegex(sel.Text) {
 			pattern := "(?s)" + escapeUIAutomatorString(sel.Text)
 			strategies = append(strategies, LocatorStrategy{
 				Strategy: uiautomator2.StrategyUIAutomator,
@@ -478,6 +478,17 @@ func buildClickableOnlyStrategies(sel flow.Selector) ([]LocatorStrategy, error) 
 				Strategy: uiautomator2.StrategyUIAutomator,
 				Value:    `new UiSelector().descriptionMatches("` + pattern + `").clickable(true)` + stateFilters,
 			})
+			if exactTextClauseApplies(sel.Text) {
+				literal := escapeUIAutomatorString(sel.Text)
+				strategies = append(strategies, LocatorStrategy{
+					Strategy: uiautomator2.StrategyUIAutomator,
+					Value:    `new UiSelector().text("` + literal + `").clickable(true)` + stateFilters,
+				})
+				strategies = append(strategies, LocatorStrategy{
+					Strategy: uiautomator2.StrategyUIAutomator,
+					Value:    `new UiSelector().description("` + literal + `").clickable(true)` + stateFilters,
+				})
+			}
 		} else {
 			escaped := escapeUIAutomatorString(sel.Text)
 			strategies = append(strategies, LocatorStrategy{
@@ -1190,10 +1201,14 @@ func buildSelectorsWithOptions(sel flow.Selector, timeoutMs int, preferClickable
 	// display "CANCEL" while the hierarchy says "Cancel".
 	var textTiers [][]string
 	if sel.Text != "" {
-		if looksLikeRegex(sel.Text) {
+		if core.LooksLikeRegex(sel.Text) {
 			pattern := "(?s)" + escapeUIAutomatorString(sel.Text)
 			textTiers = [][]string{
 				{`.textMatches("` + pattern + `")`, `.descriptionMatches("` + pattern + `")`},
+			}
+			if exactTextClauseApplies(sel.Text) {
+				literal := escapeUIAutomatorString(sel.Text)
+				textTiers = append(textTiers, []string{`.text("` + literal + `")`, `.description("` + literal + `")`})
 			}
 		} else {
 			escaped := escapeUIAutomatorString(sel.Text)
@@ -1244,50 +1259,15 @@ func buildSelectorsWithOptions(sel flow.Selector, timeoutMs int, preferClickable
 	return strategies, nil
 }
 
-// looksLikeRegex checks if text contains regex metacharacters that suggest it's a pattern.
-// Common patterns: .+, .*, [a-z], ^, $, etc.
-// A standalone period (like in "mastodon.social") is NOT treated as regex.
-func looksLikeRegex(text string) bool {
-	// Check for common regex patterns
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		// Check if it's escaped
-		if i > 0 && text[i-1] == '\\' {
-			// A backslash-escaped metacharacter is regex syntax (\. matches a
-			// literal dot, \$ a literal $), so the whole pattern is a regex.
-			// Classifying it as literal would match the backslash verbatim and
-			// never hit an element whose text has no backslash (#136).
-			switch c {
-			case '.', '*', '+', '?', '[', ']', '{', '}', '|', '(', ')', '^', '$', '\\':
-				return true
-			}
-			continue
-		}
-		switch c {
-		case '.':
-			// Only treat '.' as regex if followed by a quantifier (*, +, ?)
-			// This allows "mastodon.social" to be treated as literal text
-			if i+1 < len(text) {
-				next := text[i+1]
-				if next == '*' || next == '+' || next == '?' {
-					return true
-				}
-			}
-		case '*', '+', '?', '[', ']', '{', '}', '|', '(', ')':
-			return true
-		case '^':
-			// ^ at start is common in regex, but at end it's likely literal
-			if i == 0 {
-				return true
-			}
-		case '$':
-			// $ at end is common in regex (end anchor), but at start it's likely literal (currency)
-			if i == len(text)-1 {
-				return true
-			}
-		}
-	}
-	return false
+// exactTextClauseApplies reports whether a regex text selector gets native
+// strategies for Maestro's exact-text clause, under which the text also
+// matches itself, so 'C:\temp\new' still finds a label holding those
+// backslashes. Only a text with a backslash gets them: each strategy is a
+// device query on every poll, and a text such as `^Sign in$` or
+// `.*Loading.*`, a regex by its unescaped bytes, names no real label. The
+// page-source fallback's matchesText applies the clause to every text.
+func exactTextClauseApplies(text string) bool {
+	return strings.Contains(text, `\`)
 }
 
 // escapeUIAutomatorString escapes only the double quotes for UiAutomator string.
