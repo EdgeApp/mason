@@ -76,7 +76,7 @@ Each entry is one device of this host:
 | `id` | required | The device's id, as `maestro-d devices` lists it: a UDID, an adb serial or `avd:<name>`. `avd:<name>` also names that AVD while it runs under an emulator serial, and an Android boot or create of that bare name (a boot with no platform is Android when only an AVD has the name) |
 | `description` | optional | Free text, returned as `description` |
 | `capabilities` | optional | Any JSON value, returned as `capabilities` exactly as written (key order, number literals and all). maestro-d gives it no meaning: each installation defines its own convention, and a test runner matches devices against it |
-| `trafficShaping` | optional | The device's `setTrafficShape` and `resetTrafficShape` calls, both required when the key is there ([the calls](network.md#a-call)) |
+| `trafficShaping` | optional | The device's `setTrafficShape` and `resetTrafficShape` calls, both required when the key is there ([the calls](network.md#a-call)), and optional `needsAddress: true` when the calls shape the phone by the Wi-Fi address Mason's engine reads ([network](network.md#where-the-call-is-made)) |
 
 ### Sharing
 
@@ -120,7 +120,8 @@ on the local config listing. Repairing the file clears that error.
 These are read on every call and every listing, so an edit to them needs
 no restart. Device listings, `GET /v1/devices/{id}`, and the attach, lease,
 boot and create answers carry `description`, `capabilities`, and
-`trafficShaping: true` for a device with both calls; a hub passes them on,
+`trafficShaping: true` for a device with both calls (with `needsAddress`,
+only while it can be shaped now: [network](network.md#where-the-call-is-made)); a hub passes them on,
 unchanged, to every hub in its mesh. A blank description and a `null`
 capabilities are left out. A running emulator takes its description
 and its calls from its serial's entry, and each one the serial's entry

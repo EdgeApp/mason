@@ -111,6 +111,17 @@ type Config struct {
 	// NoConfigAPI, on a hub, mounts no /v1/config/devices routes on any
 	// listener (Mason's engine: masond owns config.json).
 	NoConfigAPI bool
+	// PrepareDevices, on a hub (mason-engine serve), prepares every
+	// physical phone it shares before it may be leased, and reads the
+	// phone's Wi-Fi address (hubd/prepare.go): its listing carries prep
+	// and address, and POST /v1/devices/{id}/prepare runs preparation
+	// again. maestro-d-hub and the plain daemon leave it off.
+	PrepareDevices bool
+	// AddressStale and PrepareRetry, with PrepareDevices, replace how old
+	// an idle phone's address may get before it is read again (30
+	// minutes) and how soon a failed iPhone or a phone without an address
+	// is tried again (5 minutes); zero keeps the default.
+	AddressStale, PrepareRetry time.Duration
 	// WDAFromConfig, when set, answers the WebDriverAgent team and bundle
 	// id the daemon's configuration names (Mason's engine: config.json's
 	// engine.wda); every attach uses them, whatever team the caller sent.

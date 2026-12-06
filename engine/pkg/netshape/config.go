@@ -90,6 +90,11 @@ type Device struct {
 	Capabilities json.RawMessage `json:"-"`
 	Set          *Call           `json:"setTrafficShape,omitempty"`
 	Reset        *Call           `json:"resetTrafficShape,omitempty"`
+	// NeedsAddress is trafficShaping's needsAddress: the calls shape the
+	// phone by the Wi-Fi address Mason's engine reads (masond writes it on
+	// a device shaped through a UDM conditioner), so listings report the
+	// device shapeable only while it has one (daemon.ShapingBlocked).
+	NeedsAddress bool `json:"-"`
 }
 
 // Shapeable reports whether the entry configures both of the device's
@@ -183,14 +188,15 @@ type hubDevice struct {
 	LeaseMax       string          `json:"leaseMax,omitempty"`
 	Capabilities   json.RawMessage `json:"capabilities,omitempty"`
 	TrafficShaping *struct {
-		Set   *Call `json:"setTrafficShape"`
-		Reset *Call `json:"resetTrafficShape"`
+		Set          *Call `json:"setTrafficShape"`
+		Reset        *Call `json:"resetTrafficShape"`
+		NeedsAddress bool  `json:"needsAddress,omitempty"`
 	} `json:"trafficShaping,omitempty"`
 }
 
 // ParseConfig decodes and validates a config.json: {"hubDevices": [{"id",
 // "name", "description", "capabilities", "leaseMax", "trafficShaping":
-// {"setTrafficShape", "resetTrafficShape"}}]}. Each id must be given once;
+// {"setTrafficShape", "resetTrafficShape", "needsAddress"}}]}. Each id must be given once;
 // name, description, capabilities (any JSON value, a null one as if
 // absent), leaseMax (a duration of at least a minute) and trafficShaping
 // are optional, and trafficShaping needs both calls. The optional ai,
@@ -251,7 +257,7 @@ func ParseConfig(data []byte) (*Config, error) {
 			d.Capabilities = c
 		}
 		if t := e.TrafficShaping; t != nil {
-			d.Set, d.Reset = t.Set, t.Reset
+			d.Set, d.Reset, d.NeedsAddress = t.Set, t.Reset, t.NeedsAddress
 			if err := validateCalls(d); err != nil {
 				return nil, &ConfigError{Device: id, Err: fmt.Errorf("trafficShaping: %w", err)}
 			}

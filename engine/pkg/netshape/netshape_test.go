@@ -859,3 +859,22 @@ func TestParseConfig_CapabilitiesKeptAsWritten(t *testing.T) {
 		t.Fatal("malformed capabilities parsed")
 	}
 }
+
+// trafficShaping's needsAddress marks calls that shape a phone by its
+// Wi-Fi address; it is false when absent, and is no call of its own.
+func TestParseConfig_NeedsAddress(t *testing.T) {
+	calls := `"setTrafficShape":{"method":"POST","url":"https://s.example/"},"resetTrafficShape":{"method":"DELETE","url":"https://s.example/"}`
+	cfg, err := ParseConfig([]byte(`{"hubDevices":[{"id":"relay","trafficShaping":{` + calls + `,"needsAddress":true}},{"id":"own","trafficShaping":{` + calls + `}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := cfg.Lookup("relay"); !d.NeedsAddress || !d.Shapeable() {
+		t.Errorf("relay = %+v", d)
+	}
+	if d, _ := cfg.Lookup("own"); d.NeedsAddress || !d.Shapeable() {
+		t.Errorf("own = %+v", d)
+	}
+	if _, err := ParseConfig([]byte(`{"hubDevices":[{"id":"d","trafficShaping":{"needsAddress":true}}]}`)); err == nil || !strings.Contains(err.Error(), "has neither setTrafficShape nor resetTrafficShape") {
+		t.Errorf("needsAddress alone: %v", err)
+	}
+}

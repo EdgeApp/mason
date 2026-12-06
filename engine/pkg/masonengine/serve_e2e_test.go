@@ -421,6 +421,50 @@ func (e *serveE2E) configuredSharing() {
 	if code := s.waitExit(t, 15*time.Second); code != 0 {
 		t.Fatalf("SIGTERM: exit %d", code)
 	}
+	e.mockPrepProps()
+}
+
+// mockPrepProps runs the built engine with MAESTRO_D_MOCK_DEVICE_PROPS
+// giving mock-2 an address and a failed preparation: the listing carries
+// both, a lease on it is refused as on a failed phone, and the mocks are
+// never prepared (mock-1 lists neither field; prepare is 400).
+func (e *serveE2E) mockPrepProps() {
+	t := e.t
+	t.Helper()
+	env := e.env
+	e.env = append(append([]string(nil), env...), `MAESTRO_D_MOCK_DEVICE_PROPS={"mock-2":{"address":"10.10.5.10",`+
+		`"prep":{"state":"failed","step":"webdriveragent","reason":"developer profile not trusted"}}}`)
+	defer func() { e.env = env }()
+	if err := os.WriteFile(filepath.Join(e.home(), "config.json"), []byte(`{"hubDevices": [{"id": "mock-1"}, {"id": "mock-2"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := e.start()
+	_, body := e.call(e.adminSocket(), "GET", "/v1/devices", "", nil)
+	devs := map[string]map[string]any{}
+	for _, d := range body["devices"].([]any) {
+		m := d.(map[string]any)
+		devs[m["id"].(string)] = m
+	}
+	one, two := devs["mock-1@scratch"], devs["mock-2@scratch"]
+	if one == nil || one["prep"] != nil || one["address"] != nil {
+		t.Fatalf("mock-1: %v", one)
+	}
+	addr, _ := two["address"].(map[string]any)
+	prep, _ := two["prep"].(map[string]any)
+	if addr["ipv4"] != "10.10.5.10" || addr["source"] != "mock" || prep["state"] != "failed" || two["available"] == true {
+		t.Fatalf("mock-2: %v", two)
+	}
+	if code, body := e.call(e.adminSocket(), "POST", "/v1/leases", "", map[string]any{"device": "mock-2"}); code != 409 ||
+		!strings.Contains(fmt.Sprint(body), "device mock-2 is not ready: developer profile not trusted") {
+		t.Fatalf("lease the failed mock: %d %v", code, body)
+	}
+	if code, body := e.call(e.adminSocket(), "POST", "/v1/devices/mock-1/prepare", "", nil); code != 400 {
+		t.Fatalf("prepare a mock: %d %v", code, body)
+	}
+	_ = s.cmd.Process.Signal(syscall.SIGTERM)
+	if code := s.waitExit(t, 15*time.Second); code != 0 {
+		t.Fatalf("SIGTERM: exit %d", code)
+	}
 }
 
 // principals checks the built engine's front socket with signed callers:

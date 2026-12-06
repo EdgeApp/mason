@@ -643,6 +643,12 @@ func (d *Driver) GetPlatformInfo() *core.PlatformInfo {
 	return d.info
 }
 
+// WDAStatus returns WebDriverAgent's GET /status answer (maestro-d: the
+// hub's maintenance session reads the phone's Wi-Fi address from it).
+func (d *Driver) WDAStatus() (map[string]any, error) {
+	return d.client.Status()
+}
+
 // findElement finds an element using a selector with polling.
 func (d *Driver) findElement(sel flow.Selector, optional bool, stepTimeoutMs int) (*core.ElementInfo, error) {
 	// Warn about unsupported selector fields (once per field)

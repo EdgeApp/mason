@@ -149,6 +149,20 @@ Remote callers never see the config.
 for a device whose host has both calls configured; a hub's merged listing
 carries each hub's own answer.
 
+On Mason's engine each shared physical phone's listing also carries its
+own Wi-Fi `address` (`ipv4`, and on Android `mac`), read over its debug
+connection when the phone is prepared and again while nobody drives it
+([Device preparation](hub.md#device-preparation-masons-engine)). Mason's
+UDM conditioner shapes a phone by that address; a phone without one is
+leasable but cannot be shaped that way. Calls whose `trafficShaping` entry
+has `"needsAddress": true` shape by that address, so for such a device
+`trafficShaping` means it can be shaped now: `true` only while the phone
+has an `address` and is neither `preparing` nor `failed`. Otherwise it is
+left out and `trafficShapingReason` says why (`preparing (address)`, `not
+ready: <reason>`, `no Wi-Fi IPv4 address; join the test network`), and
+`setTrafficShape` would be refused. Calls without it stay `trafficShaping:
+true` whatever the phone's state.
+
 ## Cleanup at session end
 
 A shaper has no expiry, so maestro-d undoes what a session set. When the

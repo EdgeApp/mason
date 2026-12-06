@@ -71,7 +71,18 @@ func (s *Server) leaseCloud(r *http.Request, sel daemon.LeaseSelector, cloud *cl
 		delete(s.leases.booting, allocation.ID)
 		s.leases.mu.Unlock()
 	}()
-	d, ok := s.Registry().Lookup(allocation.ID)
+	// The grant counts as a request on the device: its idle clock stays
+	// stopped until the lease exists, then starts. Otherwise a short idle
+	// release could take the device while the grant waits for leaseMu.
+	done, ce := s.CloudBusy(allocation.ID)
+	if ce != nil {
+		allocation.Release(false)
+		return nil, ce
+	}
+	defer done()
+	// Its record, not a listing: a cloud device is never among the live
+	// devices, and a listing would scan adb and simctl first.
+	d, ok := s.Registry().Record(allocation.ID)
 	if !ok {
 		allocation.Release(false)
 		return nil, daemon.Errorf(daemon.CodeDeviceError, "cloud device %s vanished before its lease was granted", allocation.ID)

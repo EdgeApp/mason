@@ -6210,3 +6210,22 @@ func TestActiveAppIDHonoursItsContext(t *testing.T) {
 		t.Errorf("the request outlived its context: %v", elapsed)
 	}
 }
+
+// TestWDAStatus returns /status as WebDriverAgent answers it.
+func TestWDAStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/status" {
+			http.NotFound(w, r)
+			return
+		}
+		jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"ios": map[string]interface{}{"ip": "10.10.6.20"}}})
+	}))
+	defer server.Close()
+	st, err := createTestDriver(server).WDAStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip := st["value"].(map[string]interface{})["ios"].(map[string]interface{})["ip"]; ip != "10.10.6.20" {
+		t.Fatalf("status %v", st)
+	}
+}

@@ -138,6 +138,107 @@ name, version and listener, and for each peer its address, link state
 how many devices it shares, and the cloud providers each hub launches
 devices on (`cloud`).
 
+### Device preparation (Mason's engine)
+
+Mason's engine (`mason-engine serve`) prepares every physical phone it
+shares before anyone can lease it, and reads the phone's Wi-Fi address,
+which Mason's traffic shaping uses. A USB or network iPhone and an adb
+Android phone that `config.json` lists are prepared; a phone plugged in but
+not shared is never touched. Simulators, emulators, cloud devices, Apple
+TVs, the computer device and mock devices are never prepared.
+`maestro-d-hub` prepares nothing: its listings and leases are as before.
+
+A phone is prepared when it appears (first connection, reconnection, hub
+start) or becomes shared:
+
+1. iOS: a maintenance session, the attach a lease's session uses (it
+   installs the node's WebDriverAgent when absent, launches it and waits
+   for `GET /status`, with no screen capture), owned by the hub and signed
+   with the team `config.json`'s `engine.wda` names. A WebDriverAgent that
+   does not answer makes the iPhone `failed`; the reason is the error's one
+   useful line (xcodebuild's `error:` line, at most 200 characters), and
+   the whole error goes to the engine's log. Without `engine.wda` (the
+   master has no Apple team for test devices) the step is skipped: the
+   iPhone is `ready` with no address and the reason `Choose an Apple team
+   in Settings → Apple to read this iPhone's address`, and leases as
+   before, the caller's `--team-id` signing at attach.
+2. The address: on iOS, `ios.ip` from that `/status`, before the session
+   ends; on Android, one `adb shell` (5 s at most) reading `wlan0`'s first
+   global IPv4 address and the MAC it uses (from sysfs, or `cmd wifi
+   status` where the shell may not read sysfs). A phone whose address cannot be
+   read (Wi-Fi off, an adb error, no `ios.ip`) is still `ready`, without an
+   address and with the reason.
+
+Each listing entry of a prepared phone carries `prep` and `address`:
+
+```json
+"prep": {"state": "ready", "reason": "no Wi-Fi IPv4 address; join the test network", "retryAt": "2026-12-06T10:05:00Z"},
+"address": {"ipv4": "10.10.5.23", "mac": "02:00:00:aa:bb:cc", "source": "adb", "readAt": "2026-12-06T10:00:00Z"}
+```
+
+| `prep.state` | Leasable | |
+| --- | --- | --- |
+| `preparing` | No: 409 `device <id> is preparing (<step>)` | `step` is `webdriveragent` or `address` |
+| `failed` | No: 409 `device <id> is not ready: <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done |
+| `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
+
+A phone whose shaping calls need its address (`needsAddress`, a UDM
+conditioner's) lists `trafficShaping` only while it is `ready` with an
+address; otherwise `trafficShapingReason` gives the state or the reason
+([network](network.md#where-the-call-is-made)).
+
+A selector lease passes over a phone that is not `ready`. A reservation
+whose start comes while its phone is `preparing` waits for it, up to 2
+minutes, then ends unstarted; one whose phone is `failed` ends at once.
+
+**Re-reads and probe holds.** Every 60 s the hub reads the address again of
+each idle `ready` phone whose address is 30 minutes old, or that has none
+and whose retry time has come. The read runs under a probe hold: the phone
+is unavailable, and a lease request that arrives meanwhile waits for the
+read (75 s at most; a hold still on then, such as a read still queued
+behind another phone's preparation, is refused 409 "try again") and is then
+granted, or refused if the read found WebDriverAgent broken. A read gets 60 s
+from when it starts, one phone per platform at a time; one that does not
+finish in it counts as finding no address, so a slow session never fails a
+working iPhone. A read that finds no address clears the old one, which
+could name another device by now. A phone with a lease, an attach, an
+owner or a step in flight is never read. When a released or expired lease
+ends on a phone whose address is due, the teardown takes the hold and reads
+it after the detach, so the phone is read before anyone can lease it
+again; the release's answer does not wait. Every other end (hub stop,
+failed attach, device stopped, deleted or removed) leaves the read to the
+idle ticker, and a hub stop cancels a read in flight.
+
+**Across a restart.** Each phone's last preparation result (state,
+reason, and the address with its MAC and read time) is written after every
+preparation or read to `prepared.json`, beside the hub's `leases.json`. A
+phone whose lease the hub restores at start (after a graceful stop or a
+crash) is in use as it appears, so nothing reads it; it keeps the address
+`prepared.json` holds for it, with its read time, so traffic shaping goes
+on working in the restored lease and its end reads the address again when
+it is due. A phone with no saved address is `ready` with none, read once it
+is idle.
+
+`MASON_ENGINE_ADDRESS_STALE_SEC` and `MASON_ENGINE_PREPARE_RETRY_SEC`
+(whole seconds, at least 30) shorten the 30 minutes and the 5 minutes for
+tests; masond passes them to its engine. They are unset in production.
+
+**Preparing again.** `POST /v1/devices/{id}/prepare` runs preparation again
+at once for an idle phone in any state, and answers the device. A phone
+with a lease, attach, owner or preparation in flight is 409 `device <id>
+is in use`; a device the hub does not prepare is 400 `device <id> is not
+prepared`. On the admin socket it needs nothing more; on the front socket
+the caller's principal needs `testDevices.manage` (403 otherwise). Like
+every `{id}` route, `<id>@<node>` goes to the device's node. A hub that
+prepares nothing (`maestro-d-hub`) answers the route 404 `no route for
+POST …`. masond calls it for each shared iPhone that is `failed` or has no
+address once a WebDriverAgent build for its node is done.
+
+**Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
+`address` (listed with `source` `mock`) and a fixed `prep`
+(`{"state": "failed", "step": "webdriveragent", "reason": "…"}`), which the
+lease gate applies as to a phone. A mock is never prepared or read.
+
 ## Discovery and membership
 
 - **mDNS once, at launch.** The hub advertises `_maestro-d._tcp` (TXT: name,

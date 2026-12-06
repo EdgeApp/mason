@@ -393,6 +393,42 @@ func TestMockDeviceMetadata(t *testing.T) {
 	}
 }
 
+// A mock's Address and Prep props reach a hub that prepares devices through
+// Deps.MockProps; a device that is not a listed mock has none.
+func TestMockDeviceAddressAndPrepProps(t *testing.T) {
+	t.Setenv(envMockDevices, "mock-1,mock-2")
+	t.Setenv("MAESTRO_D_MOCK_DEVICE_PROPS", `{"mock-1":{"platform":"android","address":"10.10.5.10",`+
+		`"prep":{"state":"failed","step":"webdriveragent","reason":"developer profile not trusted"}}}`)
+	if daemonDeps().MockProps == nil {
+		t.Fatal("no MockProps dep")
+	}
+	p, ok := daemonMockProps("mock-1")
+	if !ok || p.Address != "10.10.5.10" || p.Prep == nil || p.Prep.State != "failed" || p.Prep.Step != "webdriveragent" ||
+		p.Prep.Reason != "developer profile not trusted" {
+		t.Fatalf("mock-1: %+v %t", p, ok)
+	}
+	if p, ok := daemonMockProps("mock-2"); !ok || p.Address != "" || p.Prep != nil {
+		t.Fatalf("mock-2: %+v %t", p, ok)
+	}
+	if _, ok := daemonMockProps("R5CT"); ok {
+		t.Fatal("a phone is not a mock")
+	}
+	if d := mockDevices()[0]; d.Platform != "android" || d.Prep != nil || d.Address != nil {
+		t.Fatalf("the listing itself carries no hub fields: %+v", d)
+	}
+}
+
+// An attach starts screen capture; the hub's maintenance session, which
+// only reads WebDriverAgent's /status, does not.
+func TestAttachScreenCaptureExceptMaintenance(t *testing.T) {
+	if rc := attachToRunConfig("UDID-1", daemon.AttachConfig{Platform: "ios"}); !rc.ScreenCapture {
+		t.Fatal("an attach without screen capture")
+	}
+	if rc := attachToRunConfig("UDID-1", daemon.AttachConfig{Platform: "ios", Maintenance: true}); rc.ScreenCapture {
+		t.Fatal("a maintenance session with screen capture")
+	}
+}
+
 // device stop --orphans sweeps a crashed hub's registry. A device the hub's
 // lease journal still covers stays booted, on record for its next start.
 func TestE2E_StopOrphansAfterHubCrash(t *testing.T) {

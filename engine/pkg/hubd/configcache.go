@@ -206,6 +206,10 @@ func (s *Server) publishConfigTransition(d daemon.DeviceInfo, old, current *nets
 	default:
 		return
 	}
+	if s.prep != nil && ev.Type != "device.updated" {
+		// Not here: a config change can be seen with leaseMu held.
+		go s.prep.shareChanged(d, now)
+	}
 	s.Events().Publish(ev)
 }
 
