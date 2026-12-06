@@ -1,8 +1,9 @@
 // A node's device configuration, edited on the master: the devices its
 // engine found beside the ones it shares. Share adds a found device under
 // its discovered name; each shared device takes a name, a description, its
-// capabilities and traffic shaping as JSON (the shaping secrets' names
-// listed), and a lease maximum; Unshare drops it (a leased one waits for
+// capabilities as JSON, its traffic shaping (none, a paired UDM conditioner,
+// or custom calls as JSON, the shaping secrets' names listed), and a lease
+// maximum; Unshare drops it (a leased one waits for
 // its lease, shown with no controls and kept out of later saves), and
 // "Unshare and end lease" ends the lease first. The node's
 // own screen (`mac`) and the adb path are here too. Save is one PUT of the
@@ -12,9 +13,15 @@
 import { useState, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import {
+  asConditionerViews,
+  CONDITIONERS_PATH,
+  type ConditionerView,
+} from '../../../shared/api/conditioners.js'
+import {
   asNodeDevicesView,
   asTestSecretsSetting,
   COMPUTER_DEVICE,
+  isConditionerShaping,
   nodeDevicePath,
   nodeDevicesPath,
   TEST_SECRETS_SETTINGS_PATH,
@@ -27,7 +34,12 @@ import { useApi } from '../../api/context.js'
 import { useResource } from '../../hooks/useResource.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
-import { CheckboxInput, TextAreaInput, TextInput } from '../../ui/Field.js'
+import {
+  CheckboxInput,
+  SelectInput,
+  TextAreaInput,
+  TextInput,
+} from '../../ui/Field.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
@@ -38,12 +50,20 @@ import {
   wdaState,
 } from './NodesTab.js'
 
+/** A shared device's traffic shaping, as the form's choice names it. */
+export type ShapingKind = 'none' | 'conditioner' | 'custom'
+
 /** One shared device as the form holds it: text fields as typed. */
 export interface DraftDevice {
   id: string
   name: string
   description: string
   capabilities: string
+  /** None, a paired UDM conditioner, or custom calls (`shaping`). */
+  shapingKind: ShapingKind
+  /** The conditioner's id, when `shapingKind` is `conditioner`. */
+  conditioner: string
+  /** The custom calls' JSON, when `shapingKind` is `custom`. */
   shaping: string
   leaseMaxMinutes: string
   /** The seconds the row holds, sent back while the minutes shown for them are unchanged. */
@@ -62,8 +82,19 @@ export function draftOf(view: NodeDevicesView): DraftDevice[] {
         device.capabilities == null
           ? ''
           : JSON.stringify(device.capabilities, null, 2),
+      shapingKind:
+        device.shaping == null
+          ? 'none'
+          : isConditionerShaping(device.shaping)
+            ? 'conditioner'
+            : 'custom',
+      conditioner: isConditionerShaping(device.shaping)
+        ? String(device.shaping.conditioner)
+        : '',
       shaping:
-        device.shaping == null ? '' : JSON.stringify(device.shaping, null, 2),
+        device.shaping == null || isConditionerShaping(device.shaping)
+          ? ''
+          : JSON.stringify(device.shaping, null, 2),
       leaseMaxMinutes: minutesOf(device.leaseMaxSeconds),
       ...(device.leaseMaxSeconds == null
         ? {}
@@ -95,8 +126,31 @@ export function jsonObject(text: string): {
   }
 }
 
-/** The form's errors by `<id>.<field>`, and the configuration to send when there are none. */
-export function inputOf(devices: readonly DraftDevice[]): {
+/** A new shared device's fields: nothing set. */
+export const blankDevice = (id: string, name = ''): DraftDevice => ({
+  id,
+  name,
+  description: '',
+  capabilities: '',
+  shapingKind: 'none',
+  conditioner: '',
+  shaping: '',
+  leaseMaxMinutes: '',
+})
+
+/** What a conditioner choice says for an id no paired conditioner has. */
+export const notPaired = (id: string): string =>
+  `Conditioner ${id} is not paired`
+
+/**
+ * The form's errors by `<id>.<field>`, and the configuration to send when
+ * there are none. `paired`, once the conditioners are read, refuses a
+ * conditioner id none of them has.
+ */
+export function inputOf(
+  devices: readonly DraftDevice[],
+  paired?: ReadonlySet<number>,
+): {
   devices: NodeDeviceInput[]
   errors: Record<string, string>
 } {
@@ -113,10 +167,21 @@ export function inputOf(devices: readonly DraftDevice[]): {
         errors[`${device.id}.capabilities`] = capabilities.error
       else if (capabilities.value != null)
         entry.capabilities = capabilities.value
-      const shaping = jsonObject(device.shaping)
-      if (shaping.error != null) errors[`${device.id}.shaping`] = shaping.error
-      else if (shaping.value != null)
-        entry.shaping = shaping.value as unknown as NodeDeviceInput['shaping']
+      if (device.shapingKind === 'conditioner') {
+        const id = Number(device.conditioner)
+        if (device.conditioner === '' || !Number.isSafeInteger(id))
+          errors[`${device.id}.conditioner`] = 'Pick a paired conditioner.'
+        else if (paired != null && !paired.has(id))
+          errors[`${device.id}.conditioner`] =
+            `${notPaired(device.conditioner)}; pick another, or another kind of shaping.`
+        else entry.shaping = { conditioner: id }
+      } else if (device.shapingKind === 'custom') {
+        const shaping = jsonObject(device.shaping)
+        if (shaping.error != null)
+          errors[`${device.id}.shaping`] = shaping.error
+        else if (shaping.value != null)
+          entry.shaping = shaping.value as unknown as NodeDeviceInput['shaping']
+      }
       const minutes = device.leaseMaxMinutes.trim()
       if (minutes !== '') {
         if (!/^[0-9]+$/.test(minutes) || Number(minutes) < 1)
@@ -182,6 +247,8 @@ function SharedFields({
   found,
   errors,
   secrets,
+  conditioners,
+  notice,
   onChange,
   onUnshare,
   onEndAndUnshare,
@@ -190,6 +257,10 @@ function SharedFields({
   found: DiscoveredDeviceView | undefined
   errors: Record<string, string>
   secrets: string[]
+  /** The paired conditioners, once read. */
+  conditioners: ConditionerView[] | undefined
+  /** Why the device is pushed without its shaping, if it is. */
+  notice: string | undefined
   onChange: (device: DraftDevice) => void
   onUnshare: () => void
   onEndAndUnshare: () => void
@@ -234,22 +305,44 @@ function SharedFields({
             onChange={set('capabilities')}
             error={errors[`${device.id}.capabilities`]}
           />
-          <TextAreaInput
-            label="Traffic shaping (JSON)"
-            optional
-            mono
-            rows={4}
-            value={device.shaping}
-            onChange={set('shaping')}
-            error={errors[`${device.id}.shaping`]}
-            help={
-              secrets.length === 0
-                ? '{"setTrafficShape": {…}, "resetTrafficShape": {…}}. No shaping secrets yet: add them in Settings → Test secrets.'
-                : `{"setTrafficShape": {…}, "resetTrafficShape": {…}}. Secrets: ${secrets
-                    .map((name) => `{{secret:${name}}}`)
-                    .join(', ')}`
+          <SelectInput
+            label="Traffic shaping"
+            value={device.shapingKind}
+            onChange={(value) =>
+              onChange({ ...device, shapingKind: value as ShapingKind })
             }
+            options={[
+              { value: 'none', label: 'None' },
+              { value: 'conditioner', label: 'UDM conditioner' },
+              { value: 'custom', label: 'Custom calls (JSON)' },
+            ]}
           />
+          {device.shapingKind === 'conditioner' && (
+            <ConditionerChoice
+              device={device}
+              conditioners={conditioners}
+              error={errors[`${device.id}.conditioner`]}
+              notice={notice}
+              onChange={set('conditioner')}
+            />
+          )}
+          {device.shapingKind === 'custom' && (
+            <TextAreaInput
+              label="Custom calls (JSON)"
+              mono
+              rows={4}
+              value={device.shaping}
+              onChange={set('shaping')}
+              error={errors[`${device.id}.shaping`]}
+              help={
+                secrets.length === 0
+                  ? '{"setTrafficShape": {…}, "resetTrafficShape": {…}}. No shaping secrets yet: add them in Settings → Test secrets.'
+                  : `{"setTrafficShape": {…}, "resetTrafficShape": {…}}. Secrets: ${secrets
+                      .map((name) => `{{secret:${name}}}`)
+                      .join(', ')}`
+              }
+            />
+          )}
           <TextInput
             label="Lease maximum (minutes)"
             optional
@@ -287,6 +380,62 @@ function SharedFields({
   )
 }
 
+/**
+ * The conditioner a device shapes through: the paired ones by name and
+ * address, and a saved id none of them has, which must be changed.
+ */
+function ConditionerChoice({
+  device,
+  conditioners,
+  error,
+  notice,
+  onChange,
+}: {
+  device: DraftDevice
+  conditioners: ConditionerView[] | undefined
+  error: string | undefined
+  notice: string | undefined
+  onChange: (value: string) => void
+}): JSX.Element {
+  const listed = conditioners ?? []
+  const unknown =
+    device.conditioner !== '' &&
+    conditioners != null &&
+    !listed.some((entry) => String(entry.id) === device.conditioner)
+  const options = [
+    ...(device.conditioner === ''
+      ? [{ value: '', label: 'Pick a conditioner' }]
+      : []),
+    ...(unknown
+      ? [{ value: device.conditioner, label: notPaired(device.conditioner) }]
+      : []),
+    ...listed.map((entry) => ({
+      value: String(entry.id),
+      label: `${entry.name} (${entry.host})`,
+    })),
+  ]
+  return (
+    <SelectInput
+      label="Conditioner"
+      value={device.conditioner}
+      onChange={onChange}
+      options={options}
+      error={
+        error ??
+        (unknown
+          ? `${notPaired(device.conditioner)}; pick another before saving.`
+          : undefined)
+      }
+      help={
+        notice ??
+        (conditioners != null && listed.length === 0
+          ? 'No conditioner is paired: pair one under Admin → Nodes → Pair a node.'
+          : 'Shapes this device’s Wi-Fi address on the gateway.')
+      }
+    />
+  )
+}
+
 export function NodeEditor({
   fingerprint,
   onClose,
@@ -298,6 +447,7 @@ export function NodeEditor({
   const toast = useToast()
   const read = useNodeView(fingerprint)
   const secrets = useResource(TEST_SECRETS_SETTINGS_PATH, asTestSecretsSetting)
+  const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)
   const view = read.data
   // The form's edits; until the first (and again after a save) it shows the
   // node's configuration as read.
@@ -322,22 +472,17 @@ export function NodeEditor({
   const found = (id: string): DiscoveredDeviceView | undefined =>
     view?.discovered.find((device) => device.id === id)
   const share = (device: DiscoveredDeviceView): void =>
-    change([
-      ...draft,
-      {
-        id: device.id,
-        name: device.name ?? '',
-        description: '',
-        capabilities: '',
-        shaping: '',
-        leaseMaxMinutes: '',
-      },
-    ])
+    change([...draft, blankDevice(device.id, device.name ?? '')])
   const screenShared = sharedIds.has(COMPUTER_DEVICE)
   const screenSecrets =
     view == null ? undefined : secrets.data?.screens[view.node.fingerprint]
   const save = async (): Promise<void> => {
-    const input = inputOf(draft)
+    const input = inputOf(
+      draft,
+      conditioners.data == null
+        ? undefined
+        : new Set(conditioners.data.map((entry) => entry.id)),
+    )
     setErrors(input.errors)
     if (Object.keys(input.errors).length > 0) return
     setBusy(true)
@@ -535,6 +680,8 @@ export function NodeEditor({
                       found={found(device.id)}
                       errors={errors}
                       secrets={shapingNames}
+                      conditioners={conditioners.data}
+                      notice={view.deviceNotices?.[device.id] ?? view.notice}
                       onChange={(next) =>
                         change(
                           draft.map((entry) =>
@@ -559,17 +706,7 @@ export function NodeEditor({
                 onChange={(checked) =>
                   change(
                     checked
-                      ? [
-                          ...draft,
-                          {
-                            id: COMPUTER_DEVICE,
-                            name: '',
-                            description: '',
-                            capabilities: '',
-                            shaping: '',
-                            leaseMaxMinutes: '',
-                          },
-                        ]
+                      ? [...draft, blankDevice(COMPUTER_DEVICE)]
                       : draft.filter((device) => device.id !== COMPUTER_DEVICE),
                   )
                 }

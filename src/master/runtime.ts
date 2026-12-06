@@ -8,6 +8,7 @@ import type { Link, MethodTable, Stream } from '../link/link.js'
 import { parseAddress } from '../link/network.js'
 import type {
   DiscoveredDevice,
+  PushedConditioner,
   WdaBuildRequest,
   WdaStatus,
 } from '../shared/api/testDevices.js'
@@ -1005,6 +1006,15 @@ export class Master {
       // "Open node" on the Test devices page: a worker's reported address.
       workerWeb: (fingerprint): { url: string } | undefined =>
         this.workerAuth.web(fingerprint),
+      // A device shaped through a conditioner: the node gets its own key.
+      conditioners: {
+        paired: (id): boolean => this.conditioners.get(id) != null,
+        credentials: (id, fingerprint): PushedConditioner | undefined =>
+          this.conditioners.credentials(id, fingerprint),
+      },
+      shapedOnChanged: (): void => {
+        this.conditioners.syncChanged()
+      },
       log: (line): void => (options.log ?? console.log)(line),
     })
     this.conditioners = new ConditionerRegistry({
@@ -1019,6 +1029,7 @@ export class Master {
           ),
         )
       },
+      shapedOn: (id): string[] => this.nodeDevices.nodesShapedOn(id),
       log: (line): void => (options.log ?? console.log)(line),
     })
     // A node added or removed, or a device's shaping saved, may change a

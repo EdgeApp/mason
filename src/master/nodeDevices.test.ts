@@ -29,6 +29,7 @@ import { MasterDatabase } from './database.js'
 import {
   deviceShaping,
   literalCredential,
+  nodeShaping,
   NodeDevices,
   NodeDevicesRefusal,
   PUSH_DEBOUNCE_MS,
@@ -44,6 +45,18 @@ const sleep = async (ms: number): Promise<void> =>
   await new Promise((resolve) => setTimeout(resolve, ms))
 
 const manager: Actor = { role: 'manager', label: 'key:nd-manager' }
+
+/** Custom calls that name no secret. */
+const SHAPING_NO_SECRET = {
+  setTrafficShape: {
+    method: 'POST',
+    url: 'https://shaper.example.test/set?mbit=${mbit}',
+  },
+  resetTrafficShape: {
+    method: 'DELETE',
+    url: 'https://shaper.example.test/reset',
+  },
+}
 
 const SHAPING = {
   setTrafficShape: {
@@ -109,11 +122,31 @@ interface Unit {
   settings: Settings
   edits: { count: number }
   logs: string[]
+  /** How many reports changed the conditioners a relay has addresses shaped on. */
+  shapedOnChanges: { count: number }
   connect(
     fingerprint: string,
     answer?: (method: string, params: unknown) => unknown,
   ): Promise<FakeLink>
   pushes(link: FakeLink): TestDevicesConfig[]
+}
+
+/** The paired conditioners a unit's master has: their ids, and the credentials a push carries. */
+const paired = new Set<number>([7])
+const conditionerOption: ConstructorParameters<
+  typeof NodeDevices
+>[0]['conditioners'] = {
+  paired: (id) => paired.has(id),
+  credentials: (id, fingerprint) =>
+    paired.has(id)
+      ? {
+          host: '10.10.7.1',
+          port: 10443,
+          certHash: 'cert-hash',
+          keyId: fingerprint,
+          key: `node-key-${id}-${fingerprint}`,
+        }
+      : undefined,
 }
 
 function unit(
@@ -126,6 +159,7 @@ function unit(
   const registry = new FakeRegistry()
   const logs: string[] = []
   const edits = { count: 0 }
+  const shapedOnChanges = { count: 0 }
   database.edits.add(() => edits.count++)
   const holder: { devices?: NodeDevices } = {}
   settings.register(
@@ -154,6 +188,10 @@ function unit(
     log: (line): void => {
       logs.push(line)
     },
+    conditioners: conditionerOption,
+    shapedOnChanged: (): void => {
+      shapedOnChanges.count++
+    },
     ...(options.wda == null ? {} : { wda: options.wda }),
   })
   holder.devices = devices
@@ -165,6 +203,7 @@ function unit(
     settings,
     edits,
     logs,
+    shapedOnChanges,
     async connect(fingerprint, answer) {
       if (!registry.nodes.has(fingerprint)) registry.add(fingerprint)
       const link = new FakeLink(
@@ -1252,6 +1291,285 @@ describe('Node device configuration on the master', function () {
         /Secret ROUTER_TOKEN is used by mldsa65:w\/w-1/,
       )
       u.devices.stop()
+    })
+
+    it('accepts {conditioner} shaping for a paired id only, and still every custom-call form', function () {
+      const known = (): boolean => true
+      const isPaired = (id: number): boolean => id === 7
+      assert.deepEqual(nodeShaping({ conditioner: 7 }, known, isPaired), {
+        conditioner: 7,
+      })
+      assert.deepEqual(nodeShaping(SHAPING, known, isPaired), SHAPING)
+      for (const [raw, message] of [
+        [{ conditioner: 9 }, /Conditioner 9 is not paired/],
+        [{ conditioner: '7' }, /a whole number/],
+        [{ conditioner: 0 }, /a whole number/],
+        [{ conditioner: 1.5 }, /a whole number/],
+        [
+          { conditioner: 7, setTrafficShape: {} },
+          /has no field setTrafficShape/,
+        ],
+      ] as const)
+        assert.throws(() => nodeShaping(raw, known, isPaired), message)
+      assert.throws(
+        () =>
+          nodeShaping(
+            { setTrafficShape: SHAPING.setTrafficShape },
+            known,
+            isPaired,
+          ),
+        /no resetTrafficShape/,
+      )
+      assert.equal(literalCredential({ conditioner: 7 }), false)
+    })
+
+    it('saves {conditioner} on a device through the API rules, and refuses an id no paired conditioner has', function () {
+      const u = unit()
+      u.registry.add('mldsa65:w')
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {
+        shaping: { conditioner: 7 },
+      })
+      assert.deepEqual(u.devices.view('mldsa65:w').shared[0]!.shaping, {
+        conditioner: 7,
+      })
+      assert.throws(
+        () =>
+          u.devices.put(manager, 'mldsa65:w', 'w-2', {
+            shaping: { conditioner: 8 },
+          }),
+        (error: Error) =>
+          error instanceof NodeDevicesRefusal &&
+          /Conditioner 8 is not paired/.test(error.message),
+      )
+      u.devices.stop()
+    })
+
+    it('pushes a conditioner device with its derived key in secrets.conditioners, only the used ones, never a root key; shaping stays names to strings', function () {
+      const u = unit()
+      u.registry.add('mldsa65:w')
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+      })
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {
+        shaping: { conditioner: 7 },
+      })
+      u.devices.put(manager, 'mldsa65:w', 'w-2', {
+        shaping: { conditioner: 7 },
+      })
+      u.devices.put(manager, 'mldsa65:w', 'w-3', {})
+      const config = u.devices.configFor('mldsa65:w', 1)
+      assert.deepEqual(
+        config.devices.map((device) => device.shaping),
+        [{ conditioner: 7 }, { conditioner: 7 }, undefined],
+      )
+      assert.deepEqual(config.secrets, {
+        conditioners: {
+          '7': {
+            host: '10.10.7.1',
+            port: 10443,
+            certHash: 'cert-hash',
+            keyId: 'mldsa65:w',
+            key: 'node-key-7-mldsa65:w',
+          },
+        },
+      })
+      assert.doesNotMatch(JSON.stringify(config), /root/i)
+      // A node with no conditioner device gets none.
+      u.registry.add('mldsa65:v')
+      assert.equal(u.devices.configFor('mldsa65:v', 1).secrets, undefined)
+      u.devices.stop()
+    })
+
+    it('keeps pushing the credentials of a conditioner the relay reports addresses shaped on after a device’s shaping left it, until it reports them cleared', async () => {
+      const u = unit()
+      const link = await u.connect('mldsa65:w')
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+      })
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {
+        shaping: { conditioner: 7 },
+      })
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+        shapedOn: [7],
+      })
+      assert.equal(u.shapedOnChanges.count, 1)
+      assert.deepEqual(u.devices.nodesShapedOn(7), ['mldsa65:w'])
+      assert.deepEqual(u.devices.nodesShapedOn(8), [])
+      // A manager sets w-1 to None while its lease runs shaped.
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {})
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      const kept = u.pushes(link).at(-1)!
+      assert.equal(kept.devices[0]!.shaping, undefined)
+      assert.equal(kept.secrets?.conditioners?.['7']?.keyId, 'mldsa65:w')
+      // The same report again changes nothing.
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+        shapedOn: [7],
+      })
+      assert.equal(u.shapedOnChanges.count, 1)
+      // The lease ended and the relay cleared it: the next push drops 7.
+      const before = u.pushes(link).length
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+      })
+      assert.equal(u.shapedOnChanges.count, 2)
+      assert.deepEqual(u.devices.nodesShapedOn(7), [])
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      assert.equal(u.pushes(link).length, before + 1)
+      assert.equal(u.pushes(link).at(-1)!.secrets, undefined)
+      // A node without the feature is never pushed credentials for it.
+      u.registry.add('mldsa65:v')
+      u.devices.discovered('mldsa65:v', { devices: [], shapedOn: [7] })
+      assert.equal(u.devices.configFor('mldsa65:v', 1).secrets, undefined)
+      u.devices.stop()
+    })
+
+    it('pushes a device naming a removed conditioner with no shaping and its notice', async () => {
+      const u = unit()
+      u.registry.add('mldsa65:w')
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+      })
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {
+        shaping: { conditioner: 7 },
+      })
+      paired.delete(7)
+      try {
+        const config = u.devices.configFor('mldsa65:w', 1)
+        assert.equal(config.devices[0]!.shaping, undefined)
+        assert.equal(config.secrets, undefined)
+        const view = u.devices.view('mldsa65:w')
+        assert.deepEqual(view.deviceNotices, {
+          'w-1': 'conditioner 7 is not paired',
+        })
+        assert.equal(view.notice, undefined)
+        const link = await u.connect('mldsa65:w')
+        assert.equal(u.pushes(link).at(-1)!.devices[0]!.shaping, undefined)
+        assert(
+          u.logs.some((line) =>
+            line.includes(
+              'mldsa65:w/w-1 is pushed without shaping: conditioner 7 is not paired',
+            ),
+          ),
+          u.logs.join('\n'),
+        )
+      } finally {
+        paired.add(7)
+        u.devices.stop()
+      }
+    })
+
+    describe('conditionerShaping gate', function () {
+      it('a node without conditionerShaping gets its conditioner devices with no shaping and the older-node notice, and the full form once it reports the feature', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w')
+        // An older node's report: no features.
+        u.devices.discovered('mldsa65:w', { devices: [] })
+        u.devices.put(manager, 'mldsa65:w', 'w-1', {
+          shaping: { conditioner: 7 },
+        })
+        u.devices.put(manager, 'mldsa65:w', 'w-2', {
+          shaping: SHAPING_NO_SECRET,
+        })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        const older = u.pushes(link).at(-1)!
+        assert.deepEqual(
+          older.devices.map((device) => [device.id, device.shaping]),
+          [
+            ['w-1', undefined],
+            ['w-2', SHAPING_NO_SECRET],
+          ],
+        )
+        assert.equal(older.secrets?.conditioners, undefined)
+        const view = u.devices.view('mldsa65:w')
+        assert.equal(
+          view.notice,
+          'This node runs Mason 2.0.0; conditioner shaping applies after it is upgraded',
+        )
+        assert.equal(view.deviceNotices, undefined)
+        // Saving the form on such a node is allowed.
+        assert.deepEqual(view.shared[0]!.shaping, { conditioner: 7 })
+        // A report without the feature changes nothing.
+        const before = u.pushes(link).length
+        u.devices.discovered('mldsa65:w', { devices: [] })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, before)
+        // Once it reports the feature, the master pushes the full form.
+        u.devices.discovered('mldsa65:w', {
+          devices: [],
+          features: ['conditionerShaping'],
+        })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        const upgraded = u.pushes(link).at(-1)!
+        assert.equal(u.pushes(link).length, before + 1)
+        assert.deepEqual(upgraded.devices[0]!.shaping, { conditioner: 7 })
+        assert.equal(upgraded.secrets?.conditioners?.['7']?.keyId, 'mldsa65:w')
+        assert.equal(u.devices.view('mldsa65:w').notice, undefined)
+        u.devices.stop()
+      })
+
+      it('after a master restart, a node whose devices name a conditioner is pushed once its first report says it has the feature, never unshaped before', async () => {
+        const u = unit()
+        u.registry.add('mldsa65:w')
+        u.devices.put(manager, 'mldsa65:w', 'w-1', {
+          shaping: { conditioner: 7 },
+        })
+        // Its features are unknown (the master just started): no older-node
+        // notice, and no push at link up.
+        assert.equal(u.devices.view('mldsa65:w').notice, undefined)
+        const link = await u.connect('mldsa65:w')
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, 0)
+        // A change meanwhile is held back too.
+        u.devices.put(manager, 'mldsa65:w', 'w-2', {})
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, 0)
+        u.devices.discovered('mldsa65:w', {
+          devices: [],
+          features: ['conditionerShaping'],
+        })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, 1)
+        const pushed = u.pushes(link).at(-1)!
+        assert.deepEqual(pushed.devices[0]!.shaping, { conditioner: 7 })
+        assert.equal(pushed.secrets?.conditioners?.['7']?.keyId, 'mldsa65:w')
+        u.devices.stop()
+      })
+
+      it("the master's own engine always gets the full form", function () {
+        const u = unit()
+        u.devices.put(manager, 'mldsa65:master', 'm-1', {
+          shaping: { conditioner: 7 },
+        })
+        const config = u.devices.configFor('mldsa65:master', 1)
+        assert.deepEqual(config.devices[0]!.shaping, { conditioner: 7 })
+        assert.equal(
+          config.secrets?.conditioners?.['7']?.keyId,
+          'mldsa65:master',
+        )
+        u.devices.stop()
+      })
+
+      it('a node without conditioner devices is pushed nothing more when it reports the feature', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w')
+        const before = u.pushes(link).length
+        u.devices.discovered('mldsa65:w', {
+          devices: [],
+          features: ['conditionerShaping'],
+        })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, before)
+        assert.equal(u.devices.view('mldsa65:w').notice, undefined)
+        u.devices.stop()
+      })
     })
 
     it('each change writes one audit row in its transaction and marks the database edited once', async () => {

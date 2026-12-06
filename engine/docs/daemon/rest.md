@@ -308,7 +308,9 @@ is `capturing`, `unavailable` or `lost`, `error` the reason; an on-demand
 capture stopping when nobody watches is not published), `daemon.shutdown`,
 and on a hub `lease.scheduled` (a reservation was granted),
 `lease.granted` (a lease was granted, or a reservation started),
-`lease.released` and `lease.expired` (`message` names the holder).
+`lease.released` and `lease.expired` (`message` names the holder;
+`leaseStarted` is `true` when the lease had begun, absent for a reservation
+that never did).
 `lease.expired` is a lease whose window ran out; every other end of a lease
 is `lease.released`: a release, its device stopped or deleted, the attach in
 its `POST /v1/leases` failing, an explicit shutdown with `endLeases=true`, or a reservation cancelled or

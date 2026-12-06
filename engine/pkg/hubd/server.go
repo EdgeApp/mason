@@ -85,8 +85,10 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/leases/{lid}", s.handleReleaseLease)
 	if s.prep != nil {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", s.handlePrepare)
+		mux.HandleFunc("POST /v1/devices/{id}/address", s.handleReadAddress)
 	} else {
 		mux.HandleFunc("POST /v1/devices/{id}/prepare", noPrepareRoute)
+		mux.HandleFunc("POST /v1/devices/{id}/address", noPrepareRoute)
 	}
 }
 

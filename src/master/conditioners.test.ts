@@ -70,7 +70,13 @@ interface Rig {
   repushDone: { promise: Promise<void>; resolve: () => void }
 }
 
-function rig(options: { pollMs?: number; holdRepush?: boolean } = {}): Rig {
+function rig(
+  options: {
+    pollMs?: number
+    holdRepush?: boolean
+    shapedOn?: (id: number) => string[]
+  } = {},
+): Rig {
   const { holdRepush, ...registryOptions } = options
   const database = new MasterDatabase(
     new DatabaseSync(path.join(root('conditioners-'), 'master.sqlite')),
@@ -375,6 +381,38 @@ describe('ConditionerRegistry', function () {
     )
   })
 
+  it('refuses to remove a conditioner a node still has addresses shaped on, naming the node', async () => {
+    const shaped = new Map<number, string[]>()
+    const s = rig({ shapedOn: (id) => shaped.get(id) ?? [] })
+    try {
+      await s.registry.pair(localOperator, fake.address, fake.key)
+      // kefir's pixel was set to None mid-lease; its relay still has it shaped.
+      share(s.database, 'fp-kefir', 'pixel', null)
+      shaped.set(1, ['fp-kefir', MASTER])
+      await assert.rejects(
+        s.registry.remove(localOperator, 1),
+        refused(
+          409,
+          /^conditioner UDM 127\.0\.0\.1 still has phones shaped by 2 nodes: kefir, this master; remove it once their leases end$/,
+        ),
+      )
+      assert.equal(fake.paired, true)
+      shaped.set(1, ['fp-kefir'])
+      await assert.rejects(
+        s.registry.remove(localOperator, 1),
+        refused(409, /shaped by 1 node: kefir;/),
+      )
+      assert.equal(fake.paired, true)
+      // The lease ended and the relay cleared the shape.
+      shaped.clear()
+      await s.registry.remove(localOperator, 1)
+      assert.equal(fake.paired, false)
+    } finally {
+      await s.registry.stop()
+      s.database.db.close()
+    }
+  })
+
   it('marks a conditioner removed even when the gateway is unreachable', async () => {
     await r.registry.pair(localOperator, fake.address, fake.key)
     await fake.stop()
@@ -542,6 +580,36 @@ describe('ConditionerRegistry', function () {
       refused(404, /No conditioner 9/),
     )
   }
+
+  it('keeps a node on a key list while its relay reports addresses shaped there, after no device of it names the conditioner', async () => {
+    const shaped = new Map<number, string[]>()
+    const s = rig({ shapedOn: (id) => shaped.get(id) ?? [] })
+    try {
+      await s.registry.pair(localOperator, fake.address, fake.key)
+      share(s.database, 'fp-a', 'pixel', { conditioner: 1 })
+      assert.deepEqual(s.registry.keyIds(1), ['fp-a'])
+      // fp-a's pixel is set to None mid-lease; its relay still has it shaped.
+      shaped.set(1, ['fp-a'])
+      s.database.db.exec(
+        "UPDATE node_devices SET shaping=NULL WHERE node='fp-a'",
+      )
+      assert.deepEqual(s.registry.keyIds(1), ['fp-a'])
+      // Another node with shapes there joins the list, sorted, once.
+      shaped.set(1, ['fp-z', 'fp-a'])
+      share(s.database, 'fp-b', 'pixel', { conditioner: 1 })
+      assert.deepEqual(s.registry.keyIds(1), ['fp-a', 'fp-b', 'fp-z'])
+      // Its relay cleared them: the key leaves the list.
+      shaped.clear()
+      s.registry.syncChanged()
+      await until(
+        () => JSON.stringify(fake.keyPuts.at(-1)) === '["fp-b"]',
+        'the key list without fp-a',
+      )
+    } finally {
+      await s.registry.stop()
+      s.database.db.close()
+    }
+  })
 
   it('sends the key list again after a failure, on the next change', async () => {
     await r.registry.pair(localOperator, fake.address, fake.key)

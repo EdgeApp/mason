@@ -219,6 +219,16 @@ on working in the restored lease and its end reads the address again when
 it is due. A phone with no saved address is `ready` with none, read once it
 is idle.
 
+**Reading an Android address now.** `POST /v1/devices/{id}/address` reads
+an Android phone's Wi-Fi address and MAC again at once (the same `adb
+shell`, no session), also during a lease, records it as any read does (a
+read that finds none clears the old address) and answers the device.
+masond's conditioner relay calls it at each `setTrafficShape`. Only the
+admin socket may (403 on the front socket); an iPhone is 400 `device <id>'s
+address is read again only on Android; an iPhone's is read while it is
+idle`, since its read needs a WebDriverAgent session; a read already
+running on the phone is 409. A hub that prepares nothing answers 404.
+
 `MASON_ENGINE_ADDRESS_STALE_SEC` and `MASON_ENGINE_PREPARE_RETRY_SEC`
 (whole seconds, at least 30) shorten the 30 minutes and the 5 minutes for
 tests; masond passes them to its engine. They are unset in production.

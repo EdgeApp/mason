@@ -48,6 +48,16 @@ export class FakeConditioner {
   /** What its signed health reports: devices shaped now, and its slots. */
   activeCount: number | undefined = 0
   maxSlots: number | undefined = 64
+  /** What `GET /v1/devices` lists: the gateway's clients. */
+  devices: Array<{ mac: string; ip: string }> = []
+  /** Each `POST /v1/shape` body, parsed. */
+  readonly shapes: unknown[] = []
+  /** The warnings a `POST /v1/shape` answers with. */
+  shapeWarnings: string[] = []
+  /** A status other than 200 that `POST /v1/shape` answers with. */
+  shapeStatus: number | undefined
+  /** The shapes in effect, by IP, as `merge` entries leave them. */
+  readonly active = new Map<string, Record<string, unknown>>()
   badProof: boolean
   private secret = randomNonce(32)
   private root: Buffer | undefined
@@ -237,7 +247,40 @@ export class FakeConditioner {
       this.newKey()
       return this.reply(res, 200, { ok: true, paired: false })
     }
-    if (route === 'GET /v1/shape') return this.reply(res, 200, { shapes: [] })
+    if (route === 'GET /v1/shape')
+      return this.reply(res, 200, { shapes: [...this.active.values()] })
+    if (route === 'GET /v1/devices')
+      return this.reply(res, 200, {
+        count: this.devices.length,
+        devices: this.devices,
+      })
+    if (route === 'POST /v1/shape') {
+      const body = JSON.parse(raw.toString()) as {
+        merge?: boolean
+        shapes?: Array<Record<string, unknown>>
+      }
+      this.shapes.push(body)
+      if (this.shapeStatus != null)
+        return this.reply(res, this.shapeStatus, {
+          ok: false,
+          error: 'tc failed',
+        })
+      if (body.merge !== true) this.active.clear()
+      for (const entry of body.shapes ?? []) {
+        const ip = String(entry.ip)
+        const values = ['mbit', 'latencyMs', 'jitterMs', 'lossPct'].map(
+          (name) => Number(entry[name] ?? 0),
+        )
+        if (values.every((value) => value === 0)) this.active.delete(ip)
+        else this.active.set(ip, entry)
+      }
+      return this.reply(res, 200, {
+        ok: true,
+        merge: body.merge === true,
+        applied: [...this.active.keys()].map((ip) => ({ ip })),
+        warnings: this.shapeWarnings,
+      })
+    }
     this.reply(res, master ? 404 : 403, {
       ok: false,
       error: `No route ${route} for ${keyId}`,

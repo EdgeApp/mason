@@ -1,0 +1,36 @@
+{
+  "hubDevices": [
+    {
+      "id": "phone-1",
+      "trafficShaping": {
+        "setTrafficShape": {
+          "method": "POST",
+          "url": "http://127.0.0.1:41000/conditioners/7/devices/${deviceId}/shape",
+          "headers": {
+            "Authorization": "Bearer {{secret:CONDITIONER_RELAY}}"
+          },
+          "body": {
+            "mbit": "${mbit}",
+            "lossPct": "${lossPct}",
+            "latencyMs": "${latencyMs}",
+            "jitterMs": "${jitterMs}",
+            "direction": "${direction}"
+          }
+        },
+        "resetTrafficShape": {
+          "method": "DELETE",
+          "url": "http://127.0.0.1:41000/conditioners/7/devices/${deviceId}/shape",
+          "headers": {
+            "Authorization": "Bearer {{secret:CONDITIONER_RELAY}}"
+          }
+        },
+        "needsAddress": true
+      }
+    }
+  ],
+  "engine": {
+    "leaseMax": "28800s",
+    "reservationLead": "86400s"
+  },
+  "secretsFile": "/var/lib/mason/test-secrets/shaping.json"
+}

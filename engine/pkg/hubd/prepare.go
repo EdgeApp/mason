@@ -867,3 +867,71 @@ func (p *preparer) prepareAgain(d daemon.DeviceInfo) bool {
 	p.startLocked(d.ID, rec, false)
 	return true
 }
+
+// handleReadAddress serves POST /v1/devices/{id}/address: an Android
+// phone's Wi-Fi address and MAC read again now, with one adb shell and no
+// session, also while it is leased, and answers the device. masond's
+// conditioner relay calls it at each setTrafficShape, so a phone that
+// joined another network mid-lease is never shaped at its old address.
+// Only the admin socket may (403 on the front socket); an iPhone is 400,
+// its address being read only while it is idle (a WebDriverAgent
+// session); a read already running on the phone is 409.
+func (s *Server) handleReadAddress(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if c := daemon.CallerFrom(r.Context()); c.Remote {
+		e := daemon.Forbidden("reading device %s's address now is for its node's masond", id)
+		s.LogForbidden(r, e)
+		daemon.WriteError(w, e)
+		return
+	}
+	d, listed := s.Registry().Lookup(id)
+	if !listed {
+		daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", id))
+		return
+	}
+	if !d.Ready || !s.preparable(d) || !s.sharedInfo(d) {
+		daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "device %s is not prepared", id))
+		return
+	}
+	if d.Platform != "android" {
+		daemon.WriteError(w, daemon.Errorf(daemon.CodeUsage, "device %s's address is read again only on Android; an iPhone's is read while it is idle", id))
+		return
+	}
+	if !s.prep.readNow(r.Context(), d) {
+		daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is having its address read; try again", id))
+		return
+	}
+	devs := []daemon.DeviceInfo{d}
+	s.annotate(devs)
+	s.ApplyDeviceConfig(devs)
+	daemon.WriteJSON(w, http.StatusOK, daemon.DeviceResult{Envelope: daemon.Envelope{OK: true}, Device: devs[0]})
+}
+
+// readNow reads Android phone d's address now and records it as a read
+// does: a read that finds none clears the old address. It runs beside a
+// lease (one adb shell, no session); false when a preparation or read
+// already runs on the phone.
+func (p *preparer) readNow(ctx context.Context, d daemon.DeviceInfo) bool {
+	p.mu.Lock()
+	rec := p.recs[d.ID]
+	if rec == nil {
+		rec = &prepState{platform: d.Platform, state: daemon.PrepReady}
+		p.recs[d.ID] = rec
+	}
+	if rec.running || rec.probing {
+		p.mu.Unlock()
+		return false
+	}
+	rec.gen++
+	gen := rec.gen
+	rec.running = true
+	p.runs.add()
+	p.mu.Unlock()
+	defer p.runs.done()
+	logger.Info("prepare %s: reading its address now, for a traffic shape", d.ID)
+	res := p.readAndroid(ctx, d.ID)
+	if p.apply(d.ID, rec, gen, res) {
+		p.persist(d.ID)
+	}
+	return true
+}

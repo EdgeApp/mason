@@ -890,6 +890,10 @@ type Event struct {
 	Error      string `json:"error,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	Message    string `json:"message,omitempty"`
+	// LeaseStarted, on lease.released and lease.expired, marks the end of
+	// a lease that had begun, not of a reservation that never did: a lease
+	// on the device after it is the next holder's.
+	LeaseStarted bool `json:"leaseStarted,omitempty"`
 	// DeviceMinutes, on device.released and session.abandoned, is the
 	// device time the cloud session used.
 	DeviceMinutes *cloudprov.DeviceMinutes `json:"deviceMinutes,omitempty"`

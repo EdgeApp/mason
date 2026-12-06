@@ -1301,7 +1301,15 @@ describe('Test devices → Nodes', () => {
     fireEvent.change(within(iphone).getByLabelText(/^Lease maximum/), {
       target: { value: '20' },
     })
+    // Custom calls name the shaping secrets; None sends no shaping.
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'custom' },
+    })
     within(iphone).getByText(/\{\{secret:ROUTER_TOKEN\}\}/)
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'none' },
+    })
+    assert.equal(within(iphone).queryByLabelText(/^Custom calls/), null)
     const screenBox = within(sheet).getByRole('checkbox', {
       name: 'Share this node’s screen',
     })
@@ -1922,6 +1930,147 @@ describe('Test devices → Nodes', () => {
         Object.assign(settling, saved)
       }
     })
+  })
+
+  it('chooses a device’s traffic shaping: a paired UDM conditioner, custom calls, or none; an unpaired id must change before it saves', async () => {
+    const puts: Array<{
+      devices: Array<{ id: string; shaping?: unknown }>
+    }> = []
+    const calls = {
+      setTrafficShape: { method: 'POST', url: 'https://shaper/set' },
+      resetTrafficShape: { method: 'POST', url: 'https://shaper/reset' },
+    }
+    const stored = workerView({
+      shared: [
+        {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          shaping: { conditioner: 9 },
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'u-1',
+          name: 'iPhone',
+          description: '',
+          shaping: calls,
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      deviceNotices: { 'a-1': 'conditioner 9 is not paired' },
+    }) as {
+      shared: Array<{ shaping?: unknown }>
+      deviceNotices?: Record<string, string>
+    }
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': stored,
+      '/api/v2/conditioners': [
+        {
+          id: 7,
+          name: 'UDM lab',
+          host: '10.10.7.1',
+          port: 10443,
+          certHash: 'h',
+          version: '2.0.0',
+          interfaces: [],
+          activeCount: 0,
+          maxSlots: 32,
+          addedAt: 1,
+          lastSeen: 1,
+          lastError: null,
+        },
+      ],
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        puts.push(JSON.parse(String(init.body)))
+        // The master stores what was saved.
+        stored.shared[0]!.shaping = { conditioner: 7 }
+        delete stored.deviceNotices
+        return new Response(JSON.stringify(stored))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    const kind = within(pixel).getByLabelText(/^Traffic shaping/)
+    assert.equal((kind as HTMLSelectElement).value, 'conditioner')
+    const picker = (
+      await within(pixel).findByRole('option', {
+        name: 'UDM lab (10.10.7.1)',
+      })
+    ).closest('select')!
+    assert.equal(picker.value, '9')
+    within(pixel).getByRole('option', { name: 'Conditioner 9 is not paired' })
+    within(pixel).getByText(/Conditioner 9 is not paired; pick another/)
+    within(pixel).getByText('conditioner 9 is not paired')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(puts.length, 0)
+    fireEvent.change(picker, { target: { value: '7' } })
+    const iphone = within(sheet).getByRole('group', { name: 'iPhone' })
+    assert.equal(
+      (within(iphone).getByLabelText(/^Traffic shaping/) as HTMLSelectElement)
+        .value,
+      'custom',
+    )
+    assert.deepEqual(
+      JSON.parse(
+        (within(iphone).getByLabelText(/^Custom calls/) as HTMLTextAreaElement)
+          .value,
+      ),
+      calls,
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(
+      puts[0]!.devices.map((device) => device.shaping),
+      [{ conditioner: 7 }, calls],
+    )
+    // A conditioner choice with none picked is refused; None sends nothing.
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'conditioner' },
+    })
+    within(iphone).getByRole('option', { name: 'Pick a conditioner' })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(iphone).findByText('Pick a paired conditioner.')
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'none' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 2, 'the second PUT')
+    assert.equal(puts[1]!.devices[1]!.shaping, undefined)
+  })
+
+  it('says no conditioner is paired when none is', async () => {
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        shared: [
+          {
+            id: 'a-1',
+            name: 'Pixel 8',
+            description: '',
+            unshareAfterLease: false,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      '/api/v2/conditioners': [],
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    fireEvent.change(within(pixel).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'conditioner' },
+    })
+    await within(pixel).findByText(/No conditioner is paired/)
   })
 
   it('shows the node’s error, and a save the master refuses', async () => {

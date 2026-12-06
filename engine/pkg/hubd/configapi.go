@@ -181,7 +181,7 @@ func (s *Server) publishLeaseEnd(e *leaseEntry, reason string) {
 	if device == "" && e.avd != "" {
 		device = daemon.AVDPrefix + strings.TrimPrefix(e.avd, "android:")
 	}
-	event := daemon.Event{Type: leaseEndEvent(reason), Device: device, Message: daemon.HolderName(e.holder)}
+	event := daemon.Event{Type: leaseEndEvent(reason), Device: device, Message: daemon.HolderName(e.holder), LeaseStarted: e.started.Load()}
 	if reason == endRemoved {
 		event.Reason = reason
 	}

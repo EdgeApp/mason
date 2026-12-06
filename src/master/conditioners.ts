@@ -16,6 +16,7 @@ import {
   type ConditionerPaired,
   type ConditionerView,
 } from '../shared/api/conditioners.js'
+import type { PushedConditioner } from '../shared/api/testDevices.js'
 import type { MasterDatabase } from './database.js'
 import { can } from './permissions.js'
 import { Forbidden, type Actor } from './roles.js'
@@ -57,6 +58,11 @@ export interface ConditionerRegistryOptions {
   masterId: string
   /** Pushes these nodes' configurations again (their derived keys changed), settling once each push is answered or the node is away. */
   repush?: (fingerprints: string[]) => Promise<void>
+  /**
+   * The nodes whose relay reported addresses still shaped on the
+   * conditioner: their keys stay allowed until they have cleared them.
+   */
+  shapedOn?: (id: number) => string[]
   pollMs?: number
   log?: (line: string) => void
 }
@@ -312,8 +318,22 @@ export class ConditionerRegistry {
     return rows.map((row) => `${row.name ?? row.node}/${row.device}`)
   }
 
+  /** The nodes whose relay still has addresses shaped on the conditioner, by name. */
+  private nodesShaping(id: number): string[] {
+    const name = this.db.prepare(
+      'SELECT name FROM nodes WHERE fingerprint=? AND removed=0',
+    )
+    return (this.options.shapedOn?.(id) ?? [])
+      .map((node) =>
+        node === this.options.masterId
+          ? 'this master'
+          : ((name.get(node) as { name: string } | undefined)?.name ?? node),
+      )
+      .sort()
+  }
+
   /**
-   * Removes a conditioner no device uses: a best-effort signed
+   * Removes a conditioner no device uses and no node has addresses shaped on: a best-effort signed
    * `/v1/unpair`, so the gateway prints a new key, then the row is marked
    * removed whether or not the gateway answered.
    */
@@ -325,6 +345,14 @@ export class ConditionerRegistry {
       throw new ConditionerRefusal(
         409,
         `conditioner ${row.name} is used by ${devices.length} device${devices.length === 1 ? '' : 's'}: ${devices.join(', ')}; set their traffic shaping to something else first`,
+      )
+    // A device set to None mid-lease is still shaped there until its lease
+    // ends; once removed, its node could no longer clear it.
+    const nodes = this.nodesShaping(id)
+    if (nodes.length > 0)
+      throw new ConditionerRefusal(
+        409,
+        `conditioner ${row.name} still has phones shaped by ${nodes.length} node${nodes.length === 1 ? '' : 's'}: ${nodes.join(', ')}; remove it once their leases end`,
       )
     try {
       await this.call(row, 'POST', '/v1/unpair')
@@ -352,12 +380,34 @@ export class ConditionerRegistry {
   }
 
   /**
+   * What a node's push carries for a conditioner its devices use: the
+   * address, the pinned certificate and the node's derived key, signed as
+   * its fingerprint; never the root key.
+   */
+  credentials(
+    id: number,
+    nodeFingerprint: string,
+  ): PushedConditioner | undefined {
+    const row = this.row(id)
+    if (row == null) return undefined
+    return {
+      host: row.host,
+      port: row.port,
+      certHash: row.cert_hash,
+      keyId: nodeFingerprint,
+      key: this.nodeKey(id, nodeFingerprint).toString('base64url'),
+    }
+  }
+
+  /**
    * The identity fingerprints the conditioner accepts node keys from: the
    * paired, not-removed nodes (and the master's own engine) that share a
-   * device whose shaping names it.
+   * device whose shaping names it, and those whose relay still has
+   * addresses shaped on it, so a device's shaping moved off it mid-lease is
+   * still cleared at the lease's end.
    */
   keyIds(id: number): string[] {
-    return (
+    const named = (
       this.db
         .prepare(
           `SELECT DISTINCT d.node AS node FROM node_devices d
@@ -367,6 +417,9 @@ export class ConditionerRegistry {
         )
         .all(id, this.options.masterId) as Array<{ node: string }>
     ).map((row) => row.node)
+    const shaped = this.options.shapedOn?.(id) ?? []
+    if (shaped.every((node) => named.includes(node))) return named
+    return [...new Set([...named, ...shaped])].sort()
   }
 
   /** Sends the conditioner its node key list (`PUT /v1/keys`, signed by the master). */

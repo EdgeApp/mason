@@ -1075,6 +1075,24 @@ func TestPrepare_RaceGrantAgainstHold(t *testing.T) {
 	}
 }
 
+// postDeviceRoute posts POST /v1/devices/<id>/<route> to c's daemon.
+func postDeviceRoute(t *testing.T, c *daemon.Client, id, route string) (int, *daemon.Error, daemon.DeviceInfo) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, c.BaseURL()+"/v1/devices/"+id+"/"+route, nil)
+	req.Header.Set("Authorization", "Bearer t")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var out daemon.DeviceResult
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	if out.Error != nil {
+		return res.StatusCode, &daemon.Error{ErrorBody: *out.Error}, out.Device
+	}
+	return res.StatusCode, nil, out.Device
+}
+
 // savedPreps reads the hub's prepared.json.
 func (e *prepEnv) savedPreps() map[string]savedPrep {
 	e.t.Helper()
@@ -1142,6 +1160,76 @@ func TestPrepare_RestoredLeaseKeepsItsAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { return env.shells.Load() == shells+1 })
+	env.settled()
+}
+
+// An Android phone's address is read again now on the admin socket, also
+// during a lease: a new network's address and MAC replace the old ones in
+// the listing and prepared.json, and a read that finds none clears them.
+func TestPrepare_ReadAddressNow(t *testing.T) {
+	env := newPrepEnv(t)
+	env.waitPrep("PIXEL-1", isState(daemon.PrepReady))
+	env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
+	env.settled()
+	env.lease(env.remote, daemon.LeaseRequest{Device: "PIXEL-1", TTLSec: 7200})
+	env.setADB(func(ctx context.Context, serial string) (string, error) {
+		return "3: wlan0    inet 10.10.8.105/24 brd 10.10.8.255 scope global wlan0\n72:cc:33:14:94:ad\n", nil
+	})
+	env.clock.advance(time.Minute)
+	code, e, d := postDeviceRoute(t, env.local, "PIXEL-1", "address")
+	if code != http.StatusOK || e != nil || d.Address == nil || d.Address.IPv4 != "10.10.8.105" || d.Address.MAC != "72:cc:33:14:94:ad" || d.Address.ReadAt != env.at(0) || d.Lease == nil {
+		t.Fatalf("read now: %d %v %+v %+v", code, e, d.Address, d.Lease)
+	}
+	t.Logf("read now during a lease: %d address %+v", code, *d.Address)
+	if listed := env.device("PIXEL-1"); listed.Address == nil || listed.Address.IPv4 != "10.10.8.105" {
+		t.Fatalf("listing %+v", listed.Address)
+	}
+	if saved := env.savedPreps()["PIXEL-1"]; saved.Address == nil || saved.Address.MAC != "72:cc:33:14:94:ad" {
+		t.Fatalf("saved %+v", saved)
+	}
+	env.setADB(func(ctx context.Context, serial string) (string, error) { return wlan0NoIP, nil })
+	code, e, d = postDeviceRoute(t, env.local, "PIXEL-1", "address")
+	if code != http.StatusOK || e != nil || d.Address != nil || d.Prep == nil || d.Prep.Reason != noWiFiAddress {
+		t.Fatalf("no address: %d %v %+v %+v", code, e, d.Address, d.Prep)
+	}
+	if saved := env.savedPreps()["PIXEL-1"]; saved.Address != nil || saved.Reason != noWiFiAddress {
+		t.Fatalf("saved %+v", saved)
+	}
+	// Only masond's admin socket; Android only; a read in flight is 409.
+	if code, e, _ := postDeviceRoute(t, env.front("admin", permsManage), "PIXEL-1", "address"); code != http.StatusForbidden || e.Code != daemon.CodeForbidden {
+		t.Fatalf("front: %d %v", code, e)
+	}
+	if code, e, _ := postDeviceRoute(t, env.local, "IPHONE-1", "address"); code != http.StatusBadRequest || !strings.Contains(e.Message, "only on Android") {
+		t.Fatalf("iphone: %d %v", code, e)
+	}
+	if code, _, _ := postDeviceRoute(t, env.local, "NOPE", "address"); code != http.StatusNotFound {
+		t.Fatalf("unknown: %d", code)
+	}
+	if code, _, _ := postDeviceRoute(t, env.local, "mock-1", "address"); code != http.StatusBadRequest {
+		t.Fatalf("mock: %d", code)
+	}
+	block := make(chan struct{})
+	env.setADB(func(ctx context.Context, serial string) (string, error) {
+		<-block
+		return wlan0Out, nil
+	})
+	done := make(chan int)
+	go func() {
+		code, _, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address")
+		done <- code
+	}()
+	waitFor(t, func() bool {
+		env.s.prep.mu.Lock()
+		defer env.s.prep.mu.Unlock()
+		return env.s.prep.recs["PIXEL-1"].running
+	})
+	if code, e, _ := postDeviceRoute(t, env.local, "PIXEL-1", "address"); code != http.StatusConflict || e.Code != daemon.CodeDeviceInUse {
+		t.Fatalf("during a read: %d %v", code, e)
+	}
+	close(block)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("blocked read: %d", code)
+	}
 	env.settled()
 }
 

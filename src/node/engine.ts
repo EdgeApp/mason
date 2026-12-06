@@ -155,6 +155,8 @@ export interface EngineEvent {
   type: string
   device?: string
   message?: string
+  /** On `lease.released` and `lease.expired`: the lease had begun, not a reservation that never did. */
+  leaseStarted?: boolean
   deviceMinutes?: { metered: number; total: number; estimated?: boolean }
   cloud?: {
     provider: string

@@ -180,6 +180,12 @@ addresses. It joins the gateway's neighbour table with its DHCP leases. Each dev
 `ip`, `iface`, `ssid`, `hostname`, `state`, and `ipSource`: `arp` for a live neighbour entry,
 `lease` for a DHCP lease with no live entry.
 
+A listing is not proof that a device is still on the network: the kernel can keep a departed
+client's neighbour entry `REACHABLE` for minutes after it left (joined another SSID, or turned
+Wi-Fi off), and its DHCP lease outlives it. Mason re-reads an Android phone's own address before
+it shapes it; an iPhone's address is not re-read during a lease, so for those minutes a shape can
+land on its old address.
+
 ## Pairing
 
 `mason-udm-conditioner pairing-key` prints the key, `masonudm1:<certHash>.<secret>`. Both parts are

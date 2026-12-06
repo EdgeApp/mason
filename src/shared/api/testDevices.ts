@@ -52,6 +52,29 @@ export interface DeviceShaping {
   resetTrafficShape: ShapingCall
 }
 
+/**
+ * A device shaped through a paired UDM conditioner, by its id: the node
+ * turns it into calls to masond's loopback relay, which shapes the
+ * device's Wi-Fi address on the gateway.
+ */
+export interface ConditionerShaping {
+  conditioner: number
+}
+
+/** A shared device's traffic shaping: its own two calls, or a paired conditioner. */
+export type NodeShaping = DeviceShaping | ConditionerShaping
+
+/** Whether a device's shaping names a conditioner rather than its own calls. */
+export const isConditionerShaping = (
+  shaping: unknown,
+): shaping is ConditionerShaping =>
+  shaping != null &&
+  typeof shaping === 'object' &&
+  typeof (shaping as { conditioner?: unknown }).conditioner === 'number'
+
+/** The capability a node reports in `testDevices.discovered` once it turns `{conditioner}` shaping into relay calls. */
+export const CONDITIONER_SHAPING_FEATURE = 'conditionerShaping'
+
 /** A shared device as a manager sends it: everything but its id is optional. */
 export interface NodeDeviceInput {
   /** The engine's local id: serial, UDID, AVD, or `mac` for the node's own screen. */
@@ -61,7 +84,7 @@ export interface NodeDeviceInput {
   description?: string
   /** The engine's per-device capabilities, a JSON object. */
   capabilities?: Record<string, unknown>
-  shaping?: DeviceShaping
+  shaping?: NodeShaping
   /** This device's longest lease, 60 s up to the cluster's maximum; absent: the cluster's. */
   leaseMaxSeconds?: number
 }
@@ -205,6 +228,8 @@ export interface NodeDevicesView {
   pending: boolean
   /** Why the node cannot apply its configuration yet (an older Mason). */
   notice?: string
+  /** Why a device is pushed without its shaping, by device id (`conditioner 7 is not paired`). */
+  deviceNotices?: Record<string, string>
   wda?: WdaStatus
   /** The host Mac's iPhone screen-capture permission, from the node's last report. */
   capture?: CapturePermissionView
@@ -246,7 +271,7 @@ export interface PushedDevice {
   name?: string
   description?: string
   capabilities?: Record<string, unknown>
-  shaping?: DeviceShaping
+  shaping?: NodeShaping
   leaseMaxSeconds?: number
   /** False while it waits for its lease to end: the engine stops offering it. */
   offered: boolean
@@ -261,11 +286,28 @@ export interface PushedEngine {
   aiMaxBudgetUsdPerCall?: number
 }
 
+/**
+ * A conditioner a node's devices shape through: where it is, its pinned
+ * certificate, and the node's own key for it (derived from the root key,
+ * which never leaves the master), signed as `keyId`.
+ */
+export interface PushedConditioner {
+  host: string
+  port: number
+  certHash: string
+  /** The node's identity fingerprint. */
+  keyId: string
+  /** base64url of the derived node key. */
+  key: string
+}
+
 /** The secrets a node uses, and only those. */
 export interface PushedSecrets {
   screen?: { vncPassword: string; macosPassword: string; macosUser?: string }
   shaping?: Record<string, string>
   ai?: { jev?: string; anthropic?: string }
+  /** The conditioners its devices use, by id. */
+  conditioners?: Record<string, PushedConditioner>
 }
 
 /** `POST /api/v2/nodes/:fingerprint/wda/build`: build WebDriverAgent again ("Build again"). */
@@ -406,6 +448,23 @@ export const asDeviceShaping = asObject<DeviceShaping>({
   resetTrafficShape: asShapingCall,
 })
 
+export const asConditionerShaping = asObject<ConditionerShaping>({
+  conditioner: asNumber,
+})
+
+export const asNodeShaping: Cleaner<NodeShaping> = asEither(
+  asConditionerShaping,
+  asDeviceShaping,
+)
+
+export const asPushedConditioner = asObject<PushedConditioner>({
+  host: asString,
+  port: asNumber,
+  certHash: asString,
+  keyId: asString,
+  key: asString,
+})
+
 const asDeviceHold = asObject<DeviceHold>({
   holder: asOptional(asString),
   label: asOptional(asString),
@@ -451,7 +510,7 @@ export const asNodeDevice = asObject<NodeDevice>({
   name: asOptional(asString),
   description: asString,
   capabilities: asOptional(asJsonObject),
-  shaping: asOptional(asDeviceShaping),
+  shaping: asOptional(asNodeShaping),
   leaseMaxSeconds: asOptional(asNumber),
   unshareAfterLease: asBoolean,
   literalCredential: asOptional(asBoolean),
@@ -520,6 +579,7 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
   ),
   pending: asBoolean,
   notice: asOptional(asString),
+  deviceNotices: asOptional(asRecordOf(asString)),
   wda: asOptional(asWdaStatus),
   capture: asOptional(asCapturePermissionView),
 })
