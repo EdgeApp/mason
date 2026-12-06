@@ -14,6 +14,7 @@ from unittest import mock
 from mason_udm_conditioner import VERSION, api, shaper as shaper_mod, tc
 from mason_udm_conditioner import __main__ as main_mod
 from tests.fake_tc import A, FakeTc, patch_tc
+from tests.test_auth import CERT, CERT_HASH, KEY, pair
 
 PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -109,12 +110,13 @@ class ServeTest(unittest.TestCase):
         with open(self.state, "w") as f:
             json.dump({"shapes": [{"ip": A, "down": side, "up": None}]}, f)
         env = {"COND_IFACES": "br5:test-a", "COND_PORT": "10444", "COND_HOST": "127.0.0.1",
-               "COND_STATE": self.state, "COND_LEASES": "/tmp/leases", "COND_CERT": "c", "COND_KEY": "k"}
+               "COND_STATE": self.state, "COND_LEASES": "/tmp/leases", "COND_CERT": CERT, "COND_KEY": "k",
+               "COND_STATE_DIR": os.path.join(self.dir.name, "state")}
         with mock.patch.object(api, "Server", self.fake_server):
             self.assertEqual(run_main(["serve"], env)[0], 0)
         [server] = self.servers
         self.assertEqual(server.addr, ("127.0.0.1", 10444))
-        self.assertEqual(server.context, ("ctx", "c", "k"))
+        self.assertEqual(server.context, ("ctx", CERT, "k"))
         self.assertEqual(server.app.leases_path, "/tmp/leases")
         server.serve_forever.assert_called_once_with()
         shaper = server.app.shaper
@@ -124,15 +126,67 @@ class ServeTest(unittest.TestCase):
         self.assertIn(f"restored 1 shape(s) from {self.state}", self.logs)
         self.assertIn(f"mason-udm-conditioner {VERSION} listening on https://127.0.0.1:10444, shaping br5", self.logs)
         main_mod.threading.Thread.assert_called_once_with(target=shaper.reconcile_forever, daemon=True)
+        key = server.app.auth.ensure_key()
+        self.assertRegex(key, KEY)
+        self.assertIn(f"pairing key: {key}", self.logs)  # logged while unpaired
+
+    def test_serve_logs_the_master_once_paired(self):
+        env = {"COND_IFACES": "br5", "COND_STATE": self.state, "COND_CERT": CERT,
+               "COND_STATE_DIR": os.path.join(self.dir.name, "state")}
+        pair(main_mod.auth_for(env), "master-x")
+        with mock.patch.object(api, "Server", self.fake_server):
+            main_mod.serve(env)
+        self.assertTrue(any(line.startswith("paired to master-x since ") for line in self.logs))
+        self.assertFalse(any(line.startswith("pairing key") for line in self.logs))
 
     def test_serve_defaults(self):
-        with mock.patch.object(api, "Server", self.fake_server):
+        with mock.patch.object(api, "Server", self.fake_server), \
+                mock.patch.object(main_mod, "pairing_status", lambda auth: "k"):
             main_mod.serve({"COND_IFACES": "br5", "COND_STATE": self.state})
         [server] = self.servers
         self.assertEqual(server.addr, ("0.0.0.0", main_mod.DEFAULT_PORT))
         self.assertEqual(server.context, ("ctx", f"{main_mod.ROOT}/cert.pem", f"{main_mod.ROOT}/key.pem"))
         self.assertEqual(server.app.leases_path, "/run/dnsmasq.lease")
         self.assertFalse(any(line.startswith("restored") for line in self.logs))
+        auth = server.app.auth
+        self.assertEqual((auth.store.directory, auth.cert_path),
+                         ("/persistent/mason-udm-conditioner/state", "/persistent/mason-udm-conditioner/cert.pem"))
+
+
+class PairingKeyTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.env = {"COND_CERT": CERT, "COND_STATE_DIR": os.path.join(self.dir.name, "state")}
+
+    def test_pairing_key_prints_the_key_then_the_master(self):
+        code, out, _err = run_main(["pairing-key"], self.env)
+        key = out.strip()
+        self.assertEqual(code, 0)
+        self.assertRegex(key, KEY)
+        self.assertTrue(key.startswith(f"masonudm1:{CERT_HASH}."))
+        self.assertEqual(run_main(["pairing-key"], self.env), (0, f"{key}\n", ""))
+        pair(main_mod.auth_for(self.env), "master-x")
+        code, out, _err = run_main(["pairing-key"], self.env)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^paired to master-x since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$")
+
+    def test_new_key_replaces_the_pairing(self):
+        auth = main_mod.auth_for(self.env)
+        pair(auth, "master-x")
+        auth.set_keys(["node-a"])
+        code, out, _err = run_main(["--new-key"], self.env)
+        self.assertEqual(code, 0)
+        self.assertRegex(out.strip(), KEY)
+        self.assertIsNone(auth.paired())
+        self.assertEqual(run_main(["pairing-key"], self.env)[1], out)
+        code, again, _err = run_main(["--new-key"], self.env)
+        self.assertNotEqual(again, out)
+
+    def test_a_missing_certificate_exits_1(self):
+        code, _out, err = run_main(["pairing-key"], {**self.env, "COND_CERT": "/nonexistent/cert.pem"})
+        self.assertEqual(code, 1)
+        self.assertIn("No such file", err)
 
 
 class ModuleEntryTest(unittest.TestCase):

@@ -1,7 +1,10 @@
 # Mason UDM conditioner API
 
-HTTPS on port 10443 (`COND_PORT`) on the gateway, with a self-signed certificate. Clients must
-either trust that certificate or skip verification (`curl -k`). No authentication yet.
+HTTPS on port 10443 (`COND_PORT`) on the gateway, with a self-signed certificate. A Mason master
+pairs with the conditioner once, and from then on every request is HMAC-signed (see
+[Pairing](#pairing) and [Signed requests](#signed-requests)). Mason pins the certificate by its hash,
+which the pairing key carries. The only unsigned calls are `GET /v1/health`, which then reports just
+`{ ok, version, paired }`, and `POST /v1/pair`.
 
 Base path: `/v1`.
 
@@ -154,7 +157,7 @@ named in `warnings`.
 ## Other endpoints
 
 A request that is not valid gets 400 with `{ ok: false, error }`; an unknown method and path gets
-404; a failure applying the change gets 500. When tc refuses part of a change, the
+404 (once signed); a failure applying the change gets 500. When tc refuses part of a change, the
 tree is rebuilt with the shapes in force before it, and the 500's `error` quotes tc; should
 putting those back fail too, it names the IPs left unshaped.
 
@@ -167,7 +170,7 @@ putting those back fail too, it names the IPs left unshaped.
 | `POST` | `/v1/reset` | Tear down and rebuild the whole tc tree |
 | `GET` | `/v1/devices` | Clients on the test VLANs, with IP, network, SSID and hostname |
 | `GET` | `/v1/stats` | Raw `tc -s class` counters for both directions |
-| `GET` | `/v1/history` | Every shaping change, newest first: time, caller IP, request, result. `?limit=N` (default 50, at most 500) |
+| `GET` | `/v1/history` | Every shaping change, newest first: time, caller IP and key id, request, result. `?limit=N` (default 50, at most 500) |
 
 `interfaces` in `/v1/health` lists each shaped bridge with `name`, `ssid`, `subnet`, `present`
 and `hooked` (shaping is attached to it). `radios` is the same list under its earlier name.
@@ -177,18 +180,92 @@ addresses. It joins the gateway's neighbour table with its DHCP leases. Each dev
 `ip`, `iface`, `ssid`, `hostname`, `state`, and `ipSource`: `arp` for a live neighbour entry,
 `lease` for a DHCP lease with no live entry.
 
+## Pairing
+
+`mason-udm-conditioner pairing-key` prints the key, `masonudm1:<certHash>.<secret>`. Both parts are
+43 base64url characters: `certHash` is the SHA-256 of the conditioner's DER certificate, and `secret`
+is 32 random bytes, made on first start and kept in `state/pairing.json` (0600). Once paired,
+`pairing-key` prints `paired to <masterId> since <time>` instead. `--new-key` forgets the master and
+the node keys and prints a new key; the running service takes it at once.
+
+The admin pastes the key into Mason, which pairs over HTTPS:
+
+1. Mason connects to `host:port` and refuses the connection unless the certificate's SHA-256 equals
+   `certHash`, before it writes any request byte.
+2. It sends `POST /v1/pair` with `{masterId, masterNonce}` (`masterNonce`: 32 random bytes,
+   base64url) and the header
+   `X-Mason-Pairing: base64url(HMAC-SHA256(secret, "mason-udm-pair-v1\n" + masterId + "\n" + masterNonce))`.
+3. The conditioner checks the MAC in constant time. A bad MAC gets 401 and leaves the key unspent;
+   an already paired conditioner answers 409. Otherwise it draws `conditionerNonce` and derives
+
+   ```
+   rootKey = HKDF-SHA256(ikm=secret, salt=masterNonce || conditionerNonce, info="mason-udm-root-v1", L=32)
+   ```
+
+   with the nonces' decoded bytes as the salt. It writes `state/paired.json` (0600), deletes
+   `pairing.json`, and answers
+   `{ok, conditionerNonce, proof, version, interfaces}`, where
+   `proof = base64url(HMAC-SHA256(rootKey, "mason-udm-paired-v1\n" + masterNonce + "\n" + conditionerNonce))`.
+4. Mason derives the same root key and accepts the pairing only if `proof` matches.
+
+No key material crosses the wire: the secret proves Mason holds the printed key, and the pin proves
+Mason reached the gateway that printed it.
+
+## Signed requests
+
+Once paired, every request but unsigned health carries:
+
+| Header | Value |
+| --- | --- |
+| `X-Mason-Key` | `master`, or a node's key id (its identity fingerprint) |
+| `X-Mason-Time` | Unix milliseconds |
+| `X-Mason-Nonce` | 16 random bytes, base64url |
+| `X-Mason-Signature` | `v1=` + base64url `HMAC-SHA256(k, canonical)` |
+
+```
+canonical = "mason-udm-v1\n" + METHOD + "\n" + pathWithQuery + "\n" + time + "\n" + nonce + "\n" + hex(SHA-256(body))
+```
+
+`k` is the root key for `master`. For a node it is
+`HKDF-SHA256(ikm=rootKey, salt="", info="mason-udm-node-v1:" + keyId, L=32)`, which the master hands
+to the node, so the root key never leaves the master. A node key works only while its `keyId` is on
+the conditioner's allowlist, which `PUT /v1/keys` sets.
+
+The body is read in full before verification and may be at most 64 KB (413 beyond). The request
+is refused with 401 and a reason when a header is missing, a node key is not on the allowlist
+(`key not allowed`), the time is more than 60 s from the conditioner's clock, the signature differs,
+or the nonce was already used in the last 120 s. Responses are not signed: the certificate pin
+authenticates them.
+
+| Route | Auth |
+| --- | --- |
+| `GET /v1/health` | None: `{ok, version, paired}`. Signed: the full body below, plus `pairedAt` |
+| `POST /v1/pair` | The pairing MAC; unpaired only |
+| `POST /v1/unpair` | The `master` key only (a node key gets 403). Forgets the master and the node keys and makes a new pairing key: `{ok, paired: false}` |
+| `PUT /v1/keys` | The `master` key only (a node key gets 403). `{"keyIds": [...]}` replaces the node key allowlist, kept in `state/paired.json` across restarts; answers `{keyIds}` |
+| `POST /v1/shape` | Signed. With a node key, only with `"merge": true` (otherwise 403), so a node touches only the IPs it names |
+| `DELETE /v1/shape`, `POST /v1/reset` | The `master` key only (a node key gets 403): they clear every node's shapes |
+| every other route | Signed |
+
+While unpaired, everything but `GET /v1/health` and `POST /v1/pair` gets 403 `not paired`.
+`tests/vectors.json` holds fixed inputs and the HKDF, MAC, proof and signature values they give,
+which both this package's tests and Mason's (`src/conditioner/sign.test.ts`) check.
+
 ## Examples
 
-```sh
-# What can I shape?
-curl -sk https://gateway.example:10443/v1/devices
+Mason's CLI and API shape devices through a paired conditioner. By hand, with the TypeScript
+client in Mason's `src/conditioner/`:
 
-# Degrade one device, leave another alone
-curl -sk -X POST https://gateway.example:10443/v1/shape -H 'Content-Type: application/json' \
-  -d '{"shapes":[{"ip":"192.0.2.10","latencyMs":150,"jitterMs":30,"mbit":1.5}]}'
-
-# Back to normal
-curl -sk -X DELETE https://gateway.example:10443/v1/shape
+```ts
+const paired = await pairConditioner({ address: 'gateway.example:10443', key, masterId })
+const call = { address: 'gateway.example:10443', certHash: paired.certHash, key: paired.rootKey }
+// What can I shape?
+await conditionerCall({ ...call, method: 'GET', path: '/v1/devices' })
+// Degrade one device, leave another alone
+await conditionerCall({ ...call, method: 'POST', path: '/v1/shape',
+  body: { merge: true, shapes: [{ ip: '192.0.2.10', latencyMs: 150, jitterMs: 30, mbit: 1.5 }] } })
+// Back to normal
+await conditionerCall({ ...call, method: 'DELETE', path: '/v1/shape' })
 ```
 
 ## Performance
@@ -209,9 +286,11 @@ batched `tc` invocation. No teardown, no rebuild, and changing one device never 
 
 ## History
 
-Every call that changes shaping (`POST /v1/shape`, `DELETE /v1/shape`, `POST /v1/reset`,
-including rejected ones) is recorded with its time, the caller's IP, the shapes it asked for and
-what was applied or cleared. The last 500 are served by `GET /v1/history`; every one is also
+Every signed call that changes state (`POST /v1/shape`, `DELETE /v1/shape`, `POST /v1/reset`,
+`POST /v1/unpair`, `PUT /v1/keys`, including ones refused as invalid) and every pairing is recorded
+with its time, the caller's IP, the key id it was signed with (`keyId`, `null` for a pairing), the
+shapes it asked for and what was applied or cleared. Unsigned and badly signed calls are not
+recorded. The last 500 are served by `GET /v1/history`; every one is also
 written to the gateway's journal as a `shape-call` JSON line, which survives restarts:
 
 ```sh

@@ -5,7 +5,10 @@ loss for any device on the gateway's test VLANs, selected by IP address, through
 enough to drive from a test loop. It runs on the gateway itself, with the gateway's own `python3`
 and only the Python standard library, since the UDM ships Python 3 but no Node and no pip.
 
-See [docs/API.md](docs/API.md) for the API.
+It serves one Mason master, which pairs with it using the `masonudm1:` key that
+`mason-udm-conditioner pairing-key` prints, over HTTPS pinned to this gateway's certificate. After that every request must be HMAC-signed by the master, or by a node the
+master allows; unsigned calls are refused. See [docs/API.md](docs/API.md) for the API, the pairing
+exchange and the signing scheme.
 
 ## Why test VLANs
 
@@ -46,6 +49,8 @@ updates:
 | `releases/<version>/` | a release: `bin/mason-udm-conditioner`, `lib/mason_udm_conditioner/`, `share/` |
 | `current` | symlink to the running release |
 | `cert.pem`, `key.pem` | the self-signed TLS certificate |
+| `state/pairing.json` (0600) | `{secret, createdAt}` while unpaired |
+| `state/paired.json` (0600) | `{masterId, rootKey, pairedAt, allowedKeys}` once paired |
 | `env` | `COND_IFACES` and `COND_PORT`, read by the unit |
 
 The unit, `share/mason-udm-conditioner.service`, runs
@@ -62,6 +67,8 @@ systemctl restart mason-udm-conditioner                             # shapes are
 
 ```
 mason-udm-conditioner [serve]      build the tree, restore saved shapes, serve the API
+mason-udm-conditioner pairing-key  print the key to paste into Mason, or the master it is paired to
+mason-udm-conditioner --new-key    forget the master and print a new pairing key
 mason-udm-conditioner --teardown   remove the hooks and IFB devices
 mason-udm-conditioner --version
 ```
@@ -73,6 +80,7 @@ mason-udm-conditioner --version
 | `COND_HOST` | `0.0.0.0` | Listen address |
 | `COND_CERT`, `COND_KEY` | `/persistent/mason-udm-conditioner/cert.pem`, `key.pem` | TLS certificate and key |
 | `COND_STATE` | `/run/mason-udm-conditioner/shapes.json` | Saved shapes |
+| `COND_STATE_DIR` | `/persistent/mason-udm-conditioner/state` | Pairing state |
 | `COND_LEASES` | `/run/dnsmasq.lease` | dnsmasq's lease file, for `GET /v1/devices` |
 
 ## Layout
@@ -81,13 +89,16 @@ mason-udm-conditioner --version
 bin/mason-udm-conditioner          sh launcher
 share/mason-udm-conditioner.service systemd unit
 src/mason_udm_conditioner/
-  __main__.py   command line: serve, --teardown
+  __main__.py   command line: serve, pairing-key, --new-key, --teardown
   tc.py         tc plumbing, the IFB tree and hooks, slot arithmetic, batch building
   shaper.py     Shaper: slots, set/clear/reset, the reconcile loop, state save and restore
   validate.py   request cleaners and COND_IFACES parsing
   devices.py    neighbour table and dnsmasq leases joined, for GET /v1/devices
-  api.py        routes, history and the TLS server
+  auth.py       pairing key, HKDF, the pairing exchange, request signatures, nonce cache
+  store.py      0600 JSON files under the state directory
+  api.py        the signature gate, routes, history and the TLS server
 tests/          unittest suite against a fake tc; no gateway needed
+  vectors.json  signing and HKDF vectors, also checked by Mason's src/conditioner tests
 ```
 
 ## Tests
