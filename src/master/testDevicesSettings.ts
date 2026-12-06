@@ -163,6 +163,8 @@ export interface TestDevicesContextSource {
   signedIn: () => boolean
   /** The signed-in Apple ID's teams; rejects when Apple cannot be read. */
   appleIdTeams: () => Promise<Array<{ id: string; name: string }>>
+  /** This cluster's own Mason hosts (`Master.masonHosts`). */
+  masonHosts?: () => string[]
 }
 
 /**
@@ -172,7 +174,8 @@ export interface TestDevicesContextSource {
  * a stored choice with no key any more is `gone`. `automatic` (what an
  * empty choice signs with, sent even while that team is the choice) and
  * `goneFallback` are the team `WdaSigning.team()` falls back to: the only
- * stored team.
+ * stored team. `masonHosts` are the hosts every node allows besides the
+ * setting's.
  */
 export async function testDevicesContext(
   source: TestDevicesContextSource,
@@ -211,6 +214,7 @@ export async function testDevicesContext(
     ...(!gone && only != null ? { automatic: only } : {}),
     ...(gone && only != null ? { goneFallback: only } : {}),
     signedIn,
+    masonHosts: source.masonHosts?.() ?? [],
   }
 }
 

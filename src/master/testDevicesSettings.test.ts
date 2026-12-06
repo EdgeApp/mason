@@ -194,6 +194,7 @@ describe('The testDevices and testSecrets settings areas', function () {
         { id: 'FGHIJ67890', name: 'Zeta', state: 'ready' },
       ],
       signedIn: false,
+      masonHosts: [],
     })
     // Signed in: the Apple ID's teams without a key, after them.
     const signedIn = source({
@@ -213,6 +214,7 @@ describe('The testDevices and testSecrets settings areas', function () {
       ],
       automatic: { id: 'ABCDE12345', name: 'Edge' },
       signedIn: true,
+      masonHosts: [],
     })
     // An Apple error leaves only the stored teams.
     assert.deepEqual(
@@ -253,6 +255,7 @@ describe('The testDevices and testSecrets settings areas', function () {
         ],
         goneFallback: { id: 'ABCDE12345', name: 'Edge' },
         signedIn: true,
+        masonHosts: [],
       },
     )
     // With several stored teams, or none, nothing falls back.
@@ -268,7 +271,16 @@ describe('The testDevices and testSecrets settings areas', function () {
     assert.equal(several.automatic, undefined)
     assert.deepEqual(
       await testDevicesContext(source({ storedTeams: () => ({}) })),
-      { teams: [], signedIn: false },
+      { teams: [], signedIn: false, masonHosts: [] },
+    )
+    // The cluster's Mason hosts, as the master lists them.
+    assert.deepEqual(
+      (
+        await testDevicesContext(
+          source({ masonHosts: () => ['kefir', 'mason.example.test'] }),
+        )
+      ).masonHosts,
+      ['kefir', 'mason.example.test'],
     )
   })
 

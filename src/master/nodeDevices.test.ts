@@ -117,7 +117,10 @@ interface Unit {
 }
 
 function unit(
-  options: { wda?: ConstructorParameters<typeof NodeDevices>[0]['wda'] } = {},
+  options: {
+    wda?: ConstructorParameters<typeof NodeDevices>[0]['wda']
+    masonHosts?: () => string[]
+  } = {},
 ): Unit {
   const database = new MasterDatabase(
     new DatabaseSync(path.join(root('nd-unit-'), 'master.sqlite')),
@@ -155,6 +158,7 @@ function unit(
       logs.push(line)
     },
     ...(options.wda == null ? {} : { wda: options.wda }),
+    ...(options.masonHosts == null ? {} : { masonHosts: options.masonHosts }),
   })
   holder.devices = devices
   devices.listen()
@@ -898,6 +902,39 @@ describe('Node device configuration on the master', function () {
         ['host-1', 'host-2'],
       )
       u.devices.stop()
+    })
+
+    it("pushes the cluster's Mason hosts with the setting empty, and the setting's hosts besides", async () => {
+      let hosts = ['mason.example.test', '10.0.0.5']
+      const u = unit({ masonHosts: () => hosts })
+      const link = await u.connect('mldsa65:w')
+      assert.deepEqual(u.pushes(link)[0]!.engine.installAppHosts, [
+        '10.0.0.5',
+        'mason.example.test',
+      ])
+      await u.settings.set(localOperator, 'testDevices', {
+        leaseMaxMinutes: 480,
+        reservationLeadHours: 24,
+        installAppHosts: ['builds.example.test', 'mason.example.test'],
+      })
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      assert.deepEqual(u.pushes(link)[1]!.engine.installAppHosts, [
+        '10.0.0.5',
+        'builds.example.test',
+        'mason.example.test',
+      ])
+      // The setting keeps only what it was given.
+      assert.deepEqual(u.settings.value('testDevices')?.installAppHosts, [
+        'builds.example.test',
+        'mason.example.test',
+      ])
+      hosts = []
+      u.devices.pushAll()
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      assert.deepEqual(u.pushes(link)[2]!.engine.installAppHosts, [
+        'builds.example.test',
+        'mason.example.test',
+      ])
     })
 
     it('a seed that adds install hosts reaches every node, not only the seeded one', async () => {
@@ -1644,6 +1681,221 @@ describe('Node device configuration on the master', function () {
       assert.deepEqual(audit, [{ target: fp, via: `node:${fp}` }])
       await c.until(() => shared(name) === 2 || undefined, 5000, 'the push')
       await c.stopWorker(name)
+    })
+  })
+
+  describe("the cluster's Mason hosts on a master", function () {
+    let c: Cluster
+    let pushes = 0
+    const home = (name: string): string => path.join(c.root, `${name}-daemon`)
+    /** w1's pushed `installApp.allowHosts`, once its config.json has one. */
+    const allowed = (): string[] | undefined => {
+      const file = path.join(home('w1'), 'config.json')
+      if (!existsSync(file)) return undefined
+      const config = JSON.parse(readFileSync(file, 'utf8')) as {
+        installApp?: { allowHosts?: string[] }
+      }
+      return config.installApp?.allowHosts
+    }
+    const settles = async (want: string[], label: string): Promise<void> => {
+      await c.until(
+        () => JSON.stringify(allowed()) === JSON.stringify(want) || undefined,
+        5000,
+        label,
+      )
+    }
+    /** pushAll calls during `step`, once its pushes settled. */
+    const pushAlls = async (step: () => unknown): Promise<number> => {
+      const before = pushes
+      await step()
+      await sleep(PUSH_DEBOUNCE_MS + 150)
+      return pushes - before
+    }
+    const cloudRow = (
+      name: string,
+      fields: { dns_domain?: string; dns_name?: string } = {},
+    ): void => {
+      c.master
+        .master!.database.db.prepare(
+          "INSERT INTO cloud_hosts(name,account,provider,region,size,image,dns_domain,dns_name,state,created_at,updated_at) VALUES(?,'do','digitalocean','sfo3','s-1vcpu-1gb','ubuntu-24-04-x64',?,?,'creating',1,1)",
+        )
+        .run(name, fields.dns_domain ?? null, fields.dns_name ?? null)
+    }
+    /** CloudHosts' own write, as the provisioning poll makes it. */
+    const cloudUpdate = (name: string, fields: Record<string, unknown>): void =>
+      (
+        c.master.master!.cloudHosts as unknown as {
+          update(name: string, fields: Record<string, unknown>): void
+        }
+      ).update(name, fields)
+
+    before(async () => {
+      const dir = root('nd-mason-hosts-')
+      c = await cluster(path.join(dir, 'cluster'), {
+        engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
+        workers: [{ name: 'w1' }],
+        masterOptions: { ownHosts: ['Kefir', '10.0.0.5'] },
+      })
+      const devices = c.master.master!.nodeDevices
+      const pushAll = devices.pushAll.bind(devices)
+      devices.pushAll = (): void => {
+        pushes++
+        pushAll()
+      }
+    })
+    after(async () => {
+      await c?.close()
+    })
+
+    it("U8 pushes the master's own names with the setting and origins empty, then follows the host nodes, the origins and the cloud hosts", async () => {
+      const master = c.master.master!
+      assert.equal(master.settings.value('master')?.origin, undefined)
+      assert.deepEqual(
+        master.settings.value('testDevices')?.installAppHosts ?? [],
+        [],
+      )
+      await settles(['10.0.0.5', 'kefir'], "w1's first push")
+      // A host-role node added: its address joins, and every node is pushed.
+      assert.equal(await pushAlls(async () => await c.startHost('h')), 1)
+      await settles(['10.0.0.5', '127.0.0.1', 'kefir'], 'the host node')
+      const host = c.fingerprint('h')
+      // Renamed, the list is the same: nothing is pushed for it.
+      assert.equal(
+        await pushAlls(
+          async () =>
+            await master.registry.assign(host, {
+              name: 'h2',
+              type: '',
+              labels: [],
+            }),
+        ),
+        0,
+      )
+      // The master's origin, and the same origin again.
+      assert.equal(
+        await pushAlls(
+          async () =>
+            await master.settings.set(localOperator, 'master', {
+              origin: 'https://Mason.Example.test',
+            }),
+        ),
+        1,
+      )
+      await settles(
+        ['10.0.0.5', '127.0.0.1', 'kefir', 'mason.example.test'],
+        'the master origin',
+      )
+      assert.equal(
+        await pushAlls(
+          async () =>
+            await master.settings.set(localOperator, 'master', {
+              origin: 'https://mason.example.test',
+            }),
+        ),
+        0,
+      )
+      // The host's origins come and go.
+      assert.equal(
+        await pushAlls(
+          async () =>
+            await master.settings.set(localOperator, 'host', {
+              origin: 'https://builds.example.test',
+              workerOrigin: 'https://workers.example.test',
+            }),
+        ),
+        1,
+      )
+      await settles(
+        [
+          '10.0.0.5',
+          '127.0.0.1',
+          'builds.example.test',
+          'kefir',
+          'mason.example.test',
+          'workers.example.test',
+        ],
+        'the host origins',
+      )
+      await master.settings.set(localOperator, 'host', {
+        origin: 'https://127.0.0.1',
+      })
+      await settles(
+        ['10.0.0.5', '127.0.0.1', 'kefir', 'mason.example.test'],
+        'the host origins removed',
+      )
+      // The setting adds its own.
+      await master.settings.set(localOperator, 'testDevices', {
+        leaseMaxMinutes: 480,
+        reservationLeadHours: 24,
+        installAppHosts: ['cdn.example.test'],
+      })
+      await settles(
+        [
+          '10.0.0.5',
+          '127.0.0.1',
+          'cdn.example.test',
+          'kefir',
+          'mason.example.test',
+        ],
+        'the setting',
+      )
+      assert.deepEqual(master.settings.value('testDevices')?.installAppHosts, [
+        'cdn.example.test',
+      ])
+      // The host node removed: its address goes (the host origin still
+      // names 127.0.0.1, so take it away first).
+      await master.settings.set(localOperator, 'host', {
+        origin: 'https://h.example.test',
+      })
+      assert.equal(await pushAlls(() => master.registry.remove(host)), 1)
+      await settles(
+        [
+          '10.0.0.5',
+          'cdn.example.test',
+          'h.example.test',
+          'kefir',
+          'mason.example.test',
+        ],
+        'the host node removed',
+      )
+    })
+
+    it('U8 a cloud host pushes again when it is made with a DNS name, when its poll sets its address and when that changes; a state-only write pushes nothing', async () => {
+      const master = c.master.master!
+      const base = master.masonHosts()
+      // A row with a DNS name as create writes it, then CloudHosts writes it.
+      assert.equal(
+        await pushAlls(() => {
+          cloudRow('ch', { dns_domain: 'example.test', dns_name: 'ch' })
+          cloudUpdate('ch', { state: 'creating' })
+        }),
+        1,
+      )
+      assert.deepEqual(master.masonHosts(), [...base, 'ch.example.test'].sort())
+      assert.equal(
+        await pushAlls(() => cloudUpdate('ch', { address: '203.0.113.9' })),
+        1,
+      )
+      await settles(
+        [...base, '203.0.113.9', 'ch.example.test', 'cdn.example.test'].sort(),
+        "the cloud host's address",
+      )
+      assert.equal(
+        await pushAlls(() => cloudUpdate('ch', { address: '203.0.113.10' })),
+        1,
+      )
+      assert(master.masonHosts().includes('203.0.113.10'))
+      assert(!master.masonHosts().includes('203.0.113.9'))
+      assert.equal(
+        await pushAlls(() => cloudUpdate('ch', { state: 'installing' })),
+        0,
+      )
+      // Removed: its row is written `removed`, and its names go.
+      assert.equal(
+        await pushAlls(() => cloudUpdate('ch', { state: 'removed' })),
+        1,
+      )
+      assert.deepEqual(master.masonHosts(), base)
     })
   })
 })

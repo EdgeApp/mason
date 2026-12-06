@@ -317,8 +317,14 @@ describe('Master web API: administration, Install apps and Devices', function ()
           ],
           goneFallback: { id: 'ABCDE12345', name: 'Edge' },
           signedIn: false,
+          // The master's own name and its origin's host.
+          masonHosts: master.master!.masonHosts(),
         },
       )
+      assert.deepEqual(master.master!.masonHosts(), [
+        '127.0.0.1',
+        'master.example.test',
+      ])
       const put = await f.request(
         master,
         'PUT',
