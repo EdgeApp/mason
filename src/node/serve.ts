@@ -81,9 +81,14 @@ import {
 } from './systemLog.js'
 import { LocalTail } from './localTail.js'
 import type { QueueGate } from '../master/logs/ingest.js'
-import { TestDevicesNode } from './testDevicesConfig.js'
+import { type AdbTools, TestDevicesNode } from './testDevicesConfig.js'
+import { defaultSources } from '../worker/tools/common.js'
 import { recordSeed } from './testDevicesSeed.js'
-import type { DiscoveredDevice, WdaBuilt } from '../shared/api/testDevices.js'
+import type {
+  AdbStatus,
+  DiscoveredDevice,
+  WdaBuilt,
+} from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -177,6 +182,8 @@ export interface NodeOptions {
    * it); a co-worker uses its master's. Without it no engine starts.
    */
   engine?: EngineOptions
+  /** Tests: where the node looks for adb (its login shell, `lsof`, the installer). */
+  adb?: Partial<AdbTools>
   /** Tests: the most `data` a worker's or host's log outbox holds before it drops system lines. */
   logOutboxBound?: number
   /** Worker internals for tests. */
@@ -511,16 +518,28 @@ export async function startNode(
     // and the service log's trim (set by the master's LogShipping).
     let localTail: LocalTail | undefined
     // Where its discovery reports go: the master's link, or in process on a master.
-    let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
-      false
+    let reportTo: (
+      devices: DiscoveredDevice[],
+      adb?: AdbStatus,
+    ) => boolean = (): boolean => false
     // Where a WebDriverAgent build's end goes, the same way.
     let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
     const testDevicesNode = new TestDevicesNode({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
-      report: (devices): boolean => reportTo(devices),
+      report: (devices, adb): boolean => reportTo(devices, adb),
       built: (event): boolean => builtTo(event),
       log,
+      // adb is looked for in masond's environment, and platform-tools
+      // installed into the node's own tools directory.
+      adb: {
+        env: options.engine?.env ?? process.env,
+        toolsDir: options.coWorker
+          ? path.join(dir, 'worker', 'tools')
+          : path.join(dir, 'tools'),
+        sources: options.workerOptions?.toolSources ?? defaultSources,
+        ...options.adb,
+      },
     })
     cleanup.push(() => testDevicesNode.stop())
     if (options.engine != null) {
@@ -1015,10 +1034,13 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
-      reportTo = (devices): boolean => {
+      reportTo = (devices, adb): boolean => {
         const current = nodeLinks.current()
         if (current == null || current.closed) return false
-        current.event('testDevices.discovered', { devices })
+        current.event('testDevices.discovered', {
+          devices,
+          ...(adb == null ? {} : { adb }),
+        })
         return true
       }
       builtTo = (event): boolean => {
@@ -1090,8 +1112,11 @@ export async function startNode(
       master.start(options.pollMs)
       // The master's own engine is configured under its fingerprint, in process.
       if (engine != null) {
-        reportTo = (devices): boolean => {
-          running.nodeDevices.discovered(identity.fingerprint, { devices })
+        reportTo = (devices, adb): boolean => {
+          running.nodeDevices.discovered(identity.fingerprint, {
+            devices,
+            ...(adb == null ? {} : { adb }),
+          })
           return true
         }
         builtTo = (event): boolean => {
@@ -1106,6 +1131,7 @@ export async function startNode(
               await testDevicesNode.endLeases(devices),
             wdaBuild: async (request) =>
               await testDevicesNode.wdaBuild(request),
+            restartAdb: async () => await testDevicesNode.restartAdb(),
           })
           .catch((error: unknown) =>
             log(

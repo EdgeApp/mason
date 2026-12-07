@@ -121,6 +121,38 @@ export interface WdaStatus {
   xcode?: string
 }
 
+/** Where a node's adb came from: the adb path setting, Mason's own Android SDK, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, the login shell's `PATH`, or nowhere. */
+export type AdbSource = 'setting' | 'mason' | 'androidHome' | 'path' | 'none'
+
+/** The adb a node gives its engine, as its discovery report says. */
+export interface AdbStatus {
+  path?: string
+  source: AdbSource
+  /** With no adb: `No adb on this node: …` and what to do. */
+  error?: string
+  /** The adb server on the node's adb port, when it is another adb's. */
+  foreignServer?: { pid: number; path: string }
+}
+
+/** How each source is named beside the adb it found: `Using <path> (<name>)`. */
+export const ADB_SOURCE_NAMES: Record<Exclude<AdbSource, 'none'>, string> = {
+  setting: 'this setting',
+  mason: 'Mason’s Android SDK',
+  androidHome: 'ANDROID_HOME',
+  path: 'the login shell’s PATH',
+}
+
+export const asAdbStatus = asObject<AdbStatus>({
+  path: asOptional(asString),
+  source: asValue('setting', 'mason', 'androidHome', 'path', 'none'),
+  error: asOptional(asString),
+  foreignServer: asOptional(asObject({ pid: asNumber, path: asString })),
+})
+
+/** `POST /api/v2/nodes/:fingerprint/adb/restart`: restart the node's adb server with its own adb. */
+export const adbRestartPath = (fingerprint: string): string =>
+  `/api/v2/nodes/${encodeURIComponent(fingerprint)}/adb/restart`
+
 /** What a node answered for its last configuration. */
 export interface NodeDevicesApplied {
   revision: number
@@ -141,7 +173,8 @@ export interface NodeDevicesView {
   shared: NodeDevice[]
   /** The node's last report; kept while it is away. */
   discovered: DiscoveredDeviceView[]
-  engine: { adbPath?: string }
+  /** The adb path setting, and the adb the node's last report said it uses. */
+  engine: { adbPath?: string; adb?: AdbStatus }
   applied: NodeDevicesApplied | null
   /** A change is waiting for the node: it is away, or has not answered yet. */
   pending: boolean
@@ -227,6 +260,10 @@ export interface PushedEngine {
   wda?: { teamId: string; bundleId?: string }
   installAppHosts: string[]
   aiMaxBudgetUsdPerCall?: number
+  /** The node's type, which the no-adb error names. */
+  nodeType?: string
+  /** Present when the node's type has the Android SDK licences accepted: the node may install platform-tools. */
+  android?: { nodeType: string; licencesAccepted: true }
 }
 
 /** The secrets a node uses, and only those. */
@@ -434,7 +471,10 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
       shared: asBoolean,
     }),
   ),
-  engine: asObject({ adbPath: asOptional(asString) }),
+  engine: asObject({
+    adbPath: asOptional(asString),
+    adb: asOptional(asAdbStatus),
+  }),
   applied: asEither(
     asNull,
     asObject<NodeDevicesApplied>({
