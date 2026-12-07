@@ -88,7 +88,12 @@ export class WdaSigning {
       master: MasterDatabase
       apple: Pick<
         AppleService,
-        'certificates' | 'profiles' | 'teams' | 'connect' | 'wdaCertificate'
+        | 'certificates'
+        | 'profiles'
+        | 'teams'
+        | 'connect'
+        | 'wdaCertificate'
+        | 'wdaCertificateTeams'
       >
       provisioning: {
         registerDevice(
@@ -179,6 +184,21 @@ export class WdaSigning {
     const state = this.nodes.get(fingerprint)
     if (state?.status.state !== 'building' || state.buildId == null) return
     this.unfinished(fingerprint, state)
+  }
+
+  /**
+   * The Apple teams' keys or certificates changed (an own key, an imported
+   * certificate, the apple area): a refused-certificate notice of a team
+   * WebDriverAgent no longer signs with goes, and each node whose signing
+   * failed is checked again.
+   */
+  appleChanged(): void {
+    if (this.stopped) return
+    const team = this.team()
+    for (const other of this.options.apple.wdaCertificateTeams())
+      if (other !== team) this.options.apple.wdaCertificate(other, undefined)
+    for (const [fingerprint, state] of [...this.nodes])
+      if (state.status.state === 'failed') void this.check(fingerprint)
   }
 
   /** Checks every node with WebDriverAgent again: a new profile means a new build. */

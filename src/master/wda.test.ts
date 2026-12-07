@@ -855,6 +855,44 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     )
   })
 
+  it('U15 a change to the Apple teams’ keys or certificates checks a node failed on the 409 again, and drops the notice of a team WebDriverAgent no longer signs with', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    u.apple.addCertificate(
+      fakeSigningCertificate(
+        'Apple Development: Created via API (ELSEWHERE1)',
+        TEAM,
+        { uid: 'FAKEKEY123' },
+      ).certificate,
+    )
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(
+      () => u.devices.view('mldsa65:w').wda?.state === 'failed',
+      20_000,
+      'the failed status',
+    )
+    const notices = (): string[] =>
+      u.service.notices().filter((notice) => notice.startsWith('App Store'))
+    assert.equal(notices().length, 1)
+    // An earlier team's notice goes; nothing else changed, so the node
+    // fails again with its own.
+    u.service.wdaCertificate('ZZZZZ99999', 'App Store Connect: old team')
+    u.wda.appleChanged()
+    await until(
+      () => notices().length === 1 || undefined,
+      20_000,
+      'the old team’s notice gone',
+    )
+    assert.doesNotMatch(notices()[0]!, /old team/)
+    // The certificate is revoked at Apple (or its .p12 imported): the
+    // next change builds, and the notice goes.
+    u.apple.certificates.clear()
+    u.wda.appleChanged()
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    assert.deepEqual(notices(), [])
+  })
+
   it('builds the master’s own engine in process', async () => {
     const u = await unit()
     u.macOS.set(OWN, true)

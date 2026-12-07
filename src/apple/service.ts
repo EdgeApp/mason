@@ -543,6 +543,11 @@ export class AppleService {
         .run(key, JSON.stringify(message), this.master.now())
   }
 
+  /** The teams with a `wdaCertificate` notice. */
+  wdaCertificateTeams(): string[] {
+    return this.cached('wdaCertificate:').map(([team]) => team)
+  }
+
   /** What needs a person: expiring certificates, teams not set up, WebDriverAgent's refused certificates and app IDs whose Apple setup is incomplete. */
   notices(): string[] {
     return [
