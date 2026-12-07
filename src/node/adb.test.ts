@@ -11,6 +11,7 @@ import path from 'node:path'
 import { describe, it } from 'mocha'
 import {
   ADB_PORT,
+  ADB_SERVER_STEP_MS,
   adbOnPath,
   adbPort,
   type AdbRun,
@@ -79,7 +80,11 @@ describe("A node's adb", function () {
       // Nothing anywhere but the login shell.
       assert.deepEqual(await resolve(), { path: shellAdb, source: 'path' })
       const pathAdb = stub(onPath)
-      assert.deepEqual(await resolve(), { path: pathAdb, source: 'path' })
+      // masond's own PATH is its own source, apart from the login shell's.
+      assert.deepEqual(await resolve(), {
+        path: pathAdb,
+        source: 'masond-path',
+      })
       const sdkRootAdb = stub(path.join(sdkRoot, 'platform-tools'))
       assert.deepEqual(await resolve(), {
         path: sdkRootAdb,
@@ -281,18 +286,36 @@ describe("A node's adb", function () {
       assert.equal(adbPort({ ANDROID_ADB_SERVER_PORT: 'x' }), ADB_PORT)
     })
 
-    it('restarts the server: kill-server, then start-server, with the environment; a start that fails rejects', async () => {
+    it('restarts the server: kill-server, then start-server, with the environment, each within 20 s and both by the deadline; a start that fails rejects', async () => {
       const env = { ANDROID_ADB_SERVER_PORT: '5038' }
-      const seen: Array<{ line: string; env: unknown }> = []
+      const seen: Array<{ line: string; env: unknown; timeoutMs?: number }> = []
       const run: AdbRun = async (file, args, options) => {
-        seen.push({ line: [file, ...args].join(' '), env: options?.env })
+        seen.push({
+          line: [file, ...args].join(' '),
+          env: options?.env,
+          ...(options?.timeoutMs == null
+            ? {}
+            : { timeoutMs: options.timeoutMs }),
+        })
         return { stdout: '', code: 0 }
       }
       await restartServer('/x/adb', run, env)
       assert.deepEqual(seen, [
-        { line: '/x/adb kill-server', env },
-        { line: '/x/adb start-server', env },
+        { line: '/x/adb kill-server', env, timeoutMs: ADB_SERVER_STEP_MS },
+        { line: '/x/adb start-server', env, timeoutMs: ADB_SERVER_STEP_MS },
       ])
+      assert.equal(ADB_SERVER_STEP_MS, 20_000)
+      // A deadline closer than a step shortens the steps; one passed refuses.
+      seen.length = 0
+      await restartServer('/x/adb', run, env, Date.now() + 5000)
+      assert(seen.every((call) => (call.timeoutMs ?? 0) <= 5000))
+      assert(seen.every((call) => (call.timeoutMs ?? 0) > 4000))
+      seen.length = 0
+      await assert.rejects(
+        restartServer('/x/adb', run, env, Date.now() - 1),
+        /\/x\/adb did not restart its server in time/,
+      )
+      assert.deepEqual(seen, [])
       await assert.rejects(
         restartServer('/x/adb', recorder({ '/x/adb kill-server': {} })),
         /\/x\/adb start-server failed \(exit 1\)/,
@@ -328,17 +351,24 @@ describe("A node's adb", function () {
       `${start} Accept the Android SDK licences for node type mac in Settings → Node types and install Java (a stage's tools.java), or set the adb path.`,
     )
     assert.equal(
-      noAdbError({ licencesAccepted: false, java: true }),
-      `${start} Accept the Android SDK licences for this node's type in Settings → Node types, or set the adb path.`,
+      noAdbError({ licencesAccepted: false, nodeType: 'mac', java: true }),
+      `${start} Accept the Android SDK licences for node type mac in Settings → Node types, or set the adb path.`,
     )
     assert.equal(
-      noAdbError({ licencesAccepted: true, java: false }),
+      noAdbError({ licencesAccepted: true, nodeType: 'mac', java: false }),
       `${start} Install Java (a stage's tools.java), or set the adb path.`,
     )
     assert.equal(
-      noAdbError({ licencesAccepted: true, java: true }),
+      noAdbError({ licencesAccepted: true, nodeType: 'mac', java: true }),
       `${start} Set the adb path.`,
     )
+    // No node type (a master's own engine with no worker beside it): no
+    // licences to accept, so only the adb path.
+    for (const nodeType of [undefined, ''])
+      assert.equal(
+        noAdbError({ licencesAccepted: false, nodeType, java: false }),
+        `${start} Set the adb path.`,
+      )
     assert.equal(
       noAdbError({
         licencesAccepted: true,

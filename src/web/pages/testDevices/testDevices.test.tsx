@@ -1102,9 +1102,10 @@ describe('Test devices → Nodes', () => {
   it('U23 shows the adb in use and its source under the adb path, the no-adb error beside it, and a foreign server with Restart', async () => {
     const wording = {
       setting: 'this setting',
-      mason: 'Mason’s Android SDK',
+      mason: "Mason's Android SDK",
       androidHome: 'ANDROID_HOME',
-      path: 'the login shell’s PATH',
+      'masond-path': "masond's PATH",
+      path: "the login shell's PATH",
     } as const
     for (const [source, name] of Object.entries(wording)) {
       cleanup()

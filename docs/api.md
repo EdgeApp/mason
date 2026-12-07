@@ -3810,21 +3810,29 @@ adb's directory first on its engine's `PATH` (restarting the engine only
 when that changed). With none, and with the Android SDK licences accepted
 for the node's type (Settings → Node types) and a JDK Mason installed (a
 stage's `tools.java`, or the node type's `software.java`), the node installs
-`platform-tools` into its own SDK once per start, then looks again; a JDK
-installed later is noticed within a minute.
+`platform-tools` into its own SDK, one install at a time with its worker's
+own installs into that tools directory, then looks again: once per start,
+and again when the licences or the JDKs change (a failed install is
+reported until then, and the current reasons after); a JDK installed later
+is noticed within a minute.
 
 `engine.adb` is the adb the node's last report named: `path` and `source`
-(`setting`, `mason`, `androidHome`, `path`, or `none`), and with none an
-`error`: `No adb on this node: Android phones can't be found.` followed by
-what to do (`Accept the Android SDK licences for node type <type> in
-Settings → Node types` and/or `install Java (a stage's tools.java)`, or `Set
-the adb path`), or the failed install's message. `foreignServer` is the adb
+(`setting`, `mason`, `androidHome`, `masond-path` for masond's own `PATH`,
+`path` for the login shell's, or `none`), and with none an `error`: `No adb
+on this node: Android phones can't be found.` followed by what to do
+(`Accept the Android SDK licences for node type <type> in Settings → Node
+types` and/or `install Java (a stage's tools.java)`, or `Set the adb
+path`; only `Set the adb path` on a node with no node type, such as a
+master's engine with no worker beside it), or the failed install's
+message. `foreignServer` is the adb
 server listening on the adb port (5037, or masond's
 `ANDROID_ADB_SERVER_PORT`) when it is another adb's (`lsof`), which the node
 logs once per pid: phones plugged in later may not be found.
 `POST /api/v2/nodes/:fingerprint/adb/restart` (`testDevices.manage`; `master`
 names the master's own engine) runs the node's `adb kill-server` and `adb
-start-server` and answers its `engine.adb` after it. A node of an earlier
+start-server` (20 s each, 50 s in all, after any adb resolution already
+running) and answers its `engine.adb` after it; while the node installs
+`platform-tools` it is refused at once. A node of an earlier
 release has no such request: 409 `Update <node> to restart its adb server
 from here`; a node that is not connected is 409; any other failure (no adb
 to restart with, a start that fails) is 502 with its message. An older

@@ -121,8 +121,14 @@ export interface WdaStatus {
   xcode?: string
 }
 
-/** Where a node's adb came from: the adb path setting, Mason's own Android SDK, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, the login shell's `PATH`, or nowhere. */
-export type AdbSource = 'setting' | 'mason' | 'androidHome' | 'path' | 'none'
+/** Where a node's adb came from: the adb path setting, Mason's own Android SDK, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, masond's own `PATH`, the login shell's `PATH`, or nowhere. */
+export type AdbSource =
+  | 'setting'
+  | 'mason'
+  | 'androidHome'
+  | 'masond-path'
+  | 'path'
+  | 'none'
 
 /** The adb a node gives its engine, as its discovery report says. */
 export interface AdbStatus {
@@ -137,14 +143,22 @@ export interface AdbStatus {
 /** How each source is named beside the adb it found: `Using <path> (<name>)`. */
 export const ADB_SOURCE_NAMES: Record<Exclude<AdbSource, 'none'>, string> = {
   setting: 'this setting',
-  mason: 'Mason’s Android SDK',
+  mason: "Mason's Android SDK",
   androidHome: 'ANDROID_HOME',
-  path: 'the login shell’s PATH',
+  'masond-path': "masond's PATH",
+  path: "the login shell's PATH",
 }
 
 export const asAdbStatus = asObject<AdbStatus>({
   path: asOptional(asString),
-  source: asValue('setting', 'mason', 'androidHome', 'path', 'none'),
+  source: asValue(
+    'setting',
+    'mason',
+    'androidHome',
+    'masond-path',
+    'path',
+    'none',
+  ),
   error: asOptional(asString),
   foreignServer: asOptional(asObject({ pid: asNumber, path: asString })),
 })

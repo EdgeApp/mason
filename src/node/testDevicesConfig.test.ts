@@ -33,6 +33,7 @@ import { EngineSupervisor } from './engine.js'
 import type { InstalledXcode } from './xcodeChoice.js'
 import { platformOs } from '../worker/baseInventory.js'
 import { defaultSources, writeMarker } from '../worker/tools/common.js'
+import { lockToolsDir } from '../worker/tools/lock.js'
 import type { AdbRun } from './adb.js'
 import {
   type AdbTools,
@@ -40,6 +41,7 @@ import {
   ownDevices,
   findXctestrun,
   parseXcodeMajor,
+  RESTART_ADB_MS,
   runXcodebuild,
   seedConfig,
   signWdaTargets,
@@ -1715,12 +1717,12 @@ describe("A node's adb (U21)", function () {
     return file
   }
   /** A JDK Mason installed: `<tools>/java/<version>` with its marker. */
-  const jdk = (toolsDir: string): void => {
-    const dir = path.join(toolsDir, 'java', '21.0.5')
+  const jdk = (toolsDir: string, version = '21.0.5'): void => {
+    const dir = path.join(toolsDir, 'java', version)
     mkdirSync(dir, { recursive: true })
     writeMarker(dir, {
       tool: 'java',
-      version: '21.0.5',
+      version,
       digest: 'x',
       source: 'test',
       installed: 1,
@@ -1769,12 +1771,13 @@ describe("A node's adb (U21)", function () {
         }
       },
     })
-    // Before a push the node knows no accepted licences: none, and why.
+    // Before a push the node knows no node type: none, and only the adb
+    // path to set.
     await h.node.adbSettled()
     assert.equal(h.node.adb?.source, 'none')
     assert.equal(
       h.node.adb?.error,
-      "No adb on this node: Android phones can't be found. Accept the Android SDK licences for this node's type in Settings → Node types, or set the adb path.",
+      "No adb on this node: Android phones can't be found. Set the adb path.",
     )
     await until(
       () => h.adbReports.some((adb) => adb?.source === 'none'),
@@ -1800,7 +1803,7 @@ describe("A node's adb (U21)", function () {
     assert(h.lines.includes('adb: Installed Android packages platform-tools'))
     assert(!h.lines.some((line) => line.includes('noise')))
     assert(
-      h.lines.includes(`adb: using ${sdkAdb(h.dir)} (Mason’s Android SDK)`),
+      h.lines.includes(`adb: using ${sdkAdb(h.dir)} (Mason's Android SDK)`),
     )
     await until(() => fakeEngineStarts(h.home).length === 2, 20_000, 'restart')
     await until(() => h.engine.status().state === 'running')
@@ -1875,8 +1878,122 @@ describe("A node's adb (U21)", function () {
       h.node.adb?.error,
       `${start} Installing Android platform-tools failed: dl.google.com is unreachable`,
     )
+    // Another JDK since: tried again.
+    jdk(path.join(h.dir, 'tools'), '22.0.1')
+    await h.node.apply(config(5, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs, 2)
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Installing Android platform-tools failed: dl.google.com is unreachable`,
+    )
+    // The licences no longer accepted: the current reason, not the old failure.
+    await h.node.apply(config(6, { engine: { ...ENGINE, nodeType: 'mac' } }))
+    await h.node.adbSettled()
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Accept the Android SDK licences for node type mac in Settings → Node types, or set the adb path.`,
+    )
+    // Accepted again: tried again.
+    await h.node.apply(config(7, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs, 3)
     // Only the engine's own start: no adb, no restart.
     assert.equal(fakeEngineStarts(h.home).length, 1)
+  })
+
+  it('installs platform-tools while it holds the tools directory; restartAdb is refused while it installs, and otherwise runs in turn within the link timeout', async () => {
+    let installs = 0
+    let finish!: () => void
+    const installed = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const gate: { closed?: Promise<void> } = {}
+    const calls: Array<{ line: string; timeoutMs?: number }> = []
+    const h = await harness('adb-lock', {
+      adb: (dir) => {
+        jdk(path.join(dir, 'worker', 'tools'))
+        return {
+          env: {},
+          toolsDir: path.join(dir, 'worker', 'tools'),
+          sources: defaultSources,
+          run: async (
+            file,
+            args,
+            options,
+          ): Promise<{ stdout: string; code: number }> => {
+            const line = [file, ...args].join(' ')
+            calls.push({
+              line,
+              ...(options?.timeoutMs == null
+                ? {}
+                : { timeoutMs: options.timeoutMs }),
+            })
+            return {
+              stdout: '',
+              code: /(kill|start)-server$/.test(line) ? 0 : 1,
+            }
+          },
+          loginShell: async (): Promise<undefined> => {
+            await gate.closed
+            return undefined
+          },
+          install: async (): Promise<string> => {
+            installs++
+            await installed
+            stub(sdkAdb(dir))
+            return 'platform-tools'
+          },
+        }
+      },
+    })
+    await until(
+      () => h.adbReports.some((adb) => adb?.source === 'none'),
+      20_000,
+      'the no-adb report',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await h.node.adbSettled()
+    // A worker's install holds the tools directory; the next resolution
+    // waits in the login shell.
+    let open!: () => void
+    gate.closed = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const release = await lockToolsDir(path.join(h.dir, 'worker', 'tools'))
+    await h.node.apply(config(1, { engine: ACCEPTED }))
+    // A restart waits its turn behind that resolution, and is refused
+    // once the resolution starts installing.
+    const waiting = h.node.restartAdb()
+    const refusal =
+      /w is installing Android platform-tools; restart its adb server once that is done/
+    const refused = assert.rejects(waiting, refusal)
+    open()
+    await refused
+    // The node's install waits for the worker's.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(installs, 0)
+    // Refused at once meanwhile.
+    await assert.rejects(h.node.restartAdb(), refusal)
+    release()
+    await until(() => installs === 1, 20_000, 'the install')
+    await assert.rejects(h.node.restartAdb(), refusal)
+    finish()
+    await h.node.adbSettled()
+    assert.equal(h.node.adb?.source, 'mason')
+    assert(!calls.some((call) => call.line.endsWith('-server')))
+    // Installed: a restart runs, each step within 20 s.
+    assert.deepEqual(await h.node.restartAdb(), {
+      path: sdkAdb(h.dir),
+      source: 'mason',
+    })
+    const steps = calls.filter((call) => call.line.endsWith('-server'))
+    assert.deepEqual(
+      steps.map((call) => call.line),
+      [`${sdkAdb(h.dir)} kill-server`, `${sdkAdb(h.dir)} start-server`],
+    )
+    assert(steps.every((call) => call.timeoutMs! <= 20_000))
+    assert(RESTART_ADB_MS < 60_000)
   })
 
   it('a JDK installed after the push is found by the discovery poll, which installs platform-tools without another push', async () => {
@@ -1930,7 +2047,7 @@ describe("A node's adb (U21)", function () {
     })
     await h.node.adbSettled()
     assert.deepEqual(h.node.adb, { path: shellAdb, source: 'path' })
-    assert(h.lines.includes(`adb: using ${shellAdb} (the login shell’s PATH)`))
+    assert(h.lines.includes(`adb: using ${shellAdb} (the login shell's PATH)`))
     // The engine runs with its directory first: from its first start when
     // the shell answered before the spawn, else after one restart.
     const last = (): string | undefined =>
@@ -1975,7 +2092,8 @@ describe("A node's adb (U21)", function () {
     await until(() => again.engine.status().state === 'running')
     await again.node.adbSettled()
     // masond's own PATH finds it: the engine inherits it, no prefix.
-    assert.deepEqual(again.node.adb, { path: shellAdb, source: 'path' })
+    assert.deepEqual(again.node.adb, { path: shellAdb, source: 'masond-path' })
+    assert(again.lines.includes(`adb: using ${shellAdb} (masond's PATH)`))
     assert.equal(fakeEngineStarts(again.home).length, 1)
     assert(
       !fakeEngineStarts(again.home)[0]!.path!.startsWith(

@@ -1,5 +1,6 @@
 // The node's adb: where it is (the setting, Mason's own Android SDK,
-// ANDROID_HOME or ANDROID_SDK_ROOT, else the PATH a login shell sets up),
+// ANDROID_HOME or ANDROID_SDK_ROOT, masond's own PATH, else the PATH a
+// login shell sets up),
 // the adb server listening on the node's adb port when it is another adb's,
 // and a restart of that server.
 import { execFile } from 'node:child_process'
@@ -11,6 +12,8 @@ import type { AdbSource } from '../shared/api/testDevices.js'
 export const LOGIN_SHELL_MS = 5000
 /** adb's own default server port. */
 export const ADB_PORT = 5037
+/** How long each of `adb kill-server` and `adb start-server` may take. */
+export const ADB_SERVER_STEP_MS = 20_000
 
 /** Runs a program to its end: its standard output, and its exit code (null when it was killed). */
 export type AdbRun = (
@@ -130,7 +133,7 @@ export function resolveLocalAdb(input: {
     if (executable(candidate)) return { path: candidate, source: 'androidHome' }
   }
   const onPath = adbOnPath(input.env.PATH)
-  return onPath == null ? undefined : { path: onPath, source: 'path' }
+  return onPath == null ? undefined : { path: onPath, source: 'masond-path' }
 }
 
 /**
@@ -232,15 +235,24 @@ export async function foreignServer(
   return { pid, path: program }
 }
 
-/** `<adb> kill-server`, then `<adb> start-server`; a start that fails rejects with its exit. */
+/**
+ * `<adb> kill-server`, then `<adb> start-server`, each within
+ * `ADB_SERVER_STEP_MS` and both by `deadline` (epoch ms) when given; a
+ * start that fails, or no time left for it, rejects.
+ */
 export async function restartServer(
   adb: string,
   run: AdbRun,
   env?: NodeJS.ProcessEnv,
+  deadline = Infinity,
 ): Promise<void> {
-  const options = { ...(env == null ? {} : { env }), timeoutMs: 30_000 }
-  await run(adb, ['kill-server'], options)
-  const started = await run(adb, ['start-server'], options)
+  const options = (): { env?: NodeJS.ProcessEnv; timeoutMs: number } => {
+    const left = Math.min(ADB_SERVER_STEP_MS, deadline - Date.now())
+    if (left <= 0) throw new Error(`${adb} did not restart its server in time`)
+    return { ...(env == null ? {} : { env }), timeoutMs: left }
+  }
+  await run(adb, ['kill-server'], options())
+  const started = await run(adb, ['start-server'], options())
   if (started.code !== 0)
     throw new Error(
       `${adb} start-server failed (${started.code == null ? 'timed out' : `exit ${started.code}`})`,
@@ -253,7 +265,9 @@ export const NO_ADB = "No adb on this node: Android phones can't be found."
 /**
  * The no-adb error, with what to do: accept the node type's licences
  * and/or install Java (then Mason installs platform-tools itself), or set
- * the adb path; after an install that failed, its failure.
+ * the adb path; after an install that failed, its failure. A node with
+ * no node type (a master's own engine without a worker beside it) has no
+ * licences to accept: only the adb path.
  */
 export function noAdbError(input: {
   licencesAccepted: boolean
@@ -263,12 +277,12 @@ export function noAdbError(input: {
 }): string {
   if (input.installError != null)
     return `${NO_ADB} Installing Android platform-tools failed: ${input.installError}`
+  if (input.nodeType == null || input.nodeType === '')
+    return `${NO_ADB} Set the adb path.`
   const steps: string[] = []
   if (!input.licencesAccepted)
     steps.push(
-      input.nodeType == null || input.nodeType === ''
-        ? "Accept the Android SDK licences for this node's type in Settings → Node types"
-        : `Accept the Android SDK licences for node type ${input.nodeType} in Settings → Node types`,
+      `Accept the Android SDK licences for node type ${input.nodeType} in Settings → Node types`,
     )
   if (!input.java)
     steps.push(
