@@ -534,15 +534,16 @@ export class AppleSetup {
   }
 
   /**
-   * Revokes this master's earlier keys, then makes, downloads and stores a
-   * new one, marked as made by Mason. The team is already selected.
+   * Makes, downloads and stores a new key, marked as made by Mason, then
+   * revokes this master's earlier keys: a failure before the new key is
+   * stored leaves the stored key, and every earlier one, as they were.
+   * The team is already selected.
    */
   private async newKey(
     web: AppleWeb,
     team: AppleWebTeam,
     earlier: Array<{ id: string }>,
   ): Promise<string> {
-    for (const old of earlier) await web.revokeApiKey(old.id)
     const made = await web.createApiKey(this.keyName)
     const privateKey = await web.downloadKey(made.id)
     await this.options.saveTeamKey(team.id, {
@@ -552,6 +553,8 @@ export class AppleSetup {
       name: team.name,
       createdByMason: true,
     })
+    for (const old of earlier)
+      if (old.id !== made.id) await web.revokeApiKey(old.id)
     return made.id
   }
 

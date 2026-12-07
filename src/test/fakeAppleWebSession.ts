@@ -46,6 +46,8 @@ export class FakeAppleWebSession {
   refuse: number | undefined
   /** With `refuse`, only to the calls to these paths. */
   refusePath: RegExp | undefined
+  /** Answer this status to a request for a new key. */
+  refuseCreate: number | undefined
   readonly calls: string[] = []
   /** The next keys Apple makes, as a fake App Store Connect API trusts them; else new ones. */
   readonly nextKeys: Array<{ keyId: string; privateKey: string }> = []
@@ -166,6 +168,7 @@ export class FakeAppleWebSession {
         meta: { paging: { total: this.keys.length, limit: 200 } },
       })
     if (route === 'POST /iris/v1/apiKeys') {
+      if (this.refuseCreate != null) return json(this.refuseCreate, {})
       const attributes = (
         body as unknown as {
           data: { attributes: { nickname: string; roles: string[] } }

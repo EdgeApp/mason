@@ -185,6 +185,37 @@ describe('Apple setup from an Apple ID', () => {
     assert.equal(keys.get('ABCDE12345')!.keyId, replaced.keyId)
   })
 
+  it('U17 a key that cannot be made leaves the stored key active: this master’s earlier keys are revoked only once the new one is stored', async () => {
+    const { apple, setup, keys } = harness()
+    const first = await setup.setup()
+    // The stored key is this master's own, so ownKey would revoke it.
+    apple.refuseCreate = 500
+    await assert.rejects(setup.ownKey('ABCDE12345'), /500/)
+    assert.equal(
+      apple.keys.find((key) => key.id === first.keyId)!.active,
+      true,
+    )
+    assert.equal(keys.get('ABCDE12345')!.keyId, first.keyId)
+    assert(!apple.calls.some((call) => call.startsWith('PATCH ')))
+    // Made and stored: the earlier key goes after.
+    apple.refuseCreate = undefined
+    const own = await setup.ownKey('ABCDE12345')
+    assert.notEqual(own.keyId, first.keyId)
+    assert.equal(keys.get('ABCDE12345')!.keyId, own.keyId)
+    assert.equal(
+      apple.keys.find((key) => key.id === first.keyId)!.active,
+      false,
+    )
+    assert.equal(apple.keys.find((key) => key.id === own.keyId)!.active, true)
+    const order = apple.calls.filter((call) =>
+      /^(POST|PATCH) \/iris\/v1\/apiKeys/.test(call),
+    )
+    assert.deepEqual(order.slice(-2), [
+      'POST /iris/v1/apiKeys',
+      `PATCH /iris/v1/apiKeys/${first.keyId}`,
+    ])
+  })
+
   it('U8.4 an Apple ID without the role, and a team without API access, stop setup saying what to do', async () => {
     const { apple, setup } = harness()
     apple.refuse = 403

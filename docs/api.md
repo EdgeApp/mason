@@ -2096,10 +2096,12 @@ status`, the dashboard and Settings → Apple, until a later setup of that
   be shared with another Mason master." with a "Make this master its own
   key" button.
 - **`POST …/teams/:team/own-key`** runs in turn with team setups: it
-  selects the team's App Store Connect provider, revokes only this master's
-  earlier `Mason <fp>` keys (a key entered by hand stays active for whoever
-  else uses it), makes and downloads a new `Mason <fp>` key and stores it
-  with `createdByMason`, whether or not the stored key still worked. It is
+  selects the team's App Store Connect provider, makes and downloads a new
+  `Mason <fp>` key and stores it with `createdByMason`, whether or not the
+  stored key still worked, and only then revokes this master's earlier
+  `Mason <fp>` keys (a key entered by hand stays active for whoever else
+  uses it), so a failure before the new key is stored leaves the stored
+  key as it was. It is
   audited as `apple.ownKey`. 404 when no key is stored for the team (set
   it up instead). 409 while the Apple ID is signed out, or for a team
   disconnected from this master (`<name> is disconnected from this master:
