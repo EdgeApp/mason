@@ -313,6 +313,100 @@ describe('Settings → Test devices', () => {
     ])
   })
 
+  it('names a team with no name by its ID alone, and offers Automatic for the only stored team even when it is the one chosen', async () => {
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          appleTeam: 'ABCDE12345',
+          aiChecks: false,
+          installAppHosts: [],
+        },
+        [TEST_DEVICES_CONTEXT]: {
+          teams: [{ id: 'ABCDE12345', name: 'Edge', state: 'ready' }],
+          automatic: { id: 'ABCDE12345', name: 'Edge' },
+          signedIn: true,
+        },
+      },
+      'manager',
+    )
+    let section = await card(/^Test devices/)
+    await until(() => optionNames(section).length === 2, 'the teams')
+    assert.deepEqual(optionNames(section), [
+      'Automatic (Edge)',
+      'Edge — ABCDE12345',
+    ])
+    assert.equal(value(section, /^Apple team/), 'ABCDE12345')
+    cleanup()
+    // The master names a stored team with no name by its ID: not `ID — ID`.
+    openSettings(
+      {
+        [TEST_DEVICES_CONTEXT]: {
+          teams: [
+            { id: 'SOLO000001', name: 'SOLO000001', state: 'ready' },
+            { id: 'LAB0000001', name: 'LAB0000001', state: 'noKey' },
+          ],
+          automatic: { id: 'SOLO000001', name: 'SOLO000001' },
+          signedIn: true,
+        },
+      },
+      'manager',
+    )
+    section = await card(/^Test devices/)
+    await until(() => optionNames(section).length === 3, 'the teams')
+    assert.deepEqual(optionNames(section), [
+      'Automatic (SOLO000001)',
+      'SOLO000001',
+      'LAB0000001 (set up in Settings → Apple)',
+    ])
+  })
+
+  it('shows a save the master normalizes to the stored value as saved, with no Save or Cancel', async () => {
+    const write = recorder((body) => ({
+      status: 200,
+      body: {
+        ...(body as Record<string, unknown>),
+        installAppHosts: (
+          body as { installAppHosts: string[] }
+        ).installAppHosts.map((host) => host.toLowerCase()),
+      },
+    }))
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          aiChecks: false,
+          installAppHosts: ['a.example'],
+        },
+        [`PUT ${TEST_DEVICES}`]: write.reply,
+      },
+      'manager',
+    )
+    const section = await card(/^Test devices/)
+    await within(section).findByDisplayValue('a.example')
+    type(section, /^Other hosts installApp may download from/, 'A.Example')
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    await toasted('Test devices saved')
+    assert.deepEqual(write.bodies, [
+      {
+        leaseMaxMinutes: 480,
+        reservationLeadHours: 24,
+        aiChecks: false,
+        installAppHosts: ['A.Example'],
+      },
+    ])
+    await until(
+      () =>
+        value(section, /^Other hosts installApp may download from/) ===
+          'a.example' &&
+        within(section).queryByRole('button', { name: 'Save' }) == null &&
+        within(section).queryByRole('button', { name: 'Cancel' }) == null,
+      'the saved value, with nothing to save',
+    )
+  })
+
   it('keeps the stored team when the teams cannot be read', async () => {
     openSettings(
       {

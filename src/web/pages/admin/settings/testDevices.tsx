@@ -88,7 +88,10 @@ export function testDevicesInput(fields: Fields): {
   }
 }
 
-/** A team as the picker says it: its name and ID. */
+/**
+ * A team as the picker says it: its name and ID, or its ID alone for a
+ * team with no name (the master names it by its ID).
+ */
 const named = (team: { id: string; name: string }): string =>
   team.name === team.id ? team.id : `${team.name} — ${team.id}`
 
@@ -242,7 +245,9 @@ function TestDevicesForm({
   const client = useApi()
   const toast = useToast()
   const actions = useActions()
-  const stored = fieldsOf(setting)
+  // The stored value; a save sets it from the master's answer, so a value
+  // it normalizes to the one already stored (no new read) shows saved.
+  const [stored, setStored] = useState(() => fieldsOf(setting))
   const [fields, setFields] = useState(stored)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set =
@@ -263,9 +268,14 @@ function TestDevicesForm({
     setErrors(input.errors)
     if (input.value == null) return
     const ok = await actions.run('testDevices', async () => {
-      await client.put(TEST_DEVICES_SETTINGS_PATH, asTestDevicesSetting, {
-        body: input.value,
-      })
+      const answer = await client.put(
+        TEST_DEVICES_SETTINGS_PATH,
+        asTestDevicesSetting,
+        { body: input.value },
+      )
+      const now = fieldsOf(answer)
+      setStored(now)
+      setFields(now)
     })
     if (!ok) return
     toast({ text: 'Test devices saved', icon: 'check_circle' })
