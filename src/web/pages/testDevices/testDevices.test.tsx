@@ -21,7 +21,7 @@ import {
   typeOf,
 } from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
-import { rereading } from './NodeEditor.js'
+import { descriptorsOf, rereading, type DeviceEntry } from './NodeEditor.js'
 import { settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
@@ -571,7 +571,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.change(within(sheet).getByLabelText(/^Minutes/), {
         target: { value: 'x' },
       })
@@ -607,7 +609,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
       await within(sheet).findByText('a-1 is leased')
     })
@@ -663,7 +667,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
       await within(sheet).findByText(message)
     })
@@ -1272,7 +1278,9 @@ describe('Test devices → Nodes', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
     sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
-    group = await within(sheet).findByRole('group', { name: 'This node’s adb' })
+    group = await within(sheet).findByRole('group', {
+      name: 'This node’s adb',
+    })
     assert.equal(
       within(group).getByText(/^Another adb server/).textContent,
       'Another adb server (/opt/homebrew/bin/adb, pid 66344) is running',
@@ -1824,6 +1832,39 @@ describe('Test devices → Nodes → the node editor', () => {
     )
   })
 
+  it('says a found phone that lists no model or OS (not ready) by what it was last seen as', () => {
+    const entry = {
+      id: 'RFCW208HXPL',
+      found: {
+        id: 'RFCW208HXPL',
+        platform: 'android',
+        kind: 'device',
+        state: 'unauthorized',
+        ready: false,
+      },
+      stored: stored('RFCW208HXPL', {
+        lastSeen: {
+          platform: 'android',
+          model: 'SM-S911U',
+          osVersion: '16',
+          at: 1,
+        },
+      }),
+      waiting: false,
+      unsaved: false,
+    } as unknown as DeviceEntry
+    assert.equal(descriptorsOf(entry), 'Android · SM-S911U · 16')
+    // What the engine lists now wins over what was last seen.
+    assert.equal(
+      descriptorsOf({
+        ...entry,
+        found: { ...entry.found!, model: 'SM-S921U', osVersion: '17' },
+      }),
+      'Android · SM-S921U · 17',
+    )
+    assert.equal(descriptorsOf({ ...entry, stored: undefined }), 'Android')
+  })
+
   it('U35 ArrowDown, ArrowUp, Home and End move through the list and Enter chooses; the screen shares and unshares with a name and a description', async () => {
     const puts: Array<{ devices: unknown[] }> = []
     const sheet = await openEditor({
@@ -1970,10 +2011,9 @@ describe('Test devices → Nodes → the node editor', () => {
 })
 
 describe('Test devices → Devices tab, a device not ready', () => {
-  it('reads the table again every 3 s while a device is not ready, so an approved phone turns ready in place, and stops once every device is', async () => {
+  it('reads the table again every 3 s while it lists a physical phone, so one that turns unauthorized, and then is approved, changes in place', async () => {
     notReadyTiming.ms = 40
-    let approved = false
-    let reads = 0
+    let approved = true
     const listed = (): unknown => ({
       ok: true,
       devices: [
@@ -1983,13 +2023,9 @@ describe('Test devices → Devices tab, a device not ready', () => {
           localId: 'RFCW208HXPL',
           platform: 'android',
           kind: 'device',
+          name: 'Galaxy S23',
           ...(approved
-            ? {
-                name: 'Galaxy S23',
-                state: 'device',
-                ready: true,
-                available: true,
-              }
+            ? { state: 'device', ready: true, available: true }
             : {
                 state: 'unauthorized',
                 ready: false,
@@ -2001,23 +2037,65 @@ describe('Test devices → Devices tab, a device not ready', () => {
       ],
     })
     open('developer', 'master', {
+      [`${API}/devices`]: () => new Response(JSON.stringify(listed())),
+    })
+    await table()
+    const lease = (): HTMLElement | null =>
+      within(row('RFCW208HXPL@w1')).queryByRole('button', {
+        name: 'Lease Galaxy S23',
+      })
+    await until(
+      () => row('RFCW208HXPL@w1') != null && lease() != null,
+      'the ready phone, with Lease',
+    )
+    approved = false
+    await until(
+      () =>
+        /Allow USB debugging/.test(row('RFCW208HXPL@w1').textContent!) &&
+        lease() == null,
+      'the phone not ready, with no Lease',
+    )
+    approved = true
+    await until(() => lease() != null, 'the phone ready again, with Lease')
+  })
+
+  it('reads the table again while a device is not ready, and not while it lists only ready devices that are not phones', async () => {
+    notReadyTiming.ms = 40
+    let booted = false
+    let reads = 0
+    const listed = (): unknown => ({
+      ok: true,
+      devices: [
+        {
+          id: 'emulator-5554@w1',
+          hub: 'w1',
+          localId: 'emulator-5554',
+          platform: 'android',
+          kind: 'emulator',
+          name: 'Pixel 9',
+          ...(booted
+            ? { state: 'device', ready: true, available: true }
+            : { state: 'offline', ready: false, available: false }),
+        },
+      ],
+    })
+    open('developer', 'master', {
       [`${API}/devices`]: () => {
         reads++
         return new Response(JSON.stringify(listed()))
       },
     })
     await table()
-    await until(() => row('RFCW208HXPL@w1') != null, 'the phone’s row')
-    assert.match(row('RFCW208HXPL@w1').textContent!, /Allow USB debugging/)
+    await until(() => row('emulator-5554@w1') != null, 'the emulator’s row')
     const before = reads
     await until(() => reads >= before + 2, 'reads while not ready')
-    approved = true
+    booted = true
     await until(
       () =>
-        within(row('RFCW208HXPL@w1')).queryByRole('button', {
-          name: 'Lease Galaxy S23',
+        within(row('emulator-5554@w1')).queryByRole('button', {
+          name: 'Lease Pixel 9',
         }) != null,
-      'the phone ready, with Lease',
+      'the emulator ready, with Lease',
     )
     const settled = reads
     await new Promise((resolve) => setTimeout(resolve, 200))

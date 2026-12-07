@@ -254,16 +254,24 @@ export function titleOf(entry: DeviceEntry): string {
   return named?.trim() ?? entry.id
 }
 
-/** `Android · SM-S911U · 16`: from the found device, else from what it was last seen as. */
+/**
+ * `Android · SM-S911U · 16`: each from the found device, else from what it
+ * was last seen as (a phone not ready lists no model or OS).
+ */
 export function descriptorsOf(entry: DeviceEntry): string {
-  const source = entry.found ?? entry.stored?.lastSeen
-  if (source == null) return ''
+  const found = entry.found
+  const seen = entry.stored?.lastSeen
+  const either = (
+    field: 'platform' | 'model' | 'osVersion',
+  ): string | undefined =>
+    [found?.[field], seen?.[field]].find((part) => part != null && part !== '')
+  const platform = either('platform')
   return [
-    source.platform == null ? undefined : platformName(source.platform),
-    source.model,
-    source.osVersion,
+    platform == null ? undefined : platformName(platform),
+    either('model'),
+    either('osVersion'),
   ]
-    .filter((part) => part != null && part !== '')
+    .filter((part) => part != null)
     .join(' · ')
 }
 

@@ -2,7 +2,8 @@
 // device the cluster shares, with its type, its node, its current lease
 // (the holder's name, the label, the time left) and its upcoming
 // reservations; cards on a narrow screen. It follows the engine's events
-// (live.ts), and reads again every 3 s while a device is not ready. A viewer with testDevices.lease leases a free device, releases
+// (live.ts), and reads again every 3 s while it lists a physical device or
+// one not ready. A viewer with testDevices.lease leases a free device, releases
 // and views their own; testDevices.manage ends another's lease. "Open node"
 // opens a worker's own page through a device ticket.
 import {
@@ -45,7 +46,7 @@ import { useToast } from '../../ui/Toast.js'
 import { useDeviceFeed, type FeedEvent } from './live.js'
 import { Viewer } from './Viewer.js'
 
-/** How often the table is read while a device it lists is not ready; a test shortens it. */
+/** How often the table is read while it lists a physical device or one not ready; a test shortens it. */
 export const notReadyTiming = { ms: 3_000 }
 
 /** The device's node: the part of its id after the last `@`. */
@@ -571,13 +572,16 @@ export function DevicesTab(): JSX.Element {
   }
   useDeviceFeed(refresh, onEvent)
   // The engine sends no event when a phone's connection state changes (a
-  // phone allowed USB debugging): while one is not ready, read again.
-  const waiting = list.some((device) => device.ready === false)
+  // phone allowed USB debugging, or one that turned unauthorized): while the
+  // table lists a physical device, or one not ready, read again.
+  const watching = list.some(
+    (device) => device.kind === 'device' || device.ready === false,
+  )
   useEffect(() => {
-    if (!waiting) return undefined
+    if (!watching) return undefined
     const timer = setInterval(refresh, notReadyTiming.ms)
     return (): void => clearInterval(timer)
-  }, [waiting, refresh])
+  }, [watching, refresh])
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()
