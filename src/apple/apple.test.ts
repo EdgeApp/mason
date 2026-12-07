@@ -1916,6 +1916,23 @@ describe('The team key’s development certificate and provenance', function () 
     const found = await service.certificates.developmentHolder(TEAM, key.keyId)
     assert.equal(found?.serial, made.serial)
     apple.certificates.clear()
+    // An older IOS_DEVELOPMENT certificate of the key holds it too.
+    const older = apple.addCertificate(
+      fakeSigningCertificate('iPhone Developer: Older (OLDER00001)', TEAM, {
+        uid: key.keyId,
+      }).certificate,
+    )
+    older.attributes.certificateType = 'IOS_DEVELOPMENT'
+    await assert.rejects(
+      service.certificates.create(TEAM, 'development'),
+      (error: unknown) =>
+        error instanceof AppleApiError && error.status === 409,
+    )
+    assert.equal(
+      (await service.certificates.developmentHolder(TEAM, key.keyId))?.id,
+      older.id,
+    )
+    apple.certificates.clear()
   })
 
   it('U16 the stored team keeps createdByMason while its key stays: a keep, a re-spread of the teams and a GET-then-PUT; a new keyId drops it; only true is stored', async () => {
