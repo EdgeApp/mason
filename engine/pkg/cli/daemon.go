@@ -458,16 +458,24 @@ func printDevices(w io.Writer, devs []daemon.DeviceInfo) {
 	for _, d := range devs {
 		leaseW = max(leaseW, len(leaseCell(d)))
 	}
+	stateCell := func(d daemon.DeviceInfo) string {
+		if d.Busy {
+			return d.State + " (busy)"
+		}
+		return d.State
+	}
+	// STATE is as wide as its longest value ("no permissions").
+	stateW := len("no permissions")
+	for _, d := range devs {
+		stateW = max(stateW, len(stateCell(d)))
+	}
 	if leases {
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", "ATTACHED", leaseW, "LEASE", locW, "LOCATION", provHdr, "NAME")
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-*s %-9s %-*s %-*s %s%s\n", "ID", "PLATFORM", "KIND", stateW, "STATE", "ATTACHED", leaseW, "LEASE", locW, "LOCATION", provHdr, "NAME")
 	} else {
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %s%s\n", "ID", "PLATFORM", "KIND", "STATE", "ATTACHED", locW, "LOCATION", provHdr, "NAME")
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-*s %-9s %-*s %s%s\n", "ID", "PLATFORM", "KIND", stateW, "STATE", "ATTACHED", locW, "LOCATION", provHdr, "NAME")
 	}
 	for _, d := range devs {
-		state := d.State
-		if d.Busy {
-			state += " (busy)"
-		}
+		state := stateCell(d)
 		att := "-"
 		switch {
 		case d.Attached:
@@ -488,11 +496,22 @@ func printDevices(w io.Writer, devs []daemon.DeviceInfo) {
 		if d.BootedBy == daemon.BootedByDaemon && d.Provider == "" {
 			name += " [booted by daemon]"
 		}
+		name = strings.TrimSpace(name)
+		// What to do about a device that is connected but not ready ends
+		// the row, after its name, as `maestro-d devices` prints it after
+		// the state: "Pixel 8 16 — Allow USB debugging on the phone (…)".
+		switch {
+		case d.StatusMessage == "":
+		case name == "":
+			name = d.StatusMessage
+		default:
+			name += " — " + d.StatusMessage
+		}
 		if leases {
-			fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, att, leaseW, leaseCell(d), locW, loc(d), prov(d), strings.TrimSpace(name))
+			fmt.Fprintf(w, "%-40s %-8s %-10s %-*s %-9s %-*s %-*s %s%s\n", d.ID, d.Platform, d.Kind, stateW, state, att, leaseW, leaseCell(d), locW, loc(d), prov(d), name)
 			continue
 		}
-		fmt.Fprintf(w, "%-40s %-8s %-10s %-10s %-9s %-*s %s%s\n", d.ID, d.Platform, d.Kind, state, att, locW, loc(d), prov(d), strings.TrimSpace(name))
+		fmt.Fprintf(w, "%-40s %-8s %-10s %-*s %-9s %-*s %s%s\n", d.ID, d.Platform, d.Kind, stateW, state, att, locW, loc(d), prov(d), name)
 	}
 }
 

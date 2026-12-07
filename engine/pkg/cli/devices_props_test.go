@@ -142,6 +142,30 @@ func TestPrintDevicesShowsModel(t *testing.T) {
 	check(b.String())
 }
 
+// A device that is not ready shows what to do about it after its name, and
+// a long state ("no permissions") keeps every later column lined up.
+func TestPrintDevicesShowsStatusMessage(t *testing.T) {
+	var b bytes.Buffer
+	printDevices(&b, []daemon.DeviceInfo{
+		{ID: "A", Platform: "android", Kind: "device", Name: "Pixel 8", State: "unauthorized", StatusMessage: unauthorizedMsg},
+		{ID: "B", Platform: "android", Kind: "device", State: "no permissions", StatusMessage: "No USB permission"},
+		{ID: "C", Platform: "android", Kind: "device", Name: "Pixel 7", State: "device", Ready: true},
+	})
+	out := b.String()
+	for _, want := range []string{"Pixel 8 — " + unauthorizedMsg, "  No USB permission\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	rows := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	att, name := strings.Index(rows[0], "ATTACHED"), strings.Index(rows[0], "NAME")
+	for _, r := range rows[1:] {
+		if r[att-1] != ' ' || r[att] != '-' || r[name-1] != ' ' || r[name] == ' ' {
+			t.Errorf("columns do not line up:\n%s", out)
+		}
+	}
+}
+
 // doctor counts the same ready devices, props or not.
 func TestDoctorCountsReadyAndroidDevicesWithProps(t *testing.T) {
 	withAndroidDevices(t, androidFixture(), nil)
