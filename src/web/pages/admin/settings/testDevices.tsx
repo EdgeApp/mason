@@ -92,6 +92,12 @@ export function testDevicesInput(fields: Fields): {
 const named = (team: { id: string; name: string }): string =>
   team.name === team.id ? team.id : `${team.name} — ${team.id}`
 
+/** What WebDriverAgent signs with while the chosen team is gone. */
+const instead = (context: TestDevicesContext | undefined): string =>
+  context?.goneFallback == null
+    ? 'WebDriverAgent has no team'
+    : `WebDriverAgent uses ${named(context.goneFallback)}`
+
 /**
  * The Apple team picker's choices: Automatic (the only stored team) or
  * None, the teams with a stored key, the Apple ID's teams without one
@@ -122,11 +128,7 @@ export function teamOptions(
     else
       out.push({
         value: team.id,
-        label: `${team.id} — no longer available (${
-          context?.goneFallback == null
-            ? 'WebDriverAgent has no team'
-            : `WebDriverAgent uses ${named(context.goneFallback)}`
-        })`,
+        label: `${team.id} — no longer available (${instead(context)})`,
       })
   if (chosen !== '' && !out.some((option) => option.value === chosen))
     out.push({ value: chosen, label: chosen })
@@ -159,6 +161,20 @@ function TeamField({
         Set up a team in Settings → Apple
       </Link>
     )
+  // The closed select cuts a gone team's mark short: say it in full below.
+  const gone = read?.teams.some(
+    (team) => team.id === value && team.state === 'gone',
+  )
+  if (gone) {
+    const mark = `${value} is no longer available: ${instead(read)}.`
+    help = ready ? (
+      mark
+    ) : (
+      <>
+        {mark} {help}
+      </>
+    )
+  }
   return (
     <SelectInput
       label="Apple team for test devices"

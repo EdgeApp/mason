@@ -38,6 +38,8 @@ import {
   fakeSigningCertificate,
 } from '../test/fakeAppleConnect.js'
 import { FakeAppleWebSession } from '../test/fakeAppleWebSession.js'
+import type { SetupTeam } from './apple/accountSetup.js'
+import type { AppleStatus } from './apple/developerDownloads.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -2914,6 +2916,30 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     /** A CSS selector for that field (React's ids are not CSS identifiers). */
     const css = async (b: Browser, label: string): Promise<string> =>
       `[id="${await value(b, `${field(label)}.id`)}"]`
+    // The signed-in Apple ID, as the settings context and Settings → Apple
+    // read it: Edge (with a stored key) and Kiosk (without one).
+    // Own properties over the prototype's methods, deleted to sign out.
+    const apple = master.apple as unknown as Record<string, unknown>
+    const setup = master.appleSetup as unknown as Record<string, unknown>
+    const signIn = (): void => {
+      const listed: SetupTeam[] = [
+        { id: EDGE, name: 'Edge', connect: true, paired: true },
+        { id: 'KIOSK00001', name: 'Kiosk', connect: true, paired: true },
+      ]
+      apple.status = (): AppleStatus => ({
+        appleId: 'builds@example.com',
+        state: 'signedIn',
+      })
+      setup.teams = async (): Promise<SetupTeam[]> => listed
+      setup.recentTeams = async (): Promise<SetupTeam[]> => listed
+      setup.keyNames = async (): Promise<Record<string, never>> => ({})
+    }
+    const signOut = (): void => {
+      delete apple.status
+      delete setup.teams
+      delete setup.recentTeams
+      delete setup.keyNames
+    }
     const pages: Browser[] = []
     let loads = 0
     /** Loads the page afresh (a new query: the same address would only scroll). */
@@ -2924,6 +2950,20 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         `document.querySelector('#testDevices form') != null && ${field('Apple team')}.options.length > 1`,
         'the card with its teams',
       )
+    }
+    /** The picker drawn open across the card, every choice in view, and the card's frame beside the shot. */
+    const shoot = async (b: Browser, name: string): Promise<void> => {
+      await b.script(
+        `const s = ${field('Apple team')}; s.size = s.options.length; s.style.height = 'auto'; s.closest('.m-field').style.gridColumn = '1 / -1'; s.scrollIntoView({ block: 'center' })`,
+      )
+      writeFileSync(
+        path.join(artifacts!, `${name}.frame.json`),
+        await value(
+          b,
+          "JSON.stringify((({ left, top, width, height }) => ({ left: left + scrollX, top: top + scrollY, width, height, ratio: devicePixelRatio }))(document.querySelector('#testDevices').getBoundingClientRect()))",
+        ),
+      )
+      await b.shot(`${name}.png`)
     }
     try {
       for (const [size, suffix] of [
@@ -3002,28 +3042,33 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
           ],
           [90, LAB],
         )
+        // Signed in to an Apple ID whose Kiosk team has no key: Kiosk is
+        // listed disabled, and the gone team's mark is said in full below
+        // the closed select.
+        signIn()
+        await open(b)
+        assert.equal(
+          await value(b, `${options}.join('|')`),
+          'None|Edge — EDGE123456|Kiosk — KIOSK00001 (set up in Settings → Apple) [disabled]|LAB0000001 — no longer available (WebDriverAgent uses Edge — EDGE123456)',
+        )
+        await holds(
+          b,
+          `document.querySelector('#testDevices').textContent.includes('LAB0000001 is no longer available: WebDriverAgent uses Edge — EDGE123456.')`,
+          'the gone team’s mark below the select',
+        )
+        await shoot(b, `settings-team-picker${suffix}`)
         // No team chosen with one team stored: Automatic (Edge).
+        await open(b)
         await fill(b, await css(b, 'Apple team'), '')
         await press(b, 'Save', '#testDevices')
         await holds(b, `!${buttons()}.includes('Save')`, 'saved with no team')
         await open(b)
         assert.equal(
           await value(b, `${options}.join('|')`),
-          'Automatic (Edge)|Edge — EDGE123456',
+          'Automatic (Edge)|Edge — EDGE123456|Kiosk — KIOSK00001 (set up in Settings → Apple) [disabled]',
         )
-        // The picker drawn open, every choice in view, for the screenshot.
-        await b.script(
-          `const s = ${field('Apple team')}; s.size = s.options.length; s.scrollIntoView({ block: 'center' })`,
-        )
-        // The card's box in page pixels, so the proof can be framed on it.
-        writeFileSync(
-          path.join(artifacts!, `settings-team-picker${suffix}.frame.json`),
-          await value(
-            b,
-            "JSON.stringify((({ left, top, width, height }) => ({ left: left + scrollX, top: top + scrollY, width, height, ratio: devicePixelRatio }))(document.querySelector('#testDevices').getBoundingClientRect()))",
-          ),
-        )
-        await b.shot(`settings-team-picker${suffix}.png`)
+        await shoot(b, `settings-team-automatic${suffix}`)
+        signOut()
         // No team with a key: the select is disabled, with the link to Settings → Apple.
         store('apple', { ...earlier.apple, teams: {} })
         await b.open(`/settings?load=${++loads}#testDevices`)
@@ -3046,6 +3091,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await b.shot(`settings-team-none${suffix}.png`)
       }
     } finally {
+      signOut()
       for (const page of pages) await page.close()
       store('apple', earlier.apple)
       store('testDevices', earlier.testDevices)

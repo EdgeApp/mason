@@ -230,6 +230,10 @@ describe('Settings → Test devices', () => {
       'GONE000000 — no longer available (WebDriverAgent uses Edge — EDGE123456)',
     ])
     assert.equal(value(section, /^Apple team/), 'GONE000000')
+    // The closed select cuts the mark short; the help says it in full.
+    within(section).getByText(
+      'GONE000000 is no longer available: WebDriverAgent uses Edge — EDGE123456.',
+    )
     const lab = within(section).getByRole('option', {
       name: /^Lab/,
     }) as HTMLOptionElement
@@ -286,6 +290,10 @@ describe('Settings → Test devices', () => {
       name: 'Set up a team in Settings → Apple',
     })
     assert.equal(link.getAttribute('href'), '/settings#apple-session')
+    assert.match(
+      link.parentElement!.textContent!,
+      /^GONE000000 is no longer available: WebDriverAgent has no team\. Set up a team in Settings → Apple$/,
+    )
     assert.equal(
       (within(section).getByLabelText(/^Apple team/) as HTMLSelectElement)
         .disabled,
