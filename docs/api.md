@@ -3899,16 +3899,17 @@ engine's cache, where the engine finds it. The keychain, the profile and
 the copy are removed afterwards, and the node keeps no identity. Its
 `testDevices.wdaBuilt` event ends the build.
 
-The node builds with the newest installed Xcode (`/Applications/Xcode*.app`,
-a beta like a release) whose iPhoneOS SDK major.minor is at least the iOS
+The node builds with the newest installed Xcode (each `Xcode*.app` in
+`/Applications` and `~/Applications`, and the Xcode whose developer
+directory `xcode-select -p` reports, wherever it is; a beta like a release) whose iPhoneOS SDK major.minor is at least the iOS
 major.minor of every shared iPhone; between two with the same SDK version
 the release comes first. Each Xcode's SDK version
 (`xcodebuild -version -sdk iphoneos SDKVersion`) is read once per app, version
 and build while masond runs; an Xcode whose SDK cannot be read is left out and
 read again at the next build. Every `xcodebuild` of the build runs with that
 Xcode's
-`DEVELOPER_DIR`, whatever `xcode-select` points at (Mason never runs
-`xcode-select`), and the node's log names it first:
+`DEVELOPER_DIR`, whatever `xcode-select` points at (Mason only reads it,
+never `xcode-select -s`), and the node's log names it first:
 `WebDriverAgent: building with Xcode 27.1 (/Applications/Xcode-27.1.app,
 iPhoneOS SDK 27.1) for iOS 26.6`. The node's engine runs with the same
 `DEVELOPER_DIR` (its `xcodebuild test-without-building` and `devicectl`):

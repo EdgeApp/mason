@@ -676,7 +676,7 @@ export class TestDevicesNode {
    * for masond's next start, and applied now with a restart when the
    * engine's listing, read again now (a lease may have been granted while
    * the build ran), shows no lease, else at the first discovery poll that
-   * shows none. `xcode-select` is never run.
+   * shows none. `xcode-select` is never switched.
    */
   private async useXcode(xcode: InstalledXcode): Promise<void> {
     const engine = this.options.engine()

@@ -7,6 +7,7 @@ import {
   chooseXcode,
   installedXcodes,
   readIphoneSdk,
+  scanNodeXcodes,
   type InstalledXcode,
 } from './xcodeChoice.js'
 
@@ -194,7 +195,72 @@ describe('The Xcode a node builds WebDriverAgent with', () => {
     assert.equal(reads[9], '/A/Xcode-27.1.app/Contents/Developer')
   })
 
-  it('reads an SDK with xcodebuild and that Xcode’s DEVELOPER_DIR, and scans /Applications by default', async () => {
+  it('finds the Xcodes in /Applications and ~/Applications, and the one xcode-select -p names wherever it is, each once', async () => {
+    const dir = root('xcode-scan-')
+    const bundle = (app: string, version: string): string => {
+      mkdirSync(path.join(app, 'Contents'), { recursive: true })
+      writeFileSync(
+        path.join(app, 'Contents', 'Info.plist'),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${version}</string><key>DTXcodeBuild</key><string>${version}A</string></dict></plist>`,
+      )
+      return app
+    }
+    const system = path.join(dir, 'Applications')
+    const home = path.join(dir, 'home', 'Applications')
+    bundle(path.join(system, 'Xcode.app'), '26.6')
+    bundle(path.join(home, 'Xcode-beta.app'), '27.1')
+    const other = bundle(path.join(dir, 'Volume', 'Tools', 'Mine.app'), '27.0')
+    const found = async (selected?: string): Promise<string[][]> =>
+      (
+        await scanNodeXcodes({
+          applications: [system, home],
+          selected: async () => selected,
+        })
+      ).map((x) => [path.relative(dir, x.path), x.version, String(x.beta)])
+    const scanned = [
+      ['Applications/Xcode.app', '26.6', 'false'],
+      ['home/Applications/Xcode-beta.app', '27.1', 'true'],
+    ]
+    // An Xcode elsewhere, chosen with xcode-select -s, is found too.
+    assert.deepEqual(await found(`${other}/Contents/Developer`), [
+      ...scanned,
+      ['Volume/Tools/Mine.app', '27.0', 'false'],
+    ])
+    // One already scanned is listed once; the command line tools, none,
+    // or a bundle that is not an Xcode add nothing.
+    for (const selected of [
+      `${system}/Xcode.app/Contents/Developer/`,
+      '/Library/Developer/CommandLineTools',
+      `${dir}/Missing.app/Contents/Developer`,
+      undefined,
+    ])
+      assert.deepEqual(await found(selected), scanned, String(selected))
+    // And the build can choose it: the only Xcode is the selected one.
+    const sdkOf = async (developerDir: string): Promise<string> =>
+      developerDir.includes('Mine.app') ? '27.0' : '26.5'
+    const listed = await installedXcodes({
+      scan: async () =>
+        await scanNodeXcodes({
+          applications: [path.join(dir, 'none')],
+          selected: async () => `${other}/Contents/Developer`,
+        }),
+      readSdk: sdkOf,
+      cache: new Map(),
+    })
+    assert.deepEqual(chooseXcode(listed, ['26.6'], 'kefir'), {
+      xcode: {
+        name: 'Xcode 27.0',
+        version: '27.0',
+        path: other,
+        beta: false,
+        sdk: '27.0',
+        developerDir: `${other}/Contents/Developer`,
+      },
+    })
+  })
+
+  it('reads an SDK with xcodebuild and that Xcode’s DEVELOPER_DIR, and scans this node’s Xcodes by default', async () => {
     const dir = root('xcode-choice-')
     const bin = path.join(dir, 'bin')
     mkdirSync(bin)

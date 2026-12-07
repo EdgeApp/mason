@@ -31,25 +31,34 @@ export function scanXcodes(applications = '/Applications'): XcodeInstall[] {
   }
   const out: XcodeInstall[] = []
   for (const name of names) {
-    const app = path.join(applications, name)
-    try {
-      const info = decodePlist(
-        readFileSync(path.join(app, 'Contents', 'Info.plist')),
-      )
-      const versionFile = path.join(app, 'Contents', 'version.plist')
-      const build = existsSync(versionFile)
-        ? String(
-            decodePlist(readFileSync(versionFile)).ProductBuildVersion ?? '',
-          )
-        : String(info.DTXcodeBuild ?? '')
-      const version = String(info.CFBundleShortVersionString ?? '')
-      if (version === '') continue
-      out.push({ version, build, path: app, beta: /beta/i.test(name) })
-    } catch {
-      // Not a readable Xcode bundle.
-    }
+    const install = readXcodeApp(path.join(applications, name))
+    if (install != null) out.push(install)
   }
   return out.sort((a, b) => a.path.localeCompare(b.path))
+}
+
+/** The Xcode bundle at `app`: version, build and whether it is a beta; none when it does not read as one. */
+export function readXcodeApp(app: string): XcodeInstall | undefined {
+  try {
+    const info = decodePlist(
+      readFileSync(path.join(app, 'Contents', 'Info.plist')),
+    )
+    const versionFile = path.join(app, 'Contents', 'version.plist')
+    const build = existsSync(versionFile)
+      ? String(decodePlist(readFileSync(versionFile)).ProductBuildVersion ?? '')
+      : String(info.DTXcodeBuild ?? '')
+    const version = String(info.CFBundleShortVersionString ?? '')
+    if (version === '') return undefined
+    return {
+      version,
+      build,
+      path: app,
+      beta: /beta/i.test(path.basename(app)),
+    }
+  } catch {
+    // Not a readable Xcode bundle.
+    return undefined
+  }
 }
 
 export function fullInventory(

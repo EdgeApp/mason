@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
-import { scanXcodes } from '../worker/inventory.js'
+import { readXcodeApp, scanXcodes } from '../worker/inventory.js'
 import type { XcodeInstall } from '../worker/tools/versions.js'
 
 /** An installed Xcode with the iPhoneOS SDK it builds against. */
@@ -54,7 +56,66 @@ export const readIphoneSdk: SdkReader = async (developerDir) =>
   })
 
 /**
- * Every `/Applications/Xcode*.app` with its iPhoneOS SDK version; one
+ * The developer directory `xcode-select -p` reports, which only reads it;
+ * none when it fails or reports nothing.
+ */
+export const selectedDeveloperDir = async (): Promise<string | undefined> =>
+  await new Promise((resolve) => {
+    execFile(
+      'xcode-select',
+      ['-p'],
+      { encoding: 'utf8', timeout: 10_000 },
+      (error, stdout) => {
+        const dir = stdout?.trim() ?? ''
+        resolve(error == null && dir !== '' ? dir : undefined)
+      },
+    )
+  })
+
+/** A path's real path, or the path itself when it does not resolve. */
+function real(file: string): string {
+  try {
+    return realpathSync(file)
+  } catch {
+    return file
+  }
+}
+
+/**
+ * The Xcodes this node can build with: each `Xcode*.app` in
+ * `/Applications` and `~/Applications`, and the Xcode whose developer
+ * directory `xcode-select -p` reports, wherever it is (another volume, a
+ * bundle by another name), each bundle listed once.
+ */
+export async function scanNodeXcodes(
+  options: {
+    applications?: string[]
+    selected?: () => Promise<string | undefined>
+  } = {},
+): Promise<XcodeInstall[]> {
+  const applications = options.applications ?? [
+    '/Applications',
+    path.join(homedir(), 'Applications'),
+  ]
+  const out: XcodeInstall[] = []
+  const add = (install: XcodeInstall): void => {
+    if (!out.some((seen) => real(seen.path) === real(install.path)))
+      out.push(install)
+  }
+  for (const dir of applications)
+    for (const found of scanXcodes(dir)) add(found)
+  const developerDir = await (options.selected ?? selectedDeveloperDir)()
+  const app =
+    developerDir == null
+      ? undefined
+      : /^(.+\.app)\/Contents\/Developer\/?$/.exec(developerDir)?.[1]
+  const selected = app == null ? undefined : readXcodeApp(app)
+  if (selected != null) add(selected)
+  return out
+}
+
+/**
+ * Every Xcode `scanNodeXcodes` finds, with its iPhoneOS SDK version; one
  * whose SDK cannot be read is left out, and read again next time (a
  * licence not yet accepted, a first launch not yet run). Each SDK version
  * that reads is kept per app path, Xcode version and build (a beta
@@ -62,16 +123,16 @@ export const readIphoneSdk: SdkReader = async (developerDir) =>
  */
 export async function installedXcodes(
   options: {
-    scan?: () => XcodeInstall[]
+    scan?: () => XcodeInstall[] | Promise<XcodeInstall[]>
     readSdk?: SdkReader
     cache?: Map<string, Promise<string | undefined>>
   } = {},
 ): Promise<InstalledXcode[]> {
-  const scan = options.scan ?? ((): XcodeInstall[] => scanXcodes())
+  const scan = options.scan ?? scanNodeXcodes
   const readSdk = options.readSdk ?? readIphoneSdk
   const cache = options.cache ?? sdkCache
   const out: InstalledXcode[] = []
-  for (const install of scan()) {
+  for (const install of await scan()) {
     const developerDir = path.join(install.path, 'Contents', 'Developer')
     const key = `${install.path}\0${install.version}\0${install.build}`
     let sdk = cache.get(key)
