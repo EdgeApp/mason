@@ -34,6 +34,7 @@ import {
   NodeDevicesRefusal,
   NodeRequestFailed,
   PUSH_DEBOUNCE_MS,
+  SEEN_REFRESH_MS,
 } from './nodeDevices.js'
 import type { NodeRecord, NodeRegistry } from './nodes.js'
 import { localOperator, type Actor } from './roles.js'
@@ -1334,6 +1335,20 @@ describe('Node device configuration on the master', function () {
         ],
       })
       assert.deepEqual(seen('RFCW208HXPL'), first)
+      // Still listed and unchanged an hour on: seen then, so a device that
+      // leaves while the master is down was seen within the hour.
+      const clock = u.database as unknown as { now: () => number }
+      const real = clock.now
+      clock.now = (): number => real() + SEEN_REFRESH_MS
+      try {
+        u.devices.discovered('mldsa65:w1', { devices: [s23] })
+        assert(
+          (seen('RFCW208HXPL') as { at: number }).at >=
+            first.at + SEEN_REFRESH_MS,
+        )
+      } finally {
+        clock.now = real
+      }
       // A new OS version is written.
       u.devices.discovered('mldsa65:w1', {
         devices: [{ ...s23, osVersion: '17' }],
