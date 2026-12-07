@@ -1677,6 +1677,61 @@ describe('Whose team key it is, on a master', function () {
     assert.equal(names[TEAM_B]?.[keyB.keyId], 'Edge shared')
     assert.equal(names[TEAM_A]?.[keyA.keyId], master.appleSetup.keyName)
     assert(keyReads(during) >= 2)
+    // The read queued behind the setup is kept once it lands.
+    const landed = web.calls.length
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'other' })
+    assert.equal(keyReads(landed), 0)
+  })
+
+  it('U16 while a setup with no team waits, the page asks Apple nothing more', async () => {
+    const master = c.master.master!
+    // Nothing read since the area changed, and only B in App Store
+    // Connect: a setup with no team sets B up.
+    await master.settings.set(admin, 'apple', { disconnected: [] })
+    web.teams[0]!.inConnect = false
+    let release!: () => void
+    web.hold = {
+      path: /^\/iris\/v1\/apiKeys$/,
+      until: new Promise<void>((resolve) => {
+        release = resolve
+      }),
+    }
+    try {
+      const from = web.calls.length
+      const setup = master.setupAppleTeam(admin)
+      await c.until(
+        () => keyReads(from) === 1 || undefined,
+        20_000,
+        'the setup reading its keys',
+      )
+      const during = web.calls.length
+      assert.deepEqual(await origins(), {
+        [TEAM_A]: 'unknown',
+        [TEAM_B]: 'unknown',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.equal(web.calls.length, during)
+      web.hold = undefined
+      release()
+      const result = await setup
+      assert.deepEqual(result.team, { id: TEAM_B, name: 'Team B' })
+      assert.equal(result.key, 'kept')
+    } finally {
+      web.hold = undefined
+      release()
+      web.teams[0]!.inConnect = true
+    }
+  })
+
+  it('U16 setup keeping a key this master made before Mason marked its own marks it now; a key entered by hand stays unmarked', async () => {
+    const master = c.master.master!
+    assert.equal(stored()[TEAM_A]!.createdByMason, undefined)
+    const result = await master.setupAppleTeam(admin, TEAM_A)
+    assert.equal(result.key, 'kept')
+    assert.equal(stored()[TEAM_A]!.keyId, keyA.keyId)
+    assert.equal(stored()[TEAM_A]!.createdByMason, true)
+    assert.equal((await master.setupAppleTeam(admin, TEAM_B)).key, 'kept')
+    assert.equal(stored()[TEAM_B]!.createdByMason, undefined)
   })
 
   it('U16 a key setup creates is stored as Mason’s through the apple area, and keeps the flag through another team’s new key', async () => {
@@ -1727,7 +1782,37 @@ describe('Whose team key it is, on a master', function () {
       team: 2,
       downloaded: true,
     })
-    const made = await c.api('POST', route, {})
+    // A disconnected team is left alone.
+    await master.setAppleTeamConnected(admin, TEAM_B, false)
+    const disconnected = await c.api('POST', route, {})
+    assert.equal(disconnected.status, 409, disconnected.text)
+    assert.match(
+      disconnected.text,
+      /Team B is disconnected from this master: connect it in Settings → Apple/,
+    )
+    await master.setAppleTeamConnected(admin, TEAM_B, true)
+    // While it runs, the page asks Apple nothing more.
+    let release!: () => void
+    web.hold = {
+      path: /^\/iris\/v1\/apiKeys$/,
+      until: new Promise<void>((resolve) => {
+        release = resolve
+      }),
+    }
+    const from = web.calls.length
+    const making = c.api('POST', route, {})
+    await c.until(
+      () => keyReads(from) === 1 || undefined,
+      20_000,
+      'the own-key run reading its keys',
+    )
+    const during = web.calls.length
+    await origins()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(web.calls.length, during)
+    web.hold = undefined
+    release()
+    const made = await making
     assert.equal(made.status, 200, made.text)
     assert.deepEqual(made.json.team, { id: TEAM_B, name: 'Team B' })
     const created = web.keys.find((key) => key.id === made.json.keyId)!
@@ -1747,14 +1832,17 @@ describe('Whose team key it is, on a master', function () {
         .get(TEAM_B)!.n,
       1,
     )
-    // A team this Apple ID is not in, or that App Store Connect does not list.
+    // A team with no stored key, or that App Store Connect does not list.
     const unknown = await c.api(
       'POST',
       '/api/v2/apple/teams/ZZZZZ99999/own-key',
       {},
     )
-    assert.equal(unknown.status, 400)
-    assert.match(unknown.text, /not in team ZZZZZ99999/)
+    assert.equal(unknown.status, 404)
+    assert.match(
+      unknown.text,
+      /No App Store Connect key is stored for team ZZZZZ99999/,
+    )
     web.teams[1]!.inConnect = false
     const unlisted = await c.api('POST', route, {})
     assert.match(unlisted.text, /lists no team for Team B/)

@@ -383,7 +383,11 @@ export interface AppleSetupOptions {
   /** Why it is not, as the Apple session says (its sign-in lapsed, say). */
   signedOut?: () => string | undefined
   /** The `apple` settings' team keys. */
-  teamKey: (team: string) => { keyId: string } | undefined
+  teamKey: (
+    team: string,
+  ) => { keyId: string; createdByMason?: true } | undefined
+  /** Marks the team's stored key as made by Mason, keeping the key. */
+  markTeamKeyMason?: (team: string) => Promise<void>
   saveTeamKey: (
     team: string,
     key: {
@@ -414,6 +418,10 @@ export interface AppleSetupOptions {
   /** Teams disconnected from this master: nothing is made at Apple for them. */
   disconnected?: () => string[]
 }
+
+/** Why a disconnected team is left alone, as a setup or own-key refusal says it. */
+export const disconnectedMessage = (team: string): string =>
+  `${team} is disconnected from this master: connect it in Settings → Apple before setting it up`
 
 /** A team of the Apple ID, as setup offers it. */
 export interface SetupTeam {
@@ -513,9 +521,7 @@ export class AppleSetup {
             : `This Apple ID is not in team ${teamId}`,
       )
     if (this.options.disconnected?.().includes(team.id) === true)
-      throw new AppleWebError(
-        `${team.name} is disconnected from this master: connect it in Settings → Apple before setting it up`,
-      )
+      throw new AppleWebError(disconnectedMessage(team.name))
     try {
       return await this.setupTeam(web, team)
     } catch (error) {
@@ -564,6 +570,8 @@ export class AppleSetup {
     const team = teams.find((entry) => entry.id === teamId)
     if (team == null)
       throw new AppleWebError(`This Apple ID is not in team ${teamId}`)
+    if (this.options.disconnected?.().includes(team.id) === true)
+      throw new AppleWebError(disconnectedMessage(team.name))
     if (team.providerId == null)
       throw new AppleWebError(
         `App Store Connect lists no team for ${team.name} to this Apple ID: add the Apple ID to the team in App Store Connect’s Users and Access first`,
@@ -623,8 +631,12 @@ export class AppleSetup {
     let key: SetupResult['key'] = 'created'
     let keyId = stored?.keyId
     // This master's key, or one a person entered by hand that still works.
-    if (stored != null && listed.some((entry) => entry.id === stored.keyId)) {
+    const kept = listed.find((entry) => entry.id === stored?.keyId)
+    if (stored != null && kept != null) {
       key = 'kept'
+      // A key this master made before Mason marked its own: marked now.
+      if (kept.nickname === this.keyName && stored.createdByMason !== true)
+        await this.options.markTeamKeyMason?.(team.id)
     } else {
       if (keys.length > 0) key = 'replaced'
       keyId = await this.newKey(web, team, keys)
