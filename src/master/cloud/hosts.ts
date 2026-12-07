@@ -601,7 +601,6 @@ export class CloudHosts {
         now,
       )
     this.options.master.edited()
-    this.options.changed?.()
     void this.reconcile(input.name, 'worker').catch(() => undefined)
     return this.get(input.name, 'worker')!
   }
