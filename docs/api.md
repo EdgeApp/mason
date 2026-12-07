@@ -3796,8 +3796,9 @@ export const view: NodeDevicesView = {
 **What a shared device was last seen as.** `lastSeen` is what the node's
 reports last listed a shared device as: its `name`, `platform`, `kind`,
 `model` and `osVersion`, and `at`, when that changed, the device left
-the report, or (while it is listed) at most an hour ago, so a device that
-left while the master was down was seen within an hour of that. A report
+the report, or (while it is listed) at most half an hour before a report;
+a node reports at least every 20 minutes, unchanged or not, so a device
+that left while the master was down was seen within an hour of that. A report
 that lacks a field (a phone that has not allowed USB debugging reports no
 model) keeps the one seen before, so a shared device the node does not
 list now is still named by it. A device not seen since it was shared has

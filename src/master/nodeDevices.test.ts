@@ -1335,8 +1335,9 @@ describe('Node device configuration on the master', function () {
         ],
       })
       assert.deepEqual(seen('RFCW208HXPL'), first)
-      // Still listed and unchanged an hour on: seen then, so a device that
-      // leaves while the master is down was seen within the hour.
+      // Still listed and unchanged half an hour on: seen then, so with a
+      // node's report every 20 minutes a device that leaves while the
+      // master is down was seen within the hour.
       const clock = u.database as unknown as { now: () => number }
       const real = clock.now
       clock.now = (): number => real() + SEEN_REFRESH_MS

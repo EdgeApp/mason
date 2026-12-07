@@ -124,6 +124,7 @@ async function harness(
     wda?: WdaBuildTools
     /** The node's adb tools, given its data directory. */
     adb?: (dir: string) => AdbTools
+    reportRefreshMs?: number
   } = {},
 ): Promise<Harness> {
   const dir = root(`td-${name}-`)
@@ -168,6 +169,9 @@ async function harness(
     },
     discoveryMs: 100,
     firstListingMs: 2000,
+    ...(options.reportRefreshMs == null
+      ? {}
+      : { reportRefreshMs: options.reportRefreshMs }),
     ...(options.built == null ? {} : { built: options.built }),
     ...(options.wda == null ? {} : { wda: options.wda }),
     ...(options.adb == null ? {} : { adb: options.adb(dir) }),
@@ -447,6 +451,25 @@ describe("A node's device configuration", function () {
     await until(() => h.reports.length === 4, 5000, 'the link-up report')
     assert.deepEqual(h.reports[3], [{ id: 'w-3' }])
     assert.deepEqual(ownDevices([{ id: 'a@w@x' }, 'x', { id: '' }], 'w'), [])
+  })
+
+  it('reports an unchanged listing again once REPORT_REFRESH_MS has passed, so the master’s last-seen time stays fresh', async () => {
+    const h = await harness('refresh', {
+      reportRefreshMs: 1000,
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          devices: [{ id: 'w-1@${name}', platform: 'mock' }],
+        }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    const first = Date.now()
+    // Polled every 100 ms, but not reported again before the refresh.
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(h.reports.length, 1)
+    await until(() => h.reports.length >= 2, 5000, 'the refreshed report')
+    assert(Date.now() - first >= 800)
+    assert.deepEqual(h.reports[1], h.reports[0])
+    assert.deepEqual(h.reports[1], [{ id: 'w-1', platform: 'mock' }])
   })
 
   it('U28 reports each device’s ready and statusMessage, and a readiness change is a new report', async () => {

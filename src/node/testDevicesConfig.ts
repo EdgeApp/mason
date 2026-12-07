@@ -91,6 +91,11 @@ import {
 export const DISCOVERY_MS = 5000
 /** How long a READY waits for the engine's first devices, for a node that shared every local one. */
 export const FIRST_LISTING_MS = 15_000
+/**
+ * How often the node reports its devices even when nothing changed, so the
+ * master's last-seen time of a device still listed stays within the hour.
+ */
+export const REPORT_REFRESH_MS = 20 * 60_000
 /** How often the discovery poll looks again for a foreign adb server. */
 export const FOREIGN_CHECK_MS = 60_000
 /** How long `testDevices.restartAdb` may take: inside the link's 60 s request timeout. */
@@ -228,6 +233,8 @@ const seconds = (n: number): string => `${Math.round(n)}s`
 export class TestDevicesNode {
   private state: State | undefined
   private lastReport: string | undefined
+  /** When the last report went. */
+  private lastReportAt = 0
   /** The engine's last listing was not JSON: said once, until one is read. */
   private listingUnreadable = false
   private poll: NodeJS.Timeout | undefined
@@ -270,6 +277,8 @@ export class TestDevicesNode {
       log: (line: string) => void
       discoveryMs?: number
       firstListingMs?: number
+      /** `REPORT_REFRESH_MS`. */
+      reportRefreshMs?: number
       /** Sends `testDevices.wdaBuilt` to the master; false while it cannot. */
       built?: (event: WdaBuilt) => boolean
       /** The tools the WebDriverAgent build runs, and where. */
@@ -1304,7 +1313,8 @@ export class TestDevicesNode {
   }
 
   /**
-   * Reports the engine's devices when they changed (or always, at link up).
+   * Reports the engine's devices when they changed, and at least every
+   * `REPORT_REFRESH_MS` (or always, at link up).
    * Never rejects: its callers do not wait for it.
    */
   private async discover(force: boolean): Promise<void> {
@@ -1339,8 +1349,17 @@ export class TestDevicesNode {
         void this.refreshAdb()
       }
       const text = JSON.stringify({ devices, adb: this.adbStatus })
-      if (!force && text === this.lastReport) return
-      if (this.options.report(devices, this.adbStatus)) this.lastReport = text
+      if (
+        !force &&
+        text === this.lastReport &&
+        Date.now() - this.lastReportAt <
+          (this.options.reportRefreshMs ?? REPORT_REFRESH_MS)
+      )
+        return
+      if (this.options.report(devices, this.adbStatus)) {
+        this.lastReport = text
+        this.lastReportAt = Date.now()
+      }
     } catch (error) {
       this.options.log(
         `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
