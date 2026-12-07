@@ -177,9 +177,11 @@ export async function cluster(
      * `<root>/<name>-maestro-d` (absent); off by default.
      */
     engine?: Omit<EngineOptions, 'home'>
+    /** Every engine node's adb lookup, over one that asks neither the login shell nor `lsof`. */
+    adb?: NodeOptions['adb']
   } = {},
 ): Promise<Cluster> {
-  const engineFor = (name: string): Pick<NodeOptions, 'engine'> =>
+  const engineFor = (name: string): Pick<NodeOptions, 'engine' | 'adb'> =>
     options.engine == null
       ? {}
       : {
@@ -188,6 +190,15 @@ export async function cluster(
             home: path.join(root, `${name}-daemon`),
             // The seed never reads this machine's own maestro-d hub.
             env: isolatedEngineEnv(root, name, options.engine.env),
+          },
+          // Neither this machine's login shell nor its adb server.
+          adb: {
+            loginShell: async (): Promise<undefined> => undefined,
+            run: async (): Promise<{ stdout: string; code: number }> => ({
+              stdout: '',
+              code: 1,
+            }),
+            ...options.adb,
           },
         }
   const repos = new Map<string, FakeRepo>()

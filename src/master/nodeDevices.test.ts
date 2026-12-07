@@ -31,6 +31,7 @@ import {
   literalCredential,
   NodeDevices,
   NodeDevicesRefusal,
+  NodeRequestFailed,
   PUSH_DEBOUNCE_MS,
 } from './nodeDevices.js'
 import type { NodeRecord, NodeRegistry } from './nodes.js'
@@ -120,6 +121,7 @@ function unit(
   options: {
     wda?: ConstructorParameters<typeof NodeDevices>[0]['wda']
     masonHosts?: () => string[]
+    androidLicencesAccepted?: (nodeType: string) => boolean
   } = {},
 ): Unit {
   const database = new MasterDatabase(
@@ -159,6 +161,9 @@ function unit(
     },
     ...(options.wda == null ? {} : { wda: options.wda }),
     ...(options.masonHosts == null ? {} : { masonHosts: options.masonHosts }),
+    ...(options.androidLicencesAccepted == null
+      ? {}
+      : { androidLicencesAccepted: options.androidLicencesAccepted }),
   })
   holder.devices = devices
   devices.listen()
@@ -1220,6 +1225,183 @@ describe('Node device configuration on the master', function () {
     })
   })
 
+  describe("a node's adb", function () {
+    const typed = (u: Unit, fingerprint: string, type: string): void => {
+      u.registry.add(fingerprint)
+      ;(u.registry.nodes.get(fingerprint) as { type: string }).type = type
+    }
+
+    it('U21 pushes engine.android only for a node whose type has the Android licences accepted, and always names its type', () => {
+      const accepted = new Set(['droid'])
+      const u = unit({ androidLicencesAccepted: (type) => accepted.has(type) })
+      typed(u, 'mldsa65:w1', 'droid')
+      typed(u, 'mldsa65:w2', 'mac')
+      typed(u, 'mldsa65:w3', '')
+      const engine = (fp: string): TestDevicesConfig['engine'] =>
+        u.devices.configFor(fp, 1).engine
+      assert.equal(engine('mldsa65:w1').nodeType, 'droid')
+      assert.deepEqual(engine('mldsa65:w1').android, {
+        nodeType: 'droid',
+        licencesAccepted: true,
+      })
+      assert.equal(engine('mldsa65:w2').nodeType, 'mac')
+      assert.equal(engine('mldsa65:w2').android, undefined)
+      assert.equal(engine('mldsa65:w3').nodeType, undefined)
+      assert.equal(engine('mldsa65:w3').android, undefined)
+      accepted.add('mac')
+      assert.deepEqual(engine('mldsa65:w2').android, {
+        nodeType: 'mac',
+        licencesAccepted: true,
+      })
+      // Without the option no node may install.
+      const plain = unit()
+      typed(plain, 'mldsa65:w1', 'droid')
+      assert.equal(
+        plain.devices.configFor('mldsa65:w1', 1).engine.android,
+        undefined,
+      )
+    })
+
+    it("U22 a report's adb reaches engine.adb; a report without one, or one that does not read, leaves none", async () => {
+      const u = unit()
+      await u.connect('mldsa65:w1')
+      const adb = {
+        path: '/data/worker/tools/android/sdk/platform-tools/adb',
+        source: 'mason',
+        foreignServer: { pid: 7, path: '/opt/homebrew/bin/adb' },
+      }
+      u.devices.discovered('mldsa65:w1', { devices: [], adb })
+      assert.deepEqual(u.devices.view('mldsa65:w1').engine, { adb })
+      u.devices.discovered('mldsa65:w1', { devices: [] })
+      assert.deepEqual(u.devices.view('mldsa65:w1').engine, {})
+      u.devices.discovered('mldsa65:w1', {
+        devices: [],
+        adb: { source: 'elsewhere' },
+      })
+      assert.deepEqual(u.devices.view('mldsa65:w1').engine, {})
+      u.devices.discovered('mldsa65:w1', {
+        devices: [],
+        adb: { source: 'none', error: 'No adb on this node' },
+      })
+      assert.equal(
+        u.devices.view('mldsa65:w1').engine.adb?.error,
+        'No adb on this node',
+      )
+      // A removed node's adb is forgotten.
+      u.registry.emit('removed', 'mldsa65:w1')
+      u.registry.add('mldsa65:w1')
+      assert.deepEqual(u.devices.view('mldsa65:w1').engine, {})
+    })
+
+    it("U22 restartAdb asks the node's testDevices.restartAdb and keeps its answer; an older node is 409; any other failure is a 502 refusal", async () => {
+      const u = unit()
+      let answer: unknown = { path: '/opt/adb', source: 'setting' }
+      let fail: Error | undefined
+      const link = await u.connect('mldsa65:w1', (method, params) => {
+        if (method === 'testDevices.restartAdb') {
+          if (fail != null) throw fail
+          return answer
+        }
+        return method === 'testDevices.config'
+          ? { revision: (params as TestDevicesConfig).revision, appliedAt: 1 }
+          : { seed: null }
+      })
+      assert.deepEqual(await u.devices.restartAdb('mldsa65:w1'), {
+        path: '/opt/adb',
+        source: 'setting',
+      })
+      assert(link.requests.some((r) => r.method === 'testDevices.restartAdb'))
+      assert.deepEqual(u.devices.view('mldsa65:w1').engine.adb, {
+        path: '/opt/adb',
+        source: 'setting',
+      })
+      answer = {
+        path: '/opt/adb',
+        source: 'setting',
+        foreignServer: { pid: 9, path: '/other/adb' },
+      }
+      await u.devices.restartAdb('mldsa65:w1')
+      assert(
+        u.logs.some((line) =>
+          line.includes('/other/adb (pid 9) still listens'),
+        ),
+      )
+      fail = new LinkError(
+        'testDevices.restartAdb is not allowed',
+        'not_allowed',
+      )
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:w1'),
+        (error: unknown) =>
+          error instanceof NodeDevicesRefusal &&
+          error.status === 409 &&
+          error.message === 'Update w1 to restart its adb server from here',
+      )
+      fail = new LinkError('The link closed', 'closed')
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:w1'),
+        (error: unknown) =>
+          error instanceof NodeRequestFailed &&
+          error.message === 'The link closed',
+      )
+      fail = undefined
+      answer = { source: 'nowhere' }
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:w1'),
+        (error: unknown) =>
+          error instanceof NodeRequestFailed &&
+          error.message === 'w1 answered no adb status',
+      )
+      // Not connected, unknown, and the master with no engine of its own.
+      u.registry.links.delete('mldsa65:w1')
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:w1'),
+        (error: unknown) =>
+          error instanceof NodeDevicesRefusal &&
+          error.status === 409 &&
+          error.message === 'w1 is not connected',
+      )
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:nobody'),
+        (error: unknown) =>
+          error instanceof NodeDevicesRefusal && error.status === 404,
+      )
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:master'),
+        (error: unknown) =>
+          error instanceof NodeDevicesRefusal &&
+          error.status === 409 &&
+          error.message === 'main runs no device engine',
+      )
+      // The master's own engine, in process.
+      let localAnswer: unknown = { path: '/m/adb', source: 'mason' }
+      await u.devices.attachLocal({
+        apply: async (config) => ({ revision: config.revision, appliedAt: 1 }),
+        seed: async () => ({ seed: null }),
+        endLeases: async () => ({ ended: [] }),
+        restartAdb: async () => {
+          if (localAnswer instanceof Error) throw localAnswer
+          return localAnswer
+        },
+      })
+      assert.deepEqual(await u.devices.restartAdb('mldsa65:master'), {
+        path: '/m/adb',
+        source: 'mason',
+      })
+      assert.deepEqual(u.devices.view('mldsa65:master').engine.adb, {
+        path: '/m/adb',
+        source: 'mason',
+      })
+      localAnswer = new Error('main has no adb to restart its server with')
+      await assert.rejects(
+        u.devices.restartAdb('mldsa65:master'),
+        (error: unknown) =>
+          error instanceof NodeRequestFailed &&
+          error.message === 'main has no adb to restart its server with',
+      )
+    })
+  })
+
   describe('on a cluster', function () {
     let c: Cluster
     let keys: {
@@ -1608,7 +1790,8 @@ describe('Node device configuration on the master', function () {
           got.json.shared.map((device: { id: string }) => device.id),
           ['mock-1'],
         )
-        assert.deepEqual(got.json.engine, { adbPath: '/opt/adb' })
+        // The setting stays; the engine's own adb report is beside it.
+        assert.equal(got.json.engine.adbPath, '/opt/adb')
       } finally {
         await co.close()
       }
@@ -1889,6 +2072,130 @@ describe('Node device configuration on the master', function () {
         1,
       )
       assert.deepEqual(master.masonHosts(), base)
+    })
+  })
+
+  describe("a node's adb on a cluster", function () {
+    let c: Cluster
+    let developer: string
+    const stubDir = (): string => path.join(c.root, 'adb-stub')
+    const OTHER =
+      '/opt/homebrew/Caskroom/android-platform-tools/37.0.1/platform-tools/adb'
+    /** The adb server on the adb port: another adb's until a start-server. */
+    const server = { foreign: true }
+    before(async () => {
+      const dir = root('nd-adb-')
+      c = await cluster(path.join(dir, 'cluster'), {
+        engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
+        workers: [{ name: 'w1', type: 'droid' }],
+        // No adb anywhere but the setting; lsof and adb answer from `server`.
+        adb: {
+          env: { PATH: '/usr/bin:/bin' },
+          run: async (file, args) => {
+            const line = [file, ...args].join(' ')
+            if (line === 'lsof -nP -iTCP:5037 -sTCP:LISTEN -Fp')
+              return {
+                stdout: server.foreign ? 'p77\n' : '',
+                code: server.foreign ? 0 : 1,
+              }
+            if (line === 'lsof -p 77 -a -d txt -Fn')
+              return { stdout: `n${OTHER}\n`, code: 0 }
+            if (args[0] === 'start-server') server.foreign = false
+            if (args[0] === 'kill-server' || args[0] === 'start-server')
+              return { stdout: '', code: 0 }
+            return { stdout: '', code: 1 }
+          },
+        },
+      })
+      developer = c.master.master!.keys.create(localOperator, {
+        role: 'developer',
+        name: 'nd adb developer',
+      }).token
+      mkdirSync(stubDir(), { recursive: true })
+      writeFileSync(path.join(stubDir(), 'adb'), '#!/bin/sh\n', { mode: 0o755 })
+    })
+    after(async () => {
+      await c?.close()
+    })
+    const adbOf = (fp: string): NodeDevicesView['engine']['adb'] =>
+      c.master.master!.nodeDevices.view(fp).engine.adb
+    const restart = (fp: string): string =>
+      `/api/v2/nodes/${encodeURIComponent(fp)}/adb/restart`
+
+    it("U21 U22 a node with no adb says how in engine.adb; accepting its type's licences pushes again and the error follows", async () => {
+      const fp = c.fingerprint('w1')
+      const start = "No adb on this node: Android phones can't be found."
+      await c.until(
+        () =>
+          adbOf(fp)?.error ===
+            `${start} Accept the Android SDK licences for node type droid in Settings → Node types and install Java (a stage's tools.java), or set the adb path.` ||
+          undefined,
+        20_000,
+        "w1's no-adb report",
+      )
+      const got = await c.api(
+        'GET',
+        `/api/v2/nodes/${encodeURIComponent(fp)}/devices`,
+      )
+      assert.equal(asNodeDevicesView(got.json).engine.adb?.source, 'none')
+      await c.master.master!.settings.set(localOperator, 'nodeTypes', {
+        droid: { androidLicensesAccepted: true },
+      })
+      await c.until(
+        () =>
+          adbOf(fp)?.error ===
+            `${start} Install Java (a stage's tools.java), or set the adb path.` ||
+          undefined,
+        20_000,
+        'the push after the licences',
+      )
+      const state = JSON.parse(
+        readFileSync(
+          path.join(c.root, 'w1', 'test-devices', 'state.json'),
+          'utf8',
+        ),
+      ) as TestDevicesConfig
+      assert.deepEqual(state.engine.android, {
+        nodeType: 'droid',
+        licencesAccepted: true,
+      })
+      // With no adb, a restart is the node's error: 502.
+      const none = await c.api('POST', restart(fp), {})
+      assert.equal(none.status, 502, none.text)
+      assert.match(none.json.error, /has no adb to restart its server with/)
+      const own = await c.api('POST', restart('master'), {})
+      assert.equal(own.status, 502, own.text)
+    })
+
+    it("U22 POST …/adb/restart restarts the node's adb server and answers its adb without the foreign server; testDevices.manage only; 404 for no node", async () => {
+      const fp = c.fingerprint('w1')
+      const saved = await c.api(
+        'PUT',
+        `/api/v2/nodes/${encodeURIComponent(fp)}/devices`,
+        { devices: [], engine: { adbPath: stubDir() } },
+      )
+      assert.equal(saved.status, 200, saved.text)
+      await c.until(
+        () => adbOf(fp)?.foreignServer?.pid === 77 || undefined,
+        20_000,
+        'the foreign server report',
+      )
+      assert.deepEqual(adbOf(fp), {
+        path: path.join(stubDir(), 'adb'),
+        source: 'setting',
+        foreignServer: { pid: 77, path: OTHER },
+      })
+      const refused = await c.api('POST', restart(fp), {}, developer)
+      assert.equal(refused.status, 403, refused.text)
+      const nobody = await c.api('POST', restart('mldsa65:nobody'), {})
+      assert.equal(nobody.status, 404, nobody.text)
+      const done = await c.api('POST', restart(fp), {})
+      assert.equal(done.status, 200, done.text)
+      assert.deepEqual(done.json, {
+        path: path.join(stubDir(), 'adb'),
+        source: 'setting',
+      })
+      assert.deepEqual(adbOf(fp), done.json)
     })
   })
 })

@@ -115,6 +115,8 @@ export const ENGINE_ENV = [
   'TMPDIR',
   'ANDROID_HOME',
   'ANDROID_SDK_ROOT',
+  // The adb server port masond's own adb uses, when it is not 5037.
+  'ANDROID_ADB_SERVER_PORT',
   'DEVELOPER_DIR',
   'MAESTRO_D_MOCK_DEVICES',
   'MAESTRO_D_MOCK_DEVICE_PROPS',

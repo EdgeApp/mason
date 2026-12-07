@@ -3710,6 +3710,7 @@ kept, and the push caps it). `mac` takes only a name and a description.
 | `PUT /api/v2/nodes/:fingerprint/devices`                         | Replaces the whole configuration: `{ "devices": [ … ], "engine"?: { "adbPath"? } }`.   |
 | `PUT /api/v2/nodes/:fingerprint/devices/:id`                     | Adds or changes one shared device.                                                     |
 | `DELETE /api/v2/nodes/:fingerprint/devices/:id[?endLeases=true]` | Unshares one device.                                                                   |
+| `POST /api/v2/nodes/:fingerprint/adb/restart`                    | Restarts the node's adb server with the node's own adb; answers its `engine.adb`.      |
 
 Every route needs `testDevices.manage` (managers and administrators; a key
 with a permission list needs it listed: `This key's permission list does
@@ -3760,7 +3761,14 @@ export const view: NodeDevicesView = {
       shared: false,
     },
   ],
-  engine: { adbPath: "/opt/android/platform-tools/adb" },
+  engine: {
+    adbPath: "/opt/android/platform-tools/adb",
+    adb: {
+      path: "/opt/android/platform-tools/adb",
+      source: "setting",
+      foreignServer: { pid: 4242, path: "/opt/homebrew/bin/adb" },
+    },
+  },
   applied: { revision: 4, at: 1793450000200 },
   pending: false,
 };
@@ -3778,6 +3786,38 @@ for the node. A node one minor release behind cannot take a configuration:
 `notice` says `This node runs Mason <version>; its configuration applies
 after it is upgraded`. A changed adb path restarts the node's engine once,
 with the path's directory first on its `PATH`.
+
+**The node's adb.** A node finds its own adb, in this order: the adb path
+setting (a file, or the directory it is in; it wins whenever set); Mason's
+own Android SDK (`<data>/worker/tools/android/sdk/platform-tools/adb` on a
+master's worker, then `<data>/tools/…`); `$ANDROID_HOME/platform-tools/adb`,
+then `$ANDROID_SDK_ROOT/…`; masond's own `PATH`; and last the `PATH` a login
+shell sets up (`$SHELL -l -c 'command -v adb'`, asked once per start with a
+5 s limit), which finds Homebrew's adb for a node a launchd agent runs with
+a bare `PATH`. It resolves at its start and after every push, and puts the
+adb's directory first on its engine's `PATH` (restarting the engine only
+when that changed). With none, and with the Android SDK licences accepted
+for the node's type (Settings → Node types) and a JDK Mason installed (a
+stage's `tools.java`, or the node type's `software.java`), the node installs
+`platform-tools` into its own SDK once per start, then looks again; a JDK
+installed later is noticed within a minute.
+
+`engine.adb` is the adb the node's last report named: `path` and `source`
+(`setting`, `mason`, `androidHome`, `path`, or `none`), and with none an
+`error`: `No adb on this node: Android phones can't be found.` followed by
+what to do (`Accept the Android SDK licences for node type <type> in
+Settings → Node types` and/or `install Java (a stage's tools.java)`, or `Set
+the adb path`), or the failed install's message. `foreignServer` is the adb
+server listening on the adb port (5037, or masond's
+`ANDROID_ADB_SERVER_PORT`) when it is another adb's (`lsof`), which the node
+logs once per pid: phones plugged in later may not be found.
+`POST /api/v2/nodes/:fingerprint/adb/restart` (`testDevices.manage`; `master`
+names the master's own engine) runs the node's `adb kill-server` and `adb
+start-server` and answers its `engine.adb` after it. A node of an earlier
+release has no such request: 409 `Update <node> to restart its adb server
+from here`; a node that is not connected is 409; any other failure (no adb
+to restart with, a start that fails) is 502 with its message. An older
+node's report says nothing of its adb, and the view has no `engine.adb`.
 
 **Unsharing a leased device.** Leases on devices that stay shared are never
 touched. A device unshared while it is leased or reserved stops being
