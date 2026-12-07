@@ -44,8 +44,9 @@ import type { MasterDatabase } from './database.js'
 import { IN_PROCESS, type NodeRegistry } from './nodes.js'
 import { allowRole } from './permissions.js'
 import type { Actor } from './roles.js'
-import type { Settings } from './settings.js'
+import type { Settings, SettingValue } from './settings.js'
 import {
+  currentTestDevices,
   installAppHost,
   SECRET_NAME,
   storedTestSecrets,
@@ -742,7 +743,10 @@ export class NodeDevices {
             )
             .run(
               'testDevices',
-              JSON.stringify({ ...setting, installAppHosts: union }),
+              JSON.stringify({
+                ...currentTestDevices({ ...setting } as SettingValue),
+                installAppHosts: union,
+              }),
               now,
               `node:${fingerprint}`,
             )

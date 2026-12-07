@@ -722,11 +722,17 @@ describe('Node device configuration on the master', function () {
       }
     })
 
-    it('adopts a node’s seed once: rows, one audit row, the install hosts joined, then the same devices pushed', async () => {
+    it('adopts a node’s seed once: rows, one audit row, the install hosts joined (a stored bundle prefix dropped), then the same devices pushed', async () => {
       const u = unit()
       await u.settings.set(localOperator, 'testDevices', {
         installAppHosts: ['a.example.test'],
       })
+      // A bundle prefix stored before the area refused it.
+      u.database.db
+        .prepare(
+          "UPDATE settings SET value=json_set(value,'$.wdaBundlePrefix','com.example') WHERE area='testDevices'",
+        )
+        .run()
       const literal = {
         setTrafficShape: {
           method: 'POST',
@@ -801,6 +807,7 @@ describe('Node device configuration on the master', function () {
         'a.example.test',
         'b.example.test',
       ])
+      assert.equal(u.settings.value('testDevices')?.wdaBundlePrefix, undefined)
       assert(
         u.logs.some((line) => line.includes('skipped --reservation-lead 12h')),
       )
