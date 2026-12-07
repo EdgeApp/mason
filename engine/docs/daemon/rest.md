@@ -189,6 +189,7 @@ attaches are retried the same way.
 | `UNSUPPORTED` | 501 | 2 | this host or device cannot do it: `setTrafficShape`/`resetTrafficShape` on a device with no traffic shaper configured on its host ([network](network.md)), airplane mode on iOS, or a [pointer or key held between commands](#a-pointer-or-a-key-held-between-commands) anywhere but the browser |
 | `BUSY` | 409 | 5 | `?wait=false` and the device is running another step |
 | `DEVICE_IN_USE` | 409 | 5 | another daemon holds the device, or (hub) another client's lease does; `details` name the owner or the holder and `expiresAt` |
+| `DEVICE_NOT_READY` | 409 | 5 | hub: a lease by id on a listed device that is connected but not ready (an unauthorized or offline phone, an untrusted iPhone); the message is the device's `statusMessage`, `details.state` its state |
 | `DEVICE_EXTERNAL` | 409 | 5 | `DELETE` on a device the daemon did not boot, or `?delete=true` on one maestro-d did not create (use `force`) |
 | `INTERRUPTED` | 499 | 130 | the request was cancelled mid-step |
 | `FORBIDDEN` | 403 | 2 | a [remote caller](#remote-callers) asked for the host: `runShell`, a host path, `cwd`, a web attach, or to stop a hub |
@@ -332,6 +333,7 @@ where it is relative to the caller's computer in `location`.
     { "id": "FAKEPIXEL0002", "platform": "android", "kind": "device", "name": "Lab Pixel", "model": "Pixel 7", "osVersion": "15", "state": "device", "ready": true, "attached": true, "attachedAt": "…", "appId": "co.edgesecure.app", "driver": "uiautomator2", "reportDir": "…/reports/FAKEPIXEL0002/20260910-100000" },
     { "id": "FAKE-SIM-UDID-0001", "platform": "ios", "kind": "simulator", "name": "iPhone 13 Pro", "model": "iPhone14,2", "osVersion": "26.0", "state": "Shutdown", "ready": false, "attached": false },
     { "id": "FAKE-IOS-UDID-0001", "platform": "ios", "kind": "device", "name": "iPhone", "model": "iPhone15,4", "osVersion": "26.1", "ready": true, "attached": false, "owner": "other-daemon" },
+    { "id": "FAKEPIXEL0003", "platform": "android", "kind": "device", "state": "unauthorized", "ready": false, "statusMessage": "Allow USB debugging on the phone (tap Always allow)", "attached": false },
     { "id": "emulator-5554", "platform": "android", "kind": "emulator", "name": "Pixel_8_API_35", "model": "sdk_gphone64_arm64", "osVersion": "15", "state": "device", "ready": true, "attached": false },
     { "id": "avd:ci-pixel", "platform": "android", "kind": "emulator", "name": "ci-pixel", "state": "Shutdown", "ready": false, "attached": false, "createdBy": "maestro-d" },
     { "id": "00000000000000000000000000000000000000a1", "platform": "ios", "kind": "tv", "name": "Lab TV", "model": "AppleTV14,1", "osVersion": "26.3", "state": "connected", "ready": true, "attached": false }
@@ -354,6 +356,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | field | |
 | --- | --- |
 | `ready` | booted / online, so it can be attached |
+| `state`, `statusMessage` | a physical device that is connected but not ready says what to do in `statusMessage`; absent when ready. An Android phone: `unauthorized` "Allow USB debugging on the phone (tap Always allow)", `offline` "Offline: unplug and replug", `no permissions` "No USB permission for this phone: replug it, or check this node's udev rules", `authorizing`/`connecting` "Connecting…", `recovery`/`sideload`/`bootloader`/`rescue` "Not booted normally: restart the phone", any other "Not ready (<state>)". An iPhone whose lockdown info cannot be read is `untrusted`, "Unlock the iPhone and tap Trust". An emulator or simulator has no message. A lease by id on a device with one is `DEVICE_NOT_READY` |
 | `attached`, `attachedAt`, `appId`, `appVersion`, `appBuild`, `driver`, `reportDir` | this daemon's attachment; `appVersion` and `appBuild` are what the driver read from the installed app |
 | `attachReused` | on an attach response, true when the existing driver kept its original attach options |
 | `busy` | a step is running on it right now |
@@ -841,7 +844,12 @@ curl -s -H "$H" -X POST $D/v1/leases -d '{"select":{"platform":"ios","kind":"sim
 
 A device that another lease holds, or another daemon on the hub's machine
 has attached, is `DEVICE_IN_USE` (`details.holder`/`expiresAt`, or
-`details.owner`); so is one whose ended lease is still detaching it or
+`details.owner`). A device named by id that is listed with a
+`statusMessage` (connected but not ready: an Android phone that has not
+allowed USB debugging, offline or without USB permission, an iPhone that
+does not trust this computer) is `DEVICE_NOT_READY` with that message and
+`details.state`; a shut-down simulator or a booting emulator, which have
+no message, lease as before; so is one whose ended lease is still detaching it or
 shutting it down (a selector passes over it). Those teardowns hold up no
 lease call for another device. A selector that matches nothing is `DEVICE_NOT_FOUND`
 naming the selector; one whose matches are all taken is `DEVICE_IN_USE`

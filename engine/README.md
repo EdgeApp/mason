@@ -164,6 +164,7 @@ can share one device session.
 - **Machine-readable failure.** One error table shared by all three interfaces:
   `COMMAND_FAILED` 1/422, `USAGE` 2/400, `FORBIDDEN` 2/403,
   `DAEMON_UNAVAILABLE` 3/503, `DEVICE_ERROR` 4/502, `DEVICE_IN_USE` 5/409,
+  `DEVICE_NOT_READY` 5/409,
   `INTERRUPTED` 130/499.
 - **Events.** Server-sent events for every step and device transition, resumable
   with `Last-Event-ID`.

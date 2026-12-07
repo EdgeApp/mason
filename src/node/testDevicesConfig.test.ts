@@ -449,6 +449,74 @@ describe("A node's device configuration", function () {
     assert.deepEqual(ownDevices([{ id: 'a@w@x' }, 'x', { id: '' }], 'w'), [])
   })
 
+  it('U28 reports each device’s ready and statusMessage, and a readiness change is a new report', async () => {
+    const message = 'Allow USB debugging on the phone (tap Always allow)'
+    const h = await harness('readiness', {
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          devices: [
+            {
+              id: 'RFCW208HXPL@${name}',
+              platform: 'android',
+              kind: 'device',
+              state: 'unauthorized',
+              ready: false,
+              statusMessage: message,
+            },
+          ],
+        }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.deepEqual(h.reports[0], [
+      {
+        id: 'RFCW208HXPL',
+        platform: 'android',
+        kind: 'device',
+        state: 'unauthorized',
+        ready: false,
+        statusMessage: message,
+      },
+    ])
+    setFakeAdminListing(h.home, {
+      devices: [
+        {
+          id: 'RFCW208HXPL@w',
+          platform: 'android',
+          kind: 'device',
+          model: 'SM-S911U',
+          state: 'device',
+          ready: true,
+        },
+      ],
+    })
+    await until(() => h.reports.length === 2, 5000, 'the ready report')
+    assert.deepEqual(h.reports[1], [
+      {
+        id: 'RFCW208HXPL',
+        platform: 'android',
+        kind: 'device',
+        model: 'SM-S911U',
+        state: 'device',
+        ready: true,
+      },
+    ])
+    // Only ready changing is still a change.
+    setFakeAdminListing(h.home, {
+      devices: [
+        {
+          id: 'RFCW208HXPL@w',
+          platform: 'android',
+          kind: 'device',
+          model: 'SM-S911U',
+          state: 'device',
+          ready: false,
+        },
+      ],
+    })
+    await until(() => h.reports.length === 3, 5000, 'the not-ready report')
+    assert.equal(h.reports[2]?.[0]?.ready, false)
+  })
+
   it('a listing that is not JSON is a skipped report, said once; the node goes on and reports the next listing', async () => {
     const h = await harness('report-raw', {
       before: ({ home }) => setFakeAdminListingBody(home, '<html>down</html>'),

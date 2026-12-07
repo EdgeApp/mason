@@ -292,7 +292,9 @@ How leases work:
   without one, and the hub answers `LEASE_REQUIRED` (exit 5); the message
   says to run `maestro-d lease --device <id>`. `lease` itself fails
   `DEVICE_IN_USE` (exit 5), naming the holder, while another client holds
-  the device.
+  the device, and `DEVICE_NOT_READY` (exit 5), saying what to do, on a
+  phone that is connected but not ready (`device list` shows its
+  `statusMessage`).
 - **leases.json.** The CLI keeps its leases in `<home>/leases.json`
   (`$MAESTRO_D_HOME`, else `~/.maestro-d`), keyed by the hub's address and
   the device id the hub returns, and sends the matching one with every

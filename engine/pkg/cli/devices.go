@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/device"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 	"github.com/urfave/cli/v2"
 )
@@ -57,6 +58,10 @@ type DeviceEntry struct {
 	// unauthorized Android device and a shut-down simulator are all listed —
 	// knowing they exist is the point — but none of them is runnable yet.
 	Ready bool `json:"ready"`
+	// StatusMessage says what to do about a physical device that is
+	// connected but not ready ("Allow USB debugging on the phone (tap
+	// Always allow)"); absent when ready. maestro-d
+	StatusMessage string `json:"statusMessage,omitempty"`
 }
 
 func runDevices(c *cli.Context) error {
@@ -64,7 +69,8 @@ func runDevices(c *cli.Context) error {
 	entries := collectDevices(platform, c.Bool("all"))
 	if platform == "" || platform == "mock" {
 		for _, d := range mockDevices() {
-			entries = append(entries, DeviceEntry{ID: d.ID, Name: d.Name, Platform: d.Platform, Kind: d.Kind, State: d.State, Ready: d.Ready})
+			entries = append(entries, DeviceEntry{ID: d.ID, Name: d.Name, Platform: d.Platform, Kind: d.Kind, State: d.State, Ready: d.Ready,
+				StatusMessage: d.StatusMessage})
 		}
 	}
 
@@ -106,12 +112,14 @@ func androidEntries() []DeviceEntry {
 	}
 	entries := make([]DeviceEntry, 0, len(found))
 	for _, d := range found {
+		ready, message := device.Readiness("android", d.Type, d.State) // maestro-d
 		entries = append(entries, DeviceEntry{
-			Platform: "android",
-			Kind:     d.Type,
-			ID:       d.Serial,
-			State:    d.State,
-			Ready:    d.State == "device",
+			Platform:      "android",
+			Kind:          d.Type,
+			ID:            d.Serial,
+			State:         d.State,
+			Ready:         ready,
+			StatusMessage: message,
 		})
 		applyAndroidProps(&entries[len(entries)-1], d) // maestro-d
 	}
@@ -175,8 +183,9 @@ func physicalIOSEntries() []DeviceEntry {
 			entry.Model = info.Model // maestro-d
 			entry.OSVersion = info.OSVersion
 		} else {
-			entry.State = "connected (not paired — unlock the device and trust this computer)"
-			entry.Ready = false
+			// maestro-d: the state names the cause, the message the remedy.
+			entry.State = device.StateUntrusted
+			entry.Ready, entry.StatusMessage = device.Readiness("ios", "device", device.StateUntrusted)
 		}
 		entries = append(entries, entry)
 	}
@@ -223,8 +232,12 @@ func formatDeviceTable(entries []DeviceEntry, platform string) string {
 }
 
 func describeState(r DeviceEntry) string {
+	state := r.State
+	if r.StatusMessage != "" { // maestro-d
+		state += " — " + r.StatusMessage
+	}
 	if r.OSVersion == "" {
-		return r.State
+		return state
 	}
 	label := "Android"
 	switch {
@@ -233,7 +246,7 @@ func describeState(r DeviceEntry) string {
 	case r.Platform == "ios":
 		label = "iOS"
 	}
-	return fmt.Sprintf("%s (%s %s)", r.State, label, r.OSVersion)
+	return fmt.Sprintf("%s (%s %s)", state, label, r.OSVersion)
 }
 
 func filterByPlatform(entries []DeviceEntry, platform string) []DeviceEntry {
