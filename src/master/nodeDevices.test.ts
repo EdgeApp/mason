@@ -20,6 +20,7 @@ import type {
 import { controlRequest } from '../node/control.js'
 import { asNodeDevicesView } from '../shared/api/testDevices.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeCloud } from '../test/fakeCloud.js'
 import {
   fakeEngineBinary,
   fakeEngineStarts,
@@ -1984,6 +1985,9 @@ describe('Node device configuration on the master', function () {
 
   describe("the cluster's Mason hosts on a master", function () {
     let c: Cluster
+    let cloud: FakeCloud
+    let listing: Promise<void> = Promise.resolve()
+    let release = (): void => undefined
     let pushes = 0
     const home = (name: string): string => path.join(c.root, `${name}-daemon`)
     /** w1's pushed `installApp.allowHosts`, once its config.json has one. */
@@ -2009,16 +2013,6 @@ describe('Node device configuration on the master', function () {
       await sleep(PUSH_DEBOUNCE_MS + 150)
       return pushes - before
     }
-    const cloudRow = (
-      name: string,
-      fields: { dns_domain?: string; dns_name?: string } = {},
-    ): void => {
-      c.master
-        .master!.database.db.prepare(
-          "INSERT INTO cloud_hosts(name,account,provider,region,size,image,dns_domain,dns_name,state,created_at,updated_at) VALUES(?,'do','digitalocean','sfo3','s-1vcpu-1gb','ubuntu-24-04-x64',?,?,'creating',1,1)",
-        )
-        .run(name, fields.dns_domain ?? null, fields.dns_name ?? null)
-    }
     /** CloudHosts' own write, as the provisioning poll makes it. */
     const cloudUpdate = (name: string, fields: Record<string, unknown>): void =>
       (
@@ -2029,11 +2023,47 @@ describe('Node device configuration on the master', function () {
 
     before(async () => {
       const dir = root('nd-mason-hosts-')
+      cloud = new FakeCloud(dir)
       c = await cluster(path.join(dir, 'cluster'), {
         engine: { binary: fakeEngineBinary(path.join(dir, 'bin')) },
         workers: [{ name: 'w1' }],
-        masterOptions: { ownHosts: ['Kefir', '10.0.0.5'] },
+        masterOptions: {
+          ownHosts: ['Kefir', '10.0.0.5'],
+          cloudHosts: {
+            // While `listing` is held, a reconcile waits before its first write.
+            provider: () =>
+              new Proxy(cloud, {
+                get: (target, key): unknown => {
+                  const value = Reflect.get(target, key) as unknown
+                  if (key === 'list')
+                    return async (
+                      tag: string,
+                    ): ReturnType<FakeCloud['list']> => {
+                      await listing
+                      return await target.list(tag)
+                    }
+                  return typeof value === 'function'
+                    ? (value as (...args: unknown[]) => unknown).bind(target)
+                    : value
+                },
+              }),
+            publicAddress: async () => '203.0.113.7',
+            tickMs: 3_600_000,
+            settleMs: 3_600_000,
+          },
+        },
       })
+      await c.master.master!.settings.set(localOperator, 'cloudAccounts', {
+        accounts: [
+          {
+            id: 'do',
+            name: 'DigitalOcean',
+            provider: 'digitalocean',
+            key: 'dop_v1_' + 'd'.repeat(64),
+          },
+        ],
+      })
+      cloud.domains_.add('example.test')
       const devices = c.master.master!.nodeDevices
       const pushAll = devices.pushAll.bind(devices)
       devices.pushAll = (): void => {
@@ -2042,7 +2072,9 @@ describe('Node device configuration on the master', function () {
       }
     })
     after(async () => {
+      release()
       await c?.close()
+      await cloud?.close()
     })
 
     it("U8 pushes the master's own names with the setting and origins empty, then follows the host nodes, the origins and the cloud hosts", async () => {
@@ -2158,18 +2190,54 @@ describe('Node device configuration on the master', function () {
       )
     })
 
-    it('U8 a cloud host pushes again when it is made with a DNS name, when its poll sets its address and when that changes; a state-only write pushes nothing', async () => {
+    it('U8 a cloud host pushes again when it is made with a DNS name, when its poll sets its address and when that changes, and when it is removed; a state-only write and a cloud node push nothing', async () => {
       const master = c.master.master!
       const base = master.masonHosts()
-      // A row with a DNS name as create writes it, then CloudHosts writes it.
+      // Made with a DNS name: its name joins, before its reconcile writes
+      // anything.
+      listing = new Promise((resolve) => (release = resolve))
       assert.equal(
-        await pushAlls(() => {
-          cloudRow('ch', { dns_domain: 'example.test', dns_name: 'ch' })
-          cloudUpdate('ch', { state: 'creating' })
+        await pushAlls(async () => {
+          const made = await c.api('POST', '/api/v2/cloud/hosts', {
+            name: 'ch',
+            account: 'do',
+            region: 'sfo3',
+            size: 's-1vcpu-1gb',
+            dns: { domain: 'example.test', name: 'ch' },
+          })
+          assert.equal(made.status, 201, made.text)
         }),
         1,
       )
+      // Its droplet fails, which writes only its state.
+      cloud.failCreate = 'quota'
+      assert.equal(
+        await pushAlls(async () => {
+          release()
+          await c.until(
+            () => master.cloudHosts.get('ch')?.state === 'error' || undefined,
+            10_000,
+            'the failed droplet',
+          )
+        }),
+        0,
+      )
+      cloud.failCreate = undefined
       assert.deepEqual(master.masonHosts(), [...base, 'ch.example.test'].sort())
+      // A cloud node is not a Mason host.
+      assert.equal(
+        await pushAlls(async () => {
+          const node = await c.api('POST', '/api/v2/cloud/nodes', {
+            name: 'cn',
+            account: 'do',
+            region: 'sfo3',
+            size: 's-1vcpu-1gb',
+            type: 'linux-x86',
+          })
+          assert.equal(node.status, 201, node.text)
+        }),
+        0,
+      )
       assert.equal(
         await pushAlls(() => cloudUpdate('ch', { address: '203.0.113.9' })),
         1,
@@ -2188,9 +2256,14 @@ describe('Node device configuration on the master', function () {
         await pushAlls(() => cloudUpdate('ch', { state: 'installing' })),
         0,
       )
-      // Removed: its row is written `removed`, and its names go.
+      // Removed: its names go.
       assert.equal(
-        await pushAlls(() => cloudUpdate('ch', { state: 'removed' })),
+        await pushAlls(async () => {
+          const removed = await c.api('DELETE', '/api/v2/cloud/hosts/ch', {
+            confirm: 'ch',
+          })
+          assert.equal(removed.status, 200, removed.text)
+        }),
         1,
       )
       assert.deepEqual(master.masonHosts(), base)
