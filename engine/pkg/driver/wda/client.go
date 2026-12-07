@@ -488,6 +488,39 @@ func (c *Client) AddMedia(name, mimeType string, data []byte) (string, error) {
 	return access, nil
 }
 
+// SetPasteboard puts text on the device's general pasteboard through
+// WebDriverAgent's /wda/setPasteboard. The content is the base64 of the
+// text's exact UTF-8 bytes: nothing normalizes it, so a decomposed accent
+// stays two code points.
+func (c *Client) SetPasteboard(text string) error {
+	_, err := c.post(c.sessionPath("/wda/setPasteboard"), map[string]interface{}{
+		"content":     base64.StdEncoding.EncodeToString([]byte(text)),
+		"contentType": "plaintext",
+	})
+	return err
+}
+
+// GetPasteboard reads the device's general pasteboard as text through
+// /wda/getPasteboard. On a physical device iOS lets WebDriverAgent read it
+// only while the runner is in front; otherwise it reads empty.
+func (c *Client) GetPasteboard() (string, error) {
+	resp, err := c.post(c.sessionPath("/wda/getPasteboard"), map[string]interface{}{
+		"contentType": "plaintext",
+	})
+	if err != nil {
+		return "", err
+	}
+	value, ok := resp["value"].(string)
+	if !ok {
+		return "", fmt.Errorf("invalid pasteboard response")
+	}
+	data, err := base64Decode(value)
+	if err != nil {
+		return "", fmt.Errorf("decode pasteboard: %w", err)
+	}
+	return string(data), nil
+}
+
 // AcceptAlert accepts the current system alert (taps Allow/OK).
 func (c *Client) AcceptAlert() error {
 	_, err := c.post(c.sessionPath("/alert/accept"), nil)
@@ -605,7 +638,18 @@ func (c *Client) FindElement(using, value string) (string, error) {
 
 // FindElements finds multiple elements.
 func (c *Client) FindElements(using, value string) ([]string, error) {
-	resp, err := c.post(c.sessionPath("/elements"), map[string]interface{}{
+	return c.findElementsAt(c.sessionPath("/elements"), using, value)
+}
+
+// FindChildElements finds the elements inside the element parentID that
+// match.
+func (c *Client) FindChildElements(parentID, using, value string) ([]string, error) {
+	return c.findElementsAt(c.sessionPath(fmt.Sprintf("/element/%s/elements", parentID)), using, value)
+}
+
+// findElementsAt posts a find to path and returns the element ids found.
+func (c *Client) findElementsAt(path, using, value string) ([]string, error) {
+	resp, err := c.post(path, map[string]interface{}{
 		"using": using,
 		"value": value,
 	})

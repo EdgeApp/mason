@@ -708,13 +708,16 @@ func TestExecutePasteText(t *testing.T) {
 	server := mockWDAServerForDriver()
 	defer server.Close()
 	driver := createTestDriver(server)
+	wait := pasteMenuWait
+	pasteMenuWait = 50 * time.Millisecond
+	defer func() { pasteMenuWait = wait }()
 
 	step := &flow.PasteTextStep{}
 	result := driver.Execute(step)
 
-	// WDA doesn't support paste
+	// This mock shows no edit menu, so there is no Paste item to tap.
 	if result.Success {
-		t.Error("Expected failure for pasteText on iOS")
+		t.Error("Expected failure for pasteText without a Paste item")
 	}
 }
 

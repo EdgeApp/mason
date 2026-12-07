@@ -1,0 +1,1972 @@
+{
+ "bounds": {
+  "height": 852,
+  "width": 393,
+  "x": 0,
+  "y": 0
+ },
+ "children": [
+  {
+   "bounds": {
+    "height": 852,
+    "width": 393,
+    "x": 0,
+    "y": 0
+   },
+   "children": [
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "type": "Other"
+    },
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "children": [
+      {
+       "bounds": {
+        "height": 852,
+        "width": 393,
+        "x": 0,
+        "y": 0
+       },
+       "children": [
+        {
+         "bounds": {
+          "height": 852,
+          "width": 393,
+          "x": 0,
+          "y": 0
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 852,
+            "width": 393,
+            "x": 0,
+            "y": 0
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 852,
+              "width": 393,
+              "x": 0,
+              "y": 0
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 852,
+                "width": 393,
+                "x": 0,
+                "y": 0
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 852,
+                  "width": 393,
+                  "x": 0,
+                  "y": 0
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 852,
+                    "width": 393,
+                    "x": 0,
+                    "y": 0
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 852,
+                      "width": 393,
+                      "x": 0,
+                      "y": 0
+                     },
+                     "children": [
+                      {
+                       "bounds": {
+                        "height": 852,
+                        "width": 393,
+                        "x": 0,
+                        "y": 0
+                       },
+                       "children": [
+                        {
+                         "bounds": {
+                          "height": 852,
+                          "width": 393,
+                          "x": 0,
+                          "y": 0
+                         },
+                         "children": [
+                          {
+                           "bounds": {
+                            "height": 46,
+                            "width": 393,
+                            "x": 0,
+                            "y": 0
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 46,
+                              "width": 393,
+                              "x": 0,
+                              "y": 0
+                             },
+                             "type": "Other"
+                            },
+                            {
+                             "bounds": {
+                              "height": 46,
+                              "width": 393,
+                              "x": 0,
+                              "y": 0
+                             },
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          },
+                          {
+                           "bounds": {
+                            "height": 59,
+                            "width": 393,
+                            "x": 0,
+                            "y": 0
+                           },
+                           "type": "Other"
+                          },
+                          {
+                           "bounds": {
+                            "height": 852,
+                            "width": 393,
+                            "x": 0,
+                            "y": 0
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 852,
+                              "width": 393,
+                              "x": 0,
+                              "y": 0
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 852,
+                                "width": 393,
+                                "x": 0,
+                                "y": 0
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 852,
+                                  "width": 393,
+                                  "x": 0,
+                                  "y": 0
+                                 },
+                                 "children": [
+                                  {
+                                   "bounds": {
+                                    "height": 852,
+                                    "width": 393,
+                                    "x": 0,
+                                    "y": 0
+                                   },
+                                   "type": "Other"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 852,
+                                    "width": 393,
+                                    "x": 0,
+                                    "y": 0
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 852,
+                                      "width": 393,
+                                      "x": 0,
+                                      "y": 0
+                                     },
+                                     "children": [
+                                      {
+                                       "bounds": {
+                                        "height": 852,
+                                        "width": 393,
+                                        "x": 0,
+                                        "y": 0
+                                       },
+                                       "children": [
+                                        {
+                                         "bounds": {
+                                          "height": 852,
+                                          "width": 393,
+                                          "x": 0,
+                                          "y": 59
+                                         },
+                                         "children": [
+                                          {
+                                           "bounds": {
+                                            "height": 695,
+                                            "width": 393,
+                                            "x": 0,
+                                            "y": 59
+                                           },
+                                           "children": [
+                                            {
+                                             "bounds": {
+                                              "height": 29,
+                                              "width": 345,
+                                              "x": 24,
+                                              "y": 83
+                                             },
+                                             "children": [
+                                              {
+                                               "bounds": {
+                                                "height": 29,
+                                                "width": 334,
+                                                "x": 24,
+                                                "y": 83
+                                               },
+                                               "id": "Page with its own Paste button",
+                                               "text": "Page with its own Paste button",
+                                               "type": "StaticText"
+                                              }
+                                             ],
+                                             "id": "Page with its own Paste button",
+                                             "text": "Page with its own Paste button",
+                                             "type": "Other"
+                                            },
+                                            {
+                                             "bounds": {
+                                              "height": 44,
+                                              "width": 247,
+                                              "x": 24,
+                                              "y": 135
+                                             },
+                                             "id": "Address field",
+                                             "text": "Address field",
+                                             "type": "TextField"
+                                            },
+                                            {
+                                             "bounds": {
+                                              "height": 44,
+                                              "width": 92,
+                                              "x": 278,
+                                              "y": 135
+                                             },
+                                             "id": "Paste",
+                                             "text": "Paste",
+                                             "type": "Button"
+                                            },
+                                            {
+                                             "bounds": {
+                                              "height": 18,
+                                              "width": 345,
+                                              "x": 24,
+                                              "y": 194
+                                             },
+                                             "children": [
+                                              {
+                                               "bounds": {
+                                                "height": 18,
+                                                "width": 154,
+                                                "x": 24,
+                                                "y": 194
+                                               },
+                                               "id": "ADDR: \"\" caret=0",
+                                               "text": "ADDR: \"\" caret=0",
+                                               "type": "StaticText"
+                                              }
+                                             ],
+                                             "type": "Other"
+                                            },
+                                            {
+                                             "bounds": {
+                                              "height": 18,
+                                              "width": 345,
+                                              "x": 24,
+                                              "y": 227
+                                             },
+                                             "children": [
+                                              {
+                                               "bounds": {
+                                                "height": 18,
+                                                "width": 183,
+                                                "x": 24,
+                                                "y": 227
+                                               },
+                                               "id": "BUTTON: not clicked",
+                                               "text": "BUTTON: not clicked",
+                                               "type": "StaticText"
+                                              }
+                                             ],
+                                             "type": "Other"
+                                            }
+                                           ],
+                                           "id": "Paste button",
+                                           "text": "Paste button",
+                                           "type": "Other"
+                                          }
+                                         ],
+                                         "type": "Other"
+                                        }
+                                       ],
+                                       "type": "Other"
+                                      }
+                                     ],
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "type": "WebView"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 852,
+                                    "width": 393,
+                                    "x": 0,
+                                    "y": 0
+                                   },
+                                   "type": "Other"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 385,
+                                    "width": 30,
+                                    "x": 360,
+                                    "y": 59
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 257,
+                                      "width": 3,
+                                      "x": 387,
+                                      "y": 62
+                                     },
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "id": "Vertikaler Rollbalken, 1 Seite",
+                                   "text": "Vertikaler Rollbalken, 1 Seite",
+                                   "type": "Other"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 30,
+                                    "width": 283,
+                                    "x": 55,
+                                    "y": 411
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 3,
+                                      "width": 277,
+                                      "x": 58,
+                                      "y": 438
+                                     },
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "id": "Horizontaler Rollbalken, 1 Seite",
+                                   "text": "Horizontaler Rollbalken, 1 Seite",
+                                   "type": "Other"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 385,
+                                    "width": 30,
+                                    "x": 360,
+                                    "y": 59
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 257,
+                                      "width": 3,
+                                      "x": 387,
+                                      "y": 62
+                                     },
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "id": "Vertikaler Rollbalken, 1 Seite",
+                                   "text": "Vertikaler Rollbalken, 1 Seite",
+                                   "type": "Other"
+                                  },
+                                  {
+                                   "bounds": {
+                                    "height": 30,
+                                    "width": 283,
+                                    "x": 55,
+                                    "y": 411
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 3,
+                                      "width": 277,
+                                      "x": 58,
+                                      "y": 438
+                                     },
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "id": "Horizontaler Rollbalken, 1 Seite",
+                                   "text": "Horizontaler Rollbalken, 1 Seite",
+                                   "type": "Other"
+                                  }
+                                 ],
+                                 "type": "WebView"
+                                }
+                               ],
+                               "id": "WebView",
+                               "type": "WebView"
+                              }
+                             ],
+                             "id": "TabDocument?IsLoadedUsingDesktopUserAgent=false&InReaderMode=false&UUID=00000000-0000-4000-8000-000000000004&IsPrivate=false&IsPageLoaded=true&WebViewProcessID=1002",
+                             "type": "Other"
+                            },
+                            {
+                             "bounds": {
+                              "height": 30,
+                              "width": 283,
+                              "x": 55,
+                              "y": 819
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 3,
+                                "width": 289,
+                                "x": 52,
+                                "y": 846
+                               },
+                               "type": "Other"
+                              }
+                             ],
+                             "id": "Horizontaler Rollbalken, 1 Seite",
+                             "text": "Horizontaler Rollbalken, 1 Seite",
+                             "type": "Other"
+                            },
+                            {
+                             "bounds": {
+                              "height": 30,
+                              "width": 283,
+                              "x": 55,
+                              "y": 819
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 3,
+                                "width": 289,
+                                "x": 52,
+                                "y": 846
+                               },
+                               "type": "Other"
+                              }
+                             ],
+                             "id": "Horizontaler Rollbalken, 1 Seite",
+                             "text": "Horizontaler Rollbalken, 1 Seite",
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "ScrollView"
+                          }
+                         ],
+                         "type": "Other"
+                        }
+                       ],
+                       "type": "Other"
+                      },
+                      {
+                       "bounds": {
+                        "height": 852,
+                        "width": 393,
+                        "x": 0,
+                        "y": 0
+                       },
+                       "children": [
+                        {
+                         "bounds": {
+                          "height": 408,
+                          "width": 393,
+                          "x": 0,
+                          "y": 444
+                         },
+                         "children": [
+                          {
+                           "bounds": {
+                            "height": 408,
+                            "width": 393,
+                            "x": 0,
+                            "y": 444
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 408,
+                              "width": 393,
+                              "x": 0,
+                              "y": 444
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 408,
+                                "width": 393,
+                                "x": 0,
+                                "y": 444
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 408,
+                                  "width": 393,
+                                  "x": 0,
+                                  "y": 444
+                                 },
+                                 "children": [
+                                  {
+                                   "bounds": {
+                                    "height": 408,
+                                    "width": 393,
+                                    "x": 0,
+                                    "y": 444
+                                   },
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 98,
+                                      "width": 393,
+                                      "x": 0,
+                                      "y": 444
+                                     },
+                                     "type": "Other"
+                                    }
+                                   ],
+                                   "type": "Other"
+                                  }
+                                 ],
+                                 "type": "Other"
+                                },
+                                {
+                                 "bounds": {
+                                  "height": 408,
+                                  "width": 393,
+                                  "x": 0,
+                                  "y": 444
+                                 },
+                                 "children": [
+                                  {
+                                   "bounds": {
+                                    "height": 98,
+                                    "width": 393,
+                                    "x": 0,
+                                    "y": 444
+                                   },
+                                   "type": "Other"
+                                  }
+                                 ],
+                                 "type": "Other"
+                                }
+                               ],
+                               "type": "Other"
+                              }
+                             ],
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          },
+                          {
+                           "bounds": {
+                            "height": 32,
+                            "width": 86,
+                            "x": 154,
+                            "y": 444
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 32,
+                              "width": 86,
+                              "x": 154,
+                              "y": 444
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 32,
+                                "width": 86,
+                                "x": 154,
+                                "y": 444
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 32,
+                                  "width": 86,
+                                  "x": 154,
+                                  "y": 444
+                                 },
+                                 "children": [
+                                  {
+                                   "bounds": {
+                                    "height": 15,
+                                    "width": 50,
+                                    "x": 172,
+                                    "y": 453
+                                   },
+                                   "id": "TabBarItemTitle",
+                                   "text": "Adresse",
+                                   "type": "Other"
+                                  }
+                                 ],
+                                 "id": "CapsuleNavigationBar?isSelected=true&isDistractionControlOverlayUp=false",
+                                 "type": "Other"
+                                }
+                               ],
+                               "type": "Other"
+                              }
+                             ],
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          }
+                         ],
+                         "type": "Other"
+                        }
+                       ],
+                       "id": "CapsuleViewController",
+                       "type": "Other"
+                      }
+                     ],
+                     "id": "SafariWindow?View=Narrow&BarsKeptMinimized=false&UUID=00000000-0000-4000-8000-000000000003&UsingLoweredBar=true&IsSecure=false&IsTabBarAvailable=false",
+                     "type": "Other"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                },
+                {
+                 "bounds": {
+                  "height": 852,
+                  "width": 393,
+                  "x": 0,
+                  "y": 0
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 852,
+                    "width": 393,
+                    "x": 0,
+                    "y": 0
+                   },
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                }
+               ],
+               "type": "Other"
+              }
+             ],
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          },
+          {
+           "bounds": {
+            "height": 852,
+            "width": 393,
+            "x": 0,
+            "y": 0
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 852,
+              "width": 393,
+              "x": 0,
+              "y": 0
+             },
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          }
+         ],
+         "type": "Other"
+        }
+       ],
+       "type": "Other"
+      }
+     ],
+     "type": "Other"
+    },
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "type": "Other"
+    }
+   ],
+   "type": "Window"
+  },
+  {
+   "bounds": {
+    "height": 852,
+    "width": 393,
+    "x": 0,
+    "y": 0
+   },
+   "children": [
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "children": [
+      {
+       "bounds": {
+        "height": 852,
+        "width": 393,
+        "x": 0,
+        "y": 0
+       },
+       "type": "Other"
+      },
+      {
+       "bounds": {
+        "height": 408,
+        "width": 393,
+        "x": 0,
+        "y": 444
+       },
+       "children": [
+        {
+         "bounds": {
+          "height": 100,
+          "width": 393,
+          "x": 0,
+          "y": 444
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 68,
+            "width": 393,
+            "x": 0,
+            "y": 476
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 68,
+              "width": 393,
+              "x": 0,
+              "y": 476
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 48,
+                "width": 393,
+                "x": 0,
+                "y": 486
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 48,
+                  "width": 393,
+                  "x": 0,
+                  "y": 486
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 48,
+                    "width": 361,
+                    "x": 16,
+                    "y": 486
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 48,
+                      "width": 361,
+                      "x": 16,
+                      "y": 486
+                     },
+                     "children": [
+                      {
+                       "bounds": {
+                        "height": 0,
+                        "width": 0,
+                        "x": 16,
+                        "y": 486
+                       },
+                       "children": [
+                        {
+                         "bounds": {
+                          "height": 48,
+                          "width": 361,
+                          "x": 16,
+                          "y": 486
+                         },
+                         "children": [
+                          {
+                           "bounds": {
+                            "height": 48,
+                            "width": 51,
+                            "x": 16,
+                            "y": 486
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 38,
+                              "width": 41,
+                              "x": 21,
+                              "y": 491
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 38,
+                                "width": 41,
+                                "x": 21,
+                                "y": 491
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 38,
+                                  "width": 41,
+                                  "x": 21,
+                                  "y": 491
+                                 },
+                                 "id": "Zurück",
+                                 "text": "Zurück",
+                                 "type": "Button"
+                                }
+                               ],
+                               "type": "Other"
+                              }
+                             ],
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          },
+                          {
+                           "bounds": {
+                            "height": 48,
+                            "width": 51,
+                            "x": 70,
+                            "y": 486
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 38,
+                              "width": 41,
+                              "x": 75,
+                              "y": 491
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 38,
+                                "width": 41,
+                                "x": 75,
+                                "y": 491
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 38,
+                                  "width": 41,
+                                  "x": 75,
+                                  "y": 491
+                                 },
+                                 "id": "Weiter",
+                                 "text": "Weiter",
+                                 "type": "Button"
+                                }
+                               ],
+                               "type": "Other"
+                              }
+                             ],
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          },
+                          {
+                           "bounds": {
+                            "height": 48,
+                            "width": 50,
+                            "x": 327,
+                            "y": 486
+                           },
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 38,
+                              "width": 40,
+                              "x": 332,
+                              "y": 491
+                             },
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 38,
+                                "width": 40,
+                                "x": 332,
+                                "y": 491
+                               },
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 38,
+                                  "width": 40,
+                                  "x": 332,
+                                  "y": 491
+                                 },
+                                 "id": "Fertig",
+                                 "text": "Fertig",
+                                 "type": "Button"
+                                }
+                               ],
+                               "type": "Other"
+                              }
+                             ],
+                             "type": "Other"
+                            }
+                           ],
+                           "type": "Other"
+                          }
+                         ],
+                         "type": "Other"
+                        }
+                       ],
+                       "type": "Other"
+                      }
+                     ],
+                     "type": "Other"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                }
+               ],
+               "id": "Toolbar",
+               "text": "Symbolleiste",
+               "type": "Toolbar"
+              }
+             ],
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          }
+         ],
+         "type": "Other"
+        },
+        {
+         "bounds": {
+          "height": 308,
+          "width": 393,
+          "x": 0,
+          "y": 544
+         },
+         "id": "inputView",
+         "type": "Other"
+        }
+       ],
+       "type": "Other"
+      }
+     ],
+     "type": "Other"
+    },
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "children": [
+      {
+       "bounds": {
+        "height": 44,
+        "width": 284,
+        "x": 15,
+        "y": 187
+       },
+       "children": [
+        {
+         "bounds": {
+          "height": 44,
+          "width": 292,
+          "x": 15,
+          "y": 187
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 44,
+            "width": 284,
+            "x": 15,
+            "y": 187
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 44,
+              "width": 284,
+              "x": 19,
+              "y": 187
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 44,
+                "width": 292,
+                "x": 15,
+                "y": 187
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 44,
+                  "width": 100,
+                  "x": 19,
+                  "y": 187
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 18,
+                    "width": 68,
+                    "x": 35,
+                    "y": 200
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 22,
+                      "width": 1,
+                      "x": 35,
+                      "y": 198
+                     },
+                     "id": "doc.on.clipboard",
+                     "text": "einsetzen",
+                     "type": "Image"
+                    },
+                    {
+                     "bounds": {
+                      "height": 18,
+                      "width": 68,
+                      "x": 35,
+                      "y": 200
+                     },
+                     "id": "Einsetzen",
+                     "text": "Einsetzen",
+                     "type": "StaticText"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "id": "Einsetzen",
+                 "text": "Einsetzen",
+                 "type": "MenuItem"
+                },
+                {
+                 "bounds": {
+                  "height": 44,
+                  "width": 2,
+                  "x": 118,
+                  "y": 187
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 18,
+                    "width": 2,
+                    "x": 118,
+                    "y": 200
+                   },
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                },
+                {
+                 "bounds": {
+                  "height": 44,
+                  "width": 185,
+                  "x": 118,
+                  "y": 187
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 18,
+                    "width": 153,
+                    "x": 134,
+                    "y": 200
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 18,
+                      "width": 153,
+                      "x": 134,
+                      "y": 200
+                     },
+                     "id": "Automatisch ausfüllen",
+                     "text": "Automatisch ausfüllen",
+                     "type": "StaticText"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "id": "Automatisch ausfüllen",
+                 "text": "Automatisch ausfüllen",
+                 "type": "MenuItem"
+                }
+               ],
+               "type": "CollectionView"
+              }
+             ],
+             "type": "Other"
+            },
+            {
+             "bounds": {
+              "height": 36,
+              "width": 37,
+              "x": -16,
+              "y": 191
+             },
+             "id": "Zurück",
+             "text": "Zurück",
+             "type": "Button"
+            },
+            {
+             "bounds": {
+              "height": 36,
+              "width": 37,
+              "x": 302,
+              "y": 191
+             },
+             "id": "Weiter",
+             "text": "Weiter",
+             "type": "Button"
+            },
+            {
+             "bounds": {
+              "height": 0,
+              "width": 1,
+              "x": 15,
+              "y": 187
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 0,
+                "width": 1,
+                "x": 15,
+                "y": 187
+               },
+               "type": "Other"
+              }
+             ],
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          },
+          {
+           "bounds": {
+            "height": 44,
+            "width": 292,
+            "x": 15,
+            "y": 187
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 44,
+              "width": 292,
+              "x": 15,
+              "y": 187
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 44,
+                "width": 292,
+                "x": 15,
+                "y": 187
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 44,
+                  "width": 292,
+                  "x": 15,
+                  "y": 187
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 44,
+                    "width": 292,
+                    "x": 15,
+                    "y": 187
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 44,
+                      "width": 292,
+                      "x": 15,
+                      "y": 187
+                     },
+                     "type": "Other"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                },
+                {
+                 "bounds": {
+                  "height": 44,
+                  "width": 292,
+                  "x": 15,
+                  "y": 187
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 44,
+                    "width": 292,
+                    "x": 15,
+                    "y": 187
+                   },
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                }
+               ],
+               "type": "Other"
+              }
+             ],
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          }
+         ],
+         "type": "Other"
+        }
+       ],
+       "type": "Other"
+      }
+     ],
+     "type": "Other"
+    }
+   ],
+   "type": "Window"
+  },
+  {
+   "bounds": {
+    "height": 852,
+    "width": 393,
+    "x": 0,
+    "y": 0
+   },
+   "children": [
+    {
+     "bounds": {
+      "height": 852,
+      "width": 393,
+      "x": 0,
+      "y": 0
+     },
+     "children": [
+      {
+       "bounds": {
+        "height": 408,
+        "width": 393,
+        "x": 0,
+        "y": 444
+       },
+       "children": [
+        {
+         "bounds": {
+          "height": 100,
+          "width": 393,
+          "x": 0,
+          "y": 444
+         },
+         "type": "Other"
+        },
+        {
+         "bounds": {
+          "height": 308,
+          "width": 393,
+          "x": 0,
+          "y": 544
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 308,
+            "width": 393,
+            "x": 0,
+            "y": 544
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 308,
+              "width": 393,
+              "x": 0,
+              "y": 544
+             },
+             "type": "Other"
+            }
+           ],
+           "type": "Other"
+          }
+         ],
+         "type": "Other"
+        },
+        {
+         "bounds": {
+          "height": 233,
+          "width": 393,
+          "x": 0,
+          "y": 561
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 233,
+            "width": 393,
+            "x": 0,
+            "y": 561
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 233,
+              "width": 393,
+              "x": 0,
+              "y": 561
+             },
+             "children": [
+              {
+               "bounds": {
+                "height": 233,
+                "width": 393,
+                "x": 0,
+                "y": 561
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Left",
+                 "text": "Padding-Left",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Right",
+                 "text": "Padding-Right",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Left",
+                 "text": "Padding-Left",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Right",
+                 "text": "Padding-Right",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Left",
+                 "text": "Padding-Left",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 0,
+                  "width": 0,
+                  "x": 0,
+                  "y": 561
+                 },
+                 "id": "Padding-Right",
+                 "text": "Padding-Right",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 4,
+                  "y": 568
+                 },
+                 "id": "q",
+                 "text": "q",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 39,
+                  "y": 568
+                 },
+                 "id": "w",
+                 "text": "w",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 74,
+                  "y": 568
+                 },
+                 "id": "e",
+                 "text": "e",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 109,
+                  "y": 568
+                 },
+                 "id": "r",
+                 "text": "r",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 145,
+                  "y": 568
+                 },
+                 "id": "t",
+                 "text": "t",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 180,
+                  "y": 568
+                 },
+                 "id": "z",
+                 "text": "z",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 215,
+                  "y": 568
+                 },
+                 "id": "u",
+                 "text": "u",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 250,
+                  "y": 568
+                 },
+                 "id": "i",
+                 "text": "i",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 285,
+                  "y": 568
+                 },
+                 "id": "o",
+                 "text": "o",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 320,
+                  "y": 568
+                 },
+                 "id": "p",
+                 "text": "p",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 355,
+                  "y": 568
+                 },
+                 "id": "ü",
+                 "text": "ü",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 4,
+                  "y": 622
+                 },
+                 "id": "a",
+                 "text": "a",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 39,
+                  "y": 622
+                 },
+                 "id": "s",
+                 "text": "s",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 74,
+                  "y": 622
+                 },
+                 "id": "d",
+                 "text": "d",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 109,
+                  "y": 622
+                 },
+                 "id": "f",
+                 "text": "f",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 145,
+                  "y": 622
+                 },
+                 "id": "g",
+                 "text": "g",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 180,
+                  "y": 622
+                 },
+                 "id": "h",
+                 "text": "h",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 215,
+                  "y": 622
+                 },
+                 "id": "j",
+                 "text": "j",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 250,
+                  "y": 622
+                 },
+                 "id": "k",
+                 "text": "k",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 285,
+                  "y": 622
+                 },
+                 "id": "l",
+                 "text": "l",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 320,
+                  "y": 622
+                 },
+                 "id": "ö",
+                 "text": "ö",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 355,
+                  "y": 622
+                 },
+                 "id": "ä",
+                 "text": "ä",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 51,
+                  "x": 4,
+                  "y": 676
+                 },
+                 "id": "shift",
+                 "text": "Umschalt",
+                 "type": "Button"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 74,
+                  "y": 676
+                 },
+                 "id": "y",
+                 "text": "y",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 109,
+                  "y": 676
+                 },
+                 "id": "x",
+                 "text": "x",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 145,
+                  "y": 676
+                 },
+                 "id": "c",
+                 "text": "c",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 180,
+                  "y": 676
+                 },
+                 "id": "v",
+                 "text": "v",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 35,
+                  "x": 215,
+                  "y": 676
+                 },
+                 "id": "b",
+                 "text": "b",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 250,
+                  "y": 676
+                 },
+                 "id": "n",
+                 "text": "n",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 36,
+                  "x": 285,
+                  "y": 676
+                 },
+                 "id": "m",
+                 "text": "m",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 51,
+                  "x": 340,
+                  "y": 676
+                 },
+                 "id": "delete",
+                 "text": "Löschen",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 49,
+                  "x": 4,
+                  "y": 730
+                 },
+                 "id": "more",
+                 "text": "Zahlen",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 49,
+                  "x": 52,
+                  "y": 730
+                 },
+                 "id": "emoji",
+                 "text": "Emoji-Symbole",
+                 "type": "Button"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 194,
+                  "x": 100,
+                  "y": 730
+                 },
+                 "id": "space",
+                 "text": " ",
+                 "type": "Key"
+                },
+                {
+                 "bounds": {
+                  "height": 54,
+                  "width": 97,
+                  "x": 294,
+                  "y": 730
+                 },
+                 "id": "Return",
+                 "text": "Return",
+                 "type": "Button"
+                }
+               ],
+               "id": "UIKeyboardLayoutStar Preview",
+               "type": "Other"
+              }
+             ],
+             "type": "Other"
+            }
+           ],
+           "type": "Keyboard"
+          }
+         ],
+         "type": "Other"
+        },
+        {
+         "bounds": {
+          "height": 291,
+          "width": 393,
+          "x": 0,
+          "y": 561
+         },
+         "children": [
+          {
+           "bounds": {
+            "height": 70,
+            "width": 69,
+            "x": 8,
+            "y": 783
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 1,
+              "width": 1,
+              "x": 8,
+              "y": 783
+             },
+             "type": "StaticText"
+            }
+           ],
+           "id": "Nächste Tastatur",
+           "text": "Nächste Tastatur",
+           "type": "Button"
+          },
+          {
+           "bounds": {
+            "height": 70,
+            "width": 69,
+            "x": 316,
+            "y": 783
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 1,
+              "width": 1,
+              "x": 316,
+              "y": 783
+             },
+             "type": "StaticText"
+            }
+           ],
+           "id": "dictation",
+           "text": "Diktieren",
+           "type": "Button"
+          },
+          {
+           "bounds": {
+            "height": 70,
+            "width": 69,
+            "x": 316,
+            "y": 783
+           },
+           "children": [
+            {
+             "bounds": {
+              "height": 1,
+              "width": 1,
+              "x": 316,
+              "y": 783
+             },
+             "type": "StaticText"
+            }
+           ],
+           "id": "dictation",
+           "text": "Diktieren",
+           "type": "Button"
+          }
+         ],
+         "type": "Other"
+        }
+       ],
+       "type": "Other"
+      }
+     ],
+     "type": "Other"
+    }
+   ],
+   "type": "Window"
+  }
+ ],
+ "id": "Safari",
+ "text": "Safari",
+ "type": "Application"
+}

@@ -70,7 +70,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`openLink`](#openlink) | `link` | Opens a URL. |
 | [`openNotifications`](#opennotifications) | _none_ | Pulls down the Android notification shade. Android-only (no-op on iOS). |
 | [`openTab`](#opentab) | `url` | Opens a new browser tab. |
-| [`pasteText`](#pastetext) | _none_ | Pastes text. |
+| [`pasteText`](#pastetext) | _none_ | Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text). |
 | [`pointerDown`](#pointerdown) | `point` | Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED. |
 | [`pointerMove`](#pointermove) | `point` | Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. |
 | [`pointerUp`](#pointerup) | `point` | Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. |
@@ -1624,7 +1624,7 @@ await m.openTab({ url: '<url>', … })
 
 ## `pasteText`
 
-Pastes text.
+Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).
 
 ```sh
 maestro-d pasteText

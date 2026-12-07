@@ -3,10 +3,12 @@ package wda
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg" // screenshot formats screenshotCropSpace reads
 	_ "image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1133,6 +1135,9 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	// an app that is already running, so it must be terminated first.
 	stopFirst := step.StopApp != nil && *step.StopApp
 
+	// maestro-d: setClipboard brings this launch back after a write.
+	d.lastLaunch = launchRecord{bundleID: bundleID, args: launchArgs, env: launchEnv}
+
 	d.SetExpectedApp(bundleID)
 	return d.launchInSession(bundleID, launchArgs, launchEnv, stopFirst, false)
 }
@@ -1457,18 +1462,356 @@ func (d *Driver) copyTextFrom(step *flow.CopyTextFromStep) *core.CommandResult {
 	}
 }
 
-func (d *Driver) pasteText(step *flow.PasteTextStep) *core.CommandResult {
-	// iOS: Need to use clipboard API via simctl or device APIs
-	// WDA doesn't directly support clipboard operations
-	return errorResult(fmt.Errorf("pasteText not supported via WDA"), "Paste requires clipboard access")
+// pasteFirstWait is how long pasteText waits for the edit menu after its
+// first tap, which only moves the caret when it was elsewhere; pasteMenuWait
+// how long it waits after the second tap (on the caret, which opens the
+// menu) and after the long press; pastePoll how often it looks; and
+// pasteLongPressSec how long the long press holds.
+var (
+	pasteFirstWait    = time.Second
+	pasteMenuWait     = 2 * time.Second
+	pastePoll         = 200 * time.Millisecond
+	pasteLongPressSec = 1.0
+)
+
+// pasteItemChains find the edit menu's Paste item, among menu items only:
+// a button an app shows itself, even one labelled "Paste", is a Button,
+// never a MenuItem, and menu items exist only while a menu is open. The
+// first finds it by its icon, the SF Symbol doc.on.clipboard, which iOS 26
+// shows in it whatever the device's language (recorded in English in
+// testdata/ios26-edit-menu.json and in German, "Einsetzen", in
+// testdata/ios26-edit-menu-de.json); the second by its English label, for a
+// menu without icons.
+var pasteItemChains = []string{
+	"**/XCUIElementTypeMenuItem[$type == 'XCUIElementTypeImage' AND name == 'doc.on.clipboard'$]",
+	"**/XCUIElementTypeMenuItem[`label == 'Paste'`]",
 }
 
+// menuItemChain finds every item of an open menu; keyboardChain the
+// software keyboard.
+const (
+	menuItemChain = "**/XCUIElementTypeMenuItem"
+	keyboardChain = "**/XCUIElementTypeKeyboard"
+)
+
+// pasteText's failures when no gesture showed a Paste item: an edit menu
+// without one, or no menu at all.
+var (
+	errNoPasteItem = errors.New("the edit menu opened without a Paste item: the pasteboard is empty, " +
+		"or the menu shows no paste icon (iOS before 26) and the device's language is not English, " +
+		"where the item is found by its English label")
+	errNoEditMenu = errors.New("no edit menu opened in the focused field after a tap, a second tap and a long press: " +
+		"iOS shows none when it has nothing to offer (an empty field and an empty pasteboard), " +
+		"or the gestures did not land in the field")
+	errFieldHidden = errors.New("the focused field is not on screen above the keyboard; scroll it into view first")
+)
+
+// pasteEndInset is how far inside the field's visible trailing edge
+// pasteText's gestures land; pasteButtonClear is how far left of the centre
+// of a button inside a one-line field's trailing half (a clear, dictation
+// or reveal button) they stay: half the 44-point target iOS gives such a
+// button, which answers taps outside its frame (the dictation button of
+// Settings' search field took one 10 points left of it), and 8 more.
+const (
+	pasteEndInset    = 44.0
+	pasteButtonClear = 30.0
+)
+
+// pasteButtonsPredicate finds the buttons inside a one-line field, of which
+// pasteText reads at most pasteMaxButtons; pasteButtonFields are the
+// element types it looks in (a web view region, a cell or a text view has
+// no buttons of its own to stay clear of, and may hold many).
+const (
+	pasteButtonsPredicate = "type == 'XCUIElementTypeButton'"
+	pasteMaxButtons       = 3
+)
+
+var pasteButtonFields = map[string]bool{
+	"XCUIElementTypeTextField":       true,
+	"XCUIElementTypeSearchField":     true,
+	"XCUIElementTypeSecureTextField": true,
+}
+
+// pasteRegion is the part of the field at x, y, w, h that pasteText may
+// touch: clipped to the screen (screenW x screenH, unclipped when unknown)
+// and to above the software keyboard's top (kbTop, 0 when none shows). It
+// reports false when nothing of the field is left.
+func pasteRegion(x, y, w, h, screenW, screenH, kbTop int) (int, int, int, int, bool) {
+	left, top, right, bottom := x, y, x+w, y+h
+	left, top = max(left, 0), max(top, 0)
+	if screenW > 0 && screenH > 0 {
+		right, bottom = min(right, screenW), min(bottom, screenH)
+	}
+	if kbTop > 0 {
+		bottom = min(bottom, kbTop)
+	}
+	if right-left < 1 || bottom-top < 1 {
+		return 0, 0, 0, 0, false
+	}
+	return left, top, right - left, bottom - top, true
+}
+
+// pastePoint is where pasteText taps (and long-presses) the visible part of
+// a focused field, x, y, w, h (pasteRegion), whose buttons are centred at
+// the x of buttonCentres: pasteEndInset inside its right edge (at most
+// halfway across), and pasteButtonClear left of the leftmost button in its
+// right half (but never outside the field); on its middle line, or, when
+// it is taller than 44 points, 22 points above its visible bottom. The
+// caret goes where iOS puts it for a tap there: after the text when the
+// text ends before that point (an empty field, a short left-to-right
+// value), else at the word boundary nearest the point.
+func pastePoint(x, y, w, h int, buttonCentres []float64) (float64, float64) {
+	left, width := float64(x), float64(w)
+	px := left + width - math.Min(pasteEndInset, width/2)
+	for _, c := range buttonCentres {
+		if c > left+width/2 {
+			px = math.Min(px, c-pasteButtonClear)
+		}
+	}
+	px = math.Max(px, left+math.Min(8, width/2))
+	py := float64(y) + float64(h) - math.Min(float64(h)/2, pasteEndInset/2)
+	return px, py
+}
+
+// fieldButtonCentres returns the x of the centre of each button inside a
+// one-line field (pasteButtonFields), at most pasteMaxButtons of them; none
+// for any other element or when they cannot be read.
+func (d *Driver) fieldButtonCentres(elemID string) []float64 {
+	if typ, err := d.client.ElementName(elemID); err != nil || !pasteButtonFields[typ] {
+		return nil
+	}
+	ids, err := d.client.FindChildElements(elemID, "predicate string", pasteButtonsPredicate)
+	if err != nil {
+		return nil
+	}
+	var centres []float64
+	for _, id := range ids[:min(len(ids), pasteMaxButtons)] {
+		if bx, _, bw, _, err := d.client.ElementRect(id); err == nil {
+			centres = append(centres, float64(bx)+float64(bw)/2)
+		}
+	}
+	return centres
+}
+
+// keyboardTop returns the y of the software keyboard's top edge, or 0 when
+// no keyboard shows or it cannot be read.
+func (d *Driver) keyboardTop() int {
+	ids, err := d.client.FindElements("class chain", keyboardChain)
+	if err != nil || len(ids) == 0 {
+		return 0
+	}
+	_, y, _, h, err := d.client.ElementRect(ids[0])
+	if err != nil || h <= 0 {
+		return 0
+	}
+	return y
+}
+
+// pasteText pastes the device pasteboard into the focused field the way a
+// user does: it taps the visible part of the field (pasteRegion: on
+// screen and above the keyboard) near its right end, short of a clear or
+// dictation button in it (pastePoint). A tap that moved the caret opens no
+// menu, so after pasteFirstWait it taps the same point again, on the caret,
+// which does; if still none opened, it long-presses there. It then taps the
+// menu's Paste item (pasteItemChains). The paste goes where the tap left the
+// caret: after the text only when the text ends before the tap point.
+// A paste the user starts from the edit menu never raises iOS's "Allow
+// Paste" prompt. Data is the field's value read back. (The executor types a
+// flow's copiedText itself and only reaches this step when it has none.)
+func (d *Driver) pasteText(_ *flow.PasteTextStep) *core.CommandResult {
+	if d.isTV {
+		return errorResult(fmt.Errorf("pasteText not supported via WDA on tvOS"), "tvOS has no edit menu to paste with")
+	}
+	elemID, err := d.client.GetActiveElement()
+	if err != nil {
+		return errorResult(err, "No focused element to paste into")
+	}
+	x, y, w, h, err := d.client.ElementRect(elemID)
+	if err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to read the focused element's bounds: %v", err))
+	}
+	screenW, screenH, _ := d.screenSize()
+	rx, ry, rw, rh, ok := pasteRegion(x, y, w, h, screenW, screenH, d.keyboardTop())
+	if !ok {
+		return errorResult(errFieldHidden, errFieldHidden.Error())
+	}
+	cx, cy := pastePoint(rx, ry, rw, rh, d.fieldButtonCentres(elemID))
+	if err := d.client.Tap(cx, cy); err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to tap the focused element: %v", err))
+	}
+	item := d.waitForPasteItem(pasteFirstWait)
+	if item == "" {
+		if err := d.client.Tap(cx, cy); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to tap the focused element: %v", err))
+		}
+		item = d.waitForPasteItem(pasteMenuWait)
+	}
+	if item == "" {
+		if err := d.client.LongPress(cx, cy, pasteLongPressSec); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to long-press the focused element: %v", err))
+		}
+		item = d.waitForPasteItem(pasteMenuWait)
+	}
+	if item == "" {
+		if ids, err := d.client.FindElements("class chain", menuItemChain); err == nil && len(ids) > 0 {
+			return errorResult(errNoPasteItem, errNoPasteItem.Error())
+		}
+		return errorResult(errNoEditMenu, errNoEditMenu.Error())
+	}
+	if err := d.client.ElementClick(item); err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to tap Paste: %v", err))
+	}
+	result := successResult("Pasted the device pasteboard", nil)
+	if value, err := d.client.ElementAttribute(elemID, "value"); err == nil {
+		result.Data = value
+	}
+	return result
+}
+
+// waitForPasteItem looks for the edit menu's Paste item (pasteItemChains)
+// for up to wait and returns its element id, or "" when none appeared.
+func (d *Driver) waitForPasteItem(wait time.Duration) string {
+	ctx, cancel := context.WithTimeout(d.parentContext(), wait)
+	defer cancel()
+	for {
+		for _, chain := range pasteItemChains {
+			if ids, err := d.client.FindElements("class chain", chain); err == nil && len(ids) > 0 {
+				return ids[0]
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(pastePoll):
+		}
+	}
+}
+
+// setClipboard writes the text to the device pasteboard through
+// WebDriverAgent (writePasteboard) and keeps it for GetState.
 func (d *Driver) setClipboard(step *flow.SetClipboardStep) *core.CommandResult {
-	// iOS: WDA doesn't directly support clipboard operations
-	// For simulators, could use: xcrun simctl pbcopy <booted|udid>
-	// For real devices, would need a helper app
-	return errorResult(fmt.Errorf("setClipboard not supported via WDA"),
-		"iOS clipboard operations require simctl (simulator) or a helper app (device)")
+	if d.isTV {
+		return errorResult(fmt.Errorf("setClipboard not supported via WDA on tvOS"), "tvOS has no pasteboard WebDriverAgent can write")
+	}
+	if step.Text == "" {
+		return errorResult(fmt.Errorf("no text specified"), "setClipboard requires text")
+	}
+	note, err := d.writePasteboard(step.Text)
+	if err != nil {
+		return errorResult(err, fmt.Sprintf("Failed to set clipboard: %v", err))
+	}
+	d.clipboard = step.Text
+	msg := fmt.Sprintf("Set clipboard to: %s", step.Text)
+	if note != "" {
+		msg += " (" + note + ")"
+	}
+	return successResult(msg, nil)
+}
+
+// defaultRunnerApp is WebDriverAgent's runner app when it is built with its
+// own bundle identifier.
+const defaultRunnerApp = "com.facebook.WebDriverAgentRunner.xctrunner"
+
+// RunnerAppID is the bundle id of the runner app WebDriverAgent installs when
+// it is built with wdaBundleID ("" for its own).
+func RunnerAppID(wdaBundleID string) string {
+	if wdaBundleID == "" {
+		return defaultRunnerApp
+	}
+	return wdaBundleID + ".xctrunner"
+}
+
+// SetRunnerApp names WebDriverAgent's runner app (RunnerAppID), which
+// setClipboard brings to the front on a physical device.
+func (d *Driver) SetRunnerApp(bundleID string) { d.runnerApp = bundleID }
+
+// pasteboardFrontTimeout bounds the foreground-app lookup around a physical
+// device's pasteboard write.
+const pasteboardFrontTimeout = 10 * time.Second
+
+// writePasteboard puts text on the pasteboard. A simulator takes it from
+// WebDriverAgent in the background. A physical iPhone drops a write from an
+// app that is not in front, so there the runner app is brought to the front
+// for the write and the app that was in front is brought back. Only an
+// answer naming the home screen ends the write with the home button. When
+// the lookup fails or names no app, the app the session last launched is brought back; with
+// none, the runner is left in front and the returned note says so.
+func (d *Driver) writePasteboard(text string) (note string, err error) {
+	if d.info != nil && d.info.IsSimulator {
+		return "", d.client.SetPasteboard(text)
+	}
+	ctx, cancel := context.WithTimeout(d.parentContext(), pasteboardFrontTimeout)
+	front, lookupErr := d.client.ActiveAppID(ctx)
+	cancel()
+	if lookupErr == nil && front == "" {
+		lookupErr = errors.New("WebDriverAgent named no app")
+	}
+	if lookupErr != nil {
+		front = d.lastLaunch.bundleID
+		if front != "" {
+			logger.Warn("[wda] setClipboard: the app in front is unknown (%v); bringing back %s, the app last launched", lookupErr, front)
+		}
+	}
+	runner := d.runnerApp
+	if runner == "" {
+		runner = defaultRunnerApp
+	}
+	if err := d.client.ActivateApp(runner); err != nil {
+		return "", fmt.Errorf("bring WebDriverAgent's runner %s to the front: %w", runner, err)
+	}
+	setErr := d.client.SetPasteboard(text)
+	var backErr error
+	switch {
+	case front == runner:
+	case lookupErr != nil && front == "":
+		note = fmt.Sprintf("the app in front was unknown (%v) and no app was launched, so WebDriverAgent's runner is left in front", lookupErr)
+	case front == springboardBundleID:
+		backErr = d.client.Home()
+	default:
+		if backErr = d.client.ActivateApp(front); backErr == nil {
+			d.waitForFront(front)
+		}
+	}
+	if setErr != nil {
+		return "", setErr
+	}
+	if backErr != nil {
+		return "", fmt.Errorf("bring %s back to the front: %w", frontName(front), backErr)
+	}
+	return note, nil
+}
+
+// pasteboardBackWait bounds writePasteboard's wait for the app it brought
+// back to be the one WebDriverAgent describes.
+var pasteboardBackWait = 5 * time.Second
+
+// waitForFront waits until WebDriverAgent names bundleID as the app in
+// front, so the step after setClipboard reads that app's hierarchy and not
+// the runner's, which WebDriverAgent goes on describing for a moment after
+// the activation returns. It gives up after pasteboardBackWait with a
+// warning: the pasteboard is written either way.
+func (d *Driver) waitForFront(bundleID string) {
+	ctx, cancel := context.WithTimeout(d.parentContext(), pasteboardBackWait)
+	defer cancel()
+	for {
+		if id, err := d.client.ActiveAppID(ctx); err == nil && id == bundleID {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			logger.Warn("[wda] setClipboard: %s is not described as in front %s after it was brought back", bundleID, pasteboardBackWait)
+			return
+		case <-time.After(pastePoll):
+		}
+	}
+}
+
+// frontName names the app writePasteboard brought back, for its error.
+func frontName(front string) string {
+	if front == springboardBundleID {
+		return "the home screen"
+	}
+	return front
 }
 
 // Device control

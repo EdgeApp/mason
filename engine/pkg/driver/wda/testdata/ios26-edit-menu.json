@@ -1,0 +1,460 @@
+{
+ "bounds": {
+  "height": 844,
+  "width": 390,
+  "x": 0,
+  "y": 0
+ },
+ "id": "Safari",
+ "text": "Safari",
+ "type": "Application",
+ "children": [
+  {
+   "bounds": {
+    "height": 844,
+    "width": 390,
+    "x": 0,
+    "y": 0
+   },
+   "type": "Window",
+   "children": [
+    {
+     "bounds": {
+      "height": 844,
+      "width": 390,
+      "x": 0,
+      "y": 0
+     },
+     "type": "Other",
+     "children": [
+      {
+       "bounds": {
+        "height": 844,
+        "width": 390,
+        "x": 0,
+        "y": 0
+       },
+       "type": "Other",
+       "children": [
+        {
+         "bounds": {
+          "height": 844,
+          "width": 390,
+          "x": 0,
+          "y": 0
+         },
+         "type": "Other",
+         "children": [
+          {
+           "bounds": {
+            "height": 844,
+            "width": 390,
+            "x": 0,
+            "y": 0
+           },
+           "type": "Other",
+           "children": [
+            {
+             "bounds": {
+              "height": 844,
+              "width": 390,
+              "x": 0,
+              "y": 0
+             },
+             "type": "Other",
+             "children": [
+              {
+               "bounds": {
+                "height": 844,
+                "width": 390,
+                "x": 0,
+                "y": 0
+               },
+               "type": "Other",
+               "children": [
+                {
+                 "bounds": {
+                  "height": 844,
+                  "width": 390,
+                  "x": 0,
+                  "y": 0
+                 },
+                 "type": "Other",
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 844,
+                    "width": 390,
+                    "x": 0,
+                    "y": 0
+                   },
+                   "type": "Other",
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 844,
+                      "width": 390,
+                      "x": 0,
+                      "y": 0
+                     },
+                     "id": "SafariWindow?View=Narrow&BarsKeptMinimized=false&UUID=00000000-0000-4000-8000-000000000001&UsingLoweredBar=true&IsSecure=false&IsTabBarAvailable=false",
+                     "type": "Other",
+                     "children": [
+                      {
+                       "bounds": {
+                        "height": 844,
+                        "width": 390,
+                        "x": 0,
+                        "y": 0
+                       },
+                       "type": "Other",
+                       "children": [
+                        {
+                         "bounds": {
+                          "height": 844,
+                          "width": 390,
+                          "x": 0,
+                          "y": 0
+                         },
+                         "type": "Other",
+                         "children": [
+                          {
+                           "bounds": {
+                            "height": 844,
+                            "width": 390,
+                            "x": 0,
+                            "y": 0
+                           },
+                           "type": "ScrollView",
+                           "children": [
+                            {
+                             "bounds": {
+                              "height": 844,
+                              "width": 390,
+                              "x": 0,
+                              "y": 0
+                             },
+                             "id": "TabDocument?IsLoadedUsingDesktopUserAgent=false&InReaderMode=false&UUID=00000000-0000-4000-8000-000000000002&IsPrivate=true&IsPageLoaded=true&WebViewProcessID=1001",
+                             "type": "Other",
+                             "children": [
+                              {
+                               "bounds": {
+                                "height": 844,
+                                "width": 390,
+                                "x": 0,
+                                "y": 0
+                               },
+                               "id": "WebView",
+                               "type": "WebView",
+                               "children": [
+                                {
+                                 "bounds": {
+                                  "height": 844,
+                                  "width": 390,
+                                  "x": 0,
+                                  "y": 0
+                                 },
+                                 "type": "WebView",
+                                 "children": [
+                                  {
+                                   "bounds": {
+                                    "height": 844,
+                                    "width": 390,
+                                    "x": 0,
+                                    "y": 0
+                                   },
+                                   "type": "WebView",
+                                   "children": [
+                                    {
+                                     "bounds": {
+                                      "height": 844,
+                                      "width": 390,
+                                      "x": 0,
+                                      "y": 0
+                                     },
+                                     "type": "Other",
+                                     "children": [
+                                      {
+                                       "bounds": {
+                                        "height": 844,
+                                        "width": 390,
+                                        "x": 0,
+                                        "y": 0
+                                       },
+                                       "type": "Other",
+                                       "children": [
+                                        {
+                                         "bounds": {
+                                          "height": 844,
+                                          "width": 390,
+                                          "x": 0,
+                                          "y": 47
+                                         },
+                                         "type": "Other",
+                                         "children": [
+                                          {
+                                           "bounds": {
+                                            "height": 699,
+                                            "width": 392,
+                                            "x": 0,
+                                            "y": 47
+                                           },
+                                           "id": "Clip",
+                                           "text": "Clip",
+                                           "type": "Other",
+                                           "children": [
+                                            {
+                                             "bounds": {
+                                              "height": 135,
+                                              "width": 368,
+                                              "x": 22,
+                                              "y": 123
+                                             },
+                                             "id": "Clip field",
+                                             "text": "Clip field",
+                                             "type": "TextView"
+                                            },
+                                            {
+                                             "bounds": {
+                                              "height": 20,
+                                              "width": 342,
+                                              "x": 22,
+                                              "y": 280
+                                             },
+                                             "type": "Other",
+                                             "children": [
+                                              {
+                                               "bounds": {
+                                                "height": 20,
+                                                "width": 87,
+                                                "x": 22,
+                                                "y": 280
+                                               },
+                                               "id": "CP: none",
+                                               "text": "CP: none",
+                                               "type": "StaticText"
+                                              }
+                                             ]
+                                            }
+                                           ]
+                                          }
+                                         ]
+                                        }
+                                       ]
+                                      }
+                                     ]
+                                    }
+                                   ]
+                                  }
+                                 ]
+                                }
+                               ]
+                              }
+                             ]
+                            }
+                           ]
+                          }
+                         ]
+                        }
+                       ]
+                      }
+                     ]
+                    }
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "bounds": {
+    "height": 844,
+    "width": 390,
+    "x": 0,
+    "y": 0
+   },
+   "type": "Window",
+   "children": [
+    {
+     "bounds": {
+      "height": 844,
+      "width": 390,
+      "x": 0,
+      "y": 0
+     },
+     "type": "Other",
+     "children": [
+      {
+       "bounds": {
+        "height": 47,
+        "width": 164,
+        "x": 15,
+        "y": 175
+       },
+       "type": "Other",
+       "children": [
+        {
+         "bounds": {
+          "height": 47,
+          "width": 172,
+          "x": 15,
+          "y": 175
+         },
+         "type": "Other",
+         "children": [
+          {
+           "bounds": {
+            "height": 47,
+            "width": 164,
+            "x": 15,
+            "y": 175
+           },
+           "type": "Other",
+           "children": [
+            {
+             "bounds": {
+              "height": 47,
+              "width": 164,
+              "x": 19,
+              "y": 175
+             },
+             "type": "Other",
+             "children": [
+              {
+               "bounds": {
+                "height": 47,
+                "width": 172,
+                "x": 15,
+                "y": 175
+               },
+               "children": [
+                {
+                 "bounds": {
+                  "height": 47,
+                  "width": 76,
+                  "x": 19,
+                  "y": 175
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 21,
+                    "width": 43,
+                    "x": 36,
+                    "y": 188
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 24,
+                      "width": 0,
+                      "x": 36,
+                      "y": 186
+                     },
+                     "id": "doc.on.clipboard",
+                     "text": "paste",
+                     "type": "Image"
+                    },
+                    {
+                     "bounds": {
+                      "height": 21,
+                      "width": 43,
+                      "x": 36,
+                      "y": 188
+                     },
+                     "id": "Paste",
+                     "text": "Paste",
+                     "type": "StaticText"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "id": "Paste",
+                 "text": "Paste",
+                 "type": "MenuItem"
+                },
+                {
+                 "bounds": {
+                  "height": 47,
+                  "width": 2,
+                  "x": 94,
+                  "y": 175
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 21,
+                    "width": 2,
+                    "x": 94,
+                    "y": 188
+                   },
+                   "type": "Other"
+                  }
+                 ],
+                 "type": "Other"
+                },
+                {
+                 "bounds": {
+                  "height": 47,
+                  "width": 89,
+                  "x": 94,
+                  "y": 175
+                 },
+                 "children": [
+                  {
+                   "bounds": {
+                    "height": 21,
+                    "width": 57,
+                    "x": 110,
+                    "y": 188
+                   },
+                   "children": [
+                    {
+                     "bounds": {
+                      "height": 21,
+                      "width": 57,
+                      "x": 110,
+                      "y": 188
+                     },
+                     "id": "AutoFill",
+                     "text": "AutoFill",
+                     "type": "StaticText"
+                    }
+                   ],
+                   "type": "Other"
+                  }
+                 ],
+                 "id": "AutoFill",
+                 "text": "AutoFill",
+                 "type": "MenuItem"
+                }
+               ],
+               "type": "CollectionView"
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -781,7 +781,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "url", Type: "string", Doc: ""},
 		{Key: "tabLabel", Type: "string", Doc: "Optional name for switching back"},
 	}},
-	"pasteText": {Name: "pasteText", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Pastes text.", Fields: []FieldSpec{
+	"pasteText": {Name: "pasteText", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
