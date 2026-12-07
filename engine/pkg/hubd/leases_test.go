@@ -3097,8 +3097,11 @@ func TestLeases_ByIDRefusesADeviceNotReady(t *testing.T) {
 	}
 
 	// A selector skips it with the old message.
-	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "android", Kind: "device"}})
-	wantErrCode(t, err, daemon.CodeDeviceInUse)
+	sel := &daemon.LeaseSelector{Platform: "android", Kind: "device"}
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: sel})
+	if de := wantErrCode(t, err, daemon.CodeDeviceInUse); de.Message != "every device matching "+sel.String()+" is leased, attached or not ready" {
+		t.Fatalf("selector refusal: %q", de.Message)
+	}
 
 	// A reservation on it is taken.
 	res := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "PHONE-A", StartAt: env.at(time.Hour), TTLSec: 60})
