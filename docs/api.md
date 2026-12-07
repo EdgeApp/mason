@@ -2041,7 +2041,7 @@ master.
 | `GET /api/v2/apple/setup`                   | The teams the signed-in Apple ID belongs to.                                                                                                                                                                                                                                                                                                                                                                         |
 | `POST /api/v2/apple/setup`                  | Checks a team's signing again: its App Store Connect key and distribution certificate.                                                                                                                                                                                                                                                                                                                               |
 | `POST /api/v2/apple/teams/:team/connection` | Takes `{ "connected": false }` to disconnect a team from this master, or `true` to connect it again, and answers `{ team, connected }`. A disconnected team signs nothing and gets no device, and nothing is made at Apple for it; its stored key stays. Connected again, the registered devices of its apps go to it. Needs no Apple ID session.                                                                    |
-| `POST /api/v2/apple/teams/:team/own-key`    | "Make this master its own key": takes `{}` and gives the team an App Store Connect key of this master's own, in place of one entered by hand that another master may share. Answers `{ "team": { "id", "name" }, "keyId" }`. 409 `Sign in to the Apple ID first` while signed out.                                                                                                                                   |
+| `POST /api/v2/apple/teams/:team/own-key`    | "Make this master its own key": takes `{}` and gives the team an App Store Connect key of this master's own, in place of one entered by hand that another master may share. Answers `{ "team": { "id", "name" }, "keyId" }`. 404 with no stored key for the team; 409 while signed out (`Sign in to the Apple ID first`) or for a disconnected team.                                                                 |
 | `GET /api/v2/apple/certificates`            | The signing certificates, without private keys.                                                                                                                                                                                                                                                                                                                                                                      |
 | `POST /api/v2/apple/certificates`           | Imports or creates a certificate. 201.                                                                                                                                                                                                                                                                                                                                                                               |
 | `DELETE /api/v2/apple/certificates/:id`     | Removes a certificate.                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -2086,20 +2086,29 @@ status`, the dashboard and Settings → Apple, until a later setup of that
   key (this master's `Mason <fp>` is `mason`; another name, or a key the
   team no longer lists, is `other`); else `unknown`. App Store Connect lists
   only the selected team's keys, so the master selects each such team in
-  turn, one at a time with team setups, and keeps the names for 60 s (until
-  a setup or a new key ends, or the `apple` setting changes). While a team
-  is set up only names already read are used, so the page's polling adds
-  nothing to Apple's queue. Settings → Apple says of an `other` key "This
-  team's key was entered by hand and may be shared with another Mason
-  master." with a "Make this master its own key" button.
+  turn, one at a time with team setups, and keeps the names for 60 s from when
+  they are read (until a setup or own-key run queued after the read ends, or
+  the `apple` setting changes). While a setup or own-key run waits or runs,
+  with a team or not, only names already read are used, so the page's
+  polling adds nothing to Apple's queue. A setup that keeps a stored key App
+  Store Connect names `Mason <fp>` marks it `createdByMason`. Settings →
+  Apple says of an `other` key "This team's key was entered by hand and may
+  be shared with another Mason master." with a "Make this master its own
+  key" button.
 - **`POST …/teams/:team/own-key`** runs in turn with team setups: it
   selects the team's App Store Connect provider, revokes only this master's
   earlier `Mason <fp>` keys (a key entered by hand stays active for whoever
   else uses it), makes and downloads a new `Mason <fp>` key and stores it
   with `createdByMason`, whether or not the stored key still worked. It is
-  audited as `apple.ownKey`. 400 when the Apple ID is not in the team or
-  App Store Connect does not list it. The next WebDriverAgent check makes
-  the development certificate under the new key.
+  audited as `apple.ownKey`. 404 when no key is stored for the team (set
+  it up instead). 409 while the Apple ID is signed out, or for a team
+  disconnected from this master (`<name> is disconnected from this master:
+  connect it in Settings → Apple before setting it up`), also when either
+  becomes true while the request waits its turn. 400 when the Apple ID is
+  not in the team, App Store Connect does not list it, or Apple refuses a
+  step (a session that ends while it runs, say). WebDriverAgent is checked
+  again once the key is stored, and makes the development certificate
+  under the new key.
 - **`POST …/certificates`** takes `team` (ten capitals and digits) and one
   of:
   - `p12` (base64) and its `password`;

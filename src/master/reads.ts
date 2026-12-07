@@ -194,9 +194,9 @@ export function masonfileCommits(
  * Whose each stored team key is: `mason` when Mason made it (the stored
  * flag), else, with the Apple ID signed in, by the name App Store Connect
  * gives the key (this master's `Mason <fp>` is `mason`; any other name, or a
- * key the team no longer lists, is `other`); else `unknown`. While a team
- * is set up only names already read are used, so nothing joins Apple's
- * queue behind the setup.
+ * key the team no longer lists, is `other`); else `unknown`. While a
+ * setup or own-key run waits or runs, with a team or not, only names
+ * already read are used, so nothing joins Apple's queue behind it.
  */
 export async function keyOrigins(
   master: Master,
@@ -205,7 +205,7 @@ export async function keyOrigins(
   const stored = master.storedAppleTeams()
   const names = signedIn
     ? await master.appleKeyNames({
-        cachedOnly: master.appleTeamsInSetup().length > 0,
+        cachedOnly: master.appleTeamBusy(),
       })
     : {}
   return Object.fromEntries(
@@ -247,10 +247,11 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
       }
     },
   )
-  // While a team is set up, the page reads again every few seconds: the
-  // teams as read within 15 s serve it, so Apple's queue is the setup's.
+  // While a setup or own-key run waits or runs, the page reads again every
+  // few seconds: the teams as read within 15 s serve it, so Apple's queue
+  // is the run's.
   const teams = async (): Promise<SetupTeam[]> =>
-    master.appleTeamsInSetup().length > 0
+    master.appleTeamBusy()
       ? await master.appleSetup.recentTeams(15_000)
       : await master.appleSetup.teams()
   const setup =

@@ -128,12 +128,14 @@ import {
   AppleSetup,
   type SetupTeam,
   AppleTeamError,
+  disconnectedMessage,
   AppStoreConnectWeb,
   type AppleWeb,
   type SetupResult,
 } from './apple/accountSetup.js'
 import type { CertificateView } from '../apple/certificates.js'
 import { Changes } from './changes.js'
+import { Conflict, NotFound } from './api.js'
 import { HostLinks } from './hosts.js'
 import {
   clusterArea,
@@ -465,10 +467,16 @@ export class Master {
   private appleTeamQueue: Promise<unknown> = Promise.resolve()
   /** Teams whose setup runs or waits its turn, for the Settings page. */
   private readonly appleTeamsSettingUp = new Map<string, number>()
-  /** The last read of the stored teams' API key names, for 60 s. */
+  /** Team setups and own-key runs that run or wait their turn, with a team or not. */
+  private appleTeamRuns = 0
+  /** Numbers each team run and key-name read in the order they join the queue. */
+  private appleTeamTurns = 0
+  /** The last read of the stored teams' API key names, for 60 s from when it landed. */
   private appleKeyNamesRead:
     | {
         at: number
+        /** Its place in the queue: a run queued after it makes it stale. */
+        turn: number
         teams: string
         names: Promise<Record<string, Record<string, string>>>
       }
@@ -1362,8 +1370,18 @@ export class Master {
           : undefined,
       signedOut: (): string | undefined => this.apple.status().notice,
       disconnected: (): string[] => this.appleSigning.disconnected(),
-      teamKey: (team): { keyId: string } | undefined =>
+      teamKey: (team): { keyId: string; createdByMason?: true } | undefined =>
         this.storedAppleTeams()[team],
+      markTeamKeyMason: async (team): Promise<void> => {
+        const stored = this.storedAppleTeams()
+        if (stored[team] == null) return
+        await this.settings.set(localOperator, 'apple', {
+          teams: {
+            ...stored,
+            [team]: { ...stored[team], createdByMason: true },
+          },
+        })
+      },
       saveTeamKey: async (team, key): Promise<void> => {
         await this.settings.set(localOperator, 'apple', {
           teams: { ...this.storedAppleTeams(), [team]: key },
@@ -1651,12 +1669,14 @@ export class Master {
     )
     this.appleTeamQueue = run.catch(() => undefined)
     const count = (by: number): void => {
+      this.appleTeamRuns += by
       if (team == null) return
       const next = (this.appleTeamsSettingUp.get(team) ?? 0) + by
       if (next > 0) this.appleTeamsSettingUp.set(team, next)
       else this.appleTeamsSettingUp.delete(team)
     }
     count(1)
+    const turn = ++this.appleTeamTurns
     const stored = this.storedAppleTeams()
     try {
       const result = await run
@@ -1673,8 +1693,14 @@ export class Master {
       throw error
     } finally {
       count(-1)
-      this.appleKeyNamesRead = undefined
+      this.keyNamesStale(turn)
     }
+  }
+
+  /** Drops the key-name read made before the team run numbered `turn`, which may have changed a key. */
+  private keyNamesStale(turn: number): void {
+    if ((this.appleKeyNamesRead?.turn ?? Infinity) < turn)
+      this.appleKeyNamesRead = undefined
   }
 
   /**
@@ -1682,32 +1708,51 @@ export class Master {
    * (`POST /api/v2/apple/teams/:team/own-key`), in place of one entered by
    * hand that another master may share: this master's earlier keys are
    * revoked, and the new one is stored as made by Mason. It takes its turn
-   * with the team setups. The next WebDriverAgent check makes the
-   * development certificate under it.
+   * with the team setups, and is refused for a team with no stored key
+   * (`NotFound`), and while signed out or for a disconnected team
+   * (`Conflict`), also when either holds once its turn comes. The next
+   * WebDriverAgent check makes the development certificate under it.
    */
   async ownAppleTeamKey(
     actor: Actor,
     team: string,
   ): Promise<{ team: { id: string; name: string }; keyId: string }> {
     allow(actor, 'apple.change')
-    const run = this.appleTeamQueue.then(
-      async () => await this.appleSetup.ownKey(team),
-    )
+    const refuse = (): void => {
+      const stored = this.storedAppleTeams()[team]
+      if (stored == null)
+        throw new NotFound(
+          `No App Store Connect key is stored for team ${team}`,
+        )
+      if (!this.apple.ready())
+        throw new Conflict('Sign in to the Apple ID first')
+      if (this.appleSigning.disconnected().includes(team))
+        throw new Conflict(disconnectedMessage(stored.name ?? team))
+    }
+    refuse()
+    const run = this.appleTeamQueue.then(async () => {
+      refuse()
+      return await this.appleSetup.ownKey(team)
+    })
     this.appleTeamQueue = run.catch(() => undefined)
+    this.appleTeamRuns++
+    const turn = ++this.appleTeamTurns
     try {
       const result = await run
       this.database.audit(actor, 'apple.ownKey', team)
       return result
     } finally {
-      this.appleKeyNamesRead = undefined
+      this.appleTeamRuns--
+      this.keyNamesStale(turn)
     }
   }
 
   /**
    * The names App Store Connect gives the API keys of the stored teams Mason
    * did not mark as its own, by team and key ID; read in turn with the team
-   * setups (each selects a team) and kept for 60 s. With `cachedOnly`, as
-   * while a setup runs, only a read already made is used, however old, and
+   * setups (each selects a team) and kept for 60 s from when it lands, unless
+   * a setup or own-key run queued after it ends. With `cachedOnly`, as while
+   * one of those runs, only a read already made is used, however old, and
    * none is queued. A read that fails names nothing.
    */
   async appleKeyNames(
@@ -1727,13 +1772,25 @@ export class Master {
     )
     this.appleTeamQueue = run.catch(() => undefined)
     const names = run.catch(() => ({}))
-    this.appleKeyNamesRead = { at: Date.now(), teams: teams.join(','), names }
+    const entry = {
+      at: Date.now(),
+      turn: ++this.appleTeamTurns,
+      teams: teams.join(','),
+      names,
+    }
+    this.appleKeyNamesRead = entry
+    void names.then(() => (entry.at = Date.now()))
     return await names
   }
 
   /** The teams being set up now. */
   appleTeamsInSetup(): string[] {
     return [...this.appleTeamsSettingUp.keys()]
+  }
+
+  /** Whether a team setup or own-key run, with a team or not, runs or waits its turn. */
+  appleTeamBusy(): boolean {
+    return this.appleTeamRuns > 0
   }
 
   /**
