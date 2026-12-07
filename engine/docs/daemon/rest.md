@@ -844,14 +844,14 @@ curl -s -H "$H" -X POST $D/v1/leases -d '{"select":{"platform":"ios","kind":"sim
 
 A device that another lease holds, or another daemon on the hub's machine
 has attached, is `DEVICE_IN_USE` (`details.holder`/`expiresAt`, or
-`details.owner`). A device named by id that is listed with a
+`details.owner`); so is one whose ended lease is still detaching it or
+shutting it down (a selector passes over it). Those teardowns hold up no
+lease call for another device. A device named by id that is listed with a
 `statusMessage` (connected but not ready: an Android phone that has not
 allowed USB debugging, offline or without USB permission, an iPhone that
 does not trust this computer) is `DEVICE_NOT_READY` with that message and
 `details.state`; a shut-down simulator or a booting emulator, which have
-no message, lease as before; so is one whose ended lease is still detaching it or
-shutting it down (a selector passes over it). Those teardowns hold up no
-lease call for another device. A selector that matches nothing is `DEVICE_NOT_FOUND`
+no message, lease as before. A selector that matches nothing is `DEVICE_NOT_FOUND`
 naming the selector; one whose matches are all taken is `DEVICE_IN_USE`
 listing them in `details.candidates`. Through a mesh, when no hub grants
 and the only other answers came from hubs that are unreachable or stopping,
