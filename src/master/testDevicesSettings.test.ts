@@ -228,9 +228,16 @@ describe('The testDevices and testSecrets settings areas', function () {
       ).teams,
       [{ id: 'ABCDE12345', name: 'Edge', state: 'ready' }],
     )
-    // A chosen team: no automatic.
-    assert.equal(
+    // The only stored team, also the choice: an empty choice still signs
+    // with it, so the empty option still names it.
+    assert.deepEqual(
       (await testDevicesContext({ ...signedIn, chosen: () => 'ABCDE12345' }))
+        .automatic,
+      { id: 'ABCDE12345', name: 'Edge' },
+    )
+    // A chosen team among several: no automatic.
+    assert.equal(
+      (await testDevicesContext(source({ chosen: () => 'ABCDE12345' })))
         .automatic,
       undefined,
     )

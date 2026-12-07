@@ -171,7 +171,8 @@ export interface TestDevicesContextSource {
  * `GET /api/v2/test-devices/settings-context`: the teams the Apple team
  * picker offers. Stored-key teams are `ready`; while the Apple ID is
  * signed in, its other teams are `noKey` (an Apple error leaves them out);
- * a stored choice with no key any more is `gone`. `automatic` and
+ * a stored choice with no key any more is `gone`. `automatic` (what an
+ * empty choice signs with, sent even while that team is the choice) and
  * `goneFallback` are the team `WdaSigning.team()` falls back to: the only
  * stored team. `masonHosts` are the hosts every node allows besides the
  * setting's.
@@ -210,7 +211,7 @@ export async function testDevicesContext(
         ? [{ id: chosen, name: goneName!, state: 'gone' as const }]
         : []),
     ],
-    ...(chosen == null && only != null ? { automatic: only } : {}),
+    ...(!gone && only != null ? { automatic: only } : {}),
     ...(gone && only != null ? { goneFallback: only } : {}),
     signedIn,
     masonHosts: source.masonHosts?.() ?? [],
