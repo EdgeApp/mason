@@ -4,6 +4,7 @@
 
 - changed: maestro-d 3.4.4–3.4.11 merged into the 4.0 engine; their entries follow.
 - removed: The hub's read-only HTTPS dashboard (`https://HOST:9400/`), `maestro-d-hub start --web-port`, `MAESTRO_D_HUB_WEB_PORT`, and the `webAddr` fields of `daemon.json` and `GET /v1/hub` (and of the JavaScript `DaemonInfo` and `HubStatus` types). `--web-port` and `MAESTRO_D_HUB_WEB_PORT` are accepted and ignored, with a note at start, so a LaunchAgent installed by an earlier release keeps starting; `maestro-d-hub service install` drops them, and `hub start` names a LaunchAgent that still passes them. Mason's Test devices page replaces the dashboard.
+- fixed: The browser driver gives headless Chromium 30 s to print its DevTools URL, then kills it, removes the temporary profile it made, and launches again, up to three times in all; the error names the timeout and the attempts. The check that the downloaded Chromium runs headless (`--dump-dom about:blank`) has the same 30 s bound, and a Chromium that only outlasts it is kept rather than downloaded again. go-rod waited for both without a deadline, so a Chromium that started on a loaded machine and never printed the URL hung the run (and the `-race` coverage pass of the browser tests) indefinitely and was left running.
 
 ## 4.0.0 (2026-11-27)
 
