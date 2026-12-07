@@ -5,11 +5,14 @@ import {
   asMaybe,
   asObject,
   asOptional,
+  asUnknown,
   asValue,
   asEither,
   asNull,
 } from 'cleaners'
 import {
+  asAdbStatus,
+  type AdbStatus,
   asDiscoveredDevice,
   COMPUTER_DEVICE,
   DEVICE_WORKERS_PATH,
@@ -66,7 +69,12 @@ export interface LocalTestDevices {
   endLeases(devices: string[]): Promise<unknown>
   /** Builds WebDriverAgent for the engine's shared iPhones (`testDevices.wdaBuild`). */
   wdaBuild?(request: WdaBuildRequest): Promise<unknown>
+  /** Restarts the adb server with the node's own adb (`testDevices.restartAdb`). */
+  restartAdb?(): Promise<unknown>
 }
+
+/** A node's link or engine failed a request: 502 with its message. */
+export class NodeRequestFailed extends Error {}
 
 /** A request a manager may correct: 400, or 404 / 409 by `status`. */
 export class NodeDevicesRefusal extends Error {
@@ -401,6 +409,8 @@ export class NodeDevices {
   private readonly retries = new Map<string, NodeJS.Timeout>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly reports = new Map<string, DiscoveredDevice[]>()
+  /** Each node's adb, from its last report that said it. */
+  private readonly adb = new Map<string, AdbStatus>()
   /**
    * Each node's physical iPhones and iPads as last reported, kept while one
    * is briefly away: `missingSince` is when a report first left it out, and
@@ -436,6 +446,8 @@ export class NodeDevices {
       workerWeb?: (fingerprint: string) => { url: string } | undefined
       /** This cluster's own Mason hosts, which every node's installApp may download from. */
       masonHosts?: () => string[]
+      /** Whether a node type has the Android SDK licences accepted: its nodes may install platform-tools. */
+      androidLicencesAccepted?: (nodeType: string) => boolean
       log: (line: string) => void
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
@@ -489,6 +501,7 @@ export class NodeDevices {
     this.applied.delete(fingerprint)
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
+    this.adb.delete(fingerprint)
     this.iphones.delete(fingerprint)
     clearTimeout(this.iphoneTimers.get(fingerprint))
     this.iphoneTimers.delete(fingerprint)
@@ -847,6 +860,12 @@ export class NodeDevices {
     }))
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
+    // The node's type names the no-adb error; with its licences accepted
+    // the node may install platform-tools.
+    const nodeType = this.options.registry.get(fingerprint)?.type ?? ''
+    const android =
+      nodeType !== '' &&
+      this.options.androidLicencesAccepted?.(nodeType) === true
     const stored = this.secrets()
     const secrets: PushedSecrets = {}
     const screen = stored.screens[fingerprint]
@@ -886,6 +905,10 @@ export class NodeDevices {
         ...(setting.aiMaxBudgetUsdPerCall == null
           ? {}
           : { aiMaxBudgetUsdPerCall: setting.aiMaxBudgetUsdPerCall }),
+        ...(nodeType === '' ? {} : { nodeType }),
+        ...(android
+          ? { android: { nodeType, licencesAccepted: true as const } }
+          : {}),
       },
       ...(engine.adbPath == null ? {} : { adbPath: engine.adbPath }),
       ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
@@ -986,6 +1009,10 @@ export class NodeDevices {
       .slice(0, 1000)
     const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
+    // An older node's report says nothing of its adb.
+    const adb = adbStatus(asMaybe(asObject({ adb: asUnknown }))(params)?.adb)
+    if (adb == null) this.adb.delete(fingerprint)
+    else this.adb.set(fingerprint, adb)
     const seen =
       this.iphones.get(fingerprint) ??
       new Map<string, { device: DiscoveredDevice; missingSince?: number }>()
@@ -1134,7 +1161,12 @@ export class NodeDevices {
         ...device,
         shared: shared.has(device.id),
       })),
-      engine: engine.adbPath == null ? {} : { adbPath: engine.adbPath },
+      engine: {
+        ...(engine.adbPath == null ? {} : { adbPath: engine.adbPath }),
+        ...(this.adb.has(fingerprint)
+          ? { adb: this.adb.get(fingerprint) }
+          : {}),
+      },
       applied,
       pending:
         !node.connected ||
@@ -1473,6 +1505,49 @@ export class NodeDevices {
   }
 
   /**
+   * `POST /api/v2/nodes/:fingerprint/adb/restart`: the node restarts its
+   * adb server with its own adb (`testDevices.restartAdb`, the master's
+   * own engine in process) and answers its adb status, kept as its last.
+   * A node without the method is 409 (it is older); any other failure 502.
+   */
+  async restartAdb(fingerprint: string): Promise<AdbStatus> {
+    const node = this.target(fingerprint)
+    const own = fingerprint === this.options.fingerprint
+    let answer: unknown
+    try {
+      if (own) {
+        if (this.local?.restartAdb == null)
+          throw new NodeDevicesRefusal(
+            `${node.name} runs no device engine`,
+            409,
+          )
+        answer = await this.local.restartAdb()
+      } else {
+        const link = this.options.registry.link(fingerprint)
+        if (link == null)
+          throw new NodeDevicesRefusal(`${node.name} is not connected`, 409)
+        answer = await link.request('testDevices.restartAdb', {})
+      }
+    } catch (error) {
+      if (error instanceof NodeDevicesRefusal) throw error
+      if (error instanceof LinkError && error.code === 'not_allowed')
+        throw new NodeDevicesRefusal(
+          `Update ${node.name} to restart its adb server from here`,
+          409,
+        )
+      throw new NodeRequestFailed((error as Error)?.message ?? String(error))
+    }
+    const status = adbStatus(answer)
+    if (status == null)
+      throw new NodeRequestFailed(`${node.name} answered no adb status`)
+    this.adb.set(fingerprint, status)
+    this.options.log(
+      `testDevices: restarted the adb server on ${node.name}${status.foreignServer == null ? '' : `; ${status.foreignServer.path} (pid ${status.foreignServer.pid}) still listens`}`,
+    )
+    return status
+  }
+
+  /**
    * The routes, mounted before `masterApi`: `GET /api/v2/device-workers`
    * needs `testDevices.read`; every configuration route `testDevices.manage`.
    */
@@ -1515,6 +1590,10 @@ export class NodeDevices {
             throw new NotFound(error.message)
           if (error instanceof NodeDevicesRefusal && error.status === 409)
             throw new Conflict(error.message)
+          if (error instanceof NodeRequestFailed) {
+            res.status(502).json({ error: error.message })
+            return undefined
+          }
           throw error
         }
       })
@@ -1548,6 +1627,17 @@ export class NodeDevices {
       ),
     )
     router.use([base, `${base}/:id`], apiErrors)
+    const restart = '/api/v2/nodes/:fingerprint/adb/restart'
+    router.post(
+      restart,
+      express.json({ limit: '16kb' }),
+      authenticate(credentials),
+      refusals(async (req, res) => {
+        manager(res)
+        return await this.restartAdb(node(req))
+      }),
+    )
+    router.use(restart, apiErrors)
     return router
   }
 }
@@ -1555,6 +1645,25 @@ export class NodeDevices {
 /** A device the engine lists with a lease or a reservation that has not started. */
 function held(device: DiscoveredDevice): boolean {
   return device.lease != null || (device.reservations?.length ?? 0) > 0
+}
+
+/** An adb status as a node said it, without its absent fields; undefined when it does not read as one. */
+function adbStatus(raw: unknown): AdbStatus | undefined {
+  const status = asMaybe(asAdbStatus)(raw)
+  if (status == null) return undefined
+  return {
+    ...(status.path == null ? {} : { path: status.path }),
+    source: status.source,
+    ...(status.error == null ? {} : { error: status.error }),
+    ...(status.foreignServer == null
+      ? {}
+      : {
+          foreignServer: {
+            pid: status.foreignServer.pid,
+            path: status.foreignServer.path,
+          },
+        }),
+  }
 }
 
 /** One reported device, or undefined for an entry that does not read as one. */

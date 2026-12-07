@@ -1099,6 +1099,140 @@ describe('Test devices → Nodes', () => {
     await until(() => posted === 1, 'the POST')
   })
 
+  it('U23 shows the adb in use and its source under the adb path, the no-adb error beside it, and a foreign server with Restart', async () => {
+    const wording = {
+      setting: 'this setting',
+      mason: 'Mason’s Android SDK',
+      androidHome: 'ANDROID_HOME',
+      path: 'the login shell’s PATH',
+    } as const
+    for (const [source, name] of Object.entries(wording)) {
+      cleanup()
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': workerView({
+          engine: { adb: { path: `/x/${source}/adb`, source } },
+        }),
+      })
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+      const sheet = await screen.findByRole('dialog', {
+        name: 'w1’s test devices',
+      })
+      const group = within(sheet).getByRole('group', {
+        name: 'This node’s adb',
+      })
+      assert.equal(
+        within(group).getByText(/^Using/).textContent,
+        `Using /x/${source}/adb (${name})`,
+      )
+      assert.equal(
+        within(group).queryByRole('button', { name: 'Restart adb server' }),
+        null,
+      )
+    }
+    cleanup()
+    const error =
+      "No adb on this node: Android phones can't be found. Install Java (a stage's tools.java), or set the adb path."
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        engine: { adb: { source: 'none', error } },
+      }),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    let sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    let group = within(sheet).getByRole('group', { name: 'This node’s adb' })
+    within(group).getByLabelText(/^adb path/)
+    // The error icon's glyph stands before it.
+    const shown = within(group).getByText(/No adb/).textContent ?? ''
+    assert(shown.endsWith(error), shown)
+    assert.equal(within(group).queryByText(/^Using/), null)
+
+    // No adb report at all (an older node): nothing under the field.
+    cleanup()
+    openNodes({ '/api/v2/nodes/fp-w1/devices': workerView({ engine: {} }) })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    group = within(sheet).getByRole('group', { name: 'This node’s adb' })
+    assert.equal(within(group).queryByText(/^Using|No adb/), null)
+
+    // A foreign server: the line, and Restart posts and reads the node again.
+    cleanup()
+    let posted = 0
+    let reads = 0
+    const foreign = workerView({
+      engine: {
+        adb: {
+          path: '/data/worker/tools/android/sdk/platform-tools/adb',
+          source: 'mason',
+          foreignServer: { pid: 66344, path: '/opt/homebrew/bin/adb' },
+        },
+      },
+    })
+    const restarted = workerView({
+      engine: {
+        adb: {
+          path: '/data/worker/tools/android/sdk/platform-tools/adb',
+          source: 'mason',
+        },
+      },
+    })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': () => {
+        reads += 1
+        return new Response(JSON.stringify(posted === 0 ? foreign : restarted))
+      },
+      'POST /api/v2/nodes/fp-w1/adb/restart': () => {
+        posted += 1
+        return new Response(
+          JSON.stringify({
+            path: '/data/worker/tools/android/sdk/platform-tools/adb',
+            source: 'mason',
+          }),
+        )
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    group = await within(sheet).findByRole('group', { name: 'This node’s adb' })
+    assert.equal(
+      within(group).getByText(/^Another adb server/).textContent,
+      'Another adb server (/opt/homebrew/bin/adb, pid 66344) is running',
+    )
+    const before = reads
+    fireEvent.click(
+      within(group).getByRole('button', { name: 'Restart adb server' }),
+    )
+    await until(() => posted === 1, 'the POST')
+    await until(() => reads > before, 'the read after it')
+    await until(
+      () => within(sheet).queryByText(/^Another adb server/) == null,
+      'the line gone',
+    )
+    await screen.findByText('Restarted the adb server')
+
+    // A refused restart says why.
+    cleanup()
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': foreign,
+      'POST /api/v2/nodes/fp-w1/adb/restart': () =>
+        new Response(
+          JSON.stringify({
+            error: 'Update w1 to restart its adb server from here',
+          }),
+          { status: 409 },
+        ),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    fireEvent.click(
+      await within(sheet).findByRole('button', { name: 'Restart adb server' }),
+    )
+    await within(sheet).findByText(
+      'Update w1 to restart its adb server from here',
+    )
+  })
+
   it('unshares in the PUT, and unshares a leased device and ends its lease at once', async () => {
     let put: { devices: Array<{ id: string }> } | undefined
     const deleted: string[] = []
