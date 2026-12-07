@@ -1531,6 +1531,67 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('U30 migration 48 adds what each shared device was last seen as to a schema 47 node_devices, keeps its rows, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-48.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 47: node_devices as 45 made it, with a shared device.
+    made.db.exec(`
+      DROP TABLE node_devices;
+      CREATE TABLE node_devices (
+        node TEXT NOT NULL, device TEXT NOT NULL, name TEXT,
+        description TEXT NOT NULL DEFAULT '', capabilities TEXT, shaping TEXT,
+        lease_max_seconds INTEGER,
+        unshare_after_lease INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (node, device)
+      ) STRICT;
+      INSERT INTO node_devices(node,device,name,created_at,updated_at)
+        VALUES('mldsa65:w','RFCW208HXPL','Bench S23',1,1);
+      UPDATE meta SET value='47' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 48)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    const row = (): Json => ({
+      ...(db
+        .prepare(
+          "SELECT name,seen_name,seen_platform,seen_kind,seen_model,seen_os_version,seen_at FROM node_devices WHERE device='RFCW208HXPL'",
+        )
+        .get() as Json),
+    })
+    assert.deepEqual(row(), {
+      name: 'Bench S23',
+      seen_name: null,
+      seen_platform: null,
+      seen_kind: null,
+      seen_model: null,
+      seen_os_version: null,
+      seen_at: null,
+    })
+    db.prepare(
+      "UPDATE node_devices SET seen_model='SM-S911U',seen_at=5 WHERE device='RFCW208HXPL'",
+    ).run()
+    // STRICT: a time that is not a number is refused.
+    assert.throws(
+      () => db.prepare("UPDATE node_devices SET seen_at='soon'").run(),
+      /cannot store TEXT value in INTEGER column/,
+    )
+    // Replaying it keeps the columns and what they hold.
+    db.exec("UPDATE meta SET value='47' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(row().seen_model, 'SM-S911U')
+    assert.equal(row().seen_at, 5)
+    db.close()
+  })
+
   it('U5.3 migration 46 adds device_farm_sessions.session_minutes to a schema 45 database, keeps its rows, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-46.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))

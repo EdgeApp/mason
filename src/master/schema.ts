@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 47
+export const MASTER_SCHEMA = 48
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -948,6 +948,29 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void => {
     allowNoSlots(db)
     addBackupDigest(db)
+  },
+  // 48: what each shared device was last seen as (its name, platform,
+  // kind, model and OS) and when, so the node editor names a shared
+  // device its node does not list now. A row from before has none until
+  // its node reports the device again.
+  (db): void => {
+    const columns = new Set(
+      db
+        .prepare('PRAGMA table_info(node_devices)')
+        .all()
+        .map((column) => String(column.name)),
+    )
+    // Replaying an older schema number keeps the columns in place.
+    for (const [name, type] of [
+      ['seen_name', 'TEXT'],
+      ['seen_platform', 'TEXT'],
+      ['seen_kind', 'TEXT'],
+      ['seen_model', 'TEXT'],
+      ['seen_os_version', 'TEXT'],
+      ['seen_at', 'INTEGER'],
+    ])
+      if (!columns.has(name!))
+        db.exec(`ALTER TABLE node_devices ADD COLUMN ${name} ${type}`)
   },
 ]
 

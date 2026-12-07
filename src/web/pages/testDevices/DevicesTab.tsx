@@ -2,10 +2,18 @@
 // device the cluster shares, with its type, its node, its current lease
 // (the holder's name, the label, the time left) and its upcoming
 // reservations; cards on a narrow screen. It follows the engine's events
-// (live.ts). A viewer with testDevices.lease leases a free device, releases
+// (live.ts), and reads again every 3 s while it lists a physical device or
+// one not ready. A viewer with testDevices.lease leases a free device, releases
 // and views their own; testDevices.manage ends another's lease. "Open node"
 // opens a worker's own page through a device ticket.
-import { useCallback, useId, useMemo, useState, type JSX } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type JSX,
+} from 'react'
 import { asNull } from 'cleaners'
 import { Link } from 'react-router'
 import {
@@ -37,6 +45,9 @@ import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
 import { useDeviceFeed, type FeedEvent } from './live.js'
 import { Viewer } from './Viewer.js'
+
+/** How often the table is read while it lists a physical device or one not ready; a test shortens it. */
+export const notReadyTiming = { ms: 3_000 }
 
 /** The device's node: the part of its id after the last `@`. */
 export const nodeOf = (device: Pick<EngineDevice, 'id' | 'hub'>): string => {
@@ -80,10 +91,10 @@ const PLATFORM_ICONS: Record<string, IconName> = {
   macos: 'desktop_mac',
 }
 
-/** A device's type: its platform and kind (`Android device`, `iOS simulator`). */
-export function typeOf(device: EngineDevice): string {
-  const platform =
-    {
+/** A platform as people write it: `Android`, `iOS`; an unknown one as the engine names it. */
+export const platformName = (platform: string): string =>
+  (
+    ({
       android: 'Android',
       ios: 'iOS',
       ipados: 'iPadOS',
@@ -91,7 +102,12 @@ export function typeOf(device: EngineDevice): string {
       web: 'Web',
       macos: 'macOS',
       mock: 'Mock',
-    }[device.platform] ?? device.platform
+    }) as Record<string, string>
+  )[platform] ?? platform
+
+/** A device's type: its platform and kind (`Android device`, `iOS simulator`). */
+export function typeOf(device: EngineDevice): string {
+  const platform = platformName(device.platform)
   return device.kind == null || device.kind === ''
     ? platform
     : `${platform} ${device.kind}`
@@ -555,6 +571,17 @@ export function DevicesTab(): JSX.Element {
     if (workers.data != null && !knownMeshNames.has(node)) workers.reload()
   }
   useDeviceFeed(refresh, onEvent)
+  // The engine sends no event when a phone's connection state changes (a
+  // phone allowed USB debugging, or one that turned unauthorized): while the
+  // table lists a physical device, or one not ready, read again.
+  const watching = list.some(
+    (device) => device.kind === 'device' || device.ready === false,
+  )
+  useEffect(() => {
+    if (!watching) return undefined
+    const timer = setInterval(refresh, notReadyTiming.ms)
+    return (): void => clearInterval(timer)
+  }, [watching, refresh])
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()
