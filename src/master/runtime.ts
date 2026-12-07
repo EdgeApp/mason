@@ -469,7 +469,10 @@ export class Master {
   private appleListedTeams: SetupTeam[] | undefined
   /** The Apple ID the teams were read for. */
   private appleListedFor: string | undefined
-  /** `masonHosts()` as last pushed, as JSON; unset while the master is made. */
+  /**
+   * `masonHosts()` as last computed, as JSON: every node is pushed when a
+   * new computation differs. Unset while the master is made.
+   */
   private lastMasonHosts: string | undefined
   private compaction: NodeJS.Timeout | undefined
   /** The hourly re-firewall of a provisioned OpenSearch cluster. */
