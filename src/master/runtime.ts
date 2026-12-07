@@ -742,11 +742,7 @@ export class Master {
       ...(options.timeZone == null ? {} : { timeZone: options.timeZone }),
       ...(options.graceMs == null ? {} : { graceMs: options.graceMs }),
       androidLicencesAccepted: (type): boolean =>
-        (
-          this.settings.value('nodeTypes')?.[type] as
-            | { androidLicensesAccepted?: unknown }
-            | undefined
-        )?.androidLicensesAccepted != null,
+        this.androidLicencesAccepted(type),
       nodeType: (name): NodeType | undefined =>
         storedNodeType(this.settings.value('nodeTypes')?.[name]),
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
@@ -786,6 +782,8 @@ export class Master {
       redact: (value) => nodeTypesView(value) as unknown as SettingValue,
       changed: () => {
         this.nodeStates.reconcileAll()
+        // Licences accepted for a type: its nodes may install platform-tools.
+        if (!this.stopped) this.nodeDevices.pushAll()
       },
     })
     this.settings.register('apple', {
@@ -1032,6 +1030,8 @@ export class Master {
       workerWeb: (fingerprint): { url: string } | undefined =>
         this.workerAuth.web(fingerprint),
       masonHosts: (): string[] => this.masonHosts(),
+      androidLicencesAccepted: (type): boolean =>
+        this.androidLicencesAccepted(type),
       log: (line): void => (options.log ?? console.log)(line),
     })
     // The engine settings and the test secrets reach nodes in their pushes.
@@ -1522,6 +1522,8 @@ export class Master {
     )
     this.registry.on('retyped', (fingerprint: string) => {
       this.nodeStates.reconcile(fingerprint)
+      // Its push names its type, and whether it may install platform-tools.
+      if (!this.stopped) this.nodeDevices.schedulePush(fingerprint)
     })
     // A worker that reconnects may be behind the current release.
     this.registry.on('connected', (fingerprint: string) => {
@@ -1974,6 +1976,17 @@ export class Master {
       })),
       hostOrigins: this.settings.value('host') ?? {},
     })
+  }
+
+  /** Whether a node type records an administrator's acceptance of the Android SDK licences. */
+  private androidLicencesAccepted(type: string): boolean {
+    return (
+      (
+        this.settings.value('nodeTypes')?.[type] as
+          | { androidLicensesAccepted?: unknown }
+          | undefined
+      )?.androidLicensesAccepted != null
+    )
   }
 
   /** Pushes every node again when `masonHosts()` changed since the last push. */

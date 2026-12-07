@@ -14,6 +14,7 @@ import {
 import path from 'node:path'
 import { afterEach, describe, it } from 'mocha'
 import type {
+  AdbStatus,
   DiscoveredDevice,
   TestDevicesConfig,
   TestDevicesSeed,
@@ -30,7 +31,11 @@ import {
 } from '../test/fakeEngine.js'
 import { EngineSupervisor } from './engine.js'
 import type { InstalledXcode } from './xcodeChoice.js'
+import { platformOs } from '../worker/baseInventory.js'
+import { defaultSources, writeMarker } from '../worker/tools/common.js'
+import type { AdbRun } from './adb.js'
 import {
+  type AdbTools,
   adbDirectory,
   ownDevices,
   findXctestrun,
@@ -91,6 +96,8 @@ interface Harness {
   engine: EngineSupervisor
   node: TestDevicesNode
   reports: DiscoveredDevice[][]
+  /** The adb each report carried. */
+  adbReports: Array<AdbStatus | undefined>
   lines: string[]
   /** Whether reports reach the master (the link is up). */
   linked: { up: boolean }
@@ -113,6 +120,8 @@ async function harness(
     before?: (h: { dir: string; home: string }) => void
     built?: (event: WdaBuilt) => boolean
     wda?: WdaBuildTools
+    /** The node's adb tools, given its data directory. */
+    adb?: (dir: string) => AdbTools
   } = {},
 ): Promise<Harness> {
   const dir = root(`td-${name}-`)
@@ -129,6 +138,7 @@ async function harness(
   options.before?.({ dir, home })
   const lines: string[] = []
   const reports: DiscoveredDevice[][] = []
+  const adbReports: Array<AdbStatus | undefined> = []
   const linked = { up: true }
   const holder: { node?: TestDevicesNode } = {}
   const engine = new EngineSupervisor(
@@ -145,9 +155,10 @@ async function harness(
   const node = new TestDevicesNode({
     dir,
     engine: (): EngineSupervisor => engine,
-    report: (devices): boolean => {
+    report: (devices, adb): boolean => {
       if (!linked.up) return false
       reports.push(devices)
+      adbReports.push(adb)
       return true
     },
     log: (line): void => {
@@ -157,9 +168,10 @@ async function harness(
     firstListingMs: 2000,
     ...(options.built == null ? {} : { built: options.built }),
     ...(options.wda == null ? {} : { wda: options.wda }),
+    ...(options.adb == null ? {} : { adb: options.adb(dir) }),
   })
   holder.node = node
-  const h = { dir, home, engine, node, reports, lines, linked }
+  const h = { dir, home, engine, node, reports, adbReports, lines, linked }
   running.push(h)
   if (options.start !== false) {
     node.start()
@@ -1692,5 +1704,371 @@ describe("A node's WebDriverAgent build", function () {
       process.env.PATH = previous
       if (developerDir != null) process.env.DEVELOPER_DIR = developerDir
     }
+  })
+})
+
+describe("A node's adb (U21)", function () {
+  /** An executable stub at `file`. */
+  const stub = (file: string): string => {
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    return file
+  }
+  /** A JDK Mason installed: `<tools>/java/<version>` with its marker. */
+  const jdk = (toolsDir: string): void => {
+    const dir = path.join(toolsDir, 'java', '21.0.5')
+    mkdirSync(dir, { recursive: true })
+    writeMarker(dir, {
+      tool: 'java',
+      version: '21.0.5',
+      digest: 'x',
+      source: 'test',
+      installed: 1,
+    })
+  }
+  const sdkAdb = (dir: string): string =>
+    path.join(dir, 'worker/tools/android/sdk/platform-tools/adb')
+  /** A run where nothing listens on the adb port, recording each call. */
+  const quiet = (calls: string[] = []): AdbRun => {
+    return async (file, args) => {
+      calls.push([file, ...args].join(' '))
+      return { stdout: '', code: 1 }
+    }
+  }
+  const ACCEPTED = {
+    ...ENGINE,
+    nodeType: 'mac',
+    android: { nodeType: 'mac', licencesAccepted: true as const },
+  }
+
+  it('with no adb, the licences accepted for its type and a JDK: installs platform-tools once, then uses the Mason SDK’s adb and restarts the engine once', async () => {
+    const installs: Array<{
+      request: unknown
+      context: Record<string, unknown>
+    }> = []
+    const sources = { ...defaultSources, android: 'http://127.0.0.1:1/android' }
+    const h = await harness('adb-install', {
+      adb: (dir) => {
+        jdk(path.join(dir, 'worker', 'tools'))
+        return {
+          env: { PATH: '/usr/bin:/bin' },
+          toolsDir: path.join(dir, 'worker', 'tools'),
+          sources,
+          run: quiet(),
+          loginShell: async (): Promise<undefined> => undefined,
+          install: async (request, context): Promise<string> => {
+            installs.push({
+              request,
+              context: context as unknown as Record<string, unknown>,
+            })
+            context.log('$ sdkmanager --sdk_root=/x platform-tools\nnoise\n')
+            context.log('Installed Android packages platform-tools\n')
+            stub(sdkAdb(dir))
+            return 'platform-tools'
+          },
+        }
+      },
+    })
+    // Before a push the node knows no accepted licences: none, and why.
+    await h.node.adbSettled()
+    assert.equal(h.node.adb?.source, 'none')
+    assert.equal(
+      h.node.adb?.error,
+      "No adb on this node: Android phones can't be found. Accept the Android SDK licences for this node's type in Settings → Node types, or set the adb path.",
+    )
+    await until(
+      () => h.adbReports.some((adb) => adb?.source === 'none'),
+      20_000,
+      'the no-adb report',
+    )
+    await h.node.apply(config(1, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs.length, 1)
+    assert.deepEqual(installs[0]!.request, {
+      tool: 'android',
+      packages: ['platform-tools'],
+      nodeType: 'mac',
+      acceptLicences: true,
+    })
+    const context = installs[0]!.context
+    assert.equal(context.toolsDir, path.join(h.dir, 'worker', 'tools'))
+    assert.equal(context.sources, sources)
+    assert.equal(context.os, platformOs())
+    assert.equal(context.arch, process.arch === 'arm64' ? 'arm64' : 'x64')
+    assert.deepEqual(h.node.adb, { path: sdkAdb(h.dir), source: 'mason' })
+    assert(h.lines.includes('adb: $ sdkmanager --sdk_root=/x platform-tools'))
+    assert(h.lines.includes('adb: Installed Android packages platform-tools'))
+    assert(!h.lines.some((line) => line.includes('noise')))
+    assert(
+      h.lines.includes(`adb: using ${sdkAdb(h.dir)} (Mason’s Android SDK)`),
+    )
+    await until(() => fakeEngineStarts(h.home).length === 2, 20_000, 'restart')
+    await until(() => h.engine.status().state === 'running')
+    assert(
+      fakeEngineStarts(h.home)[1]!.path!.startsWith(
+        `${path.dirname(sdkAdb(h.dir))}:`,
+      ),
+    )
+    await until(
+      () => h.adbReports.some((adb) => adb?.source === 'mason'),
+      20_000,
+      'the Mason SDK report',
+    )
+    // Another push installs nothing and restarts nothing.
+    await h.node.apply(config(2, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(installs.length, 1)
+    assert.equal(fakeEngineStarts(h.home).length, 2)
+  })
+
+  it('no accepted licences or no JDK: the error names what is missing and nothing installs; an install that fails says so, once per start', async () => {
+    let installs = 0
+    const h = await harness('adb-missing', {
+      adb: (dir) => ({
+        env: {},
+        toolsDir: path.join(dir, 'tools'),
+        sources: defaultSources,
+        run: quiet(),
+        loginShell: async (): Promise<undefined> => undefined,
+        install: async (): Promise<string> => {
+          installs++
+          throw new Error('dl.google.com is unreachable')
+        },
+      }),
+    })
+    const start = "No adb on this node: Android phones can't be found."
+    await h.node.apply(config(1, { engine: { ...ENGINE, nodeType: 'mac' } }))
+    await h.node.adbSettled()
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Accept the Android SDK licences for node type mac in Settings → Node types and install Java (a stage's tools.java), or set the adb path.`,
+    )
+    await h.node.apply(config(2, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Install Java (a stage's tools.java), or set the adb path.`,
+    )
+    assert.equal(installs, 0)
+    jdk(path.join(h.dir, 'tools'))
+    await h.node.apply(config(3, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs, 1)
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Set the adb path.`.replace(
+        'Set the adb path.',
+        'Installing Android platform-tools failed: dl.google.com is unreachable',
+      ),
+    )
+    assert(
+      h.lines.includes(
+        'adb: installing Android platform-tools failed: dl.google.com is unreachable',
+      ),
+    )
+    // Once per start: the next push does not try again.
+    await h.node.apply(config(4, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs, 1)
+    assert.equal(
+      h.node.adb?.error,
+      `${start} Installing Android platform-tools failed: dl.google.com is unreachable`,
+    )
+    // Only the engine's own start: no adb, no restart.
+    assert.equal(fakeEngineStarts(h.home).length, 1)
+  })
+
+  it('a JDK installed after the push is found by the discovery poll, which installs platform-tools without another push', async () => {
+    let installs = 0
+    const h = await harness('adb-late-java', {
+      adb: (dir) => ({
+        env: {},
+        toolsDir: path.join(dir, 'worker', 'tools'),
+        sources: defaultSources,
+        run: quiet(),
+        loginShell: async (): Promise<undefined> => undefined,
+        foreignCheckMs: 50,
+        install: async (): Promise<string> => {
+          installs++
+          stub(sdkAdb(dir))
+          return 'platform-tools'
+        },
+      }),
+    })
+    await h.node.apply(config(1, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.match(h.node.adb?.error ?? '', /Install Java/)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(installs, 0)
+    jdk(path.join(h.dir, 'worker', 'tools'))
+    await until(() => installs === 1, 20_000, 'the install')
+    await until(
+      () => h.node.adb?.source === 'mason' || undefined,
+      20_000,
+      'the Mason SDK adb',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(installs, 1)
+  })
+
+  it('the setting wins at start, before the engine runs; a login-shell adb found later restarts it once; masond’s own PATH adb needs no prefix', async () => {
+    const shellDir = root('adb-shell-bin-')
+    const shellAdb = stub(path.join(shellDir, 'adb'))
+    let asked = 0
+    const h = await harness('adb-shell', {
+      adb: (dir) => ({
+        env: {},
+        toolsDir: path.join(dir, 'tools'),
+        sources: defaultSources,
+        run: quiet(),
+        loginShell: async (): Promise<string> => {
+          asked++
+          return shellAdb
+        },
+      }),
+    })
+    await h.node.adbSettled()
+    assert.deepEqual(h.node.adb, { path: shellAdb, source: 'path' })
+    assert(h.lines.includes(`adb: using ${shellAdb} (the login shell’s PATH)`))
+    // The engine runs with its directory first: from its first start when
+    // the shell answered before the spawn, else after one restart.
+    const last = (): string | undefined =>
+      fakeEngineStarts(h.home).slice(-1)[0]?.path
+    await until(
+      () => last()?.startsWith(`${shellDir}:`) === true,
+      20_000,
+      'the login shell’s adb first on PATH',
+    )
+    await until(() => h.engine.status().state === 'running')
+    const starts = fakeEngineStarts(h.home).length
+    assert(starts <= 2)
+    // A setting wins; its directory goes first.
+    const settingDir = root('adb-setting-')
+    await h.node.apply(config(1, { adbPath: `${settingDir}/` }))
+    await h.node.adbSettled()
+    assert.deepEqual(h.node.adb, {
+      path: path.join(settingDir, 'adb'),
+      source: 'setting',
+    })
+    await until(
+      () => fakeEngineStarts(h.home).length === starts + 1,
+      20_000,
+      'restart',
+    )
+    assert(last()!.startsWith(`${settingDir}:`))
+    assert.equal(asked, 1)
+
+    // At the next start the setting is the engine's PATH from its first run.
+    const again = await harness('adb-start', {
+      start: false,
+      adb: (dir) => ({
+        env: { PATH: `${shellDir}:/usr/bin` },
+        toolsDir: path.join(dir, 'tools'),
+        sources: defaultSources,
+        run: quiet(),
+        loginShell: async (): Promise<undefined> => undefined,
+      }),
+    })
+    again.node.start()
+    again.engine.start()
+    await until(() => again.engine.status().state === 'running')
+    await again.node.adbSettled()
+    // masond's own PATH finds it: the engine inherits it, no prefix.
+    assert.deepEqual(again.node.adb, { path: shellAdb, source: 'path' })
+    assert.equal(fakeEngineStarts(again.home).length, 1)
+    assert(
+      !fakeEngineStarts(again.home)[0]!.path!.startsWith(
+        `${shellDir}:${shellDir}`,
+      ),
+    )
+  })
+
+  it('logs a foreign adb server once per pid, reports it, and restartAdb restarts the server with the node’s adb and answers without it', async () => {
+    const dir0 = root('adb-foreign-sdk-')
+    let pid = 4242
+    let foreign = true
+    const calls: string[] = []
+    const other =
+      '/opt/homebrew/Caskroom/android-platform-tools/37.0.1/platform-tools/adb'
+    const run: AdbRun = async (file, args) => {
+      const line = [file, ...args].join(' ')
+      calls.push(line)
+      if (line === 'lsof -nP -iTCP:5038 -sTCP:LISTEN -Fp')
+        return { stdout: `p${pid}\n`, code: 0 }
+      if (line === `lsof -p ${pid} -a -d txt -Fn`)
+        return {
+          stdout: `n${foreign ? other : path.join(dir0, 'adb')}\n`,
+          code: 0,
+        }
+      if (line.endsWith(' kill-server') || line.endsWith(' start-server')) {
+        if (line.endsWith(' start-server')) foreign = false
+        return { stdout: '', code: 0 }
+      }
+      return { stdout: '', code: 1 }
+    }
+    const h = await harness('adb-foreign', {
+      adb: (dir) => ({
+        env: { ANDROID_ADB_SERVER_PORT: '5038' },
+        toolsDir: path.join(dir, 'tools'),
+        sources: defaultSources,
+        run,
+        loginShell: async (): Promise<undefined> => undefined,
+        foreignCheckMs: 50,
+      }),
+    })
+    // No adb: restartAdb refuses.
+    await h.node.adbSettled()
+    const restart = h.node.methods().requests?.['testDevices.restartAdb']
+    assert(restart != null)
+    await assert.rejects(
+      async () => await Promise.resolve(restart({}, undefined as never)),
+      /w has no adb to restart its server with/,
+    )
+    await h.node.apply(config(1, { adbPath: path.join(dir0, 'adb') }))
+    await h.node.adbSettled()
+    assert.deepEqual(h.node.adb, {
+      path: path.join(dir0, 'adb'),
+      source: 'setting',
+      foreignServer: { pid: 4242, path: other },
+    })
+    const line = `adb: the adb server on port 5038 is ${other} (pid 4242), not this node's ${path.join(dir0, 'adb')}; newly plugged-in phones may not be found`
+    await until(
+      () => h.adbReports.some((adb) => adb?.foreignServer != null),
+      20_000,
+      'the foreign server report',
+    )
+    // The poll looks again: the same pid is not logged twice; a new one is.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(h.lines.filter((l) => l === line).length, 1)
+    pid = 4343
+    await until(
+      () => h.lines.some((l) => l.includes('(pid 4343)')),
+      20_000,
+      'the new pid',
+    )
+    const answer = await h.node.restartAdb()
+    assert.deepEqual(answer, {
+      path: path.join(dir0, 'adb'),
+      source: 'setting',
+    })
+    assert(calls.includes(`${path.join(dir0, 'adb')} kill-server`))
+    assert(
+      calls.indexOf(`${path.join(dir0, 'adb')} kill-server`) <
+        calls.indexOf(`${path.join(dir0, 'adb')} start-server`),
+    )
+    assert(
+      h.lines.includes(
+        `adb: restarted the adb server on port 5038 with ${path.join(dir0, 'adb')}`,
+      ),
+    )
+    await until(
+      () => {
+        const last = h.adbReports[h.adbReports.length - 1]
+        return last != null && last.foreignServer == null
+      },
+      20_000,
+      'the report without it',
+    )
   })
 })

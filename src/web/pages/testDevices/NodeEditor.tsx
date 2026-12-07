@@ -5,12 +5,18 @@
 // listed), and a lease maximum; Unshare drops it (a leased one waits for
 // its lease, shown with no controls and kept out of later saves), and
 // "Unshare and end lease" ends the lease first. The node's
-// own screen (`mac`) and the adb path are here too. Save is one PUT of the
-// whole configuration. "Build again" rebuilds WebDriverAgent for a node
-// whose build failed or is ready.
+// own screen (`mac`) and the adb path are here too, with the adb the node
+// uses (or why it has none) and "Restart adb server" when another adb's
+// server holds the adb port. Save is one PUT of the whole configuration.
+// "Build again" rebuilds WebDriverAgent for a node whose build failed or
+// is ready.
 import { useState, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import {
+  ADB_SOURCE_NAMES,
+  adbRestartPath,
+  type AdbStatus,
+  asAdbStatus,
   asNodeDevicesView,
   asTestSecretsSetting,
   COMPUTER_DEVICE,
@@ -27,10 +33,55 @@ import { useResource } from '../../hooks/useResource.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
 import { CheckboxInput, TextAreaInput, TextInput } from '../../ui/Field.js'
+import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
 import { appliedState, useNodeView, wdaState } from './NodesTab.js'
+
+/** The lines under the adb path: the adb in use and its source, or why there is none; another adb's server, with Restart. */
+export function AdbLines({
+  adb,
+  busy,
+  onRestart,
+}: {
+  adb: AdbStatus | undefined
+  busy: boolean
+  onRestart: () => void
+}): JSX.Element | null {
+  if (adb == null) return null
+  return (
+    <>
+      {adb.path == null || adb.source === 'none' ? (
+        <p className="m-field__error">
+          <Icon name="error" />
+          {adb.error ?? "No adb on this node: Android phones can't be found."}
+        </p>
+      ) : (
+        <p className="m-field__help">
+          Using <code>{adb.path}</code> ({ADB_SOURCE_NAMES[adb.source]})
+        </p>
+      )}
+      {adb.foreignServer != null && (
+        <div className="m-row">
+          <p className="m-field__help">
+            Another adb server (<code>{adb.foreignServer.path}</code>, pid{' '}
+            {adb.foreignServer.pid}) is running
+          </p>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="refresh"
+            busy={busy}
+            onClick={onRestart}
+          >
+            Restart adb server
+          </Button>
+        </div>
+      )}
+    </>
+  )
+}
 
 /** One shared device as the form holds it: text fields as typed. */
 export interface DraftDevice {
@@ -390,6 +441,21 @@ export function NodeEditor({
       setBusy(false)
     }
   }
+  const restartAdb = async (): Promise<void> => {
+    setBusy(true)
+    setFailure(undefined)
+    try {
+      await client.post(adbRestartPath(fingerprint), asAdbStatus, {
+        body: {},
+      })
+      toast({ text: 'Restarted the adb server', icon: 'check_circle' })
+      read.reload()
+    } catch (error) {
+      setFailure((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
   const applied = view == null ? undefined : appliedState(view)
   const wda = view == null ? undefined : wdaState(view)
   const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
@@ -560,18 +626,25 @@ export function NodeEditor({
                 }
               />
             </section>
-            <TextInput
-              label="adb path"
-              optional
-              value={adbPath}
-              onChange={(value) => {
-                setAdbPath(value)
-              }}
-              help="Where this node’s adb is, when it is not on the engine’s PATH."
-              mono
-              verbatim
-              autoComplete="off"
-            />
+            <div role="group" aria-label="This node’s adb" className="m-field">
+              <TextInput
+                label="adb path"
+                optional
+                value={adbPath}
+                onChange={(value) => {
+                  setAdbPath(value)
+                }}
+                help="Where this node’s adb is, when it is not on the engine’s PATH."
+                mono
+                verbatim
+                autoComplete="off"
+              />
+              <AdbLines
+                adb={view.engine.adb}
+                busy={busy}
+                onRestart={() => void restartAdb()}
+              />
+            </div>
           </div>
         )}
       </Sheet>
