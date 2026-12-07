@@ -26,9 +26,12 @@ import {
   asOptional,
   asString,
   asUnknown,
+  asValue,
 } from 'cleaners'
 import type { MethodTable } from '../link/link.js'
 import {
+  ADB_SOURCE_NAMES,
+  type AdbStatus,
   COMPUTER_DEVICE,
   type DeviceShaping,
   type DiscoveredDevice,
@@ -51,6 +54,26 @@ import {
   type Command,
 } from '../worker/apple/keychain.js'
 import { installProfiles, removeProfiles } from '../worker/apple/profiles.js'
+import { platformOs } from '../worker/baseInventory.js'
+import type { InstallContext, ToolSources } from '../worker/tools/common.js'
+import {
+  install as installTool,
+  installedTools,
+  type InstallRequest,
+} from '../worker/tools/index.js'
+import {
+  adbOnPath,
+  adbPort,
+  type AdbRun,
+  foreignServer,
+  LoginShellAdb,
+  noAdbError,
+  resolveAdb,
+  resolveLocalAdb,
+  type ResolvedAdb,
+  restartServer,
+  runProgram,
+} from './adb.js'
 import type { EngineSupervisor } from './engine.js'
 import {
   isDirectory,
@@ -68,6 +91,28 @@ import {
 export const DISCOVERY_MS = 5000
 /** How long a READY waits for the engine's first devices, for a node that shared every local one. */
 export const FIRST_LISTING_MS = 15_000
+/** How often the discovery poll looks again for a foreign adb server. */
+export const FOREIGN_CHECK_MS = 60_000
+
+/** Where a node looks for adb, and what installs platform-tools; each replaceable in tests. */
+export interface AdbTools {
+  /** masond's environment: `ANDROID_HOME`, `PATH`, `SHELL`, `ANDROID_ADB_SERVER_PORT`. */
+  env: NodeJS.ProcessEnv
+  /** The node's tools directory: `<data>/worker/tools` on a co-worker, else `<data>/tools`. */
+  toolsDir: string
+  sources: ToolSources
+  /** `lsof`, `adb kill-server`, `adb start-server` and the login shell. */
+  run?: AdbRun
+  /** The login shell's adb, in place of asking `$SHELL` once. */
+  loginShell?: () => Promise<string | undefined>
+  /** The tools installer (`install` of `src/worker/tools`). */
+  install?: (
+    request: InstallRequest,
+    context: InstallContext,
+  ) => Promise<string>
+  /** `FOREIGN_CHECK_MS`. */
+  foreignCheckMs?: number
+}
 
 /** The engine settings a node applies when no push has come: the engine's own defaults. */
 const DEFAULT_ENGINE: PushedEngine = {
@@ -110,6 +155,10 @@ const asConfig = asObject({
     ),
     installAppHosts: asOptional(asArray(asString), []),
     aiMaxBudgetUsdPerCall: asOptional(asNumber),
+    nodeType: asOptional(asString),
+    android: asOptional(
+      asObject({ nodeType: asString, licencesAccepted: asValue(true) }),
+    ),
   }),
   adbPath: asOptional(asString),
   secrets: asOptional(
@@ -188,13 +237,26 @@ export class TestDevicesNode {
   private lastListing: DiscoveredDevice[] | undefined
   /** A new Xcode for the engine, waiting for a listing with no lease. */
   private pendingDeveloperDir: string | undefined
+  /** The adb the engine uses, as the discovery report says it. */
+  private adbStatus: AdbStatus | undefined
+  /** adb is resolved one time after another. */
+  private adbRefreshing: Promise<void> = Promise.resolve()
+  /** platform-tools is installed at most once per start. */
+  private adbInstallTried = false
+  /** Why that install failed, said until masond starts again. */
+  private adbInstallError: string | undefined
+  /** The foreign adb servers already logged, by pid. */
+  private readonly foreignLogged = new Set<number>()
+  private lastForeignCheck = 0
+  private lastNoneCheck = 0
+  private shellAdb: LoginShellAdb | undefined
   constructor(
     private readonly options: {
       /** The node's data directory. */
       dir: string
       engine: () => EngineSupervisor | undefined
       /** Sends a discovery report to the master; false while it cannot (the link is down). */
-      report: (devices: DiscoveredDevice[]) => boolean
+      report: (devices: DiscoveredDevice[], adb?: AdbStatus) => boolean
       log: (line: string) => void
       discoveryMs?: number
       firstListingMs?: number
@@ -204,6 +266,11 @@ export class TestDevicesNode {
       wda?: WdaBuildTools
       /** How long a build waits for a starting or restarting engine's devices (30 s). */
       engineWaitMs?: number
+      /**
+       * Where the node looks for adb and installs platform-tools. Without
+       * it the engine gets only the adb path setting's directory.
+       */
+      adb?: AdbTools
     },
   ) {
     this.state = this.readState()
@@ -247,6 +314,7 @@ export class TestDevicesNode {
           ),
         'testDevices.seed': async () => await this.seedAnswer(),
         'testDevices.wdaBuild': async (params) => await this.wdaBuild(params),
+        'testDevices.restartAdb': async () => await this.restartAdb(),
       },
       events: {},
       streams: {},
@@ -255,18 +323,227 @@ export class TestDevicesNode {
 
   /**
    * At masond's start, before the engine is spawned: the Xcode the last
-   * WebDriverAgent build chose is its `DEVELOPER_DIR`, the adb path's
-   * directory goes first on its `PATH`, and `config.json` is rewritten
-   * from `state.json` when they differ (a local edit does not stick).
+   * WebDriverAgent build chose is its `DEVELOPER_DIR`, the adb's directory
+   * goes first on its `PATH` (found without the login shell; one the login
+   * shell finds restarts it), and `config.json` is rewritten from
+   * `state.json` when they differ (a local edit does not stick).
    */
   start(): void {
     const engine = this.options.engine()
     if (engine == null) return
     const xcode = this.savedXcode()
     if (xcode != null) engine.setDeveloperDir(xcode.developerDir, false)
+    const tools = this.options.adb
+    if (tools != null) {
+      engine.setPathPrefix(
+        this.adbPrefix(
+          resolveLocalAdb({
+            setting: this.state?.adbPath,
+            dataDir: this.options.dir,
+            env: tools.env,
+          }),
+        ),
+        false,
+      )
+      void this.refreshAdb()
+    } else if (this.state != null)
+      engine.setPathPrefix(adbDirectory(this.state.adbPath), false)
     if (this.state == null) return
-    engine.setPathPrefix(adbDirectory(this.state.adbPath), false)
     this.rewriteConfig()
+  }
+
+  /** The adb the engine uses, as the last resolution found it. */
+  get adb(): AdbStatus | undefined {
+    return this.adbStatus
+  }
+
+  /** Waits for the adb resolution that runs, if one does. */
+  async adbSettled(): Promise<void> {
+    await this.adbRefreshing
+  }
+
+  /**
+   * The directory an adb puts first on the engine's `PATH`: the setting's
+   * as given, none for the adb masond's own `PATH` already finds, else
+   * the adb's own directory.
+   */
+  private adbPrefix(resolved: ResolvedAdb | undefined): string | undefined {
+    if (resolved?.path == null) return undefined
+    if (resolved.source === 'setting')
+      return adbDirectory(this.state?.adbPath ?? resolved.path)
+    if (
+      resolved.source === 'path' &&
+      adbOnPath(this.options.adb?.env.PATH) === resolved.path
+    )
+      return undefined
+    return path.dirname(resolved.path)
+  }
+
+  private get adbRun(): AdbRun {
+    return this.options.adb?.run ?? runProgram
+  }
+
+  /** Resolves adb again, one resolution at a time. */
+  private async refreshAdb(): Promise<void> {
+    const run = async (): Promise<void> => {
+      await this.refreshAdbNow()
+    }
+    const next = this.adbRefreshing.then(run, run)
+    this.adbRefreshing = next
+    await next
+  }
+
+  /**
+   * adb by every rule; with none, platform-tools installed into the
+   * node's own SDK once per start when its type's licences are accepted
+   * and a JDK is installed, then resolved again. The engine gets its
+   * directory (a restart only when it changed); the status names the adb
+   * and its source, or why there is none, and a foreign adb server.
+   */
+  private async refreshAdbNow(): Promise<void> {
+    const tools = this.options.adb
+    const engine = this.options.engine()
+    if (tools == null || engine == null || this.stopped) return
+    try {
+      let resolved = await this.resolveAdbNow(tools)
+      const android = this.state?.engine.android
+      const java = installedTools(tools.toolsDir).java.length > 0
+      if (
+        resolved.source === 'none' &&
+        android != null &&
+        java &&
+        !this.adbInstallTried
+      ) {
+        this.adbInstallTried = true
+        try {
+          await this.installPlatformTools(tools, android.nodeType)
+          resolved = await this.resolveAdbNow(tools)
+        } catch (error) {
+          this.adbInstallError = (error as Error)?.message ?? String(error)
+          this.options.log(
+            `adb: installing Android platform-tools failed: ${this.adbInstallError}`,
+          )
+        }
+      }
+      if (this.stopped) return
+      engine.setPathPrefix(this.adbPrefix(resolved), true)
+      const status: AdbStatus = {
+        ...(resolved.path == null ? {} : { path: resolved.path }),
+        source: resolved.source,
+      }
+      if (resolved.path == null)
+        status.error = noAdbError({
+          licencesAccepted: android != null,
+          nodeType: this.state?.engine.nodeType ?? android?.nodeType,
+          java,
+          installError: this.adbInstallError,
+        })
+      else {
+        const foreign = await this.checkForeign(resolved.path)
+        if (foreign != null) status.foreignServer = foreign
+      }
+      const before = this.adbStatus
+      this.adbStatus = status
+      if (
+        before?.path !== status.path ||
+        before?.source !== status.source ||
+        before?.error !== status.error
+      )
+        this.options.log(
+          status.path == null
+            ? `adb: ${status.error ?? ''}`
+            : `adb: using ${status.path} (${ADB_SOURCE_NAMES[status.source as keyof typeof ADB_SOURCE_NAMES]})`,
+        )
+      await this.discover(false)
+    } catch (error) {
+      this.options.log(
+        `adb: could not resolve adb: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
+  }
+
+  private async resolveAdbNow(tools: AdbTools): Promise<ResolvedAdb> {
+    return await resolveAdb({
+      setting: this.state?.adbPath,
+      dataDir: this.options.dir,
+      env: tools.env,
+      loginShell:
+        tools.loginShell ??
+        (async (): Promise<string | undefined> => {
+          this.shellAdb ??= new LoginShellAdb(tools.env, this.adbRun)
+          return await this.shellAdb.lookup()
+        }),
+    })
+  }
+
+  /** `install` of the `android` tool's `platform-tools` into the node's tools directory. */
+  private async installPlatformTools(
+    tools: AdbTools,
+    nodeType: string,
+  ): Promise<void> {
+    this.options.log(
+      `adb: installing Android platform-tools into ${tools.toolsDir} for node type ${nodeType}`,
+    )
+    const request: InstallRequest = {
+      tool: 'android',
+      packages: ['platform-tools'],
+      nodeType,
+      acceptLicences: true,
+    }
+    await (tools.install ?? installTool)(request, {
+      toolsDir: tools.toolsDir,
+      sources: tools.sources,
+      os: platformOs(),
+      arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+      // The commands and the end, not the licences' text or the progress.
+      log: (text): void => {
+        for (const line of text.split('\n'))
+          if (line.startsWith('$ ') || line.startsWith('Installed '))
+            this.options.log(`adb: ${line}`)
+      },
+    })
+  }
+
+  /** The foreign adb server, if any; each one's pid logged once. */
+  private async checkForeign(adb: string): Promise<AdbStatus['foreignServer']> {
+    const tools = this.options.adb
+    if (tools == null) return undefined
+    this.lastForeignCheck = Date.now()
+    const port = adbPort(tools.env)
+    const foreign = await foreignServer(adb, this.adbRun, port)
+    if (foreign != null && !this.foreignLogged.has(foreign.pid)) {
+      this.foreignLogged.add(foreign.pid)
+      this.options.log(
+        `adb: the adb server on port ${port} is ${foreign.path} (pid ${foreign.pid}), not this node's ${adb}; newly plugged-in phones may not be found`,
+      )
+    }
+    return foreign
+  }
+
+  /**
+   * `testDevices.restartAdb`: `adb kill-server` and `adb start-server`
+   * with the node's own adb, so the server on the adb port is this
+   * node's; answers the adb status after it.
+   */
+  async restartAdb(): Promise<AdbStatus> {
+    await this.adbRefreshing
+    const tools = this.options.adb
+    const adb = this.adbStatus?.path
+    if (tools == null || adb == null)
+      throw new Error(
+        `${this.nodeLabel()} has no adb to restart its server with`,
+      )
+    await restartServer(adb, this.adbRun, tools.env)
+    this.options.log(
+      `adb: restarted the adb server on port ${adbPort(tools.env)} with ${adb}`,
+    )
+    const foreign = await this.checkForeign(adb)
+    this.adbStatus = withForeign(
+      this.adbStatus ?? { path: adb, source: 'setting' },
+      foreign,
+    )
+    await this.discover(true)
+    return this.adbStatus
   }
 
   stop(): void {
@@ -476,8 +753,11 @@ export class TestDevicesNode {
     const file = path.join(home, 'config.json')
     const text = this.configText(state)
     if (readText(file) !== text) writeAtomic(file, text)
-    // A new adb path restarts the engine once with its directory first on PATH.
-    if (adbDirectory(previous?.adbPath) !== adbDirectory(state.adbPath))
+    // adb is resolved again (a new setting, licences accepted for the
+    // node's type); a new directory restarts the engine once with it
+    // first on PATH.
+    if (this.options.adb != null) void this.refreshAdb()
+    else if (adbDirectory(previous?.adbPath) !== adbDirectory(state.adbPath))
       engine.setPathPrefix(adbDirectory(state.adbPath), true)
     if (warning != null) this.options.log(`testDevices: ${warning}`)
     return {
@@ -912,9 +1192,33 @@ export class TestDevicesNode {
       if (devices == null) return
       this.lastListing = devices
       this.applyXcode(devices)
-      const text = JSON.stringify(devices)
+      // A foreign adb server is looked for again now and then.
+      const adb = this.adbStatus
+      if (
+        adb?.path != null &&
+        Date.now() - this.lastForeignCheck >=
+          (this.options.adb?.foreignCheckMs ?? FOREIGN_CHECK_MS)
+      ) {
+        const foreign = await this.checkForeign(adb.path)
+        if (this.adbStatus === adb) this.adbStatus = withForeign(adb, foreign)
+      }
+      // No adb: looked for again now and then, so an adb put in place by
+      // hand, or a JDK installed since (a stage's tools.java, the node
+      // type's software), which lets the node install platform-tools,
+      // is found without waiting for a push.
+      const tools = this.options.adb
+      if (
+        tools != null &&
+        adb?.source === 'none' &&
+        Date.now() - this.lastNoneCheck >=
+          (tools.foreignCheckMs ?? FOREIGN_CHECK_MS)
+      ) {
+        this.lastNoneCheck = Date.now()
+        void this.refreshAdb()
+      }
+      const text = JSON.stringify({ devices, adb: this.adbStatus })
       if (!force && text === this.lastReport) return
-      if (this.options.report(devices)) this.lastReport = text
+      if (this.options.report(devices, this.adbStatus)) this.lastReport = text
     } catch (error) {
       this.options.log(
         `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
@@ -1076,6 +1380,17 @@ export class TestDevicesNode {
     this.state = undefined
     this.lastReport = undefined
   }
+}
+
+/** An adb status with this foreign server, or none. */
+function withForeign(
+  status: AdbStatus,
+  foreign: AdbStatus['foreignServer'],
+): AdbStatus {
+  const out: AdbStatus = { ...status }
+  delete out.foreignServer
+  if (foreign != null) out.foreignServer = foreign
+  return out
 }
 
 /** A seed applied as revision 0: the engine's defaults, the seed's install hosts, no secret. */

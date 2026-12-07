@@ -1694,6 +1694,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'DELETE /api/v2/nodes/:fingerprint/devices/:id': 'testDevices.manage',
       // Build WebDriverAgent again (wda.test.ts).
       'POST /api/v2/nodes/:fingerprint/wda/build': 'testDevices.manage',
+      // Restart a node's adb server (nodeDevices.test.ts).
+      'POST /api/v2/nodes/:fingerprint/adb/restart': 'testDevices.manage',
       // Lease holders' names (principals.test.ts).
       'GET /api/v2/principals': 'testDevices.read',
       // The workers "Open node" reaches (nodeDevices.test.ts).
