@@ -1825,6 +1825,60 @@ describe("A node's adb (U21)", function () {
     assert.equal(fakeEngineStarts(h.home).length, 2)
   })
 
+  it('platform-tools installed while the engine lists a lease: the new adb directory waits for the first poll with no lease, then restarts the engine once', async () => {
+    let installs = 0
+    const h = await harness('adb-install-leased', {
+      adb: (dir) => {
+        jdk(path.join(dir, 'worker', 'tools'))
+        return {
+          env: { PATH: '/usr/bin:/bin' },
+          toolsDir: path.join(dir, 'worker', 'tools'),
+          sources: defaultSources,
+          run: quiet(),
+          loginShell: async (): Promise<undefined> => undefined,
+          install: async (): Promise<string> => {
+            installs++
+            stub(sdkAdb(dir))
+            return 'platform-tools'
+          },
+        }
+      },
+    })
+    await h.node.adbSettled()
+    const lease = { holder: 'account:2', expiresAt: '2030-01-01T00:00:00Z' }
+    setFakeAdminListing(h.home, {
+      devices: [{ id: 'w-1@w', platform: 'ios', lease }],
+    })
+    await until(
+      () => h.reports.some((report) => report?.[0]?.lease != null),
+      20_000,
+      'the leased report',
+    )
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.apply(config(1, { engine: ACCEPTED }))
+    await h.node.adbSettled()
+    assert.equal(installs, 1)
+    assert.deepEqual(h.node.adb, { path: sdkAdb(h.dir), source: 'mason' })
+    // The leased phone's session goes on: no restart while it is leased.
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+    assert.notEqual(h.engine.pathFirst, path.dirname(sdkAdb(h.dir)))
+    // The lease ends: the next poll restarts the engine once with it.
+    setFakeAdminListing(h.home, { devices: [{ id: 'w-1@w', platform: 'ios' }] })
+    await until(
+      () => fakeEngineStarts(h.home).length === starts + 1,
+      20_000,
+      'the held restart',
+    )
+    assert(
+      fakeEngineStarts(h.home)
+        .at(-1)!
+        .path!.startsWith(`${path.dirname(sdkAdb(h.dir))}:`),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(fakeEngineStarts(h.home).length, starts + 1)
+  })
+
   it('no accepted licences or no JDK: the error names what is missing and nothing installs; an install that fails says so, once per start', async () => {
     let installs = 0
     const h = await harness('adb-missing', {

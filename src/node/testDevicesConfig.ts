@@ -239,6 +239,8 @@ export class TestDevicesNode {
   private wdaRunningId: string | undefined
   /** A new Xcode for the engine, waiting for a listing with no lease. */
   private pendingDeveloperDir: string | undefined
+  /** A new adb directory first on the engine's `PATH` (or none), waiting for a listing with no lease. */
+  private pendingPathPrefix: { dir: string | undefined } | undefined
   /** The adb the engine uses, as the discovery report says it. */
   private adbStatus: AdbStatus | undefined
   /** adb is resolved one time after another. */
@@ -414,8 +416,9 @@ export class TestDevicesNode {
    * installed, then resolved again: once per start, and again only when
    * the licences or the JDKs changed since (a failure is said until
    * then, and the current reasons after). The engine gets its
-   * directory (a restart only when it changed); the status names the adb
-   * and its source, or why there is none, and a foreign adb server.
+   * directory (a restart only when it changed, held while it lists a
+   * lease); the status names the adb and its source, or why there is
+   * none, and a foreign adb server.
    */
   private async refreshAdbNow(): Promise<void> {
     const tools = this.options.adb
@@ -451,7 +454,7 @@ export class TestDevicesNode {
         }
       }
       if (this.stopped) return
-      engine.setPathPrefix(this.adbPrefix(resolved), true)
+      await this.usePathPrefix(this.adbPrefix(resolved))
       const status: AdbStatus = {
         ...(resolved.path == null ? {} : { path: resolved.path }),
         source: resolved.source,
@@ -1056,17 +1059,49 @@ export class TestDevicesNode {
     }
     this.pendingDeveloperDir = xcode.developerDir
     const listing = await this.ownDevices()
-    this.applyXcode(listing)
+    this.applyHeld(listing)
   }
 
-  /** Applies a waiting Xcode choice when this listing shows no lease. */
-  private applyXcode(listing: DiscoveredDevice[] | undefined): void {
-    const dir = this.pendingDeveloperDir
+  /**
+   * The engine runs with this adb directory first on its `PATH`: set for
+   * its next start when it is not running, else applied with a restart
+   * when the engine's listing shows no lease, else at the first discovery
+   * poll that shows none (platform-tools installed, or an adb found, while
+   * a phone is leased does not end that lease's session).
+   */
+  private async usePathPrefix(dir: string | undefined): Promise<void> {
     const engine = this.options.engine()
-    if (dir == null || engine == null || listing == null) return
+    if (engine == null) return
+    if (engine.pathFirst === dir) {
+      this.pendingPathPrefix = undefined
+      return
+    }
+    if (engine.status().state !== 'running') {
+      this.pendingPathPrefix = undefined
+      engine.setPathPrefix(dir, true)
+      return
+    }
+    this.pendingPathPrefix = { dir }
+    const listing = await this.ownDevices()
+    this.applyHeld(listing)
+  }
+
+  /**
+   * Applies a waiting Xcode choice and adb directory when this listing
+   * shows no lease, with one restart for both.
+   */
+  private applyHeld(listing: DiscoveredDevice[] | undefined): void {
+    const dir = this.pendingDeveloperDir
+    const prefix = this.pendingPathPrefix
+    const engine = this.options.engine()
+    if (dir == null && prefix == null) return
+    if (engine == null || listing == null || this.stopped) return
     if (listing.some((device) => device.lease != null)) return
     this.pendingDeveloperDir = undefined
-    engine.setDeveloperDir(dir, true)
+    this.pendingPathPrefix = undefined
+    const xcodeChanges = dir != null && dir !== engine.xcodeDeveloperDir
+    if (prefix != null) engine.setPathPrefix(prefix.dir, !xcodeChanges)
+    if (dir != null) engine.setDeveloperDir(dir, true)
   }
 
   private async buildWda(
@@ -1277,7 +1312,7 @@ export class TestDevicesNode {
     try {
       const devices = await this.ownDevices()
       if (devices == null) return
-      this.applyXcode(devices)
+      this.applyHeld(devices)
       // A foreign adb server is looked for again now and then.
       const adb = this.adbStatus
       if (
