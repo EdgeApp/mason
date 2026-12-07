@@ -233,8 +233,6 @@ export class TestDevicesNode {
   private wdaRunning: Promise<void> | undefined
   /** The `buildId` of the WebDriverAgent build that runs, named in a refusal. */
   private wdaRunningId: string | undefined
-  /** The engine's last listing, read by the discovery poll. */
-  private lastListing: DiscoveredDevice[] | undefined
   /** A new Xcode for the engine, waiting for a listing with no lease. */
   private pendingDeveloperDir: string | undefined
   /** The adb the engine uses, as the discovery report says it. */
@@ -323,16 +321,27 @@ export class TestDevicesNode {
 
   /**
    * At masond's start, before the engine is spawned: the Xcode the last
-   * WebDriverAgent build chose is its `DEVELOPER_DIR`, the adb's directory
-   * goes first on its `PATH` (found without the login shell; one the login
-   * shell finds restarts it), and `config.json` is rewritten from
-   * `state.json` when they differ (a local edit does not stick).
+   * WebDriverAgent build chose is its `DEVELOPER_DIR` while it is still
+   * there, the adb's directory goes first on its `PATH` (found without the
+   * login shell; one the login shell finds restarts it), and `config.json`
+   * is rewritten from `state.json` when they differ (a local edit does not
+   * stick).
    */
   start(): void {
     const engine = this.options.engine()
     if (engine == null) return
+    // An Xcode removed or renamed since: the engine keeps masond's own
+    // until the next build chooses again.
     const xcode = this.savedXcode()
-    if (xcode != null) engine.setDeveloperDir(xcode.developerDir, false)
+    if (xcode != null) {
+      const exists = this.options.wda?.developerDirExists ?? isDirectory
+      if (exists(xcode.developerDir))
+        engine.setDeveloperDir(xcode.developerDir, false)
+      else
+        this.options.log(
+          `WebDriverAgent: the saved Xcode ${xcode.developerDir} is gone; the engine runs with masond's own until the next build chooses again`,
+        )
+    }
     const tools = this.options.adb
     if (tools != null) {
       engine.setPathPrefix(
@@ -945,10 +954,11 @@ export class TestDevicesNode {
   /**
    * The engine runs with the Xcode a build chose: saved in `xcode.json`
    * for masond's next start, and applied now with a restart when the
-   * engine's last listing shows no lease, else at the first discovery
-   * poll that shows none. `xcode-select` is never run.
+   * engine's listing, read again now (a lease may have been granted while
+   * the build ran), shows no lease, else at the first discovery poll that
+   * shows none. `xcode-select` is never run.
    */
-  private useXcode(xcode: InstalledXcode): void {
+  private async useXcode(xcode: InstalledXcode): Promise<void> {
     const engine = this.options.engine()
     if (engine == null) return
     const saved = this.savedXcode()
@@ -970,7 +980,8 @@ export class TestDevicesNode {
       return
     }
     this.pendingDeveloperDir = xcode.developerDir
-    this.applyXcode(this.lastListing)
+    const listing = await this.ownDevices()
+    this.applyXcode(listing)
   }
 
   /** Applies a waiting Xcode choice when this listing shows no lease. */
@@ -1140,7 +1151,7 @@ export class TestDevicesNode {
     // The engine runs WebDriverAgent with the same Xcode.
     if (chosen != null)
       try {
-        this.useXcode(chosen)
+        await this.useXcode(chosen)
       } catch (error) {
         log(
           `WebDriverAgent: could not save the Xcode choice: ${(error as Error)?.message ?? String(error)}`,
@@ -1190,7 +1201,6 @@ export class TestDevicesNode {
     try {
       const devices = await this.ownDevices()
       if (devices == null) return
-      this.lastListing = devices
       this.applyXcode(devices)
       // A foreign adb server is looked for again now and then.
       const adb = this.adbStatus
@@ -1516,6 +1526,8 @@ export interface WdaBuildTools {
   userHome?: string
   /** Removes the build's project copy (`rmSync`, recursive and forced, by default). */
   remove?: (target: string) => void
+  /** Whether a saved Xcode's `DEVELOPER_DIR` is still there (a directory check by default). */
+  developerDirExists?: (developerDir: string) => boolean
 }
 
 /**
