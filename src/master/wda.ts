@@ -190,15 +190,55 @@ export class WdaSigning {
    * The Apple teams' keys or certificates changed (an own key, an imported
    * certificate, the apple area): a refused-certificate notice of a team
    * WebDriverAgent no longer signs with goes, and each node whose signing
-   * failed is checked again.
+   * failed is checked again. A notice of the team that those checks left
+   * (no node was left to check, or none reached the certificate) is
+   * checked with Apple itself.
    */
   appleChanged(): void {
     if (this.stopped) return
     const team = this.team()
     for (const other of this.options.apple.wdaCertificateTeams())
       if (other !== team) this.options.apple.wdaCertificate(other, undefined)
-    for (const [fingerprint, state] of [...this.nodes])
-      if (state.status.state === 'failed') void this.check(fingerprint)
+    const checks = [...this.nodes]
+      .filter(([, state]) => state.status.state === 'failed')
+      .map(async ([fingerprint]) => {
+        await this.check(fingerprint)
+      })
+    if (team == null) return
+    void Promise.all(checks).then(async () => {
+      if (
+        !this.stopped &&
+        this.team() === team &&
+        this.options.apple.wdaCertificateTeams().includes(team)
+      )
+        await this.recheckCertificate(team)
+    })
+  }
+
+  /**
+   * Whether the team's development certificate still conflicts, asked of
+   * Apple: its notice goes once this master holds a current one (its .p12
+   * imported), or the team's API key holds none (a key of this master's
+   * own, or the certificate revoked). An Apple error keeps it.
+   */
+  private async recheckCertificate(team: string): Promise<void> {
+    const apple = this.options.apple
+    try {
+      await apple.certificates.sync(team)
+      let resolved = apple.certificates.current(team, 'development') != null
+      if (!resolved) {
+        const keyId = apple.connect(team)?.key.keyId
+        resolved =
+          keyId != null &&
+          (await apple.certificates.developmentHolder(team, keyId)) == null
+      }
+      if (resolved && !this.stopped && this.team() === team)
+        apple.wdaCertificate(team, undefined)
+    } catch (error) {
+      this.options.log(
+        `WebDriverAgent: the development certificate of team ${team} could not be checked again: ${(error as Error)?.message ?? String(error)}`,
+      )
+    }
   }
 
   /** Checks every node with WebDriverAgent again: a new profile means a new build. */

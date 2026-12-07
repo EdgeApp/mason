@@ -893,6 +893,45 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     assert.deepEqual(notices(), [])
   })
 
+  it('U15 with no node left to check, a change to the Apple teams asks Apple whether the certificate still conflicts, and the notice goes once it does not', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    u.apple.addCertificate(
+      fakeSigningCertificate(
+        'Apple Development: Created via API (ELSEWHERE1)',
+        TEAM,
+        { uid: 'FAKEKEY123' },
+      ).certificate,
+    )
+    await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(
+      () => u.devices.view('mldsa65:w').wda?.state === 'failed',
+      20_000,
+      'the failed status',
+    )
+    const notices = (): string[] =>
+      u.service.notices().filter((notice) => notice.startsWith('App Store'))
+    assert.equal(notices().length, 1)
+    // The node unshares its iPhone: nothing is left to check.
+    await u.devices.remove(manager, 'mldsa65:w', UDID, false)
+    assert.equal(u.devices.view('mldsa65:w').wda, undefined)
+    // Apple still lists the key's certificate: the notice stays.
+    const asked = u.appleCalls('GET', '/v1/certificates')
+    u.wda.appleChanged()
+    await until(
+      () => u.appleCalls('GET', '/v1/certificates') > asked + 1 || undefined,
+      20_000,
+      'Apple asked again',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(notices().length, 1)
+    // Revoked at Apple (or a key of this master's own): the notice goes.
+    u.apple.certificates.clear()
+    u.wda.appleChanged()
+    await until(() => notices().length === 0 || undefined, 20_000, 'no notice')
+  })
+
   it('builds the master’s own engine in process', async () => {
     const u = await unit()
     u.macOS.set(OWN, true)
