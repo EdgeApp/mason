@@ -27,8 +27,8 @@ export interface SheetProps {
    * is handed the sheet's own close, which asks first when there are changes.
    */
   footer?: ReactNode | ((close: () => void) => ReactNode)
-  /** `large` for more than eight fields in sections. */
-  size?: 'form' | 'large'
+  /** `large` for more than eight fields in sections; `wide` (72rem) for a list beside its details. */
+  size?: 'form' | 'large' | 'wide'
   /** Unsaved changes: closing asks first. */
   dirty?: boolean
   /** Where focus goes on open, instead of the first field or the title. */
@@ -82,7 +82,10 @@ export function Sheet({
         {...(initialFocus == null ? {} : { initialFocus })}
       >
         <div
-          className={cx(size === 'large' ? 'm-largesheet' : 'm-formsheet')}
+          className={cx(
+            size === 'form' ? 'm-formsheet' : 'm-largesheet',
+            size === 'wide' && 'm-largesheet--wide',
+          )}
           style={drag > 0 ? { transform: `translateY(${drag}px)` } : undefined}
         >
           <header

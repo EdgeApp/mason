@@ -1269,6 +1269,84 @@ describe('Node device configuration on the master', function () {
     })
   })
 
+  describe('what a shared device was last seen as', function () {
+    it('U30 follows its node’s reports, keeps a model a later report lacks, survives the device leaving, and is written for no unshared device', async () => {
+      const u = unit()
+      await u.connect('mldsa65:w1')
+      const seen = (id: string): unknown =>
+        u.devices.view('mldsa65:w1').shared.find((device) => device.id === id)
+          ?.lastSeen
+      const s23 = {
+        id: 'RFCW208HXPL',
+        name: 'Galaxy S23',
+        platform: 'android',
+        kind: 'device',
+        model: 'SM-S911U',
+        osVersion: '16',
+        state: 'device',
+        ready: true,
+      }
+      u.devices.discovered('mldsa65:w1', {
+        devices: [s23, { id: 'b-1', platform: 'mock', name: 'b-1' }],
+      })
+      // Shared now: named by what the node lists it as.
+      const before = u.database.now()
+      u.devices.put(manager, 'mldsa65:w1', 'RFCW208HXPL', {})
+      u.devices.put(manager, 'mldsa65:w1', 'never-1', {})
+      const first = seen('RFCW208HXPL') as { at: number }
+      assert.deepEqual(first, {
+        name: 'Galaxy S23',
+        platform: 'android',
+        kind: 'device',
+        model: 'SM-S911U',
+        osVersion: '16',
+        at: first.at,
+      })
+      assert(first.at >= before)
+      // Shared but never reported: nothing seen.
+      assert.equal(seen('never-1'), undefined)
+      // b-1 is not shared: no row is written for it.
+      const rows = (): number =>
+        (
+          u.database.db
+            .prepare('SELECT count(*) AS n FROM node_devices')
+            .get() as { n: number }
+        ).n
+      assert.equal(rows(), 2)
+      // Not allowed yet: the report has no name or model; what was seen stays, unwritten.
+      u.devices.discovered('mldsa65:w1', {
+        devices: [
+          {
+            id: 'RFCW208HXPL',
+            platform: 'android',
+            kind: 'device',
+            state: 'unauthorized',
+            ready: false,
+          },
+        ],
+      })
+      assert.deepEqual(seen('RFCW208HXPL'), first)
+      // A new OS version is written.
+      u.devices.discovered('mldsa65:w1', {
+        devices: [{ ...s23, osVersion: '17' }],
+      })
+      const updated = seen('RFCW208HXPL') as { osVersion: string; at: number }
+      assert.equal(updated.osVersion, '17')
+      assert(updated.at >= first.at)
+      // Unplugged: still named, and seen until now.
+      u.devices.discovered('mldsa65:w1', { devices: [] })
+      const gone = seen('RFCW208HXPL') as { model: string; at: number }
+      assert.equal(gone.model, 'SM-S911U')
+      assert(gone.at >= updated.at)
+      assert.equal(rows(), 2)
+      // A node with nothing shared keeps nothing.
+      await u.connect('mldsa65:w2')
+      u.devices.discovered('mldsa65:w2', { devices: [s23] })
+      assert.deepEqual(u.devices.view('mldsa65:w2').shared, [])
+      u.devices.stop()
+    })
+  })
+
   describe("a node's adb", function () {
     const typed = (u: Unit, fingerprint: string, type: string): void => {
       u.registry.add(fingerprint)

@@ -1,16 +1,25 @@
-// A node's device configuration, edited on the master: the devices its
-// engine found beside the ones it shares. Share adds a found device under
-// its discovered name; each shared device takes a name, a description, its
-// capabilities and traffic shaping as JSON (the shaping secrets' names
-// listed), and a lease maximum; Unshare drops it (a leased one waits for
-// its lease, shown with no controls and kept out of later saves), and
-// "Unshare and end lease" ends the lease first. The node's
-// own screen (`mac`) and the adb path are here too, with the adb the node
-// uses (or why it has none) and "Restart adb server" when another adb's
-// server holds the adb port. Save is one PUT of the whole configuration.
-// "Build again" rebuilds WebDriverAgent for a node whose build failed or
-// is ready.
-import { useState, type JSX } from 'react'
+// A node's device configuration, edited on the master: a list of its
+// devices (the ones its engine found, then the shared ones it does not list
+// now, then its own screen, `mac`) beside the one chosen's sharing
+// settings. Each row names the device (never only its id when anything is
+// known of it, from its node's report or what it was last seen as), says
+// what it is, whether it is shared, leased, reserved or waiting for its
+// lease to end, what to do when a found phone is not ready, and marks
+// unsaved changes. Share adds a device under its found name; a shared one
+// takes a name, a description, its capabilities and traffic shaping as
+// JSON (the shaping secrets' names listed), and a lease maximum; Unshare
+// drops it (a leased one waits for its lease, shown with no controls and
+// kept out of later saves), and "Unshare and end lease" ends the lease
+// first. The screen takes a name and a description. Below the list: the
+// adb path, with the adb the node uses (or why it has none) and "Restart
+// adb server" when another adb's server holds the adb port. Edits to any
+// device are kept while another is chosen; Save is one PUT of the whole
+// configuration. "Build again" rebuilds WebDriverAgent for a node whose
+// build failed or is ready. The node is read again every 3 s while the
+// editor is open, so a phone allowed meanwhile turns ready in place. At
+// phone width one pane shows: the list, or the chosen device with
+// "Devices" to go back.
+import { useRef, useState, type JSX, type KeyboardEvent } from 'react'
 import { asUnknown } from 'cleaners'
 import {
   ADB_SOURCE_NAMES,
@@ -24,20 +33,27 @@ import {
   nodeDevicesPath,
   TEST_SECRETS_SETTINGS_PATH,
   type DiscoveredDeviceView,
+  type NodeDevice,
   type NodeDeviceInput,
   type NodeDevicesView,
   wdaBuildPath,
 } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
+import { NARROW, useMedia } from '../../hooks/useMedia.js'
 import { useResource } from '../../hooks/useResource.js'
 import { Alert } from '../../ui/Alert.js'
 import { Button } from '../../ui/Button.js'
-import { CheckboxInput, TextAreaInput, TextInput } from '../../ui/Field.js'
+import { cx } from '../../ui/cx.js'
+import { TextAreaInput, TextInput } from '../../ui/Field.js'
 import { Icon } from '../../ui/Icon.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
+import { platformName } from './DevicesTab.js'
 import { appliedState, useNodeView, wdaState } from './NodesTab.js'
+
+/** How often the open editor reads the node again; a test shortens it. */
+export const rereading = { ms: 3_000 }
 
 /** The lines under the adb path: the adb in use and its source, or why there is none; another adb's server, with Restart. */
 export function AdbLines({
@@ -117,7 +133,10 @@ export function draftOf(view: NodeDevicesView): DraftDevice[] {
 }
 
 /** What a device unshared while leased shows until its lease ends. */
-const WAITING = 'Unshared; waits for its lease to end'
+const WAITING = 'Unshares when its lease ends'
+
+/** The screen's row title when it has no name. */
+const SCREEN = 'This node’s screen'
 
 /** Seconds as the form's whole minutes; empty for none. */
 function minutesOf(seconds: number | undefined): string {
@@ -180,50 +199,217 @@ export function inputOf(devices: readonly DraftDevice[]): {
   return { devices: out, errors }
 }
 
-/** A found device's line: what it is, and Share when it is neither shared nor waiting. */
-function Found({
-  device,
-  shared,
-  waiting,
-  onShare,
-}: {
-  device: DiscoveredDeviceView
-  shared: boolean
+/** A blank shared device: Share's starting point, named as it was found. */
+const shareDraft = (id: string, name = ''): DraftDevice => ({
+  id,
+  name,
+  description: '',
+  capabilities: '',
+  shaping: '',
+  leaseMaxMinutes: '',
+})
+
+/** Whether two drafts send the same configuration. */
+const sameDraft = (
+  a: DraftDevice | undefined,
+  b: DraftDevice | undefined,
+): boolean => JSON.stringify(a) === JSON.stringify(b)
+
+/** One row of the device list, and what the details pane shows for it. */
+export interface DeviceEntry {
+  id: string
+  /** The engine lists it now. */
+  found?: DiscoveredDeviceView
+  /** Its stored row, while it is shared or waits for its lease. */
+  stored?: NodeDevice
+  /** The form's configuration of it while it is shared there; absent when not. */
+  draft?: DraftDevice
+  /** Unshared while leased: no controls until its lease ends. */
   waiting: boolean
-  onShare: () => void
+  /** Its draft differs from what was read. */
+  unsaved: boolean
+}
+
+/**
+ * A row's title: its name as edited or stored, the screen's own title,
+ * the name or model its node lists, what it was last seen as, its
+ * description; its id only when nothing is known of it.
+ */
+export function titleOf(entry: DeviceEntry): string {
+  const seen = entry.stored?.lastSeen
+  const named = [
+    entry.draft?.name,
+    entry.stored?.name,
+    entry.id === COMPUTER_DEVICE ? SCREEN : undefined,
+    entry.found?.name,
+    entry.found?.model,
+    seen?.name,
+    seen?.model,
+    entry.draft?.description,
+    entry.stored?.description,
+  ].find(
+    // A mock's or an emulator's name can be its id: that names nothing more.
+    (part) => part != null && part.trim() !== '' && part.trim() !== entry.id,
+  )
+  return named?.trim() ?? entry.id
+}
+
+/** `Android · SM-S911U · 16`: from the found device, else from what it was last seen as. */
+export function descriptorsOf(entry: DeviceEntry): string {
+  const source = entry.found ?? entry.stored?.lastSeen
+  if (source == null) return ''
+  return [
+    source.platform == null ? undefined : platformName(source.platform),
+    source.model,
+    source.osVersion,
+  ]
+    .filter((part) => part != null && part !== '')
+    .join(' · ')
+}
+
+/** A row's one badge: its sharing, lease or reservation. */
+export function badgeOf(entry: DeviceEntry): { status: string; label: string } {
+  if (entry.waiting) return { status: 'retiring', label: WAITING }
+  if (entry.draft == null) return { status: 'not_set_up', label: 'Not shared' }
+  if (entry.found?.lease != null) return { status: 'busy', label: 'Leased' }
+  if ((entry.found?.reservations?.length ?? 0) > 0)
+    return { status: 'pending', label: 'Reserved' }
+  if (entry.found == null && entry.id !== COMPUTER_DEVICE)
+    return { status: 'disconnected', label: 'Not connected' }
+  return { status: 'ready', label: 'Shared' }
+}
+
+/** What to do about a found device that is not ready, when the engine says. */
+const notReady = (entry: DeviceEntry): string | undefined =>
+  entry.found?.ready === false ? entry.found.statusMessage : undefined
+
+/** One row of the list: title, id, descriptors, badge, what to do, and the unsaved marker. */
+function DeviceOption({
+  entry,
+  selected,
+  focusable,
+  onChoose,
+}: {
+  entry: DeviceEntry
+  selected: boolean
+  focusable: boolean
+  onChoose: () => void
 }): JSX.Element {
+  const title = titleOf(entry)
+  const descriptors = descriptorsOf(entry)
+  const badge = badgeOf(entry)
+  const message = notReady(entry)
   return (
-    <li className="m-list__row">
-      <div className="m-list__main">
-        <strong>{device.name ?? device.id}</strong>
-        <span className="m-secondary">
-          {[device.platform, device.kind, device.model, device.osVersion]
-            .filter((part) => part != null && part !== '')
-            .join(' · ')}
+    <div
+      role="option"
+      aria-selected={selected}
+      tabIndex={focusable ? 0 : -1}
+      data-device={entry.id}
+      className="m-testdevices__device"
+      onClick={onChoose}
+    >
+      <span className="m-testdevices__device-title">
+        <strong>{title}</strong>
+        {entry.unsaved && (
+          <span
+            className="m-testdevices__unsaved"
+            role="img"
+            aria-label="Unsaved changes"
+            title="Unsaved changes"
+          />
+        )}
+      </span>
+      {title !== entry.id && <code className="m-secondary">{entry.id}</code>}
+      {descriptors !== '' && <span className="m-secondary">{descriptors}</span>}
+      <StatusPill status={badge.status} label={badge.label} quiet />
+      {message != null && (
+        <span className="m-testdevices__status">
+          <Icon name="warning" />
+          {message}
         </span>
-        <code className="m-secondary">{device.id}</code>
-      </div>
-      {shared ? (
-        <StatusPill status="ready" label="Shared" quiet />
-      ) : waiting ? (
-        <StatusPill status="pending" label={WAITING} quiet />
-      ) : (
-        <Button
-          size="sm"
-          variant="tinted"
-          aria-label={`Share ${device.name ?? device.id}`}
-          onClick={onShare}
-        >
-          Share
-        </Button>
       )}
-    </li>
+    </div>
+  )
+}
+
+/** The device list: a listbox ArrowUp/ArrowDown/Home/End move through, Enter or a click chooses. */
+function DeviceList({
+  entries,
+  selected,
+  onChoose,
+}: {
+  entries: readonly DeviceEntry[]
+  selected: string | undefined
+  onChoose: (id: string) => void
+}): JSX.Element {
+  const list = useRef<HTMLDivElement>(null)
+  const [active, setActive] = useState<string | undefined>()
+  const ids = entries.map((entry) => entry.id)
+  const current =
+    active != null && ids.includes(active)
+      ? active
+      : selected != null && ids.includes(selected)
+        ? selected
+        : ids[0]
+  const move = (id: string | undefined): void => {
+    if (id == null) return
+    setActive(id)
+    list.current
+      ?.querySelector<HTMLElement>(`[data-device="${CSS.escape(id)}"]`)
+      ?.focus()
+  }
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const at = current == null ? -1 : ids.indexOf(current)
+    switch (event.key) {
+      case 'ArrowDown':
+        move(ids[Math.min(ids.length - 1, at + 1)])
+        break
+      case 'ArrowUp':
+        move(ids[Math.max(0, at - 1)])
+        break
+      case 'Home':
+        move(ids[0])
+        break
+      case 'End':
+        move(ids[ids.length - 1])
+        break
+      case 'Enter':
+      case ' ':
+        if (current != null) onChoose(current)
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+  }
+  return (
+    <div
+      ref={list}
+      role="listbox"
+      aria-label="Devices"
+      className="m-testdevices__devices"
+      onKeyDown={onKeyDown}
+    >
+      {entries.map((entry) => (
+        <DeviceOption
+          key={entry.id}
+          entry={entry}
+          selected={entry.id === selected}
+          focusable={entry.id === current}
+          onChoose={() => {
+            setActive(entry.id)
+            onChoose(entry.id)
+          }}
+        />
+      ))}
+    </div>
   )
 }
 
 /** One shared device's fields. */
 function SharedFields({
   device,
+  label,
   found,
   errors,
   secrets,
@@ -232,6 +418,7 @@ function SharedFields({
   onEndAndUnshare,
 }: {
   device: DraftDevice
+  label: string
   found: DiscoveredDeviceView | undefined
   errors: Record<string, string>
   secrets: string[]
@@ -243,14 +430,9 @@ function SharedFields({
     (field: keyof DraftDevice): ((value: string) => void) =>
     (value: string): void =>
       onChange({ ...device, [field]: value })
-  const label = device.name || found?.name || device.id
   const leased = found?.lease != null || (found?.reservations?.length ?? 0) > 0
   return (
     <fieldset className="m-fieldset m-stack" aria-label={label}>
-      <legend>
-        <strong>{label}</strong>{' '}
-        <code className="m-secondary">{device.id}</code>
-      </legend>
       <TextInput
         label="Name"
         optional
@@ -332,6 +514,133 @@ function SharedFields({
   )
 }
 
+const seenAt = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+})
+
+/** The chosen device: what it is, and its sharing settings or Share. */
+function DeviceDetails({
+  entry,
+  errors,
+  secrets,
+  screenCredentials,
+  onChange,
+  onShare,
+  onUnshare,
+  onEndAndUnshare,
+}: {
+  entry: DeviceEntry
+  errors: Record<string, string>
+  secrets: string[]
+  /** For `mac`: whether the node's screen credentials are set. */
+  screenCredentials: boolean
+  onChange: (device: DraftDevice) => void
+  onShare: () => void
+  onUnshare: () => void
+  onEndAndUnshare: () => void
+}): JSX.Element {
+  const title = titleOf(entry)
+  const descriptors = descriptorsOf(entry)
+  const badge = badgeOf(entry)
+  const message = notReady(entry)
+  const seen = entry.stored?.lastSeen
+  const screen = entry.id === COMPUTER_DEVICE
+  return (
+    <div className="m-stack">
+      <div className="m-testdevices__heading">
+        <h3 className="m-t-headline">{title}</h3>
+        {title !== entry.id && <code className="m-secondary">{entry.id}</code>}
+        {descriptors !== '' && (
+          <span className="m-secondary">{descriptors}</span>
+        )}
+        <div className="m-row">
+          <StatusPill status={badge.status} label={badge.label} quiet />
+          {entry.found == null && !screen && seen != null && (
+            <span className="m-secondary">
+              Last seen {seenAt.format(new Date(seen.at))}
+            </span>
+          )}
+        </div>
+        {message != null && (
+          <span className="m-testdevices__status">
+            <Icon name="warning" />
+            {message}
+          </span>
+        )}
+      </div>
+      {screen && (
+        <p className="m-secondary">
+          {screenCredentials
+            ? 'Its screen credentials are set.'
+            : 'Its screen credentials are not set: set them in Settings → Test secrets.'}
+        </p>
+      )}
+      {entry.waiting ? (
+        <p className="m-secondary">
+          {WAITING}: its holder keeps it until then.
+        </p>
+      ) : entry.draft == null ? (
+        <div className="m-row">
+          <Button
+            variant="tinted"
+            icon="add"
+            aria-label={`Share ${title}`}
+            onClick={onShare}
+          >
+            Share
+          </Button>
+        </div>
+      ) : (
+        <SharedFields
+          device={entry.draft}
+          label={title}
+          found={entry.found}
+          errors={errors}
+          secrets={secrets}
+          onChange={onChange}
+          onUnshare={onUnshare}
+          onEndAndUnshare={onEndAndUnshare}
+        />
+      )}
+    </div>
+  )
+}
+
+/**
+ * The list's rows from a node's view and the form's edits (`undefined`
+ * for a device unshared there): found devices, then shared ones the
+ * engine does not list now, then the node's screen.
+ */
+export function entriesOf(
+  view: NodeDevicesView,
+  edits: Readonly<Record<string, DraftDevice | null>>,
+): DeviceEntry[] {
+  const read = new Map(draftOf(view).map((draft) => [draft.id, draft]))
+  const stored = new Map(view.shared.map((device) => [device.id, device]))
+  const found = new Map(view.discovered.map((device) => [device.id, device]))
+  const entry = (id: string): DeviceEntry => {
+    const edit = edits[id]
+    const draft = edit === undefined ? read.get(id) : (edit ?? undefined)
+    const row = stored.get(id)
+    const waiting = row?.unshareAfterLease === true && draft == null
+    return {
+      id,
+      ...(found.has(id) ? { found: found.get(id)! } : {}),
+      ...(row == null ? {} : { stored: row }),
+      ...(draft == null ? {} : { draft }),
+      waiting,
+      unsaved:
+        edit !== undefined && !sameDraft(edit ?? undefined, read.get(id)),
+    }
+  }
+  const ids = [
+    ...view.discovered.map((device) => device.id),
+    ...view.shared.map((device) => device.id).filter((id) => !found.has(id)),
+  ].filter((id) => id !== COMPUTER_DEVICE)
+  return [...ids, COMPUTER_DEVICE].map(entry)
+}
+
 export function NodeEditor({
   fingerprint,
   onClose,
@@ -341,50 +650,39 @@ export function NodeEditor({
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
-  const read = useNodeView(fingerprint)
+  const narrow = useMedia(NARROW)
+  const read = useNodeView(fingerprint, { every: rereading.ms })
   const secrets = useResource(TEST_SECRETS_SETTINGS_PATH, asTestSecretsSetting)
   const view = read.data
-  // The form's edits; until the first (and again after a save) it shows the
-  // node's configuration as read.
-  const [devices, setDevices] = useState<DraftDevice[] | undefined>()
+  // The form's edits by device, kept while another device is chosen: a
+  // draft, or null for a device unshared here. Until a save they stand
+  // over the node's configuration as each read gives it.
+  const [edits, setEdits] = useState<Record<string, DraftDevice | null>>({})
+  const [selected, setSelected] = useState<string | undefined>()
   const [typedAdbPath, setAdbPath] = useState<string | undefined>()
-  const dirty = devices != null || typedAdbPath != null
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
   const [ending, setEnding] = useState<string | undefined>()
-  const draft = devices ?? (view == null ? [] : draftOf(view))
+  const entries = view == null ? [] : entriesOf(view, edits)
+  const dirty = entries.some((entry) => entry.unsaved) || typedAdbPath != null
   const adbPath = typedAdbPath ?? view?.engine.adbPath ?? ''
-  const change = (next: DraftDevice[]): void => {
-    setDevices(next)
-  }
-  const sharedIds = new Set(draft.map((device) => device.id))
-  // Unshared while leased: never in the form, so a save cannot share it again.
-  const waiting = (view?.shared ?? []).filter(
-    (device) => device.unshareAfterLease && !sharedIds.has(device.id),
-  )
-  const waitingIds = new Set(waiting.map((device) => device.id))
-  const found = (id: string): DiscoveredDeviceView | undefined =>
-    view?.discovered.find((device) => device.id === id)
-  const share = (device: DiscoveredDeviceView): void =>
-    change([
-      ...draft,
-      {
-        id: device.id,
-        name: device.name ?? '',
-        description: '',
-        capabilities: '',
-        shaping: '',
-        leaseMaxMinutes: '',
-      },
-    ])
-  const screenShared = sharedIds.has(COMPUTER_DEVICE)
+  const chosen = entries.find((entry) => entry.id === selected)
+  const edit = (id: string, draft: DraftDevice | null): void =>
+    setEdits((current) => ({ ...current, [id]: draft }))
   const screenSecrets =
     view == null ? undefined : secrets.data?.screens[view.node.fingerprint]
   const save = async (): Promise<void> => {
-    const input = inputOf(draft)
+    const input = inputOf(
+      entries.flatMap((entry) => (entry.draft == null ? [] : [entry.draft])),
+    )
     setErrors(input.errors)
-    if (Object.keys(input.errors).length > 0) return
+    const wrong = Object.keys(input.errors)[0]
+    if (wrong != null) {
+      // The first device with an error is shown with it.
+      setSelected(wrong.slice(0, wrong.lastIndexOf('.')))
+      return
+    }
     setBusy(true)
     setFailure(undefined)
     try {
@@ -398,7 +696,7 @@ export function NodeEditor({
         text: `Saved ${view?.node.name ?? 'the node'}`,
         icon: 'check_circle',
       })
-      setDevices(undefined)
+      setEdits({})
       setAdbPath(undefined)
       read.reload()
     } catch (error) {
@@ -416,8 +714,11 @@ export function NodeEditor({
       )
       toast({ text: 'Unshared, and its lease ended', icon: 'check_circle' })
       setEnding(undefined)
-      if (devices != null)
-        setDevices(devices.filter((device) => device.id !== id))
+      setEdits((current) => {
+        const rest = { ...current }
+        delete rest[id]
+        return rest
+      })
       read.reload()
     } catch (error) {
       setFailure((error as Error).message)
@@ -460,11 +761,13 @@ export function NodeEditor({
   const wda = view == null ? undefined : wdaState(view)
   const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
   const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
+  // At phone width one pane shows: the chosen device's, else the list.
+  const pane = narrow ? (chosen == null ? 'list' : 'details') : 'both'
   return (
     <>
       <Sheet
         open
-        size="large"
+        size="wide"
         dirty={dirty}
         onClose={onClose}
         title={view == null ? 'Node' : `${view.node.name}’s test devices`}
@@ -519,132 +822,109 @@ export function NodeEditor({
                 {failure}
               </p>
             )}
-            <div className="m-testdevices__editor">
-              <section aria-label="Found devices" className="m-stack">
-                <h3 className="m-t-headline">Found on {view.node.name}</h3>
-                {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
-                  .length === 0 ? (
-                  <p className="m-secondary">
-                    {view.node.connected
-                      ? 'Its engine found no devices.'
-                      : 'The node is offline; nothing found yet.'}
-                  </p>
-                ) : (
-                  <ul className="m-list">
-                    {view.discovered
-                      .filter((device) => device.id !== COMPUTER_DEVICE)
-                      .map((device) => (
-                        <Found
-                          key={device.id}
-                          device={device}
-                          shared={sharedIds.has(device.id)}
-                          waiting={waitingIds.has(device.id)}
-                          onShare={() => share(device)}
-                        />
-                      ))}
-                  </ul>
-                )}
-              </section>
-              <section aria-label="Shared devices" className="m-stack">
-                <h3 className="m-t-headline">Shared</h3>
-                {draft.filter((d) => d.id !== COMPUTER_DEVICE).length === 0 &&
-                  waiting.every((d) => d.id === COMPUTER_DEVICE) && (
-                    <p className="m-secondary">Nothing shared.</p>
+            <div
+              className={cx(
+                'm-testdevices__editor',
+                pane !== 'both' && 'm-testdevices__editor--one',
+              )}
+            >
+              {pane !== 'details' && (
+                <section aria-label="Device list" className="m-stack">
+                  {!view.node.connected && (
+                    <p className="m-secondary">
+                      The node is offline; its devices are as last found.
+                    </p>
                   )}
-                {waiting.some((d) => d.id !== COMPUTER_DEVICE) && (
-                  <ul className="m-list" aria-label="Waiting for a lease">
-                    {waiting
-                      .filter((device) => device.id !== COMPUTER_DEVICE)
-                      .map((device) => (
-                        <li key={device.id} className="m-list__row">
-                          <div className="m-list__main">
-                            <strong>
-                              {device.name ??
-                                found(device.id)?.name ??
-                                device.id}
-                            </strong>
-                            <code className="m-secondary">{device.id}</code>
-                          </div>
-                          <StatusPill status="pending" label={WAITING} quiet />
-                        </li>
-                      ))}
-                  </ul>
-                )}
-                {draft
-                  .filter((device) => device.id !== COMPUTER_DEVICE)
-                  .map((device) => (
-                    <SharedFields
-                      key={device.id}
-                      device={device}
-                      found={found(device.id)}
+                  <DeviceList
+                    entries={entries}
+                    selected={selected}
+                    onChoose={setSelected}
+                  />
+                </section>
+              )}
+              {pane !== 'list' && (
+                <section aria-label="Device settings" className="m-stack">
+                  {pane === 'details' && (
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="plain"
+                        icon="chevron_left"
+                        onClick={() => setSelected(undefined)}
+                      >
+                        Devices
+                      </Button>
+                    </div>
+                  )}
+                  {chosen == null ? (
+                    <p className="m-secondary m-testdevices__prompt">
+                      Choose a device to see its sharing settings.
+                    </p>
+                  ) : (
+                    <DeviceDetails
+                      key={chosen.id}
+                      entry={chosen}
                       errors={errors}
                       secrets={shapingNames}
-                      onChange={(next) =>
-                        change(
-                          draft.map((entry) =>
-                            entry.id === device.id ? next : entry,
+                      screenCredentials={screenSecrets != null}
+                      onChange={(draft) => edit(chosen.id, draft)}
+                      onShare={() => {
+                        // Shared again before a save: back to what was read.
+                        if (
+                          chosen.stored != null &&
+                          !chosen.stored.unshareAfterLease
+                        ) {
+                          setEdits((current) => {
+                            const rest = { ...current }
+                            delete rest[chosen.id]
+                            return rest
+                          })
+                          return
+                        }
+                        edit(
+                          chosen.id,
+                          shareDraft(
+                            chosen.id,
+                            // A mock's name is its id: that names nothing.
+                            chosen.id === COMPUTER_DEVICE ||
+                              chosen.found?.name === chosen.id
+                              ? ''
+                              : (chosen.found?.name ?? ''),
                           ),
                         )
-                      }
-                      onUnshare={() =>
-                        change(draft.filter((entry) => entry.id !== device.id))
-                      }
-                      onEndAndUnshare={() => setEnding(device.id)}
+                      }}
+                      onUnshare={() => edit(chosen.id, null)}
+                      onEndAndUnshare={() => setEnding(chosen.id)}
                     />
-                  ))}
-              </section>
+                  )}
+                </section>
+              )}
             </div>
-            <section aria-label="This node’s screen" className="m-stack">
-              <h3 className="m-t-headline">This node’s screen</h3>
-              <CheckboxInput
-                label="Share this node’s screen"
-                checked={screenShared}
-                disabled={waitingIds.has(COMPUTER_DEVICE)}
-                onChange={(checked) =>
-                  change(
-                    checked
-                      ? [
-                          ...draft,
-                          {
-                            id: COMPUTER_DEVICE,
-                            name: '',
-                            description: '',
-                            capabilities: '',
-                            shaping: '',
-                            leaseMaxMinutes: '',
-                          },
-                        ]
-                      : draft.filter((device) => device.id !== COMPUTER_DEVICE),
-                  )
-                }
-                help={
-                  waitingIds.has(COMPUTER_DEVICE)
-                    ? `${WAITING}.`
-                    : screenSecrets == null
-                      ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
-                      : 'Its screen credentials are set.'
-                }
-              />
-            </section>
-            <div role="group" aria-label="This node’s adb" className="m-field">
-              <TextInput
-                label="adb path"
-                optional
-                value={adbPath}
-                onChange={(value) => {
-                  setAdbPath(value)
-                }}
-                help="Where this node’s adb is, when it is not on the engine’s PATH."
-                mono
-                verbatim
-                autoComplete="off"
-              />
-              <AdbLines
-                adb={view.engine.adb}
-                busy={busy}
-                onRestart={() => void restartAdb()}
-              />
-            </div>
+            {pane !== 'details' && (
+              <div
+                role="group"
+                aria-label="This node’s adb"
+                className="m-field"
+              >
+                <TextInput
+                  label="adb path"
+                  optional
+                  value={adbPath}
+                  onChange={(value) => {
+                    setAdbPath(value)
+                  }}
+                  help="Where this node’s adb is, when it is not on the engine’s PATH."
+                  mono
+                  verbatim
+                  autoComplete="off"
+                />
+                <AdbLines
+                  adb={view.engine.adb}
+                  busy={busy}
+                  onRestart={() => void restartAdb()}
+                />
+              </div>
+            )}
           </div>
         )}
       </Sheet>

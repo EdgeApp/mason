@@ -142,6 +142,11 @@ export interface Cluster {
   /** Closes a worker's link and keeps the master from redialing it for `ms`; resolves once it is back. */
   drop(name: string, ms: number, during?: () => Promise<void>): Promise<void>
   fingerprint(name: string): string
+  /**
+   * The environment a node's engine starts with (with `engine`): a change
+   * takes effect at the engine's next start.
+   */
+  engineEnv(name: string): NodeJS.ProcessEnv
   api(
     method: string,
     route: string,
@@ -181,6 +186,16 @@ export async function cluster(
     adb?: NodeOptions['adb']
   } = {},
 ): Promise<Cluster> {
+  const engineEnvs = new Map<string, NodeJS.ProcessEnv>()
+  const engineEnv = (name: string): NodeJS.ProcessEnv => {
+    let env = engineEnvs.get(name)
+    if (env == null) {
+      // The seed never reads this machine's own maestro-d hub.
+      env = isolatedEngineEnv(root, name, options.engine?.env)
+      engineEnvs.set(name, env)
+    }
+    return env
+  }
   const engineFor = (name: string): Pick<NodeOptions, 'engine' | 'adb'> =>
     options.engine == null
       ? {}
@@ -188,8 +203,7 @@ export async function cluster(
           engine: {
             ...options.engine,
             home: path.join(root, `${name}-daemon`),
-            // The seed never reads this machine's own maestro-d hub.
-            env: isolatedEngineEnv(root, name, options.engine.env),
+            env: engineEnv(name),
           },
           // Neither this machine's login shell nor its adb server.
           adb: {
@@ -417,6 +431,7 @@ export async function cluster(
     fingerprint(name) {
       return fingerprints.get(name)!
     },
+    engineEnv,
     async drop(name, ms, during) {
       const fingerprint = fingerprints.get(name)!
       const port = (workers.get(name) ?? hosts.get(name))!.link!.port
