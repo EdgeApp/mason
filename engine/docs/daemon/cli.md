@@ -294,7 +294,8 @@ How leases work:
   `DEVICE_IN_USE` (exit 5), naming the holder, while another client holds
   the device, and `DEVICE_NOT_READY` (exit 5), saying what to do, on a
   phone that is connected but not ready (`device list` shows its
-  `statusMessage`).
+  `statusMessage` after the device's name, as in
+  `Pixel 8 16 — Allow USB debugging on the phone (tap Always allow)`).
 - **leases.json.** The CLI keeps its leases in `<home>/leases.json`
   (`$MAESTRO_D_HOME`, else `~/.maestro-d`), keyed by the hub's address and
   the device id the hub returns, and sends the matching one with every
