@@ -67,11 +67,23 @@ export interface NodeDeviceInput {
   leaseMaxSeconds?: number
 }
 
+/** What a shared device was last seen as in its node's reports, and when (ms). */
+export interface DeviceLastSeen {
+  name?: string
+  platform?: string
+  kind?: string
+  model?: string
+  osVersion?: string
+  at: number
+}
+
 /** A shared device, as `GET …/devices` answers it. */
 export interface NodeDevice extends NodeDeviceInput {
   description: string
   /** True when it was unshared while leased or reserved: it waits for the lease to end. */
   unshareAfterLease: boolean
+  /** What its node last reported it as; absent for a device never seen since it was shared. */
+  lastSeen?: DeviceLastSeen
   /** A shaping call carries a credential as written: move it to Test secrets. */
   literalCredential?: boolean
   createdAt: number
@@ -447,6 +459,16 @@ export const asNodeDevice = asObject<NodeDevice>({
   shaping: asOptional(asDeviceShaping),
   leaseMaxSeconds: asOptional(asNumber),
   unshareAfterLease: asBoolean,
+  lastSeen: asOptional(
+    asObject<DeviceLastSeen>({
+      name: asOptional(asString),
+      platform: asOptional(asString),
+      kind: asOptional(asString),
+      model: asOptional(asString),
+      osVersion: asOptional(asString),
+      at: asNumber,
+    }),
+  ),
   literalCredential: asOptional(asBoolean),
   createdAt: asNumber,
   updatedAt: asNumber,

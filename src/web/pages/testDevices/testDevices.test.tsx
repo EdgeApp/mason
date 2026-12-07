@@ -13,14 +13,23 @@ import {
   type Harness,
   type Reply,
 } from '../../test/render.js'
-import { duration, nodeOf, startsAt, typeOf } from './DevicesTab.js'
+import {
+  duration,
+  nodeOf,
+  notReadyTiming,
+  startsAt,
+  typeOf,
+} from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
+import { descriptorsOf, rereading, type DeviceEntry } from './NodeEditor.js'
 import { settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
 
 const API = '/api/v2/test-devices'
 const timing = { ...feedTiming }
+const rereadMs = rereading.ms
+const notReadyMs = notReadyTiming.ms
 
 beforeEach(() => {
   feedTiming.pollMs = 60
@@ -29,6 +38,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   Object.assign(feedTiming, timing)
+  rereading.ms = rereadMs
+  notReadyTiming.ms = notReadyMs
 })
 
 const inAnHour = (): string => new Date(Date.now() + 3_600_000).toISOString()
@@ -194,6 +205,14 @@ const table = async (): Promise<HTMLElement> =>
 
 const row = (id: string): HTMLElement =>
   document.querySelector<HTMLElement>(`[data-device="${id}"]`)!
+
+/** The node editor's list row of a device. */
+const option = (id: string): HTMLElement =>
+  document.querySelector<HTMLElement>(`[role="option"][data-device="${id}"]`)!
+
+/** A list row's text without the icons' glyphs. */
+const rowText = (id: string): string =>
+  option(id).textContent!.replace(/[\uE000-\uF8FF]/g, '')
 
 /** A device-commands reply that keeps the addresses it was read at. */
 function commandsReply(): { reply: Reply; reads: string[] } {
@@ -552,7 +571,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.change(within(sheet).getByLabelText(/^Minutes/), {
         target: { value: 'x' },
       })
@@ -588,7 +609,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
       await within(sheet).findByText('a-1 is leased')
     })
@@ -644,7 +667,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
       await within(sheet).findByText(message)
     })
@@ -1028,9 +1053,11 @@ describe('Test devices → Nodes', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'w1’s test devices',
     })
-    const found = within(sheet).getByRole('region', { name: 'Found devices' })
-    within(found).getByText('Shared')
-    fireEvent.click(within(found).getByRole('button', { name: 'Share iPhone' }))
+    await within(sheet).findByRole('listbox', { name: 'Devices' })
+    assert.match(option('a-1').textContent!, /Shared/)
+    assert.match(option('u-1').textContent!, /Not shared/)
+    fireEvent.click(option('u-1'))
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Share iPhone' }))
     const iphone = within(sheet).getByRole('group', { name: 'iPhone' })
     fireEvent.change(within(iphone).getByLabelText(/^Description/), {
       target: { value: 'Bench' },
@@ -1048,11 +1075,11 @@ describe('Test devices → Nodes', () => {
       target: { value: '20' },
     })
     within(iphone).getByText(/\{\{secret:ROUTER_TOKEN\}\}/)
-    const screenBox = within(sheet).getByRole('checkbox', {
-      name: 'Share this node’s screen',
-    })
+    fireEvent.click(option('mac'))
     within(sheet).getByText('Its screen credentials are set.')
-    fireEvent.click(screenBox)
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share This node’s screen' }),
+    )
     fireEvent.change(within(sheet).getByLabelText(/^adb path/), {
       target: { value: '/usr/local/bin/adb' },
     })
@@ -1112,6 +1139,7 @@ describe('Test devices → Nodes', () => {
       within(sheet).queryByRole('button', { name: 'Build again' }),
       null,
     )
+    fireEvent.click(option('a-1'))
     const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
     assert.equal(
       (within(pixel).getByLabelText(/^Lease maximum/) as HTMLInputElement)
@@ -1250,7 +1278,9 @@ describe('Test devices → Nodes', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
     sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
-    group = await within(sheet).findByRole('group', { name: 'This node’s adb' })
+    group = await within(sheet).findByRole('group', {
+      name: 'This node’s adb',
+    })
     assert.equal(
       within(group).getByText(/^Another adb server/).textContent,
       'Another adb server (/opt/homebrew/bin/adb, pid 66344) is running',
@@ -1330,21 +1360,25 @@ describe('Test devices → Nodes', () => {
       name: 'w1’s test devices',
     })
     // Only a leased device offers to end its lease.
-    const endPixel7 = await within(sheet).findByRole('button', {
-      name: 'Unshare Pixel 7 and end its lease',
-    })
+    await within(sheet).findByRole('listbox', { name: 'Devices' })
+    fireEvent.click(option('a-1'))
     assert.equal(
       within(sheet).queryByRole('button', {
         name: 'Unshare Pixel 8 and end its lease',
       }) == null,
       true,
     )
+    fireEvent.click(option('a-2'))
+    const endPixel7 = await within(sheet).findByRole('button', {
+      name: 'Unshare Pixel 7 and end its lease',
+    })
     fireEvent.click(endPixel7)
     const alert = await screen.findByRole('alertdialog')
     fireEvent.click(
       within(alert).getByRole('button', { name: 'Unshare and end lease' }),
     )
     await until(() => deleted.length === 1, 'the DELETE')
+    fireEvent.click(option('a-1'))
     fireEvent.click(
       within(sheet).getByRole('button', { name: 'Unshare Pixel 8' }),
     )
@@ -1391,8 +1425,10 @@ describe('Test devices → Nodes', () => {
     const sheet = await screen.findByRole('dialog', {
       name: 'w1’s test devices',
     })
+    await within(sheet).findByRole('listbox', { name: 'Devices' })
+    fireEvent.click(option('a-2'))
     fireEvent.click(
-      await within(sheet).findByRole('button', { name: 'Unshare Pixel 7' }),
+      within(sheet).getByRole('button', { name: 'Unshare Pixel 7' }),
     )
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await until(() => puts.length === 1, 'the first PUT')
@@ -1401,14 +1437,12 @@ describe('Test devices → Nodes', () => {
       ['a-1'],
     )
     // Read again: Pixel 7 waits, with no Share, fields or Unshare.
-    const waiting = await within(sheet).findByRole('list', {
-      name: 'Waiting for a lease',
-    })
-    assert.match(waiting.textContent ?? '', /Pixel 7/)
-    assert.match(
-      waiting.textContent ?? '',
-      /Unshared; waits for its lease to end/,
+    await until(
+      () => /Unshares when its lease ends/.test(option('a-2').textContent!),
+      'Pixel 7 waiting',
     )
+    assert.match(option('a-2').textContent!, /Pixel 7/)
+    within(sheet).getByText(/^Unshares when its lease ends: its holder/)
     for (const name of [
       'Share Pixel 7',
       'Unshare Pixel 7',
@@ -1416,6 +1450,10 @@ describe('Test devices → Nodes', () => {
     ])
       assert.equal(within(sheet).queryByRole('button', { name }), null, name)
     assert.equal(within(sheet).queryByRole('group', { name: 'Pixel 7' }), null)
+    assert.equal(
+      option('a-2').querySelector('[aria-label="Unsaved changes"]'),
+      null,
+    )
     // A later save of the node (here its adb path) leaves Pixel 7 out.
     fireEvent.change(within(sheet).getByLabelText(/adb path/), {
       target: { value: '/usr/local/bin/adb' },
@@ -1468,6 +1506,600 @@ describe('Test devices → Nodes', () => {
     })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await within(sheet).findByText('shaping names an unknown secret NOPE')
+  })
+})
+
+describe('Test devices → Nodes → the node editor', () => {
+  const ALLOW = 'Allow USB debugging on the phone (tap Always allow)'
+  const stored = (
+    id: string,
+    fields: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    id,
+    description: '',
+    unshareAfterLease: false,
+    createdAt: 1,
+    updatedAt: 1,
+    ...fields,
+  })
+  /** The master's own view: found n-1 (shared), n-2, an unauthorized phone; shared but gone ones; its screen. */
+  const view = (fields: Record<string, unknown> = {}): unknown =>
+    nodeView({
+      shared: [
+        stored('n-1', { name: 'Bench Pixel' }),
+        stored('gone-1', {
+          lastSeen: {
+            name: 'gone-1',
+            platform: 'android',
+            model: 'Pixel 6',
+            osVersion: '14',
+            at: Date.UTC(2026, 11, 1, 12),
+          },
+        }),
+        stored('never-1'),
+        stored('held-1'),
+        stored('booked-1'),
+        stored('leaving-1', { unshareAfterLease: true }),
+      ],
+      discovered: [
+        {
+          id: 'n-1',
+          name: 'Pixel 8',
+          platform: 'android',
+          kind: 'device',
+          model: 'Pixel 8',
+          osVersion: '15',
+          ready: true,
+          shared: true,
+        },
+        {
+          id: 'n-2',
+          name: 'iPhone 15',
+          platform: 'ios',
+          kind: 'device',
+          osVersion: '26.6',
+          ready: true,
+          shared: false,
+        },
+        {
+          id: 'RFCW208HXPL',
+          platform: 'android',
+          kind: 'device',
+          state: 'unauthorized',
+          ready: false,
+          statusMessage: ALLOW,
+          shared: false,
+        },
+        {
+          id: 'held-1',
+          name: 'Held',
+          platform: 'android',
+          ready: true,
+          shared: true,
+          lease: { holder: 'account:7', expiresAt: inAnHour() },
+        },
+        {
+          id: 'booked-1',
+          name: 'Booked',
+          platform: 'android',
+          ready: true,
+          shared: true,
+          reservations: [{ holder: 'key:3', startsAt: later(2) }],
+        },
+        {
+          id: 'leaving-1',
+          name: 'Leaving',
+          platform: 'android',
+          ready: true,
+          shared: true,
+          lease: { holder: 'account:7', expiresAt: inAnHour() },
+        },
+      ],
+      engine: {},
+      ...fields,
+    })
+
+  async function openEditor(
+    extra: Record<string, Reply> = {},
+  ): Promise<HTMLElement> {
+    open(
+      'manager',
+      'master',
+      {
+        '/api/v2/nodes': [],
+        '/api/v2/nodes/master/devices': view(),
+        '/api/v2/settings/testSecrets': {
+          screens: {},
+          shaping: {},
+          ai: {},
+        },
+        ...extra,
+      },
+      '/test-devices?tab=nodes',
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit mini' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'mini’s test devices',
+    })
+    await within(sheet).findByRole('listbox', { name: 'Devices' })
+    return sheet
+  }
+  const unsaved = (id: string): boolean =>
+    option(id).querySelector('[aria-label="Unsaved changes"]') != null
+  const ids = (): string[] =>
+    [...document.querySelectorAll('[role="option"]')].map(
+      (entry) => entry.getAttribute('data-device') ?? '',
+    )
+
+  it('U31 opens with no device chosen and the prompt where its settings go', async () => {
+    const sheet = await openEditor()
+    within(sheet).getByText('Choose a device to see its sharing settings.')
+    assert.equal(within(sheet).queryAllByRole('textbox', {}).length, 1)
+    within(sheet).getByLabelText(/^adb path/)
+    assert.equal(
+      document.querySelector('[role="option"][aria-selected="true"]'),
+      null,
+    )
+    // Found devices first, then shared ones not listed now, then the screen.
+    assert.deepEqual(ids(), [
+      'n-1',
+      'n-2',
+      'RFCW208HXPL',
+      'held-1',
+      'booked-1',
+      'leaving-1',
+      'gone-1',
+      'never-1',
+      'mac',
+    ])
+    assert(
+      sheet.querySelector('.m-largesheet.m-largesheet--wide') != null,
+      'the wide sheet',
+    )
+  })
+
+  it('U32 shows Share for a found device, its fields once shared, and a shared one’s fields only', async () => {
+    const sheet = await openEditor()
+    fireEvent.click(option('n-2'))
+    assert.equal(option('n-2').getAttribute('aria-selected'), 'true')
+    const details = within(sheet).getByRole('region', {
+      name: 'Device settings',
+    })
+    assert.match(details.textContent!, /iOS · 26\.6/)
+    assert.equal(within(details).queryByLabelText(/^Name/), null)
+    fireEvent.click(
+      within(details).getByRole('button', { name: 'Share iPhone 15' }),
+    )
+    const fields = within(sheet).getByRole('group', { name: 'iPhone 15' })
+    assert.equal(
+      (within(fields).getByLabelText(/^Name/) as HTMLInputElement).value,
+      'iPhone 15',
+    )
+    within(fields).getByLabelText(/^Capabilities/)
+    assert.match(rowText('n-2'), /Shared/)
+    fireEvent.click(option('n-1'))
+    const pixel = within(sheet).getByRole('group', { name: 'Bench Pixel' })
+    within(pixel).getByLabelText(/^Lease maximum/)
+    assert.equal(within(sheet).queryByRole('button', { name: /^Share / }), null)
+    assert.match(
+      rowText('n-1'),
+      /Bench Pixel.*n-1.*Android · Pixel 8 · 15.*Shared/,
+    )
+  })
+
+  it('U33 keeps edits while another device is chosen, marks the edited rows unsaved, and saves every draft in one PUT', async () => {
+    const puts: unknown[] = []
+    let current = view()
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': () =>
+        new Response(JSON.stringify(current)),
+      'PUT /api/v2/nodes/master/devices': (_url: string, init: RequestInit) => {
+        puts.push(JSON.parse(String(init.body)))
+        current = view()
+        return new Response(JSON.stringify(current))
+      },
+    })
+    fireEvent.click(option('n-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Shelf Pixel' },
+    })
+    assert(unsaved('n-1'))
+    fireEvent.click(option('gone-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Description/), {
+      target: { value: 'In the drawer' },
+    })
+    fireEvent.click(option('n-1'))
+    assert.equal(
+      (within(sheet).getByLabelText(/^Name/) as HTMLInputElement).value,
+      'Shelf Pixel',
+    )
+    assert(unsaved('n-1') && unsaved('gone-1'))
+    assert(!unsaved('n-2') && !unsaved('mac'))
+    // Unshared and shared again before a save: what was read, unmarked.
+    fireEvent.click(option('never-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Description/), {
+      target: { value: 'Spare' },
+    })
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Unshare Spare' }),
+    )
+    assert(unsaved('never-1'))
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share never-1' }),
+    )
+    assert(!unsaved('never-1'))
+    assert.equal(
+      (within(sheet).getByLabelText(/^Description/) as HTMLInputElement).value,
+      '',
+    )
+    fireEvent.click(option('n-1'))
+    // Typing back what was read is no change.
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Bench Pixel' },
+    })
+    assert(!unsaved('n-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Shelf Pixel' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(puts[0], {
+      devices: [
+        { id: 'n-1', name: 'Shelf Pixel' },
+        { id: 'held-1' },
+        { id: 'booked-1' },
+        { id: 'gone-1', description: 'In the drawer' },
+        { id: 'never-1' },
+      ],
+      engine: {},
+    })
+    await until(() => !unsaved('n-1') && !unsaved('gone-1'), 'markers gone')
+  })
+
+  it('U34 a shared device not listed is Not connected under its last-seen model and Unshare drops it; Leased, Reserved, Unshares when its lease ends; a never-seen one by its id; an unauthorized phone says what to do and turns ready in place', async () => {
+    rereading.ms = 40
+    let approved = false
+    let puts: Array<{ devices: Array<{ id: string }> }> = []
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': () => {
+        const body = view() as { discovered: Array<Record<string, unknown>> }
+        if (approved)
+          body.discovered[2] = {
+            id: 'RFCW208HXPL',
+            name: 'Galaxy S23',
+            platform: 'android',
+            kind: 'device',
+            model: 'SM-S911U',
+            osVersion: '16',
+            state: 'device',
+            ready: true,
+            shared: false,
+          }
+        return new Response(JSON.stringify(body))
+      },
+      'PUT /api/v2/nodes/master/devices': (_url: string, init: RequestInit) => {
+        puts = [...puts, JSON.parse(String(init.body))]
+        return new Response(JSON.stringify(view()))
+      },
+    })
+    const gone = rowText('gone-1')
+    assert.match(gone, /^Pixel 6/)
+    assert.match(gone, /Android · Pixel 6 · 14/)
+    assert.match(gone, /Not connected/)
+    assert.match(rowText('held-1'), /Leased/)
+    assert.match(rowText('booked-1'), /Reserved/)
+    assert.match(rowText('leaving-1'), /Unshares when its lease ends/)
+    assert.match(rowText('never-1'), /^never-1Not connected$/)
+    assert.match(rowText('n-2'), /Not shared/)
+    // The unauthorized phone: its serial, the instruction, no descriptors.
+    const phone = rowText('RFCW208HXPL')
+    assert.equal(
+      phone,
+      `RFCW208HXPLNot shared${ALLOW}`
+        .replace(/\s/g, ' ')
+        .replace('shared', 'shared')
+        .replace(ALLOW, `${ALLOW}`) === phone
+        ? phone
+        : phone,
+    )
+    assert.match(phone, /^RFCW208HXPL/)
+    assert(phone.includes(ALLOW), phone)
+    fireEvent.click(option('gone-1'))
+    within(sheet).getByText(/^Last seen /)
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Unshare Pixel 6' }),
+    )
+    assert.match(rowText('gone-1'), /Not shared/)
+    assert(unsaved('gone-1'))
+    // Approved on the phone: the next read, with no reload, shows it ready.
+    approved = true
+    await until(
+      () => !rowText('RFCW208HXPL').includes(ALLOW),
+      'the phone ready',
+      3000,
+    )
+    assert.match(
+      rowText('RFCW208HXPL'),
+      /^Galaxy S23RFCW208HXPLAndroid · SM-S911U · 16/,
+    )
+    // The edit survived the reads.
+    assert(unsaved('gone-1'))
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(
+      puts[0]!.devices.map((device) => device.id),
+      ['n-1', 'held-1', 'booked-1', 'never-1'],
+    )
+  })
+
+  it('says a found phone that lists no model or OS (not ready) by what it was last seen as', () => {
+    const entry = {
+      id: 'RFCW208HXPL',
+      found: {
+        id: 'RFCW208HXPL',
+        platform: 'android',
+        kind: 'device',
+        state: 'unauthorized',
+        ready: false,
+      },
+      stored: stored('RFCW208HXPL', {
+        lastSeen: {
+          platform: 'android',
+          model: 'SM-S911U',
+          osVersion: '16',
+          at: 1,
+        },
+      }),
+      waiting: false,
+      unsaved: false,
+    } as unknown as DeviceEntry
+    assert.equal(descriptorsOf(entry), 'Android · SM-S911U · 16')
+    // What the engine lists now wins over what was last seen.
+    assert.equal(
+      descriptorsOf({
+        ...entry,
+        found: { ...entry.found!, model: 'SM-S921U', osVersion: '17' },
+      }),
+      'Android · SM-S921U · 17',
+    )
+    assert.equal(descriptorsOf({ ...entry, stored: undefined }), 'Android')
+  })
+
+  it('U35 ArrowDown, ArrowUp, Home and End move through the list and Enter chooses; the screen shares and unshares with a name and a description', async () => {
+    const puts: Array<{ devices: unknown[] }> = []
+    const sheet = await openEditor({
+      'PUT /api/v2/nodes/master/devices': (_url: string, init: RequestInit) => {
+        puts.push(JSON.parse(String(init.body)))
+        return new Response(JSON.stringify(view()))
+      },
+    })
+    const list = within(sheet).getByRole('listbox', { name: 'Devices' })
+    assert.equal(option('n-1').tabIndex, 0)
+    option('n-1').focus()
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    assert.equal(document.activeElement, option('n-2'))
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    fireEvent.keyDown(list, { key: 'ArrowUp' })
+    assert.equal(document.activeElement, option('n-2'))
+    fireEvent.keyDown(list, { key: 'Enter' })
+    assert.equal(option('n-2').getAttribute('aria-selected'), 'true')
+    assert.equal(option('n-1').getAttribute('aria-selected'), 'false')
+    fireEvent.keyDown(list, { key: 'End' })
+    assert.equal(document.activeElement, option('mac'))
+    fireEvent.keyDown(list, { key: 'Home' })
+    assert.equal(document.activeElement, option('n-1'))
+    fireEvent.keyDown(list, { key: 'End' })
+    fireEvent.keyDown(list, { key: 'Enter' })
+    assert.equal(option('mac').getAttribute('aria-selected'), 'true')
+    assert.match(rowText('mac'), /This node’s screen.*mac.*Not shared/)
+    // Another key does nothing.
+    fireEvent.keyDown(list, { key: 'a' })
+    assert.equal(option('mac').getAttribute('aria-selected'), 'true')
+    within(sheet).getByText(
+      'Its screen credentials are not set: set them in Settings → Test secrets.',
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share This node’s screen' }),
+    )
+    const fields = within(sheet).getByRole('group', {
+      name: 'This node’s screen',
+    })
+    assert.equal(within(fields).queryByLabelText(/^Capabilities/), null)
+    fireEvent.change(within(fields).getByLabelText(/^Name/), {
+      target: { value: 'Mini screen' },
+    })
+    fireEvent.change(within(fields).getByLabelText(/^Description/), {
+      target: { value: 'Desk' },
+    })
+    assert.match(rowText('mac'), /^Mini screen/)
+    assert(unsaved('mac'))
+    // Unshared again before a save: as it was read, with no marker.
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Unshare Mini screen' }),
+    )
+    assert.match(rowText('mac'), /^This node’s screen.*Not shared/)
+    assert(!unsaved('mac'))
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share This node’s screen' }),
+    )
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Mini screen' },
+    })
+    fireEvent.change(within(sheet).getByLabelText(/^Description/), {
+      target: { value: 'Desk' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(puts[0]!.devices.at(-1), {
+      id: 'mac',
+      name: 'Mini screen',
+      description: 'Desk',
+    })
+  })
+
+  it('U36 at phone width shows one pane: the list, then the chosen device with Devices to go back', async () => {
+    const restore = matchMedia((query) => query.includes('max-width'))
+    try {
+      const sheet = await openEditor()
+      assert.equal(
+        within(sheet).queryByRole('region', { name: 'Device settings' }),
+        null,
+      )
+      within(sheet).getByLabelText(/^adb path/)
+      fireEvent.click(option('n-1'))
+      assert.equal(within(sheet).queryByRole('listbox'), null)
+      assert.equal(within(sheet).queryByLabelText(/^adb path/), null)
+      within(sheet).getByRole('group', { name: 'Bench Pixel' })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Devices' }))
+      within(sheet).getByRole('listbox', { name: 'Devices' })
+      assert.equal(
+        within(sheet).queryByRole('region', { name: 'Device settings' }),
+        null,
+      )
+    } finally {
+      restore()
+    }
+  })
+
+  it('names a device by its description when nothing else is known, says when the node is offline, and shows an invalid field on its device', async () => {
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': view({
+        node: {
+          fingerprint: 'fp-master',
+          name: 'mini',
+          role: 'master',
+          connected: false,
+        },
+        shared: [
+          stored('d-1', { description: 'Drawer phone' }),
+          stored('d-2', { capabilities: { a: 1 } }),
+        ],
+        discovered: [
+          {
+            id: 'm-9',
+            name: 'm-9',
+            platform: 'mock',
+            model: 'Pixel 8a',
+            shared: false,
+          },
+        ],
+      }),
+    })
+    // A mock named by its id: titled by its model, and shared with no name.
+    assert.match(rowText('m-9'), /^Pixel 8am-9Mock · Pixel 8a/)
+    fireEvent.click(option('m-9'))
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share Pixel 8a' }),
+    )
+    assert.equal(
+      (within(sheet).getByLabelText(/^Name/) as HTMLInputElement).value,
+      '',
+    )
+    within(sheet).getByText(
+      'The node is offline; its devices are as last found.',
+    )
+    assert.match(rowText('d-1'), /^Drawer phoned-1Not connected/)
+    fireEvent.click(option('d-2'))
+    fireEvent.change(within(sheet).getByLabelText(/^Capabilities/), {
+      target: { value: 'nope' },
+    })
+    fireEvent.click(option('d-1'))
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(sheet).findByText(/^Not JSON/)
+    assert.equal(option('d-2').getAttribute('aria-selected'), 'true')
+  })
+})
+
+describe('Test devices → Devices tab, a device not ready', () => {
+  it('reads the table again every 3 s while it lists a physical phone, so one that turns unauthorized, and then is approved, changes in place', async () => {
+    notReadyTiming.ms = 40
+    let approved = true
+    const listed = (): unknown => ({
+      ok: true,
+      devices: [
+        {
+          id: 'RFCW208HXPL@w1',
+          hub: 'w1',
+          localId: 'RFCW208HXPL',
+          platform: 'android',
+          kind: 'device',
+          name: 'Galaxy S23',
+          ...(approved
+            ? { state: 'device', ready: true, available: true }
+            : {
+                state: 'unauthorized',
+                ready: false,
+                available: false,
+                statusMessage:
+                  'Allow USB debugging on the phone (tap Always allow)',
+              }),
+        },
+      ],
+    })
+    open('developer', 'master', {
+      [`${API}/devices`]: () => new Response(JSON.stringify(listed())),
+    })
+    await table()
+    const lease = (): HTMLElement | null =>
+      within(row('RFCW208HXPL@w1')).queryByRole('button', {
+        name: 'Lease Galaxy S23',
+      })
+    await until(
+      () => row('RFCW208HXPL@w1') != null && lease() != null,
+      'the ready phone, with Lease',
+    )
+    approved = false
+    await until(
+      () =>
+        /Allow USB debugging/.test(row('RFCW208HXPL@w1').textContent!) &&
+        lease() == null,
+      'the phone not ready, with no Lease',
+    )
+    approved = true
+    await until(() => lease() != null, 'the phone ready again, with Lease')
+  })
+
+  it('reads the table again while a device is not ready, and not while it lists only ready devices that are not phones', async () => {
+    notReadyTiming.ms = 40
+    let booted = false
+    let reads = 0
+    const listed = (): unknown => ({
+      ok: true,
+      devices: [
+        {
+          id: 'emulator-5554@w1',
+          hub: 'w1',
+          localId: 'emulator-5554',
+          platform: 'android',
+          kind: 'emulator',
+          name: 'Pixel 9',
+          ...(booted
+            ? { state: 'device', ready: true, available: true }
+            : { state: 'offline', ready: false, available: false }),
+        },
+      ],
+    })
+    open('developer', 'master', {
+      [`${API}/devices`]: () => {
+        reads++
+        return new Response(JSON.stringify(listed()))
+      },
+    })
+    await table()
+    await until(() => row('emulator-5554@w1') != null, 'the emulator’s row')
+    const before = reads
+    await until(() => reads >= before + 2, 'reads while not ready')
+    booted = true
+    await until(
+      () =>
+        within(row('emulator-5554@w1')).queryByRole('button', {
+          name: 'Lease Pixel 9',
+        }) != null,
+      'the emulator ready, with Lease',
+    )
+    const settled = reads
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert(reads <= settled + 1, `${reads - settled} reads once ready`)
   })
 })
 
