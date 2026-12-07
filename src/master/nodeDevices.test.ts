@@ -2276,6 +2276,31 @@ describe('Node device configuration on the master', function () {
         source: 'setting',
       })
       assert.deepEqual(adbOf(fp), done.json)
+      // An older node refuses the method: 409; any other link failure: 502.
+      const link = c.master.master!.registry.link(fp)!
+      const request = link.request.bind(link)
+      let fail: Error = new LinkError(
+        'testDevices.restartAdb is not allowed',
+        'not_allowed',
+      )
+      link.request = (async (method: string, params: unknown) => {
+        if (method === 'testDevices.restartAdb') throw fail
+        return await request(method, params)
+      }) as Link['request']
+      try {
+        const older = await c.api('POST', restart(fp), {})
+        assert.equal(older.status, 409, older.text)
+        assert.equal(
+          older.json.error,
+          'Update w1 to restart its adb server from here',
+        )
+        fail = new LinkError('The link closed', 'closed')
+        const closed = await c.api('POST', restart(fp), {})
+        assert.equal(closed.status, 502, closed.text)
+        assert.equal(closed.json.error, 'The link closed')
+      } finally {
+        link.request = request
+      }
     })
   })
 })
