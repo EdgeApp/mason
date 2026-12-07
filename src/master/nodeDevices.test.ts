@@ -1225,6 +1225,50 @@ describe('Node device configuration on the master', function () {
     })
   })
 
+  describe("a found device's readiness", function () {
+    it('U28 a report’s ready and statusMessage reach the view’s discovered devices', async () => {
+      const u = unit()
+      await u.connect('mldsa65:w1')
+      const message = 'Allow USB debugging on the phone (tap Always allow)'
+      u.devices.discovered('mldsa65:w1', {
+        devices: [
+          {
+            id: 'RFCW208HXPL',
+            platform: 'android',
+            kind: 'device',
+            state: 'unauthorized',
+            ready: false,
+            statusMessage: message,
+          },
+          { id: 'a-1', platform: 'mock', state: 'device', ready: true },
+        ],
+      })
+      const [phone, mock] = u.devices.view('mldsa65:w1').discovered
+      assert.equal(phone?.ready, false)
+      assert.equal(phone?.statusMessage, message)
+      assert.equal(phone?.state, 'unauthorized')
+      assert.equal(mock?.ready, true)
+      assert.equal(mock?.statusMessage, undefined)
+      // Approved: the next report says ready, with no message.
+      u.devices.discovered('mldsa65:w1', {
+        devices: [
+          {
+            id: 'RFCW208HXPL',
+            platform: 'android',
+            kind: 'device',
+            model: 'SM-S911U',
+            state: 'device',
+            ready: true,
+          },
+        ],
+      })
+      const [ready] = u.devices.view('mldsa65:w1').discovered
+      assert.equal(ready?.ready, true)
+      assert.equal(ready?.statusMessage, undefined)
+      assert.equal(ready?.model, 'SM-S911U')
+    })
+  })
+
   describe("a node's adb", function () {
     const typed = (u: Unit, fingerprint: string, type: string): void => {
       u.registry.add(fingerprint)

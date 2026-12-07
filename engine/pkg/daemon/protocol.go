@@ -54,6 +54,11 @@ const (
 	// CodeDeviceInUse: another daemon has the device attached. Exit 5 /
 	// HTTP 409; details name the owner.
 	CodeDeviceInUse Code = "DEVICE_IN_USE"
+	// CodeDeviceNotReady: a lease named a device that is listed but not
+	// ready (an unauthorized or offline phone, an untrusted iPhone).
+	// Exit 5 / HTTP 409; the message says what to do, details.state is
+	// the device's state.
+	CodeDeviceNotReady Code = "DEVICE_NOT_READY"
 	// CodeDeviceNotFound: no such device is connected or booted. Exit 4 /
 	// HTTP 404.
 	CodeDeviceNotFound Code = "DEVICE_NOT_FOUND"
@@ -103,7 +108,7 @@ const (
 // Codes lists every code, for tables and tests.
 var Codes = []Code{
 	CodeCommandFailed, CodeUsage, CodeHubRunning, CodeDaemonUnavailable, CodeDeviceError, CodeBusy,
-	CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotFound, CodeDeviceNotAttached,
+	CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotReady, CodeDeviceNotFound, CodeDeviceNotAttached,
 	CodeInterrupted, CodeInternal, CodeForbidden, CodePeerUnavailable, CodeHubNameTaken,
 	CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted, CodeCaptureUnavailable, CodeUnsupported,
 }
@@ -121,7 +126,7 @@ func (c Code) ExitCode() int {
 		return 3
 	case CodeDeviceError, CodeDeviceNotFound, CodeInternal, CodeCaptureUnavailable:
 		return 4
-	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
+	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotReady, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
 		return 5
 	case CodeInterrupted:
 		return 130
@@ -146,7 +151,7 @@ func (c Code) HTTPStatus() int {
 		return http.StatusBadGateway
 	case CodeForbidden:
 		return http.StatusForbidden
-	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
+	case CodeBusy, CodeDeviceExternal, CodeDeviceInUse, CodeDeviceNotReady, CodeHubNameTaken, CodeHubVersion, CodeLeaseRequired, CodeLeaseExpired, CodeLeaseNotStarted:
 		return http.StatusConflict
 	case CodeDeviceNotFound, CodeDeviceNotAttached:
 		return http.StatusNotFound
@@ -493,8 +498,12 @@ type DeviceInfo struct {
 	Model      string `json:"model,omitempty"`      // hardware: "Pixel 8" (ro.product.model), "iPhone14,2"
 	DeviceType string `json:"deviceType,omitempty"` // configured virtual hardware profile
 	OSVersion  string `json:"osVersion,omitempty"`
-	State      string `json:"state,omitempty"` // device | offline | Booted | Shutdown | …
+	State      string `json:"state,omitempty"` // device | offline | unauthorized | untrusted | Booted | Shutdown | …
 	Ready      bool   `json:"ready"`
+	// StatusMessage says what to do about a physical device that is
+	// connected but not ready; absent when ready. A lease on it by id is
+	// DEVICE_NOT_READY with this message.
+	StatusMessage string `json:"statusMessage,omitempty"`
 	// BootedBy is "daemon" for devices this daemon booted, "external" for
 	// everything else.
 	BootedBy string `json:"bootedBy,omitempty"`

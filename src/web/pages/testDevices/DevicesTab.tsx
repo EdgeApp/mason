@@ -137,7 +137,7 @@ function DeviceName({ device }: { device: EngineDevice }): JSX.Element {
   )
 }
 
-/** The current lease: the holder named, the label, the time left; else the device's state. */
+/** The current lease: the holder named, the label, the time left; else the device's state, with what to do when it is not ready. */
 function Current({
   hold,
   device,
@@ -150,6 +150,13 @@ function Current({
   now: Date
 }): JSX.Element {
   if (hold == null) {
+    if (device.ready === false && device.statusMessage != null)
+      return (
+        <div className="m-testdevices__lease">
+          <StatusPill status="not_ready" quiet />
+          <span className="m-secondary">{device.statusMessage}</span>
+        </div>
+      )
     if (device.state === 'offline' || device.ready === false)
       return <StatusPill status="offline" quiet />
     if (device.available === false) return <StatusPill status="busy" quiet />

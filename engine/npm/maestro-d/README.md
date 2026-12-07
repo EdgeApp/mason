@@ -329,6 +329,7 @@ class MaestroError extends Error {
 | `UNSUPPORTED` | 2 | 501 | the host or device cannot do it: traffic shaping on a device whose host has no shaper configured for it, airplane mode on iOS, `setStatusBar` on a physical iOS device, a sampler kind the device cannot measure |
 | `BUSY` | 5 | 409 | `wait: false` and the device is running a step |
 | `DEVICE_IN_USE` | 5 | 409 | another daemon has the device |
+| `DEVICE_NOT_READY` | 5 | 409 | hub: `lease()` named a device that is connected but not ready; the message says what to do (its `statusMessage`) |
 | `DEVICE_EXTERNAL` | 5 | 409 | `stopDevice` on a device this daemon did not boot, or `deleteDevice` on one maestro-d did not create |
 | `INTERRUPTED` | 130 | 499 | the `signal` fired |
 | `FORBIDDEN` | 2 | 403 | a remote caller asked for the daemon's host: `runShell`, a host path, `cwd`, a web attach |
@@ -426,8 +427,9 @@ await md.close()                               // releases it
 - Device entries on a hub carry `maxSec`, `machine` and `addresses` (the
   owning machine's host name, and its hub's advertised address plus its
   non-loopback IPs).
-- Another client's device rejects with `DEVICE_IN_USE`; a selector with no
-  match with `DEVICE_NOT_FOUND`. On a daemon that is not a hub, `lease()`
+- Another client's device rejects with `DEVICE_IN_USE`; a phone that is
+  connected but not ready (its listing's `statusMessage`) with
+  `DEVICE_NOT_READY`; a selector with no match with `DEVICE_NOT_FOUND`. On a daemon that is not a hub, `lease()`
   rejects with `USAGE` and `attach()` works as before.
 
 Over TCP (`hub` or `url`) every command, batch and flow carries an
