@@ -333,14 +333,17 @@ export class FakeAppleConnect {
   }
 
   /**
-   * The key's current development certificate: Apple allows one per API
-   * key, and its subject's UID is the key's ID.
+   * The key's current development certificate (`DEVELOPMENT`, or the older
+   * `IOS_DEVELOPMENT`): Apple allows one per API key, and its subject's UID
+   * is the key's ID.
    */
   currentDevelopment(keyId: string): Doc | undefined {
     const now = Date.now()
     return [...this.certificates.values()].find(
       (item) =>
-        item.attributes.certificateType === 'DEVELOPMENT' &&
+        ['DEVELOPMENT', 'IOS_DEVELOPMENT'].includes(
+          item.attributes.certificateType as string,
+        ) &&
         item.attributes.activated !== false &&
         Date.parse(item.attributes.expirationDate as string) > now &&
         field(
