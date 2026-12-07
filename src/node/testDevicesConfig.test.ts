@@ -1260,6 +1260,27 @@ describe("A node's WebDriverAgent build", function () {
     assert.equal(fakeEngineStarts(h.home).length, starts)
   })
 
+  it('a build that fails with a newer Xcode leaves the engine, and xcode.json, with the Xcode before', async () => {
+    const { h, events } = await wdaHarness('wdafailxcode', {
+      xcodes: [XCODE_26_6, xcode('27.1', '27.1')],
+      fail: 'xcodebuild failed (exit 65):\nerror: it broke',
+    })
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.wdaBuild(wdaRequest())
+    await h.node.wdaIdle()
+    assert.equal(events.length, 1)
+    assert.equal(events[0]!.xcode, 'Xcode 27.1')
+    assert.equal(events[0]!.builds, undefined)
+    assert.match(events[0]!.error!, /error: it broke/)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+    assert.equal(h.engine.xcodeDeveloperDir, XCODE_26_6.developerDir)
+    assert.equal(
+      json(path.join(testDevicesDir(h.dir), 'xcode.json')).developerDir,
+      XCODE_26_6.developerDir,
+    )
+  })
+
   it('defers a new Xcode while the engine lists a lease, applies it at the first poll without one, and applies xcode.json at start', async () => {
     const leased = PHONES.map((phone) =>
       phone.id === 'UDID-1' ? { ...phone, lease: { holder: 'tester' } } : phone,

@@ -868,8 +868,9 @@ export class TestDevicesNode {
           : `WebDriverAgent: removed the build keychain; not removed: ${left.join('; ')}`,
       )
     }
-    // The engine runs WebDriverAgent with the same Xcode.
-    if (chosen != null)
+    // The engine runs WebDriverAgent with the Xcode that built it: a build
+    // that failed leaves the engine, and `xcode.json`, with the one before.
+    if (chosen != null && event.builds != null && event.error == null)
       try {
         await this.useXcode(chosen)
       } catch (error) {
