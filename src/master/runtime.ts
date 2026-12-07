@@ -782,6 +782,8 @@ export class Master {
         this.setupApple((app) => this.appleSigning.incomplete(app))
         this.noteMissingAppleTeams()
         this.appleKeyNamesRead = undefined
+        // A new or own key, or a team gone or disconnected: WebDriverAgent too.
+        this.wda?.appleChanged()
       },
     })
     // The host's origins are hosts every node lets installApp download from.
@@ -1027,7 +1029,10 @@ export class Master {
       testDevicesArea({
         teams: () => this.appleSigning.teams(),
         changed: () => {
-          if (!this.stopped) this.nodeDevices.pushAll()
+          if (this.stopped) return
+          this.nodeDevices.pushAll()
+          // Another team chosen: the last one's refused-certificate notice goes.
+          this.wda.appleChanged()
         },
       }),
     )

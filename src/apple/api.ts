@@ -149,6 +149,8 @@ export function appleApi(master: Master): Router {
       master.setupApple(
         (app) => app.apple?.team === team && service.incomplete(app),
       )
+      // A node WebDriverAgent signing failed for may sign with it now.
+      master.wda.appleChanged()
       res.status(201)
       return out
     }),
