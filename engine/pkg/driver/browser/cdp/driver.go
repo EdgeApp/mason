@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/ysmood/leakless"
 )
 
 const (
@@ -167,53 +169,25 @@ func New(cfg Config) (*Driver, error) {
 	// Priority: ChromeBin (direct path) > Browser flag > default (chromium/download)
 	chromeBin := resolveBrowserBin(cfg)
 
-	l := baseLauncher(cfg.Headless)
-	// Chrome's setuid sandbox relies on user namespaces, which CI runners
-	// (e.g. GitHub Actions) restrict — causing the zygote to abort on launch.
-	// Disable the sandbox only under CI or when explicitly requested.
-	if os.Getenv("CI") != "" || os.Getenv("MAESTRO_NO_SANDBOX") != "" {
-		l = l.Set("no-sandbox")
-	}
-	// Headless Chrome on Linux, with no input device, reports no fine
-	// pointer and no hover, so a page takes it for a touch screen: Enter in
-	// a composer stops sending and menus open their touch forms. A Mac's
-	// headless Chrome reports a mouse; this makes Linux's do the same.
-	if cfg.Headless && runtime.GOOS == "linux" {
-		l = l.Set("blink-settings", finePointerSettings)
-	}
-	if cfg.UserDataDir != "" {
-		// Persistent profile: cookies / localStorage / extensions survive
-		// across runs. Caller is responsible for the directory's lifecycle.
-		l = l.Set("user-data-dir", cfg.UserDataDir)
-	}
-	if chromeBin != "" {
-		l = l.Bin(chromeBin)
-	} else {
+	if chromeBin == "" {
 		// Using Rod's bundled Chromium — check if download is needed
 		browserDir := launcher.DefaultBrowserDir
 		if needsDownload(browserDir) {
 			log.Printf("[browser] Downloading Chromium (first time only, subsequent runs will be faster)...")
 		}
-		bin, err := chromiumDownload().Get()
+		bin, err := chromiumBin(chromiumDownload())
 		if err != nil {
 			return nil, fmt.Errorf("failed to get Chromium: %w", err)
 		}
-		l = l.Bin(bin)
-	}
-
-	// Write Chrome preferences to disable password manager and breach detection
-	if dataDir := l.Get("user-data-dir"); dataDir != "" {
-		writeChromePref(dataDir)
+		chromeBin = bin
 	}
 
 	ownsProfile := cfg.UserDataDir == ""
-	controlURL, err := l.Launch()
+	l, controlURL, err := launchBrowser(func() *launcher.Launcher {
+		return browserLauncher(cfg, chromeBin)
+	}, ownsProfile)
 	if err != nil {
-		// Chrome never started, so there is nothing to kill or wait for.
-		if ownsProfile {
-			removeProfileDir(l)
-		}
-		return nil, fmt.Errorf("failed to launch browser: %w", err)
+		return nil, err
 	}
 
 	// Connect with NoDefaultDevice so we control the viewport
@@ -277,6 +251,87 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	return d, nil
+}
+
+// browserLauncher is the launcher for one attempt at starting bin. go-rod's
+// launcher starts a browser only once, so each attempt takes a new one (and,
+// without cfg.UserDataDir, a new temporary profile).
+func browserLauncher(cfg Config, bin string) *launcher.Launcher {
+	l := baseLauncher(cfg.Headless)
+	// Chrome's setuid sandbox relies on user namespaces, which CI runners
+	// (e.g. GitHub Actions) restrict — causing the zygote to abort on launch.
+	// Disable the sandbox only under CI or when explicitly requested.
+	if os.Getenv("CI") != "" || os.Getenv("MAESTRO_NO_SANDBOX") != "" {
+		l = l.Set("no-sandbox")
+	}
+	// Headless Chrome on Linux, with no input device, reports no fine
+	// pointer and no hover, so a page takes it for a touch screen: Enter in
+	// a composer stops sending and menus open their touch forms. A Mac's
+	// headless Chrome reports a mouse; this makes Linux's do the same.
+	if cfg.Headless && runtime.GOOS == "linux" {
+		l = l.Set("blink-settings", finePointerSettings)
+	}
+	if cfg.UserDataDir != "" {
+		// Persistent profile: cookies / localStorage / extensions survive
+		// across runs. Caller is responsible for the directory's lifecycle.
+		l = l.Set("user-data-dir", cfg.UserDataDir)
+	}
+	l = l.Bin(bin)
+
+	// Write Chrome preferences to disable password manager and breach detection
+	if dataDir := l.Get("user-data-dir"); dataDir != "" {
+		writeChromePref(dataDir)
+	}
+	return l
+}
+
+// launchTimeout bounds how long one launch waits for the browser to print
+// its DevTools URL, and launchAttempts is how many launches New makes
+// before it gives up. On a loaded machine headless Chromium now and then
+// starts and never prints the URL, and go-rod's launcher, left without a
+// deadline, waits for it forever.
+var (
+	launchTimeout  = 30 * time.Second
+	launchAttempts = 3
+)
+
+// launchBrowser starts a browser from a fresh newLauncher() and returns the
+// launcher with its control URL. A launch that outlasts launchTimeout is
+// killed (go-rod kills it when the context ends), the driver waits for it
+// to exit, its temporary profile is removed when owned, and the launch is
+// made again, up to launchAttempts in all; any other launch error is
+// returned at once.
+func launchBrowser(newLauncher func() *launcher.Launcher, ownsProfile bool) (*launcher.Launcher, string, error) {
+	for attempt := 1; ; attempt++ {
+		l := newLauncher()
+		ctx, cancel := context.WithTimeout(context.Background(), launchTimeout)
+		controlURL, err := l.Context(ctx).Launch()
+		cancel()
+		if err == nil {
+			return l, controlURL, nil
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			// Chrome never started, so there is nothing to kill or wait for.
+			if ownsProfile {
+				removeProfileDir(l)
+			}
+			return nil, "", fmt.Errorf("failed to launch browser: %w", err)
+		}
+		// go-rod has killed the stalled browser. Wait for it to exit, so
+		// the next attempt does not find it holding the profile, and remove
+		// the profile when owned: go-rod's Cleanup removes the profile the
+		// launcher names, so a caller's is taken off the spent launcher first.
+		if !ownsProfile {
+			l.Delete(flags.UserDataDir)
+		}
+		cleanupProfile(l)
+		if attempt >= launchAttempts {
+			return nil, "", fmt.Errorf("failed to launch browser: no DevTools URL within %s in %d attempts: %w",
+				launchTimeout, attempt, err)
+		}
+		log.Printf("[browser] Browser printed no DevTools URL within %s (attempt %d of %d); launching again",
+			launchTimeout, attempt, launchAttempts)
+	}
 }
 
 // writeChromePref writes a Chrome Preferences file that disables password manager
@@ -377,7 +432,7 @@ func EnsureBrowser(cfg Config) error {
 		log.Printf("[browser] Downloading Chromium (first time only, subsequent runs will be faster)...")
 	}
 
-	_, err := b.Get()
+	_, err := chromiumBin(b)
 	return err
 }
 
@@ -388,6 +443,71 @@ func chromiumDownload() *launcher.Browser {
 	b.RootDir = launcher.DefaultBrowserDir
 	b.Revision = chromiumRevision(runtime.GOOS, runtime.GOARCH)
 	return b
+}
+
+// chromiumBin returns b's Chromium, downloading it first when it is
+// missing or broken. go-rod's Get checks a downloaded Chromium by running
+// it with --dump-dom and no deadline, and on a loaded machine that run now
+// and then never ends; validateChromium makes the same check within
+// launchTimeout, and chromiumBin does Get's download itself rather than
+// call Get. A Chromium that only outlasts the check is kept, not
+// downloaded again: the launch, which retries, deals with a slow start.
+func chromiumBin(b *launcher.Browser) (string, error) {
+	bin := b.BinPath()
+	// As Get does, check only while holding go-rod's download lock: a
+	// process whose check fails removes and downloads b.Dir() under it,
+	// so a check made without it could pass on a binary that is about to
+	// be removed. validateChromium's deadline bounds how long it is held.
+	defer leakless.LockPort(b.LockPort)()
+	if chromiumUsable(bin) {
+		return bin, nil
+	}
+	_ = os.RemoveAll(b.Dir())
+	return bin, b.Download()
+}
+
+// chromiumUsable reports whether validateChromium passes bin or only runs
+// out of time on it.
+func chromiumUsable(bin string) bool {
+	err := validateChromium(bin)
+	if errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[browser] %v; launching it anyway", err)
+		return true
+	}
+	return err == nil
+}
+
+// validateChromium is go-rod's Browser.Validate within launchTimeout: bin
+// must print an empty page's DOM.
+func validateChromium(bin string) error {
+	if _, err := os.Stat(bin); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), launchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--headless", "--no-sandbox",
+		"--use-mock-keychain", "--disable-dev-shm-usage",
+		"--disable-gpu", "--dump-dom", "about:blank")
+	// On the deadline the browser's helper processes are killed with it,
+	// and one that still outlives it must not hold CombinedOutput open.
+	killGroupOnCancel(cmd)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s printed no page within %s: %w", bin, launchTimeout, ctx.Err())
+	}
+	if err != nil {
+		if strings.Contains(string(out), "error while loading shared libraries") {
+			// As go-rod's Validate: a machine missing Chromium's
+			// libraries is not fixed by downloading it again.
+			return nil
+		}
+		return fmt.Errorf("failed to run %s: %w", bin, err)
+	}
+	if !strings.Contains(string(out), "<html><head></head><body></body></html>") {
+		return fmt.Errorf("%s does not run headless", bin)
+	}
+	return nil
 }
 
 // chromiumRevision is the Chromium snapshot "chromium" uses: Chromium 158
@@ -451,6 +571,12 @@ func removeProfile(l profileLauncher, owns bool) {
 		return
 	}
 	l.Kill()
+	cleanupProfile(l)
+}
+
+// cleanupProfile waits, up to cleanupWait, for the browser l started to
+// exit, and removes the temporary profile go-rod made for it.
+func cleanupProfile(l profileLauncher) {
 	done := make(chan struct{})
 	go func() {
 		l.Cleanup()
