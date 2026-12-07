@@ -166,7 +166,7 @@ export interface TestDevicesContextSource {
 }
 
 /**
- * `GET /api/v2/test-devices/settings-context`: the teams the Apple team
+ * `GET /api/v2/settings/testDevices/context`: the teams the Apple team
  * picker offers. Stored-key teams are `ready`; while the Apple ID is
  * signed in, its other teams are `noKey` (an Apple error leaves them out);
  * a stored choice with no key any more is `gone`. `automatic` (what an

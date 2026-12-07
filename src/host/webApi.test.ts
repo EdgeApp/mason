@@ -557,6 +557,7 @@ describe('Host web API: the pages’ reads, from its cache', function () {
     '/api/v2/cloud/budget',
     '/api/v2/projects/reads/secrets/backups',
     '/api/v2/settings/backup',
+    '/api/v2/settings/testDevices/context',
   ]
 
   before(async () => {

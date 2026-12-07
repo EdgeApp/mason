@@ -126,8 +126,6 @@ const REFUSED = [
   /^audit(\/|$)/,
   // The engine's log limit is masond's to set, on the admin socket.
   /^logs\/limit$/,
-  // Settings → Test devices' read is the master's own, answered before this proxy.
-  /^settings-context$/,
 ]
 
 function notFound(res: express.Response): void {

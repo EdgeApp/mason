@@ -1630,7 +1630,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/groups/:id': 'groups.read',
       'GET /api/v2/apps': 'apps.read',
       'GET /api/v2/apple/signing': 'settings.read',
-      'GET /api/v2/test-devices/settings-context': 'testDevices.manage',
+      'GET /api/v2/settings/testDevices/context': 'testDevices.manage',
       'GET /api/v2/cloud/accounts/:id/domains': 'nodes.read',
       'GET /api/v2/cloud/budget': 'settings.read',
       // Test machines: a manager reaches the route (the refusing stub

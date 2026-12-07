@@ -60,7 +60,7 @@ export const LOG_SHIPPING = '/api/v2/settings/logShipping'
 export const LOGS_STATUS = '/api/v2/logs/opensearch'
 export const TEST_DEVICES = '/api/v2/settings/testDevices'
 export const TEST_SECRETS = '/api/v2/settings/testSecrets'
-export const TEST_DEVICES_CONTEXT = '/api/v2/test-devices/settings-context'
+export const TEST_DEVICES_CONTEXT = '/api/v2/settings/testDevices/context'
 
 /** The Apple ID signed in, with one team set up and one failed. */
 export const signingFixture = (

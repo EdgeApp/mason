@@ -3812,7 +3812,7 @@ write that has it is 400 `wdaBundlePrefix is no longer a setting:
 WebDriverAgent's bundle id is <team id, lowercased>.mason.wda`, and one
 stored before is ignored, never returned, and dropped by the next write.
 
-`GET /api/v2/test-devices/settings-context` (master only,
+`GET /api/v2/settings/testDevices/context` (master only,
 `testDevices.manage`) answers what Settings → Test devices offers for
 `appleTeam`:
 

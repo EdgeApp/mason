@@ -29,8 +29,8 @@ export const PRINCIPALS_PATH = '/api/v2/principals'
 
 /** `/api/v2/settings/testDevices`, the cluster's engine settings. */
 export const TEST_DEVICES_SETTINGS_PATH = '/api/v2/settings/testDevices'
-/** `GET /api/v2/test-devices/settings-context`: what Settings → Test devices offers (master only). */
-export const TEST_DEVICES_CONTEXT_PATH = '/api/v2/test-devices/settings-context'
+/** `GET /api/v2/settings/testDevices/context`: what Settings → Test devices offers (master only). */
+export const TEST_DEVICES_CONTEXT_PATH = '/api/v2/settings/testDevices/context'
 /** `/api/v2/settings/testSecrets`, the secrets nodes cache. */
 export const TEST_SECRETS_SETTINGS_PATH = '/api/v2/settings/testSecrets'
 
@@ -176,7 +176,7 @@ export interface TestDevicesTeam {
   state: 'ready' | 'noKey' | 'gone'
 }
 
-/** `GET /api/v2/test-devices/settings-context`. */
+/** `GET /api/v2/settings/testDevices/context`. */
 export interface TestDevicesContext {
   /** Every team the picker lists, stored-key teams first, by name. */
   teams: TestDevicesTeam[]

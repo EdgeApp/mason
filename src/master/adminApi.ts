@@ -56,9 +56,9 @@ export function apps(master: Master): AppItem[] {
 }
 
 /**
- * `GET /api/v2/test-devices/settings-context`: the teams Settings → Test
- * devices offers. Mounted before the device engine's proxy, which owns the
- * rest of `/api/v2/test-devices/` and answers this path 404 (on the host).
+ * `GET /api/v2/settings/testDevices/context`: the teams Settings → Test
+ * devices offers. Under `/api/v2/settings/`, not the device engine's
+ * proxy, so a host forwards it to the master as it does the area itself.
  */
 export function testDevicesContextApi(master: Master): Router {
   const router = Router()

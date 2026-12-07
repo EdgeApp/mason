@@ -13,6 +13,7 @@ import express from 'express'
 import { after, before, describe, it } from 'mocha'
 import { Agent, fetch, type Response } from 'undici'
 import { localOperator, type Actor } from '../master/roles.js'
+import { TEST_DEVICES_CONTEXT_PATH } from '../shared/api/testDevices.js'
 import { CLI_VERSION_HEADER } from '../shared/cliVersion.js'
 import type { Permission, Role } from '../shared/permissions.js'
 import { cluster, type Cluster } from '../test/cluster.js'
@@ -871,30 +872,20 @@ describe('/api/v2/test-devices on master and host', function () {
           assert.deepEqual(await reply.json(), { error: 'Not found' })
         }
       }
-      // Settings → Test devices' read is the master's own; the host's proxy refuses it.
-      const context = await send(
-        node(),
-        'GET',
-        '/settings-context',
-        bearer('admin').headers,
+      // Settings → Test devices' read is the master's own, outside this
+      // proxy: a host forwards it with an API key, as it does the area.
+      const read = async (name: string): Promise<Response> =>
+        await fetch(url(node()) + TEST_DEVICES_CONTEXT_PATH, {
+          headers: bearer(name).headers,
+          dispatcher: insecure,
+        })
+      const context = await read('admin')
+      assert.equal(context.status, 200)
+      assert.equal(
+        ((await context.json()) as { signedIn: boolean }).signedIn,
+        false,
       )
-      if (role === 'host') {
-        assert.equal(context.status, 404)
-        assert.deepEqual(await context.json(), { error: 'Not found' })
-      } else {
-        assert.equal(context.status, 200)
-        assert.equal(
-          ((await context.json()) as { signedIn: boolean }).signedIn,
-          false,
-        )
-        const developer = await send(
-          node(),
-          'GET',
-          '/settings-context',
-          bearer('developer').headers,
-        )
-        assert.equal(developer.status, 403)
-      }
+      assert.equal((await read('developer')).status, 403)
       // Device Farm's admin routes, even for an administrator.
       for (const [method, route] of [
         ['GET', '/cloud/devicefarm'],

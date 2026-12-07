@@ -289,8 +289,8 @@ describe('Master web API: administration, Install apps and Devices', function ()
     )
   })
 
-  it('GET /api/v2/test-devices/settings-context: the teams Settings → Test devices offers, for testDevices.manage; a bundle prefix is 400', async () => {
-    const route = '/api/v2/test-devices/settings-context'
+  it('GET /api/v2/settings/testDevices/context: the teams Settings → Test devices offers, for testDevices.manage; a bundle prefix is 400', async () => {
+    const route = '/api/v2/settings/testDevices/context'
     await matrix(route, ['manager', 'admin'])
     const db = master.master!.database.db
     const store = (area: string, value: unknown): void => {
