@@ -71,7 +71,7 @@ func matchesID(pattern, id string) bool {
 	if pattern == id {
 		return true
 	}
-	if looksLikeRegex(pattern) {
+	if core.LooksLikeRegex(pattern) {
 		if re, err := regexp.Compile(pattern); err == nil {
 			return re.MatchString(id)
 		}
@@ -87,7 +87,7 @@ func matchesID(pattern, id string) bool {
 // `set-enriched-text-button` (#128). No-op for empty/regex ids or when no
 // exact match is present (keeps the lenient behavior).
 func preferExactID(hits []SnapshotNode, sel flow.Selector) []SnapshotNode {
-	if sel.ID == "" || looksLikeRegex(sel.ID) || len(hits) < 2 {
+	if sel.ID == "" || core.LooksLikeRegex(sel.ID) || len(hits) < 2 {
 		return hits
 	}
 	var exact []SnapshotNode
@@ -105,7 +105,7 @@ func preferExactID(hits []SnapshotNode, sel flow.Selector) []SnapshotNode {
 // matchesText returns true if `pattern` matches any of the given texts.
 // Empty texts are skipped. Pattern may be:
 //   - exact (case-insensitive)
-//   - regex (compiled if it looks regex-ish — see looksLikeRegex)
+//   - regex (compiled if it looks regex-ish — see core.LooksLikeRegex)
 //   - substring (case-insensitive) as a last resort
 func matchesText(pattern string, texts ...string) bool {
 	if pattern == "" {
@@ -114,7 +114,7 @@ func matchesText(pattern string, texts ...string) bool {
 	patternLower := strings.ToLower(pattern)
 
 	// Try regex first if pattern looks regex-ish.
-	if looksLikeRegex(pattern) {
+	if core.LooksLikeRegex(pattern) {
 		if re, err := regexp.Compile(pattern); err == nil {
 			for _, t := range texts {
 				if t != "" && re.MatchString(t) {
@@ -153,18 +153,6 @@ func withinTolerance(actual, expected, tolerance int) bool {
 		delta = -delta
 	}
 	return delta <= tolerance
-}
-
-// looksLikeRegex returns true if `text` contains characters that suggest
-// the caller meant it as a regex pattern. Matches WDA's heuristic.
-func looksLikeRegex(text string) bool {
-	for _, c := range text {
-		switch c {
-		case '*', '+', '?', '^', '$', '\\', '(', ')', '[', ']', '{', '}', '|':
-			return true
-		}
-	}
-	return false
 }
 
 // toElementInfo converts a SnapshotNode to core.ElementInfo for return to

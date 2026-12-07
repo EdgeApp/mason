@@ -394,7 +394,7 @@ func matchesID(pattern, id string) bool {
 }
 
 func matchesText(pattern string, texts ...string) bool {
-	if looksLikeRegex(pattern) {
+	if core.LooksLikeRegex(pattern) {
 		// Case-sensitive, deliberately. Compiling with (?i) meant an anchored
 		// pattern could not distinguish what it was written to distinguish:
 		// `^SIGN OUT$` matched a "Sign out" row as readily as the "SIGN OUT"
@@ -442,7 +442,7 @@ func matchesText(pattern string, texts ...string) bool {
 // driver tries before its contains queries would have it. A regex, or no
 // text, keeps every candidate.
 func BestTextMatches(candidates []*ParsedElement, text, platform string) []*ParsedElement {
-	if text == "" || looksLikeRegex(text) {
+	if text == "" || core.LooksLikeRegex(text) {
 		return candidates
 	}
 	best := 0
@@ -493,50 +493,6 @@ func textMatchRank(pattern string, texts ...string) int {
 
 func containsIgnoreCase(s, substr string) bool {
 	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
-}
-
-// looksLikeRegex checks if text contains regex metacharacters.
-// A standalone period (like in "mastodon.social") is NOT treated as regex.
-func looksLikeRegex(text string) bool {
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		// Check if it's escaped
-		if i > 0 && text[i-1] == '\\' {
-			// A backslash-escaped metacharacter is regex syntax (\. matches a
-			// literal dot, \$ a literal $), so the whole pattern is a regex.
-			// Classifying it as literal would match the backslash verbatim and
-			// never hit an element whose text has no backslash (#136).
-			switch c {
-			case '.', '*', '+', '?', '[', ']', '{', '}', '|', '(', ')', '^', '$', '\\':
-				return true
-			}
-			continue
-		}
-		switch c {
-		case '.':
-			// Only treat '.' as regex if followed by a quantifier (*, +, ?)
-			// This allows "mastodon.social" to be treated as literal text
-			if i+1 < len(text) {
-				next := text[i+1]
-				if next == '*' || next == '+' || next == '?' {
-					return true
-				}
-			}
-		case '*', '+', '?', '[', ']', '{', '}', '|', '(', ')':
-			return true
-		case '^':
-			// ^ at start is common in regex, but at end it's likely literal
-			if i == 0 {
-				return true
-			}
-		case '$':
-			// $ at end is common in regex (end anchor), but at start it's likely literal (currency)
-			if i == len(text)-1 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // Position filter functions

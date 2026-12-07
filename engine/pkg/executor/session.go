@@ -31,7 +31,8 @@ type SessionConfig struct {
 	// Name labels the session's report flow (defaults to "session").
 	Name string
 	// AppID is the default app for launchApp/stopApp/killApp/clearState
-	// steps that don't name one. Also exported as ${APP_ID}.
+	// steps that don't name one, and the Android package a custom-scheme
+	// openLink opens in. Also exported as ${APP_ID}.
 	AppID string
 	// URL is the web driver equivalent of AppID.
 	URL string
@@ -546,6 +547,10 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 		ai:      parent.ai,
 		stepRec: parent.stepRec,
 	}
+	// A test case with no appId (a url never counts) opens a custom-scheme
+	// openLink in the attach's app, as runFlowSteps and a session's
+	// one-shot openLink do; openLinkAppID prefers the case's own appId.
+	runner.attachAppID = parent.openLinkAppID()
 	// A driver whose SetFindTimeout ignores zero gets back the timeout it had,
 	// not the session's unset value.
 	findTimeout := parent.flow.Config.CommandTimeout
@@ -584,6 +589,9 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 // runFlowSteps runs a flow's hooks and steps through the nested dispatcher.
 func (s *Session) runFlowSteps(f flow.Flow) (result *core.CommandResult) {
 	fr := s.fr
+	// The run flow's own appId is its hooks' openLink default as well as
+	// its body's; deferred first, so it outlasts onFlowComplete.
+	defer fr.withSubFlowAppID(f.Config.AppID)()
 	defer func() {
 		for _, step := range f.Config.OnFlowComplete {
 			fr.executeNestedStep(step) // cleanup: failures ignored, as upstream does
@@ -868,7 +876,8 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 }
 
 // applyDefaultAppID fills the session appId into app-lifecycle steps that
-// don't name one, as executeStep does for the main flow.
+// don't name one, as executeStep does for the main flow. An openLink's
+// default package is executeNestedStep's to fill (openLinkAppID).
 func (s *Session) applyDefaultAppID(step flow.Step) {
 	appID := s.fr.flow.Config.EffectiveAppID()
 	if appID == "" {

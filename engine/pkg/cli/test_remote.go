@@ -218,7 +218,7 @@ func runHubFlow(ctx context.Context, client *daemon.Client, device report.Device
 		return r
 	}
 	r.result, r.err = client.Flow(ctx, device.ID, daemon.FlowRequest{
-		Bundle: &bundle.Manifest, Env: f.Config.Env, DefaultAppID: f.Config.EffectiveAppID(),
+		Bundle: &bundle.Manifest, Env: f.Config.Env, DefaultAppID: f.Config.EffectiveAppID(), DefaultURL: f.Config.URL,
 		Test: &executor.TestFlowOptions{
 			Env: cfg.Env, StepDelay: cfg.StepDelay, Artifacts: cfg.Artifacts,
 			ConditionTimeout: &cfg.ConditionTimeout, WaitForIdleTimeout: &cfg.WaitForIdleTimeout, TypingFrequency: &cfg.TypingFrequency,

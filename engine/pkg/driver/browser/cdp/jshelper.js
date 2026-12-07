@@ -303,7 +303,7 @@ window.__maestro = {
   },
 
   // Find elements matching selector config and return true if any are visible.
-  // selectorType: "text", "id", "css", "textContains", "textRegex", or attribute types
+  // selectorType: "text", "id", "css", "textContains", "textRegex", "textPattern", or attribute types
   _isAnyVisible: function(selectorType, selectorValue) {
     var self = this;
     var elements = self._findMatchingElements(selectorType, selectorValue);
@@ -431,7 +431,14 @@ window.__maestro = {
         results = this._filterToDeepest(results);
         break;
       }
-      case 'textRegex': {
+      case 'textRegex':
+      case 'textPattern': {
+        // textPattern is a text selector the shared classifier reads as a
+        // regex. Like Maestro's exact-text clause, it also matches an element
+        // whose text is the pattern itself, so 'C:\temp\new' still finds a
+        // paragraph holding those literal backslashes. As the native drivers'
+        // matchesText does with hintText, it also tries the placeholder.
+        var literal = selectorType === 'textPattern';
         try {
           var re = new RegExp(selectorValue, 'i');
           for (var d = 0; d < docs.length; d++) {
@@ -440,7 +447,11 @@ window.__maestro = {
             for (var i = 0; i < all.length; i++) {
               var t = (all[i].textContent || '').trim();
               var label = all[i].getAttribute('aria-label') || '';
-              if (re.test(t) || re.test(label)) results.push(all[i]);
+              var ph = literal ? (all[i].getAttribute('placeholder') || '') : '';
+              if (re.test(t) || re.test(label) || (ph && re.test(ph)) ||
+                  (literal && (t === selectorValue || label === selectorValue || ph === selectorValue))) {
+                results.push(all[i]);
+              }
             }
           }
         } catch (e) {}

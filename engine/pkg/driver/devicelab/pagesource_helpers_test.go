@@ -68,7 +68,7 @@ func TestMatchesText(t *testing.T) {
 		{"literal content-desc", "submit", "", "Submit form", "", true},
 		{"literal hint", "search", "", "", "Search...", true},
 		{"literal no match", "logout", "Login", "", "", false},
-		// Regex pattern (looksLikeRegex returns true for ^, $, \d, etc.)
+		// Regex pattern (core.LooksLikeRegex returns true for ^, $, \d, etc.)
 		{"regex match text", "^Login$", "Login", "", "", true},
 		{"regex no match", "^Login$", "Logout", "", "", false},
 		{"regex match content-desc", "^Submit$", "", "Submit", "", true},
@@ -646,5 +646,32 @@ func TestMatchesTextFindsHintOnceFieldHasText(t *testing.T) {
 	}
 	if !matchesText("typed-value", "typed-value", "", "Username") {
 		t.Error("expected text to still match")
+	}
+}
+
+// TestMatchesTextBackslashEscapes checks that a selector with an RE2 escape is
+// a regex: `Welcome to\nFinancial Freedom` (a backslash and n, as single-quoted
+// YAML gives it) matches two-line text (EdgeApp/mason#20).
+func TestMatchesTextBackslashEscapes(t *testing.T) {
+	const pattern = `Welcome to\nFinancial Freedom`
+	cases := []struct {
+		name                         string
+		pattern, text, content, hint string
+		want                         bool
+	}{
+		{"newline in text", pattern, "Welcome to\nFinancial Freedom", "", "", true},
+		{"newline in content-desc", pattern, "", "Welcome to\nFinancial Freedom", "", true},
+		{"a space is not a newline", pattern, "Welcome to Financial Freedom", "", "", false},
+		{"the literal pattern text", pattern, pattern, "", "", true},
+		{"plain dotted text", "mastodon.social", "Join MASTODON.SOCIAL", "", "", true},
+		{"plain text", "Hello World", "", "say hello world", "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := matchesText(c.pattern, c.text, c.content, c.hint); got != c.want {
+				t.Errorf("matchesText(%q,%q,%q,%q) = %v, want %v",
+					c.pattern, c.text, c.content, c.hint, got, c.want)
+			}
+		})
 	}
 }

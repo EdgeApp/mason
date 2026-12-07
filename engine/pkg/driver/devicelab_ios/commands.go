@@ -1062,13 +1062,13 @@ func simpleSelectorKeyValue(sel flow.Selector) (key, value string, ok bool) {
 		return "", "", false
 	}
 	if sel.ID != "" && sel.Text == "" {
-		if looksLikeRegex(sel.ID) {
+		if core.LooksLikeRegex(sel.ID) {
 			return "", "", false
 		}
 		return "id", sel.ID, true
 	}
 	if sel.Text != "" && sel.ID == "" {
-		if looksLikeRegex(sel.Text) {
+		if core.LooksLikeRegex(sel.Text) {
 			return "", "", false
 		}
 		return "text", sel.Text, true

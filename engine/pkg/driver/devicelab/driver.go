@@ -1012,7 +1012,7 @@ func (d *Driver) findElementDirectWithContext(ctx context.Context, sel flow.Sele
 	// When text triggers regex detection, also add literal textMatches
 	// as fallback. Handles false positives like "alice@example.com (locked out)" where
 	// parentheses trigger regex detection but the text is actually literal.
-	if looksLikeRegex(sel.Text) {
+	if core.LooksLikeRegex(sel.Text) {
 		escaped := escapeUIAutomatorString(sel.Text)
 		stateFilters := buildStateFilters(sel)
 		pattern := `(?is).*\Q` + escaped + `\E.*`
@@ -1106,11 +1106,11 @@ func buildClickableOnlyStrategies(sel flow.Selector) ([]LocatorStrategy, error) 
 			Value:    `new UiSelector().hintMatches("` + ciPattern + `").clickable(true)` + stateFilters,
 		})
 		// Fall back to regex match (case-insensitive) for partial/pattern matches.
-		// looksLikeRegex(text) was true → text IS a regex. Pass it through
+		// core.LooksLikeRegex(text) was true → text IS a regex. Pass it through
 		// unmodified (only escape Java-string quotes); do NOT escape regex
 		// metachars, or `.*For You.*` becomes `\.\*For You\.\*` which matches
 		// the literal string ".*For You.*" instead of "anything around For You".
-		if looksLikeRegex(sel.Text) {
+		if core.LooksLikeRegex(sel.Text) {
 			regexEscaped := escapeUIAutomatorString(sel.Text)
 			pattern := "(?s)" + regexEscaped
 			strategies = append(strategies, LocatorStrategy{
@@ -1160,7 +1160,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 		}
 
 		// Handle regex ID selectors via page source (UiAutomator calls are slow when element absent)
-		if sel.ID != "" && looksLikeRegex(sel.ID) {
+		if sel.ID != "" && core.LooksLikeRegex(sel.ID) {
 			return d.findElementByPageSourceWithContext(ctx, sel)
 		}
 	}
@@ -1288,7 +1288,7 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *cor
 	}
 
 	// Handle regex ID selectors with page source
-	if sel.ID != "" && looksLikeRegex(sel.ID) {
+	if sel.ID != "" && core.LooksLikeRegex(sel.ID) {
 		return d.findElementByPageSourceOnce(sel)
 	}
 
@@ -1821,10 +1821,10 @@ func buildSelectorsWithOptions(sel flow.Selector, timeoutMs int, preferClickable
 				`.hintMatches("` + ciPattern + `")`,
 			},
 		}
-		// Text is already a regex per looksLikeRegex — use it as-is; only
+		// Text is already a regex per core.LooksLikeRegex — use it as-is; only
 		// escape Java-string quotes. Escaping regex metachars here would defeat
 		// the regex (turns `.*` into `\.\*`, matching the literal ".*").
-		if looksLikeRegex(sel.Text) {
+		if core.LooksLikeRegex(sel.Text) {
 			pattern := "(?s)" + escapeUIAutomatorString(sel.Text)
 			textTiers = append(textTiers, []string{
 				`.textMatches("` + pattern + `")`,
@@ -1871,44 +1871,6 @@ func buildSelectorsWithOptions(sel flow.Selector, timeoutMs int, preferClickable
 	}
 
 	return strategies, nil
-}
-
-// looksLikeRegex checks if text contains regex metacharacters.
-func looksLikeRegex(text string) bool {
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if i > 0 && text[i-1] == '\\' {
-			// A backslash-escaped metacharacter is regex syntax (\. matches a
-			// literal dot, \$ a literal $), so the whole pattern is a regex.
-			// Classifying it as literal would match the backslash verbatim and
-			// never hit an element whose text has no backslash (#136).
-			switch c {
-			case '.', '*', '+', '?', '[', ']', '{', '}', '|', '(', ')', '^', '$', '\\':
-				return true
-			}
-			continue
-		}
-		switch c {
-		case '.':
-			if i+1 < len(text) {
-				next := text[i+1]
-				if next == '*' || next == '+' || next == '?' {
-					return true
-				}
-			}
-		case '*', '+', '?', '[', ']', '{', '}', '|', '(', ')':
-			return true
-		case '^':
-			if i == 0 {
-				return true
-			}
-		case '$':
-			if i == len(text)-1 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // escapeUIAutomatorString escapes only the double quotes for UiAutomator string.

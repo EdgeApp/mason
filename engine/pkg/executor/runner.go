@@ -343,10 +343,14 @@ func ExpandSuites(flows []flow.Flow) []flow.Flow {
 				continue
 			}
 
-			// Inherit appId/url from suite if not set in test case
+			// Inherit appId/url from suite if not set in test case: an
+			// appId as the appId, a url as the url, so an openLink's
+			// default package (the appId) is never a url.
 			if tcFlow.Config.EffectiveAppID() == "" {
-				if id := f.Config.EffectiveAppID(); id != "" {
-					tcFlow.Config.AppID = id
+				if f.Config.AppID != "" {
+					tcFlow.Config.AppID = f.Config.AppID
+				} else {
+					tcFlow.Config.URL = f.Config.URL
 				}
 			}
 

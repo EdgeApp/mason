@@ -296,45 +296,6 @@ func TestBuildSelectorsTextWithPeriod(t *testing.T) {
 	}
 }
 
-func TestLooksLikeRegex(t *testing.T) {
-	tests := []struct {
-		text     string
-		expected bool
-	}{
-		{".+@.+", true},                 // Email pattern
-		{".*hello.*", true},             // Contains pattern
-		{"[a-z]+", true},                // Character class
-		{"^start", true},                // Anchor
-		{"end$", true},                  // Anchor
-		{"a|b", true},                   // Alternation
-		{"a?b", true},                   // Optional
-		{"a{2,3}", true},                // Quantifier
-		{"(group)", true},               // Group
-		{"Hello", false},                // Plain text
-		{"Hello World", false},          // Plain text with space
-		{"Hello_World", false},          // Plain text with underscore
-		{"Login123", false},             // Alphanumeric
-		{`\.escaped`, true},             // Escaped dot is regex syntax (#136)
-		{`\$0.00`, true},                // Escaped dollar — user wants regex match (#136)
-		{`example\.com`, true},          // Escaped dot in a domain is regex (#136)
-		{"mastodon.social", false},      // Domain name - period is literal
-		{"Join mastodon.social", false}, // Button text with domain
-		{"user@example.com", false},     // Email address (literal)
-		{"v1.2.3", false},               // Version number
-		{"file.txt", false},             // Filename
-		{"www.google.com", false},       // URL host
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.text, func(t *testing.T) {
-			result := looksLikeRegex(tc.text)
-			if result != tc.expected {
-				t.Errorf("looksLikeRegex(%q) = %v, expected %v", tc.text, result, tc.expected)
-			}
-		})
-	}
-}
-
 func TestBuildSelectorsRegexPattern(t *testing.T) {
 	// Email regex pattern - uses textMatches
 	sel := flow.Selector{Text: ".+@.+"}
@@ -343,7 +304,8 @@ func TestBuildSelectorsRegexPattern(t *testing.T) {
 		t.Fatalf("buildSelectors failed: %v", err)
 	}
 
-	// Should have 2 strategies: text and description
+	// 2 strategies: textMatches and descriptionMatches. With no backslash
+	// it gets no exact-text strategies (exactTextClauseApplies).
 	if len(strategies) != 2 {
 		t.Errorf("expected 2 strategies, got %d", len(strategies))
 	}
@@ -3435,5 +3397,74 @@ func TestGetStateForegroundShellGetsTheLimit(t *testing.T) {
 	}
 	if !shell.hasLimit || time.Until(shell.deadline) > core.ForegroundLookupLimit {
 		t.Errorf("the shell should run under the lookup's limit: %v %v", shell.hasLimit, shell.deadline)
+	}
+}
+
+// TestBuildSelectorsBackslashEscapes checks that a text with an RE2 escape
+// reaches the device as textMatches with its backslash kept, then as its exact
+// text, and that plain text never becomes a regex (EdgeApp/mason#20).
+func TestBuildSelectorsBackslashEscapes(t *testing.T) {
+	build := map[string]func(flow.Selector) ([]LocatorStrategy, error){
+		"buildSelectors": func(sel flow.Selector) ([]LocatorStrategy, error) {
+			return buildSelectors(sel, 5000)
+		},
+		"buildClickableOnlyStrategies": buildClickableOnlyStrategies,
+	}
+	has := func(strategies []LocatorStrategy, want string) bool {
+		for _, s := range strategies {
+			if strings.Contains(s.Value, want) {
+				return true
+			}
+		}
+		return false
+	}
+	for name, fn := range build {
+		strategies, err := fn(flow.Selector{Text: `Welcome to\nFinancial Freedom`})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if want := `textMatches("(?s)Welcome to\nFinancial Freedom")`; !has(strategies, want) {
+			t.Errorf("%s: no strategy contains %s: %+v", name, want, strategies)
+		}
+		// Maestro's exact-text clause, after the regex: 'C:\temp\new' is
+		// the regex tab/newline and also the label holding those backslashes.
+		strategies, err = fn(flow.Selector{Text: `C:\temp\new`})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		regexAt, literalAt := -1, -1
+		for i, s := range strategies {
+			if regexAt < 0 && strings.Contains(s.Value, `textMatches("(?s)C:\temp\new")`) {
+				regexAt = i
+			}
+			if literalAt < 0 && strings.Contains(s.Value, `.text("C:\temp\new")`) {
+				literalAt = i
+			}
+		}
+		if regexAt < 0 || literalAt < regexAt {
+			t.Errorf("%s: want the textMatches strategy, then an exact .text one: %+v", name, strategies)
+		}
+		if !has(strategies, `.description("C:\temp\new")`) {
+			t.Errorf("%s: no exact .description strategy: %+v", name, strategies)
+		}
+		strategies, err = fn(flow.Selector{Text: "Hello World"})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if has(strategies, "(?s)Hello World") {
+			t.Errorf("%s: plain text became a regex strategy: %+v", name, strategies)
+		}
+		// A regex by its unescaped bytes alone names no real label, so it
+		// gets no exact-text strategies: each would be a device query on
+		// every poll.
+		for _, text := range []string{`^Sign in$`, `.*Loading.*`} {
+			strategies, err = fn(flow.Selector{Text: text})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if !has(strategies, "textMatches") || has(strategies, `.text("`) || has(strategies, `.description("`) {
+				t.Errorf("%s(%q): want textMatches without exact-text strategies: %+v", name, text, strategies)
+			}
+		}
 	}
 }
