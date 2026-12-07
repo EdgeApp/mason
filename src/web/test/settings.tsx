@@ -82,12 +82,18 @@ export const signingFixture = (
         id: 'V4AK4X7A2V',
         name: 'TeamStation Inc',
         keyId: 'ABC123',
+        keyOrigin: 'mason',
         certificate: {
           name: 'Apple Distribution: TeamStation Inc',
           expiresAt: Date.UTC(2027, 0, 1, 12),
         },
       },
-      { id: 'OLDTEAM000', name: 'Old Team', keyId: 'OLD999' },
+      {
+        id: 'OLDTEAM000',
+        name: 'Old Team',
+        keyId: 'OLD999',
+        keyOrigin: 'unknown',
+      },
     ],
   },
   failures: {

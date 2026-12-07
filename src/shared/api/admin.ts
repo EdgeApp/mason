@@ -136,6 +136,12 @@ export interface AppleSigning {
       id: string
       name: string
       keyId: string
+      /**
+       * Whose key it is: `mason` made by Mason (this master's), `other`
+       * entered by hand and perhaps shared with another master, `unknown`
+       * when Apple could not say.
+       */
+      keyOrigin?: 'mason' | 'other' | 'unknown'
       certificate?: { name: string; expiresAt: number }
     }>
     error?: string
@@ -252,6 +258,7 @@ export const asAppleSigning = asObject<AppleSigning>({
           id: asString,
           name: asString,
           keyId: asString,
+          keyOrigin: asOptional(asValue('mason', 'other', 'unknown')),
           certificate: asOptional(
             asObject({ name: asString, expiresAt: asNumber }),
           ),
