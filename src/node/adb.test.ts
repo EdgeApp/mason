@@ -106,18 +106,38 @@ describe("A node's adb", function () {
         path.join(data, 'worker/tools/android/sdk/platform-tools/adb'),
       )
       // The setting wins over all, a file or a directory, as given.
-      assert.deepEqual(await resolve('/opt/elsewhere/adb'), {
-        path: '/opt/elsewhere/adb',
+      const elsewhere = stub(path.join(dir, 'elsewhere'))
+      assert.deepEqual(await resolve(elsewhere), {
+        path: elsewhere,
         source: 'setting',
       })
-      assert.deepEqual(await resolve('/opt/elsewhere/'), {
-        path: '/opt/elsewhere/adb',
+      assert.deepEqual(await resolve(`${path.dirname(elsewhere)}/`), {
+        path: elsewhere,
         source: 'setting',
       })
       assert.deepEqual(await resolve(onPath), {
         path: path.join(onPath, 'adb'),
         source: 'setting',
       })
+      // One that names no executable file still wins, and says so: a
+      // mistyped directory, a file that is not executable.
+      assert.deepEqual(await resolve('/opt/androd/platform-tools'), {
+        path: '/opt/androd/platform-tools',
+        source: 'setting',
+        error:
+          "The adb path /opt/androd/platform-tools is not an executable file: Android phones can't be found",
+      })
+      assert.deepEqual(await resolve('/opt/androd/platform-tools/'), {
+        path: '/opt/androd/platform-tools/adb',
+        source: 'setting',
+        error:
+          "The adb path /opt/androd/platform-tools/adb is not an executable file: Android phones can't be found",
+      })
+      chmodSync(elsewhere, 0o644)
+      assert.equal(
+        ((await resolve(elsewhere)) as { error?: string }).error,
+        `The adb path ${elsewhere} is not an executable file: Android phones can't be found`,
+      )
       // A blank setting is no setting.
       assert.deepEqual(await resolve('  '), {
         path: workerSdk,
@@ -150,7 +170,7 @@ describe("A node's adb", function () {
       assert.equal(adbOnPath(undefined), undefined)
     })
 
-    it('asks the login shell once, takes its last absolute line, and counts a hang, a failure or no SHELL as none', async () => {
+    it('remembers the adb the login shell finds, takes its last absolute line, and counts a hang, a failure or no SHELL as none', async () => {
       const dir = root('adb-shell-')
       const adb = stub(path.join(dir, 'bin'))
       const run = recorder({
@@ -186,6 +206,39 @@ describe("A node's adb", function () {
         undefined,
       )
       assert.equal(run.calls.length, 1)
+    })
+
+    it('asks the login shell again while it finds no adb, so one installed since is found, and again once the adb it found is gone', async () => {
+      const dir = root('adb-shell-later-')
+      const adb = path.join(dir, 'bin', 'adb')
+      const line = `/bin/zsh -l -c command -v adb`
+      // Before the install the profile times out, then finds nothing.
+      const answers: Record<string, { stdout?: string; code?: number | null }> =
+        { [line]: { code: null } }
+      const run = recorder(answers)
+      const shell = new LoginShellAdb({ SHELL: '/bin/zsh' }, run)
+      assert.equal(await shell.lookup(), undefined)
+      answers[line] = { code: 1 }
+      assert.equal(await shell.lookup(), undefined)
+      assert.equal(run.calls.length, 2)
+      // brew install android-platform-tools: the next lookup finds it, and
+      // keeps it without asking again.
+      stub(path.join(dir, 'bin'))
+      answers[line] = { stdout: `${adb}\n` }
+      const [first, second] = await Promise.all([
+        shell.lookup(),
+        shell.lookup(),
+      ])
+      assert.equal(first, adb)
+      assert.equal(second, adb)
+      assert.equal(run.calls.length, 3)
+      assert.equal(await shell.lookup(), adb)
+      assert.equal(run.calls.length, 3)
+      // Uninstalled: asked again, and none.
+      chmodSync(adb, 0o644)
+      answers[line] = { code: 1 }
+      assert.equal(await shell.lookup(), undefined)
+      assert.equal(run.calls.length, 4)
     })
 
     it('runs the real login shell with a 5 s limit: one that sleeps past the limit is none', async function () {

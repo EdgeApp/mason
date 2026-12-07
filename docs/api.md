@@ -3803,8 +3803,9 @@ setting (a file, or the directory it is in; it wins whenever set); Mason's
 own Android SDK (`<data>/worker/tools/android/sdk/platform-tools/adb` on a
 master's worker, then `<data>/tools/…`); `$ANDROID_HOME/platform-tools/adb`,
 then `$ANDROID_SDK_ROOT/…`; masond's own `PATH`; and last the `PATH` a login
-shell sets up (`$SHELL -l -c 'command -v adb'`, asked once per start with a
-5 s limit), which finds Homebrew's adb for a node a launchd agent runs with
+shell sets up (`$SHELL -l -c 'command -v adb'`, with a 5 s limit; an adb
+it found is kept while it stays executable, and with none it is asked
+again at the next look), which finds Homebrew's adb for a node a launchd agent runs with
 a bare `PATH`. It resolves at its start and after every push, and puts the
 adb's directory first on its engine's `PATH` (restarting the engine only
 when that changed). With none, and with the Android SDK licences accepted
@@ -3824,7 +3825,9 @@ on this node: Android phones can't be found.` followed by what to do
 types` and/or `install Java (a stage's tools.java)`, or `Set the adb
 path`; only `Set the adb path` on a node with no node type, such as a
 master's engine with no worker beside it), or the failed install's
-message. `foreignServer` is the adb
+message. An adb path setting that names no executable file still wins,
+and its `error` says so: `The adb path <path> is not an executable file:
+Android phones can't be found`; the node looks again within a minute. `foreignServer` is the adb
 server listening on the adb port (5037, or masond's
 `ANDROID_ADB_SERVER_PORT`) when it is another adb's (`lsof`), which the node
 logs once per pid: phones plugged in later may not be found.

@@ -1099,7 +1099,7 @@ describe('Test devices → Nodes', () => {
     await until(() => posted === 1, 'the POST')
   })
 
-  it('U23 shows the adb in use and its source under the adb path, the no-adb error beside it, and a foreign server with Restart', async () => {
+  it('U23 shows the adb in use and its source under the adb path, the no-adb error, or the setting’s when it names no adb, beside it, and a foreign server with Restart', async () => {
     const wording = {
       setting: 'this setting',
       mason: "Mason's Android SDK",
@@ -1147,6 +1147,28 @@ describe('Test devices → Nodes', () => {
     // The error icon's glyph stands before it.
     const shown = within(group).getByText(/No adb/).textContent ?? ''
     assert(shown.endsWith(error), shown)
+    assert.equal(within(group).queryByText(/^Using/), null)
+
+    // A setting that names no executable file: its error, not Using.
+    cleanup()
+    const mistyped =
+      "The adb path /opt/androd/platform-tools is not an executable file: Android phones can't be found"
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        engine: {
+          adb: {
+            path: '/opt/androd/platform-tools',
+            source: 'setting',
+            error: mistyped,
+          },
+        },
+      }),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    sheet = await screen.findByRole('dialog', { name: 'w1’s test devices' })
+    group = within(sheet).getByRole('group', { name: 'This node’s adb' })
+    const said = within(group).getByText(/The adb path/).textContent ?? ''
+    assert(said.endsWith(mistyped), said)
     assert.equal(within(group).queryByText(/^Using/), null)
 
     // No adb report at all (an older node): nothing under the field.

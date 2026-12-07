@@ -456,7 +456,8 @@ export class TestDevicesNode {
         ...(resolved.path == null ? {} : { path: resolved.path }),
         source: resolved.source,
       }
-      if (resolved.path == null)
+      if (resolved.error != null) status.error = resolved.error
+      else if (resolved.path == null)
         status.error = noAdbError({
           licencesAccepted: android != null,
           nodeType: this.state?.engine.nodeType ?? android?.nodeType,
@@ -475,7 +476,7 @@ export class TestDevicesNode {
         before?.error !== status.error
       )
         this.options.log(
-          status.path == null
+          status.path == null || status.error != null
             ? `adb: ${status.error ?? ''}`
             : `adb: using ${status.path} (${ADB_SOURCE_NAMES[status.source as keyof typeof ADB_SOURCE_NAMES]})`,
         )
@@ -613,7 +614,7 @@ export class TestDevicesNode {
     const tools = this.options.adb
     const status = this.adbStatus
     const adb = status?.path
-    if (tools == null || status == null || adb == null)
+    if (tools == null || status == null || adb == null || status.error != null)
       throw new Error(
         `${this.nodeLabel()} has no adb to restart its server with`,
       )
@@ -1281,20 +1282,21 @@ export class TestDevicesNode {
       const adb = this.adbStatus
       if (
         adb?.path != null &&
+        adb.error == null &&
         Date.now() - this.lastForeignCheck >=
           (this.options.adb?.foreignCheckMs ?? FOREIGN_CHECK_MS)
       ) {
         const foreign = await this.checkForeign(adb.path)
         if (this.adbStatus === adb) this.adbStatus = withForeign(adb, foreign)
       }
-      // No adb: looked for again now and then, so an adb put in place by
-      // hand, or a JDK installed since (a stage's tools.java, the node
-      // type's software), which lets the node install platform-tools,
-      // is found without waiting for a push.
+      // No adb, or a setting that names none: looked for again now and
+      // then, so an adb put in place by hand, or a JDK installed since (a
+      // stage's tools.java, the node type's software), which lets the node
+      // install platform-tools, is found without waiting for a push.
       const tools = this.options.adb
       if (
         tools != null &&
-        adb?.source === 'none' &&
+        (adb?.source === 'none' || adb?.error != null) &&
         Date.now() - this.lastNoneCheck >=
           (tools.foreignCheckMs ?? FOREIGN_CHECK_MS)
       ) {

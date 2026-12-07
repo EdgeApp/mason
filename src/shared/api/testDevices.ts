@@ -134,7 +134,7 @@ export type AdbSource =
 export interface AdbStatus {
   path?: string
   source: AdbSource
-  /** With no adb: `No adb on this node: …` and what to do. */
+  /** With no adb: `No adb on this node: …` and what to do; with a setting that names no executable file, that. */
   error?: string
   /** The adb server on the node's adb port, when it is another adb's. */
   foreignServer?: { pid: number; path: string }

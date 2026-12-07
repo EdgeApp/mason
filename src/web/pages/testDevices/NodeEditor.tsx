@@ -52,7 +52,7 @@ export function AdbLines({
   if (adb == null) return null
   return (
     <>
-      {adb.path == null || adb.source === 'none' ? (
+      {adb.path == null || adb.source === 'none' || adb.error != null ? (
         <p className="m-field__error">
           <Icon name="error" />
           {adb.error ?? "No adb on this node: Android phones can't be found."}

@@ -63,6 +63,8 @@ export const runProgram: AdbRun = async (file, args, options = {}) =>
 export interface ResolvedAdb {
   path?: string
   source: AdbSource
+  /** The setting's adb when it is not an executable file: what is wrong with it. */
+  error?: string
 }
 
 /** An executable regular file. */
@@ -107,7 +109,8 @@ export function adbOnPath(pathValue: string | undefined): string | undefined {
 
 /**
  * adb by the rules that need no other program: the setting (a file or
- * its directory, as given: it wins whenever set), Mason's own SDK, then
+ * its directory, as given: it wins whenever set, and says so when it
+ * names no executable file), Mason's own SDK, then
  * `ANDROID_HOME` and `ANDROID_SDK_ROOT`, then masond's own `PATH`.
  * Undefined when only the login shell may still know.
  */
@@ -122,7 +125,13 @@ export function resolveLocalAdb(input: {
       setting.endsWith('/') || directory(setting)
         ? path.join(setting, 'adb')
         : setting
-    return { path: file, source: 'setting' }
+    return executable(file)
+      ? { path: file, source: 'setting' }
+      : {
+          path: file,
+          source: 'setting',
+          error: `The adb path ${file} is not an executable file: Android phones can't be found`,
+        }
   }
   for (const candidate of masonSdkAdbs(input.dataDir))
     if (executable(candidate)) return { path: candidate, source: 'mason' }
@@ -137,13 +146,16 @@ export function resolveLocalAdb(input: {
 }
 
 /**
- * `$SHELL -l -c 'command -v adb'`, asked once and remembered: the adb a
- * login shell's `PATH` finds (Homebrew's, set up in a profile a launchd
- * service never reads). A shell that answers nothing usable within
- * `LOGIN_SHELL_MS`, or no `SHELL`, is none.
+ * `$SHELL -l -c 'command -v adb'`: the adb a login shell's `PATH` finds
+ * (Homebrew's, set up in a profile a launchd service never reads). An adb
+ * it finds is remembered while it stays executable; none (a shell that
+ * answers nothing usable within `LOGIN_SHELL_MS`, or no `SHELL`) is asked
+ * again at the next lookup, so an adb installed since is found. Lookups
+ * at once share one ask.
  */
 export class LoginShellAdb {
-  private answer: Promise<string | undefined> | undefined
+  private found: string | undefined
+  private asking: Promise<string | undefined> | undefined
   constructor(
     private readonly env: NodeJS.ProcessEnv,
     private readonly run: AdbRun = runProgram,
@@ -151,8 +163,17 @@ export class LoginShellAdb {
   ) {}
 
   async lookup(): Promise<string | undefined> {
-    this.answer ??= this.ask()
-    return await this.answer
+    if (this.found != null && executable(this.found)) return this.found
+    this.found = undefined
+    if (this.asking == null) {
+      const asking = this.ask().finally(() => {
+        if (this.asking === asking) this.asking = undefined
+      })
+      this.asking = asking
+    }
+    const found = await this.asking
+    if (found != null) this.found = found
+    return found
   }
 
   private async ask(): Promise<string | undefined> {

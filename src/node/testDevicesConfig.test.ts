@@ -2062,6 +2062,9 @@ describe("A node's adb (U21)", function () {
     assert(starts <= 2)
     // A setting wins; its directory goes first.
     const settingDir = root('adb-setting-')
+    writeFileSync(path.join(settingDir, 'adb'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o755,
+    })
     await h.node.apply(config(1, { adbPath: `${settingDir}/` }))
     await h.node.adbSettled()
     assert.deepEqual(h.node.adb, {
@@ -2075,6 +2078,18 @@ describe("A node's adb (U21)", function () {
     )
     assert(last()!.startsWith(`${settingDir}:`))
     assert.equal(asked, 1)
+    // A mistyped setting still wins, and the status says it names no adb.
+    const mistyped = path.join(settingDir, 'platform-tool')
+    const error = `The adb path ${mistyped} is not an executable file: Android phones can't be found`
+    await h.node.apply(config(2, { adbPath: mistyped }))
+    await h.node.adbSettled()
+    assert.deepEqual(h.node.adb, { path: mistyped, source: 'setting', error })
+    assert(h.lines.includes(`adb: ${error}`))
+    const restart = h.node.methods().requests?.['testDevices.restartAdb']
+    await assert.rejects(
+      async () => await Promise.resolve(restart!({}, undefined as never)),
+      /has no adb to restart its server with/,
+    )
 
     // At the next start the setting is the engine's PATH from its first run.
     const again = await harness('adb-start', {
@@ -2143,6 +2158,9 @@ describe("A node's adb (U21)", function () {
       async () => await Promise.resolve(restart({}, undefined as never)),
       /w has no adb to restart its server with/,
     )
+    writeFileSync(path.join(dir0, 'adb'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o755,
+    })
     await h.node.apply(config(1, { adbPath: path.join(dir0, 'adb') }))
     await h.node.adbSettled()
     assert.deepEqual(h.node.adb, {
