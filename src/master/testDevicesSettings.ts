@@ -67,7 +67,7 @@ const TEST_DEVICES_FIELDS = [
 ]
 
 /** A stored value without the fields the area no longer has (`wdaBundlePrefix`). */
-const current = (value: SettingValue): SettingValue =>
+export const currentTestDevices = (value: SettingValue): SettingValue =>
   Object.fromEntries(
     Object.entries(value).filter(([field]) =>
       TEST_DEVICES_FIELDS.includes(field),
@@ -149,7 +149,7 @@ export function testDevicesArea(options: {
       return out
     },
     // A WebDriverAgent bundle prefix stored before it was refused is never shown.
-    redact: current,
+    redact: currentTestDevices,
     ...(options.changed == null ? {} : { changed: options.changed }),
   }
 }
