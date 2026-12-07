@@ -1492,9 +1492,7 @@ func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, WrapErr(CodeUsage, err))
 		return
 	}
-	if f.Config.EffectiveAppID() == "" {
-		f.Config.AppID = req.DefaultAppID
-	}
+	inheritSuiteApp(&f.Config, req.DefaultAppID, req.DefaultURL)
 	if len(req.Env) > 0 {
 		if f.Config.Env == nil {
 			f.Config.Env = map[string]string{}
@@ -1772,4 +1770,20 @@ func jsonSafe(v any) any {
 		return fmt.Sprint(v)
 	}
 	return v
+}
+
+// inheritSuiteApp gives a flow that names no appId or url the suite's
+// appId and url from a flow request's defaultAppId and defaultUrl, each to
+// its own field as ExpandSuites does, so an openLink's default package
+// (the appId) is never a url. A client sends a url-only suite as
+// defaultAppId and defaultUrl both set to the url, so a daemon that
+// predates defaultUrl still runs it at that url; such a suite has no appId.
+func inheritSuiteApp(c *flow.Config, appID, url string) {
+	if c.EffectiveAppID() != "" {
+		return
+	}
+	if url != "" && appID == url {
+		appID = ""
+	}
+	c.AppID, c.URL = appID, url
 }

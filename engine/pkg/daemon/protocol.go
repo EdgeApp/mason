@@ -703,8 +703,12 @@ type StepsRequest struct {
 // FlowRequest is the body of POST /v1/devices/{dev}/flows.
 type FlowRequest struct {
 	Test *executor.TestFlowOptions `json:"test,omitempty"`
-	// DefaultAppID is inherited from a suite when its child has no app ID or URL.
+	// DefaultAppID and DefaultURL are the suite's appId and url, inherited
+	// by a child flow that has neither. DefaultAppID carries the url when
+	// the suite has no appId, as before DefaultURL, so an older daemon
+	// still runs a url-only suite; DefaultURL equal to it marks that case.
 	DefaultAppID string            `json:"defaultAppId,omitempty"`
+	DefaultURL   string            `json:"defaultUrl,omitempty"`
 	File         string            `json:"file,omitempty"`
 	YAML         string            `json:"yaml,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
