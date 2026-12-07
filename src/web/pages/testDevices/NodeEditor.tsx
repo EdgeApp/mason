@@ -10,16 +10,25 @@
 // JSON (the shaping secrets' names listed), and a lease maximum; Unshare
 // drops it (a leased one waits for its lease, shown with no controls and
 // kept out of later saves), and "Unshare and end lease" ends the lease
-// first. The screen takes a name and a description. Below the list: the
-// adb path, with the adb the node uses (or why it has none) and "Restart
-// adb server" when another adb's server holds the adb port. Edits to any
-// device are kept while another is chosen; Save is one PUT of the whole
-// configuration. "Build again" rebuilds WebDriverAgent for a node whose
-// build failed or is ready. The node is read again every 3 s while the
-// editor is open, so a phone allowed meanwhile turns ready in place. At
+// first. The screen takes a name and a description. Below the list and
+// details: the adb path, with the adb the node uses (or why it has none)
+// and "Restart adb server" when another adb's server holds the adb port,
+// then the node's applied and WebDriverAgent state. Edits to any device are
+// kept while another is chosen (one shared only in the form stays listed,
+// Not connected, if its node stops listing it); Save is one PUT of the
+// whole configuration. "Build again" rebuilds WebDriverAgent for a node
+// whose build failed or is ready. The node is read again every 3 s while
+// the editor is open, so a phone allowed meanwhile turns ready in place. At
 // phone width one pane shows: the list, or the chosen device with
-// "Devices" to go back.
-import { useRef, useState, type JSX, type KeyboardEvent } from 'react'
+// "Devices" to go back; focus follows to the device's heading and back to
+// its row.
+import {
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type KeyboardEvent,
+} from 'react'
 import { asUnknown } from 'cleaners'
 import {
   ADB_SOURCE_NAMES,
@@ -231,22 +240,22 @@ export interface DeviceEntry {
 }
 
 /**
- * A row's title: its name as edited or stored, the screen's own title,
- * the name or model its node lists, what it was last seen as, its
- * description; its id only when nothing is known of it.
+ * A row's title: its name as edited (or stored, with no draft), the
+ * screen's own title, the name or model its node lists, what it was last
+ * seen as, its description as edited (or stored); its id only when nothing
+ * is known of it. A name or description cleared in the draft is cleared.
  */
 export function titleOf(entry: DeviceEntry): string {
   const seen = entry.stored?.lastSeen
+  const draft = entry.draft
   const named = [
-    entry.draft?.name,
-    entry.stored?.name,
+    draft == null ? entry.stored?.name : draft.name,
     entry.id === COMPUTER_DEVICE ? SCREEN : undefined,
     entry.found?.name,
     entry.found?.model,
     seen?.name,
     seen?.model,
-    entry.draft?.description,
-    entry.stored?.description,
+    draft == null ? entry.stored?.description : draft.description,
   ].find(
     // A mock's or an emulator's name can be its id: that names nothing more.
     (part) => part != null && part.trim() !== '' && part.trim() !== entry.id,
@@ -557,7 +566,9 @@ function DeviceDetails({
   return (
     <div className="m-stack">
       <div className="m-testdevices__heading">
-        <h3 className="m-t-headline">{title}</h3>
+        <h3 className="m-t-headline" tabIndex={-1}>
+          {title}
+        </h3>
         {title !== entry.id && <code className="m-secondary">{entry.id}</code>}
         {descriptors !== '' && (
           <span className="m-secondary">{descriptors}</span>
@@ -616,9 +627,10 @@ function DeviceDetails({
 }
 
 /**
- * The list's rows from a node's view and the form's edits (`undefined`
- * for a device unshared there): found devices, then shared ones the
- * engine does not list now, then the node's screen.
+ * The list's rows from a node's view and the form's edits (`null` for a
+ * device unshared there): found devices, then shared ones the engine does
+ * not list now, then ones shared only in the form that it no longer lists
+ * (an adb blip), then the node's screen.
  */
 export function entriesOf(
   view: NodeDevicesView,
@@ -642,10 +654,16 @@ export function entriesOf(
         edit !== undefined && !sameDraft(edit ?? undefined, read.get(id)),
     }
   }
-  const ids = [
+  const listed = [
     ...view.discovered.map((device) => device.id),
     ...view.shared.map((device) => device.id).filter((id) => !found.has(id)),
-  ].filter((id) => id !== COMPUTER_DEVICE)
+  ]
+  const known = new Set(listed)
+  // A draft with no stored row stays, Not connected, so it is still saved.
+  const drafted = Object.keys(edits).filter(
+    (id) => edits[id] != null && !known.has(id),
+  )
+  const ids = [...listed, ...drafted].filter((id) => id !== COMPUTER_DEVICE)
   return [...ids, COMPUTER_DEVICE].map(entry)
 }
 
@@ -661,12 +679,26 @@ export function NodeEditor({
   const narrow = useMedia(NARROW)
   const read = useNodeView(fingerprint, { every: rereading.ms })
   const secrets = useResource(TEST_SECRETS_SETTINGS_PATH, asTestSecretsSetting)
-  const view = read.data
+  // The view a save or an end of lease answered, shown over the read it
+  // followed until the next read lands, so saved fields never show old.
+  const [answered, setAnswered] = useState<{
+    view: NodeDevicesView
+    over: NodeDevicesView | undefined
+  }>()
+  const lastRead = useRef(read.data)
+  lastRead.current = read.data
+  const view =
+    answered != null && answered.over === read.data ? answered.view : read.data
   // The form's edits by device, kept while another device is chosen: a
   // draft, or null for a device unshared here. Until a save they stand
   // over the node's configuration as each read gives it.
   const [edits, setEdits] = useState<Record<string, DraftDevice | null>>({})
   const [selected, setSelected] = useState<string | undefined>()
+  // At phone width: the list shown again, the chosen device kept.
+  const [listing, setListing] = useState(false)
+  // Where focus goes once a pane change at phone width has rendered.
+  const focusNext = useRef<'details' | 'list' | undefined>(undefined)
+  const editor = useRef<HTMLDivElement>(null)
   const [typedAdbPath, setAdbPath] = useState<string | undefined>()
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState<string | undefined>()
@@ -676,6 +708,25 @@ export function NodeEditor({
   const dirty = entries.some((entry) => entry.unsaved) || typedAdbPath != null
   const adbPath = typedAdbPath ?? view?.engine.adbPath ?? ''
   const chosen = entries.find((entry) => entry.id === selected)
+  // The chosen device left the list with no draft: nothing is chosen.
+  if (view != null && selected != null && chosen == null) setSelected(undefined)
+  const choose = (id: string): void => {
+    if (narrow) focusNext.current = 'details'
+    setSelected(id)
+    setListing(false)
+  }
+  useEffect(() => {
+    const to = focusNext.current
+    if (to == null) return
+    focusNext.current = undefined
+    editor.current
+      ?.querySelector<HTMLElement>(
+        to === 'details'
+          ? '.m-testdevices__heading h3'
+          : '[role="option"][aria-selected="true"]',
+      )
+      ?.focus()
+  })
   const edit = (id: string, draft: DraftDevice | null): void =>
     setEdits((current) => ({ ...current, [id]: draft }))
   const screenSecrets =
@@ -688,18 +739,23 @@ export function NodeEditor({
     const wrong = Object.keys(input.errors)[0]
     if (wrong != null) {
       // The first device with an error is shown with it.
-      setSelected(wrong.slice(0, wrong.lastIndexOf('.')))
+      choose(wrong.slice(0, wrong.lastIndexOf('.')))
       return
     }
     setBusy(true)
     setFailure(undefined)
     try {
-      await client.put(nodeDevicesPath(fingerprint), asNodeDevicesView, {
-        body: {
-          devices: input.devices,
-          engine: adbPath.trim() === '' ? {} : { adbPath: adbPath.trim() },
+      const saved = await client.put(
+        nodeDevicesPath(fingerprint),
+        asNodeDevicesView,
+        {
+          body: {
+            devices: input.devices,
+            engine: adbPath.trim() === '' ? {} : { adbPath: adbPath.trim() },
+          },
         },
-      })
+      )
+      setAnswered({ view: saved, over: lastRead.current })
       toast({
         text: `Saved ${view?.node.name ?? 'the node'}`,
         icon: 'check_circle',
@@ -715,11 +771,13 @@ export function NodeEditor({
   }
   const endAndUnshare = async (id: string): Promise<void> => {
     setBusy(true)
+    setFailure(undefined)
     try {
-      await client.delete(
+      const ended = await client.delete(
         `${nodeDevicePath(fingerprint, id)}?endLeases=true`,
         asNodeDevicesView,
       )
+      setAnswered({ view: ended, over: lastRead.current })
       toast({ text: 'Unshared, and its lease ended', icon: 'check_circle' })
       setEnding(undefined)
       setEdits((current) => {
@@ -770,7 +828,12 @@ export function NodeEditor({
   const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
   const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
   // At phone width one pane shows: the chosen device's, else the list.
-  const pane = narrow ? (chosen == null ? 'list' : 'details') : 'both'
+  const pane = narrow
+    ? chosen == null || listing
+      ? 'list'
+      : 'details'
+    : 'both'
+  const endingEntry = entries.find((entry) => entry.id === ending)
   return (
     <>
       <Sheet
@@ -802,35 +865,13 @@ export function NodeEditor({
           </p>
         ) : (
           <div className="m-stack m-stack--lg">
-            <div className="m-row" aria-label="State">
-              {applied != null && (
-                <StatusPill status={applied.status} label={applied.label} />
-              )}
-              {/* The Xcode first: a failed build's error can be long. */}
-              {wda != null && view.wda?.xcode != null && (
-                <span className="m-secondary">{view.wda.xcode}</span>
-              )}
-              {wda != null && (
-                <StatusPill status={wda.status} label={wda.label} />
-              )}
-              {rebuild && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon="refresh"
-                  busy={busy}
-                  onClick={() => void buildAgain()}
-                >
-                  Build again
-                </Button>
-              )}
-            </div>
             {failure != null && (
               <p className="m-field__error" role="alert">
                 {failure}
               </p>
             )}
             <div
+              ref={editor}
               className={cx(
                 'm-testdevices__editor',
                 pane !== 'both' && 'm-testdevices__editor--one',
@@ -846,7 +887,7 @@ export function NodeEditor({
                   <DeviceList
                     entries={entries}
                     selected={selected}
-                    onChoose={setSelected}
+                    onChoose={choose}
                   />
                 </section>
               )}
@@ -858,7 +899,10 @@ export function NodeEditor({
                         size="sm"
                         variant="plain"
                         icon="chevron_left"
-                        onClick={() => setSelected(undefined)}
+                        onClick={() => {
+                          focusNext.current = 'list'
+                          setListing(true)
+                        }}
                       >
                         Devices
                       </Button>
@@ -933,13 +977,38 @@ export function NodeEditor({
                 />
               </div>
             )}
+            {pane !== 'details' && (
+              <div className="m-row" aria-label="State">
+                {applied != null && (
+                  <StatusPill status={applied.status} label={applied.label} />
+                )}
+                {/* The Xcode first: a failed build's error can be long. */}
+                {wda != null && view.wda?.xcode != null && (
+                  <span className="m-secondary">{view.wda.xcode}</span>
+                )}
+                {wda != null && (
+                  <StatusPill status={wda.status} label={wda.label} />
+                )}
+                {rebuild && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="refresh"
+                    busy={busy}
+                    onClick={() => void buildAgain()}
+                  >
+                    Build again
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         )}
       </Sheet>
       <Alert
         open={ending != null}
         title="Unshare and end its lease?"
-        message={`${ending ?? ''} is leased or reserved. Its holder loses it now.`}
+        message={`${endingEntry == null ? (ending ?? '') : titleOf(endingEntry)} is leased or reserved. Its holder loses it now.`}
         confirm="Unshare and end lease"
         tone="danger"
         busy={busy}
