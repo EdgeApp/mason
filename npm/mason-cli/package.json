@@ -1,6 +1,6 @@
 {
   "name": "@edge.app/mason-cli",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Mason's command line, mason, and its JavaScript client: run Maestro flows and drive devices one command at a time through a local daemon.",
   "keywords": [
     "mason",
