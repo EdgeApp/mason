@@ -35,7 +35,7 @@ export function fakeConnectKey(): {
 export function fakeSigningCertificate(
   commonName: string,
   team: string,
-  options: { csr?: string; days?: number } = {},
+  options: { csr?: string; days?: number; uid?: string } = {},
 ): { certificate: string; privateKey?: string } {
   const dir = mkdtempSync(path.join(tmpdir(), 'fake-apple-cert-'))
   try {
@@ -97,7 +97,7 @@ export function fakeSigningCertificate(
       '-extfile',
       'ext.cnf',
       '-subj',
-      `/CN=${commonName}/OU=${team}/O=Fake Team/C=US`,
+      `${options.uid == null ? '' : `/UID=${options.uid}`}/CN=${commonName}/OU=${team}/O=Fake Team/C=US`,
       '-out',
       'cert.pem',
     ])
@@ -109,6 +109,13 @@ export function fakeSigningCertificate(
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+/** A field of an X.509 subject as Node prints it, one `name=value` a line. */
+const field = (subject: string, name: string): string | undefined =>
+  subject
+    .split('\n')
+    .find((line) => line.startsWith(`${name}=`))
+    ?.slice(name.length + 1)
 
 async function body(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = []
@@ -313,14 +320,36 @@ export class FakeAppleConnect {
     return { status: 200, headers, json: { data: this.bundleIds.get(id) } }
   }
 
-  /** The team whose key signed the request's JWT, if one did. */
-  private authorized(req: IncomingMessage): string | undefined {
+  /** The team and key that signed the request's JWT, if one did. */
+  private authorized(
+    req: IncomingMessage,
+  ): { team: string; keyId: string } | undefined {
     for (const { team, key } of [
       { team: this.team, key: this.key },
       ...this.teamKeys,
     ])
-      if (this.signedBy(req, key)) return team
+      if (this.signedBy(req, key)) return { team, keyId: key.keyId }
     return undefined
+  }
+
+  /**
+   * The key's current development certificate: Apple allows one per API
+   * key, and its subject's UID is the key's ID.
+   */
+  currentDevelopment(keyId: string): Doc | undefined {
+    const now = Date.now()
+    return [...this.certificates.values()].find(
+      (item) =>
+        item.attributes.certificateType === 'DEVELOPMENT' &&
+        item.attributes.activated !== false &&
+        Date.parse(item.attributes.expirationDate as string) > now &&
+        field(
+          new X509Certificate(
+            Buffer.from(item.attributes.certificateContent as string, 'base64'),
+          ).subject,
+          'UID',
+        ) === keyId,
+    )
   }
 
   private signedBy(
@@ -408,7 +437,8 @@ export class FakeAppleConnect {
     // The developer site's own API, with the Apple ID session's cookie.
     const portalBundle = /^\/services-account\/v1\/bundleIds\/([^/]+)$/.exec(p)
     if (portalBundle != null) return this.portal(req, portalBundle[1]!, json)
-    const team = this.authorized(req)
+    const signer = this.authorized(req)
+    const team = signer?.team
     if (team != null) call.team = team
     if (team == null)
       return {
@@ -450,8 +480,11 @@ export class FakeAppleConnect {
     // Certificates.
     if (p === '/v1/certificates' && method === 'GET') {
       const serial = url.searchParams.get('filter[serialNumber]')
+      const types = url.searchParams.get('filter[certificateType]')?.split(',')
       const items = [...this.certificates.values()].filter(
-        (item) => serial == null || item.attributes.serialNumber === serial,
+        (item) =>
+          (serial == null || item.attributes.serialNumber === serial) &&
+          (types == null || types.includes(item.attributes.certificateType)),
       )
       return { status: 200, json: this.page(url, items) }
     }
@@ -469,6 +502,24 @@ export class FakeAppleConnect {
           },
         }
       const kind = data!.attributes.certificateType as string
+      if (
+        kind === 'DEVELOPMENT' &&
+        this.currentDevelopment(signer!.keyId) != null
+      )
+        return {
+          status: 409,
+          json: {
+            errors: [
+              {
+                status: '409',
+                code: 'ENTITY_ERROR',
+                title: 'There is a problem with the request entity',
+                detail:
+                  'You already have a current Development certificate or a pending certificate request.',
+              },
+            ],
+          },
+        }
       const name =
         kind === 'DEVELOPMENT'
           ? 'Apple Development: Fake Developer (XYZ1234567)'
@@ -477,21 +528,11 @@ export class FakeAppleConnect {
             : `Apple Distribution: Fake Team (${team})`
       const made = fakeSigningCertificate(name, team, {
         csr: data!.attributes.csrContent as string,
+        // A key's development certificate carries the key's ID.
+        ...(kind === 'DEVELOPMENT' ? { uid: signer!.keyId } : {}),
       })
-      const der = new X509Certificate(made.certificate).raw
       const item = this.addCertificate(made.certificate)
-      return {
-        status: 201,
-        json: {
-          data: {
-            ...item,
-            attributes: {
-              ...item.attributes,
-              certificateContent: der.toString('base64'),
-            },
-          },
-        },
-      }
+      return { status: 201, json: { data: item } }
     }
     // Bundle IDs and capabilities.
     if (p === '/v1/bundleIds' && method === 'GET') {
@@ -985,16 +1026,28 @@ export class FakeAppleConnect {
     }
   }
 
-  /** A certificate Apple lists, by its PEM. */
+  /** A certificate Apple lists, by its PEM, with its type from its common name. */
   addCertificate(pem: string, id = this.id('CERT')): Doc {
     const certificate = new X509Certificate(pem)
+    const commonName = field(certificate.subject, 'CN') ?? ''
     const item = {
       type: 'certificates',
       id,
       attributes: {
         serialNumber: certificate.serialNumber.toUpperCase(),
         name: certificate.subject,
+        certificateType:
+          /^(Apple Development|iPhone Developer|Mac Developer):/.test(
+            commonName,
+          )
+            ? 'DEVELOPMENT'
+            : /^Developer ID Application:/.test(commonName)
+              ? 'DEVELOPER_ID_APPLICATION'
+              : /^Developer ID Installer:/.test(commonName)
+                ? 'DEVELOPER_ID_INSTALLER'
+                : 'DISTRIBUTION',
         expirationDate: new Date(certificate.validTo).toISOString(),
+        certificateContent: certificate.raw.toString('base64'),
       },
     }
     this.certificates.set(id, item)

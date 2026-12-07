@@ -15,7 +15,11 @@ import type {
   WdaStatus,
 } from '../shared/api/testDevices.js'
 import { cluster, type Cluster } from '../test/cluster.js'
-import { FakeAppleConnect, fakeConnectKey } from '../test/fakeAppleConnect.js'
+import {
+  FakeAppleConnect,
+  fakeConnectKey,
+  fakeSigningCertificate,
+} from '../test/fakeAppleConnect.js'
 import { fakeEngineBinary, setFakeAdminListing } from '../test/fakeEngine.js'
 import { MasterDatabase } from './database.js'
 import type { Jobs } from './jobs.js'
@@ -733,13 +737,13 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     assert.match(u.devices.view('mldsa65:w').wda!.error!, /w is not connected/)
     // Apple failing is the status too, and retried later.
     u.registry.links.set('mldsa65:w', link)
-    u.apple.refuseCertificates = 'Too many certificates'
-    u.database.db.prepare('UPDATE apple_certificates SET revoked=1').run()
+    u.apple.unsignedAgreements.add(TEAM)
     await u.wda.check('mldsa65:w', { force: true })
     assert.match(
       u.devices.view('mldsa65:w').wda!.error!,
-      /Signing WebDriverAgent with team ABCDE12345 failed: .*Too many certificates/,
+      /Signing WebDriverAgent with team ABCDE12345 failed: .*required agreement/,
     )
+    u.apple.unsignedAgreements.delete(TEAM)
     // Unsharing the iPhone forgets it; a removed node too.
     u.devices.put(manager, 'mldsa65:w', UDID, {})
     await u.devices.remove(manager, 'mldsa65:w', UDID, false)
@@ -794,6 +798,61 @@ describe('WebDriverAgent signed with the master’s Apple team', function () {
     assert.equal(status.error, needs)
     assert.equal(status.xcode, undefined)
     assert(!('xcode' in status))
+  })
+
+  it('U15 Apple’s 409 on the development certificate names the key’s current one and what to do, in the status and a notice until a certificate is held; with none found, Apple’s text follows', async () => {
+    const u = await unit()
+    u.macOS.set('mldsa65:w', true)
+    // Another master made the key's development certificate.
+    const elsewhere = u.apple.addCertificate(
+      fakeSigningCertificate(
+        'Apple Development: Created via API (ELSEWHERE1)',
+        TEAM,
+        { uid: 'FAKEKEY123' },
+      ).certificate,
+    )
+    const link = await u.connect('mldsa65:w')
+    u.share('mldsa65:w', iphone(UDID))
+    await until(
+      () => u.devices.view('mldsa65:w').wda?.state === 'failed',
+      20_000,
+      'the failed status',
+    )
+    const expires = elsewhere.attributes.expirationDate.slice(0, 10)
+    const message = `App Store Connect allows one current development certificate per API key, and team ${TEAM}'s key FAKEKEY123 already has one: Apple Development: Created via API (ELSEWHERE1) (${elsewhere.id}), expires ${expires}. Import its .p12 into this master (Settings → Apple → Certificates, or POST /api/v2/apple/certificates), or revoke it at Apple if nothing uses it. Another Mason master that shares this team key may hold it.`
+    assert.equal(u.devices.view('mldsa65:w').wda!.error, message)
+    assert.equal(link.builds().length, 0)
+    assert.deepEqual(
+      u.service.notices().filter((notice) => notice.startsWith('App Store')),
+      [message],
+    )
+    // Revoked at Apple: the next check makes one, and the notice goes.
+    u.apple.certificates.clear()
+    await u.wda.check('mldsa65:w', { force: true })
+    await until(() => link.builds().length === 1, 20_000, 'a build')
+    assert.deepEqual(
+      u.service.notices().filter((notice) => notice.startsWith('App Store')),
+      [],
+    )
+    // A 409 with no holder listed: Apple's own words after the instructions.
+    u.apple.certificates.clear()
+    u.database.db.prepare('UPDATE apple_certificates SET revoked=1').run()
+    u.apple.refuseCertificates = 'A pending certificate request.'
+    u.wda.built('mldsa65:w', {
+      buildId: link.builds()[0]!.buildId,
+      builds: [{ osVersion: '18.6', digest: 'a'.repeat(64) }],
+      at: 1,
+    })
+    await u.wda.check('mldsa65:w', { force: true })
+    const error = u.devices.view('mldsa65:w').wda!.error!
+    assert.match(
+      error,
+      /^App Store Connect allows one current development certificate per API key, and team ABCDE12345's key FAKEKEY123 already has one\. Import its \.p12 .* may hold it\. Apple said: POST \/v1\/certificates: HTTP 409: .*A pending certificate request\.$/,
+    )
+    assert.deepEqual(
+      u.service.notices().filter((notice) => notice.startsWith('App Store')),
+      [error],
+    )
   })
 
   it('builds the master’s own engine in process', async () => {

@@ -38,6 +38,10 @@ export const APPLE_SETUP_PATH = '/api/v2/apple/setup'
 export const appleTeamConnectionPath = (team: string): string =>
   `/api/v2/apple/teams/${encodeURIComponent(team)}/connection`
 
+/** `POST /api/v2/apple/teams/:team/own-key`: gives a team a key of this master's own. */
+export const appleTeamOwnKeyPath = (team: string): string =>
+  `/api/v2/apple/teams/${encodeURIComponent(team)}/own-key`
+
 /** The settings areas the page reads. */
 export type SettingsArea =
   | 'github'
@@ -405,6 +409,17 @@ export const asAppleSetupResult = asObject<AppleSetupResult>({
   team: asObject({ id: asString, name: asString }),
   key: asString,
   certificate: asString,
+})
+
+/** What `POST /api/v2/apple/teams/:team/own-key` answers: the team and its new key. */
+export interface AppleTeamOwnKey {
+  team: { id: string; name: string }
+  keyId: string
+}
+
+export const asAppleTeamOwnKey = asObject<AppleTeamOwnKey>({
+  team: asObject({ id: asString, name: asString }),
+  keyId: asString,
 })
 
 /** What `POST /api/v2/apple/teams/:team/connection` answers. */

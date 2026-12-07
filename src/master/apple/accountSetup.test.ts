@@ -11,6 +11,7 @@ import {
   fakeSigningCertificate,
 } from '../../test/fakeAppleConnect.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
+import { appleSigning, keyOrigins } from '../reads.js'
 import { localOperator } from '../roles.js'
 import type {
   CertificateKind,
@@ -36,14 +37,26 @@ function harness(
   setup: AppleSetup
   keys: Map<
     string,
-    { issuerId: string; keyId: string; privateKey: string; name: string }
+    {
+      issuerId: string
+      keyId: string
+      privateKey: string
+      name: string
+      createdByMason?: true
+    }
   >
   certificates: CertificateView[]
 } {
   const apple = new FakeAppleWebSession()
   const keys = new Map<
     string,
-    { issuerId: string; keyId: string; privateKey: string; name: string }
+    {
+      issuerId: string
+      keyId: string
+      privateKey: string
+      name: string
+      createdByMason?: true
+    }
   >()
   const certificates: CertificateView[] = []
   const setupOptions: AppleSetupOptions = {
@@ -101,6 +114,8 @@ describe('Apple setup from an Apple ID', () => {
     assert.equal(stored.issuerId, apple.teams[0]!.publicProviderId)
     assert.equal(stored.keyId, result.keyId)
     assert.match(stored.privateKey, /BEGIN PRIVATE KEY/)
+    // Marked as Mason's own key, so Settings → Apple does not call it shared.
+    assert.equal(stored.createdByMason, true)
     assert.equal(apple.keys[0]!.nickname, 'Mason AbCdEfGh')
     assert.equal(certificates.length, 1)
     // The only team is already the session's: no switch.
@@ -1481,5 +1496,277 @@ describe('Apple setup on a master', function () {
     master.projects.removeApp(admin, 'edge', 'app.example.restart')
     master.projects.removeApp(admin, 'edge', 'app.example.restart2')
     assert.deepEqual(missing(), [])
+  })
+})
+
+describe('Whose team key it is, on a master', function () {
+  this.timeout(60_000)
+  const appleId = 'builds@example.com'
+  const password = 'Apple-Password-9'
+  const admin = { role: 'admin' as const, label: 'paul' }
+  const TEAM_A = 'ABCDE12345'
+  const TEAM_B = 'FGHIJ67890'
+  const keyA = fakeConnectKey()
+  const keyB = { ...fakeConnectKey(), keyId: 'HANDKEYB01' }
+  const apple = new FakeApple(appleId, password)
+  const web = new FakeAppleWebSession()
+  const connect = new FakeAppleConnect(keyA, TEAM_A)
+  let c: Cluster
+  before(async () => {
+    await apple.start()
+    await connect.start()
+    connect.teamKeys.push({ team: TEAM_B, key: keyB })
+    apple.web = web
+    web.teams = [
+      {
+        providerId: 1,
+        publicProviderId: keyA.issuerId,
+        name: 'Team A',
+        teamId: TEAM_A,
+      },
+      {
+        providerId: 2,
+        publicProviderId: keyB.issuerId,
+        name: 'Team B',
+        teamId: TEAM_B,
+      },
+    ]
+    c = await cluster(
+      mkdtempSync(
+        path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'key-origin-'),
+      ),
+      {
+        workers: [],
+        master: { testEndpoints: true },
+        masterOptions: { appleEndpoints: apple.endpoints },
+      },
+    )
+    const master = c.master.master!
+    // A's key is this master's by name; B's was entered by hand.
+    web.keys.push(
+      {
+        id: keyA.keyId,
+        nickname: master.appleSetup.keyName,
+        active: true,
+        team: 1,
+        downloaded: true,
+      },
+      {
+        id: keyB.keyId,
+        nickname: 'Edge shared',
+        active: true,
+        team: 2,
+        downloaded: true,
+      },
+    )
+    // Both stored by hand, as PUT /api/v2/settings/apple stores them.
+    const put = await c.api('PUT', '/api/v2/settings/apple', {
+      endpoints: connect.endpoints,
+      teams: {
+        [TEAM_A]: { ...keyA, name: 'Team A' },
+        [TEAM_B]: { ...keyB, name: 'Team B' },
+      },
+    })
+    assert.equal(put.status, 200, put.text)
+  })
+  after(async () => {
+    await c?.close()
+    await connect.close()
+    await apple.close()
+  })
+
+  const signInTrusted = async (): Promise<void> => {
+    apple.twoFactor = false
+    const from = web.calls.length
+    const status = await c.master.master!.appleSignIn(admin, appleId, password)
+    assert.equal(status.state, 'signedIn')
+    await c.until(
+      () =>
+        web.calls
+          .slice(from)
+          .includes('POST /services-account/QH65B2/account/listTeams.action'),
+      20_000,
+      'the teams read',
+    )
+    await c.until(
+      () => c.master.master!.appleTeamsInSetup().length === 0,
+      20_000,
+      'the team setups',
+    )
+  }
+  const origins = async (): Promise<Record<string, string | undefined>> =>
+    Object.fromEntries(
+      ((await appleSigning(c.master.master!)).setup?.configured ?? []).map(
+        (entry) => [entry.id, entry.keyOrigin],
+      ),
+    )
+  const stored = (): Record<string, { keyId: string; createdByMason?: true }> =>
+    c.master.master!.storedAppleTeams()
+  const switches = (from: number): number =>
+    web.calls.slice(from).filter((call) => call === 'POST /olympus/v1/session')
+      .length
+  const keyReads = (from: number): number =>
+    web.calls.slice(from).filter((call) => call === 'GET /iris/v1/apiKeys')
+      .length
+
+  it('U16 signed out every hand-stored key is unknown; signed in each team’s key is read under its own team: this master’s name is mason, another is other; within 60 s Apple is not asked again', async () => {
+    const master = c.master.master!
+    assert.deepEqual(await keyOrigins(master, false), {
+      [TEAM_A]: 'unknown',
+      [TEAM_B]: 'unknown',
+    })
+    assert.equal((await appleSigning(master)).setup, undefined)
+    await signInTrusted()
+    const from = web.calls.length
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'other' })
+    assert.equal(keyReads(from), 2)
+    assert(switches(from) >= 1)
+    const again = web.calls.length
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'other' })
+    assert.equal(keyReads(again), 0)
+    assert.equal(switches(again), 0)
+    // A key the team no longer lists is not this master's.
+    web.keys.find((key) => key.id === keyB.keyId)!.id = 'GONEKEYB01'
+    await master.settings.set(admin, 'apple', { disconnected: [] })
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'other' })
+    web.keys.find((key) => key.id === 'GONEKEYB01')!.id = keyB.keyId
+    // The teams cannot be read: nothing is known.
+    web.refuse = 403
+    web.refusePath = /listTeams/
+    await master.settings.set(admin, 'apple', { disconnected: [] })
+    assert.deepEqual(await keyOrigins(master, true), {
+      [TEAM_A]: 'unknown',
+      [TEAM_B]: 'unknown',
+    })
+    web.refuse = undefined
+    web.refusePath = undefined
+    await master.settings.set(admin, 'apple', { disconnected: [] })
+  })
+
+  it('U16 while a team is set up the page asks Apple nothing more; a read queued then runs after the setup', async () => {
+    const master = c.master.master!
+    let release!: () => void
+    web.hold = {
+      path: /^\/iris\/v1\/apiKeys$/,
+      until: new Promise<void>((resolve) => {
+        release = resolve
+      }),
+    }
+    const from = web.calls.length
+    const setup = master.setupAppleTeam(admin, TEAM_B)
+    await c.until(
+      () => keyReads(from) === 1 || undefined,
+      20_000,
+      'the setup reading its keys',
+    )
+    const during = web.calls.length
+    // Nothing read since the area changed: unknown, and nothing asked.
+    assert.deepEqual(await origins(), {
+      [TEAM_A]: 'unknown',
+      [TEAM_B]: 'unknown',
+    })
+    const queued = master.appleKeyNames()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(switches(during), 0)
+    assert.equal(keyReads(during), 0)
+    web.hold = undefined
+    release()
+    const result = await setup
+    assert.equal(result.key, 'kept')
+    const names = await queued
+    assert.equal(names[TEAM_B]?.[keyB.keyId], 'Edge shared')
+    assert.equal(names[TEAM_A]?.[keyA.keyId], master.appleSetup.keyName)
+    assert(keyReads(during) >= 2)
+  })
+
+  it('U16 a key setup creates is stored as Mason’s through the apple area, and keeps the flag through another team’s new key', async () => {
+    const master = c.master.master!
+    // A's key is gone at Apple: setup replaces this master's key with a new one.
+    const fresh = { ...fakeConnectKey(), keyId: 'NEWKEYA001' }
+    fresh.issuerId = keyA.issuerId
+    connect.teamKeys.push({ team: TEAM_A, key: fresh })
+    web.keys.find((key) => key.id === keyA.keyId)!.active = false
+    web.nextKeys.push({ keyId: fresh.keyId, privateKey: fresh.privateKey })
+    const result = await master.setupAppleTeam(admin, TEAM_A)
+    assert.equal(result.keyId, 'NEWKEYA001')
+    assert.equal(stored()[TEAM_A]!.keyId, 'NEWKEYA001')
+    assert.equal(stored()[TEAM_A]!.createdByMason, true)
+    assert.equal(stored()[TEAM_B]!.createdByMason, undefined)
+    // The API's read says so, and a GET-then-PUT keeps it.
+    const shown = await c.api('GET', '/api/v2/settings/apple')
+    assert.equal(shown.json.teams[TEAM_A].createdByMason, true)
+    const put = await c.api('PUT', '/api/v2/settings/apple', {
+      teams: Object.fromEntries(
+        Object.entries(
+          shown.json.teams as Record<string, Record<string, unknown>>,
+        ).map(([team, entry]) => [
+          team,
+          { ...entry, privateKey: { keep: true } },
+        ]),
+      ),
+    })
+    assert.equal(put.status, 200, put.text)
+    assert.equal(stored()[TEAM_A]!.createdByMason, true)
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'other' })
+  })
+
+  it('U17 "Make this master its own key" needs the setup permission and the Apple ID; it revokes only this master’s keys and stores the new one as Mason’s', async () => {
+    const master = c.master.master!
+    const developer = master.keys.create(localOperator, {
+      role: 'developer',
+      name: 'own key developer',
+    }).token
+    const route = `/api/v2/apple/teams/${TEAM_B}/own-key`
+    const refused = await c.api('POST', route, {}, developer)
+    assert.equal(refused.status, 403, refused.text)
+    // This master's earlier key for B, which the new one replaces.
+    web.keys.push({
+      id: 'OLDMASONB1',
+      nickname: master.appleSetup.keyName,
+      active: true,
+      team: 2,
+      downloaded: true,
+    })
+    const made = await c.api('POST', route, {})
+    assert.equal(made.status, 200, made.text)
+    assert.deepEqual(made.json.team, { id: TEAM_B, name: 'Team B' })
+    const created = web.keys.find((key) => key.id === made.json.keyId)!
+    assert.equal(created.nickname, master.appleSetup.keyName)
+    assert.equal(created.team, 2)
+    assert.equal(web.keys.find((key) => key.id === 'OLDMASONB1')!.active, false)
+    assert.equal(web.keys.find((key) => key.id === keyB.keyId)!.active, true)
+    assert.equal(stored()[TEAM_B]!.keyId, made.json.keyId)
+    assert.equal(stored()[TEAM_B]!.createdByMason, true)
+    assert.equal(stored()[TEAM_A]!.createdByMason, true)
+    assert.deepEqual(await origins(), { [TEAM_A]: 'mason', [TEAM_B]: 'mason' })
+    assert.equal(
+      master.database.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM audit WHERE action='apple.ownKey' AND target=?",
+        )
+        .get(TEAM_B)!.n,
+      1,
+    )
+    // A team this Apple ID is not in, or that App Store Connect does not list.
+    const unknown = await c.api(
+      'POST',
+      '/api/v2/apple/teams/ZZZZZ99999/own-key',
+      {},
+    )
+    assert.equal(unknown.status, 400)
+    assert.match(unknown.text, /not in team ZZZZZ99999/)
+    web.teams[1]!.inConnect = false
+    const unlisted = await c.api('POST', route, {})
+    assert.match(unlisted.text, /lists no team for Team B/)
+    web.teams[1]!.inConnect = true
+    // Signed out: 409.
+    await master.apple.signOut()
+    const signedOut = await c.api('POST', route, {})
+    assert.equal(signedOut.status, 409)
+    assert.match(signedOut.text, /Sign in to the Apple ID first/)
+    assert.deepEqual(await keyOrigins(master, false), {
+      [TEAM_A]: 'mason',
+      [TEAM_B]: 'mason',
+    })
   })
 })
