@@ -190,9 +190,41 @@ export function masonfileCommits(
   )
 }
 
+/**
+ * Whose each stored team key is: `mason` when Mason made it (the stored
+ * flag), else, with the Apple ID signed in, by the name App Store Connect
+ * gives the key (this master's `Mason <fp>` is `mason`; any other name, or a
+ * key the team no longer lists, is `other`); else `unknown`. While a team
+ * is set up only names already read are used, so nothing joins Apple's
+ * queue behind the setup.
+ */
+export async function keyOrigins(
+  master: Master,
+  signedIn: boolean,
+): Promise<Record<string, 'mason' | 'other' | 'unknown'>> {
+  const stored = master.storedAppleTeams()
+  const names = signedIn
+    ? await master.appleKeyNames({
+        cachedOnly: master.appleTeamsInSetup().length > 0,
+      })
+    : {}
+  return Object.fromEntries(
+    Object.entries(stored).map(([team, key]) => {
+      if (key.createdByMason === true) return [team, 'mason']
+      const listed = names[team]
+      if (listed == null) return [team, 'unknown']
+      return [
+        team,
+        listed[key.keyId] === master.appleSetup.keyName ? 'mason' : 'other',
+      ]
+    }),
+  )
+}
+
 /** Settings → Apple: the Apple ID, its teams and their certificates, failures and teams being set up. */
 export async function appleSigning(master: Master): Promise<AppleSigning> {
   const apple = master.apple.status()
+  const origins = await keyOrigins(master, apple.state === 'signedIn')
   const configured = Object.entries(master.storedAppleTeams()).map(
     ([id, key]) => {
       const certificate = master.appleSigning.certificates.current(
@@ -203,6 +235,7 @@ export async function appleSigning(master: Master): Promise<AppleSigning> {
         id,
         name: key.name ?? id,
         keyId: key.keyId,
+        keyOrigin: origins[id] ?? 'unknown',
         ...(certificate == null
           ? {}
           : {

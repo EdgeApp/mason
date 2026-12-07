@@ -386,7 +386,14 @@ export interface AppleSetupOptions {
   teamKey: (team: string) => { keyId: string } | undefined
   saveTeamKey: (
     team: string,
-    key: { issuerId: string; keyId: string; privateKey: string; name: string },
+    key: {
+      issuerId: string
+      keyId: string
+      privateKey: string
+      name: string
+      /** Mason made the key (setup, or "Make this master its own key"). */
+      createdByMason?: true
+    },
   ) => Promise<void>
   /** A certificate the master holds the private key of, and making one. */
   certificate: (
@@ -520,6 +527,84 @@ export class AppleSetup {
     }
   }
 
+  /**
+   * Revokes this master's earlier keys, then makes, downloads and stores a
+   * new one, marked as made by Mason. The team is already selected.
+   */
+  private async newKey(
+    web: AppleWeb,
+    team: AppleWebTeam,
+    earlier: Array<{ id: string }>,
+  ): Promise<string> {
+    for (const old of earlier) await web.revokeApiKey(old.id)
+    const made = await web.createApiKey(this.keyName)
+    const privateKey = await web.downloadKey(made.id)
+    await this.options.saveTeamKey(team.id, {
+      issuerId: await web.issuerId(),
+      keyId: made.id,
+      privateKey,
+      name: team.name,
+      createdByMason: true,
+    })
+    return made.id
+  }
+
+  /**
+   * Gives the team a key of this master's own, in place of one entered by
+   * hand that another master may share: only this master's earlier
+   * `Mason <fp>` keys are revoked, and the stored key is replaced whether
+   * or not it still works.
+   */
+  async ownKey(
+    teamId: string,
+  ): Promise<{ team: { id: string; name: string }; keyId: string }> {
+    const web = this.web()
+    const teams = await web.teams()
+    this.listed(teams)
+    const team = teams.find((entry) => entry.id === teamId)
+    if (team == null)
+      throw new AppleWebError(`This Apple ID is not in team ${teamId}`)
+    if (team.providerId == null)
+      throw new AppleWebError(
+        `App Store Connect lists no team for ${team.name} to this Apple ID: add the Apple ID to the team in App Store Connect’s Users and Access first`,
+      )
+    await web.selectTeam(team.providerId)
+    const mine = (await web.apiKeys()).filter(
+      (key) => key.active && key.nickname === this.keyName,
+    )
+    const keyId = await this.newKey(web, team, mine)
+    return { team: { id: team.id, name: team.name }, keyId }
+  }
+
+  /**
+   * The names App Store Connect gives each team's API keys, by key ID, for
+   * the teams asked: Apple lists only the selected team's keys, so each is
+   * selected in turn. A team with no provider, or whose keys could not be
+   * read, has no entry.
+   */
+  async keyNames(
+    teamIds: string[],
+  ): Promise<Record<string, Record<string, string>>> {
+    const out: Record<string, Record<string, string>> = {}
+    if (teamIds.length === 0) return out
+    const web = this.web()
+    const teams = await web.teams()
+    this.listed(teams)
+    for (const id of teamIds) {
+      const team = teams.find((entry) => entry.id === id)
+      if (team?.providerId == null) continue
+      try {
+        await web.selectTeam(team.providerId)
+        out[id] = Object.fromEntries(
+          (await web.apiKeys()).map((key) => [key.id, key.nickname]),
+        )
+      } catch {
+        // This team's keys are unknown; the others are still read.
+      }
+    }
+    return out
+  }
+
   private async setupTeam(
     web: AppleWeb,
     team: AppleWebTeam,
@@ -541,19 +626,8 @@ export class AppleSetup {
     if (stored != null && listed.some((entry) => entry.id === stored.keyId)) {
       key = 'kept'
     } else {
-      for (const old of keys) {
-        await web.revokeApiKey(old.id)
-        key = 'replaced'
-      }
-      const made = await web.createApiKey(this.keyName)
-      const privateKey = await web.downloadKey(made.id)
-      await this.options.saveTeamKey(team.id, {
-        issuerId: await web.issuerId(),
-        keyId: made.id,
-        privateKey,
-        name: team.name,
-      })
-      keyId = made.id
+      if (keys.length > 0) key = 'replaced'
+      keyId = await this.newKey(web, team, keys)
     }
     // The certificate: one the master holds, or a new one made with the key.
     let certificate: SetupResult['certificate'] = 'kept'

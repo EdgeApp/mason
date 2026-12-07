@@ -3,6 +3,7 @@ import {
   actorOf,
   apiErrors,
   authenticate,
+  Conflict,
   json,
   NotFound,
 } from '../master/api.js'
@@ -76,6 +77,18 @@ export function appleApi(master: Master): Router {
         asTeam(req.params.team),
         connected,
       )
+    }),
+  )
+  // A key of this master's own, in place of one entered by hand.
+  router.post(
+    '/api/v2/apple/teams/:team/own-key',
+    json(async (req, res) => {
+      const actor = actorOf(res)
+      allow(actor, 'apple.change')
+      const team = asTeam(req.params.team)
+      if (!master.apple.ready())
+        throw new Conflict('Sign in to the Apple ID first')
+      return await master.ownAppleTeamKey(actor, team)
     }),
   )
   router.get(

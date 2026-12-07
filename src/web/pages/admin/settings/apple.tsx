@@ -24,9 +24,11 @@ import {
   APPLE_SESSION_RESEND_PATH,
   APPLE_SETUP_PATH,
   appleTeamConnectionPath,
+  appleTeamOwnKeyPath,
   asAppleSession,
   asAppleSetupResult,
   asAppleTeamConnection,
+  asAppleTeamOwnKey,
   type AppleSession,
 } from '../../../../shared/api/settings.js'
 import { useApi } from '../../../api/context.js'
@@ -449,6 +451,20 @@ function Signing({
     })
     done()
   }
+  const ownKey = async (entry: { id: string; name: string }): Promise<void> => {
+    await actions.run(`own-key-${entry.id}`, async () => {
+      const answer = await client.post(
+        appleTeamOwnKeyPath(entry.id),
+        asAppleTeamOwnKey,
+        { body: {} },
+      )
+      toast({
+        text: `${answer.team.name} now signs with this master’s own key ${answer.keyId}`,
+        icon: 'check_circle',
+      })
+    })
+    done()
+  }
   const configured = new Map(setup.configured.map((entry) => [entry.id, entry]))
   // The Apple ID's teams, then any set up before that it no longer lists.
   const teams = [
@@ -506,9 +522,24 @@ function Signing({
                 {disconnected ? 'Connect' : 'Disconnect'} {entry.name}
               </Button>
             )
-            const button = change && (setUp || connection) && (
+            // A key entered by hand may be another master's too.
+            const shared =
+              done?.keyOrigin === 'other' && !disconnected && !settingUp
+            const own = change && shared && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="key"
+                busy={actions.busy === `own-key-${entry.id}`}
+                onClick={() => void ownKey(entry)}
+              >
+                Make this master its own key
+              </Button>
+            )
+            const button = change && (setUp || own || connection) && (
               <span className="m-list__end">
                 {setUp}
+                {own}
                 {connection}
               </span>
             )
@@ -546,12 +577,18 @@ function Signing({
                             ? `App Store Connect does not list ${label} to this Apple ID: add the Apple ID to the team in App Store Connect’s Users and Access, then check signing again.`
                             : done == null
                               ? `Signing is not set up for ${label}.`
-                              : `Signing is set up for ${label}: App Store Connect API key ${setup.keyName} (${done.keyId}), ${
+                              : `Signing is set up for ${label}: App Store Connect API key ${done.keyOrigin === 'mason' ? `${setup.keyName} (${done.keyId})` : done.keyId}, ${
                                   done.certificate == null
                                     ? 'no distribution certificate yet'
                                     : `${done.certificate.name}, expires ${day(done.certificate.expiresAt)}`
                                 }.`}
                   </span>
+                  {shared && (
+                    <span className="m-list__sub" data-key-note>
+                      This team’s key was entered by hand and may be shared with
+                      another Mason master.
+                    </span>
+                  )}
                 </span>
                 {button}
               </li>
@@ -612,6 +649,13 @@ function Signing({
       )}
       {teams.map((entry) => (
         <Failure key={entry.id} actions={actions} name={`setup-${entry.id}`} />
+      ))}
+      {teams.map((entry) => (
+        <Failure
+          key={`own-key-${entry.id}`}
+          actions={actions}
+          name={`own-key-${entry.id}`}
+        />
       ))}
     </div>
   )
