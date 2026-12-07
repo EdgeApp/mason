@@ -48,7 +48,10 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
       const value = (input ?? {}) as Record<string, unknown>
       const stored = (previous ?? {}) as {
         appleId?: string
-        teams?: Record<string, ConnectKey & { name?: string }>
+        teams?: Record<
+          string,
+          ConnectKey & { name?: string; createdByMason?: true }
+        >
         disconnected?: string[]
         endpoints?: SettingValue
       }
@@ -60,7 +63,10 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
       if (value.teams != null) {
         if (typeof value.teams !== 'object' || Array.isArray(value.teams))
           throw new Error('teams maps team IDs to App Store Connect keys')
-        const teams: Record<string, ConnectKey & { name?: string }> = {}
+        const teams: Record<
+          string,
+          ConnectKey & { name?: string; createdByMason?: true }
+        > = {}
         for (const [team, raw] of Object.entries(
           value.teams as Record<string, unknown>,
         )) {
@@ -77,11 +83,18 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
             ...entry,
             privateKey: keep ? previousKey!.privateKey : entry.privateKey,
           })
+          // Mason made the key: given, or kept while the key stays the same.
+          const createdByMason =
+            entry.createdByMason === undefined
+              ? previousKey?.createdByMason === true &&
+                previousKey.keyId === key.keyId
+              : entry.createdByMason === true
           teams[team] = {
             ...key,
             ...(typeof entry.name === 'string' && entry.name !== ''
               ? { name: entry.name.slice(0, 120) }
               : {}),
+            ...(createdByMason ? { createdByMason: true } : {}),
           }
         }
         out.teams = teams
@@ -126,7 +139,7 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
     redact: (value): SettingValue => {
       const teams = (value.teams ?? {}) as Record<
         string,
-        ConnectKey & { name?: string }
+        ConnectKey & { name?: string; createdByMason?: true }
       >
       return {
         ...value,
@@ -140,6 +153,9 @@ export function appleArea(testEndpoints: boolean): SettingsArea {
                     ...(key.name == null ? {} : { name: key.name }),
                     issuerId: key.issuerId,
                     keyId: key.keyId,
+                    ...(key.createdByMason === true
+                      ? { createdByMason: true }
+                      : {}),
                     privateKey: { set: true },
                   },
                 ]),
@@ -510,11 +526,29 @@ export class AppleService {
       ])
   }
 
-  /** What needs a person: expiring certificates, teams not set up and app IDs whose Apple setup is incomplete. */
+  /**
+   * Apple refused WebDriverAgent's development certificate for the team
+   * (`message` says why and what to do), or, with none, the team holds one
+   * again: a notice until then.
+   */
+  wdaCertificate(team: string, message: string | undefined): void {
+    const key = `wdaCertificate:${team}`
+    if (message == null)
+      this.master.db.prepare('DELETE FROM apple_cache WHERE key=?').run(key)
+    else
+      this.master.db
+        .prepare(
+          'INSERT INTO apple_cache(key,value,fetched_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,fetched_at=excluded.fetched_at',
+        )
+        .run(key, JSON.stringify(message), this.master.now())
+  }
+
+  /** What needs a person: expiring certificates, teams not set up, WebDriverAgent's refused certificates and app IDs whose Apple setup is incomplete. */
   notices(): string[] {
     return [
       ...this.certificates.expiring(),
       ...Object.values(this.setupFailures()),
+      ...this.cached('wdaCertificate:').map(([, notice]) => notice),
       ...this.master.db
         .prepare(
           "SELECT value FROM apple_cache WHERE key LIKE 'app:%' ORDER BY key",

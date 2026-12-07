@@ -465,6 +465,14 @@ export class Master {
   private appleTeamQueue: Promise<unknown> = Promise.resolve()
   /** Teams whose setup runs or waits its turn, for the Settings page. */
   private readonly appleTeamsSettingUp = new Map<string, number>()
+  /** The last read of the stored teams' API key names, for 60 s. */
+  private appleKeyNamesRead:
+    | {
+        at: number
+        teams: string
+        names: Promise<Record<string, Record<string, string>>>
+      }
+    | undefined
   /** The Apple ID's teams as last read; none read since the master started, or since the Apple ID changed. */
   private appleListedTeams: SetupTeam[] | undefined
   /** The Apple ID the teams were read for. */
@@ -775,6 +783,7 @@ export class Master {
         // A new App Store Connect key checks again the app IDs whose setup was incomplete.
         this.setupApple((app) => this.appleSigning.incomplete(app))
         this.noteMissingAppleTeams()
+        this.appleKeyNamesRead = undefined
       },
     })
     // The host's origins are hosts every node lets installApp download from.
@@ -1654,7 +1663,62 @@ export class Master {
       throw error
     } finally {
       count(-1)
+      this.appleKeyNamesRead = undefined
     }
+  }
+
+  /**
+   * Gives a team an App Store Connect key of this master's own
+   * (`POST /api/v2/apple/teams/:team/own-key`), in place of one entered by
+   * hand that another master may share: this master's earlier keys are
+   * revoked, and the new one is stored as made by Mason. It takes its turn
+   * with the team setups. The next WebDriverAgent check makes the
+   * development certificate under it.
+   */
+  async ownAppleTeamKey(
+    actor: Actor,
+    team: string,
+  ): Promise<{ team: { id: string; name: string }; keyId: string }> {
+    allow(actor, 'apple.change')
+    const run = this.appleTeamQueue.then(
+      async () => await this.appleSetup.ownKey(team),
+    )
+    this.appleTeamQueue = run.catch(() => undefined)
+    try {
+      const result = await run
+      this.database.audit(actor, 'apple.ownKey', team)
+      return result
+    } finally {
+      this.appleKeyNamesRead = undefined
+    }
+  }
+
+  /**
+   * The names App Store Connect gives the API keys of the stored teams Mason
+   * did not mark as its own, by team and key ID; read in turn with the team
+   * setups (each selects a team) and kept for 60 s. With `cachedOnly`, as
+   * while a setup runs, only a read already made is used, however old, and
+   * none is queued. A read that fails names nothing.
+   */
+  async appleKeyNames(
+    options: { cachedOnly?: boolean } = {},
+  ): Promise<Record<string, Record<string, string>>> {
+    const teams = Object.entries(this.storedAppleTeams())
+      .filter(([, key]) => key.createdByMason !== true)
+      .map(([team]) => team)
+      .sort()
+    if (teams.length === 0) return {}
+    const read = this.appleKeyNamesRead
+    const same = read?.teams === teams.join(',')
+    if (options.cachedOnly === true) return same ? await read!.names : {}
+    if (same && Date.now() - read!.at < 60_000) return await read!.names
+    const run = this.appleTeamQueue.then(
+      async () => await this.appleSetup.keyNames(teams),
+    )
+    this.appleTeamQueue = run.catch(() => undefined)
+    const names = run.catch(() => ({}))
+    this.appleKeyNamesRead = { at: Date.now(), teams: teams.join(','), names }
+    return await names
   }
 
   /** The teams being set up now. */
@@ -1857,11 +1921,19 @@ export class Master {
   }
 
   /** The teams whose App Store Connect key is stored, by team ID. */
-  storedAppleTeams(): Record<string, { keyId: string; name?: string }> {
+  storedAppleTeams(): Record<
+    string,
+    { keyId: string; name?: string; createdByMason?: true }
+  > {
     return (
       (
         this.settings.value('apple') as
-          | { teams?: Record<string, { keyId: string; name?: string }> }
+          | {
+              teams?: Record<
+                string,
+                { keyId: string; name?: string; createdByMason?: true }
+              >
+            }
           | undefined
       )?.teams ?? {}
     )

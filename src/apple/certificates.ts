@@ -479,6 +479,50 @@ export class Certificates {
     return found[0]?.id
   }
 
+  /**
+   * The current development certificate App Store Connect holds for the
+   * team's API key: Apple allows one per key, and its subject's UID is the
+   * key's ID. Revoked (`activated: false`) and expired ones are not current.
+   */
+  async developmentHolder(
+    team: string,
+    keyId: string,
+  ): Promise<
+    { id: string; name: string; serial: string; expiresAt: number } | undefined
+  > {
+    const connect = this.options.connect(team)
+    if (connect == null) return undefined
+    const listed = await connect.all<{
+      name?: string
+      certificateContent?: string
+      activated?: boolean
+    }>(
+      '/v1/certificates?filter[certificateType]=DEVELOPMENT,IOS_DEVELOPMENT&limit=200',
+    )
+    const now = this.master.now()
+    for (const item of listed) {
+      const content = item.attributes?.certificateContent
+      if (content == null || item.attributes.activated === false) continue
+      let certificate: X509Certificate
+      try {
+        certificate = new X509Certificate(Buffer.from(content, 'base64'))
+      } catch {
+        continue
+      }
+      const expiresAt = Date.parse(certificate.validTo)
+      if (field(certificate.subject, 'UID') !== keyId || expiresAt <= now)
+        continue
+      return {
+        id: item.id,
+        name:
+          field(certificate.subject, 'CN') ?? item.attributes.name ?? item.id,
+        serial: certificate.serialNumber.toUpperCase(),
+        expiresAt,
+      }
+    }
+    return undefined
+  }
+
   /** Marks certificates App Store Connect no longer lists as revoked. */
   async sync(team: string): Promise<void> {
     const connect = this.options.connect(team)

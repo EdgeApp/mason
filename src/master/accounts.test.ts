@@ -1714,6 +1714,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/logs/system': 'audit.read',
       'GET /api/v2/logs/status': 'audit.read',
       'POST /api/v2/apple/teams/:team/connection': 'apple.change',
+      'POST /api/v2/apple/teams/:team/own-key': 'apple.change',
     }
     const registered = routes().map((route) => `${route.method} ${route.path}`)
     assert.deepEqual(
