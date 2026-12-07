@@ -23,20 +23,25 @@ export const settling = { ms: 2_000 }
 
 /**
  * A node's configuration view, read again every `settling.ms` while a
- * connected node has not applied its last change or WebDriverAgent builds.
+ * connected node has not applied its last change or WebDriverAgent builds,
+ * and with `every` (the open editor) every that many ms otherwise.
  */
-export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
+export function useNodeView(
+  fingerprint: string,
+  options: { every?: number } = {},
+): Resource<NodeDevicesView> {
   const read = useResource(nodeDevicesPath(fingerprint), asNodeDevicesView)
   const view = read.data
   const busy =
     view != null &&
     ((view.pending && view.node.connected) || view.wda?.state === 'building')
   const { reload } = read
+  const every = busy ? settling.ms : options.every
   useEffect(() => {
-    if (!busy) return undefined
-    const timer = setInterval(reload, settling.ms)
+    if (every == null) return undefined
+    const timer = setInterval(reload, every)
     return (): void => clearInterval(timer)
-  }, [busy, reload])
+  }, [every, reload])
   return read
 }
 

@@ -98,7 +98,22 @@ interface Row {
   unshare_after_lease: number
   created_at: number
   updated_at: number
+  seen_name: string | null
+  seen_platform: string | null
+  seen_kind: string | null
+  seen_model: string | null
+  seen_os_version: string | null
+  seen_at: number | null
 }
+
+/** The descriptors a report gives a device, as `node_devices` keeps them. */
+const SEEN_FIELDS = [
+  ['seen_name', 'name'],
+  ['seen_platform', 'platform'],
+  ['seen_kind', 'kind'],
+  ['seen_model', 'model'],
+  ['seen_os_version', 'osVersion'],
+] as const
 
 /** `node_engines.settings`. */
 interface EngineSettings {
@@ -1012,7 +1027,9 @@ export class NodeDevices {
       .filter((device): device is DiscoveredDevice => device != null)
       .slice(0, 1000)
     const before = this.iphoneShape(fingerprint)
+    const previous = this.reports.get(fingerprint)
     this.reports.set(fingerprint, devices)
+    this.noteSeen(fingerprint, devices, previous)
     // An older node's report says nothing of its adb.
     const adb = adbStatus(asMaybe(asObject({ adb: asUnknown }))(params)?.adb)
     if (adb == null) this.adb.delete(fingerprint)
@@ -1049,6 +1066,50 @@ export class NodeDevices {
     })
     this.options.master.edited()
     this.schedulePush(fingerprint)
+  }
+
+  /**
+   * Keeps what each shared device a report lists was seen as: a field the
+   * report gives replaces the stored one (a phone that has not allowed USB
+   * debugging reports no model, and keeps the one seen before), and the
+   * row is written only when something differs. A shared device the
+   * previous report listed and this one does not was last seen now.
+   */
+  private noteSeen(
+    fingerprint: string,
+    devices: readonly DiscoveredDevice[],
+    previous: readonly DiscoveredDevice[] | undefined,
+  ): void {
+    const rows = this.rows(fingerprint)
+    if (rows.length === 0) return
+    const now = this.now()
+    const listed = new Map(devices.map((device) => [device.id, device]))
+    const update = this.db.prepare(
+      'UPDATE node_devices SET seen_name=?,seen_platform=?,seen_kind=?,seen_model=?,seen_os_version=?,seen_at=? WHERE node=? AND device=?',
+    )
+    const write = (row: Row, values: Array<string | null>): void => {
+      update.run(...values, now, fingerprint, row.device)
+    }
+    for (const row of rows) {
+      const device = listed.get(row.device)
+      if (device == null) {
+        if (previous?.some((entry) => entry.id === row.device) === true)
+          write(
+            row,
+            SEEN_FIELDS.map(([column]) => row[column]),
+          )
+        continue
+      }
+      const values = SEEN_FIELDS.map(([column, field]) => {
+        const reported = device[field]
+        return reported == null || reported === '' ? row[column] : reported
+      })
+      if (
+        row.seen_at == null ||
+        SEEN_FIELDS.some(([column], n) => row[column] !== values[n])
+      )
+        write(row, values)
+    }
   }
 
   /** The master's link methods from workers and hosts: their discovery reports. */
@@ -1141,6 +1202,18 @@ export class NodeDevices {
         ? {}
         : { leaseMaxSeconds: row.lease_max_seconds }),
       unshareAfterLease: row.unshare_after_lease === 1,
+      ...(row.seen_at == null
+        ? {}
+        : {
+            lastSeen: {
+              ...Object.fromEntries(
+                SEEN_FIELDS.filter(([column]) => row[column] != null).map(
+                  ([column, field]) => [field, row[column]],
+                ),
+              ),
+              at: row.seen_at,
+            },
+          }),
       ...(literalCredential(shaping) ? { literalCredential: true } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1401,6 +1474,8 @@ export class NodeDevices {
       for (const row of this.rows(fingerprint))
         if (!ids.has(row.device)) this.unshare(fingerprint, row.device, false)
       for (const device of devices) this.upsert(fingerprint, device)
+      // A device shared now is named by what its node lists it as.
+      this.noteSeen(fingerprint, this.reports.get(fingerprint) ?? [], undefined)
       if (value.engine !== undefined) {
         const rest = { ...this.engineSettings(fingerprint) }
         delete rest.adbPath
@@ -1430,6 +1505,7 @@ export class NodeDevices {
     )
     this.options.master.transaction(() => {
       this.upsert(fingerprint, device)
+      this.noteSeen(fingerprint, this.reports.get(fingerprint) ?? [], undefined)
       this.options.master.audit(
         actor,
         'testDevices.config',

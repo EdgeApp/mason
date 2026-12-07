@@ -802,6 +802,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 /* Large sheet: create or edit with more than eight fields, in sections. */
 .m-largesheet { width: min(100%, 48rem); height: min(100dvh - 4rem, 56rem); display: flex; flex-direction: column; background: var(--m-surface-overlay); border: 1px solid var(--m-edge); border-radius: var(--m-radius-2xl); box-shadow: var(--m-shadow-3); overflow: hidden; }
 .m-largesheet .m-formsheet__body { flex: 1; gap: var(--m-space-7); }
+.m-largesheet--wide { width: min(100%, 72rem); }
 .m-formsection { display: flex; flex-direction: column; gap: var(--m-space-4); border: 0; margin: 0; padding: 0; }
 .m-formsection > legend { padding: 0; margin-bottom: var(--m-space-3); }
 .m-formsection__grid { display: grid; gap: var(--m-space-4) var(--m-space-5); grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }

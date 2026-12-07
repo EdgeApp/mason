@@ -3752,6 +3752,14 @@ export const view: NodeDevicesView = {
       capabilities: { camera: true },
       leaseMaxSeconds: 3600,
       unshareAfterLease: false,
+      lastSeen: {
+        name: "Pixel 8",
+        platform: "android",
+        kind: "device",
+        model: "Pixel 8",
+        osVersion: "15",
+        at: 1793450000000,
+      },
       createdAt: 1793450000000,
       updatedAt: 1793450000000,
     },
@@ -3784,6 +3792,16 @@ export const view: NodeDevicesView = {
   pending: false,
 };
 ```
+
+**What a shared device was last seen as.** `lastSeen` is what the node's
+reports last listed a shared device as: its `name`, `platform`, `kind`,
+`model` and `osVersion`, and `at`, when that changed or the device left
+the report. A report that lacks a field (a phone that has not allowed USB
+debugging reports no model) keeps the one seen before, so a shared device
+the node does not list now is still named by it. A device not seen since
+it was shared has none. Each found device in `discovered` carries `ready`
+and, when it is not ready, `statusMessage` (what to do: `Allow USB
+debugging on the phone (tap Always allow)`).
 
 **What a node receives.** The master pushes a node its whole configuration
 over its link when the node connects and within 200 ms of every change: its
