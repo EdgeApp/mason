@@ -1,6 +1,7 @@
 package wda
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -182,7 +183,7 @@ func TestProbeWDA(t *testing.T) {
 		_, _ = w.Write([]byte(`{"value":{"ready":true}}`))
 	}))
 	defer ok.Close()
-	if err := probeWDA(ok.URL); err != nil {
+	if err := probeWDA(context.Background(), ok.URL, false, ""); err != nil {
 		t.Errorf("answering WDA: %v", err)
 	}
 
@@ -190,11 +191,11 @@ func TestProbeWDA(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer broken.Close()
-	if err := probeWDA(broken.URL); err == nil || !strings.Contains(err.Error(), "500") {
+	if err := probeWDA(context.Background(), broken.URL, false, ""); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Errorf("HTTP 500: got %v", err)
 	}
 
-	if err := probeWDA("http://127.0.0.1:" + strconv.Itoa(closedPort(t))); err == nil {
+	if err := probeWDA(context.Background(), "http://127.0.0.1:"+strconv.Itoa(closedPort(t)), false, ""); err == nil {
 		t.Error("closed port: expected an error")
 	}
 }

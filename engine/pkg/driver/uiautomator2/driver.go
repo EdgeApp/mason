@@ -103,6 +103,18 @@ type Driver struct {
 
 	// Selector validation dedup
 	warnedFields map[string]bool
+
+	// recoverSession brings back the UiAutomator2 server and its session
+	// after pageSource's uiautomator dump fallback (SetSessionRecovery).
+	recoverSession func() error
+
+	// sealedAt and sealedErr are pageSource's last mSealed give-up; for
+	// sealedDumpWindow after it, pageSource reads with uiautomator dump
+	// without the server's retries. forceStoppedAt is when pageSource last
+	// stopped the server for a refused dump (sealedForceStopInterval).
+	sealedAt       time.Time
+	sealedErr      error
+	forceStoppedAt time.Time
 }
 
 // New creates a new UIAutomator2 driver.
@@ -310,7 +322,7 @@ func (d *Driver) Screenshot() ([]byte, error) {
 
 // Hierarchy captures the UI hierarchy as XML.
 func (d *Driver) Hierarchy() ([]byte, error) {
-	source, err := d.client.Source()
+	source, err := d.pageSource()
 	if err != nil {
 		return nil, err
 	}
@@ -804,7 +816,7 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector) (*core.ElementInfo, 
 	}
 
 	// Get page source
-	pageSource, err := d.client.Source()
+	pageSource, err := d.pageSource()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get page source: %w", err)
 	}
@@ -999,7 +1011,7 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 // findElementByPageSourceOnce performs a single page source search without polling.
 // Used as a fallback when UiAutomator selectors don't find the element (e.g., hint text).
 func (d *Driver) findElementByPageSourceOnce(sel flow.Selector) (*uiautomator2.Element, *core.ElementInfo, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.pageSource()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get page source: %w", err)
 	}
@@ -1067,7 +1079,7 @@ func (d *Driver) findElementByPageSourceWithContext(ctx context.Context, sel flo
 // findElementByPageSourceOnceInternal performs a single page source search.
 // Returns ElementInfo on success, error on failure.
 func (d *Driver) findElementByPageSourceOnceInternal(sel flow.Selector) (*core.ElementInfo, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.pageSource()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get page source: %w", err)
 	}

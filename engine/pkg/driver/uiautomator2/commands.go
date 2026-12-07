@@ -333,7 +333,7 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep) *core.CommandR
 // countVisibleMatches reads the page source once and counts displayed matches,
 // applying the same off-screen filter as the single-match page-source path.
 func (d *Driver) countVisibleMatches(sel flow.Selector) (int, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.pageSource()
 	if err != nil {
 		return 0, fmt.Errorf("failed to get page source: %w", err)
 	}
@@ -632,7 +632,7 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 // nothing. Any failure to establish the ancestry answers false: an
 // unverifiable tree must not block a match that the geometry accepted.
 func (d *Driver) atScrollContainerEdge(b core.Bounds, direction string) bool {
-	src, err := d.client.Source()
+	src, err := d.pageSource()
 	if err != nil {
 		return false
 	}
@@ -908,7 +908,7 @@ func (d *Driver) findScrollableElement(timeoutMs int) (*core.ElementInfo, int) {
 	pollInterval := 500 * time.Millisecond
 
 	for time.Now().Before(deadline) {
-		source, err := d.client.Source()
+		source, err := d.pageSource()
 		if err != nil {
 			time.Sleep(pollInterval)
 			continue

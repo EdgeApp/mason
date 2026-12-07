@@ -674,7 +674,10 @@ func (d *Driver) scroll(step *flow.ScrollStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("invalid direction: %s", step.Direction), "Invalid scroll direction")
 	}
 
-	if err := d.client.Swipe(fromX, fromY, toX, toY, 0.3); err != nil {
+	// XCUITest's press-and-drag (the 0.3 s press, then a drag XCUITest
+	// paces), which scroll has always sent: scroll's distance and pacing stay
+	// as they were while swipe moves at the caller's speed.
+	if err := d.client.DragFromTo(fromX, fromY, toX, toY, 0.3); err != nil {
 		return errorResult(err, "Scroll failed")
 	}
 
@@ -831,7 +834,8 @@ func (d *Driver) swipe(step *flow.SwipeStep) *core.CommandResult {
 		}
 	}
 
-	duration := 0.1
+	// 300 ms when the step names none, as the Android drivers' `input swipe`.
+	duration := 0.3
 	if step.Duration > 0 {
 		duration = float64(step.Duration) / 1000.0
 	}
@@ -1125,17 +1129,25 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		}
 	}
 
-	hasArgs := len(launchArgs) > 0 || len(launchEnv) > 0
 	// stopApp: true asks for a fresh process. WDA's launch only activates
 	// an app that is already running, so it must be terminated first.
 	stopFirst := step.StopApp != nil && *step.StopApp
 
 	d.SetExpectedApp(bundleID)
+	return d.launchInSession(bundleID, launchArgs, launchEnv, stopFirst, false)
+}
+
+// launchInSession launches bundleID in WDA's session, creating the session
+// (which launches the app) when there is none. When WDA no longer knows the
+// session (it restarted after the session started), it drops the session
+// and launches once more in a new one; retried marks that second try.
+func (d *Driver) launchInSession(bundleID string, launchArgs []string, launchEnv map[string]string, stopFirst, retried bool) *core.CommandResult {
+	hasArgs := len(launchArgs) > 0 || len(launchEnv) > 0
 
 	// If no session exists, create one (which also launches the app)
 	newSession := false
 	if !d.client.HasSession() {
-		if err := d.client.CreateSession(bundleID, d.alertAction); err != nil {
+		if err := d.createSession(bundleID); err != nil {
 			return errorResult(err, fmt.Sprintf("Failed to create session for app: %s", bundleID))
 		}
 		newSession = true
@@ -1169,10 +1181,22 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 
 	// Launch the app (with or without args)
 	if err := d.client.LaunchAppWithArgs(bundleID, launchArgs, launchEnv); err != nil {
+		if !newSession && !retried && isSessionGone(err) {
+			logger.Warn("WDA: session %s is gone (%v); starting a new session for launchApp", d.client.SessionID(), err)
+			d.client.ClearSession()
+			return d.launchInSession(bundleID, launchArgs, launchEnv, stopFirst, true)
+		}
 		return errorResult(err, fmt.Sprintf("Failed to launch app: %s", bundleID))
 	}
 
 	return successResult(fmt.Sprintf("Launched app: %s", bundleID), nil)
+}
+
+// isSessionGone reports whether WDA answered that it does not know the
+// session (HTTP 404, "invalid session id").
+func isSessionGone(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "session does not exist") || strings.Contains(msg, "invalid session id")
 }
 
 func (d *Driver) stopApp(step *flow.StopAppStep) *core.CommandResult {

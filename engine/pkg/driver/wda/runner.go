@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
@@ -61,6 +63,9 @@ type Runner struct {
 	runtimePlatform string
 	runtimeVersion  string
 	listSimulators  func() ([]simulator.SimulatorDevice, error)
+	// checkSimulator reports whether the device is a simulator; nil means
+	// isSimulator (simctl).
+	checkSimulator func() (bool, error)
 	// lookupTV reports whether a physical device is an Apple TV; nil means
 	// physicalTVLookup.
 	lookupTV            func(udid string) (DevicectlTV, bool, error)
@@ -78,8 +83,34 @@ type Runner struct {
 	reach               *reachDeps
 	devicectl           *DevicectlLookup // What devicectl said while Start reached WDA
 	seq                 int64            // This runner's number in the process (result bundle names)
-	resultBundles       []string         // Result bundles this runner's test runs wrote
-	releaseUse          func()           // Removes this runner's in-use stamp
+	resultBundles       []string         // Result bundles this runner's test runs wrote, removed by Stop
+	runs                int              // Test runs started, across starts and restarts (result bundle names)
+	// xctestrun is the build's xctestrun, found by the first start; a
+	// restart reuses it. runXctestrun is this runner's copy of it, with its
+	// port and start ID, which its xcodebuild reads; Stop removes it.
+	xctestrun    string
+	runXctestrun string
+	releaseUse   func() // Removes this runner's in-use stamp
+	// startID names the current start attempt: startOnce sets it in WDA's
+	// UPGRADE_TIMESTAMP, which WDA's GET /status answers as
+	// value.build.upgradedAt, so waitWDAReady tells this start's WDA from
+	// one an earlier start left answering on the port.
+	startID string
+	// runCtx is the context Start was given (the attach's), which Stop
+	// ends: a restart's xcodebuild runs under it, so a restart that one
+	// step's context asked for outlives that step.
+	runCtx    context.Context
+	runCancel context.CancelFunc // Ends runCtx: Stop ends a running restart
+	// restartMu guards restartRun and lastRestart. restartRun is the
+	// restart running now, nil when none is; lastRestart is the one that
+	// ended last.
+	restartMu   sync.Mutex
+	restartRun  *restartRun
+	lastRestart *restartRun
+	// logStart is where the current start attempt's output begins in
+	// runner.log: earlier attempts and starts append before it, and their
+	// ready marker and address are not this attempt's.
+	logStart int64
 }
 
 // NewRunner creates a new WDA runner.
@@ -248,20 +279,50 @@ func (r *Runner) buildArguments(projectPath string) []string {
 // and kills + retries up to maxStartupAttempts times. Matches the
 // equivalent retry logic in pkg/driver/devicelab_ios/setup.go.
 func (r *Runner) Start(ctx context.Context) error {
-	xctestrun, err := r.findXctestrun()
-	if err != nil {
-		return err
-	}
+	r.runCtx, r.runCancel = context.WithCancel(ctx)
+	return r.start(ctx, false)
+}
 
-	// Check if this is a simulator or physical device
-	r.isSimulatorCache, _ = r.isSimulator()
+// start is Start under ctx, the context WDA's xcodebuild runs under. A
+// restart appends to runner.log, which holds why the WDA before it went;
+// otherwise the first attempt starts the log afresh.
+//
+// A restart reuses what the first start found, none of which changes
+// mid-session: the build's xctestrun, whether the device is a simulator,
+// and the build directory prepareRun readied.
+func (r *Runner) start(ctx context.Context, restart bool) error {
+	if !restart || r.xctestrun == "" {
+		xctestrun, err := r.findXctestrun()
+		if err != nil {
+			return err
+		}
+		r.xctestrun = xctestrun
+
+		// Check if this is a simulator or physical device
+		check := r.checkSimulator
+		if check == nil {
+			check = r.isSimulator
+		}
+		r.isSimulatorCache, _ = check()
+
+		r.prepareRun()
+	}
 
 	logPath := filepath.Join(r.buildDir, "logs", "runner.log")
 
-	r.prepareRun()
+	if restart {
+		if f, ferr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
+			fmt.Fprintln(f, "=== restart: WDA reset or refused the connection; starting it again ===")
+			_ = f.Close()
+		}
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= maxStartupAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			// The attach was cancelled or the daemon is shutting down.
+			return fmt.Errorf("WDA not started: %w", err)
+		}
 		if attempt > 1 {
 			banner := fmt.Sprintf(
 				"  ⚠ WDA startup failed on attempt %d/%d: %v",
@@ -291,17 +352,37 @@ func (r *Runner) Start(ctx context.Context) error {
 			}
 		}
 
-		err := r.startOnce(ctx, xctestrun, logPath, attempt)
+		err := r.startOnce(ctx, r.xctestrun, logPath, attempt, attempt == 1 && !restart)
 		if err == nil {
-			if attempt > 1 {
-				fmt.Fprintf(os.Stderr, "  ✓ WDA started on attempt %d/%d\n", attempt, maxStartupAttempts)
-			}
 			// For physical devices, forward the WDA port from device to localhost.
 			if !r.isSimulatorCache {
 				if pferr := r.startPortForward(logPath); pferr != nil {
-					r.Stop()
+					// A restart keeps the result bundles (one holds why
+					// the WDA before it went) and the build's in-use
+					// stamp until Stop: the attach is still alive.
+					if restart {
+						r.stopProcess()
+					} else {
+						r.Stop()
+					}
 					return fmt.Errorf("failed to start port forwarding: %w", pferr)
 				}
+			}
+			// The log's ready marker only says WDA's listener opened; WDA
+			// has started once GET /status answers ready. Not answering
+			// within wdaReadyBudget is a retryable startup failure.
+			// An ended ctx (the attach cancelled, the daemon shutting
+			// down) ends the start rather than retrying it.
+			if rerr := waitWDAReady(ctx, r.BaseURL(), r.startID); rerr != nil {
+				r.stopProcess()
+				if ctx.Err() != nil {
+					return fmt.Errorf("WDA not started: %w", rerr)
+				}
+				lastErr = rerr
+				continue
+			}
+			if attempt > 1 {
+				fmt.Fprintf(os.Stderr, "  ✓ WDA started on attempt %d/%d\n", attempt, maxStartupAttempts)
 			}
 			fmt.Println("WebDriverAgent started")
 			return nil
@@ -321,21 +402,187 @@ func (r *Runner) Start(ctx context.Context) error {
 	)
 }
 
+// restartRun is one restart of WDA, run in the background under the
+// context Start was given.
+type restartRun struct {
+	done  chan struct{} // Closed when the restart ends
+	err   error         // Set before done closes
+	ended time.Time     // Set before done closes
+	// claimed is set once a caller has the restart's result; a restart
+	// whose callers all stopped waiting is unclaimed, and the next Restart
+	// takes its success rather than restarting WDA again.
+	claimed bool
+}
+
+// restartRetryInterval is how long a failed restart is answered from memory:
+// a Restart within it returns that failure at once rather than restarting
+// WDA again. A variable so tests can shorten it.
+var restartRetryInterval = 60 * time.Second
+
+// Restart stops WDA's xcodebuild process and port forward and starts it
+// again, readiness wait included, keeping the build's in-use stamp. A
+// session start that WDA reset calls it through the driver's restart hook,
+// with that step's context.
+//
+// The restart runs in the background under the context Start was given, so
+// the new xcodebuild outlives the step that asked for it; the caller waits
+// for it only while ctx lasts, and an ended ctx is returned. A Restart while
+// one runs waits for that one. A restart that ended with no caller waiting
+// is the next Restart's: its success is returned without restarting again.
+// A failed restart is returned at once to every Restart within
+// restartRetryInterval of it, so a WDA that will not come back fails each
+// step promptly instead of restarting it once per step.
+func (r *Runner) Restart(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("WDA not restarted: %w", err)
+	}
+	r.restartMu.Lock()
+	run := r.restartRun
+	if run == nil {
+		if last := r.lastRestart; last != nil {
+			if last.err == nil && !last.claimed {
+				last.claimed = true
+				r.restartMu.Unlock()
+				return nil
+			}
+			if last.err != nil && time.Since(last.ended) < restartRetryInterval {
+				r.restartMu.Unlock()
+				return fmt.Errorf("WDA not restarted: the restart %s ago failed: %w",
+					time.Since(last.ended).Round(time.Second), last.err)
+			}
+		}
+		run = r.beginRestart()
+	}
+	r.restartMu.Unlock()
+
+	select {
+	case <-run.done:
+		r.restartMu.Lock()
+		run.claimed = true
+		r.restartMu.Unlock()
+		return run.err
+	case <-ctx.Done():
+		return fmt.Errorf("WDA restart still running when the step ended: %w", ctx.Err())
+	}
+}
+
+// beginRestart starts a restart in the background and records it as
+// running; restartMu is held.
+func (r *Runner) beginRestart() *restartRun {
+	runCtx := r.runCtx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	run := &restartRun{done: make(chan struct{})}
+	r.restartRun = run
+	go func() {
+		r.stopProcess()
+		r.baseURL = ""
+		err := r.start(runCtx, true)
+		if err != nil {
+			logger.Warn("WDA restart failed: %v", err)
+		}
+		r.restartMu.Lock()
+		run.err, run.ended = err, time.Now()
+		r.restartRun, r.lastRestart = nil, run
+		r.restartMu.Unlock()
+		close(run.done)
+	}()
+	return run
+}
+
+// endRestart ends runCtx, which ends a restart that is running, and waits
+// for that restart to end.
+func (r *Runner) endRestart() {
+	if r.runCancel != nil {
+		r.runCancel()
+	}
+	r.restartMu.Lock()
+	run := r.restartRun
+	r.restartMu.Unlock()
+	if run != nil {
+		<-run.done
+	}
+}
+
+// wdaReadyBudget bounds waitWDAReady; wdaReadyPoll is the wait between
+// two GET /status requests. Variables so tests can shorten them.
+var (
+	wdaReadyBudget = 30 * time.Second
+	wdaReadyPoll   = 250 * time.Millisecond
+)
+
+// startIDs numbers the start attempts of this process; newStartID pairs
+// the number with the time, so no two starts on a device share an ID.
+var startIDs atomic.Int64
+
+// newStartID returns a start attempt's ID, for WDA's UPGRADE_TIMESTAMP.
+func newStartID() string {
+	return fmt.Sprintf("maestro-d-%d-%d-%d", os.Getpid(), time.Now().UnixNano(), startIDs.Add(1))
+}
+
+// waitWDAReady polls GET baseURL/status until probeWDA finds it ready
+// (HTTP 200, value.ready true or absent) and, with a startID, this start's
+// WDA, within wdaReadyBudget. An answer naming another start is an earlier
+// WDA still holding the port, about to be replaced. It logs the attempts
+// and time it took either way; past the budget it returns a retryable
+// error naming the URL and the last failure. When ctx ends it stops
+// polling and returns ctx.Err().
+func waitWDAReady(ctx context.Context, baseURL, startID string) error {
+	start := time.Now()
+	var lastErr error
+	staleLogged := false
+	for attempts := 1; ; attempts++ {
+		lastErr = probeWDA(ctx, baseURL, true, startID)
+		elapsed := time.Since(start).Round(time.Millisecond)
+		if lastErr == nil {
+			logger.Info("WDA ready: GET %s/status answered 200 after %d attempts in %s", baseURL, attempts, elapsed)
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			logger.Info("WDA readiness wait at %s ended after %d attempts in %s: %v", baseURL, attempts, elapsed, err)
+			return err
+		}
+		var stale *staleWDAError
+		if errors.As(lastErr, &stale) && !staleLogged {
+			staleLogged = true
+			logger.Info("WDA at %s is an earlier start's (upgradedAt %s, this start %s); waiting for this start's", baseURL, stale.got, startID)
+		}
+		if time.Since(start)+wdaReadyPoll > wdaReadyBudget {
+			logger.Warn("WDA not ready: GET %s/status after %d attempts in %s: %v", baseURL, attempts, elapsed, lastErr)
+			return fmt.Errorf("WDA not ready: GET %s/status did not answer ready within %s: %w", baseURL, wdaReadyBudget, lastErr)
+		}
+		poll := time.NewTimer(wdaReadyPoll)
+		select {
+		case <-ctx.Done():
+			poll.Stop()
+			logger.Info("WDA readiness wait at %s ended after %d attempts in %s: %v", baseURL, attempts, elapsed, ctx.Err())
+			return ctx.Err()
+		case <-poll.C:
+		}
+	}
+}
+
 // startOnce performs one launch+wait attempt. On stall (no log output
 // for stallDetectWindow) it stops the xcodebuild subprocess and returns
 // an error tagged for retry. Caller (Start) owns the retry decision.
-func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attempt int) error {
-	// Re-inject port each attempt — the xctestrun is edited in place, and
-	// the previous attempt may have left a stale port if injection raced
-	// with the killed subprocess.
-	if err := r.injectPort(xctestrun); err != nil {
+//
+// truncate starts runner.log afresh; otherwise the attempt appends to it.
+// Either way only what this attempt writes is read for its startup.
+func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attempt int, truncate bool) error {
+	// Write this runner's copy of the xctestrun each attempt: each attempt
+	// has its own start ID. The build's xctestrun is only read, so another
+	// runner on this build never changes what this one's xcodebuild reads.
+	r.startID = newStartID()
+	r.runXctestrun = xcodecache.RunXctestrunPath(xctestrun, r.seq)
+	if err := r.injectPort(xctestrun, r.runXctestrun); err != nil {
 		return fmt.Errorf("failed to set WDA port in xctestrun: %w", err)
 	}
 
-	// Truncate on first attempt, append on retries so the log captures
-	// the full history.
+	// Truncate on a start's first attempt, append on retries and restarts
+	// so the log captures the full history.
 	flags := os.O_CREATE | os.O_WRONLY
-	if attempt == 1 {
+	if truncate {
 		flags |= os.O_TRUNC
 	} else {
 		flags |= os.O_APPEND
@@ -345,15 +592,22 @@ func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attem
 		return fmt.Errorf("failed to create log file: %w", err)
 	}
 	r.logFile = logFile
+	r.logStart = 0
+	if info, err := logFile.Stat(); err == nil {
+		r.logStart = info.Size()
+	}
 
-	bundle := xcodecache.ResultBundlePath(r.buildDir, r.seq, attempt)
+	// Bundles are numbered across starts: a restart's must not replace the
+	// one whose session log says why the WDA before it went.
+	r.runs++
+	bundle := xcodecache.ResultBundlePath(r.buildDir, r.seq, r.runs)
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		return fmt.Errorf("failed to create results directory: %w", err)
 	}
 	_ = os.RemoveAll(bundle) // xcodebuild refuses an existing path
 	r.resultBundles = append(r.resultBundles, bundle)
 	r.cmd = execCommandContext(ctx, "xcodebuild",
-		wdaTestArgs(xctestrun, r.destination(), r.derivedDataPath(), bundle)...)
+		wdaTestArgs(r.runXctestrun, r.destination(), r.derivedDataPath(), bundle)...)
 	r.cmd.Stdout = r.logFile
 	r.cmd.Stderr = r.logFile
 
@@ -386,7 +640,7 @@ func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attem
 // through usbmuxd when it lists the device, otherwise through CoreDevice or
 // the address WDA printed in logPath. It records the address in baseURL.
 func (r *Runner) startPortForward(logPath string) error {
-	content, _ := os.ReadFile(logPath)
+	content, _ := r.readAttemptLog(logPath)
 	deps := r.reach
 	if deps == nil {
 		d := defaultReachDeps()
@@ -411,13 +665,15 @@ func (r *Runner) startPortForward(logPath string) error {
 	return nil
 }
 
-// injectPort writes USE_PORT into the xctestrun plist's EnvironmentVariables
-// so the WDA test runner process starts on the allocated port.
-func (r *Runner) injectPort(xctestrunPath string) error {
+// injectPort writes to dst a copy of the xctestrun plist src, with USE_PORT
+// in its EnvironmentVariables so the WDA test runner process starts on the
+// allocated port, and UPGRADE_TIMESTAMP, which its GET /status echoes, as
+// the start's ID. src is only read.
+func (r *Runner) injectPort(src, dst string) error {
 	portStr := strconv.Itoa(int(r.port))
 
 	// Convert plist to JSON for easy manipulation
-	jsonData, err := exec.Command("plutil", "-convert", "json", "-o", "-", xctestrunPath).Output()
+	jsonData, err := exec.Command("plutil", "-convert", "json", "-o", "-", src).Output()
 	if err != nil {
 		return fmt.Errorf("failed to read xctestrun: %w", err)
 	}
@@ -436,7 +692,7 @@ func (r *Runner) injectPort(xctestrunPath string) error {
 			}
 			targets, _ := cfgMap["TestTargets"].([]interface{})
 			for _, tgt := range targets {
-				setPortEnv(tgt, portStr)
+				setPortEnv(tgt, portStr, r.startID)
 			}
 		}
 	} else {
@@ -445,7 +701,7 @@ func (r *Runner) injectPort(xctestrunPath string) error {
 			if key == "__xctestrun_metadata__" {
 				continue
 			}
-			setPortEnv(val, portStr)
+			setPortEnv(val, portStr, r.startID)
 		}
 	}
 
@@ -454,19 +710,19 @@ func (r *Runner) injectPort(xctestrunPath string) error {
 		return fmt.Errorf("failed to serialize xctestrun: %w", err)
 	}
 
-	if err := os.WriteFile(xctestrunPath, result, 0o644); err != nil {
+	if err := os.WriteFile(dst, result, 0o644); err != nil {
 		return fmt.Errorf("failed to write xctestrun: %w", err)
 	}
 
 	// Convert back to XML plist format
-	if out, err := exec.Command("plutil", "-convert", "xml1", xctestrunPath).CombinedOutput(); err != nil {
+	if out, err := exec.Command("plutil", "-convert", "xml1", dst).CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to convert xctestrun to plist: %s: %w", out, err)
 	}
 
 	return nil
 }
 
-func setPortEnv(target interface{}, portStr string) {
+func setPortEnv(target interface{}, portStr, startID string) {
 	tgtMap, ok := target.(map[string]interface{})
 	if !ok {
 		return
@@ -477,20 +733,34 @@ func setPortEnv(target interface{}, portStr string) {
 		tgtMap["EnvironmentVariables"] = env
 	}
 	env["USE_PORT"] = portStr
+	if startID != "" {
+		env["UPGRADE_TIMESTAMP"] = startID
+	} else {
+		delete(env, "UPGRADE_TIMESTAMP")
+	}
 }
 
-// Stop terminates the running WDA.
+// Stop ends a restart that is running, terminates the running WDA and removes this runner's result bundles
+// and xctestrun copy.
 func (r *Runner) Stop() {
+	r.endRestart()
 	r.stopProcess()
+	xcodecache.RemoveResultBundles(r.resultBundles)
+	r.resultBundles = nil
+	if r.runXctestrun != "" {
+		_ = os.Remove(r.runXctestrun)
+		r.runXctestrun = ""
+	}
 	if r.releaseUse != nil {
 		r.releaseUse()
 		r.releaseUse = nil
 	}
 }
 
-// stopProcess ends WDA's port forward, xcodebuild and its result bundles,
-// keeping the build's in-use stamp: a failed start attempt calls it before
-// the next attempt, Stop calls it and then releases the stamp.
+// stopProcess ends WDA's port forward and xcodebuild, keeping the build's
+// in-use stamp and the result bundles, whose session logs say why a WDA
+// went: a failed start attempt and Restart call it before the next start,
+// Stop calls it and then removes the bundles and releases the stamp.
 func (r *Runner) stopProcess() {
 	// Stop port forwarding if running (for physical devices)
 	if r.portForwardListener != nil {
@@ -499,9 +769,12 @@ func (r *Runner) stopProcess() {
 		}
 		r.portForwardListener = nil
 	}
-	if r.cmd != nil && r.cmd.Process != nil {
-		if err := r.cmd.Process.Kill(); err != nil {
-			logger.Warn("failed to kill WDA process: %v", err)
+	if r.cmd != nil {
+		// A command whose context ended before it started has no process.
+		if r.cmd.Process != nil {
+			if err := r.cmd.Process.Kill(); err != nil {
+				logger.Warn("failed to kill WDA process: %v", err)
+			}
 		}
 		r.cmd = nil
 	}
@@ -511,17 +784,16 @@ func (r *Runner) stopProcess() {
 		}
 		r.logFile = nil
 	}
-	xcodecache.RemoveResultBundles(r.resultBundles)
-	r.resultBundles = nil
 }
 
 // prepareRun readies the build directory for a run: it removes the result
-// bundles of earlier runs that died without Stop and the
+// bundles and xctestrun copies of earlier runs that died without Stop, the
 // DerivedData/Logs/Test of runs that predate -resultBundlePath (neither is
 // read again), stamps the build as in use, and prunes sibling builds
 // unused for DefaultMaxAge.
 func (r *Runner) prepareRun() {
 	xcodecache.RemoveOrphanResults(r.buildDir)
+	xcodecache.RemoveOrphanRunXctestruns(filepath.Join(r.derivedDataPath(), "Build", "Products"))
 	// Another runner on this build (a second device of the same iOS
 	// version) may be running xcodebuild, which keeps a log store in
 	// Logs/Test; only an unheld build's is left over.
@@ -795,10 +1067,12 @@ func (r *Runner) derivedDataPath() string {
 func (r *Runner) findXctestrun() (string, error) {
 	pattern := filepath.Join(r.derivedDataPath(), "Build", "Products", "*.xctestrun")
 	matches, _ := filepath.Glob(pattern)
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no xctestrun file found in %s", filepath.Dir(pattern))
+	for _, m := range matches {
+		if !xcodecache.IsRunXctestrun(m) {
+			return m, nil
+		}
 	}
-	return matches[0], nil
+	return "", fmt.Errorf("no xctestrun file found in %s", filepath.Dir(pattern))
 }
 
 func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
@@ -822,7 +1096,7 @@ func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
 			// the log instead of misdiagnosing the ensuing silence as a
 			// stall (#118). checkLog may classify it as permanent
 			// (`xcodebuild: error:`), which skips retries.
-			content, _ := os.ReadFile(logPath)
+			content, _ := r.readAttemptLog(logPath)
 			if cerr := r.checkLog(string(content), logPath); cerr != errNotReady && cerr != nil {
 				return cerr
 			}
@@ -835,7 +1109,7 @@ func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
 				status, tailLog(logPath, 20), logPath,
 			)
 		case <-ticker.C:
-			content, err := os.ReadFile(logPath)
+			content, err := r.readAttemptLog(logPath)
 			if err != nil {
 				continue
 			}
@@ -861,6 +1135,19 @@ func (r *Runner) waitForStartup(logPath string, exit <-chan error) error {
 }
 
 var errNotReady = fmt.Errorf("not ready")
+
+// readAttemptLog reads what the current start attempt wrote to logPath:
+// the log from logStart on.
+func (r *Runner) readAttemptLog(logPath string) ([]byte, error) {
+	content, err := os.ReadFile(logPath)
+	if err != nil {
+		return nil, err
+	}
+	if r.logStart > 0 && r.logStart <= int64(len(content)) {
+		content = content[r.logStart:]
+	}
+	return content, nil
+}
 
 func (r *Runner) checkLog(log, logPath string) error {
 	// Success indicators

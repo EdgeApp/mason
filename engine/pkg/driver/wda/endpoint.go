@@ -82,7 +82,7 @@ func defaultReachDeps() reachDeps {
 		agentTunnel:   agentTunnel,
 		tunnelForward: tunnelForward,
 		devicectlInfo: DevicectlDeviceInfo,
-		probe:         probeWDA,
+		probe:         func(baseURL string) error { return probeWDA(context.Background(), baseURL, false, "") },
 	}
 }
 
@@ -158,18 +158,55 @@ func reportedServerURL(log string) string {
 	return m[len(m)-1][1]
 }
 
-// probeWDA reports whether WDA answers GET /status at baseURL.
-func probeWDA(baseURL string) error {
-	c := http.Client{Timeout: probeTimeout}
-	resp, err := c.Get(baseURL + "/status")
+// probeWDA asks WDA's GET baseURL/status once, under ctx and probeTimeout.
+// It is nil when the answer is HTTP 200 and, with ready, its value.ready is
+// true or absent (a body that is not JSON counts) and, with a startID, its
+// value.build.upgradedAt is startID or absent; an answer naming another
+// start is a *staleWDAError. reachWDA's candidates need only the 200;
+// waitWDAReady checks readiness and the start.
+func probeWDA(ctx context.Context, baseURL string, ready bool, startID string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/status", nil)
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	c := http.Client{Timeout: probeTimeout}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET /status: HTTP %d", resp.StatusCode)
 	}
+	if !ready && startID == "" {
+		return nil
+	}
+	body, _ := io.ReadAll(resp.Body)
+	var status struct {
+		Value struct {
+			Ready *bool `json:"ready"`
+			Build struct {
+				UpgradedAt string `json:"upgradedAt"`
+			} `json:"build"`
+		} `json:"value"`
+	}
+	if json.Unmarshal(body, &status) != nil {
+		return nil
+	}
+	if ready && status.Value.Ready != nil && !*status.Value.Ready {
+		return errors.New("GET /status: ready is false")
+	}
+	if got := status.Value.Build.UpgradedAt; startID != "" && got != "" && got != startID {
+		return &staleWDAError{got: got}
+	}
 	return nil
+}
+
+// staleWDAError is a GET /status answered by a WDA another start launched.
+type staleWDAError struct{ got string }
+
+func (e *staleWDAError) Error() string {
+	return fmt.Sprintf("GET /status: answered by an earlier WDA (upgradedAt %s)", e.got)
 }
 
 // usbmuxForward forwards the WDA port through usbmuxd.

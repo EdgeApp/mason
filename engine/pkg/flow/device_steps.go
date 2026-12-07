@@ -92,7 +92,7 @@ func validClock(t string) bool {
 	return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59
 }
 
-// KeyboardVisibleStep reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent).
+// KeyboardVisibleStep reports whether the software keyboard is on screen, as data {visible}, on Android (uiautomator2 and devicelab drivers) and iOS (WebDriverAgent); on Android it adds state (shown, hidden or animating), the keyboard's frame {x, y, width, height} in screen pixels (left out while it is off screen) and bottomInset, the pixels it takes from the bottom of the app window.
 type KeyboardVisibleStep struct {
 	BaseStep `yaml:",inline"`
 }

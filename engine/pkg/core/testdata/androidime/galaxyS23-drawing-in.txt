@@ -1,0 +1,38 @@
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{d8356e9 u0 InputMethod}:
+    mDisplayId=0 mSession=Session{4bb920e 6589:u0a10188} mClient=android.os.BinderProxy@e71d370
+    mOwnerUid=10188 showForAllUsers=false package=com.samsung.android.honeyboard appop=NONE
+    mAttrs={(0,0)(fillxfill) gr=BOTTOM CENTER_VERTICAL sim={adjust=pan} ty=INPUT_METHOD fmt=TRANSPARENT wanim=0x7f140206 preferredMinDisplayRefreshRate=60.0 receive insets ignoring z-order
+      fl=81800108
+      pfl=10000800
+      bhv=1
+      fitTypes=3
+      fitSides=7
+      fitIgnoreVis
+      frameRateBoostOnTouch=true
+      dvrrWindowFrameRateHint=true
+ dimAmount=0.18 dimDuration=150 naviIconColor=0}
+    Requested w=1080 h=2242 mLayoutSeq=44727
+    mIsImWindow=true mIsWallpaper=false mIsFloatingLayer=true
+    mBaseLayer=131000 mSubLayer=0    mToken=WindowToken{944629f type=2011 android.os.Binder@1e1843e}
+    mViewVisibility=0x0 mHaveFrame=true mObscured=false
+    mGivenContentInsets=[0,1216][0,0] mGivenVisibleInsets=[0,1216][0,0]
+    mTouchableInsets=3 mGivenInsetsPending=false
+    touchable region=SkRegion((0,1314,1080,2340))
+    mFullConfiguration={1.0 ?mcc0mnc [en_US] ldltr sw360dp w360dp h780dp 480dpi nrml long compactNeeded port night finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2340) mAppBounds=Rect(0, 0 - 1080, 2340) mMaxBounds=Rect(0, 0 - 1080, 2340) mDisplayRotation=ROTATION_0 mWindowingMode=fullscreen mActivityType=undefined mAlwaysOnTop=undefined mRotation=ROTATION_0 mStageConfig=undefined mEmbedActivityMode=undefined mPopOver=undefined mOverlappingWithCutout=false} as.3 s.1708 fontWeightAdjustment=0 ff=0 bf=-1 bts=0 cst=1.0 nightDim=0 themeSeq=0}
+    mLastReportedConfiguration={1.0 ?mcc0mnc [en_US] ldltr sw360dp w360dp h780dp 480dpi nrml long compactNeeded port night finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2340) mAppBounds=Rect(0, 0 - 1080, 2340) mMaxBounds=Rect(0, 0 - 1080, 2340) mDisplayRotation=ROTATION_0 mWindowingMode=fullscreen mActivityType=undefined mAlwaysOnTop=undefined mRotation=ROTATION_0 mStageConfig=undefined mEmbedActivityMode=undefined mPopOver=undefined mOverlappingWithCutout=false} as.3 s.1708 fontWeightAdjustment=0 ff=0 bf=-1 bts=0 cst=1.0 nightDim=0 themeSeq=0}
+    mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+    Frames: parent=[0,98][1080,2340] display=[0,98][1080,2340] frame=[0,98][1080,2340] last=[0,98][1080,2340] insetsChanged=false
+     surface=[0,0][0,0]
+    ContainerAnimator:
+      mLeash=Surface(name=Surface(name=d8356e9 InputMethod#117)/@0x1f0d47a - animation-leash of insets_animation#44828)/@0x6042610 mAnimationType=insets_animation
+      Animation: com.android.server.wm.InsetsSourceProvider$ControlAdapter@73985e4
+        ControlAdapter mCapturedLeash=Surface(name=Surface(name=d8356e9 InputMethod#117)/@0x1f0d47a - animation-leash of insets_animation#44828)/@0x6042610
+    WindowStateAnimator{ce3b699 InputMethod}:
+      mSurface=Surface(name=InputMethod$_6589#44841)/@0x98d2e30
+      Surface: shown=false      mDrawState=DRAW_PENDING       mLastHidden=true
+      mEnterAnimationPending=false
+    isOnScreen=true
+    isVisible=true
+    keepClearAreas: restricted=[], unrestricted=[]
+    mPrepareSyncSeqId=0

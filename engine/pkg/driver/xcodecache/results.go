@@ -75,3 +75,36 @@ func ownerPID(name string) (int, bool) {
 	}
 	return pid, true
 }
+
+// runXctestrunPrefix starts the name of a runner's own copy of a build's
+// xctestrun.
+const runXctestrunPrefix = "run-"
+
+// RunXctestrunPath is where a runner writes its own copy of the build's
+// xctestrun, with its port and start ID: next to the build's, since the
+// xctestrun's __TESTROOT__ is its own directory, as
+// run-<pid>-<seq>.xctestrun. Two runners on one build (two devices of the
+// same iOS version) never write the file the other's xcodebuild reads.
+func RunXctestrunPath(xctestrun string, seq int64) string {
+	return filepath.Join(filepath.Dir(xctestrun),
+		fmt.Sprintf("%s%d-%d.xctestrun", runXctestrunPrefix, os.Getpid(), seq))
+}
+
+// IsRunXctestrun reports whether path is a runner's copy of an xctestrun
+// rather than the build's own.
+func IsRunXctestrun(path string) bool {
+	return strings.HasPrefix(filepath.Base(path), runXctestrunPrefix)
+}
+
+// RemoveOrphanRunXctestruns deletes the runner copies of an xctestrun in
+// dir whose owning process is no longer alive: runs that ended without Stop.
+func RemoveOrphanRunXctestruns(dir string) {
+	matches, _ := filepath.Glob(filepath.Join(dir, runXctestrunPrefix+"*.xctestrun"))
+	for _, m := range matches {
+		pid, ok := ownerPID(strings.TrimPrefix(filepath.Base(m), runXctestrunPrefix))
+		if !ok || pidAlive(pid) {
+			continue
+		}
+		_ = os.Remove(m)
+	}
+}

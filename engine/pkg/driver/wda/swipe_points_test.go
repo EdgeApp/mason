@@ -11,7 +11,42 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
 
-// swipeRecorder serves a 390x844 WDA window and records the last drag.
+// swipePayload reads a swipe's W3C actions body (one touch pointer: move,
+// down, move, optional pause, up) back into the start and end points and the
+// move's duration in seconds, the fields the swipe tests check.
+func swipePayload(t *testing.T, body []byte) map[string]interface{} {
+	t.Helper()
+	var req struct {
+		Actions []struct {
+			Actions []struct {
+				Type     string  `json:"type"`
+				Duration float64 `json:"duration"`
+				X        float64 `json:"x"`
+				Y        float64 `json:"y"`
+			} `json:"actions"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Actions) != 1 {
+		t.Fatalf("swipe body %s: want one pointer's actions (%v)", body, err)
+	}
+	var moves []int
+	a := req.Actions[0].Actions
+	for i, x := range a {
+		if x.Type == "pointerMove" {
+			moves = append(moves, i)
+		}
+	}
+	if len(moves) != 2 {
+		t.Fatalf("swipe body %s: want two pointerMoves", body)
+	}
+	from, to := a[moves[0]], a[moves[1]]
+	return map[string]interface{}{
+		"fromX": from.X, "fromY": from.Y, "toX": to.X, "toY": to.Y,
+		"duration": to.Duration / 1000,
+	}
+}
+
+// swipeRecorder serves a 390x844 WDA window and records the last swipe.
 func swipeRecorder(t *testing.T) (*httptest.Server, *[4]float64) {
 	t.Helper()
 	var got [4]float64
@@ -21,11 +56,10 @@ func swipeRecorder(t *testing.T) (*httptest.Server, *[4]float64) {
 			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"width": 390.0, "height": 844.0}})
 			return
 		}
-		if strings.Contains(r.URL.Path, "/dragfromtoforduration") {
+		if strings.HasSuffix(r.URL.Path, "/actions") {
 			body, _ := io.ReadAll(r.Body)
-			var p map[string]float64
-			_ = json.Unmarshal(body, &p)
-			got = [4]float64{p["fromX"], p["fromY"], p["toX"], p["toY"]}
+			p := swipePayload(t, body)
+			got = [4]float64{p["fromX"].(float64), p["fromY"].(float64), p["toX"].(float64), p["toY"].(float64)}
 		}
 		jsonResponse(w, map[string]interface{}{"status": 0})
 	}))

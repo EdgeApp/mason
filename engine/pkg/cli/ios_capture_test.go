@@ -91,6 +91,10 @@ func (r *loggedRunner) Start(context.Context) error {
 	r.log.add("start")
 	return r.startErr
 }
+func (r *loggedRunner) Restart(context.Context) error {
+	r.log.add("restart")
+	return r.startErr
+}
 func (r *loggedRunner) Cleanup()                        { r.log.add("runner-cleanup") }
 func (r *loggedRunner) Port() uint16                    { return 0 }
 func (r *loggedRunner) BaseURL() string                 { return r.url }

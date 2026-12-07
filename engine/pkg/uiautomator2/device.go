@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // Back presses the back button.
@@ -167,14 +169,26 @@ func (c *Client) Screenshot() ([]byte, error) {
 // the read, with the next wait, stays inside sourceSealedBudget: a failing
 // read can take up to the client's 10 s timeout, and five of them would
 // outlast a caller's 30 s request deadline.
+//
+// Each sealed failure writes a warning to pkg/logger (the daemon's log) with
+// its retry count and the time since the first read. When the retries stop
+// on a sealed failure, Source returns a *SealedSourceError; any other error
+// is returned at once, as the server gave it.
 func (c *Client) Source() (string, error) {
 	started := time.Now()
 	data, err := c.request("GET", c.sessionPath("/source"), nil)
 	wait := sourceSealedRetry
-	for retry := 0; retry < sourceSealedRetries && err != nil && isSealedNodeError(err); retry++ {
-		if time.Since(started)+wait > sourceSealedBudget {
-			break
+	retries := 0
+	for err != nil && isSealedNodeError(err) {
+		if retries == sourceSealedRetries || time.Since(started)+wait > sourceSealedBudget {
+			sealed := &SealedSourceError{Retries: retries, Elapsed: time.Since(started), Err: err}
+			logger.Warn("source: mSealed (gave up after %d/%d retries, elapsed %s): %v",
+				retries, sourceSealedRetries, seconds(sealed.Elapsed), err)
+			return "", sealed
 		}
+		retries++
+		logger.Warn("source: mSealed (retry %d/%d, elapsed %s): %v",
+			retries, sourceSealedRetries, seconds(time.Since(started)), err)
 		time.Sleep(wait)
 		wait *= 2
 		data, err = c.request("GET", c.sessionPath("/source"), nil)
@@ -190,6 +204,27 @@ func (c *Client) Source() (string, error) {
 
 	source, _ := resp.Value.(string)
 	return source, nil
+}
+
+// SealedSourceError is Source giving up on UiAutomator2's mSealed failure:
+// the page source still failed after Retries reads again, Elapsed after the
+// first. It unwraps to the last read's error.
+type SealedSourceError struct {
+	Retries int
+	Elapsed time.Duration
+	Err     error
+}
+
+func (e *SealedSourceError) Error() string {
+	return fmt.Sprintf("page source failed with mSealed after %d retries in %s: %v",
+		e.Retries, seconds(e.Elapsed), e.Err)
+}
+
+func (e *SealedSourceError) Unwrap() error { return e.Err }
+
+// seconds formats d as seconds with one decimal, as in "1.2s".
+func seconds(d time.Duration) string {
+	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
 // sourceSealedRetry is how long Source waits before reading the page source
