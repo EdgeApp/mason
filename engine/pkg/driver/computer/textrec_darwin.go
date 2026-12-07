@@ -28,7 +28,7 @@ const (
 
 // The helper's source ships in drivers/macos and its binary is cached in
 // the runner home's cache, keyed by the source and compiler, exactly as
-// MaestroDCapture is. Variables so tests can point them elsewhere.
+// MasonCapture is. Variables so tests can point them elsewhere.
 var (
 	helperSourceDir = func() string { return filepath.Join(config.GetDriversDir("macos"), textHelperName) }
 	helperCacheDir  = func() string { return filepath.Join(config.GetCacheDir(), "text-helper") }

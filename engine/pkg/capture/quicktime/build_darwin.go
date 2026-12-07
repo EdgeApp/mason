@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	helperName   = "MaestroDCapture"
+	helperName   = "MasonCapture"
 	helperSource = helperName + ".swift"
 	helperPlist  = "Info.plist"
 	// keepBuilds is how many helper builds the cache keeps.
@@ -94,7 +94,7 @@ func cacheKey(source, plist, swiftc []byte, identity string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// buildHelper returns <cache>/<key[:12]>/MaestroDCapture.app, building and
+// buildHelper returns <cache>/<key[:12]>/MasonCapture.app, building and
 // signing it there when it is missing: the build goes to a temporary
 // directory first and is renamed into place, and only the newest
 // keepBuilds builds are kept.

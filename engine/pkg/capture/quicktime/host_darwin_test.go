@@ -330,11 +330,11 @@ func TestHost_WaitingPermissionTimesOut(t *testing.T) {
 	log := logTo(t)
 	d := h.Open("A", "A")
 	res := d.Wait(context.Background())
-	if capture.ReasonOf(res.Err, "") != capture.ReasonCameraPermission || !strings.Contains(res.Err.Error(), "camera access for MaestroDCapture was not approved") {
+	if capture.ReasonOf(res.Err, "") != capture.ReasonCameraPermission || !strings.Contains(res.Err.Error(), "camera access for MasonCapture was not approved") {
 		t.Fatalf("%+v", res)
 	}
 	// Both name the helper as macOS shows it in the prompt and in Privacy & Security.
-	if !strings.Contains(log(), "approve camera access for MaestroDCapture on this Mac") {
+	if !strings.Contains(log(), "approve camera access for MasonCapture on this Mac") {
 		t.Fatalf("log:\n%s", log())
 	}
 	d.Close()
@@ -396,8 +396,8 @@ func TestHost_NoCaptureWithinReadyWait(t *testing.T) {
 
 // U37: the open(1) command line.
 func TestLaunchArgs(t *testing.T) {
-	got := strings.Join(launchArgs("/c/MaestroDCapture.app", "/t/maestro-d-cap-501/42.sock"), " ")
-	want := "-n -g -j -a /c/MaestroDCapture.app --args --socket /t/maestro-d-cap-501/42.sock --protocol 1"
+	got := strings.Join(launchArgs("/c/MasonCapture.app", "/t/maestro-d-cap-501/42.sock"), " ")
+	want := "-n -g -j -a /c/MasonCapture.app --args --socket /t/maestro-d-cap-501/42.sock --protocol 1"
 	if got != want {
 		t.Fatalf("got %q", got)
 	}

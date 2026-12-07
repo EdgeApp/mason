@@ -4,8 +4,10 @@ package quicktime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -140,11 +142,14 @@ func TestBuildHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := cacheKey([]byte("print(1)"), []byte("<plist/>"), []byte("Swift version 6.2"), "ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD")
-	if want := filepath.Join(cache, key[:12], "MaestroDCapture.app"); app != want {
+	if want := filepath.Join(cache, key[:12], "MasonCapture.app"); app != want {
 		t.Fatalf("app %s, want %s", app, want)
 	}
 	if b, _ := os.ReadFile(filepath.Join(app, "Contents", "Info.plist")); string(b) != "<plist/>" {
 		t.Fatal("Info.plist not in the bundle")
+	}
+	if _, err := os.Stat(filepath.Join(app, "Contents", "MacOS", "MasonCapture")); err != nil {
+		t.Fatalf("executable: %v", err)
 	}
 	if len(f.signedAt) != 1 || !strings.Contains(f.signedAt[0], string(filepath.Separator)+".build-") {
 		t.Fatalf("signed %v, want the temporary build", f.signedAt)
@@ -167,6 +172,85 @@ func TestBuildHelper(t *testing.T) {
 	again, err := buildHelper(context.Background(), src, cache)
 	if err != nil || again != app || f.count("xcrun", "-O") != 1 {
 		t.Fatalf("second build: %v %s (swiftc runs %d)", err, again, f.count("xcrun", "-O"))
+	}
+}
+
+// A home upgraded from a release whose helper had another name holds
+// that build (<cache>/<oldkey>/<old name>.app): it is never returned,
+// the new key's MasonCapture.app is built beside it, and pruning keeps
+// at most keepBuilds builds.
+func TestBuildHelperBesideOldHelperBuild(t *testing.T) {
+	f := &fakeTools{identities: findIdentityOutput, swiftc: "Swift version 6.2"}
+	f.install(t)
+	t.Setenv(signIdentityEnv, "")
+	src := helperSources(t)
+	cache := t.TempDir()
+	key := cacheKey([]byte("print(1)"), []byte("<plist/>"), []byte("Swift version 6.2"), "ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD")
+	// The earlier helper's name, split so that the old name appears in
+	// the repository only in the CHANGELOG's history.
+	oldName := "Maestro" + "DCapture"
+	at := time.Now().Add(-time.Hour)
+	for _, oldKey := range []string{"0123456789ab", key[:12]} {
+		macos := filepath.Join(cache, oldKey, oldName+".app", "Contents", "MacOS")
+		os.MkdirAll(macos, 0o755)
+		os.WriteFile(filepath.Join(macos, oldName), []byte("old"), 0o755)
+		os.Chtimes(filepath.Join(cache, oldKey), at, at)
+	}
+
+	app, err := buildHelper(context.Background(), src, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(cache, key[:12], "MasonCapture.app"); app != want {
+		t.Fatalf("app %s, want %s", app, want)
+	}
+	if b, err := os.ReadFile(filepath.Join(app, "Contents", "MacOS", "MasonCapture")); err != nil || string(b) != "binary" {
+		t.Fatalf("executable %q: %v", b, err)
+	}
+	if f.count("xcrun", "-O") != 1 {
+		t.Fatalf("swiftc runs %d, want a new build", f.count("xcrun", "-O"))
+	}
+	entries, _ := os.ReadDir(cache)
+	if len(entries) > keepBuilds {
+		t.Fatalf("cache keeps %d builds", len(entries))
+	}
+	for _, e := range entries {
+		if e.Name() != key[:12] && e.Name() != "0123456789ab" {
+			t.Fatalf("unexpected cache entry %s", e.Name())
+		}
+	}
+}
+
+// The shipped helper's Info.plist names the executable buildHelper
+// compiles (Contents/MacOS/<helperName>), so macOS can launch the app,
+// and carries Mason's bundle id, names and usage strings.
+func TestShippedHelperBundle(t *testing.T) {
+	dir := filepath.Join("..", "..", "..", "drivers", "ios", helperName)
+	out, err := exec.Command("plutil", "-convert", "json", "-o", "-", filepath.Join(dir, helperPlist)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plist map[string]any
+	if err := json.Unmarshal(out, &plist); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{
+		"CFBundleExecutable":  helperName,
+		"CFBundleIdentifier":  "app.mason.capture",
+		"CFBundleName":        "Mason Capture",
+		"CFBundleDisplayName": "Mason Capture",
+	} {
+		if got, _ := plist[k].(string); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	for _, k := range []string{"NSCameraUsageDescription", "NSMicrophoneUsageDescription"} {
+		if got, _ := plist[k].(string); !strings.HasPrefix(got, "Mason ") {
+			t.Errorf("%s = %q, want Mason's", k, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, helperSource)); err != nil {
+		t.Fatal(err)
 	}
 }
 

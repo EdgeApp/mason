@@ -1,4 +1,4 @@
-// MaestroDCapture: maestro-d's screen-capture helper for physical iPhones
+// MasonCapture: Mason's screen-capture helper for physical iPhones
 // and iPads connected over USB (pkg/capture/quicktime builds, signs and
 // launches it; see docs/daemon/streaming.md).
 //
@@ -7,7 +7,7 @@
 // for as an AVCaptureSession, and sends the device's own H.264 samples and
 // LPCM audio, undecoded, over a unix socket.
 //
-// Usage: MaestroDCapture --socket <path> --protocol 1
+// Usage: MasonCapture --socket <path> --protocol 1
 //
 // Protocol 1. The first connection is the control connection: the helper
 // sends hello{protocol, pid, version}, then Camera statuses; maestro-d
@@ -129,7 +129,7 @@ do {
   }
 }
 if socketPath.isEmpty || requestedProtocol != protocolVersion {
-  FileHandle.standardError.write("usage: MaestroDCapture --socket <path> --protocol \(protocolVersion)\n".data(using: .utf8)!)
+  FileHandle.standardError.write("usage: MasonCapture --socket <path> --protocol \(protocolVersion)\n".data(using: .utf8)!)
   exit(2)
 }
 
@@ -140,7 +140,7 @@ termSource.setEventHandler { exit(0) }
 termSource.resume()
 
 guard let control = Conn(path: socketPath) else {
-  FileHandle.standardError.write("MaestroDCapture: cannot connect to \(socketPath)\n".data(using: .utf8)!)
+  FileHandle.standardError.write("MasonCapture: cannot connect to \(socketPath)\n".data(using: .utf8)!)
   exit(3)
 }
 control.status(["state": "hello", "protocol": protocolVersion, "pid": Int(getpid()), "version": helperVersion])
@@ -451,7 +451,7 @@ func becomeReady() {
 
 func denied() {
   control.status(["state": "unavailable", "reason": "camera-permission",
-                  "message": "macOS denied maestro-d capture access to the camera; allow it in System Settings > Privacy & Security > Camera"])
+                  "message": "macOS denied MasonCapture access to the camera; allow it in System Settings > Privacy & Security > Camera"])
   exit(0)
 }
 

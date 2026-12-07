@@ -27,7 +27,7 @@ type deviceBehaviour struct {
 	brokenAudio bool   // with floatAudio, cut every audio sample short of a whole frame
 }
 
-// fakeHelper speaks protocol 1 like MaestroDCapture: a control connection,
+// fakeHelper speaks protocol 1 like MasonCapture: a control connection,
 // then a connection per opened device sending the fake clip and PCM.
 type fakeHelper struct {
 	t          *testing.T
@@ -226,7 +226,7 @@ func testHost(t *testing.T, f *fakeHelper) *Host {
 	t.Cleanup(func() { os.RemoveAll(tmp) })
 	shortWaits(t, 2*time.Second, 5*time.Second)
 	h := newHost(hostConfig{
-		app:            func() (string, error) { return "/fake/MaestroDCapture.app", nil },
+		app:            func() (string, error) { return "/fake/MasonCapture.app", nil },
 		launch:         f.launch,
 		tmpDir:         func() string { return tmp },
 		now:            time.Now,

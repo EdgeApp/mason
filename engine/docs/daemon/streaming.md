@@ -336,9 +336,9 @@ one capture.
 
 ### The capture helper
 
-The capture runs in `MaestroDCapture.app` (bundle id
-`app.edge.maestro-d.capture`; macOS names it **MaestroDCapture**), a small
-Swift app whose source ships in `drivers/ios/MaestroDCapture/`. maestro-d builds
+The capture runs in `MasonCapture.app` (bundle id
+`app.mason.capture`; macOS names it **MasonCapture**), a small
+Swift app whose source ships in `drivers/ios/MasonCapture/`. maestro-d builds
 it on first use with `xcrun swiftc` (Xcode's command-line tools), signs
 it, and keeps it in `<home>/cache/capture-helper/<key>/` (the newest two
 builds are kept; the key covers the source, `Info.plist`, the compiler
@@ -376,12 +376,12 @@ rebuild.
 
 macOS treats screen capture of a USB iPhone as a camera, so the helper
 needs Camera access. The first time a Mac's helper starts, macOS shows
-**"MaestroDCapture" would like to access the camera**. Someone at the
+**"MasonCapture" would like to access the camera**. Someone at the
 Mac has to click **Allow**, once per Mac (and per signing identity, see
 above):
 
 - While the prompt is open, the attach waits up to 120 s and the daemon
-  logs "approve camera access for MaestroDCapture on this Mac". After
+  logs "approve camera access for MasonCapture on this Mac". After
   that the device attaches without capture (`camera-permission`); the
   helper keeps waiting, and the next attach captures once access is
   allowed.
@@ -389,10 +389,22 @@ above):
   is one of the privacy services a PPPC profile can only deny, never
   allow.
 - Denied: allow it in System Settings → Privacy & Security → Camera →
-  MaestroDCapture. To be asked again, reset the decision with
-  `tccutil reset Camera app.edge.maestro-d.capture` and attach again.
+  MasonCapture. To be asked again, reset the decision with
+  `tccutil reset Camera app.mason.capture` and attach again.
 - A Mac reached only over SSH, with nobody at its screen, cannot answer
   the prompt; approve it once from the screen (or Screen Sharing).
+
+**Upgrading from an earlier capture helper.** Releases before the helper
+was named MasonCapture built it under another name and the bundle id
+`app.edge.maestro-d.capture`, and macOS keeps Camera approvals per bundle
+id. So a worker Mac with a USB iPhone that approved the earlier helper
+asks once more, now for "MasonCapture", on its first iPhone attach after
+the upgrade. Click **Allow** at the Mac's screen (or Screen Sharing), or
+approve MasonCapture in System Settings → Privacy & Security → Camera.
+Until then iPhone streaming and recording on that Mac answer
+`CAPTURE_UNAVAILABLE` (`camera-permission`). Afterwards, clear the
+earlier helper's approval with
+`tccutil reset Camera app.edge.maestro-d.capture`.
 
 ### USB re-enumeration and the attach order
 
@@ -487,7 +499,7 @@ statuses.
 
 | reason | look for | fix |
 | --- | --- | --- |
-| `camera-permission` | "approve camera access" | approve the prompt at the Mac's screen; if it was denied, System Settings → Privacy & Security → Camera, or `tccutil reset Camera app.edge.maestro-d.capture` |
+| `camera-permission` | "approve camera access" | approve the prompt at the Mac's screen; if it was denied, System Settings → Privacy & Security → Camera, or `tccutil reset Camera app.mason.capture` |
 | `helper-failed` "build the capture helper" | `swiftc:` or `codesign:` errors | install Xcode's command-line tools; unlock the login keychain that holds the signing identity, or set `MAESTRO_D_CAPTURE_SIGN_IDENTITY=-` |
 | `helper-failed` "did not connect" | "capture helper relaunched within 10 s" | another helper is being torn down; attach again after a few seconds |
 | `helper-failed` "did not start capturing within 15 s" | `capture <udid>: device found` without `capturing` | unlock the device and wake its screen; the capture sends nothing while the display is off |

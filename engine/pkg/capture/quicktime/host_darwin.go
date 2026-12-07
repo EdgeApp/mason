@@ -343,7 +343,7 @@ func (s *source) wait(ctx context.Context) Result {
 			extraSince = time.Time{}
 		}
 		if perm && !logged {
-			logger.Warn("approve camera access for MaestroDCapture on this Mac")
+			logger.Warn("approve camera access for " + helperName + " on this Mac")
 			logged = true
 		}
 		spent := extra
@@ -377,7 +377,7 @@ func (s *source) timeout(perm, ext bool) error {
 	switch {
 	case perm:
 		return &capture.Unavailable{Reason: capture.ReasonCameraPermission,
-			Message: fmt.Sprintf("camera access for MaestroDCapture was not approved within %s", extendedWait)}
+			Message: fmt.Sprintf("camera access for %s was not approved within %s", helperName, extendedWait)}
 	case ext:
 		return &capture.Unavailable{Reason: capture.ReasonHelperFailed,
 			Message: fmt.Sprintf("the capture helper did not start within %s", extendedWait)}

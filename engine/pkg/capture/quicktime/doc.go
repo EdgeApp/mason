@@ -3,8 +3,8 @@
 // screen-capture channel (CoreMediaIO's kCMIOHardwarePropertyAllowScreenCaptureDevices
 // and an AVCaptureSession on the device's muxed capture device).
 //
-// The capture runs in MaestroDCapture.app, a small signed helper app
-// (drivers/ios/MaestroDCapture) that maestro-d builds on first use and
+// The capture runs in MasonCapture.app, a small signed helper app
+// (drivers/ios/MasonCapture) that maestro-d builds on first use and
 // launches through LaunchServices, so macOS asks for Camera access on the
 // helper's behalf. Each maestro-d process runs at most one helper, owned
 // by its Host: switching the property on re-enumerates every USB iOS
