@@ -132,10 +132,10 @@ func TestParseTransportIDs(t *testing.T) {
 	}
 	for serial, st := range map[string][2]string{
 		"FAKEPIXEL0001": {"device", "device"},
-		"emulator-5554":  {"device", "emulator"},
-		"RF8M33XXXXX":    {"unauthorized", "device"},
-		"ABC":            {"no", "device"},
-		"PLAIN":          {"device", "device"},
+		"emulator-5554": {"device", "emulator"},
+		"RF8M33XXXXX":   {"unauthorized", "device"},
+		"ABC":           {"no permissions", "device"},
+		"PLAIN":         {"device", "device"},
 	} {
 		if got[serial] != st {
 			t.Errorf("%s: state/type %v, want %v", serial, got[serial], st)

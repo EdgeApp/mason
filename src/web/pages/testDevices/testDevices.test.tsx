@@ -593,6 +593,62 @@ describe('Test devices', () => {
       await within(sheet).findByText('a-1 is leased')
     })
 
+    it('U29 shows what to do about a device that is not ready, with no Lease', async () => {
+      const listed = devices() as { devices: Array<Record<string, unknown>> }
+      listed.devices.push({
+        id: 'RFCW208HXPL@w1',
+        hub: 'w1',
+        localId: 'RFCW208HXPL',
+        platform: 'android',
+        kind: 'device',
+        state: 'unauthorized',
+        ready: false,
+        available: false,
+        statusMessage: 'Allow USB debugging on the phone (tap Always allow)',
+      })
+      open('developer', 'master', { [`${API}/devices`]: listed })
+      await table()
+      await until(() => row('RFCW208HXPL@w1') != null, 'the phone’s row')
+      const phone = row('RFCW208HXPL@w1')
+      assert.match(
+        phone.textContent!,
+        /Not ready.*Allow USB debugging on the phone \(tap Always allow\)/,
+      )
+      assert.doesNotMatch(phone.textContent!, /Offline/)
+      assert.equal(
+        within(phone).queryByRole('button', { name: /^Lease / }) == null,
+        true,
+      )
+      // A ready device beside it still offers Lease, and a bare offline one keeps its pill.
+      within(row('a-1@w1')).getByRole('button', { name: 'Lease Pixel 8' })
+      assert.match(row('h-1@host').textContent!, /Offline/)
+    })
+
+    it('U29 shows a DEVICE_NOT_READY refusal’s message in the dialog', async () => {
+      const message =
+        'device RFCW208HXPL is not ready: Allow USB debugging on the phone (tap Always allow)'
+      open('developer', 'master', {
+        [`POST ${API}/leases`]: {
+          status: 409,
+          body: {
+            ok: false,
+            error: {
+              code: 'DEVICE_NOT_READY',
+              message,
+              details: { state: 'unauthorized' },
+            },
+          },
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Lease Pixel 8' }),
+      )
+      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
+      await within(sheet).findByText(message)
+    })
+
     it('releases your own lease, and ends another’s after a confirmation naming the holder', async () => {
       const deleted: string[] = []
       const harness = open('manager', 'master', {

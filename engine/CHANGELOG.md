@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: A found device carries `statusMessage`, what to do when it is connected but not ready: an Android phone that is `unauthorized` ("Allow USB debugging on the phone (tap Always allow)"), `offline`, `no permissions`, `authorizing`/`connecting` or booted into recovery, sideload, bootloader or rescue, and an iPhone that cannot be read, now state `untrusted` ("Unlock the iPhone and tap Trust") where it was `connected (not paired — …)`. `maestro-d devices` prints it after the state, `--json`, `GET /v1/devices` and the JavaScript `DeviceInfo` carry it, and `MAESTRO_D_MOCK_DEVICE_PROPS` takes a `State` that sets it. A running emulator keeps its states with no message.
+- added: A lease by id on a device listed with a `statusMessage` is the new `DEVICE_NOT_READY` (exit 5, HTTP 409) with that message and `details.state`, and is recorded as a refused grant. Such a lease was granted, and the attach that followed failed. Selectors, reservations, boots and cloud leases are unchanged.
+- fixed: adb's `no permissions (…)` lists as state `no permissions`, not `no`.
 - changed: maestro-d 3.4.4–3.4.11 merged into the 4.0 engine; their entries follow.
 - removed: The hub's read-only HTTPS dashboard (`https://HOST:9400/`), `maestro-d-hub start --web-port`, `MAESTRO_D_HUB_WEB_PORT`, and the `webAddr` fields of `daemon.json` and `GET /v1/hub` (and of the JavaScript `DaemonInfo` and `HubStatus` types). `--web-port` and `MAESTRO_D_HUB_WEB_PORT` are accepted and ignored, with a note at start, so a LaunchAgent installed by an earlier release keeps starting; `maestro-d-hub service install` drops them, and `hub start` names a LaunchAgent that still passes them. Mason's Test devices page replaces the dashboard.
 

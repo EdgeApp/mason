@@ -581,6 +581,7 @@ func TestCodes_Table(t *testing.T) {
 	}{
 		{"", 0, 200}, {CodeCommandFailed, 1, 422}, {CodeUsage, 2, 400}, {CodeDaemonUnavailable, 3, 503},
 		{CodeDeviceError, 4, 502}, {CodeBusy, 5, 409}, {CodeDeviceExternal, 5, 409}, {CodeDeviceInUse, 5, 409},
+		{CodeDeviceNotReady, 5, 409},
 		{CodeDeviceNotFound, 4, 404}, {CodeDeviceNotAttached, 2, 404}, {CodeInterrupted, 130, 499}, {CodeInternal, 4, 500},
 		{CodeForbidden, 2, 403}, {CodePeerUnavailable, 3, 503}, {CodeHubNameTaken, 5, 409}, {CodeHubVersion, 5, 409},
 		{CodeLeaseRequired, 5, 409}, {CodeLeaseExpired, 5, 409}, {CodeLeaseNotStarted, 5, 409}, {CodeCaptureUnavailable, 4, 503},

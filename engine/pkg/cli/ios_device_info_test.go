@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	goios "github.com/danielpaulus/go-ios/ios"
+
 	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 )
 
@@ -62,5 +64,28 @@ func TestGetPhysicalDeviceInfoReusesTheRunnersDevicectlReading(t *testing.T) {
 	})
 	if err != nil || info.Name != "Test iPad" || info.OSVersion != "26.6.1" {
 		t.Errorf("known device: got %+v, %v", info, err)
+	}
+}
+
+// maestro-d: an iPhone whose lockdown info cannot be read is untrusted,
+// with what to do, and the table says so.
+func TestPhysicalIOSEntriesUntrusted(t *testing.T) {
+	withLockdown(t, []string{phoneUDID, "FAKE-IOS-UDID-0002"}, map[string]goios.AllValuesType{
+		phoneUDID: {DeviceName: "Test iPhone", ProductType: "iPhone14,2", ProductVersion: "26.1"},
+	}, nil)
+	withDevicectlInfo(t, func(string) (wdadriver.DevicectlDevice, error) {
+		return wdadriver.DevicectlDevice{}, errors.New("timed out: the device is locked")
+	})
+	m := entriesByID(physicalIOSEntries())
+	if e := m[phoneUDID]; e.State != "connected" || !e.Ready || e.StatusMessage != "" || e.OSVersion != "26.1" {
+		t.Errorf("readable %+v", e)
+	}
+	e := m["FAKE-IOS-UDID-0002"]
+	if e.State != "untrusted" || e.Ready || e.StatusMessage != "Unlock the iPhone and tap Trust" {
+		t.Errorf("unreadable %+v", e)
+	}
+	out := formatDeviceTable([]DeviceEntry{e}, "")
+	if !strings.Contains(out, "untrusted — Unlock the iPhone and tap Trust") || strings.Contains(out, "● FAKE-IOS-UDID-0002") {
+		t.Errorf("table:\n%s", out)
 	}
 }

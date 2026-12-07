@@ -1489,6 +1489,8 @@ export function ownDevices(
       ...text('model'),
       ...text('osVersion'),
       ...text('state'),
+      ...(typeof entry.ready === 'boolean' ? { ready: entry.ready } : {}),
+      ...text('statusMessage'),
       ...(lease == null ? {} : { lease }),
       ...(reservations.length === 0 ? {} : { reservations }),
     })
