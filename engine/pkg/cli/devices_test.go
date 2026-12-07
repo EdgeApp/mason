@@ -142,9 +142,12 @@ func TestDaemonListDevicesCarriesStatusMessage(t *testing.T) {
 }
 
 func TestMockDevicePropsState(t *testing.T) {
-	t.Setenv(envMockDevices, "mock-ok,mock-unauth,mock-emu")
+	t.Setenv(envMockDevices, "mock-ok,mock-unauth,mock-emu,mock-sim-off,mock-sim-on,mock-offline")
 	t.Setenv("MAESTRO_D_MOCK_DEVICE_PROPS", `{"mock-unauth":{"Platform":"android","State":"unauthorized"},`+
-		`"mock-emu":{"Platform":"android","Kind":"emulator","State":"offline"}}`)
+		`"mock-emu":{"Platform":"android","Kind":"emulator","State":"offline"},`+
+		`"mock-sim-off":{"Platform":"ios","Kind":"simulator","State":"Shutdown"},`+
+		`"mock-sim-on":{"Platform":"ios","Kind":"simulator","State":"Booted"},`+
+		`"mock-offline":{"State":"offline"}}`)
 	byID := map[string]daemon.DeviceInfo{}
 	for _, d := range mockDevices() {
 		byID[d.ID] = d
@@ -157,6 +160,17 @@ func TestMockDevicePropsState(t *testing.T) {
 	}
 	if d := byID["mock-emu"]; d.State != "offline" || d.Ready || d.StatusMessage != "" {
 		t.Errorf("mock-emu %+v", d)
+	}
+	// Only a known ready state is ready, as on a real device: a shut-down
+	// simulator and an offline mock device are listed but not leasable.
+	if d := byID["mock-sim-off"]; d.State != "Shutdown" || d.Ready {
+		t.Errorf("mock-sim-off %+v", d)
+	}
+	if d := byID["mock-sim-on"]; d.State != "Booted" || !d.Ready {
+		t.Errorf("mock-sim-on %+v", d)
+	}
+	if d := byID["mock-offline"]; d.State != "offline" || d.Ready {
+		t.Errorf("mock-offline %+v", d)
 	}
 }
 

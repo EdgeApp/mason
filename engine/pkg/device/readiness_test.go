@@ -24,7 +24,13 @@ func TestReadiness(t *testing.T) {
 		{"android", "emulator", "device", true, ""},
 		{"ios", "device", "untrusted", false, "Unlock the iPhone and tap Trust"},
 		{"ios", "device", "connected", true, ""},
+		{"ios", "device", "Shutdown", false, ""},
+		{"ios", "simulator", "Booted", true, ""},
+		{"ios", "simulator", "Shutdown", false, ""},
+		{"ios", "simulator", "Booting", false, ""},
 		{"mock", "device", "device", true, ""},
+		{"mock", "device", "offline", false, ""},
+		{"mock", "emulator", "Booted", false, ""},
 	} {
 		ready, message := Readiness(c.platform, c.kind, c.state)
 		if ready != c.ready || message != c.message {
