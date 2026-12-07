@@ -2530,7 +2530,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await tester.visible('No shared devices')
       await holds(
         tester,
-        "!document.body.textContent.includes('Found on')",
+        'document.querySelector(\'[role="listbox"][aria-label="Devices"]\') == null && document.querySelector(\'button[aria-label^="Edit "]\') == null',
         'no Nodes tab for a tester',
       )
       // The manager shares n8-1 on the master's own engine.
@@ -2546,13 +2546,25 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'the master’s Edit',
       )
       await manager.tap('.m-list__row button')
-      await manager.visible('Found on')
       await holds(
         manager,
-        'document.querySelector(\'button[aria-label^="Share n8-1"]\') != null && document.querySelector(\'button[aria-label^="Share n8-2"]\') != null',
-        'n8-1 and n8-2 found',
+        'document.querySelector(\'dialog[open] [role="option"][data-device="n8-1"]\') != null && document.querySelector(\'dialog[open] [role="option"][data-device="n8-2"]\') != null',
+        'n8-1 and n8-2 in the list',
       )
-      await manager.tap('button[aria-label^="Share n8-1"]')
+      // Nothing shows beside the list until a device is chosen.
+      await manager.visible('Choose a device to see its sharing settings.')
+      await manager.tap('dialog[open] [role="option"][data-device="n8-1"]')
+      await holds(
+        manager,
+        "document.querySelector('dialog[open] [role=\"option\"][data-device=\"n8-1\"]')?.getAttribute('aria-selected') === 'true' && document.querySelector('dialog[open] button[aria-label=\"Share n8-1\"]') != null",
+        'n8-1 chosen, with Share',
+      )
+      await manager.tap('dialog[open] button[aria-label="Share n8-1"]')
+      await holds(
+        manager,
+        'document.querySelector(\'dialog[open] [role="option"][data-device="n8-1"] [aria-label="Unsaved changes"]\') != null',
+        'n8-1 marked unsaved',
+      )
       await press(manager, 'Save', 'dialog[open]')
       const saved = Date.now()
       await holds(
@@ -2567,8 +2579,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       assert(took <= 5000, `n8-1 appeared after ${took} ms`)
       await holds(
         manager,
-        "document.querySelector('dialog[open]')?.textContent.includes('Applied')",
-        'the editor says Applied',
+        "document.querySelector('dialog[open]')?.textContent.includes('Applied') && document.querySelector('dialog[open] [aria-label=\"Unsaved changes\"]') == null",
+        'the editor says Applied, with no unsaved marker',
       )
       await manager.shot('test-devices-n8-nodes.png')
       // n8-2 is never shared.
@@ -2595,6 +2607,275 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       for (const page of pages) await page.close()
       await n8.close()
+    }
+  })
+
+  it('N13 the node editor lists its devices with badges, what to do and unsaved markers, shows one device’s settings once chosen, and stacks to one pane at phone width', async () => {
+    const binary = path.resolve(
+      process.env.MASON_ENGINE_BIN ?? 'dist/engine/bin/mason-engine',
+    )
+    if (!existsSync(binary))
+      throw new Error(`mason-engine not found: ${binary}`)
+    const ALLOW = 'Allow USB debugging on the phone (tap Always allow)'
+    const n13 = await cluster(path.join(root, 'n13'), {
+      engine: {
+        binary,
+        env: {
+          ...process.env,
+          MASON_ENGINE_DISCOVERY: 'mock',
+          MAESTRO_D_MOCK_DEVICES: 'n13-1,n13-2,n13-3',
+          // MASON_ENGINE_DISCOVERY=mock lists only platform mock devices.
+          MAESTRO_D_MOCK_DEVICE_PROPS: JSON.stringify({
+            'n13-1': { Model: 'Pixel 8', OSVersion: '15' },
+            'n13-2': { Model: 'Pixel 7', OSVersion: '14' },
+          }),
+        },
+      },
+    })
+    const log = 'test-devices-n13.log'
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    try {
+      const master = n13.master.master!
+      const own = master.identity.fingerprint
+      // n13-3 stands for a phone that has not allowed USB debugging: the
+      // mock engine lists only mock devices, which are always ready, so
+      // its row in the master's reports from its own engine is the one
+      // the engine lists for such a phone (B5 shows the real S23's).
+      const report = master.nodeDevices.discovered.bind(master.nodeDevices)
+      master.nodeDevices.discovered = (fingerprint, params): void => {
+        const body = params as { devices?: Array<Record<string, unknown>> }
+        report(fingerprint, {
+          ...body,
+          devices: (body.devices ?? []).map((device) =>
+            device.id === 'n13-3'
+              ? {
+                  id: 'n13-3',
+                  platform: 'android',
+                  kind: 'device',
+                  state: 'unauthorized',
+                  ready: false,
+                  statusMessage: ALLOW,
+                }
+              : device,
+          ),
+        })
+      }
+      const listed = (id: string): boolean =>
+        master.nodeDevices.view(own).discovered.some((d) => d.id === id)
+      await n13.until(
+        () => (listed('n13-2') && listed('n13-3')) || undefined,
+        30_000,
+        'n13-2 and n13-3 found',
+      )
+      // n13-2 is shared, then unplugged: the engine starts again without it.
+      master.nodeDevices.put(localOperator, own, 'n13-2', {})
+      Object.assign(n13.engineEnv('master'), {
+        MAESTRO_D_MOCK_DEVICES: 'n13-1,n13-3',
+      })
+      ;(
+        n13.master.engine as unknown as { restartWith(what: string): void }
+      ).restartWith('n13-2 unplugged')
+      await n13.until(
+        () =>
+          (!listed('n13-2') &&
+            listed('n13-1') &&
+            master.nodeDevices
+              .view(own)
+              .discovered.find((d) => d.id === 'n13-3')?.ready === false) ||
+          undefined,
+        30_000,
+        'n13-2 gone from the engine’s list',
+      )
+      const seen = master.nodeDevices
+        .view(own)
+        .shared.find((d) => d.id === 'n13-2')?.lastSeen
+      assert.equal(seen?.model, 'Pixel 7')
+      note(`n13-2 shared, then unlisted; last seen as ${JSON.stringify(seen)}`)
+      const option = (id: string): string =>
+        `dialog[open] [role="option"][data-device="${id}"]`
+      const text = (id: string): string =>
+        `(document.querySelector('${option(id)}')?.textContent.replace(/[\\uE000-\\uF8FF]/g, '') ?? '')`
+      trust(n13.master)
+      const b = await browser('mason-n13-desk', n13.master, '1440x900')
+      pages.push(b)
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await b.visible('Projects & apps')
+      await b.open('/test-devices?tab=nodes')
+      await holds(
+        b,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await b.tap('.m-list__row button')
+      await holds(
+        b,
+        `document.querySelector('${option('mac')}') != null`,
+        'the device list',
+      )
+      // Nothing chosen: the prompt, and no field beside the list.
+      await holds(
+        b,
+        'document.querySelector(\'dialog[open] [aria-label="Device settings"]\')?.textContent.includes(\'Choose a device to see its sharing settings.\') && document.querySelector(\'dialog[open] [aria-label="Device settings"] input, dialog[open] [aria-label="Device settings"] textarea\') == null',
+        'the prompt and no fields',
+      )
+      // 72rem, at the page's own rem, once the sheet's opening animation ends.
+      await holds(
+        b,
+        "document.querySelector('dialog[open] .m-largesheet').getAnimations().length === 0",
+        'the sheet settled',
+      )
+      const [width, rem] = (
+        await value(
+          b,
+          "[document.querySelector('dialog[open] .m-largesheet').getBoundingClientRect().width, parseFloat(getComputedStyle(document.documentElement).fontSize)].join(' ')",
+        )
+      )
+        .split(' ')
+        .map(Number)
+      note(`the sheet is ${width} px wide at 1440x900: 72rem at ${rem} px`)
+      assert(
+        Math.abs(width! - 72 * rem!) < 1,
+        `${width} px, 72rem ${72 * rem!} px`,
+      )
+      // The keyboard: n13-1 is first; ArrowDown, ArrowUp back to it, Enter.
+      await b.script(`document.querySelector('${option('n13-1')}').focus()`)
+      await b.command('pressKey', { key: 'down' })
+      await holds(
+        b,
+        `document.activeElement === document.querySelector('${option('n13-3')}')`,
+        'ArrowDown moves to n13-3',
+      )
+      await b.command('pressKey', { key: 'up' })
+      await b.command('pressKey', { key: 'enter' })
+      await holds(
+        b,
+        `document.querySelector('${option('n13-1')}').getAttribute('aria-selected') === 'true'`,
+        'Enter chose n13-1',
+      )
+      note(
+        `the list: ${await value(b, "[...document.querySelectorAll('dialog[open] [role=\"option\"]')].map((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, ' ')).join(' | ')")}`,
+      )
+      await holds(
+        b,
+        `${text('n13-1')}.startsWith('Pixel 8') && ${text('n13-1')}.includes('Mock · Pixel 8 · 15') && ${text('n13-1')}.includes('Not shared')`,
+        'n13-1 titled by its model, not shared',
+      )
+      await b.tap('dialog[open] button[aria-label="Share Pixel 8"]')
+      await b.type(
+        'dialog[open] [aria-label="Device settings"] input',
+        'Bench Pixel',
+      )
+      // n13-2: not connected, titled by the model it was last seen as.
+      await holds(
+        b,
+        `${text('n13-2')}.startsWith('Pixel 7') && ${text('n13-2')}.includes('Not connected')`,
+        'n13-2 Not connected, titled Pixel 7',
+      )
+      await b.tap(option('n13-2'))
+      await holds(
+        b,
+        "document.querySelector('dialog[open] [aria-label=\"Device settings\"]')?.textContent.includes('Last seen')",
+        'n13-2’s details',
+      )
+      await b.script(
+        "const field = [...document.querySelectorAll('dialog[open] [aria-label=\"Device settings\"] .m-field')].find((f) => f.querySelector('label')?.textContent.startsWith('Description')).querySelector('input'); field.id = 'n13-description'; return true",
+      )
+      await b.type('#n13-description', 'In the drawer')
+      await b.tap(option('n13-1'))
+      await holds(
+        b,
+        "document.querySelector('dialog[open] [aria-label=\"Device settings\"] input')?.value === 'Bench Pixel'",
+        'n13-1’s name kept',
+      )
+      const marked = `document.querySelector('${option('n13-1')} [aria-label="Unsaved changes"]') != null && document.querySelector('${option('n13-2')} [aria-label="Unsaved changes"]') != null && document.querySelectorAll('dialog[open] [aria-label="Unsaved changes"]').length === 2`
+      await holds(b, marked, 'n13-1 and n13-2 marked unsaved')
+      // The unauthorized phone: its serial and what to do.
+      await holds(
+        b,
+        `${text('n13-3')}.startsWith('n13-3') && ${text('n13-3')}.includes(${JSON.stringify(ALLOW)})`,
+        'n13-3 says what to do',
+      )
+      await b.shot('node-editor-desktop.png')
+      note(
+        'nothing chosen: the prompt; n13-1 shared and named, n13-2 described, both marked unsaved; n13-3 says what to do',
+      )
+      await press(b, 'Save', 'dialog[open]')
+      await holds(
+        b,
+        "document.querySelector('dialog[open]')?.textContent.includes('Applied') && document.querySelector('dialog[open] [aria-label=\"Unsaved changes\"]') == null",
+        'Applied, and the markers gone',
+      )
+      const saved = master.nodeDevices.view(own).shared
+      assert.equal(saved.find((d) => d.id === 'n13-1')?.name, 'Bench Pixel')
+      assert.equal(
+        saved.find((d) => d.id === 'n13-2')?.description,
+        'In the drawer',
+      )
+      note(
+        'Save: Applied, no unsaved marker; n13-1 Bench Pixel, n13-2 In the drawer',
+      )
+      // The hover fill: the sidebar items' surface.
+      await b.command('hoverOn', { css: option('n13-3'), duration: 400 })
+      await holds(
+        b,
+        `document.querySelector('${option('n13-3')}').matches(':hover') && document.querySelector('${option('n13-3')}').getAnimations().length === 0`,
+        'the pointer on n13-3',
+      )
+      const fill = await value(
+        b,
+        `getComputedStyle(document.querySelector('${option('n13-3')}')).backgroundColor`,
+      )
+      const hoverToken = await value(
+        b,
+        "(() => { const probe = document.createElement('div'); probe.style.background = 'var(--m-surface-hover)'; document.body.append(probe); const color = getComputedStyle(probe).backgroundColor; probe.remove(); return color })()",
+      )
+      note(`hovered n13-3: background ${fill}; --m-surface-hover ${hoverToken}`)
+      assert.equal(fill, hoverToken)
+      await b.shot('node-editor-hover.png')
+      // Phone width: the list alone, then one device with Devices.
+      const phone = await browser('mason-n13-phone', n13.master, '390x844')
+      pages.push(phone)
+      await masterSignIn(phone, 'paul', PASSWORDS.paul!)
+      await phone.visible('Projects & apps')
+      await phone.open('/test-devices?tab=nodes')
+      await holds(
+        phone,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await phone.tap('.m-list__row button')
+      await holds(
+        phone,
+        `document.querySelector('${option('n13-1')}') != null && document.querySelector('dialog[open] [aria-label="Device settings"]') == null`,
+        'the list alone',
+      )
+      await phone.shot('node-editor-phone-list.png')
+      await phone.tap(option('n13-1'))
+      await holds(
+        phone,
+        "document.querySelector('dialog[open] [role=\"listbox\"]') == null && document.querySelector('dialog[open] [aria-label=\"Device settings\"]')?.textContent.includes('Bench Pixel') && [...document.querySelectorAll('dialog[open] button')].some((e) => e.textContent.replace(/[\\uE000-\\uF8FF]/g, '').trim() === 'Devices')",
+        'n13-1’s details with Devices',
+      )
+      await phone.shot('node-editor-phone-details-mock.png')
+      await press(phone, 'Devices', 'dialog[open]')
+      await holds(
+        phone,
+        `document.querySelector('${option('n13-1')}') != null && document.querySelector('dialog[open] [aria-label="Device settings"]') == null`,
+        'back to the list',
+      )
+      const scroll = await value(
+        phone,
+        'document.documentElement.scrollWidth <= innerWidth',
+      )
+      assert.equal(scroll, 'true')
+      note(
+        '390x844: the list alone; n13-1’s details with Devices; back to the list; no sideways scroll',
+      )
+    } finally {
+      for (const page of pages) await page.close()
+      await n13.close()
     }
   })
 
