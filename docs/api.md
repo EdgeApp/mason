@@ -3903,22 +3903,27 @@ The node builds with the newest installed Xcode (`/Applications/Xcode*.app`,
 a beta like a release) whose iPhoneOS SDK major.minor is at least the iOS
 major.minor of every shared iPhone; between two with the same SDK version
 the release comes first. Each Xcode's SDK version
-(`xcodebuild -version -sdk iphoneos SDKVersion`) is read once per app and
-version while masond runs, and an Xcode whose SDK cannot be read is left
-out. Every `xcodebuild` of the build runs with that Xcode's
+(`xcodebuild -version -sdk iphoneos SDKVersion`) is read once per app, version
+and build while masond runs; an Xcode whose SDK cannot be read is left out and
+read again at the next build. Every `xcodebuild` of the build runs with that
+Xcode's
 `DEVELOPER_DIR`, whatever `xcode-select` points at (Mason never runs
 `xcode-select`), and the node's log names it first:
 `WebDriverAgent: building with Xcode 27.1 (/Applications/Xcode-27.1.app,
 iPhoneOS SDK 27.1) for iOS 26.6`. The node's engine runs with the same
 `DEVELOPER_DIR` (its `xcodebuild test-without-building` and `devicectl`):
 the choice is saved in `<data>/test-devices/xcode.json` and applied at
-masond's start, and a new choice restarts the engine at once when it lists
-no lease, else at the first discovery poll that lists none (a build asked
+masond's start while its `DEVELOPER_DIR` still exists (else the engine
+keeps masond's own until the next build chooses again), and a new choice
+restarts the engine at once when its listing, read again then, shows no
+lease, else at the first discovery poll that lists none (a build asked
 for while it restarts waits up to 30 s for its listing). With no Xcode
 that covers them all, nothing runs and the build fails with which Xcode
 each uncovered iOS version needs:
 `No Xcode on <node> builds for iOS 27.2: install Xcode 27.2 or newer (Settings → Nodes)`
-(one clause per version, joined by `; for `).
+(one clause per version, joined by `; for `). Before iOS 26 the Xcode and
+SDK versions differ, so the SDK is named instead: `install an Xcode with
+the iPhoneOS 18.6 SDK or newer`.
 
 The node's `wda` status in `GET /api/v2/nodes/:fingerprint/devices`:
 

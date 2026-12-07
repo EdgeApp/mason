@@ -29,7 +29,10 @@ export type XcodeChoice =
 /** Reads an Xcode's iPhoneOS SDK version, given its `DEVELOPER_DIR`. */
 export type SdkReader = (developerDir: string) => Promise<string>
 
-/** Each Xcode's SDK version, by app path and version, for the life of masond. */
+/**
+ * Each Xcode's SDK version, by app path, version and build, for the life
+ * of masond; only a read that succeeded stays.
+ */
 const sdkCache = new Map<string, Promise<string | undefined>>()
 
 /** `xcodebuild -version -sdk iphoneos SDKVersion` with that Xcode's `DEVELOPER_DIR`. */
@@ -52,8 +55,10 @@ export const readIphoneSdk: SdkReader = async (developerDir) =>
 
 /**
  * Every `/Applications/Xcode*.app` with its iPhoneOS SDK version; one
- * whose SDK cannot be read is left out. Each SDK version is read once per
- * app path and Xcode version for the life of masond.
+ * whose SDK cannot be read is left out, and read again next time (a
+ * licence not yet accepted, a first launch not yet run). Each SDK version
+ * that reads is kept per app path, Xcode version and build (a beta
+ * updated to the next beta keeps its version) for the life of masond.
  */
 export async function installedXcodes(
   options: {
@@ -68,7 +73,7 @@ export async function installedXcodes(
   const out: InstalledXcode[] = []
   for (const install of scan()) {
     const developerDir = path.join(install.path, 'Contents', 'Developer')
-    const key = `${install.path}\0${install.version}`
+    const key = `${install.path}\0${install.version}\0${install.build}`
     let sdk = cache.get(key)
     if (sdk == null) {
       sdk = readSdk(developerDir).then(
@@ -78,7 +83,10 @@ export async function installedXcodes(
       cache.set(key, sdk)
     }
     const version = await sdk
-    if (version == null) continue
+    if (version == null) {
+      if (cache.get(key) === sdk) cache.delete(key)
+      continue
+    }
     out.push({
       name: `Xcode ${install.version}${install.beta ? ' beta' : ''}`,
       version: install.version,
@@ -109,6 +117,17 @@ function compare(a: number[], b: number[]): number {
 
 /** A version's major.minor (`26.6.1` → [26, 6]). */
 const majorMinor = (parts: number[]): number[] => [parts[0]!, parts[1] ?? 0]
+
+/**
+ * The Xcode that ships an iPhoneOS SDK: from SDK 26 on, Xcode and SDK
+ * share their version; before it they did not (iOS 18.x came with Xcode
+ * 16.x), so the SDK is named instead of a made-up Xcode version.
+ */
+function xcodeFor(sdk: string): string {
+  return Number(sdk.split('.')[0]) >= 26
+    ? `Xcode ${sdk}`
+    : `an Xcode with the iPhoneOS ${sdk} SDK`
+}
 
 /**
  * The Xcode to build for these iOS versions: of those whose iPhoneOS SDK
@@ -158,7 +177,7 @@ export function chooseXcode(
       sdk: majorMinor(version.parts).join('.'),
     }))
   const clauses = needs.map(
-    (need) => `iOS ${need.ios}: install Xcode ${need.sdk} or newer`,
+    (need) => `iOS ${need.ios}: install ${xcodeFor(need.sdk)} or newer`,
   )
   return {
     needs,

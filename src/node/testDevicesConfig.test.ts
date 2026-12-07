@@ -980,6 +980,8 @@ async function wdaHarness(
       remove: (target) => {
         holder.fake!.tools.remove!(target)
       },
+      // The fake Xcodes are not on disk.
+      developerDirExists: () => true,
       get userHome() {
         return holder.userHome
       },
@@ -1243,7 +1245,7 @@ describe("A node's WebDriverAgent build", function () {
     assert.equal(events.length, 1)
     assert.equal(
       events[0]!.error,
-      'No Xcode on w builds for iOS 18.6: install Xcode 18.6 or newer (Settings → Nodes)',
+      'No Xcode on w builds for iOS 18.6: install an Xcode with the iPhoneOS 18.6 SDK or newer (Settings → Nodes)',
     )
     assert.equal(events[0]!.xcode, undefined)
     assert.equal(events[0]!.builds, undefined)
@@ -1297,9 +1299,42 @@ describe("A node's WebDriverAgent build", function () {
           JSON.stringify({ developerDir: chosen }),
         )
       },
+      wda: { developerDirExists: (dir) => dir === chosen },
     })
     assert.equal(fakeEngineStarts(again.home)[0]!.developerDir, chosen)
     assert.equal(again.engine.xcodeDeveloperDir, chosen)
+    // An Xcode removed since is not applied: the engine keeps masond's own.
+    const removed = path.join(
+      root('xcode-gone-'),
+      'Xcode.app/Contents/Developer',
+    )
+    const gone = await harness('wdadefer-gone', {
+      before: ({ dir }) => {
+        mkdirSync(testDevicesDir(dir), { recursive: true, mode: 0o700 })
+        writeFileSync(
+          path.join(testDevicesDir(dir), 'xcode.json'),
+          JSON.stringify({ developerDir: removed }),
+        )
+      },
+    })
+    assert.equal(gone.engine.xcodeDeveloperDir, undefined)
+    assert(
+      gone.lines.includes(
+        `WebDriverAgent: the saved Xcode ${removed} is gone; the engine runs with masond's own until the next build chooses again`,
+      ),
+    )
+    // One that is on disk is applied by the default check.
+    const real = root('xcode-real-')
+    const present = await harness('wdadefer-present', {
+      before: ({ dir }) => {
+        mkdirSync(testDevicesDir(dir), { recursive: true, mode: 0o700 })
+        writeFileSync(
+          path.join(testDevicesDir(dir), 'xcode.json'),
+          JSON.stringify({ developerDir: real }),
+        )
+      },
+    })
+    assert.equal(present.engine.xcodeDeveloperDir, real)
     // A file that does not read as a choice changes nothing.
     for (const [name, text] of [
       ['bad', '{'],
@@ -1313,6 +1348,35 @@ describe("A node's WebDriverAgent build", function () {
       })
       assert.equal(other.engine.xcodeDeveloperDir, undefined)
     }
+  })
+
+  it('reads the engine’s listing again when the build ends: a lease granted in its last seconds defers the new Xcode', async () => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { h, fake, events } = await wdaHarness('wdafresh', {
+      xcodes: [xcode('27.1', '27.1')],
+      hold,
+    })
+    const starts = fakeEngineStarts(h.home).length
+    await h.node.wdaBuild(wdaRequest())
+    await until(() => fake.builds.length > 0, 20_000, 'the build')
+    // The polls meanwhile list no lease; one is granted as the build ends.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    setFakeAdminListing(h.home, {
+      devices: PHONES.map((phone) =>
+        phone.id === 'UDID-1'
+          ? { ...phone, lease: { holder: 'tester' } }
+          : phone,
+      ),
+    })
+    release()
+    await h.node.wdaIdle()
+    assert.equal(events[0]!.xcode, 'Xcode 27.1')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(fakeEngineStarts(h.home).length, starts)
+    assert.equal(h.engine.xcodeDeveloperDir, XCODE_26_6.developerDir)
   })
 
   it('on Xcode 27 raises the deployment target; a failed build sends xcodebuild’s last lines and leaves nothing behind', async () => {

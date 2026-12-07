@@ -82,6 +82,22 @@ describe('The Xcode a node builds WebDriverAgent with', () => {
     assert.equal(chosen([c, a], ['26.6']), a.path)
   })
 
+  it('names the SDK, not a made-up Xcode version, for an iOS before 26', () => {
+    assert.deepEqual(chooseXcode([xcode('16.4', '18.5')], ['18.6'], 'kefir'), {
+      needs: [{ ios: '18.6', sdk: '18.6' }],
+      message:
+        'No Xcode on kefir builds for iOS 18.6: install an Xcode with the iPhoneOS 18.6 SDK or newer (Settings → Nodes)',
+    })
+    assert.deepEqual(chooseXcode([], ['17.5', '26.0'], 'kefir'), {
+      needs: [
+        { ios: '17.5', sdk: '17.5' },
+        { ios: '26.0', sdk: '26.0' },
+      ],
+      message:
+        'No Xcode on kefir builds for iOS 17.5: install an Xcode with the iPhoneOS 17.5 SDK or newer; for iOS 26.0: install Xcode 26.0 or newer (Settings → Nodes)',
+    })
+  })
+
   it('with no Xcode at all, every iOS version is uncovered; an iOS version that does not read as one asks nothing', () => {
     assert.deepEqual(chooseXcode([], ['26.6'], 'mini'), {
       needs: [{ ios: '26.6', sdk: '26.6' }],
@@ -96,7 +112,7 @@ describe('The Xcode a node builds WebDriverAgent with', () => {
     assert.equal(chosen([xcode('26.6', 'n/a')], ['17.0']), undefined)
   })
 
-  it('lists each installed Xcode with its SDK, read once per app and version; one whose SDK cannot be read is skipped', async () => {
+  it('lists each installed Xcode with its SDK, read once per app, version and build; one whose SDK cannot be read is skipped and read again next time', async () => {
     const installs: XcodeInstall[] = [
       { version: '26.6', build: '17F1', path: '/A/Xcode.app', beta: false },
       { version: '27.1', build: '27A1', path: '/A/Xcode-27.1.app', beta: true },
@@ -136,15 +152,46 @@ describe('The Xcode a node builds WebDriverAgent with', () => {
       },
     ])
     assert.equal(reads.length, 4)
-    // Read again: nothing is asked; a new version at the same path is.
+    // Read again: an SDK that read is not asked again; one that failed is
+    // (a licence accepted since, say), and is listed once it reads.
     await installedXcodes({ scan: () => installs, readSdk, cache })
-    assert.equal(reads.length, 4)
+    assert.deepEqual(reads.slice(4), [
+      '/A/Xcode-25.app/Contents/Developer',
+      '/A/Xcode-24.app/Contents/Developer',
+    ])
+    const fixed = async (developerDir: string): Promise<string> => {
+      reads.push(developerDir)
+      return '25.0'
+    }
+    assert.deepEqual(
+      (
+        await installedXcodes({ scan: () => installs, readSdk: fixed, cache })
+      ).map((x) => [x.path, x.sdk]),
+      [
+        ['/A/Xcode.app', '26.5'],
+        ['/A/Xcode-27.1.app', '27.1'],
+        ['/A/Xcode-25.app', '25.0'],
+        ['/A/Xcode-24.app', '25.0'],
+      ],
+    )
+    assert.equal(reads.length, 8)
+    await installedXcodes({ scan: () => installs, readSdk, cache })
+    assert.equal(reads.length, 8)
+    // A new version at the same path is read; so is a new build of the
+    // same version (a beta updated to the next beta).
     await installedXcodes({
       scan: () => [{ ...installs[0]!, version: '26.7' }],
       readSdk,
       cache,
     })
-    assert.equal(reads.length, 5)
+    assert.equal(reads.length, 9)
+    await installedXcodes({
+      scan: () => [{ ...installs[1]!, build: '27A2' }],
+      readSdk,
+      cache,
+    })
+    assert.equal(reads.length, 10)
+    assert.equal(reads[9], '/A/Xcode-27.1.app/Contents/Developer')
   })
 
   it('reads an SDK with xcodebuild and that Xcode’s DEVELOPER_DIR, and scans /Applications by default', async () => {
