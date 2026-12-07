@@ -55,6 +55,7 @@ import {
 } from '../worker/apple/keychain.js'
 import { installProfiles, removeProfiles } from '../worker/apple/profiles.js'
 import { platformOs } from '../worker/baseInventory.js'
+import { withToolsDir } from '../worker/tools/lock.js'
 import type { InstallContext, ToolSources } from '../worker/tools/common.js'
 import {
   install as installTool,
@@ -62,7 +63,6 @@ import {
   type InstallRequest,
 } from '../worker/tools/index.js'
 import {
-  adbOnPath,
   adbPort,
   type AdbRun,
   foreignServer,
@@ -93,6 +93,10 @@ export const DISCOVERY_MS = 5000
 export const FIRST_LISTING_MS = 15_000
 /** How often the discovery poll looks again for a foreign adb server. */
 export const FOREIGN_CHECK_MS = 60_000
+/** How long `testDevices.restartAdb` may take: inside the link's 60 s request timeout. */
+export const RESTART_ADB_MS = 50_000
+/** The least time left for an adb restart to start: one `kill-server` and `start-server`. */
+export const RESTART_ADB_STEP_MS = 10_000
 
 /** Where a node looks for adb, and what installs platform-tools; each replaceable in tests. */
 export interface AdbTools {
@@ -239,10 +243,16 @@ export class TestDevicesNode {
   private adbStatus: AdbStatus | undefined
   /** adb is resolved one time after another. */
   private adbRefreshing: Promise<void> = Promise.resolve()
-  /** platform-tools is installed at most once per start. */
+  /** platform-tools is installed at most once per start and per licences and JDKs. */
   private adbInstallTried = false
-  /** Why that install failed, said until masond starts again. */
+  /** The licences' node type and the JDKs that install ran with. */
+  private adbInstallInputs: string | undefined
+  /** Why that install failed, said until its licences or JDKs change or masond starts again. */
   private adbInstallError: string | undefined
+  /** platform-tools is being installed: an adb restart is refused meanwhile. */
+  private adbInstalling = false
+  /** adb restarts waiting their turn, told when an install starts. */
+  private readonly adbInstallWatchers = new Set<() => void>()
   /** The foreign adb servers already logged, by pid. */
   private readonly foreignLogged = new Set<number>()
   private lastForeignCheck = 0
@@ -380,11 +390,7 @@ export class TestDevicesNode {
     if (resolved?.path == null) return undefined
     if (resolved.source === 'setting')
       return adbDirectory(this.state?.adbPath ?? resolved.path)
-    if (
-      resolved.source === 'path' &&
-      adbOnPath(this.options.adb?.env.PATH) === resolved.path
-    )
-      return undefined
+    if (resolved.source === 'masond-path') return undefined
     return path.dirname(resolved.path)
   }
 
@@ -404,8 +410,10 @@ export class TestDevicesNode {
 
   /**
    * adb by every rule; with none, platform-tools installed into the
-   * node's own SDK once per start when its type's licences are accepted
-   * and a JDK is installed, then resolved again. The engine gets its
+   * node's own SDK when its type's licences are accepted and a JDK is
+   * installed, then resolved again: once per start, and again only when
+   * the licences or the JDKs changed since (a failure is said until
+   * then, and the current reasons after). The engine gets its
    * directory (a restart only when it changed); the status names the adb
    * and its source, or why there is none, and a foreign adb server.
    */
@@ -416,7 +424,14 @@ export class TestDevicesNode {
     try {
       let resolved = await this.resolveAdbNow(tools)
       const android = this.state?.engine.android
-      const java = installedTools(tools.toolsDir).java.length > 0
+      const javas = installedTools(tools.toolsDir).java
+      const java = javas.length > 0
+      const inputs = JSON.stringify([android?.nodeType ?? null, javas])
+      if (this.adbInstallTried && this.adbInstallInputs !== inputs) {
+        this.adbInstallTried = false
+        this.adbInstallInputs = undefined
+        this.adbInstallError = undefined
+      }
       if (
         resolved.source === 'none' &&
         android != null &&
@@ -424,6 +439,7 @@ export class TestDevicesNode {
         !this.adbInstallTried
       ) {
         this.adbInstallTried = true
+        this.adbInstallInputs = inputs
         try {
           await this.installPlatformTools(tools, android.nodeType)
           resolved = await this.resolveAdbNow(tools)
@@ -485,32 +501,44 @@ export class TestDevicesNode {
     })
   }
 
-  /** `install` of the `android` tool's `platform-tools` into the node's tools directory. */
+  /**
+   * `install` of the `android` tool's `platform-tools` into the node's
+   * tools directory, while it holds that directory: a worker's own
+   * installs into it wait, and it waits for theirs.
+   */
   private async installPlatformTools(
     tools: AdbTools,
     nodeType: string,
   ): Promise<void> {
-    this.options.log(
-      `adb: installing Android platform-tools into ${tools.toolsDir} for node type ${nodeType}`,
-    )
-    const request: InstallRequest = {
-      tool: 'android',
-      packages: ['platform-tools'],
-      nodeType,
-      acceptLicences: true,
+    this.adbInstalling = true
+    for (const watcher of [...this.adbInstallWatchers]) watcher()
+    try {
+      await withToolsDir(tools.toolsDir, async () => {
+        this.options.log(
+          `adb: installing Android platform-tools into ${tools.toolsDir} for node type ${nodeType}`,
+        )
+        const request: InstallRequest = {
+          tool: 'android',
+          packages: ['platform-tools'],
+          nodeType,
+          acceptLicences: true,
+        }
+        await (tools.install ?? installTool)(request, {
+          toolsDir: tools.toolsDir,
+          sources: tools.sources,
+          os: platformOs(),
+          arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+          // The commands and the end, not the licences' text or the progress.
+          log: (text): void => {
+            for (const line of text.split('\n'))
+              if (line.startsWith('$ ') || line.startsWith('Installed '))
+                this.options.log(`adb: ${line}`)
+          },
+        })
+      })
+    } finally {
+      this.adbInstalling = false
     }
-    await (tools.install ?? installTool)(request, {
-      toolsDir: tools.toolsDir,
-      sources: tools.sources,
-      os: platformOs(),
-      arch: process.arch === 'arm64' ? 'arm64' : 'x64',
-      // The commands and the end, not the licences' text or the progress.
-      log: (text): void => {
-        for (const line of text.split('\n'))
-          if (line.startsWith('$ ') || line.startsWith('Installed '))
-            this.options.log(`adb: ${line}`)
-      },
-    })
   }
 
   /** The foreign adb server, if any; each one's pid logged once. */
@@ -532,27 +560,73 @@ export class TestDevicesNode {
   /**
    * `testDevices.restartAdb`: `adb kill-server` and `adb start-server`
    * with the node's own adb, so the server on the adb port is this
-   * node's; answers the adb status after it.
+   * node's; answers the adb status after it. It runs in turn with adb's
+   * resolutions, so none of them overwrites its status, all within
+   * `RESTART_ADB_MS` (inside the link's request timeout): refused at once
+   * while platform-tools installs or when an install starts before its
+   * turn, and when its turn leaves less than `RESTART_ADB_STEP_MS`.
    */
   async restartAdb(): Promise<AdbStatus> {
-    await this.adbRefreshing
+    const installing = (): Error =>
+      new Error(
+        `${this.nodeLabel()} is installing Android platform-tools; restart its adb server once that is done`,
+      )
+    if (this.adbInstalling) throw installing()
+    const deadline = Date.now() + RESTART_ADB_MS
+    return await new Promise<AdbStatus>((resolve, reject) => {
+      let waiting = true
+      const stopWaiting = (): void => {
+        waiting = false
+        clearTimeout(timer)
+        this.adbInstallWatchers.delete(onInstall)
+      }
+      const giveUp = (error: Error): void => {
+        if (!waiting) return
+        stopWaiting()
+        reject(error)
+      }
+      const onInstall = (): void => {
+        giveUp(installing())
+      }
+      this.adbInstallWatchers.add(onInstall)
+      const timer = setTimeout(() => {
+        giveUp(
+          new Error(
+            `${this.nodeLabel()} was busy resolving its adb; restart its adb server again`,
+          ),
+        )
+      }, RESTART_ADB_MS - RESTART_ADB_STEP_MS)
+      const run = async (): Promise<void> => {
+        if (!waiting) return
+        stopWaiting()
+        try {
+          resolve(await this.restartAdbNow(deadline))
+        } catch (error) {
+          reject(error as Error)
+        }
+      }
+      this.adbRefreshing = this.adbRefreshing.then(run, run)
+    })
+  }
+
+  private async restartAdbNow(deadline: number): Promise<AdbStatus> {
     const tools = this.options.adb
-    const adb = this.adbStatus?.path
-    if (tools == null || adb == null)
+    const status = this.adbStatus
+    const adb = status?.path
+    if (tools == null || status == null || adb == null)
       throw new Error(
         `${this.nodeLabel()} has no adb to restart its server with`,
       )
-    await restartServer(adb, this.adbRun, tools.env)
+    await restartServer(adb, this.adbRun, tools.env, deadline)
     this.options.log(
       `adb: restarted the adb server on port ${adbPort(tools.env)} with ${adb}`,
     )
     const foreign = await this.checkForeign(adb)
-    this.adbStatus = withForeign(
-      this.adbStatus ?? { path: adb, source: 'setting' },
-      foreign,
-    )
+    // No resolution runs meanwhile: this status stands until the next one.
+    const after = withForeign(status, foreign)
+    this.adbStatus = after
     await this.discover(true)
-    return this.adbStatus
+    return after
   }
 
   stop(): void {

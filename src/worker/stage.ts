@@ -62,6 +62,7 @@ import {
   type InstallRequest,
 } from './tools/index.js'
 import { defaultSources, fetchText, type ToolSources } from './tools/common.js'
+import { lockToolsDir } from './tools/lock.js'
 import {
   readProjectTools,
   wantedProjectTools,
@@ -276,7 +277,6 @@ export class WorkerRuntime {
   /** Stashes being fetched, by their file: one transfer however many stages ask. */
   private readonly downloads = new Map<string, Promise<void>>()
   private readonly executions = new Set<Promise<void>>()
-  private installing: Promise<void> = Promise.resolve()
   private readonly busy = new Set<number>()
   private readonly workspaceLocks = new Map<string, Promise<void>>()
   private timer: NodeJS.Timeout | undefined
@@ -668,12 +668,9 @@ export class WorkerRuntime {
   }> {
     const request = params as InstallRequest
     let log = ''
-    const previous = this.installing
-    let done!: () => void
-    this.installing = new Promise<void>((resolve) => {
-      done = resolve
-    })
-    await previous
+    // One at a time per tools directory, the node's platform-tools
+    // install included.
+    const done = await lockToolsDir(this.path('tools'))
     try {
       if ((systemTools as readonly string[]).includes(request?.tool)) {
         if (!this.helperReady())

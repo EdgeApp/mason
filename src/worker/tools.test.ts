@@ -37,6 +37,7 @@ import {
   missingTools,
   toolEnvironment,
 } from './tools/index.js'
+import { lockToolsDir, withToolsDir } from './tools/lock.js'
 import { RUBY_BUILD } from './tools/ruby.js'
 import {
   compareVersions,
@@ -1062,6 +1063,34 @@ describe('Worker tooling', function () {
       }),
       [],
     )
+  })
+
+  it('one install at a time per tools directory, however it is spelled; another directory does not wait', async () => {
+    const dir = root()
+    const order: string[] = []
+    const first = await lockToolsDir(dir)
+    const second = withToolsDir(`${dir}/./`, async () => {
+      order.push('second')
+      return 2
+    })
+    const other = withToolsDir(path.join(dir, 'other'), async () => {
+      order.push('other')
+      return 3
+    })
+    assert.equal(await other, 3)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual(order, ['other'])
+    first()
+    assert.equal(await second, 2)
+    assert.deepEqual(order, ['other', 'second'])
+    // A task that fails releases the directory.
+    await assert.rejects(
+      withToolsDir(dir, async () => {
+        throw new Error('boom')
+      }),
+      /boom/,
+    )
+    assert.equal(await withToolsDir(dir, async () => 4), 4)
   })
 
   describe('on a cluster', () => {
