@@ -1808,6 +1808,176 @@ describe('Apple on the master', function () {
   })
 })
 
+describe('The team key’s development certificate and provenance', function () {
+  this.timeout(60_000)
+  const admin = { role: 'admin' as const, label: 'test' }
+  const key = fakeConnectKey()
+  const apple = new FakeAppleConnect(key, TEAM)
+  let clock = Date.now()
+  let settings: Settings
+  let service: AppleService
+  before(async () => {
+    await apple.start()
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock,
+    )
+    settings = new Settings(database)
+    settings.register('apple', appleArea(true))
+    service = new AppleService(database, {
+      setting: (): SettingValue | undefined => settings.value('apple'),
+      testEndpoints: true,
+      sleep: instant,
+      scratch: root('apple-holder-'),
+    })
+    await settings.set(admin, 'apple', {
+      teams: { [TEAM]: { ...key, name: 'Fake Team' } },
+      endpoints: apple.endpoints,
+    })
+  })
+  after(async () => {
+    await apple.close()
+  })
+
+  it('U14 developmentHolder finds the key’s current development certificate among several; another key’s, a revoked or an expired one is not it', async () => {
+    const holder = async (): ReturnType<
+      typeof service.certificates.developmentHolder
+    > => await service.certificates.developmentHolder(TEAM, key.keyId)
+    const add = (
+      name: string,
+      uid: string,
+      days = 365,
+    ): ReturnType<typeof apple.addCertificate> =>
+      apple.addCertificate(
+        fakeSigningCertificate(name, TEAM, { uid, days }).certificate,
+      )
+    assert.equal(await holder(), undefined)
+    // Another key's development certificate, and a distribution certificate of this key.
+    add('Apple Development: Other Key (OTHER00001)', 'OTHERKEY01')
+    add(`Apple Distribution: Fake Team (${TEAM})`, key.keyId)
+    assert.equal(await holder(), undefined)
+    // Revoked at Apple.
+    add(
+      'Apple Development: Revoked (REVOKED001)',
+      key.keyId,
+    ).attributes.activated = false
+    assert.equal(await holder(), undefined)
+    // Expired: one day long, read three days on.
+    add('Apple Development: Expired (EXPIRED001)', key.keyId, 1)
+    clock = Date.now() + 3 * 24 * 60 * 60 * 1000
+    assert.equal(await holder(), undefined)
+    clock = Date.now()
+    const expired = await holder()
+    assert.equal(expired?.name, 'Apple Development: Expired (EXPIRED001)')
+    clock = Date.now() + 3 * 24 * 60 * 60 * 1000
+    const current = add('Apple Development: Current (CURRENT001)', key.keyId)
+    const found = await holder()
+    clock = Date.now()
+    assert.deepEqual(found, {
+      id: current.id,
+      name: 'Apple Development: Current (CURRENT001)',
+      serial: current.attributes.serialNumber,
+      expiresAt: Date.parse(current.attributes.expirationDate),
+    })
+    // A certificate whose content cannot be read is passed over.
+    apple.certificates.set('BROKEN', {
+      type: 'certificates',
+      id: 'BROKEN',
+      attributes: {
+        certificateType: 'DEVELOPMENT',
+        certificateContent: 'AAAA',
+      },
+    })
+    assert.equal(
+      (await holder())?.name,
+      'Apple Development: Expired (EXPIRED001)',
+    )
+    // A team without a key has no holder to ask about.
+    assert.equal(
+      await service.certificates.developmentHolder('NOKEYTEAM0', key.keyId),
+      undefined,
+    )
+    apple.certificates.clear()
+  })
+
+  it('U14 the fake answers a second development certificate for a key with Apple’s 409, and lists the first with the key’s ID', async () => {
+    const made = await service.certificates.create(TEAM, 'development')
+    await assert.rejects(
+      service.certificates.create(TEAM, 'development'),
+      (error: unknown) =>
+        error instanceof AppleApiError &&
+        error.status === 409 &&
+        /You already have a current Development certificate/.test(
+          error.message,
+        ),
+    )
+    // Distribution certificates are not limited this way here.
+    await service.certificates.create(TEAM, 'distribution')
+    const found = await service.certificates.developmentHolder(TEAM, key.keyId)
+    assert.equal(found?.serial, made.serial)
+    apple.certificates.clear()
+  })
+
+  it('U16 the stored team keeps createdByMason while its key stays: a keep, a re-spread of the teams and a GET-then-PUT; a new keyId drops it; only true is stored', async () => {
+    const other = fakeConnectKey()
+    other.keyId = 'OTHERKEY02'
+    const stored = (): Record<string, { createdByMason?: true }> =>
+      (settings.value('apple') as { teams: Record<string, never> }).teams
+    await settings.set(admin, 'apple', {
+      teams: { [TEAM]: { ...key, name: 'Fake Team', createdByMason: true } },
+    })
+    assert.equal(stored()[TEAM]!.createdByMason, true)
+    // A keep of the private key, without the flag.
+    await settings.set(admin, 'apple', {
+      teams: {
+        [TEAM]: {
+          issuerId: key.issuerId,
+          keyId: key.keyId,
+          privateKey: { keep: true },
+        },
+      },
+    })
+    assert.equal(stored()[TEAM]!.createdByMason, true)
+    // Another team's setup spreads the stored teams and adds its own.
+    await settings.set(admin, 'apple', {
+      teams: { ...stored(), FGHIJ67890: { ...other, name: 'Other' } },
+    })
+    assert.equal(stored()[TEAM]!.createdByMason, true)
+    assert.equal(stored().FGHIJ67890!.createdByMason, undefined)
+    // The page's read-modify-write: the redacted value says it, and keeps it.
+    const shown = settings.get(admin, 'apple') as {
+      teams: Record<string, Record<string, unknown>>
+    }
+    assert.equal(shown.teams[TEAM]!.createdByMason, true)
+    assert.equal(shown.teams.FGHIJ67890!.createdByMason, undefined)
+    await settings.set(admin, 'apple', {
+      teams: Object.fromEntries(
+        Object.entries(shown.teams).map(([team, entry]) => [
+          team,
+          { ...entry, privateKey: { keep: true } },
+        ]),
+      ),
+    })
+    assert.equal(stored()[TEAM]!.createdByMason, true)
+    // Any value but true is dropped.
+    await settings.set(admin, 'apple', {
+      teams: {
+        ...stored(),
+        FGHIJ67890: { ...other, name: 'Other', createdByMason: 'yes' },
+      },
+    })
+    assert.equal(stored().FGHIJ67890!.createdByMason, undefined)
+    // A new key for the team, without the flag: it is no longer Mason's.
+    await settings.set(admin, 'apple', {
+      teams: { ...stored(), [TEAM]: { ...other, name: 'Fake Team' } },
+    })
+    assert.equal(stored()[TEAM]!.createdByMason, undefined)
+    await settings.set(admin, 'apple', {
+      teams: { [TEAM]: { ...key, name: 'Fake Team' } },
+    })
+  })
+})
+
 describe('OpenSSL input', () => {
   it('U14.2 an argument naming /dev/stdin reads the input from a private file, removed afterwards', async () => {
     const scratch = path.join(root('openssl-'), 'scratch')

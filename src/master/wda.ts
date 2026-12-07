@@ -3,6 +3,7 @@ import express, { Router } from 'express'
 import { asMaybe } from 'cleaners'
 import { LinkError, type Link } from '../link/link.js'
 import { AppleApiError } from '../apple/connect.js'
+import type { CertificateView } from '../apple/certificates.js'
 import type { AppleService } from '../apple/service.js'
 import {
   asWdaBuildAnswer,
@@ -34,6 +35,9 @@ export function wdaBundleId(team: string): string {
 
 const sha256 = (text: string): string =>
   createHash('sha256').update(text).digest('hex')
+
+/** Apple refused the development certificate: the message says whose it holds. */
+class CertificateConflict extends Error {}
 
 /** What the master knows of one node's WebDriverAgent. */
 interface NodeWda {
@@ -84,7 +88,7 @@ export class WdaSigning {
       master: MasterDatabase
       apple: Pick<
         AppleService,
-        'certificates' | 'profiles' | 'teams' | 'connect'
+        'certificates' | 'profiles' | 'teams' | 'connect' | 'wdaCertificate'
       >
       provisioning: {
         registerDevice(
@@ -311,6 +315,40 @@ export class WdaSigning {
     })
   }
 
+  /**
+   * Makes the team's development certificate. Apple answers 409 while the
+   * team's API key already has a current one this master does not hold:
+   * that certificate is named, with what to do, in the status and a notice.
+   */
+  private async createDevelopment(
+    team: string,
+    fingerprint: string,
+  ): Promise<CertificateView> {
+    const apple = this.options.apple
+    try {
+      return await apple.certificates.create(team, 'development')
+    } catch (error) {
+      if (!(error instanceof AppleApiError && error.status === 409)) throw error
+      const keyId = apple.connect(team)?.key.keyId
+      const holder =
+        keyId == null
+          ? undefined
+          : await apple.certificates
+              .developmentHolder(team, keyId)
+              .catch(() => undefined)
+      const instructions = `Import its .p12 into this master (Settings → Apple → Certificates, or POST /api/v2/apple/certificates), or revoke it at Apple if nothing uses it. Another Mason master that shares this team key may hold it.`
+      const message =
+        holder == null
+          ? `App Store Connect allows one current development certificate per API key, and team ${team}'s key${keyId == null ? '' : ` ${keyId}`} already has one. ${instructions} Apple said: ${error.message}`
+          : `App Store Connect allows one current development certificate per API key, and team ${team}'s key ${keyId} already has one: ${holder.name} (${holder.id}), expires ${new Date(holder.expiresAt).toISOString().slice(0, 10)}. ${instructions}`
+      apple.wdaCertificate(team, message)
+      this.options.log(
+        `WebDriverAgent: ${this.options.node(fingerprint).name}: ${message}`,
+      )
+      throw new CertificateConflict(message)
+    }
+  }
+
   private async checkNow(
     fingerprint: string,
     how: { renew?: boolean; force?: boolean },
@@ -376,7 +414,8 @@ export class WdaSigning {
       await this.forgetDeletedProfile(team, `${bundleId}.xctrunner`)
       const existing = apple.certificates.current(team, 'development')
       certificate =
-        existing ?? (await apple.certificates.create(team, 'development'))
+        existing ?? (await this.createDevelopment(team, fingerprint))
+      apple.wdaCertificate(team, undefined)
       this.options.log(
         existing == null
           ? `WebDriverAgent: created the development certificate ${certificate.name} (${certificate.serial}) for team ${team}`
@@ -393,7 +432,10 @@ export class WdaSigning {
         `WebDriverAgent: the profile ${profile.name} (${profile.uuid}) signs ${bundleId}.xctrunner`,
       )
     } catch (error) {
-      const message = `Signing WebDriverAgent with team ${team} failed: ${(error as Error)?.message ?? String(error)}`
+      const message =
+        error instanceof CertificateConflict
+          ? error.message
+          : `Signing WebDriverAgent with team ${team} failed: ${(error as Error)?.message ?? String(error)}`
       const running = this.nodes.get(fingerprint)
       if (running?.status.state === 'building' && running.buildId != null) {
         // A renewal or "Build again" while the node builds: the build

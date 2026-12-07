@@ -501,6 +501,81 @@ describe('Settings → Apple ID', () => {
     await until(() => reads() > before, 'the read after the failed check')
   })
 
+  it('U18 a key entered by hand is noted with Make this master its own key, which posts and reads again; a key of unknown or Mason origin shows nothing', async () => {
+    const own = recorder(() => ({
+      status: 200,
+      body: {
+        team: { id: 'V4AK4X7A2V', name: 'TeamStation Inc' },
+        keyId: 'NEW1',
+      },
+    }))
+    const fixture = signingFixture()
+    fixture.setup!.configured[0]!.keyOrigin = 'other'
+    const app = openSettings({
+      [SIGNING]: fixture,
+      'POST /api/v2/apple/teams/V4AK4X7A2V/own-key': own.reply,
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    const rows = await within(apple).findAllByRole('listitem')
+    assert.match(
+      text(rows[0]!),
+      /API key ABC123, Apple Distribution.*This team’s key was entered by hand and may be shared with another Mason master\./,
+    )
+    // Unknown (Old Team) and the others: no note, no button.
+    assert.equal(
+      apple.querySelectorAll('[data-key-note]').length,
+      1,
+      'one note',
+    )
+    assert.doesNotMatch(text(rows[4]!), /entered by hand/)
+    assert.equal(
+      within(apple).getAllByRole('button', {
+        name: 'Make this master its own key',
+      }).length,
+      1,
+    )
+    const reads = (): number =>
+      app.node.requests.filter((request) => request === `GET ${SIGNING}`).length
+    const before = reads()
+    fireEvent.click(
+      within(rows[0]!).getByRole('button', {
+        name: 'Make this master its own key',
+      }),
+    )
+    await toasted('TeamStation Inc now signs with this master’s own key NEW1')
+    assert.equal(own.bodies.length, 1)
+    await until(() => reads() > before, 'the read after the new key')
+  })
+
+  it('U18 a key of Mason origin names this master’s key; without apple.change the note shows with no button', async () => {
+    openSettings()
+    const apple = await card('Apple ID for Xcode downloads')
+    const rows = await within(apple).findAllByRole('listitem')
+    assert.match(text(rows[0]!), /API key Mason \(ABC123\)/)
+    assert.equal(apple.querySelector('[data-key-note]'), null)
+    cleanup()
+    const fixture = signingFixture()
+    fixture.setup!.configured[0]!.keyOrigin = 'other'
+    openSettings(
+      {
+        [SIGNING]: fixture,
+        '/api/v2/session': sessionWithout('manager', ['apple.change']),
+      },
+      'manager',
+    )
+    const viewer = await card('Apple ID for Xcode downloads')
+    await until(
+      () => viewer.querySelector('[data-key-note]') != null,
+      'the note',
+    )
+    assert.equal(
+      within(viewer).queryByRole('button', {
+        name: 'Make this master its own key',
+      }),
+      null,
+    )
+  })
+
   it('disconnects a team this master uses and connects a disconnected one again', async () => {
     const connection = recorder((body) => ({
       status: 200,

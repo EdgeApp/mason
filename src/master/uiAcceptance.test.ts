@@ -31,6 +31,13 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import type { RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeApple } from '../test/fakeApple.js'
+import {
+  FakeAppleConnect,
+  fakeConnectKey,
+  fakeSigningCertificate,
+} from '../test/fakeAppleConnect.js'
+import { FakeAppleWebSession } from '../test/fakeAppleWebSession.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -3189,6 +3196,197 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     } finally {
       for (const page of pages) await page.close()
       await n11.close()
+    }
+  })
+
+  it('N12 Apple’s development-certificate conflict names the certificate that holds it and what to do; a key entered by hand is noted once the Apple ID is signed in, and "Make this master its own key" replaces it', async () => {
+    const binary = path.resolve(
+      process.env.MASON_ENGINE_BIN ?? 'dist/engine/bin/mason-engine',
+    )
+    if (!existsSync(binary))
+      throw new Error(`mason-engine not found: ${binary}`)
+    const TEAM = 'FAKETEAM01'
+    const appleId = 'builds@example.com'
+    const applePassword = 'Apple-Password-9'
+    const key = { ...fakeConnectKey(), keyId: 'KEYN12SHRD' }
+    const appleSite = new FakeApple(appleId, applePassword)
+    const web = new FakeAppleWebSession()
+    const asc = new FakeAppleConnect(key, TEAM)
+    await appleSite.start()
+    await asc.start()
+    web.teams = [
+      {
+        providerId: 1,
+        publicProviderId: key.issuerId,
+        name: 'Edge',
+        teamId: TEAM,
+      },
+    ]
+    web.keys.push({
+      id: key.keyId,
+      nickname: 'Edge shared',
+      active: true,
+      team: 1,
+      downloaded: true,
+    })
+    appleSite.web = web
+    // Another master made the key's development certificate.
+    const held = asc.addCertificate(
+      fakeSigningCertificate(
+        'Apple Development: Created via API (N12ELSEWHR)',
+        TEAM,
+        { uid: key.keyId },
+      ).certificate,
+    )
+    const n12 = await cluster(path.join(root, 'n12'), {
+      master: { testEndpoints: true },
+      masterOptions: { appleEndpoints: appleSite.endpoints },
+      engine: {
+        binary,
+        env: {
+          ...process.env,
+          MASON_ENGINE_DISCOVERY: 'only:n12-iphone',
+          MAESTRO_D_MOCK_DEVICES: 'n12-iphone',
+          MAESTRO_D_MOCK_DEVICE_PROPS: JSON.stringify({
+            'n12-iphone': {
+              Platform: 'ios',
+              Kind: 'device',
+              OSVersion: '26.6',
+            },
+          }),
+        },
+      },
+    })
+    const log = 'apple-n12.log'
+    const note = (line: string): void =>
+      appendFileSync(path.join(artifacts!, log), `${line}\n`)
+    const pages: Browser[] = []
+    try {
+      const master = n12.master.master!
+      const fingerprint = n12.master.identity.fingerprint
+      // The team's key stored by hand, without createdByMason; signed out.
+      const put = await n12.api('PUT', '/api/v2/settings/apple', {
+        endpoints: asc.endpoints,
+        teams: { [TEAM]: { ...key, name: 'Edge' } },
+      })
+      assert.equal(put.status, 200, put.text)
+      await n12.until(
+        () =>
+          master.nodeDevices
+            .view(fingerprint)
+            .discovered.some((device) => device.id === 'n12-iphone') ||
+          undefined,
+        30_000,
+        'n12-iphone found',
+      )
+      master.nodeDevices.put(localOperator, fingerprint, 'n12-iphone', {})
+      const status = await n12.until(
+        () => {
+          const wda = master.nodeDevices.view(fingerprint).wda
+          return wda?.state === 'failed' ? wda : undefined
+        },
+        60_000,
+        'the WebDriverAgent status failed',
+      )
+      const expires = held.attributes.expirationDate.slice(0, 10)
+      const message = `App Store Connect allows one current development certificate per API key, and team ${TEAM}'s key ${key.keyId} already has one: Apple Development: Created via API (N12ELSEWHR) (${held.id}), expires ${expires}. Import its .p12 into this master (Settings → Apple → Certificates, or POST /api/v2/apple/certificates), or revoke it at Apple if nothing uses it. Another Mason master that shares this team key may hold it.`
+      assert.equal(status.error, message)
+      assert(master.notices().includes(message), master.notices().join('\n'))
+      note(`status: failed: ${status.error}`)
+      note('notice: the same sentence')
+      trust(n12.master)
+      const b = await browser('mason-n12', n12.master, '1440x900')
+      pages.push(b)
+      await masterSignIn(b, 'paul', PASSWORDS.paul!)
+      await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+      // The node editor's WebDriverAgent pill and its error.
+      await b.open('/test-devices?tab=nodes')
+      await holds(
+        b,
+        "document.querySelector('.m-list__row button') != null",
+        'the master’s Edit',
+      )
+      await b.tap('.m-list__row button')
+      const state =
+        'document.querySelector(\'dialog[open] [aria-label="State"]\')'
+      await holds(
+        b,
+        `${state}?.textContent.includes(${JSON.stringify(message)})`,
+        'the editor names the certificate and the remedies',
+      )
+      for (const part of [
+        'Apple Development: Created via API (N12ELSEWHR)',
+        held.id,
+        `expires ${expires}`,
+        'Import its .p12 into this master',
+        'revoke it at Apple if nothing uses it',
+      ])
+        assert.equal(
+          await value(
+            b,
+            `${state}.textContent.includes(${JSON.stringify(part)})`,
+          ),
+          'true',
+          part,
+        )
+      note(`editor: ${await value(b, `${state}.textContent`)}`)
+      // Settings → Apple, signed out: no key note.
+      const note12 =
+        'document.querySelector(\'[data-team="FAKETEAM01"] [data-key-note]\')'
+      const own =
+        "[...document.querySelectorAll('[data-team=\"FAKETEAM01\"] button')].find((e) => e.textContent.includes('Make this master its own key'))"
+      await b.open('/settings#apple-session')
+      await holds(
+        b,
+        "document.body.textContent.includes('Apple ID for Xcode downloads') && document.querySelector('#apple-session [aria-busy], #apple-session .m-skeleton') == null",
+        'Settings → Apple',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.equal(
+        await value(b, `${note12} == null && ${own} == null`),
+        'true',
+      )
+      note('signed out: no key note, no Make this master its own key')
+      // The fake Apple ID signs in (a trusted device, no code).
+      appleSite.twoFactor = false
+      assert.equal(
+        (await master.appleSignIn(localOperator, appleId, applePassword)).state,
+        'signedIn',
+      )
+      // A new address, so the page loads again rather than only scrolling.
+      await b.open('/settings?signedIn=1#apple-session')
+      await holds(
+        b,
+        `${note12}?.textContent.includes('This team’s key was entered by hand and may be shared with another Mason master.') && ${own} != null`,
+        'the hand-entered key note and its button',
+      )
+      note(`signed in: ${await value(b, `${note12}.textContent`)}`)
+      await b.script(`${own}.click()`)
+      await holds(
+        b,
+        `${note12} == null && ${own} == null`,
+        'the note gone after the own key',
+      )
+      const made = web.keys.filter(
+        (entry) => entry.nickname === master.appleSetup.keyName,
+      )
+      assert.equal(made.length, 1)
+      const stored = master.storedAppleTeams()[TEAM]!
+      assert.equal(stored.keyId, made[0]!.id)
+      assert.equal(stored.createdByMason, true)
+      // The key entered by hand stays active for whoever else uses it.
+      assert.equal(
+        web.keys.find((entry) => entry.id === key.keyId)!.active,
+        true,
+      )
+      note(
+        `own key: ${master.appleSetup.keyName} (${made[0]!.id}) stored with createdByMason; the note is gone`,
+      )
+    } finally {
+      for (const page of pages) await page.close()
+      await n12.close()
+      await asc.close()
+      await appleSite.close()
     }
   })
 

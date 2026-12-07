@@ -1778,7 +1778,7 @@ a cloud host was made in needs `hosts.change`. The areas:
 | `nodeTypes`     | `{ "<type>": { "software", "settings", "diskThresholdGb", "androidLicensesAccepted" } }` (below).                                                                                                                                                                                                               |
 | `cloud`         | `{ "monthlyBudget": 200, "pools": [ … ] }`. The [Pools](#pools) routes change one pool at a time.                                                                                                                                                                                                               |
 | `cloudAccounts` | `{ "accounts": [{ "id", "name", "provider", "key" }] }`. The [Cloud accounts](#cloud-accounts) routes change one at a time.                                                                                                                                                                                     |
-| `apple`         | `{ "appleId", "teams": { "<team ID>": { "name", "issuerId", "keyId", "privateKey" } } }`: the Apple ID for Xcode downloads, and an App Store Connect key per team (`issuerId` a UUID, `keyId` ten characters, `privateKey` the `.p8` contents). A field left out keeps what is stored; `null` clears `appleId`. |
+| `apple`         | `{ "appleId", "teams": { "<team ID>": { "name", "issuerId", "keyId", "privateKey", "createdByMason" } } }`: the Apple ID for Xcode downloads, and an App Store Connect key per team (`issuerId` a UUID, `keyId` ten characters, `privateKey` the `.p8` contents). `createdByMason: true` marks a key Mason made (Apple setup, or `POST /api/v2/apple/teams/:team/own-key`); any other value is dropped, and a team entry that leaves it out keeps the stored mark while its `keyId` stays the same. Anyone who may write the key may set it: it only hides Settings → Apple's shared-key note. A read returns it beside `keyId`. A field left out keeps what is stored; `null` clears `appleId`. |
 | `buildNumbers`  | `{ "countBase": 0 }`, 0–9999.                                                                                                                                                                                                                                                                                   |
 | `testDevices`   | The [engine settings](#engine-settings) every node gets: `leaseMaxMinutes`, `reservationLeadHours`, `appleTeam`, `aiChecks` …; changing it needs `testDevices.manage`.                                                                                                                                          |
 | `testSecrets`   | The write-only [test secrets](#test-secrets) nodes use; changing it needs `testDevices.manage`.                                                                                                                                                                                                                 |
@@ -2033,7 +2033,7 @@ master.
 
 | Method and path                             | What it does                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v2/apple/signing`                 | What Settings shows: the Apple ID (`signedIn`, `needsCode`, `appleId`, `notice`), its teams with each configured team's key and current distribution certificate (`setup`), why a team's last setup failed (`failures`), the teams being set up now (`settingUp`) and the teams disconnected from this master (`disconnected`, and `disconnectedLabels`: each one's name and ID, signed in or not). `settings.read`. |
+| `GET /api/v2/apple/signing`                 | What Settings shows: the Apple ID (`signedIn`, `needsCode`, `appleId`, `notice`), its teams with each configured team's key, whose key it is (`keyOrigin`) and current distribution certificate (`setup`), why a team's last setup failed (`failures`), the teams being set up now (`settingUp`) and the teams disconnected from this master (`disconnected`, and `disconnectedLabels`: each one's name and ID, signed in or not). `settings.read`. |
 | `GET /api/v2/apple/session`                 | The Apple ID session's state.                                                                                                                                                                                                                                                                                                                                                                                        |
 | `POST /api/v2/apple/session`                | Signs the Apple ID in; Apple usually asks for a code next.                                                                                                                                                                                                                                                                                                                                                           |
 | `POST /api/v2/apple/session/code`           | Sends Apple's two-factor code.                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -2041,6 +2041,7 @@ master.
 | `GET /api/v2/apple/setup`                   | The teams the signed-in Apple ID belongs to.                                                                                                                                                                                                                                                                                                                                                                         |
 | `POST /api/v2/apple/setup`                  | Checks a team's signing again: its App Store Connect key and distribution certificate.                                                                                                                                                                                                                                                                                                                               |
 | `POST /api/v2/apple/teams/:team/connection` | Takes `{ "connected": false }` to disconnect a team from this master, or `true` to connect it again, and answers `{ team, connected }`. A disconnected team signs nothing and gets no device, and nothing is made at Apple for it; its stored key stays. Connected again, the registered devices of its apps go to it. Needs no Apple ID session.                                                                    |
+| `POST /api/v2/apple/teams/:team/own-key`    | "Make this master its own key": takes `{}` and gives the team an App Store Connect key of this master's own, in place of one entered by hand that another master may share. Answers `{ "team": { "id", "name" }, "keyId" }`. 409 `Sign in to the Apple ID first` while signed out.                                                                                                                                   |
 | `GET /api/v2/apple/certificates`            | The signing certificates, without private keys.                                                                                                                                                                                                                                                                                                                                                                      |
 | `POST /api/v2/apple/certificates`           | Imports or creates a certificate. 201.                                                                                                                                                                                                                                                                                                                                                                               |
 | `DELETE /api/v2/apple/certificates/:id`     | Removes a certificate.                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -2079,6 +2080,26 @@ status`, the dashboard and Settings → Apple, until a later setup of that
 "key", "keyId", "certificate" }`, where `key` is `created`, `kept` or
   `replaced` and `certificate` `created` or `kept`. 400 when the Apple ID is
   in no such team or Apple allows no more distribution certificates.
+- **Whose key it is.** Each `setup.configured` entry of `GET …/signing`
+  has `keyOrigin`: `mason` when the stored key carries `createdByMason`;
+  else, with the Apple ID signed in, by the name App Store Connect gives the
+  key (this master's `Mason <fp>` is `mason`; another name, or a key the
+  team no longer lists, is `other`); else `unknown`. App Store Connect lists
+  only the selected team's keys, so the master selects each such team in
+  turn, one at a time with team setups, and keeps the names for 60 s (until
+  a setup or a new key ends, or the `apple` setting changes). While a team
+  is set up only names already read are used, so the page's polling adds
+  nothing to Apple's queue. Settings → Apple says of an `other` key "This
+  team's key was entered by hand and may be shared with another Mason
+  master." with a "Make this master its own key" button.
+- **`POST …/teams/:team/own-key`** runs in turn with team setups: it
+  selects the team's App Store Connect provider, revokes only this master's
+  earlier `Mason <fp>` keys (a key entered by hand stays active for whoever
+  else uses it), makes and downloads a new `Mason <fp>` key and stores it
+  with `createdByMason`, whether or not the stored key still worked. It is
+  audited as `apple.ownKey`. 400 when the Apple ID is not in the team or
+  App Store Connect does not list it. The next WebDriverAgent check makes
+  the development certificate under the new key.
 - **`POST …/certificates`** takes `team` (ten capitals and digits) and one
   of:
   - `p12` (base64) and its `password`;
@@ -3881,7 +3902,17 @@ a caller sends. After that push the master, through App Store Connect:
 1. registers each shared iPhone's UDID with the team, unless it is already
    registered;
 2. keeps a current development certificate with its private key, creating
-   one when the team has none;
+   one when the team has none. App Store Connect allows one current
+   development certificate per API key (its subject's UID is the key's ID).
+   When Apple answers 409 because the key already has one that this master
+   does not hold, the master lists the team's development certificates
+   (`GET /v1/certificates?filter[certificateType]=DEVELOPMENT,IOS_DEVELOPMENT`)
+   and the status is `failed` with:
+   `App Store Connect allows one current development certificate per API key, and team <team>'s key <keyId> already has one: <name> (<id>), expires <YYYY-MM-DD>. Import its .p12 into this master (Settings → Apple → Certificates, or POST /api/v2/apple/certificates), or revoke it at Apple if nothing uses it. Another Mason master that shares this team key may hold it.`
+   When none is listed, Apple's own text follows the same instructions
+   (`… already has one. Import its .p12 … Apple said: <Apple's text>`). The
+   same sentence is one of the master's notices until the team holds a
+   development certificate again;
 3. reads the team's devices again and keeps a development profile for
    `<team id, lowercased>.mason.wda.xctrunner` covering them, made again when the
    devices, the certificate or the capabilities change or it expires within
