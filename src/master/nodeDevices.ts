@@ -77,6 +77,9 @@ export interface LocalTestDevices {
 /** A node's link or engine failed a request: 502 with its message. */
 export class NodeRequestFailed extends Error {}
 
+/** How often a shared device still listed has its last-seen time written again. */
+export const SEEN_REFRESH_MS = 3_600_000
+
 /** A request a manager may correct: 400, or 404 / 409 by `status`. */
 export class NodeDevicesRefusal extends Error {
   constructor(
@@ -1072,8 +1075,11 @@ export class NodeDevices {
    * Keeps what each shared device a report lists was seen as: a field the
    * report gives replaces the stored one (a phone that has not allowed USB
    * debugging reports no model, and keeps the one seen before), and the
-   * row is written only when something differs. A shared device the
-   * previous report listed and this one does not was last seen now.
+   * row is written only when something differs, or an hour after it was
+   * last written while the device is still listed, so a device that left
+   * while the master was down was last seen within an hour of that. A
+   * shared device the previous report listed and this one does not was
+   * last seen now.
    */
   private noteSeen(
     fingerprint: string,
@@ -1106,6 +1112,7 @@ export class NodeDevices {
       })
       if (
         row.seen_at == null ||
+        now - row.seen_at >= SEEN_REFRESH_MS ||
         SEEN_FIELDS.some(([column], n) => row[column] !== values[n])
       )
         write(row, values)
