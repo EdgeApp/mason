@@ -60,6 +60,7 @@ export const STATUS = {
   processing: t('running', 'sync', 'Apple registration is processing'),
   registered: t('success', 'check_circle', 'Registered with Apple'),
   attention: t('danger', 'error', 'Preparation needs attention'),
+  not_ready: t('warning', 'warning', 'Not ready'),
   // Accounts, keys, checks.
   active: t('success', 'check_circle', 'Active'),
   revoked: t('neutral', 'block', 'Revoked'),

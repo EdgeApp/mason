@@ -96,6 +96,10 @@ export interface DiscoveredDevice {
   model?: string
   osVersion?: string
   state?: string
+  /** Whether a run could use it now, as the engine lists it. */
+  ready?: boolean
+  /** What to do about a phone that is connected but not ready (`Allow USB debugging on the phone (tap Always allow)`). */
+  statusMessage?: string
   lease?: DeviceHold
   reservations?: DeviceHold[]
 }
@@ -429,6 +433,8 @@ export const asDiscoveredDevice = asObject<DiscoveredDevice>({
   model: asOptional(asString),
   osVersion: asOptional(asString),
   state: asOptional(asString),
+  ready: asOptional(asBoolean),
+  statusMessage: asOptional(asString),
   lease: asOptional(asDeviceHold),
   reservations: asOptional(asArray(asDeviceHold)),
 })
@@ -580,6 +586,8 @@ export interface EngineDevice {
   osVersion?: string
   state?: string
   ready?: boolean
+  /** What to do about a phone that is connected but not ready; absent when ready. */
+  statusMessage?: string
   machine?: string
   description?: string
   lease?: EngineHold
@@ -621,6 +629,7 @@ export const asEngineDevice = asObject<EngineDevice>({
   osVersion: asOptional(asString),
   state: asOptional(asString),
   ready: asOptional(asBoolean),
+  statusMessage: asOptional(asString),
   machine: asOptional(asString),
   description: asOptional(asString),
   lease: asOptional(asEngineHold),
