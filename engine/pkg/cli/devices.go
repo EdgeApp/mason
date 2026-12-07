@@ -176,8 +176,9 @@ func physicalIOSEntries() []DeviceEntry {
 		}
 		// Name and OS version need a lockdown handshake, which fails on a
 		// locked or untrusted phone. That is worth reporting rather than
-		// hiding: the UDID alone is enough to run, but "trust this computer"
-		// is the most common reason a connected phone won't work.
+		// hiding: "trust this computer" is the most common reason a
+		// connected phone won't work. Such a phone is listed untrusted and
+		// not ready, and a lease on it by id is refused with what to do.
 		if info, infoErr := getPhysicalDeviceInfo(udid, nil); infoErr == nil {
 			entry.Name = info.Name
 			entry.Model = info.Model // maestro-d
