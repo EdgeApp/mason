@@ -31,7 +31,8 @@ type SessionConfig struct {
 	// Name labels the session's report flow (defaults to "session").
 	Name string
 	// AppID is the default app for launchApp/stopApp/killApp/clearState
-	// steps that don't name one. Also exported as ${APP_ID}.
+	// steps that don't name one, and the Android package a custom-scheme
+	// openLink opens in. Also exported as ${APP_ID}.
 	AppID string
 	// URL is the web driver equivalent of AppID.
 	URL string
@@ -868,8 +869,16 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 }
 
 // applyDefaultAppID fills the session appId into app-lifecycle steps that
-// don't name one, as executeStep does for the main flow.
+// don't name one, as executeStep does for the main flow, and makes it the
+// Android package a custom-scheme openLink opens in.
 func (s *Session) applyDefaultAppID(step flow.Step) {
+	if st, ok := step.(*flow.OpenLinkStep); ok {
+		// The attach's app id only, never a web session's url.
+		if st.DefaultAppID == "" {
+			st.DefaultAppID = s.fr.flow.Config.AppID
+		}
+		return
+	}
 	appID := s.fr.flow.Config.EffectiveAppID()
 	if appID == "" {
 		return

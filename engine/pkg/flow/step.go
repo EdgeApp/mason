@@ -674,11 +674,19 @@ type OpenLinkStep struct {
 	Link       string `yaml:"link"`
 	AutoVerify *bool  `yaml:"autoVerify"`
 	Browser    *bool  `yaml:"browser"`
-	// AppID is the Android app to open the link in, on the Appium driver,
-	// which opens a custom-scheme link only in a named package (maestro-d).
-	// Without it the driver uses the app launchApp started, else the
-	// session's app. Other drivers ignore it.
+	// AppID is the app to open the link in. On Android (uiautomator2,
+	// devicelab) the intent goes to that package, and the step fails, naming
+	// the package and the link, when nothing in it handles the link; the
+	// Appium driver opens the link there with mobile: deepLink (and on iOS
+	// opens an http(s) link in that bundle). Without it, an Android
+	// custom-scheme link opens in the flow's or the attach's app id; an
+	// http(s) link, or one with browser: true, opens as before. The iOS
+	// drivers (wda, devicelab_ios) and the browser ignore it.
 	AppID string `yaml:"appId"`
+	// DefaultAppID is the flow's or the attach's app id, set by the executor
+	// (never from YAML). An Android driver opens a custom-scheme link in it
+	// when the step names no appId.
+	DefaultAppID string `yaml:"-"`
 }
 
 // OpenBrowserStep opens a URL in the browser.

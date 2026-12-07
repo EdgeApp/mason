@@ -1739,20 +1739,10 @@ func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("device not configured"), "openLink requires device access")
 	}
 
-	// Build am start command
-	quoted := core.ShellQuote(link)
-	var cmd string
-	if step.Browser != nil && *step.Browser {
-		// Force open in browser - try common browser packages
-		// Chrome is most common, fallback to default browser activity
-		cmd = fmt.Sprintf("am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d %s", quoted)
-	} else {
-		// Default: let system decide (may open in app if deep link is registered)
-		cmd = fmt.Sprintf("am start -a android.intent.action.VIEW -d %s", quoted)
-	}
-
-	if _, err := d.device.Shell(cmd); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to open link: %v", err))
+	browser := step.Browser != nil && *step.Browser
+	pkg, explicit := step.AndroidPackage()
+	if err := core.AndroidOpenLink(d.device, link, pkg, explicit, browser); err != nil {
+		return errorResult(err, err.Error())
 	}
 
 	// If autoVerify is enabled, wait briefly for page load

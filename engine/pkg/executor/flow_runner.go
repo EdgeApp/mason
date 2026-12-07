@@ -469,6 +469,14 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		}
 		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
+	case *flow.OpenLinkStep:
+		// The flow's appId (never its url) is the Android package a
+		// custom-scheme link opens in when the step names none.
+		if s.DefaultAppID == "" {
+			s.DefaultAppID = fr.flow.Config.AppID
+		}
+		s.DefaultAppID = fr.script.ExpandVariables(s.DefaultAppID)
+		result = fr.driver.Execute(step)
 
 	// EvalBrowserScript - execute JS in browser, store output variable
 	case *flow.EvalBrowserScriptStep:
@@ -1651,6 +1659,13 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		}
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
+	case *flow.OpenLinkStep:
+		if s.DefaultAppID == "" {
+			s.DefaultAppID = fr.flow.Config.AppID
+		}
+		fr.script.ExpandStep(step)
+		s.DefaultAppID = fr.script.ExpandVariables(s.DefaultAppID)
+		result = fr.driver.Execute(step)
 	case *flow.TakeScreenshotStep:
 		fr.script.ExpandStep(step)
 		result, _ = fr.executeTakeScreenshot(s, len(fr.subCommands))
@@ -1871,6 +1886,12 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 		case *flow.ClearStateStep:
 			if s.AppID == "" {
 				s.AppID = subFlow.Config.EffectiveAppID()
+			}
+		case *flow.OpenLinkStep:
+			// Only the sub-flow's own appId; without one,
+			// executeNestedStep supplies the outer flow's.
+			if s.DefaultAppID == "" {
+				s.DefaultAppID = subFlow.Config.AppID
 			}
 		}
 

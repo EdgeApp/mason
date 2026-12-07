@@ -1988,16 +1988,15 @@ func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("device not configured"), "openLink requires device access")
 	}
 
-	quoted := core.ShellQuote(link)
-	var cmd string
-	if step.Browser != nil && *step.Browser {
-		cmd = fmt.Sprintf("am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d %s", quoted)
-	} else {
-		cmd = fmt.Sprintf("am start -a android.intent.action.VIEW -d %s", quoted)
+	browser := step.Browser != nil && *step.Browser
+	pkg, explicit := step.AndroidPackage()
+	if d.isBrowserMode() && !explicit {
+		// The attach's app in browser mode is Chrome itself, so only a
+		// package the step names is used.
+		pkg = ""
 	}
-
-	if _, err := d.device.Shell(cmd); err != nil {
-		return errorResult(err, fmt.Sprintf("Failed to open link: %v", err))
+	if err := core.AndroidOpenLink(d.device, link, pkg, explicit, browser); err != nil {
+		return errorResult(err, err.Error())
 	}
 
 	// In browser mode, openLink opens a new Chrome tab. The old CDP page connection

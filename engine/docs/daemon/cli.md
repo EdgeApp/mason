@@ -378,7 +378,9 @@ out), readable by its owner only (`chmod 600`; `USAGE` otherwise), whose
 keys the session's `assertWithAI` and `assertNoDefectsWithAI` spend when
 the daemon's own config.json has no `ai` block ([config.md](config.md#ai)).
 The keys go in the attach body, never on a command line, and are never
-printed.
+printed. `--app-id` is the default app for `launchApp`, `stopApp`,
+`killApp`, `clearState` and `setPermissions`, and the Android package a
+custom-scheme `openLink` (`edge://…`) opens in when it names no `appId`.
 
 `device create` records what it makes in `<home>/created.json`
 (`$MAESTRO_D_HOME`, else `~/.maestro-d`), shared by every daemon of that

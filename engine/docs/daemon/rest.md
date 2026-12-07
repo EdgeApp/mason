@@ -606,7 +606,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `platform` | `--platform` | `android`, `ios`, `web`, `mock`, `macos` (the [computer device](../macos.md), id `mac`, local callers only); inferred from the id when omitted |
 | `driver` | `--driver` | |
 | `appFile` | `--app-file` | installed on attach unless `noAppInstall`; a host path, or an uploaded `blob:sha256:<hex>/<basename>` ref (the only form a remote caller may send) |
-| `appId` | `--app-id` | default for `launchApp`, `stopApp`, `clearState`, … |
+| `appId` | `--app-id` | default for `launchApp`, `stopApp`, `clearState`, …, and the Android package a custom-scheme `openLink` opens in |
 | `url` | `--url` | web |
 | `teamId` | `--team-id` | physical iOS: signs WebDriverAgent; omitted, the daemon's own `MAESTRO_TEAM_ID` / `DEVELOPMENT_TEAM` |
 | `wdaBundleId` | `--wda-bundle-id` | |
