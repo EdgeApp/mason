@@ -765,7 +765,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "link", Type: "string", Doc: ""},
 		{Key: "autoVerify", Type: "*bool", Doc: ""},
 		{Key: "browser", Type: "*bool", Doc: ""},
-		{Key: "appId", Type: "string", Doc: "AppID is the Android app to open the link in, on the Appium driver, which opens a custom-scheme link only in a named package (maestro-d). Without it the driver uses the app launchApp started, else the session's app. Other drivers ignore it."},
+		{Key: "appId", Type: "string", Doc: "AppID is the app to open the link in. On Android (uiautomator2, devicelab) the intent goes to that package, and the step fails, naming the package and the link, when nothing in it handles the link; the Appium driver opens the link there with mobile: deepLink (and on iOS opens an http(s) link in that bundle). Without it, uiautomator2 and devicelab open an Android custom-scheme link in the flow's or the attach's app id, and an http(s) link, or one with browser: true, as before; Appium opens it in the app launchApp started, else the session's app, and fails when it knows neither. The iOS drivers (wda, devicelab_ios) and the browser ignore it."},
 	}},
 	"openNotifications": {Name: "openNotifications", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Pulls down the Android notification shade. Android-only (no-op on iOS).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

@@ -54,6 +54,35 @@ type FlowRunner struct {
 	// the step it is about to run.
 	stepRec          *callRecorder
 	recordedByCaller bool
+	// subFlowAppID is the own appId of the innermost running sub-flow
+	// that has one, "" outside such a sub-flow (openLinkAppID).
+	subFlowAppID string
+	// attachAppID is a session test case's fallback openLink default, the
+	// attach's app id, used when the test case names no appId.
+	attachAppID string
+}
+
+// openLinkAppID is the Android package a custom-scheme openLink without
+// appId defaults to: the appId (never the url) of the innermost running
+// sub-flow that names one, else the flow's, else the attach's.
+func (fr *FlowRunner) openLinkAppID() string {
+	if fr.subFlowAppID != "" {
+		return fr.subFlowAppID
+	}
+	if fr.flow.Config.AppID != "" {
+		return fr.flow.Config.AppID
+	}
+	return fr.attachAppID
+}
+
+// withSubFlowAppID makes a sub-flow's own appId the openLink default for
+// every step it runs, nested ones included, until the returned restore.
+func (fr *FlowRunner) withSubFlowAppID(appID string) (restore func()) {
+	prev := fr.subFlowAppID
+	if appID != "" {
+		fr.subFlowAppID = appID
+	}
+	return func() { fr.subFlowAppID = prev }
 }
 
 // Run executes the flow and returns the result.
@@ -468,6 +497,12 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
 		s.AppID = fr.script.ExpandVariables(s.AppID)
+		result = fr.driver.Execute(step)
+	case *flow.OpenLinkStep:
+		if s.DefaultAppID == "" {
+			s.DefaultAppID = fr.openLinkAppID()
+		}
+		s.DefaultAppID = fr.script.ExpandVariables(s.DefaultAppID)
 		result = fr.driver.Execute(step)
 
 	// EvalBrowserScript - execute JS in browser, store output variable
@@ -1651,6 +1686,13 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		}
 		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
+	case *flow.OpenLinkStep:
+		if s.DefaultAppID == "" {
+			s.DefaultAppID = fr.openLinkAppID()
+		}
+		fr.script.ExpandStep(step)
+		s.DefaultAppID = fr.script.ExpandVariables(s.DefaultAppID)
+		result = fr.driver.Execute(step)
 	case *flow.TakeScreenshotStep:
 		fr.script.ExpandStep(step)
 		result, _ = fr.executeTakeScreenshot(s, len(fr.subCommands))
@@ -1837,6 +1879,8 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 
 	// Apply sub-flow env
 	defer fr.script.withEnvVars(subFlow.Config.Env)()
+	// Its own appId is the openLink default for all it runs, nested steps too.
+	defer fr.withSubFlowAppID(subFlow.Config.AppID)()
 
 	// Execute steps
 	var lastStepDesc string

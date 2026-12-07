@@ -765,6 +765,7 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 		s.AppID = se.ExpandVariables(s.AppID)
 	case *flow.OpenLinkStep:
 		s.Link = se.ExpandVariables(s.Link)
+		s.AppID = se.ExpandVariables(s.AppID)
 	case *flow.PressKeyStep:
 		s.Key = se.ExpandVariables(s.Key)
 	case *flow.TakeScreenshotStep:

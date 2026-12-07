@@ -606,7 +606,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `platform` | `--platform` | `android`, `ios`, `web`, `mock`, `macos` (the [computer device](../macos.md), id `mac`, local callers only); inferred from the id when omitted |
 | `driver` | `--driver` | |
 | `appFile` | `--app-file` | installed on attach unless `noAppInstall`; a host path, or an uploaded `blob:sha256:<hex>/<basename>` ref (the only form a remote caller may send) |
-| `appId` | `--app-id` | default for `launchApp`, `stopApp`, `clearState`, … |
+| `appId` | `--app-id` | default for `launchApp`, `stopApp`, `clearState`, …, and the Android package a custom-scheme `openLink` opens in |
 | `url` | `--url` | web |
 | `teamId` | `--team-id` | physical iOS: signs WebDriverAgent; omitted, the daemon's own `MAESTRO_TEAM_ID` / `DEVELOPMENT_TEAM` |
 | `wdaBundleId` | `--wda-bundle-id` | |
@@ -1185,7 +1185,7 @@ set to the root's directory for the whole call, hooks included). The flow runs a
 `onFlowStart`/`onFlowComplete` hooks, the flow's own `env`, `runFlow`
 relative to `cwd` or the file's directory — inside the device's session,
 so the session's variables are visible to it and `output.*` it sets stay.
-The optional `defaultAppId` supplies the suite’s app ID to a child flow that omits both `appId` and `url`. The hub test runner submits each suite case separately with a `test` object carrying its invocation environment, step delay and artifact mode. It runs the same top-level executor as a local test, including hooks and skipped commands. Each case has its own result and can be retried.
+The optional `defaultAppId` and `defaultUrl` supply the suite’s `appId` and `url` to a child flow that omits both. For a suite with a `url` and no `appId`, a client sends the url in both fields, so a daemon that predates `defaultUrl` still runs the flow at that url; a `defaultAppId` equal to `defaultUrl` is read as no `appId`. The hub test runner submits each suite case separately with a `test` object carrying its invocation environment, step delay and artifact mode. It runs the same top-level executor as a local test, including hooks and skipped commands. Each case has its own result and can be retried.
 The response is one step result of type `runFlow` whose `subSteps` are the
 flow's steps.
 
