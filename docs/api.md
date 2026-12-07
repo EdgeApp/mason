@@ -3892,9 +3892,10 @@ of every node whose role is `host`; every cloud host's DNS name and
 address; and the host names of the `host` area's `origin` and
 `workerOrigin`. Each node's pushed `installApp.allowHosts` is those and
 `installAppHosts` together, and every node is pushed again when one of
-them changes. `installAppHosts` holds only the others; a node's first-boot
-seed adds its hub's hosts there. A redirect is still followed only to an
-allowed host or, over https, to a DigitalOcean Space.
+them changes. `installAppHosts` need list only the others (a Mason host
+listed there too changes nothing); a node's first-boot seed adds its
+hub's hosts there. A redirect is still followed only to an allowed host
+or, over https, to a DigitalOcean Space.
 
 The only per-node engine setting is its adb path, in its configuration.
 Changing the area needs `settings.change` and `testDevices.manage`.
