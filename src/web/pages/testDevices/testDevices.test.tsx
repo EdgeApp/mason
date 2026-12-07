@@ -21,7 +21,12 @@ import {
   typeOf,
 } from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
-import { descriptorsOf, rereading, type DeviceEntry } from './NodeEditor.js'
+import {
+  descriptorsOf,
+  rereading,
+  titleOf,
+  type DeviceEntry,
+} from './NodeEditor.js'
 import { settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
@@ -1397,6 +1402,10 @@ describe('Test devices → Nodes', () => {
     })
     fireEvent.click(endPixel7)
     const alert = await screen.findByRole('alertdialog')
+    // Named by its title, not its id.
+    within(alert).getByText(
+      'Pixel 7 is leased or reserved. Its holder loses it now.',
+    )
     fireEvent.click(
       within(alert).getByRole('button', { name: 'Unshare and end lease' }),
     )
@@ -1679,6 +1688,21 @@ describe('Test devices → Nodes → the node editor', () => {
       sheet.querySelector('.m-largesheet.m-largesheet--wide') != null,
       'the wide sheet',
     )
+    // Below the list and details: the adb path, then the node's state.
+    const details = within(sheet).getByRole('region', {
+      name: 'Device settings',
+    })
+    const adb = within(sheet).getByRole('group', { name: 'This node’s adb' })
+    const state = sheet.querySelector('[aria-label="State"]')!
+    within(state as HTMLElement).getByText('Applied')
+    assert(
+      details.compareDocumentPosition(adb) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'the adb path below the details',
+    )
+    assert(
+      adb.compareDocumentPosition(state) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'the state below the adb path',
+    )
   })
 
   it('U32 shows Share for a found device, its fields once shared, and a shared one’s fields only', async () => {
@@ -1855,6 +1879,144 @@ describe('Test devices → Nodes → the node editor', () => {
     )
   })
 
+  it('keeps a device shared only in the form, Not connected, when its node stops listing it, and saves it', async () => {
+    rereading.ms = 40
+    let listed = true
+    const puts: Array<{ devices: Array<{ id: string; name?: string }> }> = []
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': () => {
+        const body = view() as { discovered: Array<{ id: string }> }
+        if (!listed)
+          body.discovered = body.discovered.filter(
+            (device) => device.id !== 'n-2',
+          )
+        return new Response(JSON.stringify(body))
+      },
+      'PUT /api/v2/nodes/master/devices': (_url: string, init: RequestInit) => {
+        puts.push(JSON.parse(String(init.body)))
+        return new Response(JSON.stringify(view()))
+      },
+    })
+    fireEvent.click(option('n-2'))
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Share iPhone 15' }),
+    )
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Desk iPhone' },
+    })
+    // An adb blip: the next read does not list it.
+    listed = false
+    await until(
+      () => /Not connected/.test(rowText('n-2')),
+      'the row Not connected',
+      3000,
+    )
+    assert.match(rowText('n-2'), /^Desk iPhone/)
+    assert(unsaved('n-2'))
+    assert.deepEqual(ids().slice(-2), ['n-2', 'mac'])
+    assert.equal(option('n-2').getAttribute('aria-selected'), 'true')
+    within(sheet).getByRole('group', { name: 'Desk iPhone' })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(
+      puts[0]!.devices.find((device) => device.id === 'n-2'),
+      { id: 'n-2', name: 'Desk iPhone' },
+    )
+  })
+
+  it('chooses nothing once the chosen device, not shared, leaves the list, even when it comes back', async () => {
+    rereading.ms = 40
+    let listed = true
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': () => {
+        const body = view() as { discovered: Array<{ id: string }> }
+        if (!listed)
+          body.discovered = body.discovered.filter(
+            (device) => device.id !== 'n-2',
+          )
+        return new Response(JSON.stringify(body))
+      },
+    })
+    fireEvent.click(option('n-2'))
+    within(sheet).getByRole('button', { name: 'Share iPhone 15' })
+    listed = false
+    await until(() => option('n-2') == null, 'the row gone', 3000)
+    within(sheet).getByText('Choose a device to see its sharing settings.')
+    listed = true
+    await until(() => option('n-2') != null, 'the row back', 3000)
+    assert.equal(option('n-2').getAttribute('aria-selected'), 'false')
+    within(sheet).getByText('Choose a device to see its sharing settings.')
+  })
+
+  it('titles a device whose name or description is cleared in the form without its stored one', async () => {
+    const entry = {
+      id: 'x-1',
+      stored: { id: 'x-1', name: 'Old name', description: 'Old place' },
+      draft: {
+        id: 'x-1',
+        name: '',
+        description: '',
+        capabilities: '',
+        shaping: '',
+        leaseMaxMinutes: '',
+      },
+      waiting: false,
+      unsaved: true,
+    } as unknown as DeviceEntry
+    assert.equal(titleOf(entry), 'x-1')
+    assert.equal(
+      titleOf({ ...entry, draft: { ...entry.draft!, description: 'Desk' } }),
+      'Desk',
+    )
+    // With no draft, the stored name.
+    assert.equal(titleOf({ ...entry, draft: undefined }), 'Old name')
+    // In the editor: the cleared name falls to the found name.
+    const sheet = await openEditor()
+    fireEvent.click(option('n-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: '' },
+    })
+    assert.match(rowText('n-1'), /^Pixel 8n-1/)
+  })
+
+  it('shows what a save stored at once, before the next read lands', async () => {
+    let saved = false
+    let release: (() => void) | undefined
+    const named = (): unknown =>
+      view({
+        shared: [stored('n-1', { name: 'Shelf Pixel' }), stored('never-1')],
+      })
+    const sheet = await openEditor({
+      '/api/v2/nodes/master/devices': () =>
+        saved
+          ? new Promise<Response>((resolve) => {
+              release = (): void =>
+                resolve(new Response(JSON.stringify(named())))
+            })
+          : new Response(JSON.stringify(view())),
+      'PUT /api/v2/nodes/master/devices': () => {
+        saved = true
+        return new Response(JSON.stringify(named()))
+      },
+    })
+    fireEvent.click(option('n-1'))
+    fireEvent.change(within(sheet).getByLabelText(/^Name/), {
+      target: { value: 'Shelf Pixel' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await screen.findByText('Saved mini')
+    await until(() => release != null, 'the read after the save')
+    assert.match(rowText('n-1'), /^Shelf Pixel/)
+    assert(!unsaved('n-1'))
+    assert.equal(
+      (within(sheet).getByLabelText(/^Name/) as HTMLInputElement).value,
+      'Shelf Pixel',
+    )
+    release!()
+    await until(() => option('gone-1') == null, 'the read landed')
+    assert.match(rowText('n-1'), /^Shelf Pixel/)
+  })
+
   it('says a found phone that lists no model or OS (not ready) by what it was last seen as', () => {
     const entry = {
       id: 'RFCW208HXPL',
@@ -1973,8 +2135,22 @@ describe('Test devices → Nodes → the node editor', () => {
       assert.equal(within(sheet).queryByRole('listbox'), null)
       assert.equal(within(sheet).queryByLabelText(/^adb path/), null)
       within(sheet).getByRole('group', { name: 'Bench Pixel' })
+      // Focus follows to the chosen device's heading...
+      await until(
+        () =>
+          document.activeElement ===
+          within(sheet).getByRole('heading', { name: 'Bench Pixel' }),
+        'the heading focused',
+      )
       fireEvent.click(within(sheet).getByRole('button', { name: 'Devices' }))
       within(sheet).getByRole('listbox', { name: 'Devices' })
+      // ...and back to its row, still chosen.
+      await until(
+        () => document.activeElement === option('n-1'),
+        'its row focused',
+      )
+      assert.equal(option('n-1').getAttribute('aria-selected'), 'true')
+      assert.equal(option('n-1').tabIndex, 0)
       assert.equal(
         within(sheet).queryByRole('region', { name: 'Device settings' }),
         null,
