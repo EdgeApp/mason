@@ -18,6 +18,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/device"
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/computer"
 	"github.com/devicelab-dev/maestro-runner/pkg/emulator"
@@ -278,7 +279,9 @@ func mockDevices() []daemon.DeviceInfo {
 	}
 	// Only listing metadata can be overridden. IDs and driver dispatch still
 	// come from the explicit mock device list.
-	var props map[string]struct{ Name, Platform, Kind, Model, DeviceType, OSVersion string }
+	// maestro-d: State sets the row's state, ready and statusMessage as a
+	// real device in that state would list.
+	var props map[string]struct{ Name, Platform, Kind, Model, DeviceType, OSVersion, State string }
 	if raw := os.Getenv("MAESTRO_D_MOCK_DEVICE_PROPS"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &props); err != nil {
 			props = nil
@@ -288,8 +291,13 @@ func mockDevices() []daemon.DeviceInfo {
 	for _, id := range strings.Split(v, ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			p := props[id]
-			out = append(out, daemon.DeviceInfo{ID: id, Name: cmp.Or(p.Name, id), Platform: cmp.Or(p.Platform, "mock"),
-				Kind: cmp.Or(p.Kind, "device"), Model: p.Model, DeviceType: p.DeviceType, OSVersion: p.OSVersion, State: "device", Ready: true})
+			info := daemon.DeviceInfo{ID: id, Name: cmp.Or(p.Name, id), Platform: cmp.Or(p.Platform, "mock"),
+				Kind: cmp.Or(p.Kind, "device"), Model: p.Model, DeviceType: p.DeviceType, OSVersion: p.OSVersion, State: "device", Ready: true}
+			if p.State != "" {
+				info.State = p.State
+				info.Ready, info.StatusMessage = device.Readiness(info.Platform, info.Kind, p.State)
+			}
+			out = append(out, info)
 		}
 	}
 	return out
@@ -334,7 +342,7 @@ func daemonListDevices(platform string) []daemon.DeviceInfo {
 	for _, e := range entries {
 		out = append(out, daemon.DeviceInfo{
 			ID: e.ID, Platform: e.Platform, Kind: e.Kind, Name: e.Name, Model: e.Model, DeviceType: e.DeviceType,
-			OSVersion: e.OSVersion, State: e.State, Ready: e.Ready,
+			OSVersion: e.OSVersion, State: e.State, Ready: e.Ready, StatusMessage: e.StatusMessage,
 		})
 	}
 	return out

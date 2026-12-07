@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/internal/daemontest"
+	"github.com/devicelab-dev/maestro-runner/pkg/audit"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
@@ -3062,4 +3063,72 @@ func TestConfigured_RenewalWithoutRecordKeepsTheDevicesMax(t *testing.T) {
 	}
 	_, err = env.remote.RenewLease(ctx, l.ID, 300)
 	wantErrCode(t, err, daemon.CodeUsage)
+}
+
+// maestro-d: a by-id lease on a device listed not ready with a status
+// message is DEVICE_NOT_READY with that message, recorded as refused; it
+// leases once the listing shows it ready. A not-ready device without a
+// message (a shut-down simulator, a booting emulator) leases by id as
+// before; a reservation takes it; a selector skips it.
+func TestLeases_ByIDRefusesADeviceNotReady(t *testing.T) {
+	env, sink := auditHubEnv(t, daemon.Config{})
+	ctx := context.Background()
+	const msg = "Allow USB debugging on the phone (tap Always allow)"
+	unauthorized := daemon.DeviceInfo{ID: "PHONE-A", Platform: "android", Kind: "device", State: "unauthorized", StatusMessage: msg}
+	env.mu.Lock()
+	env.phones = []daemon.DeviceInfo{unauthorized,
+		{ID: "emulator-5554", Platform: "android", Kind: "emulator", Name: "Pixel_9", State: "offline"}}
+	env.mu.Unlock()
+
+	_, err := env.remote.AcquireLease(ctx, daemon.LeaseRequest{Device: "PHONE-A", Holder: "alice"})
+	de := wantErrCode(t, err, daemon.CodeDeviceNotReady)
+	if de.Message != "device PHONE-A is not ready: "+msg || de.Details["state"] != "unauthorized" {
+		t.Fatalf("refusal: %q %+v", de.Message, de.Details)
+	}
+	if de.Code.HTTPStatus() != http.StatusConflict || de.Code.ExitCode() != 5 {
+		t.Fatalf("code %s: %d, %d", de.Code, de.Code.HTTPStatus(), de.Code.ExitCode())
+	}
+	recs := sink.waitRecords(t, 1)
+	if r := recs[0]; r.DeviceID != "PHONE-A@hubtest" || r.Name != audit.LeaseAcquire || r.Result != audit.ResultRefused || !strings.Contains(r.Error, msg) {
+		t.Fatalf("record: %+v", r)
+	}
+	if ls, _ := env.remote.Leases(ctx); len(ls) != 0 {
+		t.Fatalf("a not-ready device was granted: %+v", ls)
+	}
+
+	// A selector skips it with the old message.
+	_, err = env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "android", Kind: "device"}})
+	wantErrCode(t, err, daemon.CodeDeviceInUse)
+
+	// A reservation on it is taken.
+	res := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "PHONE-A", StartAt: env.at(time.Hour), TTLSec: 60})
+	if res.Device != "PHONE-A" || res.State != daemon.LeaseScheduled {
+		t.Fatalf("reservation: %+v", res)
+	}
+	if _, err := env.remote.ReleaseLease(ctx, res.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A running emulator listed offline has no message and leases by id.
+	emu := env.lease(env.remote, daemon.LeaseRequest{Device: "emulator-5554"})
+	if _, err := env.remote.ReleaseLease(ctx, emu.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	// So does a shut-down simulator.
+	sim := env.lease(env.remote, daemon.LeaseRequest{Device: "SIM-DOWN"})
+	if _, err := env.remote.ReleaseLease(ctx, sim.Lease.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Once listed ready, it leases.
+	env.mu.Lock()
+	env.phones = []daemon.DeviceInfo{{ID: "PHONE-A", Platform: "android", Kind: "device", Name: "Lab Pixel", Model: "Pixel 8", OSVersion: "16", State: "device", Ready: true}}
+	env.mu.Unlock()
+	waitFor(t, func() bool {
+		d, ok := env.s.Registry().Lookup("PHONE-A")
+		return ok && d.Ready
+	})
+	if l := env.lease(env.remote, daemon.LeaseRequest{Device: "PHONE-A"}); l.Lease.Device != "PHONE-A" {
+		t.Fatalf("ready: %+v", l.Lease)
+	}
 }

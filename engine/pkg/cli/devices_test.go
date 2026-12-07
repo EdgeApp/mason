@@ -1,8 +1,16 @@
 package cli
 
 import (
+	"encoding/json"
+	"io"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/urfave/cli/v2"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/device"
 )
 
 func TestFormatDeviceTableGroupsByPlatform(t *testing.T) {
@@ -72,5 +80,118 @@ func TestFilterByPlatform(t *testing.T) {
 	got := filterByPlatform(entries, "android")
 	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "c" {
 		t.Errorf("got %+v, want the two android entries in order", got)
+	}
+}
+
+// maestro-d: a found device's state, ready and statusMessage.
+
+const unauthorizedMsg = "Allow USB debugging on the phone (tap Always allow)"
+
+func notReadyAndroidFixture() []device.DeviceWithProps {
+	return []device.DeviceWithProps{
+		{ConnectedDevice: device.ConnectedDevice{Serial: "READY", State: "device", Type: "device"}, Name: "Lab Pixel", Model: "Pixel 8", OSVersion: "16"},
+		{ConnectedDevice: device.ConnectedDevice{Serial: "UNAUTH", State: "unauthorized", Type: "device"}},
+		{ConnectedDevice: device.ConnectedDevice{Serial: "OFF", State: "offline", Type: "device"}},
+		{ConnectedDevice: device.ConnectedDevice{Serial: "AUTHING", State: "authorizing", Type: "device"}},
+		{ConnectedDevice: device.ConnectedDevice{Serial: "emulator-5554", State: "offline", Type: "emulator"}},
+	}
+}
+
+func TestAndroidEntriesCarryReadiness(t *testing.T) {
+	withAndroidDevices(t, notReadyAndroidFixture(), nil)
+	m := entriesByID(androidEntries())
+	for id, want := range map[string]struct {
+		state   string
+		ready   bool
+		message string
+	}{
+		"READY":         {"device", true, ""},
+		"UNAUTH":        {"unauthorized", false, unauthorizedMsg},
+		"OFF":           {"offline", false, "Offline: unplug and replug"},
+		"AUTHING":       {"authorizing", false, "Connecting…"},
+		"emulator-5554": {"offline", false, ""},
+	} {
+		e := m[id]
+		if e.State != want.state || e.Ready != want.ready || e.StatusMessage != want.message {
+			t.Errorf("%s: %+v, want state %q ready %v message %q", id, e, want.state, want.ready, want.message)
+		}
+	}
+}
+
+func TestDaemonListDevicesCarriesStatusMessage(t *testing.T) {
+	withAndroidDevices(t, notReadyAndroidFixture(), nil)
+	withAVDs(t, nil, nil)
+	byID := map[string]daemon.DeviceInfo{}
+	for _, d := range daemonListDevices("android") {
+		byID[d.ID] = d
+	}
+	if d := byID["UNAUTH"]; d.State != "unauthorized" || d.Ready || d.StatusMessage != unauthorizedMsg {
+		t.Errorf("unauthorized %+v", d)
+	}
+	if d := byID["READY"]; !d.Ready || d.StatusMessage != "" {
+		t.Errorf("ready %+v", d)
+	}
+	b, _ := json.Marshal(byID["READY"])
+	if strings.Contains(string(b), "statusMessage") {
+		t.Errorf("a ready device carries statusMessage: %s", b)
+	}
+	b, _ = json.Marshal(byID["UNAUTH"])
+	if !strings.Contains(string(b), `"statusMessage":"`+unauthorizedMsg+`"`) {
+		t.Errorf("no statusMessage: %s", b)
+	}
+}
+
+func TestMockDevicePropsState(t *testing.T) {
+	t.Setenv(envMockDevices, "mock-ok,mock-unauth,mock-emu")
+	t.Setenv("MAESTRO_D_MOCK_DEVICE_PROPS", `{"mock-unauth":{"Platform":"android","State":"unauthorized"},`+
+		`"mock-emu":{"Platform":"android","Kind":"emulator","State":"offline"}}`)
+	byID := map[string]daemon.DeviceInfo{}
+	for _, d := range mockDevices() {
+		byID[d.ID] = d
+	}
+	if d := byID["mock-ok"]; d.State != "device" || !d.Ready || d.StatusMessage != "" {
+		t.Errorf("mock-ok %+v", d)
+	}
+	if d := byID["mock-unauth"]; d.State != "unauthorized" || d.Ready || d.StatusMessage != unauthorizedMsg {
+		t.Errorf("mock-unauth %+v", d)
+	}
+	if d := byID["mock-emu"]; d.State != "offline" || d.Ready || d.StatusMessage != "" {
+		t.Errorf("mock-emu %+v", d)
+	}
+}
+
+func TestRunDevicesJSONCarriesMockStatusMessage(t *testing.T) {
+	t.Setenv(envMockDevices, "mock-unauth")
+	t.Setenv("MAESTRO_D_MOCK_DEVICE_PROPS", `{"mock-unauth":{"Platform":"android","State":"unauthorized"}}`)
+	app := &cli.App{Name: "test-app", Flags: GlobalFlags, Commands: []*cli.Command{devicesCommand}}
+	oldStdout := os.Stdout
+	reader, writer, _ := os.Pipe()
+	os.Stdout = writer
+	err := app.Run([]string{"test-app", "--platform", "mock", "devices", "--json"})
+	writer.Close()
+	os.Stdout = oldStdout
+	out, _ := io.ReadAll(reader)
+	reader.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"statusMessage": "`+unauthorizedMsg+`"`) {
+		t.Errorf("--json has no statusMessage:\n%s", out)
+	}
+	var entries []DeviceEntry
+	if err := json.Unmarshal(out, &entries); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(entries) != 1 || entries[0].State != "unauthorized" || entries[0].Ready || entries[0].StatusMessage != unauthorizedMsg {
+		t.Errorf("entries %+v", entries)
+	}
+}
+
+func TestDescribeStateWithStatusMessage(t *testing.T) {
+	if got := describeState(DeviceEntry{Platform: "android", State: "unauthorized", StatusMessage: unauthorizedMsg}); got != "unauthorized — "+unauthorizedMsg {
+		t.Errorf("got %q", got)
+	}
+	if got := describeState(DeviceEntry{Platform: "android", State: "offline", StatusMessage: "Offline: unplug and replug", OSVersion: "16"}); got != "offline — Offline: unplug and replug (Android 16)" {
+		t.Errorf("got %q", got)
 	}
 }

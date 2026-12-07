@@ -84,6 +84,7 @@ export type ErrorCode =
   | 'BUSY'
   | 'DEVICE_EXTERNAL'
   | 'DEVICE_IN_USE'
+  | 'DEVICE_NOT_READY'
   | 'DEVICE_NOT_FOUND'
   | 'DEVICE_NOT_ATTACHED'
   | 'INTERRUPTED'
@@ -235,6 +236,8 @@ export interface DeviceInfo {
   osVersion?: string
   state?: string
   ready: boolean
+  /** What to do about a physical device that is connected but not ready (`Allow USB debugging on the phone (tap Always allow)`); absent when ready. */
+  statusMessage?: string
   /** 'daemon' when this daemon booted it, 'external' otherwise. */
   bootedBy?: 'daemon' | 'external' | string
   bootedAt?: string

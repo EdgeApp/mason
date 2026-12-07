@@ -157,6 +157,7 @@ throws a `MaestroError` carrying all of it.
 | `UNSUPPORTED` | 2 | 501 | this host or device cannot do it: `setTrafficShape`/`resetTrafficShape` on a device with no traffic shaper configured on its host ([network](network.md)), or airplane mode on iOS |
 | `BUSY` | 5 | 409 | `--no-wait` and the device is running another step |
 | `DEVICE_IN_USE` | 5 | 409 | another daemon holds the device |
+| `DEVICE_NOT_READY` | 5 | 409 | hub: a lease names a device that is connected but not ready; the message says what to do |
 | `DEVICE_EXTERNAL` | 5 | 409 | `device stop` on a device the daemon did not boot (use `--force`) |
 | `INTERRUPTED` | 130 | 499 | Ctrl-C / `AbortSignal`; the in-flight step is cancelled on the device |
 | `FORBIDDEN` | 2 | 403 | a remote caller (a TCP client from beyond loopback, or any TCP client of a hub) asked for the host: `runShell`, a host path, `cwd`, a web attach |

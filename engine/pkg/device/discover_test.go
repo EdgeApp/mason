@@ -157,3 +157,29 @@ func TestErrNoDevices(t *testing.T) {
 		t.Errorf("unexpected error message: %s", err.Error())
 	}
 }
+
+// maestro-d: adb's "no permissions (…)" is one state, and the other states
+// read as their single word.
+func TestParseDeviceList_States(t *testing.T) {
+	output := "List of devices attached\n" +
+		"AAA\tno permissions (user in plugdev group; are your udev rules wrong?); see [http://developer.android.com/tools/device.html]\n" +
+		"BBB\tunauthorized\n" +
+		"CCC\toffline\n" +
+		"DDD\tauthorizing\n" +
+		"EEE\trecovery\n" +
+		"FFF\tdevice\n" +
+		"GGG\tno device\n"
+	want := map[string]string{
+		"AAA": "no permissions", "BBB": "unauthorized", "CCC": "offline", "DDD": "authorizing",
+		"EEE": "recovery", "FFF": "device", "GGG": "no",
+	}
+	devices := parseDeviceList(output)
+	if len(devices) != len(want) {
+		t.Fatalf("got %d devices, want %d: %+v", len(devices), len(want), devices)
+	}
+	for _, d := range devices {
+		if d.State != want[d.Serial] {
+			t.Errorf("%s: state %q, want %q", d.Serial, d.State, want[d.Serial])
+		}
+	}
+}

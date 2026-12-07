@@ -8,7 +8,7 @@ import (
 // ConnectedDevice represents a device found via ADB.
 type ConnectedDevice struct {
 	Serial string
-	State  string // "device", "offline", "unauthorized"
+	State  string // "device", "offline", "unauthorized", "no permissions", …
 	Type   string // "emulator" or "device"
 }
 
@@ -48,7 +48,7 @@ func parseDeviceList(output string) []ConnectedDevice {
 
 		d := ConnectedDevice{
 			Serial: parts[0],
-			State:  parts[1],
+			State:  adbState(parts[1:]),
 			Type:   "device",
 		}
 
@@ -61,6 +61,16 @@ func parseDeviceList(output string) []ConnectedDevice {
 	}
 
 	return devices
+}
+
+// adbState is the state among the fields after a serial in `adb devices`.
+// maestro-d: adb writes "no permissions (user in plugdev group; …)" for a
+// phone it cannot open, which is two words of state, not "no".
+func adbState(fields []string) string {
+	if len(fields) >= 2 && fields[0] == "no" && strings.HasPrefix(fields[1], "permissions") {
+		return "no permissions"
+	}
+	return fields[0]
 }
 
 // FirstAvailable returns the first available device, or error if none.

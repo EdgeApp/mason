@@ -1533,7 +1533,17 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 			daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found", req.Device))
 			return
 		}
-		entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, req.TTLSec, claimNone)
+		if !d.Ready && d.StatusMessage != "" {
+			// maestro-d: a phone that is connected but not ready (not yet
+			// authorized, offline, an untrusted iPhone) would get a lease
+			// no driver can use; say what to do instead. A device the
+			// listing gave no message (a shut-down simulator, a booting
+			// emulator) leases by id as before.
+			e = daemon.Errorf(daemon.CodeDeviceNotReady, "device %s is not ready: %s", d.ID, d.StatusMessage).
+				WithDetails("state", d.State)
+		} else {
+			entry, e = s.leaseDevice(daemon.CallerFrom(r.Context()).Remote, d, holder, req.TTLSec, claimNone)
+		}
 		if e != nil {
 			s.recordRefusedGrant(daemon.RecordContextFrom(r), label, d.ID, audit.LeaseAcquire, e)
 		}
