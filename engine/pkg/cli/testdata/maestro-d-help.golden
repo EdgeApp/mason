@@ -60,6 +60,7 @@ COMMANDS:
    install     Install an app (.apk, .app, .ipa) on a device
    installApp  Install an app build from a URL, downloaded by the device's own daemon
    uninstall   Uninstall an app from a device by bundle id or package name
+   shell       Run a read-only query in a leased device's shell (packageInfo: an Android package's versions and install times)
    pack        Hash local files, or a flow and everything it uses, into the units a client uploads to a hub
    hub         Run maestro-d-hub
    version     Print the build version

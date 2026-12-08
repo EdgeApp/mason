@@ -134,7 +134,7 @@ func TestTree(t *testing.T) {
 	for _, p := range [][]string{{"devices", "create"}, {"devices", "catalog"}, {"devices", "delete"}, {"devices", "start"},
 		{"devices", "stop"}, {"devices", "list"}, {"device", "tapOn"}, {"device", "launchApp"}, {"device", "hierarchy"},
 		{"device", "commands"}, {"device", "run"}, {"device", "get"}, {"device", "set"}, {"device", "eval"},
-		{"device", "installApp"}, {"device", "uninstall"}} {
+		{"device", "installApp"}, {"device", "uninstall"}, {"device", "shell"}} {
 		find(t, app, p...)
 	}
 	if app.Name != "mason" || app.Version != devVersion || !strings.Contains(app.Description, "mason device <id> tapOn Login") {

@@ -94,8 +94,9 @@ func refuseChanges(d *daemon.Deps, refuse func(what string) error) {
 	d.InstallSystemImage = func(string) error { return refuse("device create") }
 }
 
-// gateDevices refuses opening a driver on, installing on and uninstalling
-// from a device that listed does not accept: DEVICE_NOT_FOUND.
+// gateDevices refuses opening a driver on, installing on, uninstalling
+// from and running a shell query on a device that listed does not accept:
+// DEVICE_NOT_FOUND.
 func gateDevices(d *daemon.Deps, listed func(id string) bool) {
 	refuse := func(id string) error {
 		return daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found (%s)", id, EnvDiscovery)
@@ -122,6 +123,14 @@ func gateDevices(d *daemon.Deps, listed func(id string) bool) {
 				return refuse(id)
 			}
 			return uninstall(ctx, id, platform, appID)
+		}
+	}
+	if shell := d.DeviceShell; shell != nil {
+		d.DeviceShell = func(ctx context.Context, id, platform, command string) (string, error) {
+			if !listed(id) {
+				return "", refuse(id)
+			}
+			return shell(ctx, id, platform, command)
 		}
 	}
 }

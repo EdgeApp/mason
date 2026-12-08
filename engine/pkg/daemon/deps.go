@@ -44,6 +44,12 @@ type Deps struct {
 	UninstallApp func(ctx context.Context, deviceID, platform, appID string) error
 	AppID        func(path string) (string, error)
 
+	// DeviceShell runs command, built by an allowlisted read-only query
+	// (core.ShellAllowlist), in the shell of device deviceID of platform
+	// and returns its output. The device need not be attached; a cancelled
+	// ctx ends the command. nil refuses the shell route with INTERNAL.
+	DeviceShell func(ctx context.Context, deviceID, platform, command string) (string, error)
+
 	// TVInfo reports whether id is a physical Apple TV this host has ever
 	// listed, and its name. It answers from memory, never running devicectl,
 	// and a TV once seen stays a TV, so the answer holds while devicectl

@@ -52,6 +52,7 @@ func daemonDeps() daemon.Deps {
 		DeleteAVD:          emulator.DeleteAVD,
 		InstallApp:         daemonInstallApp,
 		UninstallApp:       daemonUninstallApp,
+		DeviceShell:        daemonDeviceShell,
 		AppID:              appIDOf,
 		TVInfo:             physicalTVInfo,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},

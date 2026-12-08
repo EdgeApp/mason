@@ -118,7 +118,7 @@ commands follow `devices`, and the daemon's own commands follow `daemon`.
 | maestro-d | mason |
 | --- | --- |
 | `maestro-d tapOn Login` (any one-shot) | `mason device <id> tapOn Login` |
-| `maestro-d run`, `get`, `set`, `eval`, `commands`, `hierarchy`, `uninstall`, `installApp` | `mason device <id> run`, … (the same word after `device <id>`) |
+| `maestro-d run`, `get`, `set`, `eval`, `commands`, `hierarchy`, `uninstall`, `installApp`, `shell` | `mason device <id> run`, … (the same word after `device <id>`) |
 | `maestro-d device list`, `catalog`, `create`, `delete`, `start`, `stop` | `mason devices list`, … |
 | `maestro-d serve`, `start`, `stop`, `status`, `ps`, `attach`, `detach`, `gc` | `mason daemon serve`, … |
 | `maestro-d lease`, `reserve`, `claim`, `renew`, `release`, `stream`, `screenshot`, `install`, `pack`, `doctor`, `lint` | `mason lease`, … (the same word) |

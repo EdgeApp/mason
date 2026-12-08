@@ -1389,6 +1389,46 @@ Farm installs over the existing app.
 Uninstalls by bundle id or package name. A cloud device has no uninstall
 during its session: `USAGE` (release the device instead).
 
+## Device shell
+
+### `POST /v1/devices/{id}/shell`
+
+```sh
+curl -s -H "$H" -H "X-Maestro-Lease: $LEASE" $D/v1/devices/R5CT1234567/shell \
+  -d '{"query": "packageInfo", "args": {"package": "com.android.chrome"}}'
+```
+
+Runs a read-only query in the device's shell. The body names one query on
+an allowlist and its arguments; it never carries a command. The allowlist:
+
+| query | platforms | args | answers |
+| --- | --- | --- | --- |
+| `packageInfo` | android | `package`, a package name (`com.example.app`) | `versionName`, `versionCode`, `firstInstallTime`, `lastUpdateTime` from `dumpsys package`, the times as printed in the device's local time |
+
+```json
+{ "ok": true, "exitCode": 0, "device": "R5CT1234567",
+  "data": { "query": "packageInfo", "package": "com.android.chrome", "versionName": "158.0.8127.107",
+            "versionCode": "812710704", "firstInstallTime": "2026-08-17 20:54:24", "lastUpdateTime": "2026-12-05 19:42:15" } }
+```
+
+`packageInfo` reads the package's first `Package [<pkg>]` block, so an
+updated system app answers its installed update, not the factory version
+listed under `Hidden system packages`. A field `dumpsys` does not print is
+`""`. A package that is not installed is `COMMAND_FAILED` "package <pkg>
+is not installed".
+
+It runs only on a hub, under the device's lease: the hub's lease gate
+answers `LEASE_REQUIRED` without one, `FORBIDDEN` "lease … is held by …"
+for another principal's, and `LEASE_EXPIRED` for an ended one. Then, in
+order: a daemon that is not a hub answers `LEASE_REQUIRED`; a body with any
+field but `query` and `args` (a `command`, `cmd`, `argv`) is `FORBIDDEN`; a
+query off the allowlist is `FORBIDDEN` naming the allowlist; a missing,
+unknown or malformed argument is `USAGE`; a Device Farm device is `USAGE`;
+an id the daemon does not know is `DEVICE_NOT_FOUND`; a device of a
+platform the query does not run on (iOS, the browser, the computer) is
+`UNSUPPORTED`. The device need not be attached. Every call, a refusal
+included, is an audit record `shell:<query>` with the body as sent.
+
 ## Artifacts
 
 ### `GET /v1/devices/{id}/artifacts`

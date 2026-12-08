@@ -772,6 +772,22 @@ export interface InstallAppResult {
   etag?: string
 }
 
+/**
+ * What `shell(query, args)` answers: the query's name and its fields. For
+ * `packageInfo`, an Android package's versions and install times as
+ * `dumpsys package` prints them; a field it does not print is ''.
+ */
+export interface DeviceShellResult {
+  query: string
+  package?: string
+  versionName?: string
+  versionCode?: string
+  /** As printed, e.g. '2026-11-30 10:12:44' (device local time). */
+  firstInstallTime?: string
+  lastUpdateTime?: string
+  [field: string]: unknown
+}
+
 export interface BootOptions {
   /**
    * ios | android. May be left out: an `avd:<name>` id means android, and a

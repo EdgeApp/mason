@@ -1323,6 +1323,16 @@ func (c *Client) UninstallApp(ctx context.Context, device, appID string) error {
 	return nil
 }
 
+// Shell runs the allowlisted read-only query on device with args
+// (core.ShellAllowlist); the device's lease goes with it on a hub.
+func (c *Client) Shell(ctx context.Context, device, query string, args map[string]string) (*ShellResult, error) {
+	var out ShellResult
+	if e := c.call(ctx, http.MethodPost, devPath(device, "/shell"), ShellRequest{Query: query, Args: args}, &out); e != nil {
+		return nil, e
+	}
+	return &out, nil
+}
+
 // Artifacts lists the files of the device session's report directory.
 func (c *Client) Artifacts(ctx context.Context, device string) (*ArtifactsResult, error) {
 	var out ArtifactsResult

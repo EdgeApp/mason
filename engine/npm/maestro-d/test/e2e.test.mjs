@@ -123,6 +123,17 @@ describe('devices', () => {
     assert.equal((await daemon.device('mock-1')).id, 'mock-1')
   })
 
+  test('shell() on a plain daemon is LEASE_REQUIRED: it runs only on a hub', async () => {
+    await rejects(
+      () => dev.shell('packageInfo', { package: 'com.example.app' }),
+      (err) => {
+        assert.ok(isMaestroError(err, 'LEASE_REQUIRED'), String(err))
+        assert.match(err.message, /shell runs only on a leased device, and daemon .* is not a hub/)
+        assert.equal(err.httpStatus, 409)
+      },
+    )
+  })
+
   test('attach without a device id picks the only attached one', async () => {
     const d = await daemon.attach()
     assert.equal(d.id, 'mock-1')

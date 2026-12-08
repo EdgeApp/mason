@@ -384,6 +384,10 @@ var (
 	targetHubRe      = regexp.MustCompile(`--target-hub\b`)
 )
 
+// maestroDDevice is a maestro-d command line, on one line, that names its
+// device with --device.
+var maestroDDevice = regexp.MustCompile(`maestro-d ([A-Za-z][A-Za-z0-9_-]*)( [A-Za-z][A-Za-z0-9_-]*)?([^\n]*?) --device \S+`)
+
 func newRewriter(b Brand, base []*cli.Command) *rewriter {
 	rw := &rewriter{brand: b, paths: map[string]map[string]bool{}}
 	for _, c := range base {
@@ -444,6 +448,7 @@ func (rw *rewriter) prose(s string) string {
 			s = r.re.ReplaceAllLiteralString(s, r.with)
 		}
 	}
+	s = maestroDDevice.ReplaceAllStringFunc(s, rw.dropDevice)
 	s = maestroDPath.ReplaceAllStringFunc(s, func(m string) string {
 		sub := maestroDPath.FindStringSubmatch(m)
 		word, next := sub[1], strings.TrimPrefix(sub[2], " ")
@@ -461,6 +466,26 @@ func (rw *rewriter) prose(s string) string {
 	s = deviceVerbRe.ReplaceAllString(s, "devices $1")
 	s = daemonWordRe.ReplaceAllString(s, "`daemon $1`")
 	return bareNameRe.ReplaceAllString(s, b.Name+"$1")
+}
+
+// dropDevice drops the --device of a maestro-d command line whose command
+// takes its device as the brand's positional <id>: `maestro-d shell
+// packageInfo X --device ID` is `mason device <id> shell packageInfo X`.
+func (rw *rewriter) dropDevice(m string) string {
+	sub := maestroDDevice.FindStringSubmatch(m)
+	word, next := sub[1], strings.TrimPrefix(sub[2], " ")
+	subs, ok := rw.paths[word]
+	if !ok {
+		return m
+	}
+	path := word
+	if next != "" && subs[next] {
+		path = word + " " + next
+	}
+	if !strings.Contains(daemon.Cmd(path), "<id>") {
+		return m
+	}
+	return "maestro-d " + word + sub[2] + sub[3]
 }
 
 // runnerLine rewrites one upstream maestro-runner command line as the
