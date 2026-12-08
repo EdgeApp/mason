@@ -1,5 +1,5 @@
 {
-  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image. platformsRegion is the platforms route with ?region=ams3 and a request: the listing keeps the platforms offered in ams3 (every one, in these pages) and the request resolves among ams3's offers alone (without the region, debian resolves in nyc1). createRegionRefused is a create (POST /api/v2/test-machines, its body recorded) asking for sfo1, a region DigitalOcean lists as unavailable, so nothing is offered there.",
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image. platformsRegion is the platforms route with ?region=ams3 and a request: the listing keeps the platforms offered in ams3 (every one, in these pages) and the request resolves among ams3's offers alone (without the region, debian resolves in nyc1). createRegionRefused is a create (POST /api/v2/test-machines, its body recorded) asking for sfo1, a region DigitalOcean lists as unavailable, so nothing is offered there. address is the machine's public IPv4 (TEST-NET-2), on every answer once DigitalOcean has given the droplet one: create and createFailed answer a machine still waiting for it, so they have none.",
   "digitalocean": {
     "regions": [
       {
@@ -1389,6 +1389,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "ready",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1425,6 +1426,7 @@
         "addressPair": false,
         "snapshot": false
       },
+      "address": "198.51.100.21",
       "state": "init-failed",
       "reason": "init script failed",
       "purpose": "nightly package check",
@@ -1459,6 +1461,7 @@
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "state": "ready",
         "purpose": "mason machine create devbox",
         "labels": [
@@ -1497,6 +1500,7 @@
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "state": "ready",
         "purpose": "mason machine create devbox",
         "labels": [
@@ -1527,6 +1531,7 @@
           "addressPair": false,
           "snapshot": false
         },
+        "address": "198.51.100.21",
         "state": "init-failed",
         "reason": "init script failed",
         "purpose": "nightly package check",
@@ -1593,6 +1598,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "destroying",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1629,6 +1635,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "destroyed",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1724,6 +1731,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "restoring",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1766,6 +1774,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "ready",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1809,6 +1818,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.22",
       "state": "ready",
       "purpose": "e3",
       "labels": [
@@ -1972,6 +1982,7 @@
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "addressPair": {
         "name": "pair-1.example.com",
         "ip": "203.0.113.10"
@@ -2013,6 +2024,7 @@
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "addressPair": {
           "name": "pair-1.example.com",
           "ip": "203.0.113.10"

@@ -1182,6 +1182,38 @@ describe('Test machines', function () {
       assert.equal(state(r, id).address, '127.0.0.1')
     })
 
+    it('U2.1 answers the public address once the provider gives one; never before, nor for a machine that dials out', async () => {
+      const r = await rig()
+      r.provider.address = undefined
+      let active = false
+      r.provider.get = async (): Promise<ProviderMachine> =>
+        await Promise.resolve(
+          active
+            ? {
+                id: 'p-1',
+                name: 'x',
+                status: 'active' as const,
+                tags: [],
+                address: '127.0.0.1',
+                port: r.machine.port,
+              }
+            : { id: 'p-1', name: 'x', status: 'new' as const, tags: [] },
+        )
+      const made = await r.machines.create(lease, body())
+      assert.equal('address' in made, false)
+      await until(() => state(r, made.id).provider_id != null, 'made')
+      assert.equal('address' in r.machines.get(lease, made.id), false)
+      active = true
+      await until(() => state(r, made.id).state === 'ready', 'ready')
+      assert.equal(r.machines.get(lease, made.id).address, '127.0.0.1')
+      assert.equal(r.machines.list(lease, false)[0]?.address, '127.0.0.1')
+      // An outbound machine's row may hold an address; its answer does not.
+      r.database.db
+        .prepare("UPDATE test_machines SET reach='outbound' WHERE id=?")
+        .run(made.id)
+      assert.equal('address' in r.machines.get(lease, made.id), false)
+    })
+
     it('destroys as create-failed on a provider error', async () => {
       const r = await rig()
       r.provider.createError = new ProviderError('no capacity', 'capacity')

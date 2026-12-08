@@ -649,6 +649,7 @@ func TestMachineShow(t *testing.T) {
 		"platform:     ubuntu 24.04 x64\n" +
 		"size:         2 cores, 4 GB memory, 80 GB disk\n" +
 		"region:       nyc3\n" +
+		"public ip:    198.51.100.20\n" +
 		"provider:     digitalocean do-test\n" +
 		"capabilities: publicIp addressPair snapshot\n" +
 		"state:        ready\n" +
@@ -664,7 +665,7 @@ func TestMachineShow(t *testing.T) {
 		t.Errorf("show =\n%s\nwant\n%s(%q %v)", out, want, errOut, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-bcdefghijk"}, m.args()...)...)
-	for _, line := range []string{"capabilities: -\n", "state:        init-failed\n", "reason:       init script failed\n", "labels:       -\n", "init exit:    3\n"} {
+	for _, line := range []string{"region:       nyc3\npublic ip:    198.51.100.21\n", "capabilities: -\n", "state:        init-failed\n", "reason:       init script failed\n", "labels:       -\n", "init exit:    3\n"} {
 		if err != nil || !strings.Contains(out, line) {
 			t.Errorf("show failed lacks %q:\n%s(%v)", line, out, err)
 		}
@@ -672,9 +673,18 @@ func TestMachineShow(t *testing.T) {
 	if strings.Contains(out, "ready:") {
 		t.Errorf("show failed has a ready time:\n%s", out)
 	}
+	// A machine the provider has not given an address yet shows no public ip.
+	waiting := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Create.Path + "/tm-abcdefghij", Status: 200, Answer: rec.Create.Answer})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, waiting.args()...)...)
+	if err != nil || strings.Contains(out, "public ip:") || !strings.Contains(out, "region:       nyc3\nprovider:") {
+		t.Errorf("show waiting for an address =\n%s(%v)", out, err)
+	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij", "--json"}, m.args()...)...)
 	if err != nil || out != compact(t, rec.Show.Answer) {
 		t.Errorf("show --json = %q, %v", out, err)
+	}
+	if !strings.Contains(out, `"address":"198.51.100.20"`) {
+		t.Errorf("show --json lacks the address: %q", out)
 	}
 	gone := newMachinesAPI(t, rec.Destroyed)
 	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, gone.args()...)...); err != nil ||

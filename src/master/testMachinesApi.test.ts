@@ -662,7 +662,17 @@ describe('The test-machine routes', function () {
     assert.equal(made.status, 201, made.text)
     const id = asTestMachine(made.json).id
     assert.doesNotMatch(made.text, /PRIVATE|echo one/)
+    // U2.2 create answers before the provider is asked, so with no
+    // address; once the provider has given it, get and the listing carry it.
+    assert.equal('address' in made.json, false)
     const ready = asTestMachine(await until(id, 'ready'))
+    assert.equal(ready.address, '127.0.0.1')
+    assert.equal(
+      asTestMachines((await api('GET', '/api/v2/test-machines')).json).find(
+        (entry) => entry.id === id,
+      )?.address,
+      '127.0.0.1',
+    )
     assert.deepEqual(ready.platform, {
       os: 'ubuntu',
       version: '24.04',
@@ -905,6 +915,7 @@ describe('The test-machine routes', function () {
           (key) =>
             ![
               'reason',
+              'address',
               'addressPair',
               'readyAt',
               'destroyedAt',
@@ -930,6 +941,16 @@ describe('The test-machine routes', function () {
         name,
       )
     }
+    // address is the public IPv4 once the provider gives one: create's
+    // answer, live or recorded, comes before the provider is asked.
+    for (const name of ['create', 'createFailed'])
+      assert.equal('address' in fixture[name]!.answer, false, name)
+    for (const name of ['show', 'showFailed', 'destroy', 'destroyed'])
+      assert.match(
+        asTestMachine(fixture[name]!.answer).address ?? '',
+        /^\d+\.\d+\.\d+\.\d+$/,
+        name,
+      )
     // A restored machine's answers: show's keys, and restore.
     for (const name of ['restore', 'showRestored']) {
       const answer = asTestMachine(fixture[name]!.answer)

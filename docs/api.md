@@ -4416,6 +4416,13 @@ export const request: TestMachineRequest = {
 The answer is 201 with the machine, `creating`; the rest runs in the
 background. No answer ever holds a key, a token or the script.
 
+`address` is the machine's public IPv4 (a droplet's public address, which
+is also the address its traffic leaves from) once the provider has given
+one; it is absent before that (a create's answer, which comes before the
+provider is asked, has none) and for a machine with outbound reach, which
+the master never dials. A held
+pair's reserved IP is `addressPair.ip`, not `address`.
+
 ```ts
 import type { TestMachine } from "@mason/api";
 
@@ -4428,6 +4435,7 @@ export const machine: TestMachine = {
   region: "nyc1",
   provider: "digitalocean do-test",
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  address: "198.51.100.20",
   state: "ready",
   purpose: "nightly e2e",
   labels: ["ci"],
@@ -4606,7 +4614,8 @@ ready
 `mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
 for `destroyed`) and `mason machine spend [--by key|project] [--month
-YYYY-MM] [--json]` read and end machines as the routes above do. `spend`
+YYYY-MM] [--json]` read and end machines as the routes above do; `show`
+prints `public ip: <address>` after `region:` once the machine has one. `spend`
 prints its rows and `Total $<dollars> for <month>`, then the instance-wide
 `snapshots  <count> $<dollars>` line.
 

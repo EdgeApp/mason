@@ -555,6 +555,9 @@ export class TestMachines extends EventEmitter {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
+      ...(row.reach === 'inbound' && row.address != null
+        ? { address: row.address }
+        : {}),
       ...this.pairView(row.id),
       state: row.state,
       ...(row.reason == null ? {} : { reason: row.reason }),

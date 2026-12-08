@@ -210,6 +210,12 @@ export interface TestMachine {
   /** `digitalocean <account>` or `fixture`. */
   provider: string
   capabilities: TestMachineCapabilities
+  /**
+   * The machine's public IPv4, also its egress address, once the provider
+   * has given one; absent before that and for a machine that dials out.
+   * A held pair's reserved address is `addressPair.ip`.
+   */
+  address?: string
   /** The address pair it holds, while it holds one. */
   addressPair?: { name: string; ip: string }
   state: TestMachineState
@@ -307,6 +313,7 @@ export const asTestMachine = asObject<TestMachine>({
   region: asString,
   provider: asString,
   capabilities: asTestMachineCapabilities,
+  address: asOptional(asString),
   addressPair: asOptional(asObject({ name: asString, ip: asString })),
   state: asTestMachineState,
   reason: asOptional(asString),

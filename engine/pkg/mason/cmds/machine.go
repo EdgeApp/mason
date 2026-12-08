@@ -64,11 +64,12 @@ the snapshot: its platform is the snapshot's and its region one of the
 snapshot's, with its own id and keys. <os>@<range> is optional with it,
 and when given must match the snapshot (as must --arch and --lts, which
 need it). No init script runs unless --init is given.
-list shows your machines (--all: every machine), show one machine, logs its
-init output (--follow until the script ends), destroy ends a machine and
-waits until it is destroyed, and spend sums a month's spend (UTC; this month
-by default) by key or by project, then prints one instance-wide line for
-the snapshots stored that month and their storage.
+list shows your machines (--all: every machine), show one machine (with
+its public ip once the provider has given one), logs its init output
+(--follow until the script ends), destroy ends a machine and waits until
+it is destroyed, and spend sums a month's spend (UTC; this month by
+default) by key or by project, then prints one instance-wide line for the
+snapshots stored that month and their storage.
 --address-pair gives the machine one of the master's DNS/IP address pairs
 (mason address), in a region that has a free one; --address-pair-name
 names the pair. The pair's reserved IP is assigned once the machine is up,
@@ -464,6 +465,7 @@ type testMachine struct {
 	Region       string              `json:"region"`
 	Provider     string              `json:"provider"`
 	Capabilities machineCapabilities `json:"capabilities"`
+	Address      string              `json:"address"` // its public IPv4, once the provider gives one
 	AddressPair  *machinePair        `json:"addressPair"`
 	State        string              `json:"state"`
 	Reason       string              `json:"reason"`
@@ -789,6 +791,9 @@ func machineShow(env Env, a *args) error {
 	field("platform", m.Platform.OS+" "+m.Platform.Version+" "+m.Platform.Arch)
 	field("size", fmt.Sprintf("%s cores, %s GB memory, %s GB disk", number(m.Cores), number(m.MemoryGb), number(m.DiskGb)))
 	field("region", m.Region)
+	if m.Address != "" {
+		field("public ip", m.Address)
+	}
 	field("provider", m.Provider)
 	field("capabilities", m.Capabilities.words())
 	if m.AddressPair != nil {
