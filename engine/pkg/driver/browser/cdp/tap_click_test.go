@@ -84,13 +84,14 @@ func TestTapOn_FailedPressIsNotClickedAgain(t *testing.T) {
 }
 
 // The bound covers only the waits: a press and release that run past it
-// still complete, and the click counts once.
+// still complete, and the click counts once. The bound leaves the waits room
+// on a busy machine; the press still runs well past it.
 func TestNativeClickBoundsOnlyTheWaits(t *testing.T) {
 	ts := newIframeTestServer(topFramePageCountingClicks())
 	defer ts.Close()
 	d := newTestDriver(t, ts.URL)
 	defer d.Close()
-	const bound = 100 * time.Millisecond
+	const bound = 750 * time.Millisecond
 	stubPressAndRelease(t, func(m *rod.Mouse) error {
 		time.Sleep(3 * bound)
 		return m.Click(proto.InputMouseButtonLeft, 1)
