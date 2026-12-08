@@ -8,5 +8,6 @@
   "state": "ready",
   "createdAt": 1796202000000,
   "expiresAt": 1796205600000,
-  "bytes": 0
+  "bytes": 0,
+  "labels": []
 }

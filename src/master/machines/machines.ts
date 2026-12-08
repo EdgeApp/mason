@@ -20,7 +20,7 @@ import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
-import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
+import { asLabels, bootstrapScript, machineTags } from './bootstrap.js'
 import {
   cpuClassFrom,
   noneAnswered,
@@ -357,26 +357,7 @@ export function machineRequest(
   )
     throw new Error('purpose is 1 to 200 characters')
   out.purpose = body.purpose
-  if (body.labels != null) {
-    if (
-      !Array.isArray(body.labels) ||
-      body.labels.length > 10 ||
-      body.labels.some(
-        (label) => typeof label !== 'string' || !LABEL.test(label),
-      )
-    )
-      throw new Error(
-        'labels are at most 10, each 1 to 60 letters, digits, colons, hyphens or underscores',
-      )
-    const reserved = (body.labels as string[]).find((label) =>
-      /^mason-/i.test(label),
-    )
-    if (reserved != null)
-      throw new Error(
-        `The label ${reserved} starts with mason-, which Mason keeps for its own tags`,
-      )
-    out.labels = [...new Set(body.labels as string[])]
-  }
+  if (body.labels != null) out.labels = asLabels(body.labels)
   if (body.initScript != null) {
     if (typeof body.initScript !== 'string')
       throw new Error('initScript is the script, as text')

@@ -85,6 +85,7 @@ describe('The shared contract’s cleaners', () => {
       measuredAt: undefined,
       error: undefined,
       cors: undefined,
+      labels: [],
     })
     // cors: a rule with its defaults filled in reads back as it is.
     const cors = {
@@ -94,6 +95,9 @@ describe('The shared contract’s cleaners', () => {
       maxAgeSeconds: 3000,
     }
     assert.deepEqual(asTestSpace({ ...space, cors }).cors, cors)
+    // labels: read as given; an older master's answer without them reads [].
+    assert.deepEqual(asTestSpace({ ...space, labels: ['ci'] }).labels, ['ci'])
+    assert.throws(() => asTestSpace({ ...space, labels: [7] }))
     assert.throws(() =>
       asTestSpace({ ...space, cors: { ...cors, methods: ['PATCH'] } }),
     )
@@ -117,7 +121,12 @@ describe('The shared contract’s cleaners', () => {
     assert.deepEqual(asTestSpaceCreated(created), {
       ...created,
       cors: undefined,
+      labels: [],
     })
+    assert.deepEqual(
+      asTestSpaceCreated({ ...created, labels: ['ci'] }).labels,
+      ['ci'],
+    )
     assert.deepEqual(asTestSpaceCreated({ ...created, cors }).cors, cors)
     const secretless: Partial<typeof created> = { ...created }
     delete secretless.secretAccessKey

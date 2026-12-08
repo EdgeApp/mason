@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 49
+export const MASTER_SCHEMA = 50
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -972,6 +972,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     // Replaying an older schema number keeps the column in place.
     if (!columns.some((column) => column.name === 'cors'))
       db.exec('ALTER TABLE test_storage ADD COLUMN cors TEXT')
+  },
+  // 50: a test Space's labels, a JSON array set at create; existing Spaces
+  // have none.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_storage)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'labels'))
+      db.exec(
+        "ALTER TABLE test_storage ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
+      )
   },
 ]
 

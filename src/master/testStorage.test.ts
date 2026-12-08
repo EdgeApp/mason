@@ -215,6 +215,7 @@ describe('Test storage', function () {
         'createdAt',
         'endpoint',
         'expiresAt',
+        'labels',
         'name',
         'owner',
         'region',
@@ -1975,7 +1976,7 @@ describe('Test storage', function () {
           { region: 'sfo3', name: 'a-cors', cors: CORS },
           720,
         ),
-        { region: 'sfo3', name: 'a-cors', cors: FILLED },
+        { region: 'sfo3', name: 'a-cors', cors: FILLED, labels: [] },
       )
       assert.throws(
         () =>
@@ -2230,6 +2231,93 @@ describe('Test storage', function () {
         message:
           "The master is stopping; change the Space's CORS once it is back",
       })
+    })
+  })
+
+  describe('labels', () => {
+    it('U9.1 labels: kept and deduplicated; too many, too long, a bad character and mason- are 400 with the machines’ sentences', () => {
+      const request = (labels: unknown): string[] =>
+        asTestStorageRequest({ region: 'sfo3', labels }, 720).labels
+      assert.deepEqual(request(['ci', 'run:42', 'ci', 'A_b-1']), [
+        'ci',
+        'run:42',
+        'A_b-1',
+      ])
+      assert.deepEqual(asTestStorageRequest({ region: 'sfo3' }, 720).labels, [])
+      assert.deepEqual(request(null), [])
+      const shape =
+        'labels are at most 10, each 1 to 60 letters, digits, colons, hyphens or underscores'
+      for (const bad of [
+        Array.from({ length: 11 }, (_, index) => `l${index}`),
+        ['x'.repeat(61)],
+        ['has space'],
+        ['dot.ted'],
+        [''],
+        [7],
+        'ci',
+      ])
+        assert.throws(() => request(bad), { message: shape }, String(bad))
+      assert.deepEqual(request(['x'.repeat(60)]), ['x'.repeat(60)])
+      assert.throws(() => request(['ok', 'Mason-own']), {
+        message:
+          'The label Mason-own starts with mason-, which Mason keeps for its own tags',
+      })
+    })
+
+    it('U9.2 a create stores its labels, and every answer carries them; none is []', async () => {
+      const created = await create(mona, {
+        name: 'labelled',
+        labels: ['ci', 'run:42', 'ci'],
+      })
+      assert.deepEqual(created.labels, ['ci', 'run:42'])
+      assert.equal(row('labelled').labels, '["ci","run:42"]')
+      assert.deepEqual(storage.get(mona, 'labelled').labels, ['ci', 'run:42'])
+      assert.deepEqual(
+        storage.list(mona).find((space) => space.name === 'labelled')!.labels,
+        ['ci', 'run:42'],
+      )
+      const plain = await create(mona, { name: 'unlabelled' })
+      assert.deepEqual(plain.labels, [])
+      assert.equal(row('unlabelled').labels, '[]')
+      assert.deepEqual(storage.get(mona, 'unlabelled').labels, [])
+      const deleting = storage.delete(mona, 'labelled')
+      assert.equal(deleting.state, 'deleting')
+      assert.deepEqual(deleting.labels, ['ci', 'run:42'])
+      await storage.idle()
+      assert.deepEqual(storage.get(mona, 'labelled').labels, ['ci', 'run:42'])
+      // A refused label writes no row.
+      await assert.rejects(
+        create(mona, { name: 'refused-label', labels: ['mason-x'] }),
+        /starts with mason-/,
+      )
+      assert.equal(
+        database.db
+          .prepare("SELECT 1 FROM test_storage WHERE name='refused-label'")
+          .get(),
+        undefined,
+      )
+    })
+
+    it('U9.3 list with a label keeps the caller’s Spaces carrying it, with deleted too, and every one for an admin', async () => {
+      await create(mona, { name: 'lab-a', labels: ['ci', 'a'] })
+      await create(mona, { name: 'lab-b', labels: ['ci'] })
+      await create(mona, { name: 'lab-c' })
+      await create(max, { name: 'lab-d', labels: ['ci'] })
+      const names = (actor: Actor, label?: string, deleted = false): string[] =>
+        storage
+          .list(actor, { deleted, ...(label == null ? {} : { label }) })
+          .map((space) => space.name)
+      assert.deepEqual(names(mona, 'ci'), ['lab-b', 'lab-a'])
+      assert.deepEqual(names(mona, 'a'), ['lab-a'])
+      assert.deepEqual(names(mona, 'none'), [])
+      assert.deepEqual(names(mona), ['lab-c', 'lab-b', 'lab-a'])
+      assert.deepEqual(names(max, 'ci'), ['lab-d'])
+      assert.deepEqual(names(boss, 'ci'), ['lab-d', 'lab-b', 'lab-a'])
+      storage.delete(mona, 'lab-a')
+      await storage.idle()
+      assert.deepEqual(names(mona, 'ci'), ['lab-b'])
+      assert.deepEqual(names(mona, 'ci', true), ['lab-b', 'lab-a'])
+      assert.deepEqual(names(boss, 'a', true), ['lab-a'])
     })
   })
 })

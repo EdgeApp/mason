@@ -9,7 +9,8 @@ import {
 
 /**
  * `POST|GET /api/v2/test-storage`, master only: makes a private test Space
- * with a key scoped to it, and lists the caller's test Spaces.
+ * with a key scoped to it, and lists the caller's test Spaces (`?label=`
+ * keeps those carrying a label, `?deleted=1` adds the recently deleted).
  */
 export const TEST_STORAGE_PATH = '/api/v2/test-storage'
 /** `GET|DELETE /api/v2/test-storage/:name`: one test Space. */
@@ -65,6 +66,11 @@ export interface TestStorageRequest {
   name?: string
   /** CORS for the Space, applied before the create answers. */
   cors?: TestSpaceCors
+  /**
+   * Up to 10 labels, each 1 to 60 letters, digits, `:`, `-` or `_`, none
+   * starting with `mason-`; duplicates are dropped. Set at create only.
+   */
+  labels?: string[]
 }
 
 /** A test Space as the list and the read answer it: never its key. */
@@ -91,6 +97,8 @@ export interface TestSpace {
   error?: string
   /** Its CORS, every default filled in; absent when it has none. */
   cors?: TestSpaceCors
+  /** Its labels from create; `[]` when none. */
+  labels: string[]
 }
 
 /** What `GET /api/v2/test-storage` answers. */
@@ -111,6 +119,8 @@ export interface TestSpaceCreated {
   expiresAt: number
   /** Its CORS, every default filled in, when the request asked for one. */
   cors?: TestSpaceCors
+  /** Its labels; `[]` when the request gave none. */
+  labels: string[]
 }
 
 /** The `testStorage` settings area. */
@@ -163,6 +173,7 @@ export const asTestSpace = asObject<TestSpace>({
   deleteReason: asOptional(asTestSpaceDeleteReason),
   error: asOptional(asString),
   cors: asOptional(asTestSpaceCors),
+  labels: asOptional(asArray(asString), []),
 })
 
 export const asTestSpaces = asObject<TestSpaces>({
@@ -180,4 +191,5 @@ export const asTestSpaceCreated = asObject<TestSpaceCreated>({
   createdAt: asNumber,
   expiresAt: asNumber,
   cors: asOptional(asTestSpaceCors),
+  labels: asOptional(asArray(asString), []),
 })

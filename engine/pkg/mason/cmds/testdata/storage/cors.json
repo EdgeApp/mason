@@ -14,5 +14,6 @@
     "methods": ["GET", "HEAD", "PUT"],
     "allowedHeaders": ["*"],
     "maxAgeSeconds": 3000
-  }
+  },
+  "labels": []
 }

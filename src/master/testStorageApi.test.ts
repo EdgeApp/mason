@@ -485,7 +485,7 @@ describe('The test storage API', function () {
     const cleared = await asPerson('mona', 'PUT', route, { origins: [] })
     sameShape(cleared.json, recording('cors-cleared.json'), 'cors-cleared.json')
     // Each listed Space, its row set to the recording's state.
-    await make('rec-list')
+    await make('rec-list', { labels: ['rec'] })
     const db = master().database.db
     for (const [index, entry] of (
       recording('list.json').spaces as Json[]
@@ -532,6 +532,118 @@ describe('The test storage API', function () {
     assert.equal(
       removed.json.error,
       'Account e2e is used by test storage (5 Spaces); change or remove it first',
+    )
+  })
+
+  it('U9.3 U9.5 labels at create, in every answer and in ?label=, and the label recordings, match the routes', async () => {
+    const made = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-label',
+      labels: ['ci', 'run:42'],
+    })
+    assert.equal(made.status, 201, JSON.stringify(made.json))
+    const recorded = recording('created-labels.json')
+    sameShape(made.json, recorded, 'created-labels.json')
+    assert.deepEqual(made.json.labels, recorded.labels)
+    assert.deepEqual(
+      (await asPerson('mona', 'GET', '/api/v2/test-storage/api-label')).json
+        .labels,
+      ['ci', 'run:42'],
+    )
+    // Measured, as the recording's Space is.
+    master()
+      .database.db.prepare(
+        "UPDATE test_storage SET bytes=5242880,measured_at=1 WHERE name='api-label'",
+      )
+      .run()
+    // Max's labelled Space: hidden from Mona, shown to the admin.
+    assert.equal(
+      (
+        await asPerson('max', 'POST', '/api/v2/test-storage', {
+          region: 'sfo3',
+          name: 'api-label-max',
+          labels: ['ci'],
+        })
+      ).status,
+      201,
+    )
+    const names = (answer: Json): string[] =>
+      (answer.spaces as Json[]).map((space) => space.name).sort()
+    const labelled = await asPerson(
+      'mona',
+      'GET',
+      '/api/v2/test-storage?label=run%3A42',
+    )
+    assert.equal(labelled.status, 200)
+    assert.deepEqual(names(labelled.json), ['api-label'])
+    sameShape(labelled.json, recording('list-label.json'), 'list-label.json')
+    assert.deepEqual(
+      names(
+        (await asPerson('mona', 'GET', '/api/v2/test-storage?label=ci')).json,
+      ),
+      ['api-label'],
+    )
+    assert.deepEqual(
+      names((await c.api('GET', '/api/v2/test-storage?label=ci')).json),
+      ['api-label', 'api-label-max'],
+    )
+    // A bad label, or two, is 400.
+    for (const query of ['label=has%20space', 'label=a&label=b']) {
+      const bad = await asPerson('mona', 'GET', `/api/v2/test-storage?${query}`)
+      assert.equal(bad.status, 400, query)
+      assert.equal(
+        bad.json.error,
+        'label is one label: 1 to 60 letters, digits, colons, hyphens or underscores',
+      )
+    }
+    const refused = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-label-bad',
+      labels: ['mason-own'],
+    })
+    assert.equal(refused.status, 400)
+    assert.equal(
+      refused.json.error,
+      'The label mason-own starts with mason-, which Mason keeps for its own tags',
+    )
+    // Deleted: the 202 carries them; ?label= finds it again with deleted=1.
+    const deleting = await asPerson(
+      'mona',
+      'DELETE',
+      '/api/v2/test-storage/api-label',
+    )
+    assert.equal(deleting.status, 202)
+    assert.deepEqual(deleting.json.labels, ['ci', 'run:42'])
+    await c.until(
+      () =>
+        (
+          master()
+            .database.db.prepare(
+              "SELECT state FROM test_storage WHERE name='api-label'",
+            )
+            .get() as { state: string }
+        ).state === 'deleted',
+      10_000,
+      'the teardown',
+    )
+    assert.deepEqual(
+      names(
+        (await asPerson('mona', 'GET', '/api/v2/test-storage?label=run%3A42'))
+          .json,
+      ),
+      [],
+    )
+    assert.deepEqual(
+      names(
+        (
+          await asPerson(
+            'mona',
+            'GET',
+            '/api/v2/test-storage?label=run%3A42&deleted=1',
+          )
+        ).json,
+      ),
+      ['api-label'],
     )
   })
 })

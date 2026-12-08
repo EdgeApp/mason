@@ -116,6 +116,29 @@ export function bootstrapScript(input: BootstrapInput): string {
 /** DigitalOcean's tag rule: letters, digits, `:`, `-` and `_`, 1–255 long. */
 export const LABEL = /^[A-Za-z0-9:_-]{1,60}$/
 
+/**
+ * A request's `labels`, as a test machine's and a test Space's take them:
+ * up to 10, each matching `LABEL` and none starting with `mason-`, which
+ * Mason keeps for its own tags. Duplicates are dropped.
+ */
+export function asLabels(input: unknown): string[] {
+  if (
+    !Array.isArray(input) ||
+    input.length > 10 ||
+    input.some((label) => typeof label !== 'string' || !LABEL.test(label))
+  )
+    throw new Error(
+      'labels are at most 10, each 1 to 60 letters, digits, colons, hyphens or underscores',
+    )
+  const labels = input as string[]
+  const reserved = labels.find((label) => /^mason-/i.test(label))
+  if (reserved != null)
+    throw new Error(
+      `The label ${reserved} starts with mason-, which Mason keeps for its own tags`,
+    )
+  return [...new Set(labels)]
+}
+
 /** A test machine's tags: every machine's, this master's, then the request's labels. */
 export function machineTags(masterId: string, labels: string[]): string[] {
   return [...new Set(['mason-tm', `mason-tm-${masterId}`, ...labels])]

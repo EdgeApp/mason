@@ -21,14 +21,14 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-const storageUsage = `mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--out <file>] [--json]
-   mason storage list [--deleted] [--json]
+const storageUsage = `mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json]
+   mason storage list [--deleted] [--label <l>] [--json]
    mason storage cors <name> (--origin <o>... --method <m>... | --clear) [--json]
    mason storage delete <name> [--no-wait]
    (each with --target <name> or --url/--key-file/--pin, else the default target)`
 
 // storageLine is the one-line usage a usage error prints.
-const storageLine = "mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--out <file>] [--json] | list [--deleted] [--json] | cors <name> (--origin <o>... --method <m>... | --clear) [--json] | delete <name> [--no-wait]"
+const storageLine = "mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json] | list [--deleted] [--label <l>] [--json] | cors <name> (--origin <o>... --method <m>... | --clear) [--json] | delete <name> [--no-wait]"
 
 // testStoragePath is the master's test-storage API (src/shared/api/testStorage.ts).
 const testStoragePath = "/api/v2/test-storage"
@@ -63,7 +63,10 @@ your test Spaces (every one with testStorage.admin) and never a secret;
 create, so a page served from those origins may call it with those
 methods; cors changes it later with --origin and --method, or clears it
 with --clear. An origin is * or an http(s) origin with no path; a method
-is GET, HEAD, PUT, POST or DELETE. delete revokes the
+is GET, HEAD, PUT, POST or DELETE. --label (repeatable) labels the Space
+at create, as a test machine's labels: up to 10, each 1 to 60 letters,
+digits, colons, hyphens or underscores; list --label <l> shows only the
+Spaces carrying l. delete revokes the
 key, then empties and deletes the Space, and waits until it is gone
 unless --no-wait. Test storage is the master's HTTPS API, reached
 directly or through a host.`, func(c *cli.Context, argv []string) error {
@@ -87,6 +90,7 @@ type testSpace struct {
 	Bytes           float64    `json:"bytes"`
 	Error           string     `json:"error"`
 	Cors            *spaceCors `json:"cors"`
+	Labels          []string   `json:"labels"`
 }
 
 // spaceCors is a test Space's CORS (TestSpaceCors in
@@ -121,7 +125,7 @@ func storage(env Env, argv []string) error {
 		return usagef("usage: %s (see `mason storage --help`)", storageLine)
 	}
 	action, rest := argv[0], argv[1:]
-	a, err := parseArgs(rest, valued("--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method", "--origin", "--method"), []string{"--json", "--deleted", "--no-wait", "--clear"})
+	a, err := parseArgs(rest, valued("--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method", "--origin", "--method", "--label"), []string{"--json", "--deleted", "--no-wait", "--clear"})
 	if err != nil {
 		return err
 	}
@@ -167,7 +171,7 @@ func (a *args) only(action string, values, switches []string) error {
 }
 
 func storageCreate(env Env, a *args) error {
-	if err := a.only("create", []string{"--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method"}, []string{"--json"}); err != nil {
+	if err := a.only("create", []string{"--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method", "--label"}, []string{"--json"}); err != nil {
 		return err
 	}
 	v, err := a.singles("--region", "--ttl", "--name", "--out")
@@ -176,9 +180,12 @@ func storageCreate(env Env, a *args) error {
 	}
 	region, ttl, name, out := v[0], v[1], v[2], v[3]
 	if region == "" || len(a.positional) != 0 {
-		return usagef("usage: mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--out <file>] [--json]")
+		return usagef("usage: mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json]")
 	}
 	body := map[string]any{"region": region}
+	if labels := a.values["--label"]; len(labels) > 0 {
+		body["labels"] = labels
+	}
 	cors, err := corsBody(a, "--cors-origin", "--cors-method")
 	if err != nil {
 		return err
@@ -256,6 +263,9 @@ func storageCreate(env Env, a *args) error {
 	if s.Cors != nil {
 		fmt.Fprintf(w, "cors %s\n", corsLine(s.Cors))
 	}
+	if len(s.Labels) > 0 {
+		fmt.Fprintf(w, "labels %s\n", strings.Join(s.Labels, ", "))
+	}
 	if out != "" {
 		_, err = fmt.Fprintf(w, "Secret written to %s\n", out)
 		return err
@@ -319,19 +329,30 @@ func writeIndented(f *os.File, answer raw) error {
 }
 
 func storageList(env Env, a *args) error {
-	if err := a.only("list", nil, []string{"--json", "--deleted"}); err != nil {
+	if err := a.only("list", []string{"--label"}, []string{"--json", "--deleted"}); err != nil {
+		return err
+	}
+	label, err := a.single("--label")
+	if err != nil {
 		return err
 	}
 	if len(a.positional) != 0 {
-		return usagef("usage: mason storage list [--deleted] [--json]")
+		return usagef("usage: mason storage list [--deleted] [--label <l>] [--json]")
 	}
 	r, err := storageRemote(env, a)
 	if err != nil {
 		return err
 	}
-	path := testStoragePath
+	query := url.Values{}
 	if a.flags["--deleted"] {
-		path += "?deleted=1"
+		query.Set("deleted", "1")
+	}
+	if label != "" {
+		query.Set("label", label)
+	}
+	path := testStoragePath
+	if len(query) > 0 {
+		path += "?" + query.Encode()
 	}
 	var answer raw
 	if err := r.json("GET", path, nil, &answer); err != nil {
@@ -357,13 +378,13 @@ func storageList(env Env, a *args) error {
 // expiry in UTC.
 func spaceTable(w io.Writer, spaces []testSpace) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tREGION\tSTATE\tSIZE\tEXPIRES\tOWNER")
+	fmt.Fprintln(tw, "NAME\tREGION\tSTATE\tSIZE\tEXPIRES\tOWNER\tLABELS")
 	for _, s := range spaces {
 		owner := s.OwnerLabel
 		if owner == "" {
 			owner = s.Owner
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, s.Region, s.State, binarySize(s.Bytes), utcMinute(s.ExpiresAt), owner)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, s.Region, s.State, binarySize(s.Bytes), utcMinute(s.ExpiresAt), owner, orDash(strings.Join(s.Labels, ",")))
 	}
 	return tw.Flush()
 }

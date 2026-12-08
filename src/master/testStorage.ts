@@ -29,6 +29,7 @@ import {
   type SpendSource,
 } from './machines/spend.js'
 import { creatorLimitedRole } from './keys.js'
+import { asLabels } from './machines/bootstrap.js'
 import { allow, can } from './permissions.js'
 import { Forbidden, type Actor, type Role } from './roles.js'
 import type { SettingsArea, SettingValue } from './settings.js'
@@ -85,6 +86,8 @@ export interface TestStorageRow {
   made: number
   /** Its CORS as JSON (`TestSpaceCors`, defaults filled in), or NULL. */
   cors: string | null
+  /** Its labels as a JSON array, `[]` when none. */
+  labels: string
 }
 
 export interface TestStorageOptions {
@@ -312,11 +315,20 @@ export function asTestSpaceCorsChange(
   return asTestSpaceCors(input, '')
 }
 
-/** A create's request, checked against the area's `maxTtlHours`. */
+/**
+ * A create's request, checked against the area's `maxTtlHours`. Its
+ * `labels` follow a test machine's rule (`asLabels`).
+ */
 export function asTestStorageRequest(
   input: unknown,
   maxTtlHours: number,
-): { region: string; ttlHours?: number; name: string; cors?: TestSpaceCors } {
+): {
+  region: string
+  ttlHours?: number
+  name: string
+  cors?: TestSpaceCors
+  labels: string[]
+} {
   const body = (input ?? {}) as Record<string, unknown>
   if (typeof input !== 'object' || Array.isArray(input))
     throw new Error('The request is an object')
@@ -329,8 +341,10 @@ export function asTestStorageRequest(
       'name is a Space name: 3 to 63 lowercase letters, digits and dashes',
     )
   const cors = body.cors == null ? undefined : asTestSpaceCors(body.cors)
+  const labels = body.labels == null ? [] : asLabels(body.labels)
   return {
     region: body.region,
+    labels,
     ...(body.ttlHours == null ? {} : { ttlHours: body.ttlHours as number }),
     ...(cors == null ? {} : { cors }),
     name:
@@ -473,6 +487,7 @@ export class TestStorage {
       ...(row.cors == null
         ? {}
         : { cors: JSON.parse(row.cors) as TestSpaceCors }),
+      labels: JSON.parse(row.labels) as string[],
     }
   }
 
@@ -564,7 +579,7 @@ export class TestStorage {
         )
       this.db
         .prepare(
-          "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,cors) VALUES(?,?,?,?,?,?,'creating',?,?,?)",
+          "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,cors,labels) VALUES(?,?,?,?,?,?,'creating',?,?,?,?)",
         )
         .run(
           name,
@@ -576,6 +591,7 @@ export class TestStorage {
           now,
           expiresAt,
           request.cors == null ? null : JSON.stringify(request.cors),
+          JSON.stringify(request.labels),
         )
       this.options.master.audit(actor, 'testStorage.create', name)
     })
@@ -701,6 +717,7 @@ export class TestStorage {
         createdAt: now,
         expiresAt,
         ...(request.cors == null ? {} : { cors: request.cors }),
+        labels: request.labels,
       }
     } catch (error) {
       await this.rollback(actor, {
@@ -812,9 +829,14 @@ export class TestStorage {
   /**
    * The caller's test Spaces, newest first, or every one for
    * `testStorage.admin`; with `deleted`, also those deleted in the last 30
-   * days. No key id or secret is in them.
+   * days; with `label`, only those carrying it. No key id or secret is in
+   * them.
    */
-  list(actor: Actor, options: { deleted?: boolean } = {}): TestSpace[] {
+  list(
+    actor: Actor,
+    options: { deleted?: boolean; label?: string } = {},
+  ): TestSpace[] {
+    const { label } = options
     this.principal(actor)
     const rows = (
       this.db
@@ -828,6 +850,7 @@ export class TestStorage {
     return rows
       .filter((row) => this.sees(actor, row))
       .map((row) => this.view(row))
+      .filter((space) => label == null || space.labels.includes(label))
   }
 
   /** One test Space the caller may see, deleted ones included. */

@@ -1589,6 +1589,46 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
+    it('U9.4 a test Space’s labels back up with its create, and a restore keeps them', async () => {
+      const owner = await storageOwner('Lena')
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-labels',
+        labels: ['ci', 'run:42'],
+      })
+      await fire(live()[0]!)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.equal(
+          storageRow(snapshot, 'coverage-labels')!.labels,
+          '["ci","run:42"]',
+        )
+      } finally {
+        snapshot.close()
+      }
+      // A name of its own in the run's fresh root: nothing to delete first.
+      const target = path.join(c.root, 'restored-labels.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-labels-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target), () => clock)
+      try {
+        assert.equal(
+          storageRow(restored.db, 'coverage-labels')!.labels,
+          '["ci","run:42"]',
+        )
+      } finally {
+        restored.db.close()
+      }
+    })
+
     it('U13.22p a restore keeps test machines and their init output', async () => {
       await quiet()
       const master = c.master.master!

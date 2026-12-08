@@ -1621,6 +1621,43 @@ describe('Master database, setup and import', function () {
     restored.db.close()
   })
 
+  it('U9.4 migration 50 adds test_storage.labels to a schema 49 database, its Spaces answering [], and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-50.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 49, with a Space.
+    made.db.exec(`
+      ALTER TABLE test_storage DROP COLUMN labels;
+      INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at) VALUES('kept-space','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',1,2);
+      UPDATE meta SET value='49' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert.equal(MASTER_SCHEMA, 50)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      '50',
+    )
+    const labels = (): unknown =>
+      (
+        db
+          .prepare("SELECT labels FROM test_storage WHERE name='kept-space'")
+          .get() as Json
+      ).labels
+    assert.equal(labels(), '[]')
+    db.prepare(
+      "UPDATE test_storage SET labels='[\"ci\"]' WHERE name='kept-space'",
+    ).run()
+    // Replayed (a database rewound to 49): the column and its value stay.
+    db.exec("UPDATE meta SET value='49' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(labels(), '["ci"]')
+    db.close()
+  })
+
   it('U6.7 migration 49 adds test_storage.cors to a schema 48 database, keeps its Spaces, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-49.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))
