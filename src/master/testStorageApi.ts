@@ -8,8 +8,9 @@ import { TestStorageUnavailable, TestStorageUpstream } from './testStorage.js'
  * `/api/v2/test-storage`: private test Spaces, each with a key scoped to
  * it. `POST` makes one and answers its key's secret once; `GET` lists the
  * caller's (every one for `testStorage.admin`), `?deleted=1` adding those
- * deleted in the last 30 days; `GET …/:name` reads one; `DELETE …/:name`
- * revokes its key, then empties and deletes it in the background (202).
+ * deleted in the last 30 days; `GET …/:name` reads one; `PUT …/:name/cors`
+ * changes or clears its CORS; `DELETE …/:name` revokes its key, then
+ * empties and deletes it in the background (202).
  */
 export function testStorageApi(master: Master): Router {
   const router = Router()
@@ -37,6 +38,13 @@ export function testStorageApi(master: Master): Router {
       master.testStorage.get(actorOf(res), String(req.params.name)),
     ),
   )
+  router.put(`${TEST_STORAGE_PATH}/:name/cors`, (req, res, next) => {
+    master.testStorage
+      .setCors(actorOf(res), String(req.params.name), req.body)
+      .then((space) => {
+        res.json(space)
+      }, next)
+  })
   router.delete(`${TEST_STORAGE_PATH}/:name`, (req, res, next) => {
     try {
       res

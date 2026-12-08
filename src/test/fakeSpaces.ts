@@ -57,6 +57,13 @@ export class FakeSpaces {
    * `DeleteKey <key name>` from `FakeCloud`.
    */
   readonly calls: string[] = []
+  /** Each bucket's CORS, as the `PutBucketCors` body that set it. */
+  readonly cors = new Map<string, string>()
+  /**
+   * The CORS calls, in order, each with the name of the key that made it:
+   * `PutBucketCors <bucket> <key name>`, `DeleteBucketCors …`, `GetBucketCors …`.
+   */
+  readonly corsCalls: string[] = []
   private readonly refusals = new Map<string, number>()
   private server: Server | undefined
   private nextUpload = 1
@@ -158,6 +165,11 @@ export class FakeSpaces {
   private static operation(method: string, object: string, url: URL): string {
     const query = url.searchParams
     if (object === '') {
+      if (query.has('cors')) {
+        if (method === 'PUT') return 'PutBucketCors'
+        if (method === 'GET') return 'GetBucketCors'
+        if (method === 'DELETE') return 'DeleteBucketCors'
+      }
       if (method === 'PUT') return 'CreateBucket'
       if (method === 'HEAD') return 'HeadBucket'
       if (method === 'DELETE') return 'DeleteBucket'
@@ -260,6 +272,10 @@ export class FakeSpaces {
     const allowed = key.grants === 'all' || key.grants.includes(bucket!)
     const objects = this.buckets.get(bucket!)
     const uploads = this.uploads.get(bucket!) ?? new Map<string, FakeUpload>()
+    if (
+      ['PutBucketCors', 'GetBucketCors', 'DeleteBucketCors'].includes(operation)
+    )
+      return this.bucketCors(req, res, operation, bucket!, key, body)
     if (object === '') {
       if (method === 'PUT') {
         if (this.taken.has(bucket!))
@@ -285,6 +301,7 @@ export class FakeSpaces {
           return this.error(res, 409, 'BucketNotEmpty')
         this.buckets.delete(bucket!)
         this.uploads.delete(bucket!)
+        this.cors.delete(bucket!)
         return this.empty(res, 204)
       }
       if (operation === 'ListMultipartUploads')
@@ -341,6 +358,76 @@ export class FakeSpaces {
         return this.empty(res, 204)
       default:
         return this.error(res, 405, 'MethodNotAllowed')
+    }
+  }
+
+  /**
+   * A bucket's CORS: only a full-access key may read or change it, as on
+   * DigitalOcean; a `PutBucketCors` needs its body's Content-MD5 and at
+   * least one rule with an origin and a method. A bucket with none answers
+   * `NoSuchCORSConfiguration`.
+   */
+  private bucketCors(
+    req: IncomingMessage,
+    res: ServerResponse,
+    operation: string,
+    bucket: string,
+    key: FakeSpacesKey,
+    body: Buffer,
+  ): void {
+    this.corsCalls.push(`${operation} ${bucket} ${key.name}`)
+    if (key.grants !== 'all') return this.error(res, 403, 'AccessDenied')
+    if (!this.buckets.has(bucket)) return this.error(res, 404, 'NoSuchBucket')
+    if (operation === 'GetBucketCors') {
+      const found = this.cors.get(bucket)
+      if (found == null) return this.error(res, 404, 'NoSuchCORSConfiguration')
+      return this.xml(res, found.replace(/^<\?xml[^>]*\?>/, ''))
+    }
+    if (operation === 'DeleteBucketCors') {
+      this.cors.delete(bucket)
+      return this.empty(res, 204)
+    }
+    if (req.headers['content-md5'] == null)
+      return this.error(res, 400, 'MissingContentMD5')
+    if (
+      req.headers['content-md5'] !==
+      createHash('md5').update(body).digest('base64')
+    )
+      return this.error(res, 400, 'InvalidDigest')
+    const text = body.toString()
+    if (
+      !/<CORSConfiguration[^>]*><CORSRule>.*<AllowedOrigin>[^<]+<\/AllowedOrigin>.*<AllowedMethod>(GET|HEAD|PUT|POST|DELETE)<\/AllowedMethod>.*<\/CORSRule><\/CORSConfiguration>$/s.test(
+        text,
+      )
+    )
+      return this.error(res, 400, 'MalformedXML')
+    this.cors.set(bucket, text)
+    return this.empty(res, 200)
+  }
+
+  /**
+   * A bucket's CORS rule as the fake holds it, read back from its XML, or
+   * undefined when it has none.
+   */
+  corsRule(bucket: string):
+    | {
+        origins: string[]
+        methods: string[]
+        headers: string[]
+        maxAgeSeconds: number
+      }
+    | undefined {
+    const xml = this.cors.get(bucket)
+    if (xml == null) return undefined
+    const all = (name: string): string[] =>
+      [...xml.matchAll(new RegExp(`<${name}>([^<]*)</${name}>`, 'g'))].map(
+        ([, value]) => unescape(value!),
+      )
+    return {
+      origins: all('AllowedOrigin'),
+      methods: all('AllowedMethod'),
+      headers: all('AllowedHeader'),
+      maxAgeSeconds: Number(all('MaxAgeSeconds')[0]),
     }
   }
 

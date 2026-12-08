@@ -607,6 +607,175 @@ describe('DigitalOcean Spaces', () => {
     await space.destroy('empty-e2e')
   })
 
+  it('U6.5 cors: putCors sends one CORSConfiguration rule with its Content-MD5, deleteCors clears it, and a scoped key is refused', async () => {
+    const admin = client(full)
+    await admin.create('cors-space')
+    const sent: Array<{ body: string; md5: string; type: string }> = []
+    const recorder = new SpaceClient(
+      { endpoint: spaces.endpoint, region: 'sfo3' },
+      { accessKeyId: full.id, secretAccessKey: full.secret },
+      (async (url: string | URL, init?: RequestInit) => {
+        if (String(url).endsWith('?cors') && init?.method === 'PUT') {
+          const headers = init.headers as Record<string, string>
+          sent.push({
+            body: Buffer.from(init.body as Uint8Array).toString(),
+            md5: headers['content-md5']!,
+            type: headers['content-type']!,
+          })
+        }
+        return await spaces.fetch(url, init)
+      }) as typeof fetch,
+    )
+    await recorder.putCors('cors-space', {
+      origins: ['https://example.com', 'http://localhost:3000'],
+      methods: ['GET', 'PUT'],
+    })
+    assert.equal(
+      sent[0]!.body,
+      '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedOrigin>http://localhost:3000</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>*</AllowedHeader><MaxAgeSeconds>3000</MaxAgeSeconds></CORSRule></CORSConfiguration>',
+    )
+    assert.equal(
+      sent[0]!.md5,
+      createHash('md5').update(sent[0]!.body).digest('base64'),
+    )
+    assert.equal(sent[0]!.type, 'application/xml')
+    assert.deepEqual(spaces.corsRule('cors-space'), {
+      origins: ['https://example.com', 'http://localhost:3000'],
+      methods: ['GET', 'PUT'],
+      headers: ['*'],
+      maxAgeSeconds: 3000,
+    })
+    // Given headers and age, escaped as XML.
+    await admin.putCors('cors-space', {
+      origins: ['*'],
+      methods: ['HEAD'],
+      allowedHeaders: ['x-a&b', 'content-type'],
+      maxAgeSeconds: 0,
+    })
+    assert.deepEqual(spaces.corsRule('cors-space'), {
+      origins: ['*'],
+      methods: ['HEAD'],
+      headers: ['x-a&b', 'content-type'],
+      maxAgeSeconds: 0,
+    })
+    // The Space's own key cannot change it, as on DigitalOcean.
+    const own = {
+      id: spaces.addKey({
+        name: 'cors-own',
+        secret: 'own-secret-1234',
+        grants: ['cors-space'],
+      }),
+      secret: 'own-secret-1234',
+    }
+    await assert.rejects(
+      client(own).putCors('cors-space', { origins: ['*'], methods: ['GET'] }),
+      (error: unknown) =>
+        error instanceof SpaceError &&
+        error.status === 403 &&
+        error.message ===
+          'Setting the CORS of Space cors-space: AccessDenied (the key cannot use this Space)',
+    )
+    await assert.rejects(
+      client(own).deleteCors('cors-space'),
+      (error: unknown) =>
+        error instanceof SpaceError &&
+        error.message ===
+          'Clearing the CORS of Space cors-space: AccessDenied (the key cannot use this Space)',
+    )
+    await admin.deleteCors('cors-space')
+    assert.equal(spaces.corsRule('cors-space'), undefined)
+    // None there, or no such Space: 404 is fine.
+    await admin.deleteCors('cors-space')
+    await admin.deleteCors('cors-nowhere')
+    // A body that is not one rule is the fake's MalformedXML; a wrong MD5 its InvalidDigest.
+    for (const [headers, code] of [
+      [{}, 'MissingContentMD5'],
+      [{ 'content-md5': 'AAAAAAAAAAAAAAAAAAAAAA==' }, 'InvalidDigest'],
+    ] as Array<[Record<string, string>, string]>) {
+      const body = Buffer.from('<CORSConfiguration></CORSConfiguration>')
+      const url = new URL(`${spaces.endpoint}/cors-space?cors`)
+      const signed = signV4(
+        {
+          method: 'PUT',
+          url,
+          headers,
+          payloadHash: createHash('sha256').update(body).digest('hex'),
+        },
+        {
+          accessKeyId: full.id,
+          secretAccessKey: full.secret,
+          region: 'sfo3',
+          service: 's3',
+        },
+        new Date(),
+      )
+      const answer = await spaces.fetch(url, {
+        method: 'PUT',
+        headers: { ...headers, ...signed },
+        body,
+      })
+      assert.equal(answer.status, 400)
+      assert.match(await answer.text(), new RegExp(code))
+    }
+    const malformed = Buffer.from('<CORSConfiguration></CORSConfiguration>')
+    const url = new URL(`${spaces.endpoint}/cors-space?cors`)
+    const md5 = createHash('md5').update(malformed).digest('base64')
+    const signed = signV4(
+      {
+        method: 'PUT',
+        url,
+        headers: { 'content-md5': md5 },
+        payloadHash: createHash('sha256').update(malformed).digest('hex'),
+      },
+      {
+        accessKeyId: full.id,
+        secretAccessKey: full.secret,
+        region: 'sfo3',
+        service: 's3',
+      },
+      new Date(),
+    )
+    const answer = await spaces.fetch(url, {
+      method: 'PUT',
+      headers: { 'content-md5': md5, ...signed },
+      body: malformed,
+    })
+    assert.equal(answer.status, 400)
+    assert.match(await answer.text(), /MalformedXML/)
+    // GetBucketCors reads it back; deleting the Space drops it.
+    const read = async (): Promise<{ status: number; text: string }> => {
+      const where = new URL(`${spaces.endpoint}/cors-space?cors`)
+      const answer = await spaces.fetch(where, {
+        method: 'GET',
+        headers: signV4(
+          {
+            method: 'GET',
+            url: where,
+            headers: {},
+            payloadHash: createHash('sha256').update('').digest('hex'),
+          },
+          {
+            accessKeyId: full.id,
+            secretAccessKey: full.secret,
+            region: 'sfo3',
+            service: 's3',
+          },
+          new Date(),
+        ),
+      })
+      return { status: answer.status, text: await answer.text() }
+    }
+    assert.match((await read()).text, /NoSuchCORSConfiguration/)
+    await admin.putCors('cors-space', { origins: ['*'], methods: ['GET'] })
+    const got = await read()
+    assert.equal(got.status, 200)
+    assert.match(got.text, /<AllowedMethod>GET<\/AllowedMethod>/)
+    assert.deepEqual(spaces.corsRule('cors-space')?.methods, ['GET'])
+    await admin.destroy('cors-space')
+    assert.equal(spaces.corsRule('cors-space'), undefined)
+    assert.match((await read()).text, /NoSuchBucket/)
+  })
+
   describe('setup keys', () => {
     const root = (): string =>
       mkdtempSync(
@@ -656,7 +825,7 @@ describe('DigitalOcean Spaces', () => {
       )
     })
 
-    it('U6.17b a setup key that cannot be deleted throws, unless undeleted is given: then the result or error of use stands', async () => {
+    it('U6.17b a setup key that cannot be deleted throws, unless undeleted is given: then it is tried three times, and the result or error of use stands', async () => {
       const cloud = new FakeCloud(root())
       cloud.spaces = spaces
       const at = (region: string, credentials: SpaceCredentials): SpaceClient =>
@@ -666,18 +835,26 @@ describe('DigitalOcean Spaces', () => {
           spaces.fetch,
         )
       const remove = cloud.deleteSpacesKey.bind(cloud)
+      let deletes = 0
       cloud.deleteSpacesKey = async (): Promise<void> => {
+        deletes++
         throw new Error('key delete failed')
       }
       const told: unknown[] = []
       const undeleted = (error: unknown): void => {
         told.push((error as Error).message)
       }
+      const waits: number[] = []
+      const wait = async (ms: number): Promise<void> => {
+        waits.push(ms)
+      }
       try {
         await assert.rejects(
           withSetupKey(cloud, 'mason-u', at, async () => 'done'),
           /key delete failed/,
         )
+        // Without undeleted, one try; with it, three, 5 s apart.
+        assert.equal(deletes, 1)
         assert.equal(
           await withSetupKey(
             cloud,
@@ -685,9 +862,12 @@ describe('DigitalOcean Spaces', () => {
             at,
             async () => 'done',
             undeleted,
+            wait,
           ),
           'done',
         )
+        assert.equal(deletes, 4)
+        assert.deepEqual(waits, [5000, 5000])
         await assert.rejects(
           withSetupKey(
             cloud,
@@ -697,6 +877,7 @@ describe('DigitalOcean Spaces', () => {
               throw new Error('use failed')
             },
             undeleted,
+            wait,
           ),
           /use failed/,
         )

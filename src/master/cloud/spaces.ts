@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { getGlobalDispatcher, type Dispatcher } from 'undici'
+import type { TestSpaceCors } from '../../shared/api/testStorage.js'
 import { signV4, uriEncode } from '../../shared/aws/sigv4.js'
 
 /**
@@ -399,6 +400,28 @@ export class SpaceClient {
       await this.fail(response, `Deleting Space ${bucket}`)
   }
 
+  /**
+   * Replaces the bucket's CORS with one rule (`PutBucketCors`): its body
+   * carries a `Content-MD5`, as S3 requires. DigitalOcean takes it only
+   * from a full-access key.
+   */
+  async putCors(bucket: string, cors: TestSpaceCors): Promise<void> {
+    const body = Buffer.from(corsXml(cors))
+    const response = await this.send('PUT', bucket, body, '?cors', {
+      'content-md5': createHash('md5').update(body).digest('base64'),
+      'content-type': 'application/xml',
+    })
+    if (!response.ok)
+      await this.fail(response, `Setting the CORS of Space ${bucket}`)
+  }
+
+  /** Removes the bucket's CORS (`DeleteBucketCors`); none there is fine. */
+  async deleteCors(bucket: string): Promise<void> {
+    const response = await this.send('DELETE', bucket, undefined, '?cors')
+    if (!response.ok && response.status !== 404)
+      await this.fail(response, `Clearing the CORS of Space ${bucket}`)
+  }
+
   /** Puts, reads and deletes a check object: the key can use the Space as storage. */
   async check(bucket: string): Promise<void> {
     if (!(await this.exists(bucket)))
@@ -417,6 +440,22 @@ export class SpaceClient {
       await this.delete(bucket, key)
     }
   }
+}
+
+/**
+ * A `CORSConfiguration` of one rule: its origins, methods and headers, and
+ * its `MaxAgeSeconds`, the defaults (`*`, 3000) filled in.
+ */
+export function corsXml(cors: TestSpaceCors): string {
+  const each = (name: string, values: string[]): string =>
+    values.map((value) => `<${name}>${escapeXml(value)}</${name}>`).join('')
+  return `<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule>${each(
+    'AllowedOrigin',
+    cors.origins,
+  )}${each('AllowedMethod', cors.methods)}${each(
+    'AllowedHeader',
+    cors.allowedHeaders ?? ['*'],
+  )}<MaxAgeSeconds>${cors.maxAgeSeconds ?? 3000}</MaxAgeSeconds></CORSRule></CORSConfiguration>`
 }
 
 /** An object's path, its key encoded segment by segment as SigV4 signs it. */

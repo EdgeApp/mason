@@ -4070,12 +4070,13 @@ DigitalOcean then serves that object to anyone at the bucket URL. A
 check them, so a test's data stays private only while its uploads send no
 ACL header (or `private`). Deleting the Space deletes every object in it.
 
-| Method and path                     | What it does                                                                        |
-| ----------------------------------- | ----------------------------------------------------------------------------------- |
-| `POST /api/v2/test-storage`         | Makes a Space and its key; answers the key's secret, once (201).                    |
-| `GET /api/v2/test-storage`          | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days. |
-| `GET /api/v2/test-storage/:name`    | One Space, deleted ones included.                                                   |
-| `DELETE /api/v2/test-storage/:name` | Revokes its key, then empties and deletes the Space in the background (202).        |
+| Method and path                       | What it does                                                                        |
+| ------------------------------------- | ----------------------------------------------------------------------------------- |
+| `POST /api/v2/test-storage`           | Makes a Space and its key; answers the key's secret, once (201).                    |
+| `GET /api/v2/test-storage`            | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days. |
+| `GET /api/v2/test-storage/:name`      | One Space, deleted ones included.                                                   |
+| `PUT /api/v2/test-storage/:name/cors` | Changes or clears the Space's CORS; answers the Space.                              |
+| `DELETE /api/v2/test-storage/:name`   | Revokes its key, then empties and deletes the Space in the background (202).        |
 
 **Who may call.** Every route checks `testStorage.use` (manager) before it
 reads its body or name, and `testStorage.admin` (admin) sees and deletes
@@ -4095,7 +4096,8 @@ only its own. A Space the caller may not see is 404, the same as an
 unknown name.
 
 **Create.** The body is `{ "region": "sfo3", "ttlHours": 24, "name":
-"ci-artifacts-42" }`:
+"ci-artifacts-42", "cors": { "origins": ["https://example.com"],
+"methods": ["GET", "PUT"] } }`:
 
 - `region` is one of `sfo3`, `nyc3`, `ams3`, `fra1`, `lon1`, `sgp1`,
   `syd1`, `blr1`, `tor1`, `atl1`;
@@ -4104,7 +4106,10 @@ unknown name.
   is not extended: make a new Space;
 - `name` is optional, a Space name (3 to 63 lowercase letters, digits and
   dashes, a letter or digit at each end); without it Mason names the Space
-  `mason-ts-<16 hex digits>`.
+  `mason-ts-<16 hex digits>`;
+- `cors` is optional: the Space's CORS (see "CORS" below), set before the
+  create answers. Without it the Space has none, and a browser page cannot
+  call it.
 
 The answer is the only time the secret is shown. Mason stores the key's id,
 so it can revoke it, and never its secret:
@@ -4122,8 +4127,17 @@ export const created: TestSpaceCreated = {
   owner: "key:0123456789abcdef0123456789abcdef",
   createdAt: 1796083200000,
   expiresAt: 1796169600000,
+  cors: {
+    origins: ["https://example.com"],
+    methods: ["GET", "PUT"],
+    allowedHeaders: ["*"],
+    maxAgeSeconds: 3000,
+  },
 };
 ```
+
+The answer carries `cors` only when the request asked for it, every default
+filled in.
 
 Mason makes the Space and the key with a short-lived full-access key minted
 from the cloud account's API token (`mason-tss-<master>-<name>-setup`,
@@ -4132,7 +4146,9 @@ it answers checks that the key can write, read and delete in the Space. A
 new key is refused by DigitalOcean for a few seconds, so a create usually
 takes 5 to 20 seconds and at most about three minutes. The key cannot reach another
 Space, make a bucket, or change a bucket's configuration (versioning,
-lifecycle, CORS), which DigitalOcean keeps to full-access keys.
+lifecycle, CORS), which DigitalOcean keeps to full-access keys: Mason sets
+a Space's CORS itself, with the setup key, right after it makes the
+bucket.
 `<master>` is the 10 hex digits that name this master's cloud resources,
 so another master on the same DigitalOcean account never touches these
 keys.
@@ -4161,16 +4177,83 @@ keys.
   when there is no DigitalOcean cloud account or more than one and the area
   names none; `testStorage.account names <id>, which is not a DigitalOcean
 account` when the account it names is gone.
+- 400 for a `cors` that breaks the rules under "CORS", naming the field
+  (`cors.origins is 1 to 20 origins, each * or an http(s) origin with no
+path, as https://example.com`).
 - 502 `Test Space <name> could not be made: <the provider's sentence>`: a
-  DigitalOcean failure after the name was reserved. Whatever was made is
-  removed again, and the row ends `deleted` with reason `failedCreate`.
+  DigitalOcean failure after the name was reserved, setting its CORS
+  included. Whatever was made is removed again, and the row ends `deleted`
+  with reason `failedCreate`.
 
 **A Space** in the list and the read has no key id and no secret:
 `{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",
 "state", "createdAt", "expiresAt", "bytes", "measuredAt", "deletedAt",
-"deleteReason", "error" }`. `state` is `creating`, `ready`, `deleting` or
+"deleteReason", "error", "cors" }`. `state` is `creating`, `ready`, `deleting` or
 `deleted`; `ownerLabel` is the person's or the key's name when it was made;
-`error` is the last teardown failure while it is retried.
+`error` is the last teardown failure while it is retried; `cors` is the
+Space's CORS, its defaults filled in, and absent when it has none.
+
+**CORS.** A Space has at most one CORS rule, so a page served from its
+origins may call the Space with its methods (a browser upload or download
+with the Space's key, or with a presigned URL). The rule is
+`TestSpaceCors`:
+
+- `origins`: 1 to 20, each `*` or an `http` or `https` origin with no path,
+  query or trailing slash (`https://example.com`, `http://localhost:3000`);
+- `methods`: 1 to 5 distinct of `GET`, `HEAD`, `PUT`, `POST`, `DELETE`;
+- `allowedHeaders`: optional, up to 20 request header names or `*`;
+  `["*"]` when left out;
+- `maxAgeSeconds`: optional, how long a browser keeps the preflight's
+  answer, a whole number from 0 to 86400; 3000 when left out.
+
+Each bad field is 400 naming it, as `origins`, `methods`,
+`allowedHeaders` or `maxAgeSeconds` (`cors.<field>` at create).
+
+`PUT /api/v2/test-storage/:name/cors` changes a Space's CORS; its body is
+the rule, or `{ "origins": [] }`, with no other field, to clear it. It is
+the owner's or `testStorage.admin`'s, as the read and the delete are, and
+answers the Space:
+
+```sh
+curl -X PUT "$MASON/api/v2/test-storage/ci-artifacts-42/cors" \
+  -H "Authorization: Bearer $MASON_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"origins":["https://app.example.com"],"methods":["GET","PUT"]}'
+```
+
+```ts
+import type { TestSpaceCorsRequest } from "@mason/api";
+
+export const change: TestSpaceCorsRequest = {
+  origins: ["https://app.example.com", "http://localhost:3000"],
+  methods: ["GET", "HEAD", "PUT"],
+  maxAgeSeconds: 600,
+};
+export const clear: TestSpaceCorsRequest = { origins: [] };
+```
+
+- **A setup key.** Mason applies it with a full-access key made for the
+  change (`mason-tss-<master>-<name>-setup`) and deleted after (tried
+  three times, 5 s apart; one still left is deleted by name at the reaper's
+  next hourly measure of the account, or at the Space's teardown), then
+  stores it and writes a `testStorage.cors` audit row
+  (`<name> set` or `<name> cleared`), which backs up within the debounce.
+- **Only while ready.** A Space that is `creating`, `deleting` or `deleted`
+  is 409 `Test Space <name> is <state>; its CORS changes only while it is
+ready`; a second change while one runs is 409
+  `Test Space <name>'s CORS is already being changed`, and so is a delete
+  of that Space until the change ends.
+- **A failure leaves it.** A DigitalOcean failure is 502
+  `The CORS of test Space <name> could not be changed: <the provider's
+sentence>`, and the Space keeps the CORS it had.
+- **Another's Space** is 404, as for a read.
+
+**mason storage.** `mason storage create --region <r> --cors-origin <o>
+--cors-method <m>` (each repeatable, both or neither) sends `cors` and
+prints a `cors <methods> from <origins>` line; `mason storage cors <name>
+--origin <o>... --method <m>...` changes it and prints `<name> allows
+<methods> from <origins>`, and `mason storage cors <name> --clear` clears
+it (`<name> has no CORS`). `--json` prints the answer.
 
 **Delete** answers 202 with the Space, `deleting`, and works in the
 background: it revokes the key first, so its holder cannot keep writing,

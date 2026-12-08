@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 48
+export const MASTER_SCHEMA = 49
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -964,6 +964,14 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     ) STRICT;
     CREATE INDEX IF NOT EXISTS test_snapshot_transfers_snapshot
       ON test_snapshot_transfers(snapshot);`)
+  },
+  // 49: a test Space's CORS, as JSON with its defaults filled in; NULL
+  // when it has none.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_storage)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'cors'))
+      db.exec('ALTER TABLE test_storage ADD COLUMN cors TEXT')
   },
 ]
 

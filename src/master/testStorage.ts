@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import type {
   TestSpace,
+  TestSpaceCors,
+  TestSpaceCorsMethod,
   TestSpaceCreated,
   TestSpaceDeleteReason,
   TestSpaceState,
@@ -81,6 +83,8 @@ export interface TestStorageRow {
    * name taken. A teardown deletes the bucket only at 1.
    */
   made: number
+  /** Its CORS as JSON (`TestSpaceCors`, defaults filled in), or NULL. */
+  cors: string | null
 }
 
 export interface TestStorageOptions {
@@ -200,11 +204,119 @@ export function testStorageArea(accounts: () => CloudAccount[]): SettingsArea {
   }
 }
 
+const CORS_METHODS: TestSpaceCorsMethod[] = [
+  'GET',
+  'HEAD',
+  'PUT',
+  'POST',
+  'DELETE',
+]
+const CORS_FIELDS = ['origins', 'methods', 'allowedHeaders', 'maxAgeSeconds']
+/** A request header's name, as HTTP's token, or `*`. */
+const headerName = /^(\*|[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100})$/
+
+/** Whether a value is `*` or an `http(s)` origin with no path, query or credentials. */
+function isOrigin(value: unknown): boolean {
+  if (value === '*') return true
+  if (typeof value !== 'string' || value.length > 200) return false
+  try {
+    const url = new URL(value)
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') &&
+      url.origin === value
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A test Space's CORS, checked, its defaults (`allowedHeaders` `["*"]`,
+ * `maxAgeSeconds` 3000) filled in. `field` names it in a refusal: `cors` in
+ * a create's body, `` (none) in the cors route's.
+ */
+export function asTestSpaceCors(input: unknown, field = 'cors'): TestSpaceCors {
+  const at = (name: string): string =>
+    field === '' ? name : `${field}.${name}`
+  if (input == null || typeof input !== 'object' || Array.isArray(input))
+    throw new Error(`${field === '' ? 'The request' : field} is an object`)
+  const body = input as Record<string, unknown>
+  for (const name of Object.keys(body))
+    if (!CORS_FIELDS.includes(name))
+      throw new Error(
+        `${field === '' ? 'The request' : field} has no field ${name.slice(0, 40)}`,
+      )
+  const { origins, methods, allowedHeaders, maxAgeSeconds } = body
+  if (
+    !Array.isArray(origins) ||
+    origins.length < 1 ||
+    origins.length > 20 ||
+    !origins.every(isOrigin)
+  )
+    throw new Error(
+      `${at('origins')} is 1 to 20 origins, each * or an http(s) origin with no path, as https://example.com`,
+    )
+  if (
+    !Array.isArray(methods) ||
+    methods.length < 1 ||
+    methods.length > 5 ||
+    new Set(methods).size !== methods.length ||
+    !methods.every((method) =>
+      CORS_METHODS.includes(method as TestSpaceCorsMethod),
+    )
+  )
+    throw new Error(
+      `${at('methods')} is 1 to 5 distinct methods of ${CORS_METHODS.join(', ')}`,
+    )
+  if (
+    allowedHeaders != null &&
+    (!Array.isArray(allowedHeaders) ||
+      allowedHeaders.length > 20 ||
+      !allowedHeaders.every(
+        (header) => typeof header === 'string' && headerName.test(header),
+      ))
+  )
+    throw new Error(
+      `${at('allowedHeaders')} is up to 20 request header names, or *`,
+    )
+  if (maxAgeSeconds != null && !wholeNumber(maxAgeSeconds, 0, 86_400))
+    throw new Error(
+      `${at('maxAgeSeconds')} is a whole number of seconds from 0 to 86400`,
+    )
+  return {
+    origins: origins as string[],
+    methods: methods as TestSpaceCorsMethod[],
+    allowedHeaders: (allowedHeaders as string[] | undefined) ?? ['*'],
+    maxAgeSeconds: (maxAgeSeconds as number | undefined) ?? 3000,
+  }
+}
+
+/**
+ * The cors route's body: a new CORS, or `undefined` for `{"origins": []}`,
+ * which clears it and names no other field.
+ */
+export function asTestSpaceCorsChange(
+  input: unknown,
+): TestSpaceCors | undefined {
+  if (
+    input != null &&
+    typeof input === 'object' &&
+    !Array.isArray(input) &&
+    Array.isArray((input as { origins?: unknown }).origins) &&
+    (input as { origins: unknown[] }).origins.length === 0
+  ) {
+    if (Object.keys(input).length !== 1)
+      throw new Error('Clearing CORS is {"origins": []}, with no other field')
+    return undefined
+  }
+  return asTestSpaceCors(input, '')
+}
+
 /** A create's request, checked against the area's `maxTtlHours`. */
 export function asTestStorageRequest(
   input: unknown,
   maxTtlHours: number,
-): { region: string; ttlHours?: number; name: string } {
+): { region: string; ttlHours?: number; name: string; cors?: TestSpaceCors } {
   const body = (input ?? {}) as Record<string, unknown>
   if (typeof input !== 'object' || Array.isArray(input))
     throw new Error('The request is an object')
@@ -216,9 +328,11 @@ export function asTestStorageRequest(
     throw new Error(
       'name is a Space name: 3 to 63 lowercase letters, digits and dashes',
     )
+  const cors = body.cors == null ? undefined : asTestSpaceCors(body.cors)
   return {
     region: body.region,
     ...(body.ttlHours == null ? {} : { ttlHours: body.ttlHours as number }),
+    ...(cors == null ? {} : { cors }),
     name:
       (body.name as string | undefined) ??
       `mason-ts-${randomBytes(8).toString('hex')}`,
@@ -234,6 +348,8 @@ export class TestStorage {
   private readonly creating = new Map<string, Promise<void>>()
   /** Names being torn down, and their teardowns. */
   private readonly tearing = new Map<string, Promise<void>>()
+  /** Names whose CORS is being changed, and when each change ends. */
+  private readonly corsing = new Map<string, Promise<void>>()
   /** When each cloud account's Spaces were last measured, in this process. */
   private readonly measured = new Map<string, number>()
   private timer: NodeJS.Timeout | undefined
@@ -354,6 +470,9 @@ export class TestStorage {
       ...(row.deleted_at == null ? {} : { deletedAt: row.deleted_at }),
       ...(row.delete_reason == null ? {} : { deleteReason: row.delete_reason }),
       ...(row.error == null ? {} : { error: row.error }),
+      ...(row.cors == null
+        ? {}
+        : { cors: JSON.parse(row.cors) as TestSpaceCors }),
     }
   }
 
@@ -445,7 +564,7 @@ export class TestStorage {
         )
       this.db
         .prepare(
-          "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at) VALUES(?,?,?,?,?,?,'creating',?,?)",
+          "INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at,cors) VALUES(?,?,?,?,?,?,'creating',?,?,?)",
         )
         .run(
           name,
@@ -456,6 +575,7 @@ export class TestStorage {
           this.ownerLabel(principal),
           now,
           expiresAt,
+          request.cors == null ? null : JSON.stringify(request.cors),
         )
       this.options.master.audit(actor, 'testStorage.create', name)
     })
@@ -522,6 +642,11 @@ export class TestStorage {
             }
             throw error
           }
+          // CORS is a full-access key's to set, so it is set here, before
+          // the scoped key exists; a failure rolls the create back.
+          const cors = request.cors
+          if (cors != null)
+            await this.settled(async () => await admin.putCors(name, cors))
         },
         // A setup key left behind is not this create's failure: the
         // Space's teardown deletes it by name.
@@ -530,6 +655,7 @@ export class TestStorage {
             `Setup key ${setupKeyName(this.options.masterId, name)}-setup could not be deleted; the Space's teardown deletes it: ${messageOf(error)}`,
           )
         },
+        this.options.spaces?.wait,
       )
       key = await provider.createSpacesKey!(
         scopedKeyName(this.options.masterId, name),
@@ -574,6 +700,7 @@ export class TestStorage {
         owner: principal,
         createdAt: now,
         expiresAt,
+        ...(request.cors == null ? {} : { cors: request.cors }),
       }
     } catch (error) {
       await this.rollback(actor, {
@@ -721,6 +848,10 @@ export class TestStorage {
       throw new Conflict(
         `Test Space ${name} is still being created; delete it once the create ends`,
       )
+    if (this.corsing.has(name))
+      throw new Conflict(
+        `Test Space ${name}'s CORS is being changed; delete it once that ends`,
+      )
     this.options.master.transaction(() => {
       if (row.state === 'deleting')
         this.db
@@ -739,6 +870,91 @@ export class TestStorage {
     // the next master's first pass.
     if (!this.stopping) void this.teardown(this.row(name)!, 'deleted', actor)
     return this.view(this.row(name)!)
+  }
+
+  /**
+   * Changes a `ready` test Space's CORS, or clears it (`{"origins": []}`),
+   * with a full-access setup key made for the change and deleted after,
+   * then stores it and audits `testStorage.cors`. The owner's or
+   * `testStorage.admin`'s, as read and delete are. A Space in any other
+   * state is 409; a Spaces failure is `TestStorageUpstream` (502) and
+   * leaves the row as it was.
+   */
+  async setCors(
+    actor: Actor,
+    name: string,
+    input: unknown,
+  ): Promise<TestSpace> {
+    const row = this.visible(actor, name)
+    const cors = asTestSpaceCorsChange(input)
+    if (row.state !== 'ready' || this.creating.has(name))
+      throw new Conflict(
+        `Test Space ${name} is ${row.state}; its CORS changes only while it is ready`,
+      )
+    if (this.stopping)
+      throw new Conflict(
+        "The master is stopping; change the Space's CORS once it is back",
+      )
+    if (this.corsing.has(name))
+      throw new Conflict(`Test Space ${name}'s CORS is already being changed`)
+    const provider = this.options.provider(row.account)
+    if (provider?.createSpacesKey == null || provider.deleteSpacesKey == null)
+      throw new Conflict(`Account ${row.account} cannot make Spaces keys`)
+    let ended!: () => void
+    this.corsing.set(
+      name,
+      new Promise<void>((resolve) => {
+        ended = resolve
+      }),
+    )
+    try {
+      try {
+        await withSetupKey(
+          provider,
+          setupKeyName(this.options.masterId, name),
+          (at, credentials) => this.client(at, credentials),
+          async (at) => {
+            const admin = at(row.region)
+            await this.settled(async () => {
+              if (cors == null) await admin.deleteCors(name)
+              else await admin.putCors(name, cors)
+            })
+          },
+          // As at create: the reaper's next measure, or the Space's teardown,
+          // deletes a leftover setup key by name.
+          (error) => {
+            this.log(
+              `Setup key ${setupKeyName(this.options.masterId, name)}-setup could not be deleted; the Space's teardown deletes it: ${messageOf(error)}`,
+            )
+          },
+          this.options.spaces?.wait,
+        )
+      } catch (error) {
+        throw new TestStorageUpstream(
+          `The CORS of test Space ${name} could not be changed: ${messageOf(error)}`,
+        )
+      }
+      this.options.master.transaction(() => {
+        const changes = this.db
+          .prepare(
+            "UPDATE test_storage SET cors=? WHERE name=? AND state='ready'",
+          )
+          .run(cors == null ? null : JSON.stringify(cors), name).changes
+        if (Number(changes) === 0)
+          throw new Conflict(
+            `Test Space ${name} was deleted while its CORS was being changed`,
+          )
+        this.options.master.audit(
+          actor,
+          'testStorage.cors',
+          `${name} ${cors == null ? 'cleared' : 'set'}`,
+        )
+      })
+      return this.view(this.row(name)!)
+    } finally {
+      this.corsing.delete(name)
+      ended()
+    }
   }
 
   /**
@@ -894,11 +1110,19 @@ export class TestStorage {
     await this.idle()
   }
 
-  /** Waits for a running pass, every running create and every background teardown. */
+  /** Waits for a running pass, every running create, CORS change and background teardown. */
   async idle(): Promise<void> {
     await this.passing
-    while (this.tearing.size > 0 || this.creating.size > 0)
-      await Promise.all([...this.tearing.values(), ...this.creating.values()])
+    while (
+      this.tearing.size > 0 ||
+      this.creating.size > 0 ||
+      this.corsing.size > 0
+    )
+      await Promise.all([
+        ...this.tearing.values(),
+        ...this.creating.values(),
+        ...this.corsing.values(),
+      ])
   }
 
   /**
@@ -959,13 +1183,14 @@ export class TestStorage {
   /**
    * Moves a row to `deleting` with the reaper's reason, audited as the
    * reaper in the same transaction, then tears it down. A row that changed
-   * meanwhile, or is being torn down, is left to that.
+   * meanwhile, or is being torn down, is left to that; one whose CORS is
+   * being changed is left to the next pass.
    */
   private async reapOne(
     row: TestStorageRow,
     reason: TestSpaceDeleteReason,
   ): Promise<void> {
-    if (this.tearing.has(row.name)) return
+    if (this.tearing.has(row.name) || this.corsing.has(row.name)) return
     let moved = false
     this.options.master.transaction(() => {
       moved =
@@ -1066,10 +1291,24 @@ export class TestStorage {
           provider.deleteSpacesKey == null
         )
           throw new Error(`Account ${account} cannot reach its Spaces`)
-        // A usage key a stopped master left.
-        const leftover = `${usageKeyName(this.options.masterId, account)}-setup`
+        // A usage key a stopped master left, and a ready Space's setup key a
+        // create or a CORS change could not delete. A create or a CORS change
+        // can start while the listing is awaited, so each Space's key is
+        // checked again just before it is deleted.
+        const leftovers = new Map<string, string | undefined>([
+          [`${usageKeyName(this.options.masterId, account)}-setup`, undefined],
+          ...ready
+            .filter((row) => row.account === account)
+            .map((row): [string, string] => [
+              `${setupKeyName(this.options.masterId, row.name)}-setup`,
+              row.name,
+            ]),
+        ])
+        const busy = (space: string | undefined): boolean =>
+          space != null && (this.corsing.has(space) || this.creating.has(space))
         for (const key of (await provider.spacesKeys?.()) ?? [])
-          if (key.name === leftover) await provider.deleteSpacesKey(key.id)
+          if (leftovers.has(key.name) && !busy(leftovers.get(key.name)))
+            await provider.deleteSpacesKey(key.id)
         await withSetupKey(
           provider,
           usageKeyName(this.options.masterId, account),

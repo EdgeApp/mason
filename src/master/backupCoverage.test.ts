@@ -1526,6 +1526,69 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
+    it('U6.7 a test Space’s cors backs up with its create and with each change, and a restore keeps it', async () => {
+      const owner = await storageOwner('Cora')
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      const cors = {
+        origins: ['https://example.com'],
+        methods: ['GET', 'PUT'],
+        allowedHeaders: ['*'],
+        maxAgeSeconds: 3000,
+      }
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-cors',
+        cors: { origins: cors.origins, methods: cors.methods },
+      })
+      await fire(live()[0]!)
+      let snapshot = pushedSnapshot()
+      try {
+        assert.deepEqual(
+          JSON.parse(storageRow(snapshot, 'coverage-cors')!.cors!),
+          cors,
+        )
+      } finally {
+        snapshot.close()
+      }
+      await quiet()
+      clock += 120_000
+      await master.testStorage.setCors(owner, 'coverage-cors', { origins: [] })
+      assert.equal(lastEdit(), 'testStorage.cors')
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      snapshot = pushedSnapshot()
+      try {
+        assert.equal(storageRow(snapshot, 'coverage-cors')!.cors, null)
+      } finally {
+        snapshot.close()
+      }
+      await quiet()
+      clock += 120_000
+      await master.testStorage.setCors(owner, 'coverage-cors', cors)
+      await fire(live()[0]!)
+      // A name of its own in the run's fresh root: nothing to delete first.
+      const target = path.join(c.root, 'restored-cors.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-cors-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target), () => clock)
+      try {
+        assert.deepEqual(
+          JSON.parse(storageRow(restored.db, 'coverage-cors')!.cors!),
+          cors,
+        )
+      } finally {
+        restored.db.close()
+      }
+    })
+
     it('U13.22p a restore keeps test machines and their init output', async () => {
       await quiet()
       const master = c.master.master!

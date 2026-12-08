@@ -15,6 +15,34 @@ export const TEST_STORAGE_PATH = '/api/v2/test-storage'
 /** `GET|DELETE /api/v2/test-storage/:name`: one test Space. */
 export const testSpacePath = (name: string): string =>
   `${TEST_STORAGE_PATH}/${encodeURIComponent(name)}`
+/** `PUT /api/v2/test-storage/:name/cors`: changes or clears a test Space's CORS. */
+export const testSpaceCorsPath = (name: string): string =>
+  `${testSpacePath(name)}/cors`
+
+/** A method a test Space's CORS may allow. */
+export type TestSpaceCorsMethod = 'GET' | 'HEAD' | 'PUT' | 'POST' | 'DELETE'
+
+/**
+ * A test Space's CORS: one rule, so a page served from `origins` may call
+ * the Space with `methods`. Applied with a full-access key, since the
+ * Space's own key cannot change it.
+ */
+export interface TestSpaceCors {
+  /** 1 to 20, each `*` or an `http(s)` origin with no path, as `https://example.com`. */
+  origins: string[]
+  /** 1 to 5 distinct methods. */
+  methods: TestSpaceCorsMethod[]
+  /** Up to 20 request headers a page may send, or `*`; `["*"]` when left out. */
+  allowedHeaders?: string[]
+  /** How long a browser may keep the preflight's answer: 0 to 86400 seconds, 3000 when left out. */
+  maxAgeSeconds?: number
+}
+
+/**
+ * The body of `PUT /api/v2/test-storage/:name/cors`: a new CORS, or
+ * `{ "origins": [] }` to clear it.
+ */
+export type TestSpaceCorsRequest = TestSpaceCors | { origins: [] }
 
 /** Where a test Space is in its life. */
 export type TestSpaceState = 'creating' | 'ready' | 'deleting' | 'deleted'
@@ -35,6 +63,8 @@ export interface TestStorageRequest {
   ttlHours?: number
   /** The Space's name; `mason-ts-<16 hex>` when left out. */
   name?: string
+  /** CORS for the Space, applied before the create answers. */
+  cors?: TestSpaceCors
 }
 
 /** A test Space as the list and the read answer it: never its key. */
@@ -59,6 +89,8 @@ export interface TestSpace {
   deleteReason?: TestSpaceDeleteReason
   /** The last teardown failure, while it is retried. */
   error?: string
+  /** Its CORS, every default filled in; absent when it has none. */
+  cors?: TestSpaceCors
 }
 
 /** What `GET /api/v2/test-storage` answers. */
@@ -77,6 +109,8 @@ export interface TestSpaceCreated {
   owner: string
   createdAt: number
   expiresAt: number
+  /** Its CORS, every default filled in, when the request asked for one. */
+  cors?: TestSpaceCors
 }
 
 /** The `testStorage` settings area. */
@@ -106,6 +140,13 @@ export const asTestSpaceDeleteReason = asValue(
   'failedCreate',
 )
 
+export const asTestSpaceCors = asObject<TestSpaceCors>({
+  origins: asArray(asString),
+  methods: asArray(asValue('GET', 'HEAD', 'PUT', 'POST', 'DELETE')),
+  allowedHeaders: asOptional(asArray(asString)),
+  maxAgeSeconds: asOptional(asNumber),
+})
+
 export const asTestSpace = asObject<TestSpace>({
   name: asString,
   region: asString,
@@ -121,6 +162,7 @@ export const asTestSpace = asObject<TestSpace>({
   deletedAt: asOptional(asNumber),
   deleteReason: asOptional(asTestSpaceDeleteReason),
   error: asOptional(asString),
+  cors: asOptional(asTestSpaceCors),
 })
 
 export const asTestSpaces = asObject<TestSpaces>({
@@ -137,4 +179,5 @@ export const asTestSpaceCreated = asObject<TestSpaceCreated>({
   owner: asString,
   createdAt: asNumber,
   expiresAt: asNumber,
+  cors: asOptional(asTestSpaceCors),
 })

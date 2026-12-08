@@ -1559,6 +1559,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/test-storage': 'testStorage.use',
       'GET /api/v2/test-storage/:name': 'testStorage.use',
       'DELETE /api/v2/test-storage/:name': 'testStorage.use',
+      'PUT /api/v2/test-storage/:name/cors': 'testStorage.use',
       'GET /api/v2/people': 'people.read',
       'POST /api/v2/people': 'people.change',
       'GET /api/v2/people/:id': 'people.read',

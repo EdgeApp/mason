@@ -1,0 +1,18 @@
+{
+  "name": "mason-ts-0123456789abcdef",
+  "region": "sfo3",
+  "endpoint": "https://sfo3.digitaloceanspaces.com",
+  "bucketUrl": "https://mason-ts-0123456789abcdef.sfo3.digitaloceanspaces.com",
+  "owner": "account:acc1",
+  "ownerLabel": "mona",
+  "state": "ready",
+  "createdAt": 1796202000000,
+  "expiresAt": 1796205600000,
+  "bytes": 0,
+  "cors": {
+    "origins": ["https://app.example.com", "http://localhost:3000"],
+    "methods": ["GET", "HEAD", "PUT"],
+    "allowedHeaders": ["*"],
+    "maxAgeSeconds": 3000
+  }
+}

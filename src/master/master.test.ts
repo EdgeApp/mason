@@ -1621,6 +1621,57 @@ describe('Master database, setup and import', function () {
     restored.db.close()
   })
 
+  it('U6.7 migration 49 adds test_storage.cors to a schema 48 database, keeps its Spaces, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-49.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 48, with a Space.
+    made.db.exec(`
+      ALTER TABLE test_storage DROP COLUMN cors;
+      INSERT INTO test_storage(name,account,region,endpoint,owner,owner_label,state,created_at,expires_at) VALUES('kept-space','do','sfo3','https://sfo3.digitaloceanspaces.com','account:1','Mona','ready',1,2);
+      UPDATE meta SET value='48' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 49)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert(
+      (db.prepare('PRAGMA table_info(test_storage)').all() as Json[]).some(
+        (column) => column.name === 'cors',
+      ),
+    )
+    // The existing Space answers no cors; a stored one round-trips.
+    assert.equal(
+      (
+        db
+          .prepare("SELECT cors FROM test_storage WHERE name='kept-space'")
+          .get() as Json
+      ).cors,
+      null,
+    )
+    db.prepare(
+      'UPDATE test_storage SET cors=\'{"origins":["*"]}\' WHERE name=\'kept-space\'',
+    ).run()
+    // Replayed (a database rewound to 48): the column and its value stay.
+    db.exec("UPDATE meta SET value='48' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT cors FROM test_storage WHERE name='kept-space'")
+          .get() as Json
+      ).cors,
+      '{"origins":["*"]}',
+    )
+    db.close()
+  })
+
   it('U5.8 migration 48 adds test_snapshot_transfers to a schema 47 database, keeps its snapshots, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-48.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))

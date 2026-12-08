@@ -17,6 +17,8 @@ import { Forbidden, localOperator, type Actor, type Role } from './roles.js'
 import { resourceEventLines } from './resourceEvents.js'
 import { Settings } from './settings.js'
 import {
+  asTestSpaceCors,
+  asTestSpaceCorsChange,
   asTestStorageRequest,
   TestStorage,
   testStorageArea,
@@ -1642,6 +1644,50 @@ describe('Test storage', function () {
       assert.equal(row('usage-e2e-x').state, 'ready')
     })
 
+    it('TS30b a CORS change that starts while the usage pass lists the keys keeps its setup key', async () => {
+      await create(mona, { name: 'race-cors' })
+      let listed = false
+      let unlist = (): void => undefined
+      const gate = new Promise<void>((resolve) => (unlist = resolve))
+      const list = cloud.spacesKeys.bind(cloud)
+      cloud.spacesKeys = async (): Promise<
+        Array<{ id: string; name: string }>
+      > => {
+        listed = true
+        await gate
+        return await list()
+      }
+      try {
+        const passing = storage.pass()
+        await until(() => listed)
+        held(
+          (url, init) =>
+            init?.method === 'PUT' && url.endsWith('/race-cors?cors'),
+        )
+        const changing = storage.setCors(mona, 'race-cors', {
+          origins: ['*'],
+          methods: ['GET'],
+        })
+        await until(() => holding)
+        assert(keyNames().includes('mason-tss-m1-race-cors-setup'))
+        cloud.spacesCalls.length = 0
+        unlist()
+        await passing
+        assert.deepEqual(
+          cloud.spacesCalls.filter((call) => call.startsWith('delete')),
+          ['delete mason-tsu-m1-e2e-setup'],
+        )
+        assert(keyNames().includes('mason-tss-m1-race-cors-setup'))
+        release()
+        assert.deepEqual((await changing).cors?.origins, ['*'])
+        assert(!keyNames().includes('mason-tss-m1-race-cors-setup'))
+      } finally {
+        unlist()
+        release()
+        cloud.spacesKeys = list
+      }
+    })
+
     it('TS31 measures a Space in each of two regions at its own region, with one setup key', async () => {
       const nyc3 = new FakeSpaces('nyc3', spaces.keys)
       await nyc3.start()
@@ -1831,6 +1877,359 @@ describe('Test storage', function () {
         (await create(mona, { name: 'over-budget' })).name,
         'over-budget',
       )
+    })
+  })
+
+  describe('cors', () => {
+    const CORS = {
+      origins: ['https://example.com'],
+      methods: ['GET', 'PUT'],
+    }
+    const FILLED = { ...CORS, allowedHeaders: ['*'], maxAgeSeconds: 3000 }
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let tries = 0; !check(); tries++) {
+        if (tries > 500) throw new Error('timed out')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+
+    it('U6.1 cors validation: each bad field is 400 naming it; the defaults are filled in', () => {
+      const refused = (
+        input: unknown,
+        message: string,
+        field?: string,
+      ): void => {
+        assert.throws(() => asTestSpaceCors(input, field), { message })
+      }
+      const origins =
+        'cors.origins is 1 to 20 origins, each * or an http(s) origin with no path, as https://example.com'
+      const methods =
+        'cors.methods is 1 to 5 distinct methods of GET, HEAD, PUT, POST, DELETE'
+      refused('text', 'cors is an object')
+      refused(['GET'], 'cors is an object')
+      refused(null, 'cors is an object')
+      refused({ ...CORS, exposeHeaders: [] }, 'cors has no field exposeHeaders')
+      for (const bad of [
+        undefined,
+        [],
+        'https://example.com',
+        Array.from({ length: 21 }, (_, i) => `https://a${i}.example`),
+        ['https://example.com/'],
+        ['https://example.com/path'],
+        ['https://example.com?q=1'],
+        ['ftp://example.com'],
+        ['https://user@example.com'],
+        ['example.com'],
+        [7],
+        ['https://' + 'a'.repeat(200) + '.com'],
+      ])
+        refused({ ...CORS, origins: bad }, origins)
+      for (const bad of [
+        undefined,
+        [],
+        ['GET', 'GET'],
+        ['PATCH'],
+        ['get'],
+        ['GET', 'HEAD', 'PUT', 'POST', 'DELETE', 'GET'],
+        'GET',
+      ])
+        refused({ ...CORS, methods: bad }, methods)
+      for (const bad of [
+        'x-a',
+        Array.from({ length: 21 }, (_, i) => `x-${i}`),
+        ['bad header'],
+        [''],
+        [3],
+      ])
+        refused(
+          { ...CORS, allowedHeaders: bad },
+          'cors.allowedHeaders is up to 20 request header names, or *',
+        )
+      for (const bad of [-1, 86_401, 1.5, '30'])
+        refused(
+          { ...CORS, maxAgeSeconds: bad },
+          'cors.maxAgeSeconds is a whole number of seconds from 0 to 86400',
+        )
+      // The route's body names no prefix.
+      refused({ origins: ['x'], methods: ['GET'] }, origins.slice(5), '')
+      refused('text', 'The request is an object', '')
+      refused({ ...CORS, other: 1 }, 'The request has no field other', '')
+      assert.deepEqual(asTestSpaceCors(CORS), FILLED)
+      assert.deepEqual(
+        asTestSpaceCors({
+          origins: ['*', 'http://localhost:3000', 'https://a.example:8443'],
+          methods: ['GET', 'HEAD', 'PUT', 'POST', 'DELETE'],
+          allowedHeaders: [],
+          maxAgeSeconds: 0,
+        }),
+        {
+          origins: ['*', 'http://localhost:3000', 'https://a.example:8443'],
+          methods: ['GET', 'HEAD', 'PUT', 'POST', 'DELETE'],
+          allowedHeaders: [],
+          maxAgeSeconds: 0,
+        },
+      )
+      // A create's request carries it, checked; the route's clears with origins [] alone.
+      assert.deepEqual(
+        asTestStorageRequest(
+          { region: 'sfo3', name: 'a-cors', cors: CORS },
+          720,
+        ),
+        { region: 'sfo3', name: 'a-cors', cors: FILLED },
+      )
+      assert.throws(
+        () =>
+          asTestStorageRequest(
+            { region: 'sfo3', cors: { origins: [], methods: ['GET'] } },
+            720,
+          ),
+        { message: origins },
+      )
+      assert.equal(asTestSpaceCorsChange({ origins: [] }), undefined)
+      assert.deepEqual(asTestSpaceCorsChange(CORS), FILLED)
+      assert.throws(
+        () => asTestSpaceCorsChange({ origins: [], methods: ['GET'] }),
+        { message: 'Clearing CORS is {"origins": []}, with no other field' },
+      )
+      assert.throws(() => asTestSpaceCorsChange(undefined), {
+        message: 'The request is an object',
+      })
+    })
+
+    it('U6.2 cors on a create is put with the setup key, stored, and answered', async () => {
+      const created = await create(mona, { name: 'with-cors', cors: CORS })
+      assert.deepEqual(created.cors, FILLED)
+      assert.deepEqual(spaces.corsRule('with-cors'), {
+        origins: ['https://example.com'],
+        methods: ['GET', 'PUT'],
+        headers: ['*'],
+        maxAgeSeconds: 3000,
+      })
+      // Put once, with the create's full-access setup key, before the scoped key exists.
+      assert.deepEqual(spaces.corsCalls, [
+        'PutBucketCors with-cors mason-tss-m1-with-cors-setup',
+      ])
+      assert.deepEqual(JSON.parse(row('with-cors').cors!), FILLED)
+      assert.deepEqual(storage.get(mona, 'with-cors').cors, FILLED)
+      assert.deepEqual(storage.list(mona)[0]!.cors, FILLED)
+      // The setup key is gone; only the scoped key is left.
+      assert.deepEqual(keyNames(), ['mason-ts-m1-with-cors'])
+    })
+
+    it('U6.3 a cors failure at create rolls it back: keys and bucket removed, row deleted failedCreate, 502', async () => {
+      spaces.failNext.set('PutBucketCors', 1)
+      await assert.rejects(
+        create(mona, { name: 'cors-fails', cors: CORS }),
+        (error) => {
+          assert(error instanceof TestStorageUpstream)
+          assert.equal(
+            error.message,
+            'Test Space cors-fails could not be made: Setting the CORS of Space cors-fails: InternalError',
+          )
+          return true
+        },
+      )
+      assert(!spaces.buckets.has('cors-fails'))
+      assert.deepEqual(keyNames(), [])
+      assert.equal(row('cors-fails').state, 'deleted')
+      assert.equal(row('cors-fails').delete_reason, 'failedCreate')
+      assert.deepEqual(audit(), [
+        'testStorage.create cors-fails',
+        'testStorage.made cors-fails',
+        'testStorage.deleted cors-fails failedCreate',
+      ])
+    })
+
+    it('U6.6 a create without cors sends no CORS request and answers none', async () => {
+      const created = await create(mona, { name: 'no-cors' })
+      assert.equal('cors' in created, false)
+      assert.deepEqual(spaces.corsCalls, [])
+      assert.equal(row('no-cors').cors, null)
+      assert.equal('cors' in storage.get(mona, 'no-cors'), false)
+    })
+
+    it('U6.4 setCors changes and clears cors with a setup key, audits it, and refuses what is not ready', async () => {
+      await create(mona, { name: 'change-cors' })
+      const changed = await storage.setCors(mona, 'change-cors', {
+        origins: ['*'],
+        methods: ['GET'],
+        maxAgeSeconds: 60,
+      })
+      assert.deepEqual(changed.cors, {
+        origins: ['*'],
+        methods: ['GET'],
+        allowedHeaders: ['*'],
+        maxAgeSeconds: 60,
+      })
+      assert.equal(spaces.corsRule('change-cors')?.maxAgeSeconds, 60)
+      // An admin may change anyone's; another manager sees a 404.
+      await assert.rejects(
+        storage.setCors(max, 'change-cors', { origins: [] }),
+        NotFound,
+      )
+      const cleared = await storage.setCors(boss, 'change-cors', {
+        origins: [],
+      })
+      assert.equal('cors' in cleared, false)
+      assert.equal(spaces.corsRule('change-cors'), undefined)
+      assert.equal(row('change-cors').cors, null)
+      assert.deepEqual(spaces.corsCalls, [
+        'PutBucketCors change-cors mason-tss-m1-change-cors-setup',
+        'DeleteBucketCors change-cors mason-tss-m1-change-cors-setup',
+      ])
+      assert.deepEqual(keyNames(), ['mason-ts-m1-change-cors'])
+      assert.deepEqual(audit().slice(-2), [
+        'testStorage.cors change-cors set',
+        'testStorage.cors change-cors cleared',
+      ])
+      // A bad body is 400 before anything is sent.
+      await assert.rejects(
+        storage.setCors(mona, 'change-cors', { origins: ['*'] }),
+        {
+          message:
+            'methods is 1 to 5 distinct methods of GET, HEAD, PUT, POST, DELETE',
+        },
+      )
+      // A developer is refused; an unknown name is 404.
+      await assert.rejects(storage.setCors(devon, 'change-cors', CORS), {
+        message: 'Not allowed for the developer role',
+      })
+      await assert.rejects(storage.setCors(mona, 'nope', CORS), NotFound)
+      // Not ready: 409, nothing sent.
+      database.db
+        .prepare(
+          "UPDATE test_storage SET state='deleting' WHERE name='change-cors'",
+        )
+        .run()
+      await assert.rejects(storage.setCors(mona, 'change-cors', CORS), {
+        message:
+          'Test Space change-cors is deleting; its CORS changes only while it is ready',
+      })
+      assert.equal(spaces.corsCalls.length, 2)
+    })
+
+    it('U6.4 setCors: a Spaces failure is a 502 that leaves the row; an account without keys is 409', async () => {
+      await create(mona, { name: 'cors-down', cors: CORS })
+      spaces.failNext.set('DeleteBucketCors', 1)
+      await assert.rejects(
+        storage.setCors(mona, 'cors-down', { origins: [] }),
+        (error) => {
+          assert(error instanceof TestStorageUpstream)
+          assert.equal(
+            error.message,
+            'The CORS of test Space cors-down could not be changed: Clearing the CORS of Space cors-down: InternalError',
+          )
+          return true
+        },
+      )
+      assert.deepEqual(JSON.parse(row('cors-down').cors!), FILLED)
+      assert.deepEqual(keyNames(), ['mason-ts-m1-cors-down'])
+      assert(!audit().some((entry) => entry.startsWith('testStorage.cors')))
+      // A setup key delete that fails is tried again, 5 s apart.
+      const original = cloud.deleteSpacesKey.bind(cloud)
+      let failures = 1
+      cloud.deleteSpacesKey = async (id): Promise<void> => {
+        if (
+          failures-- > 0 &&
+          spaces.keys.get(id)?.name.endsWith('-setup') === true
+        )
+          throw new ProviderError(
+            'DigitalOcean DELETE /spaces/keys: 500',
+            'unavailable',
+          )
+        await original(id)
+      }
+      logs.length = 0
+      waits = 0
+      await storage.setCors(mona, 'cors-down', CORS)
+      assert.deepEqual(keyNames(), ['mason-ts-m1-cors-down'])
+      assert.equal(waits, 1)
+      assert.equal(logs.length, 0)
+      // One that cannot be deleted in three tries is logged; the change stands.
+      failures = 3
+      try {
+        const cleared = await storage.setCors(mona, 'cors-down', {
+          origins: [],
+        })
+        assert.equal(cleared.cors, undefined)
+      } finally {
+        cloud.deleteSpacesKey = original
+      }
+      assert(
+        logs.some((line) =>
+          line.startsWith(
+            'Setup key mason-tss-m1-cors-down-setup could not be deleted; the Space',
+          ),
+        ),
+      )
+      assert.deepEqual(keyNames(), [
+        'mason-ts-m1-cors-down',
+        'mason-tss-m1-cors-down-setup',
+      ])
+      // The reaper's next measure deletes it by name; the Space stays.
+      clock += 2 * 3_600_000
+      await storage.pass()
+      assert.deepEqual(keyNames(), ['mason-ts-m1-cors-down'])
+      assert.equal(row('cors-down').state, 'ready')
+      // Its account can no longer make keys.
+      accounts = []
+      await assert.rejects(storage.setCors(mona, 'cors-down', CORS), {
+        message: 'Account e2e cannot make Spaces keys',
+      })
+    })
+
+    it('U6.4 setCors in flight: a second change, a delete and the reaper wait; stop waits for it; a row deleted meanwhile is 409', async () => {
+      await create(mona, { name: 'cors-flight' })
+      let release!: () => void
+      hold = new Promise((resolve) => {
+        release = (): void => {
+          hold = undefined
+          resolve()
+        }
+      })
+      holding = false
+      holdWhen = (url, init): boolean =>
+        url.endsWith('?cors') && init?.method === 'PUT'
+      const changing = storage.setCors(mona, 'cors-flight', CORS)
+      await until(() => holding)
+      await assert.rejects(storage.setCors(mona, 'cors-flight', CORS), {
+        message: "Test Space cors-flight's CORS is already being changed",
+      })
+      assert.throws(() => storage.delete(mona, 'cors-flight'), {
+        message:
+          "Test Space cors-flight's CORS is being changed; delete it once that ends",
+      })
+      // Expired meanwhile: the reaper leaves it to its next pass.
+      clock += 400 * 3_600_000
+      await storage.pass()
+      assert.equal(row('cors-flight').state, 'ready')
+      // The row leaves ready another way: the change is 409, the row as it is.
+      database.db
+        .prepare(
+          "UPDATE test_storage SET state='deleting' WHERE name='cors-flight'",
+        )
+        .run()
+      const stopped = storage.stop()
+      await assert.rejects(
+        storage.setCors(mona, 'cors-flight', CORS),
+        /is deleting/,
+      )
+      release()
+      await assert.rejects(changing, {
+        message:
+          'Test Space cors-flight was deleted while its CORS was being changed',
+      })
+      await stopped
+      assert.equal(row('cors-flight').cors, null)
+      database.db
+        .prepare(
+          "UPDATE test_storage SET state='ready' WHERE name='cors-flight'",
+        )
+        .run()
+      await assert.rejects(storage.setCors(mona, 'cors-flight', CORS), {
+        message:
+          "The master is stopping; change the Space's CORS once it is back",
+      })
     })
   })
 })

@@ -10,6 +10,7 @@ import {
   asTestSpaceCreated,
   asTestSpaces,
   runPath,
+  testSpaceCorsPath,
   testSpacePath,
 } from './index.js'
 import { asString } from 'cleaners'
@@ -83,7 +84,19 @@ describe('The shared contract’s cleaners', () => {
       ...space,
       measuredAt: undefined,
       error: undefined,
+      cors: undefined,
     })
+    // cors: a rule with its defaults filled in reads back as it is.
+    const cors = {
+      origins: ['https://example.com'],
+      methods: ['GET', 'PUT'],
+      allowedHeaders: ['*'],
+      maxAgeSeconds: 3000,
+    }
+    assert.deepEqual(asTestSpace({ ...space, cors }).cors, cors)
+    assert.throws(() =>
+      asTestSpace({ ...space, cors: { ...cors, methods: ['PATCH'] } }),
+    )
     assert.equal(asTestSpaces({ spaces: [space] }).spaces.length, 1)
     assert.throws(() => asTestSpace({ ...space, state: 'lost' }))
     const unlabelled: Partial<typeof space> = { ...space }
@@ -101,11 +114,19 @@ describe('The shared contract’s cleaners', () => {
       createdAt: 1,
       expiresAt: 2,
     }
-    assert.deepEqual(asTestSpaceCreated(created), created)
+    assert.deepEqual(asTestSpaceCreated(created), {
+      ...created,
+      cors: undefined,
+    })
+    assert.deepEqual(asTestSpaceCreated({ ...created, cors }).cors, cors)
     const secretless: Partial<typeof created> = { ...created }
     delete secretless.secretAccessKey
     assert.throws(() => asTestSpaceCreated(secretless))
     assert.equal(testSpacePath('a space'), '/api/v2/test-storage/a%20space')
+    assert.equal(
+      testSpaceCorsPath('a space'),
+      '/api/v2/test-storage/a%20space/cors',
+    )
   })
 })
 
