@@ -788,3 +788,34 @@ func TestJUnit_CustomPropertiesAndAttachments(t *testing.T) {
 		t.Errorf("expected exactly 2 attachments, got:\n%s", xml)
 	}
 }
+
+// maestro-d: a browser command that stalled keeps no after-screenshot, so its
+// failure attaches the stall's screens and window state.
+func TestJUnit_StalledCommandAttachesItsStallEvidence(t *testing.T) {
+	errMsg := "stalled"
+	index := &Index{
+		StartTime: time.Now(),
+		Summary:   Summary{Total: 1, Failed: 1},
+		Flows:     []FlowEntry{{Name: "red", SourceFile: "b.yaml", Status: StatusFailed, Error: &errMsg}},
+	}
+	flows := []FlowDetail{{
+		Name: "red",
+		Commands: []Command{{
+			Type:   "tapOn",
+			Status: StatusFailed,
+			Artifacts: CommandArtifacts{
+				StallScreens: []string{"assets/flow-000/cmd-000-stall-screen.png", "assets/flow-000/cmd-000-stall-screen-2.png"},
+				StallWindow:  "assets/flow-000/cmd-000-stall-window.json",
+			},
+		}},
+	}}
+
+	xml := buildJUnitXML(index, flows)
+
+	want := `<system-out>[[ATTACHMENT|assets/flow-000/cmd-000-stall-screen.png]]` +
+		`[[ATTACHMENT|assets/flow-000/cmd-000-stall-screen-2.png]]` +
+		`[[ATTACHMENT|assets/flow-000/cmd-000-stall-window.json]]</system-out>`
+	if !strings.Contains(xml, want) {
+		t.Errorf("missing %q in:\n%s", want, xml)
+	}
+}

@@ -39,9 +39,9 @@ func (d *Driver) pointerTarget(sel flow.Selector, timeoutMs int) (float64, float
 	return float64(x), float64(y), info, err
 }
 
-// HoverOn moves the mouse onto the target without pressing, so the page
+// hoverOn moves the mouse onto the target without pressing, so the page
 // sees it enter (mouseover, :hover), then waits the step's duration.
-func (d *Driver) HoverOn(step *flow.HoverOnStep) *core.CommandResult {
+func (d *Driver) hoverOn(step *flow.HoverOnStep) *core.CommandResult {
 	x, y, info, err := d.pointerTarget(step.Selector, step.TimeoutMs)
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("hoverOn: %v", err))
@@ -53,10 +53,10 @@ func (d *Driver) HoverOn(step *flow.HoverOnStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Hovered at (%.0f, %.0f)", x, y), info)
 }
 
-// DragPath presses at the first point, holds, moves through every later
+// dragPath presses at the first point, holds, moves through every later
 // point in moves of at most dragPathMaxPx pixels, paced by the step's
 // duration, and releases at the last.
-func (d *Driver) DragPath(step *flow.DragPathStep) *core.CommandResult {
+func (d *Driver) dragPath(step *flow.DragPathStep) *core.CommandResult {
 	path, err := core.ParsePath(step.Points, d.viewportW, d.viewportH)
 	if err != nil {
 		return errorResult(err, fmt.Sprintf("dragPath: %v", err))

@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
@@ -179,6 +180,10 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 	}
 	if v, ok := cfg.Extra["newCommandTimeout"].(float64); ok {
 		rc.NewCommandTimeout = int(v)
+	}
+	// maestro-d: a browser command's stall limit past its own waits.
+	if v, ok := cfg.Extra["stallTimeoutMs"].(float64); ok && v > 0 {
+		rc.StallTimeout = time.Duration(v) * time.Millisecond
 	}
 	return rc
 }

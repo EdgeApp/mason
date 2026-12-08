@@ -625,6 +625,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `discardReports` | `--discard-reports` | delete the daemon-owned report directory at detach; by default it stays and the housekeeping sweep deletes it 3 days after its last write |
 | `flowDir` | | directory relative paths in steps resolve against |
 | `extra` | | any other `test` flag by its long name, e.g. `{"caps": "…", "headed": true}` |
+| `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
 | `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
 
 Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
@@ -1144,6 +1145,37 @@ Unknown `{name}`: `USAGE`. A value the parser rejects (unknown field, wrong
 type): `USAGE` with the parser's message. The step failing: `COMMAND_FAILED`
 with `error.step`, `error.details.screenshot` and `error.details.hierarchy`
 when artifacts were captured.
+
+#### Browser stalls
+
+On `web`, a command that has not returned within its own waits (its find
+timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load)
+plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
+`COMMAND_FAILED` "browser command tapOn stalled for 1m17s; the screen and
+window state were captured" at once. A longer command raises its limit
+with its own `timeout`. `evalBrowserScript` and `runBrowserScript` run for
+as long as the script takes, with no stall limit, unless they name a
+`timeout`: then they stall past that `timeout` plus the stall limit. The
+command is left to finish: the next one waits for it up to its own limit and answers a stall too while it
+is still stuck, and the screenshot and hierarchy routes answer "browser is
+stalled on tapOn" without waiting. Detach kills the browser within about
+10 s. A stall, and in a headed browser a command whose own bounded wait
+ran out (`context deadline exceeded`, not "element not found"), capture
+the whole screen (one PNG per display) and the browser window's state; a
+stall's replace the after-screenshot and hierarchy, which would go through
+the stuck page, and a run-out wait's sit beside them. They are saved only
+when the step's artifacts are kept (on failure or always); under `never`
+nothing is captured, and the stall's message ends at "stalled for 1m0s".
+`error.details.stallScreens` lists the PNGs
+and `error.details.stallWindow` names a JSON file with `state` (`visible`,
+`covered` with `coveredBy` and `coveredFraction`: another app's normal, floating or panel window in front; the Dock, Notification Center, the menu bar and its status items never cover, `minimized`, `hidden` (another Space, the app hidden, a locked screen),
+or `headless`), CDP's `cdpState` and `bounds`, `screenRecording`
+(`granted` or `denied`: denied, macOS shows the capture only the wallpaper
+and the menu bar), `screenLocked` and `error` for what could not be
+captured. Both are report-relative paths, fetched with
+`GET /v1/devices/{id}/artifacts/{path}`. The window list comes from the
+`MaestroDWindows` helper, built with `xcrun swiftc` on first use; away from
+macOS the state is CDP's alone and there is no screen capture.
 
 ### `POST /v1/devices/{id}/steps` — a batch
 

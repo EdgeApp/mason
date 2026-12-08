@@ -197,6 +197,16 @@ func (w *FlowWriter) SaveNamedScreenshot(cmdIndex int, name string, data []byte)
 	return filepath.Join("assets", w.flow.ID, filename), nil
 }
 
+// SaveNamedFile saves data as cmd-NNN-<name> in the flow's assets and
+// returns its report-relative path (maestro-d: a stall's window JSON).
+func (w *FlowWriter) SaveNamedFile(cmdIndex int, name string, data []byte) (string, error) {
+	filename := fmt.Sprintf("cmd-%03d-%s", cmdIndex, name)
+	if err := os.WriteFile(filepath.Join(w.assetsDir, filename), data, 0o644); err != nil {
+		return "", err
+	}
+	return filepath.Join("assets", w.flow.ID, filename), nil
+}
+
 // SaveViewHierarchy saves view hierarchy and returns the relative path.
 func (w *FlowWriter) SaveViewHierarchy(cmdIndex int, data []byte) (string, error) {
 	filename := fmt.Sprintf("cmd-%03d-hierarchy.xml", cmdIndex)

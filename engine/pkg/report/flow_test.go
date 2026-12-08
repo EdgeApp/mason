@@ -1,8 +1,10 @@
 package report
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -546,5 +548,38 @@ func TestFlowWriter_commandSummary(t *testing.T) {
 	}
 	if summary.Current == nil || *summary.Current != 1 {
 		t.Errorf("Current = %v, want 1", summary.Current)
+	}
+}
+
+// maestro-d: a stall's window JSON is saved as cmd-NNN-<name>, and the
+// stall's artifacts reach the flow's JSON.
+func TestFlowWriter_SaveNamedFileAndStallArtifacts(t *testing.T) {
+	fw, _, tmpDir := createTestFlowWriter(t)
+	path, err := fw.SaveNamedFile(1, "stall-window.json", []byte(`{"state":"covered"}`))
+	if err != nil || path != filepath.Join("assets", "flow-000", "cmd-001-stall-window.json") {
+		t.Fatalf("%q %v", path, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(tmpDir, path)); err != nil || string(data) != `{"state":"covered"}` {
+		t.Fatalf("%q %v", data, err)
+	}
+	screen, _ := fw.SaveNamedScreenshot(1, "stall-screen.png", []byte("png"))
+	fw.CommandEnd(1, StatusFailed, nil, &Error{Message: "stalled"}, CommandArtifacts{StallScreens: []string{screen}, StallWindow: path})
+	raw, err := os.ReadFile(filepath.Join(tmpDir, "flows", "flow-000.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got FlowDetail
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	a := got.Commands[1].Artifacts
+	if len(a.StallScreens) != 1 || a.StallScreens[0] != screen || a.StallWindow != path || !strings.Contains(string(raw), `"stallWindow"`) {
+		t.Errorf("flow JSON artifacts %+v", a)
+	}
+	if _, err := fw.SaveNamedFile(1, "missing-dir/x.json", nil); err == nil {
+		t.Error("a write that cannot happen succeeded")
+	}
+	if (CommandArtifacts{}).IsZero() != true || (CommandArtifacts{StallWindow: "w"}).IsZero() || (CommandArtifacts{StallScreens: []string{"s"}}).IsZero() {
+		t.Error("IsZero")
 	}
 }

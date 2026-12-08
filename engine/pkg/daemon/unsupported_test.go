@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -42,18 +43,22 @@ func TestResultFromOutcome_SlashArtifactPaths(t *testing.T) {
 	old := wireSeparator
 	wireSeparator = `\`
 	t.Cleanup(func() { wireSeparator = old })
-	native := report.CommandArtifacts{ScreenshotBefore: `assets\f\before.png`, ScreenshotAfter: `assets\f\after.png`, ViewHierarchy: `assets\f\h.xml`}
-	slashed := report.CommandArtifacts{ScreenshotBefore: "assets/f/before.png", ScreenshotAfter: "assets/f/after.png", ViewHierarchy: "assets/f/h.xml"}
+	native := report.CommandArtifacts{ScreenshotBefore: `assets\f\before.png`, ScreenshotAfter: `assets\f\after.png`, ViewHierarchy: `assets\f\h.xml`,
+		StallScreens: []string{`assets\f\cmd-000-stall-screen.png`}, StallWindow: `assets\f\cmd-000-stall-window.json`}
+	slashed := report.CommandArtifacts{ScreenshotBefore: "assets/f/before.png", ScreenshotAfter: "assets/f/after.png", ViewHierarchy: "assets/f/h.xml",
+		StallScreens: []string{"assets/f/cmd-000-stall-screen.png"}, StallWindow: "assets/f/cmd-000-stall-window.json"}
+	same := func(a, b report.CommandArtifacts) bool { return reflect.DeepEqual(a, b) }
 	subs := []report.Command{{ID: "a", Artifacts: native, SubCommands: []report.Command{{ID: "b", Artifacts: native}}}}
 	o := &executor.StepOutcome{Type: "runFlow", Artifacts: native, SubSteps: subs, Error: &report.Error{Message: "no"}}
 	r := ResultFromOutcome("d", "", o)
-	if r.Artifacts != slashed || r.SubSteps[0].Artifacts != slashed || r.SubSteps[0].SubCommands[0].Artifacts != slashed {
+	if !same(r.Artifacts, slashed) || !same(r.SubSteps[0].Artifacts, slashed) || !same(r.SubSteps[0].SubCommands[0].Artifacts, slashed) {
 		t.Fatalf("%+v", r)
 	}
-	if r.Error.Details["screenshot"] != slashed.ScreenshotAfter || r.Error.Details["hierarchy"] != slashed.ViewHierarchy {
+	if r.Error.Details["screenshot"] != slashed.ScreenshotAfter || r.Error.Details["hierarchy"] != slashed.ViewHierarchy ||
+		!reflect.DeepEqual(r.Error.Details["stallScreens"], slashed.StallScreens) || r.Error.Details["stallWindow"] != slashed.StallWindow {
 		t.Fatal(r.Error.Details)
 	}
-	if o.SubSteps[0].Artifacts != native || o.SubSteps[0].SubCommands[0].Artifacts != native || o.Artifacts != native {
+	if !same(o.SubSteps[0].Artifacts, native) || !same(o.SubSteps[0].SubCommands[0].Artifacts, native) || !same(o.Artifacts, native) {
 		t.Fatal("the hub's own report changed")
 	}
 	if wireCommands(nil) != nil {

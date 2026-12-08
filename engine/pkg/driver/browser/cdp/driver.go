@@ -74,6 +74,10 @@ type Config struct {
 	UserDataDir string // Persistent profile directory (empty = ephemeral profile)
 	ViewportW   int
 	ViewportH   int
+	// StallTimeout is how long a command may run past its own waits before
+	// it is answered as a stall, with the screen and window captured
+	// (stall.go). Zero means 60 s.
+	StallTimeout time.Duration
 }
 
 // Driver implements core.Driver for desktop browser testing using Rod + CDP.
@@ -126,6 +130,9 @@ type Driver struct {
 
 	// maestro-d: the pointer and keys held between steps (pointerhold.go)
 	hold holdState
+
+	// maestro-d: the stall watchdog (stall.go)
+	stall stallGuard
 
 	closeOnce sync.Once
 	closeErr  error
@@ -236,6 +243,8 @@ func New(cfg Config) (*Driver, error) {
 		tabLabels:     make(map[string]*rod.Page),
 		warnedFields:  make(map[string]bool),
 	}
+
+	prepareStallCapture(cfg.Headless) // maestro-d: build the window helper ahead of a stall
 
 	// Start background handlers
 	d.watchDialogs(page)
@@ -510,21 +519,57 @@ func needsDownload(browserDir string) bool {
 
 // Close shuts down the browser and, when go-rod made the profile, removes
 // it. Safe to call multiple times.
+//
+// maestro-d: while a step is stuck (stall.go) it sends the page nothing: no
+// release of a held pointer or key, and a recording is dropped without
+// PageStopScreencast. Browser.close is bounded by closeBrowserWait; past
+// it, or after a stall, the launched Chrome is killed whoever owns the
+// profile, which also ends the stuck step's call. A caller's profile
+// directory is still kept.
 func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.stopCh)
-		d.discardRecording() // maestro-d
+		stuck := d.stuckName() != ""
+		d.discardRecording(!stuck) // maestro-d
 		// maestro-d: let go of a pointer or key a step left held, so the
 		// page sees the release before the browser goes (pointerhold.go).
-		if err := d.releaseHeld(releaseOnCloseWait); err != nil {
-			log.Printf("[browser] close: %v", err)
+		if !stuck {
+			if err := d.releaseHeld(releaseOnCloseWait); err != nil {
+				log.Printf("[browser] close: %v", err)
+			}
 		}
+		var timedOut bool
 		if d.browser != nil {
-			d.closeErr = d.browser.Close()
+			d.closeErr, timedOut = closeBounded(d.browser.Close, closeBrowserWait)
 		}
-		removeProfile(d.launcher, d.ownsProfile)
+		switch {
+		case d.ownsProfile:
+			removeProfile(d.launcher, true) // kills Chrome first
+		case (stuck || timedOut) && d.launcher != nil:
+			d.launcher.Kill()
+		}
+		// The timeout's error says the browser was killed only when it was.
+		if timedOut && d.launcher != nil {
+			d.closeErr = fmt.Errorf("%w; it was killed", d.closeErr)
+		}
 	})
 	return d.closeErr
+}
+
+// closeBounded runs closeFn for up to wait. timedOut is true when it had
+// not returned by then; it is left running. Its error does not say the
+// browser was killed: only Close knows whether it kills it.
+func closeBounded(closeFn func() error, wait time.Duration) (err error, timedOut bool) {
+	done := make(chan error, 1)
+	go func() { done <- closeFn() }()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err, false
+	case <-timer.C:
+		return fmt.Errorf("the browser did not close within %s", wait), true
+	}
 }
 
 // profileLauncher is the part of go-rod's *launcher.Launcher that ends a
@@ -654,8 +699,14 @@ func (d *Driver) navigateAndWait(page *rod.Page, navigate func() error) (err err
 	return nil
 }
 
-// Execute runs a single step and returns the result.
+// Execute runs a single step and returns the result, under the stall
+// watchdog (stall.go).
 func (d *Driver) Execute(step flow.Step) *core.CommandResult {
+	return d.watch(step, func() *core.CommandResult { return d.execute(step) })
+}
+
+// execute runs a single step.
+func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
 	defer d.beginStep(step)() // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
 
@@ -745,9 +796,9 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 
 	// Alert handling
 	case *flow.JavascriptDialogStep: // maestro-d (jsdialog.go); the executor calls these directly
-		result = d.JavascriptDialog(s)
+		result = d.javascriptDialog(s)
 	case *flow.AnswerJavascriptDialogStep:
-		result = d.AnswerJavascriptDialog(s)
+		result = d.answerJavascriptDialog(s)
 	case *flow.AcceptAlertStep:
 		result = d.acceptAlert(s)
 	case *flow.DismissAlertStep:
@@ -850,6 +901,9 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 
 // Screenshot captures the current page as PNG.
 func (d *Driver) Screenshot() ([]byte, error) {
+	if err := d.stalledRead("screenshot"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
+		return nil, err
+	}
 	page, held := d.readPage()
 	data, err := pageScreenshot(page)
 	return data, heldDialogError("screenshot", held, err)
@@ -966,6 +1020,9 @@ func withContentLayout(page *rod.Page, fn func() error) error {
 // bounds are measured in that layout, in CSS pixels from the page's top-left,
 // the space ScreenshotSize reports.
 func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
+	if err := d.stalledRead("locate element"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
+		return nil, err
+	}
 	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
 	if err != nil {
 		return nil, err
@@ -981,6 +1038,9 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 // ScreenshotSize is the size, in CSS pixels, of the page a screenshot covers:
 // its content size, the size withContentLayout lays it out at.
 func (d *Driver) ScreenshotSize() (int, int, error) {
+	if err := d.stalledRead("screenshot size"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
+		return 0, 0, err
+	}
 	metrics, err := proto.PageGetLayoutMetrics{}.Call(d.page)
 	if err != nil {
 		return 0, 0, err
@@ -1026,6 +1086,9 @@ func elementBounds(elem *rod.Element) (core.Bounds, error) {
 
 // Hierarchy returns the full accessibility tree as JSON.
 func (d *Driver) Hierarchy() ([]byte, error) {
+	if err := d.stalledRead("hierarchy"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
+		return nil, err
+	}
 	page, held := d.readPage()
 	result, err := proto.AccessibilityGetFullAXTree{}.Call(page)
 	if err != nil {

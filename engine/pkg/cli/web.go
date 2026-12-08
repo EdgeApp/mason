@@ -46,6 +46,8 @@ func buildWebDriverConfig(cfg *RunConfig) cdpdriver.Config {
 		UserDataDir: cfg.UserDataDir,
 		ViewportW:   w,
 		ViewportH:   h,
+		// maestro-d: extra.stallTimeoutMs (attachToRunConfig)
+		StallTimeout: cfg.StallTimeout,
 	}
 }
 

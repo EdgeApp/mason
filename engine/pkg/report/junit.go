@@ -197,7 +197,8 @@ func buildTestCase(entry *FlowEntry, detail *FlowDetail, index *Index) string {
 }
 
 // junitAttachments gathers report-relative artifact paths worth surfacing in
-// CI: the failing step's screenshot (failed flows only — a green run's
+// CI: the failing step's screenshot and, for a browser command that timed
+// out, its stall screens and window state (failed flows only — a green run's
 // screenshots are noise there) and the flow's screen recording when --record
 // produced one.
 func junitAttachments(entry *FlowEntry, detail *FlowDetail) []string {
@@ -206,8 +207,11 @@ func junitAttachments(entry *FlowEntry, detail *FlowDetail) []string {
 	}
 	var atts []string
 	if entry.Status == StatusFailed {
-		if cmd := findFailedCommand(detail.Commands); cmd != nil && cmd.Artifacts.ScreenshotAfter != "" {
-			atts = append(atts, cmd.Artifacts.ScreenshotAfter)
+		if cmd := findFailedCommand(detail.Commands); cmd != nil {
+			if cmd.Artifacts.ScreenshotAfter != "" {
+				atts = append(atts, cmd.Artifacts.ScreenshotAfter)
+			}
+			atts = append(atts, cmd.Artifacts.stallFiles()...)
 		}
 	}
 	if detail.Artifacts.Video != "" {

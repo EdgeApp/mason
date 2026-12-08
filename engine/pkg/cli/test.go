@@ -558,6 +558,9 @@ type RunConfig struct {
 	Browser     string // chrome, chromium, or path to binary (web only)
 	UserDataDir string // Persistent Chrome profile directory (web only)
 	WindowSize  string // Browser viewport as WxH (web only, empty = 1280x800)
+	// StallTimeout is how long a browser command may run past its own
+	// waits before it is a stall (web only; zero = the driver's 60 s).
+	StallTimeout time.Duration
 
 	// Device
 	Platform string

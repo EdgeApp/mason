@@ -253,6 +253,10 @@ func NewSession(ctx context.Context, driver core.Driver, rc RunnerConfig, sc Ses
 	fr.script.SetConditionTimeout(rc.ConditionTimeout)
 	fr.waitForIdleTimeout = rc.WaitForIdleTimeout
 	_ = driver.SetWaitForIdleTimeout(rc.WaitForIdleTimeout)
+	// maestro-d: a timed-out browser command captures its evidence only
+	// when the session's artifact policy keeps it (stall.go); a test case
+	// with its own policy sets it for its run (runWithScript).
+	keepStallEvidence(driver, rc.Artifacts)
 	inner := core.Unwrap(driver)
 	if configurer, ok := inner.(core.TypingFrequencyConfigurer); ok && rc.TypingFrequency > 0 {
 		_ = configurer.SetTypingFrequency(rc.TypingFrequency)
@@ -958,7 +962,11 @@ func (s *Session) finishStep(ctx context.Context, idx int, desc, typ string, opt
 	}
 
 	artifacts := seed
-	if (!result.Success && mode != ArtifactNever) || mode == ArtifactAlways {
+	captureAfter := (!result.Success && mode != ArtifactNever) || mode == ArtifactAlways
+	if captureAfter && result.Evidence != nil { // maestro-d: a timed-out browser command (stall.go)
+		fr.saveStallEvidence(idx, result.Evidence, &artifacts)
+	}
+	if captureAfter && !stalled(result) {
 		after := fr.captureArtifacts(idx, "after")
 		if artifacts.ScreenshotAfter == "" {
 			artifacts.ScreenshotAfter = after.ScreenshotAfter
