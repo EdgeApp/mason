@@ -36,7 +36,21 @@ export interface FixtureEntry {
   priceHourly?: number
   /** The region it is offered in, a slug; `fixture` when absent. */
   region?: string
+  /**
+   * The answers its first creates in this process fail with, in order, as
+   * DigitalOcean's status would: 429 `rate`, a 5xx `unavailable`, with the
+   * wait a `Retry-After` would ask for.
+   */
+  createFailures?: FixtureCreateFailure[]
 }
+
+/** A create the fixture provider fails as DigitalOcean would answer it. */
+export interface FixtureCreateFailure {
+  status: 429 | 500 | 502 | 503 | 504
+  retryAfterSeconds?: number
+}
+
+const FAILURE_STATUSES = [429, 500, 502, 503, 504]
 
 /** The region of an entry that names none; each entry is one size. */
 export const FIXTURE_REGION = 'fixture'
@@ -96,6 +110,23 @@ export function readFixtureFile(file: string): FixtureEntry[] {
       throw new Error(
         `${file}: ${entry.name}'s region is a region slug, as fixture-a`,
       )
+    if (
+      entry.createFailures != null &&
+      !(
+        Array.isArray(entry.createFailures) &&
+        entry.createFailures.every(
+          (failure) =>
+            FAILURE_STATUSES.includes(failure?.status) &&
+            (failure.retryAfterSeconds == null ||
+              (typeof failure.retryAfterSeconds === 'number' &&
+                Number.isFinite(failure.retryAfterSeconds) &&
+                failure.retryAfterSeconds >= 0)),
+        )
+      )
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s createFailures are {status, retryAfterSeconds?}, status one of ${FAILURE_STATUSES.join(', ')}`,
+      )
   }
   return list
 }
@@ -144,6 +175,8 @@ async function run(
 export class FixtureProvider implements MachineProvider {
   readonly name = 'fixture'
   private readonly taken = new Set<string>()
+  /** Creates each entry has failed, by its `createFailures`. */
+  private readonly failed = new Map<string, number>()
 
   constructor(
     private readonly entries: FixtureEntry[],
@@ -211,6 +244,20 @@ export class FixtureProvider implements MachineProvider {
         `Fixture machine ${entry.name} was taken since the request resolved`,
         'capacity',
       )
+    const failures = this.failed.get(entry.name) ?? 0
+    const failure = entry.createFailures?.[failures]
+    if (failure != null) {
+      this.failed.set(entry.name, failures + 1)
+      throw new ProviderError(
+        `Fixture machine ${entry.name}: create answered ${failure.status}`,
+        failure.status === 429 ? 'rate' : 'unavailable',
+        undefined,
+        failure.status,
+        failure.retryAfterSeconds == null
+          ? undefined
+          : failure.retryAfterSeconds * 1000,
+      )
+    }
     this.taken.add(entry.name)
     try {
       await run(

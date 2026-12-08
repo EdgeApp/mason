@@ -13,6 +13,7 @@ import type {
   TestMachineState,
 } from '../../shared/api/testMachines.js'
 import { Conflict, NotFound } from '../api.js'
+import { isTransient, type ProviderError } from '../cloud/digitalocean.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import { can } from '../permissions.js'
@@ -143,6 +144,9 @@ const ORPHAN_LIST_MS = 5 * 60_000
  */
 const ORPHAN_SWEEP_MS = 60 * 60_000
 
+/** The shortest provider retry hint a create retry waits; a shorter one waits the backoff. */
+const MIN_HINT_MS = 1000
+
 /** The states a machine is alive in. */
 const LIVE: TestMachineState[] = [
   'creating',
@@ -154,6 +158,14 @@ const isLive = (state: TestMachineState): boolean => LIVE.includes(state)
 /** The states a snapshot or restore holds a machine in; it is alive, and no session is admitted. */
 export const HELD: TestMachineState[] = ['snapshotting', 'restoring']
 const isHeld = (state: TestMachineState): boolean => HELD.includes(state)
+
+/** The provider's answer to a create: the machine's id there and, once known, its address. */
+interface MadeMachine {
+  id: string
+  address?: string
+  port?: number
+  status: string
+}
 
 /** How `resume` ended: SSH answered, it never did, the machine left the hold, or the master stopped. */
 export type ResumeOutcome = 'resumed' | 'unreachable' | 'gone' | 'stopped'
@@ -482,6 +494,13 @@ export class TestMachines extends EventEmitter {
   /** When the orphan reap last listed every account (its first look starts the hour). */
   private orphansSweptAt: number | undefined
   private readonly sleepers = new Set<() => void>()
+  /** Each create backoff's wake, by machine: only its destroy or a stop cuts it short. */
+  private readonly backoffs = new Map<string, () => void>()
+  /**
+   * Machines a create may have made unanswered (a 5xx, or a restart before
+   * the answer): their teardown looks for the droplet by name.
+   */
+  private readonly unanswered = new Set<string>()
   private snapshots: SnapshotUse | undefined
 
   constructor(private readonly options: TestMachinesOptions) {
@@ -517,6 +536,28 @@ export class TestMachines extends EventEmitter {
       }
       const timer = setTimeout(wake, ms)
       this.sleepers.add(wake)
+    })
+  }
+
+  /**
+   * A create's backoff: a timer of its own, which `outboundConnected` and
+   * other machines' destroys leave running; this machine's destroy or the
+   * master's stop ends it.
+   */
+  private async backoff(id: string, ms: number): Promise<void> {
+    if (this.stopped) return
+    if (this.options.sleep != null) {
+      await this.options.sleep(ms)
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer)
+        if (this.backoffs.get(id) === wake) this.backoffs.delete(id)
+        resolve()
+      }
+      const timer = setTimeout(wake, ms)
+      this.backoffs.set(id, wake)
     })
   }
 
@@ -930,40 +971,20 @@ export class TestMachines extends EventEmitter {
   private async bringUp(
     id: string,
     provider: MachineProvider,
-    make?: () => Promise<{
-      id: string
-      address?: string
-      port?: number
-      status: string
-    }>,
+    make?: () => Promise<MadeMachine>,
   ): Promise<void> {
     const retryMs = this.options.retryMs ?? 5000
     let attached = false
     if (make != null) {
-      // A teardown meanwhile waits until the provider's answer is recorded.
-      let recorded!: () => void
-      this.making.set(id, new Promise<void>((resolve) => (recorded = resolve)))
-      let made
-      try {
-        made = await make()
-      } catch (error) {
-        recorded()
-        this.making.delete(id)
-        await this.destroy(
-          masterActor('master create-failed'),
-          id,
-          `create-failed: ${(error as Error).message}`,
-        )
-        return
-      }
+      const made = await this.makeMachine(id, provider, make)
+      if (made == null) return
       // Recorded even while the master stops, so a restart finds the machine.
       this.db
         .prepare(
           'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
         )
         .run(made.id, made.address ?? null, made.port ?? null, id)
-      recorded()
-      this.making.delete(id)
+      made.recorded()
     }
     for (;;) {
       // A machine creating past stuckMs is the reaper's (testMachines
@@ -1019,6 +1040,106 @@ export class TestMachines extends EventEmitter {
         await this.sleep(retryMs)
       }
     }
+  }
+
+  /**
+   * Has the provider make the machine, trying again after a rate limit or
+   * a provider failure: after the wait the provider asked for, else (or
+   * when that wait would end past the stuck window) min(5 s × 2^(n−1), 60 s)
+   * after the n-th attempt, while the next attempt starts inside the stuck
+   * window. Once a provider failure has been seen, each attempt first looks
+   * for a droplet named with the machine's id under the master's tag (the
+   * answer lost after the provider made it) and adopts it, until a look
+   * finds none. Any other error, or one past the window, destroys the
+   * machine `create-failed`. Undefined
+   * when the machine was destroyed or the master stopped; else the
+   * provider's answer, and `recorded` to call once it is stored.
+   */
+  private async makeMachine(
+    id: string,
+    provider: MachineProvider,
+    make: () => Promise<MadeMachine>,
+  ): Promise<(MadeMachine & { recorded: () => void }) | undefined> {
+    const stuckMs = this.options.stuckMs ?? 15 * 60_000
+    let lookFirst = false
+    for (let attempt = 1; ; attempt++) {
+      // A teardown meanwhile waits until this attempt's answer is recorded;
+      // none waits out the backoff between attempts.
+      let recorded!: () => void
+      this.making.set(id, new Promise<void>((resolve) => (recorded = resolve)))
+      const done = (): void => {
+        recorded()
+        this.making.delete(id)
+      }
+      try {
+        if (lookFirst) {
+          const found = await this.adopted(id, provider)
+          if (found != null) return { ...found, recorded: done }
+          lookFirst = false
+          // Destroyed while the listing ran: no create follows.
+          if (this.creating(id) == null) {
+            done()
+            return undefined
+          }
+        }
+        const made = await make()
+        return { ...made, recorded: done }
+      } catch (error) {
+        done()
+        const message = (error as Error).message
+        const row = this.creating(id)
+        if ((error as ProviderError).kind === 'unavailable') {
+          lookFirst = true
+          this.unanswered.add(id)
+        }
+        if (isTransient(error) && row != null) {
+          const deadline = row.created_at + stuckMs
+          const backoffMs = Math.min(5000 * 2 ** (attempt - 1), 60_000)
+          const hinted = (error as ProviderError).retryAfterMs
+          // A hint past the window is no reason to give up: the backoff is
+          // tried. Nor is one under a second (Retry-After 0, a past date, a
+          // reset behind the master's clock) a wait: retrying at once would
+          // hammer the rate-limited account, so the backoff is waited.
+          const waitMs =
+            hinted != null &&
+            hinted >= MIN_HINT_MS &&
+            this.now() + hinted < deadline
+              ? hinted
+              : backoffMs
+          if (this.now() + waitMs < deadline) {
+            this.lastFailure.set(id, message)
+            this.log(
+              `Test machine ${id}: create attempt ${attempt} failed: ${message}; trying again in ${waitMs / 1000} s`,
+            )
+            await this.backoff(id, waitMs)
+            if (this.creating(id) == null) return undefined
+            continue
+          }
+        }
+        await this.destroy(
+          masterActor('master create-failed'),
+          id,
+          `create-failed: ${message}${attempt > 1 ? ` (after ${attempt} attempts)` : ''}`,
+        )
+        return undefined
+      }
+    }
+  }
+
+  /** The droplet a lost create answer made, named with the machine's id under the master's tag. */
+  private async adopted(
+    id: string,
+    provider: MachineProvider,
+    adopting = true,
+  ): Promise<MadeMachine | undefined> {
+    const found = (
+      await provider.list(`mason-tm-${this.options.masterId}`)
+    ).find((machine) => machine.name === id)
+    if (found != null)
+      this.log(
+        `Test machine ${id}: ${adopting ? 'adopted' : 'destroying'} ${found.id}, made by an unanswered create`,
+      )
+    return found
   }
 
   /** The onward connection authenticated: run the script, or the machine is ready. */
@@ -1277,6 +1398,7 @@ export class TestMachines extends EventEmitter {
     this.emit('destroying', id)
     this.options.onward.close(id)
     for (const wake of [...this.sleepers]) wake()
+    this.backoffs.get(id)?.()
     // A machine the provider is still making is destroyed once it answers.
     await this.making.get(id)
     const row = this.row(id)!
@@ -1287,7 +1409,8 @@ export class TestMachines extends EventEmitter {
           `${id}'s provider ${providerLabel({ name: row.provider, ...(row.account == null ? {} : { account: row.account }) })} is gone; destroy ${row.provider_id} by hand`,
         )
       await provider.destroy(row.provider_id)
-    }
+    } else if (this.unanswered.has(id)) await this.destroyUnanswered(row)
+    this.unanswered.delete(id)
     if (this.stopped) return
     this.db
       .prepare(
@@ -1296,6 +1419,24 @@ export class TestMachines extends EventEmitter {
       .run(this.now(), id)
     this.lastFailure.delete(id)
     this.outputBytes.delete(id)
+  }
+
+  /**
+   * A machine with no provider id whose create may have been made
+   * unanswered: a droplet named with its id under the master's tag is
+   * destroyed. A listing that fails is logged; the orphan reap finds it.
+   */
+  private async destroyUnanswered(row: MachineRow): Promise<void> {
+    const provider = this.providerOf(row)
+    if (provider == null) return
+    try {
+      const found = await this.adopted(row.id, provider, false)
+      if (found != null) await provider.destroy(found.id)
+    } catch (error) {
+      this.log(
+        `Test machine ${row.id}: a droplet an unanswered create made could not be looked for or destroyed; the orphan reap destroys it: ${(error as Error).message}`,
+      )
+    }
   }
 
   /** The machines' spend: hours alive in the span × the stored hourly price. */
@@ -1505,9 +1646,18 @@ export class TestMachines extends EventEmitter {
         for (const provider of providers) {
           for (const machine of await provider.list(tag)) {
             const row = this.row(machine.name)
-            if (row != null && (isLive(row.state) || isHeld(row.state)))
+            // A droplet named for a live, held or destroying machine is
+            // that machine's, unless the machine already has another: a
+            // second droplet made by a create whose answer was lost and
+            // that the adoption listing missed is an orphan.
+            if (
+              row != null &&
+              (isLive(row.state) ||
+                isHeld(row.state) ||
+                row.state === 'destroying') &&
+              (row.provider_id == null || row.provider_id === machine.id)
+            )
               continue
-            if (row != null && row.state === 'destroying') continue
             found.set(`${provider.account} ${machine.id}`, {
               provider,
               account: provider.account!,
@@ -1724,7 +1874,8 @@ export class TestMachines extends EventEmitter {
 
   /**
    * After a restart: a machine the provider was already making goes on
-   * being brought up; one it never got is destroyed; one whose provider is
+   * being brought up; one with no droplet recorded is destroyed, with any
+   * droplet named with its id its unanswered create made; one whose provider is
    * gone is left to be destroyed by hand; a script that was running is
    * lost, so its machine is init-failed.
    */
@@ -1745,6 +1896,8 @@ export class TestMachines extends EventEmitter {
       }
       const provider = this.providerOf(row)
       if (row.provider_id == null || provider == null) {
+        // The create may have been made with its answer lost: the teardown looks.
+        if (row.provider_id == null) this.unanswered.add(row.id)
         this.track(
           this.destroy(
             masterActor('master create-failed'),
@@ -1763,6 +1916,7 @@ export class TestMachines extends EventEmitter {
   async stop(): Promise<void> {
     this.stopped = true
     for (const wake of [...this.sleepers]) wake()
+    for (const wake of [...this.backoffs.values()]) wake()
     this.options.onward.closeAll()
     await Promise.all([...this.tasks])
   }

@@ -4315,10 +4315,13 @@ export const answer: TestMachinePlatforms = {
 - **Providers**, in order: the fixture provider on a master started with
   `--test-endpoints` and a fixture file (`MASON_TEST_MACHINES=<file>`, a
   list of pre-made machines; each free entry is one offer, in the entry's
-  `region`, a slug, or `fixture` when it names none), then each DigitalOcean
-  cloud account the `testMachines` setting names (by default every
-  DigitalOcean account, in stored order). An account with no key is left
-  out; a NoMac account is never a test-machine provider.
+  `region`, a slug, or `fixture` when it names none; an entry's
+  `createFailures`, `[{status, retryAfterSeconds?}]` with status 429, 500,
+  502, 503 or 504, fails its first creates in the master's process in turn
+  as DigitalOcean's answer would, 429 `rate` and a 5xx `unavailable`), then
+  each DigitalOcean cloud account the `testMachines` setting names (by
+  default every DigitalOcean account, in stored order). An account with no
+  key is left out; a NoMac account is never a test-machine provider.
 - **A provider that fails** is left out of that request and listed in
   `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
   error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
@@ -4473,8 +4476,24 @@ machine stays `creating` until the agent has connected.
 | `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
 
-A provider error destroys the machine with reason `create-failed: <error>`;
-no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
+A create the provider answers 429 (`rate`) or 5xx (`unavailable`), or
+cannot be reached for, is tried again: after the wait its `Retry-After`
+(seconds or an HTTP date) asks for, or on a 429 with `ratelimit-remaining`
+0 its `ratelimit-reset`, else (or when that wait is under a second, or would
+end past the window)
+after 5 s, 10 s, 20 s, 40 s, then 60 s each time, counting every attempt
+made, while the next attempt starts within the 15 minutes a machine may stay
+`creating`. Each retry is in the master's log and is the machine's last
+failure. Once a create has failed with a 5xx, each later attempt first lists
+the master's `mason-tm-<master>` droplets and takes the one named with the
+machine's id, should the lost answer have made it, until a listing answers
+without one. A destroy during the wait ends it at once (an outbound agent
+connecting or another machine's destroy does not), and the destroy of a
+machine whose create failed with a 5xx, or that a restart found `creating`
+with no droplet recorded, destroys such a droplet too. Any other provider error, or
+a retry that would start past the window, destroys the machine with reason
+`create-failed: <error>`, followed by ` (after <n> attempts)` when more
+than one ran; no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
 key never matched the pinned key` when only the key was wrong). Once a
 machine has answered, a connection that meets another host key destroys it
 with reason `host-key-mismatch`.
@@ -4503,9 +4522,10 @@ audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
 
 Every 30 s the master's reaper destroys machines past their TTL (reason
 `ttl`) and machines `creating` for 15 minutes (`stuck`). It also destroys
-orphans: droplets tagged `mason-tm-<master>` that no live machine names, in
-the accounts machines were made in, once two listings a tick apart both
-show them.
+orphans: droplets tagged `mason-tm-<master>` that no live machine names, or
+that name a live machine which has a different droplet (a second one made by
+a create whose answer was lost), in the accounts machines were made in, once
+two listings a tick apart both show them.
 
 **`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
 (`testMachines.lease`; default `by=key` and this month, UTC) answers each

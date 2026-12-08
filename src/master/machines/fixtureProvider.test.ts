@@ -10,6 +10,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describe, it } from 'mocha'
+import { ProviderError } from '../cloud/digitalocean.js'
 import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
 import { localOperator } from '../roles.js'
@@ -124,6 +125,36 @@ describe('The fixture provider', () => {
       [
         [{ ...entries(root)[0], region: 7 }],
         /vm-a's region is a region slug, as fixture-a/,
+      ],
+      [
+        [{ ...entries(root)[0], createFailures: { status: 429 } }],
+        /vm-a's createFailures are \{status, retryAfterSeconds\?\}/,
+      ],
+      [
+        [{ ...entries(root)[0], createFailures: [{ status: 404 }] }],
+        /status one of 429, 500, 502, 503, 504/,
+      ],
+      [
+        [{ ...entries(root)[0], createFailures: [null] }],
+        /vm-a's createFailures are/,
+      ],
+      [
+        [
+          {
+            ...entries(root)[0],
+            createFailures: [{ status: 429, retryAfterSeconds: -1 }],
+          },
+        ],
+        /vm-a's createFailures are/,
+      ],
+      [
+        [
+          {
+            ...entries(root)[0],
+            createFailures: [{ status: 429, retryAfterSeconds: '3' }],
+          },
+        ],
+        /vm-a's createFailures are/,
       ],
     ]
     for (const [value, sentence] of cases) {
@@ -240,6 +271,62 @@ describe('The fixture provider', () => {
       listPlatforms(gathered, 'fixture').map((platform) => platform.os),
       ['debian'],
     )
+  })
+
+  it('U3.9 fails an entry’s first creates by its createFailures, as DigitalOcean’s status would, then makes it', async () => {
+    const root = dir()
+    const [entry] = entries(root)
+    const file = path.join(root, 'failures.json')
+    writeFileSync(
+      file,
+      JSON.stringify([
+        {
+          ...entry,
+          createFailures: [
+            { status: 429, retryAfterSeconds: 3 },
+            { status: 503 },
+            { status: 500, retryAfterSeconds: 0 },
+            { status: 502 },
+            { status: 504 },
+          ],
+        },
+      ]),
+    )
+    const provider = new FixtureProvider(readFixtureFile(file))
+    const [offer] = (await provider.platforms()).offers
+    const spec = {
+      name: 'tm-aaaaaaaaaa',
+      region: 'fixture',
+      size: 'vm-a',
+      image: 'vm-a',
+      tags: [],
+      userData: 'data',
+    }
+    const answers: Array<[string, number, number | undefined]> = []
+    for (let i = 0; i < 5; i++) {
+      const error = await provider.create(spec, offer!).then(
+        () => assert.fail('made'),
+        (thrown: unknown) => thrown as ProviderError,
+      )
+      assert(error instanceof ProviderError)
+      assert.equal(
+        error.message,
+        `Fixture machine vm-a: create answered ${error.status}`,
+      )
+      answers.push([error.kind, error.status!, error.retryAfterMs])
+      // A failed create leaves the entry free.
+      assert.equal((await provider.platforms()).offers.length, 1)
+    }
+    assert.deepEqual(answers, [
+      ['rate', 429, 3000],
+      ['unavailable', 503, undefined],
+      ['unavailable', 500, 0],
+      ['unavailable', 502, undefined],
+      ['unavailable', 504, undefined],
+    ])
+    const made = await provider.create(spec, offer!)
+    assert.equal(made.address, '127.0.0.1')
+    assert.equal(readFileSync(path.join(root, 'a.userdata'), 'utf8'), 'data')
   })
 
   it('frees the entry when its bootstrap fails', async () => {

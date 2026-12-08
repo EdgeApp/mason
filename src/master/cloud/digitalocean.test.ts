@@ -40,8 +40,15 @@ class FakeApi {
   holdTypes = new Set<string>()
   /** The next actions' `started_at`; now when unset. */
   actionStart: string | undefined
-  /** The next response's status and message, once. */
-  fail: { status: number; message: string } | undefined
+  /** The next response's status, message and extra headers, once; `raw` sends that body as HTML instead. */
+  fail:
+    | {
+        status: number
+        message: string
+        headers?: Record<string, string>
+        raw?: string
+      }
+    | undefined
   private next = 100
 
   async start(): Promise<void> {
@@ -58,14 +65,30 @@ class FakeApi {
           body,
           auth: req.headers.authorization ?? '',
         })
-        const send = (status: number, value?: unknown): void => {
-          res.writeHead(status, { 'Content-Type': 'application/json' })
+        const send = (
+          status: number,
+          value?: unknown,
+          headers: Record<string, string> = {},
+        ): void => {
+          res.writeHead(status, {
+            'Content-Type': 'application/json',
+            ...headers,
+          })
           res.end(value == null ? '' : JSON.stringify(value))
         }
         if (this.fail != null) {
           const failure = this.fail
           this.fail = undefined
-          send(failure.status, { id: 'error', message: failure.message })
+          if (failure.raw != null) {
+            res.writeHead(failure.status, { 'Content-Type': 'text/html' })
+            res.end(failure.raw)
+            return
+          }
+          send(
+            failure.status,
+            { id: 'error', message: failure.message },
+            failure.headers,
+          )
           return
         }
         const route = `${req.method} ${url.pathname}`
@@ -753,6 +776,134 @@ describe('DigitalOcean provider', () => {
     )
   })
 
+  it('U3.1 reads how long a 429 or 503 asks to wait: Retry-After seconds or date, else a spent 429’s ratelimit-reset', async () => {
+    const now = Date.UTC(2026, 11, 7, 12)
+    const timed = new DigitalOcean(
+      't',
+      api.base,
+      async () => undefined,
+      () => now,
+    )
+    const waited = async (
+      status: number,
+      headers: Record<string, string>,
+    ): Promise<ProviderError> => {
+      api.fail = { status, message: 'slow down', headers }
+      const error = await timed.priceHourly('x').then(
+        () => assert.fail('resolved'),
+        (thrown: unknown) => thrown,
+      )
+      assert(error instanceof ProviderError)
+      return error
+    }
+    const seconds = await waited(429, { 'Retry-After': '7' })
+    assert.equal(seconds.kind, 'rate')
+    assert.equal(seconds.status, 429)
+    assert.equal(seconds.retryAfterMs, 7000)
+    assert.equal(
+      (
+        await waited(429, {
+          'Retry-After': new Date(now + 12_000).toUTCString(),
+        })
+      ).retryAfterMs,
+      12_000,
+    )
+    // A date already past waits nothing.
+    assert.equal(
+      (
+        await waited(429, {
+          'Retry-After': new Date(now - 60_000).toUTCString(),
+        })
+      ).retryAfterMs,
+      0,
+    )
+    const spent = { 'ratelimit-remaining': '0' }
+    assert.equal(
+      (
+        await waited(429, {
+          ...spent,
+          'ratelimit-reset': String(now / 1000 + 30),
+        })
+      ).retryAfterMs,
+      30_000,
+    )
+    assert.equal(
+      (
+        await waited(429, {
+          ...spent,
+          'ratelimit-reset': String(now / 1000 - 30),
+        })
+      ).retryAfterMs,
+      0,
+    )
+    // An unreadable Retry-After falls back to ratelimit-reset, then to none.
+    assert.equal(
+      (
+        await waited(429, {
+          ...spent,
+          'Retry-After': 'soon',
+          'ratelimit-reset': String(now / 1000 + 4),
+        })
+      ).retryAfterMs,
+      4000,
+    )
+    // ratelimit-reset rides on every answer: a burst 429 with allowance
+    // left, or a 503, does not wait for it.
+    const reset = { 'ratelimit-reset': String(now / 1000 + 3000) }
+    assert.equal(
+      (await waited(429, { ...reset, 'ratelimit-remaining': '4000' }))
+        .retryAfterMs,
+      undefined,
+    )
+    assert.equal((await waited(429, reset)).retryAfterMs, undefined)
+    assert.equal(
+      (await waited(503, { ...reset, 'ratelimit-remaining': '0' }))
+        .retryAfterMs,
+      undefined,
+    )
+    assert.equal((await waited(429, {})).retryAfterMs, undefined)
+    const down = await waited(503, { 'Retry-After': '2' })
+    assert.equal(down.kind, 'unavailable')
+    assert.equal(down.retryAfterMs, 2000)
+    // Only a 429 or a 503 carries it.
+    assert.equal(
+      (await waited(500, { 'Retry-After': '2' })).retryAfterMs,
+      undefined,
+    )
+  })
+
+  it('U3.1 maps a refusal whose body is not JSON (an edge’s HTML 502 or 504) by its status', async () => {
+    for (const [status, kind] of [
+      [502, 'unavailable'],
+      [504, 'unavailable'],
+      [429, 'rate'],
+      [403, 'auth'],
+    ] as const) {
+      api.fail = {
+        status,
+        message: '',
+        raw: '<html><body>Bad Gateway</body></html>',
+      }
+      await assert.rejects(
+        provider.create({
+          name: 'x',
+          region: 'nyc3',
+          size: 's',
+          image: 'x',
+          tags: [],
+          userData: '',
+        }),
+        (error: unknown) => {
+          assert(error instanceof ProviderError)
+          assert.equal(error.kind, kind)
+          assert.equal(error.status, status)
+          assert.equal(error.message, `DigitalOcean POST /droplets: ${status}`)
+          return true
+        },
+      )
+    }
+  })
+
   it('U3.4 lists the regions, sizes and images a pool may use', async () => {
     assert.deepEqual(await provider.catalog(), {
       regions: [{ slug: 'sfo3', name: 'San Francisco 3' }],
@@ -1228,7 +1379,11 @@ describe('DigitalOcean reserved IPs and A records', () => {
       droplet: null,
       lockedReads: 0,
     })
-    api.ips.set('203.0.113.11', { region: 'sfo3', droplet: 42, lockedReads: 0 })
+    api.ips.set('203.0.113.11', {
+      region: 'sfo3',
+      droplet: 42,
+      lockedReads: 0,
+    })
     reset()
     assert.deepEqual(await provider.reservedIps(), [
       { ip: '203.0.113.10', region: 'nyc3', locked: false },
@@ -1384,7 +1539,11 @@ describe('DigitalOcean reserved IPs and A records', () => {
   })
 
   it('unassigns through an action; an IP on no droplet, or none at all, is done', async () => {
-    api.ips.set('203.0.113.11', { region: 'sfo3', droplet: 42, lockedReads: 0 })
+    api.ips.set('203.0.113.11', {
+      region: 'sfo3',
+      droplet: 42,
+      lockedReads: 0,
+    })
     reset()
     await provider.unassignReservedIp('203.0.113.11')
     assert.equal(api.ips.get('203.0.113.11')!.droplet, null)
