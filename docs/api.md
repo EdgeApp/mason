@@ -5455,6 +5455,21 @@ export const snapshot: TestSnapshot = {
 reaper). `regions`, `sizeGb` and
 `minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
 machine state before the hold; `ttlHours` is the TTL in force.
+`regions` grows as the snapshot is copied to other regions; `transfers`
+lists those copies, newest first, and is absent until one is asked for:
+
+```ts
+import type { TestSnapshotTransfer } from "@mason/api";
+
+export const transfers: TestSnapshotTransfer[] = [
+  {
+    region: "sfo3",
+    state: "done",
+    startedAt: 1796031000000,
+    endedAt: 1796031240000,
+  },
+];
+```
 
 ### Reading and deleting
 
@@ -5470,8 +5485,10 @@ machine state before the hold; `ttlHours` is the TTL in force.
   snapshot `deleting`, then deletes it at DigitalOcean and makes it
   `deleted`; its name is free at once. A `failed` snapshot with no disk is
   `deleted` at once. A `creating` snapshot is 409 `Snapshot <id> is
-  creating`, and one in use 409 `Snapshot <id> is in use by <machine>`. A
-  provider failure leaves it `deleting`; deleting it again retries.
+  creating`, one in use 409 `Snapshot <id> is in use by <machine>`, and one
+  being copied to another region 409 `Snapshot <id> is being copied to
+  <region>`. A provider failure leaves it `deleting`; deleting it again
+  retries.
 
 A key without `testMachines.lease` is 403 on every snapshot route before
 any id or body is read. Each snapshot taken and deleted writes an audit row,
@@ -5606,19 +5623,69 @@ export const request: TestMachineRequest = {
   `testSnapshot.use` with the snapshot as target, each with the caller's
   label as `via`.
 
+### Copying a snapshot to another region
+
+**`POST /api/v2/snapshots/:id/regions`** (`testMachines.lease`) takes
+`{region}` and copies an available snapshot (by id or live name) to another
+region of its cloud account, with DigitalOcean's image `transfer` action. It
+answers 202 with the snapshot, its new copy `running` first in `transfers`.
+The permission is checked before the body is read. When the copy is done,
+the region is in the snapshot's `regions`, and a machine is made there with
+`fromSnapshot` and that `region`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"region":"sfo3"}' \
+  "$MASON/api/v2/snapshots/before-upgrade/regions"
+```
+
+```ts
+import type { TestSnapshotTransferRequest } from "@mason/api";
+
+export const request: TestSnapshotTransferRequest = { region: "sfo3" };
+```
+
+- **`region`** is a region slug, as `sfo3` (else 400 `region is a region
+  slug, as sfo3`); any other body field is 400.
+- **Refusals,** in this order: the budget, spent (409 `The monthly cloud
+  budget of $<n> is spent`) or unreadable (503); an unknown or deleted
+  snapshot (404 `No snapshot <s>`); one that is not `available` (409
+  `Snapshot <id> is <state>`); one already in the region, its own
+  `region` included (409 `Snapshot <id> is already in <region>`); one being copied (409 `Snapshot <id> is being
+  copied to <region>`, one copy at a time); its cloud account without a key
+  (409); a region the account's catalog does not list (422 `<account> has no
+  region <region>`), or a catalog that cannot be read (502).
+- **The copy.** `transfers[].state` is `running`, then `done`, or `failed`
+  with `reason` (the provider's sentence). A done copy re-reads the
+  snapshot's regions from DigitalOcean. A failed one leaves `regions` as
+  they were; asking again starts a new copy. A poll of the action or a
+  listing that DigitalOcean rate-limits or fails is asked again, as for a
+  snapshot. A copy not done six hours after its action started is done
+  when DigitalOcean's listing already has the snapshot in the region, and
+  fails otherwise.
+- **Use.** An accepted copy sets the snapshot's `expiresAt` to now plus its
+  TTL. While it runs, the snapshot cannot be deleted and the reaper leaves
+  it, even past its expiry.
+- **A master restart.** The action's id is saved as soon as it is posted,
+  and a restarted master resumes waiting for it. A copy whose action was
+  never posted fails, `The master restarted before the action was sent`.
+- **Audit.** Each accepted copy writes `testSnapshot.transfer`, with the
+  snapshot as target and the caller's label as `via`.
+
 ### Expiry, the reaper and spend
 
 A snapshot's TTL is its `ttlHours`, else `testMachines.snapshotTtlHours`
 (168 by default), at most 720 hours. Taking it, a restore from it and a
 machine made from it each set its `expiresAt` to now plus that TTL, so the
-TTL measures the time since the snapshot was last used: a shared snapshot
+TTL measures the time since the snapshot was last used (a copy to another
+region is a use too): a shared snapshot
 in use stays, one nobody uses expires. Reading and listing do not renew it.
 
 The master's reaper (every 30 s) deletes:
 
 - **expired snapshots**: an `available` snapshot past its `expiresAt`, and
-  not in use (a restore running from it, or a machine being made from it),
-  becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
+  not in use (a restore running from it, or a machine being made from it)
+  and not being copied to another region, becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
   is `testSnapshot.delete` with `via` `reaper ttl`. A `failed` snapshot
   holds no disk and is left as it is.
 - **failed deletes**: a `deleting` snapshot whose provider delete failed is
@@ -5638,10 +5705,14 @@ account, deletes nothing.
 Snapshot storage is billed to the Mason instance as a whole: each
 snapshot costs its `sizeGb` × $0.06 a month, from when it became
 `available` until it is `deleted`, counted in `cloud.monthlyBudget` with
-the pools and test machines. A snapshot is refused once that budget is
-spent; a restore costs nothing and is not. `GET
+the pools and test machines. Each copy to another region is billed as
+storage of its own, at the same size and price, from when the copy was
+`done` until the snapshot is `deleted`. A snapshot or a copy is refused once
+that budget is spent; a restore costs nothing and is not. `GET
 /api/v2/test-machines/spend` answers the month's snapshots as one
-`snapshots: {count, dollars}` line beside the per-key or per-project rows,
+`snapshots: {count, dollars}` line beside the per-key or per-project rows
+(`count` is the snapshots stored, each once whatever its copies; `dollars`
+includes the copies),
 and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
 
 ### mason machine snapshot and mason snapshot
@@ -5711,5 +5782,31 @@ snapshot (id, name, machine, platform, region, size in GB, state, expiry,
 creator); `mason snapshot show <s> [--json]` one; `mason snapshot delete
 <s> [--no-wait]` deletes one and waits until it is `deleted`. `<s>` is a
 snapshot id (`ts-…`), or the name of a snapshot being taken or available;
-use the id for a failed or deleting one. All of them run over HTTPS only; a
-control socket is exit 2.
+use the id for a failed or deleting one. `mason snapshot show` prints a
+`copy` line for each copy to another region (`<region> <state> <started>`,
+and the reason when it failed).
+
+`mason snapshot transfer <s> <region> [--no-wait]` copies a snapshot to
+another region: it prints `<id> copying to <region>`, then reads the
+snapshot every 5 seconds for up to six hours, as long as the master waits
+for the copy, and prints `<id> in <region>` once the copy is done (exit 0).
+A failed copy is exit 1, `Copy to <region> failed: <reason>`; one still
+running after the six hours is exit 1, `<id> is still copying to <region>:
+mason snapshot show <id>`; a master lost during
+the wait is exit 1, `Lost the master; the copy goes on: mason snapshot show
+<id>`. `--no-wait` stops after the first line.
+
+```sh
+mason snapshot transfer before-upgrade sfo3
+mason machine create --from-snapshot before-upgrade --region sfo3 --ttl 1h
+```
+
+```
+ts-abcdefghij copying to sfo3
+ts-abcdefghij in sfo3
+tm-cdefghijkl
+creating
+ready
+```
+
+All of them run over HTTPS only; a control socket is exit 2.

@@ -6,6 +6,7 @@ import type {
   TestSnapshot,
   TestSnapshotMode,
   TestSnapshotState,
+  TestSnapshotTransfer,
 } from '../../shared/api/index.js'
 import { Conflict, NotFound } from '../api.js'
 import {
@@ -50,6 +51,7 @@ import {
   MAX_SNAPSHOT_TTL_HOURS,
   type TestMachinesSetting,
 } from './settings.js'
+import { regionOf } from './catalog.js'
 import type { ReapSource } from './reaper.js'
 import {
   hoursWithin,
@@ -106,6 +108,31 @@ export interface RestoreRow {
   reason: string | null
   started_at: number
   ended_at: number | null
+}
+
+/** One `test_snapshot_transfers` row: a copy of a snapshot to another region. */
+export interface TransferRow {
+  id: number
+  snapshot: string
+  region: string
+  actor: string
+  action_id: string | null
+  state: 'running' | 'done' | 'failed'
+  reason: string | null
+  started_at: number
+  ended_at: number | null
+}
+
+/**
+ * The regions a snapshot is in, as the provider listed them. A snapshot
+ * from before regions were kept (NULL) is in the region it was taken in;
+ * one with no image (creating, or failed before the provider made one) is
+ * in none.
+ */
+function regionsOf(row: SnapshotRow): string[] {
+  if (row.regions != null) return JSON.parse(row.regions) as string[]
+  // No image yet (creating, or failed before the provider made one): none.
+  return row.provider_id == null ? [] : [row.region]
 }
 
 /** Why a restore failed when its machine went away during it. */
@@ -180,6 +207,39 @@ export function restoreRequest(input: unknown): { snapshot: string } {
   return { snapshot: body.snapshot }
 }
 
+/**
+ * How long a copy to another region is waited for, from its action's
+ * start: six hours, as a large image's copy can outlast an hour.
+ */
+export const TRANSFER_MS = 6 * ACTION_MS
+
+/** Checks a transfer body, `{region}`; every refusal is a 400 sentence. */
+export function transferRequest(input: unknown): { region: string } {
+  const body = (input ?? {}) as Record<string, unknown>
+  if (typeof body !== 'object' || Array.isArray(body))
+    throw new Error('A transfer request is a JSON object')
+  for (const field of Object.keys(body))
+    if (field !== 'region')
+      throw new Error(`A transfer request has no field ${field.slice(0, 40)}`)
+  return { region: regionOf(body.region) }
+}
+
+/** A snapshot's copies, newest first, as the answer's `transfers`; nothing when none. */
+function transfersOf(rows: TransferRow[]): {
+  transfers?: TestSnapshotTransfer[]
+} {
+  if (rows.length === 0) return {}
+  return {
+    transfers: rows.map((row) => ({
+      region: row.region,
+      state: row.state,
+      ...(row.reason == null ? {} : { reason: row.reason }),
+      startedAt: row.started_at,
+      ...(row.ended_at == null ? {} : { endedAt: row.ended_at }),
+    })),
+  }
+}
+
 /** `ts-` and ten lowercase base32 characters. */
 export function snapshotId(): string {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
@@ -234,6 +294,12 @@ export class TestSnapshots implements SnapshotUse {
   private readonly tasks = new Set<Promise<void>>()
   /** Provider deletes running, by snapshot id. */
   private readonly deletes = new Map<string, Promise<void>>()
+  /**
+   * Copies a restart left `running`, with their action sent, whose
+   * account had no key: the reaper's `transfer` source resumes each once
+   * the key is back.
+   */
+  private readonly stranded = new Set<number>()
   /** The orphan pass's previous listing: `<account> <provider id>`. */
   private previousOrphans = new Set<string>()
 
@@ -295,7 +361,10 @@ export class TestSnapshots implements SnapshotUse {
   }
 
   /** The answer for a row: never a provider id, an action id or a key. */
-  view(row: SnapshotRow): TestSnapshot {
+  view(
+    row: SnapshotRow,
+    transfers: TransferRow[] = this.transferRows(row.id),
+  ): TestSnapshot {
     return {
       id: row.id,
       name: row.name,
@@ -306,7 +375,7 @@ export class TestSnapshots implements SnapshotUse {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       region: row.region,
-      regions: row.regions == null ? [] : (JSON.parse(row.regions) as string[]),
+      regions: regionsOf(row),
       size: row.size,
       ...(row.size_gb == null ? {} : { sizeGb: row.size_gb }),
       ...(row.min_disk_gb == null ? {} : { minDiskGb: row.min_disk_gb }),
@@ -321,7 +390,34 @@ export class TestSnapshots implements SnapshotUse {
       ...(row.completed_at == null ? {} : { completedAt: row.completed_at }),
       expiresAt: row.expires_at,
       ...(row.deleted_at == null ? {} : { deletedAt: row.deleted_at }),
+      ...transfersOf(transfers),
     }
+  }
+
+  /** A snapshot's copies, newest first. */
+  private transferRows(id: string): TransferRow[] {
+    return this.db
+      .prepare(
+        'SELECT * FROM test_snapshot_transfers WHERE snapshot=? ORDER BY started_at DESC, id DESC',
+      )
+      .all(id) as unknown as TransferRow[]
+  }
+
+  transferRow(id: number): TransferRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM test_snapshot_transfers WHERE id=?')
+      .get(id) as TransferRow | undefined
+  }
+
+  /** The region a snapshot is being copied to, while a copy runs. */
+  private copying(id: string): string | undefined {
+    return (
+      this.db
+        .prepare(
+          "SELECT region FROM test_snapshot_transfers WHERE snapshot=? AND state='running' ORDER BY id LIMIT 1",
+        )
+        .get(id) as { region: string } | undefined
+    )?.region
   }
 
   /** A snapshot by id or live name; 404 "No snapshot <s>" otherwise. */
@@ -344,7 +440,24 @@ export class TestSnapshots implements SnapshotUse {
         query.machine ?? null,
         query.deleted === true ? 1 : 0,
       ) as unknown as SnapshotRow[]
-    return rows.map((row) => this.view(row))
+    // Every listed snapshot's copies in one query, not one per snapshot.
+    const copies = new Map<string, TransferRow[]>()
+    for (const transfer of this.db
+      .prepare(
+        `SELECT t.* FROM test_snapshot_transfers t JOIN test_snapshots s ON s.id=t.snapshot
+         WHERE (? IS NULL OR s.machine=?) AND (?=1 OR s.state<>'deleted')
+         ORDER BY t.started_at DESC, t.id DESC`,
+      )
+      .all(
+        query.machine ?? null,
+        query.machine ?? null,
+        query.deleted === true ? 1 : 0,
+      ) as unknown as TransferRow[]) {
+      const list = copies.get(transfer.snapshot)
+      if (list == null) copies.set(transfer.snapshot, [transfer])
+      else list.push(transfer)
+    }
+    return rows.map((row) => this.view(row, copies.get(row.id) ?? []))
   }
 
   /**
@@ -877,12 +990,11 @@ export class TestSnapshots implements SnapshotUse {
         422,
         `Snapshot ${found.id} is ${found.os} ${found.version} ${found.arch}, which does not satisfy ${request.os}@${request.version ?? '*'}${request.arch == null ? '' : ` on ${request.arch}`}`,
       )
-    const regions =
-      found.regions == null ? [] : (JSON.parse(found.regions) as string[])
+    const regions = regionsOf(found)
     if (request.region != null && !regions.includes(request.region))
       throw new MachineRefusal(
         422,
-        `Snapshot ${found.id} is in ${regions.length === 0 ? 'no region' : regions.join(', ')}, not ${request.region}; copy it there with mason snapshot transfer`,
+        `Snapshot ${found.id} is in ${regions.join(', ')}, not ${request.region}; copy it there with mason snapshot transfer`,
       )
     const account = found.account
     const provider = this.options.providers
@@ -955,6 +1067,227 @@ export class TestSnapshots implements SnapshotUse {
       if (error instanceof NoPlatform)
         throw new MachineRefusal(422, error.message, [])
       throw error
+    }
+  }
+
+  /** The cloud provider that copies a snapshot: its account's, while it has a key. */
+  private transferCloud(row: SnapshotRow): CloudProvider {
+    const cloud =
+      row.account == null ? undefined : this.options.cloudOf(row.account)
+    if (cloud == null)
+      throw new Conflict(
+        `Snapshot ${row.id}'s cloud account ${row.account ?? '-'} has no key`,
+      )
+    if (
+      cloud.startTransfer == null ||
+      cloud.waitAction == null ||
+      cloud.catalog == null
+    )
+      throw new Conflict(`Snapshot ${row.id}'s provider copies no snapshots`)
+    return cloud
+  }
+
+  /** Refuses a copy of a snapshot that is not available, is in the region already, or is being copied. */
+  private transferable(row: SnapshotRow, region: string): void {
+    if (row.state === 'deleted') throw new NotFound(`No snapshot ${row.id}`)
+    if (row.state !== 'available')
+      throw new Conflict(`Snapshot ${row.id} is ${row.state}`)
+    if (regionsOf(row).includes(region))
+      throw new Conflict(`Snapshot ${row.id} is already in ${region}`)
+    const copying = this.copying(row.id)
+    if (copying != null)
+      throw new Conflict(`Snapshot ${row.id} is being copied to ${copying}`)
+  }
+
+  /**
+   * `POST /api/v2/snapshots/:id/regions` `{region}`: copies an available
+   * snapshot to another region of its account. The budget is checked
+   * first ($0 reserves nothing); then the snapshot (404 none or deleted,
+   * 409 not available, already in the region or being copied), its
+   * account's key, and the account's catalog (422 for a region it does
+   * not list, 502 when it cannot be read). After the last `await`, one synchronous transaction
+   * checks the snapshot again, writes the `running` row, renews the
+   * expiry (a copy is a use) and audits `testSnapshot.transfer`. The copy
+   * runs in the background; the answer is the snapshot (202).
+   */
+  async transfer(
+    actor: Actor,
+    key: string,
+    input: unknown,
+  ): Promise<TestSnapshot> {
+    const request = transferRequest(input)
+    await this.options.spend.checkBudget(
+      this.options.budget(),
+      'testSnapshots',
+      0,
+    )
+    const found = this.find(key)
+    if (found == null) throw new NotFound(`No snapshot ${key}`)
+    this.transferable(found, request.region)
+    const cloud = this.transferCloud(found)
+    let regions: string[]
+    try {
+      regions = (await cloud.catalog!()).regions.map((region) => region.slug)
+    } catch (error) {
+      throw new MachineRefusal(
+        502,
+        `Cloud account ${found.account ?? '-'} did not answer: ${(error as Error).message}`,
+      )
+    }
+    if (!regions.includes(request.region))
+      throw new MachineRefusal(
+        422,
+        `${found.account ?? '-'} has no region ${request.region}`,
+      )
+    const transfer = this.options.database.transaction((): number => {
+      const row = this.row(found.id)!
+      this.transferable(row, request.region)
+      const now = this.now()
+      const inserted = this.db
+        .prepare(
+          "INSERT INTO test_snapshot_transfers(snapshot,region,actor,state,started_at) VALUES(?,?,?,'running',?)",
+        )
+        .run(row.id, request.region, actor.label, now)
+      // A copy is a use: the snapshot lives a TTL from now.
+      this.db
+        .prepare('UPDATE test_snapshots SET expires_at=? WHERE id=?')
+        .run(now + this.ttlHours(row) * 3_600_000, row.id)
+      this.options.database.audit(actor, 'testSnapshot.transfer', row.id)
+      return Number(inserted.lastInsertRowid)
+    })
+    this.track(this.runTransfer(transfer))
+    return this.view(this.row(found.id)!)
+  }
+
+  /** Copies a snapshot: the action, its id saved at once, then the wait and the regions. */
+  private async runTransfer(id: number): Promise<void> {
+    const transfer = this.transferRow(id)!
+    const snapshot = this.row(transfer.snapshot)!
+    try {
+      try {
+        const cloud = this.transferCloud(snapshot)
+        const action = await cloud.startTransfer!(
+          snapshot.provider_id!,
+          transfer.region,
+        )
+        // Saved even while the master stops, so the next start resumes it.
+        this.db
+          .prepare('UPDATE test_snapshot_transfers SET action_id=? WHERE id=?')
+          .run(action.actionId, id)
+        this.live()
+        await this.finishTransfer(id, cloud, action.actionId)
+      } catch (error) {
+        this.live()
+        this.failTransfer(id, (error as Error).message)
+      }
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+    }
+  }
+
+  /**
+   * Waits for a copy's action, up to `TRANSFER_MS` from its start, then
+   * stores the snapshot's regions from the provider's listing (asked again
+   * while it is rate-limited or failing), with the copy's region, and ends
+   * the copy `done` in the same write. A wait that runs out is done all the
+   * same when the provider's listing already has the snapshot in the region.
+   */
+  private async finishTransfer(
+    id: number,
+    cloud: CloudProvider,
+    actionId: string,
+  ): Promise<void> {
+    try {
+      await cloud.waitAction!(actionId, this.signal, TRANSFER_MS)
+    } catch (error) {
+      this.live()
+      if (!(error instanceof ProviderError && error.kind === 'unavailable'))
+        throw error
+      const transfer = this.transferRow(id)!
+      const snapshot = this.row(transfer.snapshot)!
+      const listed = await this.listed(cloud, snapshot.provider_name)
+      if (listed?.regions?.includes(transfer.region) !== true) throw error
+    }
+    this.live()
+    const transfer = this.transferRow(id)!
+    const row = this.row(transfer.snapshot)!
+    const found = await this.listed(cloud, row.provider_name)
+    if (found == null)
+      throw new ProviderError(
+        `Snapshot ${row.provider_name} is missing after its copy to ${transfer.region} completed`,
+        'other',
+      )
+    const before = found.regions ?? regionsOf(row)
+    const regions = before.includes(transfer.region)
+      ? before
+      : [...before, transfer.region]
+    this.options.database.transaction((): void => {
+      this.db
+        .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
+        .run(JSON.stringify(regions), row.id)
+      this.db
+        .prepare(
+          "UPDATE test_snapshot_transfers SET state='done', ended_at=? WHERE id=? AND state='running'",
+        )
+        .run(this.now(), id)
+    })
+  }
+
+  /** A copy that is still `running` fails with a reason. */
+  private failTransfer(id: number, reason: string): void {
+    this.live()
+    this.db
+      .prepare(
+        "UPDATE test_snapshot_transfers SET state='failed', reason=?, ended_at=? WHERE id=? AND state='running'",
+      )
+      .run(reason, this.now(), id)
+  }
+
+  /**
+   * Finishes a copy a restart left `running`: one with its action waits
+   * for it as the master would have (once its account has a key again,
+   * when it has none); one without fails, as nothing lists an image's
+   * actions to adopt.
+   */
+  private async resumeTransfer(row: TransferRow): Promise<void> {
+    try {
+      const snapshot = this.row(row.snapshot)!
+      const cloud =
+        snapshot.account == null
+          ? undefined
+          : this.options.cloudOf(snapshot.account)
+      if (cloud?.waitAction == null) {
+        const reason = `The copy of ${row.snapshot} to ${row.region} cannot be resumed: cloud account ${snapshot.account ?? '-'} has no key`
+        this.log(reason)
+        // A sent action copies the image all the same: the copy stays
+        // `running` (holding the snapshot from delete and the reaper) until
+        // the account's key is back and the reaper's `transfer` source
+        // resumes it.
+        if (row.action_id != null) this.stranded.add(row.id)
+        else this.failTransfer(row.id, reason)
+        return
+      }
+      if (row.action_id == null) {
+        this.log(
+          `No action to resume for the copy of ${row.snapshot} to ${row.region}`,
+        )
+        this.failTransfer(
+          row.id,
+          'The master restarted before the action was sent',
+        )
+        return
+      }
+      this.log(
+        `Resuming the copy of ${row.snapshot} to ${row.region} (action ${row.action_id})`,
+      )
+      try {
+        await this.finishTransfer(row.id, cloud, row.action_id)
+      } catch (error) {
+        this.live()
+        this.failTransfer(row.id, (error as Error).message)
+      }
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
     }
   }
 
@@ -1087,8 +1420,8 @@ export class TestSnapshots implements SnapshotUse {
   }
 
   /**
-   * `DELETE /api/v2/snapshots/:id`: any snapshot but one being taken or in
-   * use. The check and the write of `deleting` are one synchronous
+   * `DELETE /api/v2/snapshots/:id`: any snapshot but one being taken, in
+   * use or being copied to another region. The check and the write of `deleting` are one synchronous
    * transaction; a failed snapshot with no provider id is `deleted` at once.
    */
   delete(actor: Actor, key: string): TestSnapshot {
@@ -1109,6 +1442,9 @@ export class TestSnapshots implements SnapshotUse {
       const user = this.user(id)
       if (user != null)
         throw new Conflict(`Snapshot ${id} is in use by ${user}`)
+      const copying = this.copying(id)
+      if (copying != null)
+        throw new Conflict(`Snapshot ${id} is being copied to ${copying}`)
       this.options.database.audit(actor, 'testSnapshot.delete', id)
       if (row.provider_id == null) {
         this.db
@@ -1189,12 +1525,14 @@ export class TestSnapshots implements SnapshotUse {
   /**
    * The reaper's sources, registered after the machines': `retry` (a
    * `deleting` snapshot no delete is running for), `ttl` (an `available`
-   * snapshot past its expiry and not in use; each use renews the expiry,
+   * snapshot past its expiry, not in use and not being copied; each use
+   * renews the expiry,
    * so this ends only snapshots nobody used for their TTL) and `orphan`
    * (this master's provider snapshots, in the accounts the rows name, with
    * no `creating`, `available` or `deleting` row, once two listings a tick
-   * apart both show them). Snapshots have no owner, so there is no owner
-   * pass.
+   * apart both show them) and `transfer` (a copy a restart left `running`
+   * while its account had no key, resumed once the key is back).
+   * Snapshots have no owner, so there is no owner pass.
    */
   reapSources(): Array<ReapSource<never>> {
     const retry: ReapSource<string> = {
@@ -1225,7 +1563,8 @@ export class TestSnapshots implements SnapshotUse {
         (
           this.db
             .prepare(
-              "SELECT id FROM test_snapshots WHERE state='available' AND expires_at<=?",
+              `SELECT id FROM test_snapshots s WHERE state='available' AND expires_at<=?
+               AND NOT EXISTS (SELECT 1 FROM test_snapshot_transfers t WHERE t.snapshot=s.id AND t.state='running')`,
             )
             .all(now) as Array<{ id: string }>
         )
@@ -1239,7 +1578,8 @@ export class TestSnapshots implements SnapshotUse {
           if (
             row?.state !== 'available' ||
             row.expires_at > this.now() ||
-            this.user(id) != null
+            this.user(id) != null ||
+            this.copying(id) != null
           )
             return false
           this.db
@@ -1315,14 +1655,35 @@ export class TestSnapshots implements SnapshotUse {
         )
       },
     }
-    return [retry, ttl, orphan] as unknown as Array<ReapSource<never>>
+    const transfer: ReapSource<TransferRow> = {
+      kind: 'testSnapshots transfer',
+      due: (): TransferRow[] =>
+        [...this.stranded]
+          .map((id) => this.transferRow(id))
+          .filter((row): row is TransferRow => {
+            if (row?.state !== 'running') return false
+            const account = this.row(row.snapshot)?.account
+            return (
+              account != null &&
+              this.options.cloudOf(account)?.waitAction != null
+            )
+          }),
+      reap: async (row): Promise<void> => {
+        // The wait runs on in the background: a copy can take hours.
+        if (this.stranded.delete(row.id))
+          void this.track(this.resumeTransfer(row))
+      },
+    }
+    return [retry, ttl, orphan, transfer] as unknown as Array<ReapSource<never>>
   }
 
   /**
    * Snapshot storage, billed to the Mason instance as a whole: one row per
    * snapshot alive in the span, from `completed_at` (when it has a size)
    * to `deleted_at`, at its size × `SNAPSHOT_GB_MONTH` × its share of the
-   * month's hours. No row has a key or a project.
+   * month's hours; and one row per done copy to another region, item
+   * `<id>@<region>`, priced the same from the copy's `ended_at`. No row
+   * has a key or a project.
    */
   spendSource(): SpendSource {
     return {
@@ -1344,21 +1705,47 @@ export class TestSnapshots implements SnapshotUse {
               completed_at: number
               deleted_at: number | null
             }>
-          ).map((row) => {
-            const hours = hoursWithin(
-              row.completed_at,
-              row.deleted_at ?? end,
-              start,
-              end,
+          )
+            .map((row) => ({ ...row, item: row.id, from: row.completed_at }))
+            .concat(
+              (
+                this.db
+                  .prepare(
+                    `SELECT s.id, t.region, s.size_gb, t.ended_at, s.deleted_at
+                     FROM test_snapshot_transfers t JOIN test_snapshots s ON s.id=t.snapshot
+                     WHERE t.state='done' AND t.ended_at IS NOT NULL AND s.size_gb IS NOT NULL
+                       AND t.ended_at<? AND (s.deleted_at IS NULL OR s.deleted_at>?)
+                     ORDER BY t.id`,
+                  )
+                  .all(end, start) as Array<{
+                  id: string
+                  region: string
+                  size_gb: number
+                  ended_at: number
+                  deleted_at: number | null
+                }>
+              ).map((row) => ({
+                ...row,
+                completed_at: row.ended_at,
+                item: `${row.id}@${row.region}`,
+                from: row.ended_at,
+              })),
             )
-            return {
-              kind: 'testSnapshots',
-              owner: 'instance',
-              hours,
-              dollars: (row.size_gb * SNAPSHOT_GB_MONTH * hours) / monthHours,
-              item: row.id,
-            }
-          }),
+            .map((row) => {
+              const hours = hoursWithin(
+                row.from,
+                row.deleted_at ?? end,
+                start,
+                end,
+              )
+              return {
+                kind: 'testSnapshots',
+                owner: 'instance',
+                hours,
+                dollars: (row.size_gb * SNAPSHOT_GB_MONTH * hours) / monthHours,
+                item: row.item,
+              }
+            }),
         )
       },
     }
@@ -1378,7 +1765,8 @@ export class TestSnapshots implements SnapshotUse {
       (row) => (row.hours ?? 0) > 0,
     )
     return {
-      count: rows.length,
+      // The snapshots stored: a copy's row is its snapshot's, not another.
+      count: new Set(rows.map((row) => row.item!.split('@')[0])).size,
       dollars:
         Math.round(rows.reduce((sum, row) => sum + row.dollars, 0) * 1e6) / 1e6,
     }
@@ -1401,8 +1789,9 @@ export class TestSnapshots implements SnapshotUse {
   /**
    * At master start, in the background: each snapshot still `creating`
    * and each restore still `running` resumes its action (saved, or adopted
-   * from the machine's action list), and a machine held with no open row
-   * is resumed.
+   * from the machine's action list), each copy still `running` resumes its
+   * saved action (or fails without one), and a machine held with no open
+   * row is resumed.
    */
   recover(): Promise<void> {
     return this.track(this.recovering())
@@ -1426,6 +1815,10 @@ export class TestSnapshots implements SnapshotUse {
       .prepare("SELECT * FROM test_restores WHERE state='running'")
       .all() as unknown as RestoreRow[]
     for (const row of restores) void this.track(this.resumeRestore(row))
+    const transfers = this.db
+      .prepare("SELECT * FROM test_snapshot_transfers WHERE state='running'")
+      .all() as unknown as TransferRow[]
+    for (const row of transfers) void this.track(this.resumeTransfer(row))
     for (const machine of held) {
       const latest = this.db
         .prepare(

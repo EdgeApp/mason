@@ -172,6 +172,25 @@ class FakeApi {
               started_at: startedAt,
             },
           })
+        } else if (
+          (match = /^POST \/v2\/images\/(\d+)\/actions$/.exec(route)) != null
+        ) {
+          const id = this.next++
+          const startedAt = this.actionStart ?? new Date().toISOString()
+          this.actions.set(id, { polls: 0, type: body.type, startedAt })
+          // The image gains the region when the copy is posted, as the
+          // listing shows it once the copy completes.
+          const image = this.snapshots.get(match[1]!)
+          if (image != null && !image.regions.includes(body.region))
+            image.regions.push(body.region)
+          send(201, {
+            action: {
+              id,
+              status: 'in-progress',
+              type: body.type,
+              started_at: startedAt,
+            },
+          })
         } else if ((match = /^GET \/v2\/actions\/(\d+)$/.exec(route)) != null) {
           const action = this.actions.get(Number(match[1]))!
           action.polls++
@@ -587,6 +606,38 @@ describe('DigitalOcean provider', () => {
     const powered = api.requests.length
     await provider.powerOn(machine.id)
     assert.deepEqual(api.requests[powered]!.body, { type: 'power_on' })
+  })
+
+  it('U5.2 posts a snapshot’s image transfer to another region without waiting, and waits for it by id', async () => {
+    const machine = await provider.create({
+      name: 'transfer',
+      region: 'nyc3',
+      size: 's-1vcpu-1gb',
+      image: 'x',
+      tags: ['mason-tm-m0'],
+      userData: '',
+    })
+    const taken = await provider.snapshot(machine.id, 'mason-tm-m0-ts-t')
+    const before = api.requests.length
+    const transfer = await provider.startTransfer(taken.id, 'ams3')
+    assert(Number.isFinite(transfer.startedAt))
+    assert.deepEqual(
+      api.requests
+        .slice(before)
+        .map((request) => [request.method, request.path, request.body]),
+      [
+        [
+          'POST',
+          `/v2/images/${taken.id}/actions`,
+          { type: 'transfer', region: 'ams3' },
+        ],
+      ],
+    )
+    await provider.waitAction(transfer.actionId)
+    const listed = (await provider.snapshots()).find(
+      (entry) => entry.id === taken.id,
+    )!
+    assert.deepEqual(listed.regions, ['nyc3', 'sfo3', 'ams3'])
   })
 
   it('fails an errored action, ends a wait an hour after the action’s own start, and stops at once on an abort', async () => {

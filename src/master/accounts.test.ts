@@ -1656,6 +1656,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'GET /api/v2/snapshots': 'testMachines.lease',
       'GET /api/v2/snapshots/:id': 'testMachines.lease',
       'DELETE /api/v2/snapshots/:id': 'testMachines.lease',
+      'POST /api/v2/snapshots/:id/regions': 'testMachines.lease',
       'POST /api/v2/test-machines/:id/restore': 'testMachines.lease',
       // Install apps and Devices are a signed-in person's: a key gets 401.
       'GET /api/v2/catalog/apps': 'builds.read',

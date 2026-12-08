@@ -18,24 +18,31 @@ import (
 const snapshotUsage = `mason snapshot list [--machine <id>] [--deleted] [--json]
    mason snapshot show <s> [--json]
    mason snapshot delete <s> [--no-wait]
+   mason snapshot transfer <s> <region> [--no-wait]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // snapshotLine is the one-line usage a usage error prints.
-const snapshotLine = "mason snapshot list [--machine <id>] [--deleted] | show <s> | delete <s> [--no-wait]"
+const snapshotLine = "mason snapshot list [--machine <id>] [--deleted] | show <s> | delete <s> [--no-wait] | transfer <s> <region> [--no-wait]"
 
 // snapshotArg says what a snapshot argument may be, in every help that takes one.
 const snapshotArg = `<s> is a snapshot id (ts-…), or the name of a snapshot being taken or
 available; use the id for a failed or deleting one.`
 
 func snapshotCommand(version string) *cli.Command {
-	return command("snapshot", "List, show and delete snapshots of test machines", snapshotUsage+`
+	return command("snapshot", "List, show, delete and copy snapshots of test machines", snapshotUsage+`
 
 Snapshots of test machines belong to the Mason instance: any key with
 testMachines.lease lists, shows and deletes every one, whoever took it.
 mason machine snapshot takes one. list prints every snapshot that is not
 deleted (--deleted: those too; --machine: one machine's), show one,
 and delete deletes one and waits until it is deleted (--no-wait: it
-prints the snapshot being deleted).
+prints the snapshot being deleted). transfer copies an available
+snapshot to another region of its cloud account, prints
+"<id> copying to <region>", then reads the snapshot every 5 s for up to
+six hours and prints "<id> in <region>" once the copy is done, or exits 1
+with the reason it failed (--no-wait: it stops after the first line).
+A machine is then made there with mason machine create --from-snapshot
+<s> --region <region>.
 `+snapshotArg+`
 Over HTTPS only: a control socket is refused.`, func(c *cli.Context, argv []string) error {
 		return snapshot(envOf(c, version), argv)
@@ -70,6 +77,28 @@ type testSnapshot struct {
 	CompletedAt *int64   `json:"completedAt"`
 	ExpiresAt   int64    `json:"expiresAt"`
 	DeletedAt   *int64   `json:"deletedAt"`
+	// Transfers are its copies to other regions, newest first.
+	Transfers []snapshotTransfer `json:"transfers"`
+}
+
+// snapshotTransfer is one copy of a snapshot to another region
+// (TestSnapshotTransfer in src/shared/api/snapshots.ts).
+type snapshotTransfer struct {
+	Region    string `json:"region"`
+	State     string `json:"state"`
+	Reason    string `json:"reason"`
+	StartedAt int64  `json:"startedAt"`
+	EndedAt   *int64 `json:"endedAt"`
+}
+
+// transfer is the newest copy to a region, if any.
+func (s testSnapshot) transfer(region string) *snapshotTransfer {
+	for i := range s.Transfers {
+		if s.Transfers[i].Region == region {
+			return &s.Transfers[i]
+		}
+	}
+	return nil
 }
 
 // ended is the state line a snapshot that failed ends with.
@@ -88,6 +117,15 @@ func snapshotPath(s string) string { return snapshotsPath + "/" + url.PathEscape
 // snapshotPoll is how often machine snapshot and snapshot delete ask
 // again; tests shorten it.
 var snapshotPoll = 2 * time.Second
+
+// transferPoll is how often snapshot transfer reads the snapshot, for up
+// to transferWait: the six hours the master waits for a copy's action
+// (TRANSFER_MS in src/master/machines/snapshots.ts), by which time the
+// master has ended the copy done or failed; tests shorten both.
+var (
+	transferPoll = 5 * time.Second
+	transferWait = 6 * time.Hour
+)
 
 func snapshot(env Env, argv []string) error {
 	if len(argv) == 0 {
@@ -118,6 +156,14 @@ func snapshot(env Env, argv []string) error {
 		}
 		if len(a.positional) == 1 {
 			return snapshotDelete(env, a)
+		}
+	case "transfer":
+		a, err := parseArgs(rest, valued(), []string{"--no-wait"})
+		if err != nil {
+			return err
+		}
+		if len(a.positional) == 2 {
+			return snapshotTransferCmd(env, a)
 		}
 	}
 	return snapshotUsageError()
@@ -264,7 +310,56 @@ func snapshotShow(env Env, a *args) error {
 	if s.DeletedAt != nil {
 		field("deleted", machineTime(*s.DeletedAt))
 	}
+	for _, t := range s.Transfers {
+		line := t.Region + " " + t.State + " " + machineTime(t.StartedAt)
+		if t.Reason != "" {
+			line += ": " + t.Reason
+		}
+		field("copy", line)
+	}
 	return w.Flush()
+}
+
+// snapshotTransferCmd is mason snapshot transfer: it asks for a copy of a
+// snapshot in another region and, unless --no-wait, follows it by id.
+func snapshotTransferCmd(env Env, a *args) error {
+	r, err := snapshotRemote(env, a)
+	if err != nil {
+		return err
+	}
+	key, region := a.positional[0], a.positional[1]
+	var s testSnapshot
+	if err := r.json("POST", snapshotPath(key)+"/regions", map[string]string{"region": region}, &s); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(env.Stdout, "%s copying to %s\n", s.ID, region); err != nil {
+		return err
+	}
+	if a.flags["--no-wait"] {
+		return nil
+	}
+	deadline := time.Now().Add(transferWait)
+	for {
+		t := s.transfer(region)
+		switch {
+		case t == nil:
+			return fmt.Errorf("the snapshot answer has no copy to %s", region)
+		case t.State == "done":
+			_, err := fmt.Fprintf(env.Stdout, "%s in %s\n", s.ID, region)
+			return err
+		case t.State == "failed":
+			return cli.Exit(fmt.Sprintf("Copy to %s failed: %s", region, t.Reason), 1)
+		case time.Now().After(deadline):
+			return cli.Exit(fmt.Sprintf("%s is still copying to %s: mason snapshot show %s", s.ID, region, s.ID), 1)
+		}
+		time.Sleep(transferPoll)
+		id := s.ID
+		if _, s, err = snapshotGet(r, id); lost(err) {
+			return cli.Exit(fmt.Sprintf("Lost the master; the copy goes on: mason snapshot show %s", id), 1)
+		} else if err != nil {
+			return err
+		}
+	}
 }
 
 // snapshotDelete is mason snapshot delete.

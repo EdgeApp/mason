@@ -27,6 +27,7 @@ import {
   TestSnapshots,
   type RestoreRow,
   type SnapshotRow,
+  type TransferRow,
 } from './snapshots.js'
 import type {
   MachineProvider,
@@ -302,6 +303,8 @@ describe('Snapshots of test machines', function () {
     })
     assert.match(taken.id, /^ts-[a-z2-7]{10}$/)
     assert.equal(taken.state, 'creating')
+    // No image yet: in no region.
+    assert.deepEqual(taken.regions, [])
     assert.equal(taken.creator, r.lease.actor.label)
     assert.equal('owner' in taken, false)
     assert.equal(taken.expiresAt, r.clock.now() + 48 * HOUR)
@@ -795,6 +798,8 @@ describe('Snapshots of test machines', function () {
       'No snapshot n',
     )
     assert.equal(r.snapshots.get(failed.id).state, 'failed')
+    // Failed before the provider made an image: in no region.
+    assert.deepEqual(r.snapshots.get(failed.id).regions, [])
     r.cloud.errorActions.clear()
     const again = await r.snapshots.take(r.lease.actor, id, { name: 'n' })
     assert.equal(row(r, failed.id).state, 'failed')
@@ -2732,14 +2737,26 @@ describe('Making a test machine from a snapshot', function () {
       MachineRefusal,
       'No region ams3 offers ubuntu@24.04',
     )
+    // A snapshot from before regions were kept is in the region it was
+    // taken in, for --region as for a copy.
+    const taken = r.relay.database.db
+      .prepare('SELECT region FROM test_snapshots WHERE id=?')
+      .get(s) as { region: string }
     r.relay.database.db
-      .prepare('UPDATE test_snapshots SET regions=NULL WHERE id=?')
+      .prepare(
+        "UPDATE test_snapshots SET regions=NULL, region='sfo3' WHERE id=?",
+      )
       .run(s)
+    assert.deepEqual(r.snapshots.get(s).regions, ['sfo3'])
+    assert.equal((await resolve('sfo3')).resolved.offer.region, 'sfo3')
     await rejects(
       resolve('nyc3'),
       MachineRefusal,
-      `Snapshot ${s} is in no region, not nyc3; copy it there with mason snapshot transfer`,
+      `Snapshot ${s} is in sfo3, not nyc3; copy it there with mason snapshot transfer`,
     )
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET region=? WHERE id=?')
+      .run(taken.region, s)
     // Through create: the machine is made in the region asked.
     r.relay.database.db
       .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
@@ -3473,5 +3490,575 @@ describe('Snapshot expiry, the reaper and spend', function () {
     r.budget.dollars = 3
     const taken = await r.snapshots.take(r.lease.actor, a, {})
     await settled(r, taken.id, 'available')
+  })
+})
+
+/** A snapshot's copy rows, oldest first. */
+const transfers = (r: Rig, id: string): TransferRow[] =>
+  r.relay.database.db
+    .prepare(
+      'SELECT * FROM test_snapshot_transfers WHERE snapshot=? ORDER BY id',
+    )
+    .all(id)
+    .map((entry) => ({ ...entry })) as unknown as TransferRow[]
+
+/** Waits until a snapshot's latest copy leaves `running`. */
+async function copied(r: Rig, id: string, state: string): Promise<void> {
+  await r.relay.until(
+    () => transfers(r, id).at(-1)?.state === state,
+    `${id} copy ${state}`,
+    20_000,
+    () => `${JSON.stringify(transfers(r, id))}; ${r.relay.logs.join('; ')}`,
+  )
+}
+
+describe('Copying a snapshot to another region: transfer', function () {
+  this.timeout(60_000)
+
+  it('U5.1 refuses a bad body, a spent budget first, then none or deleted, not available, already there, being copied, and a region the account lacks', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-refusals')
+    for (const [body, sentence] of [
+      [[], 'A transfer request is a JSON object'],
+      [{ region: 'sfo3', to: 'x' }, 'A transfer request has no field to'],
+      [{}, 'region is a region slug, as sfo3'],
+      [{ region: 'SFO3' }, 'region is a region slug, as sfo3'],
+    ] as const)
+      await rejects(
+        r.snapshots.transfer(r.lease.actor, s, body),
+        Error,
+        sentence,
+      )
+    // The budget is the first check: even an unknown snapshot is 409.
+    r.budget.dollars = 0
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, 'ts-aaaaaaaaaa', { region: 'sfo3' }),
+      BudgetRefusal,
+      'The monthly cloud budget of $0 is spent',
+    )
+    r.budget.dollars = 200
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, 'ts-aaaaaaaaaa', { region: 'sfo3' }),
+      NotFound,
+      'No snapshot ts-aaaaaaaaaa',
+    )
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, s, { region: 'nyc3' }),
+      Conflict,
+      `Snapshot ${s} is already in nyc3`,
+    )
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, s, { region: 'fra1' }),
+      MachineRefusal,
+      'do-test has no region fra1',
+    )
+    await assert.rejects(
+      r.snapshots.transfer(r.lease.actor, s, { region: 'fra1' }),
+      (error: MachineRefusal) => error.status === 422,
+    )
+    r.cloud.holdActions.add('transfer')
+    const started = await r.snapshots.transfer(r.lease.actor, s, {
+      region: 'sfo3',
+    })
+    assert.equal(started.transfers?.[0]?.state, 'running')
+    for (const region of ['sfo3', 'ams3'])
+      await rejects(
+        r.snapshots.transfer(r.lease.actor, s, { region }),
+        Conflict,
+        `Snapshot ${s} is being copied to sfo3`,
+      )
+    // Not available: being taken, failed, deleted.
+    const other = await snapshotOf(r, a, 'u5-other')
+    r.cloud.holdActions.add('snapshot')
+    const held = await r.snapshots.take(r.lease.actor, a, {})
+    await r.relay.until(() => row(r, held.id).action_id != null, 'the action')
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, held.id, { region: 'sfo3' }),
+      Conflict,
+      `Snapshot ${held.id} is creating`,
+    )
+    r.cloud.release(row(r, held.id).action_id!, 'errored')
+    await settled(r, held.id, 'failed')
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, held.id, { region: 'sfo3' }),
+      Conflict,
+      `Snapshot ${held.id} is failed`,
+    )
+    r.snapshots.delete(r.lease.actor, held.id)
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, held.id, { region: 'sfo3' }),
+      NotFound,
+      `No snapshot ${held.id}`,
+    )
+    const taking = { id: other }
+    // A key that is gone, a provider that copies nothing, a catalog that fails.
+    const cloud = r.cloud
+    const startTransfer = cloud.startTransfer.bind(cloud)
+    Object.assign(cloud, { startTransfer: undefined })
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, taking.id, { region: 'sfo3' }),
+      Conflict,
+      `Snapshot ${taking.id}'s provider copies no snapshots`,
+    )
+    Object.assign(cloud, {
+      startTransfer,
+      catalog: async (): Promise<never> => {
+        throw new ProviderError('DigitalOcean GET /regions: 503', 'unavailable')
+      },
+    })
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, taking.id, { region: 'sfo3' }),
+      MachineRefusal,
+      'Cloud account do-test did not answer: DigitalOcean GET /regions: 503',
+    )
+    r.relay.database.db
+      .prepare("UPDATE test_snapshots SET account='gone' WHERE id=?")
+      .run(taking.id)
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, taking.id, { region: 'sfo3' }),
+      Conflict,
+      `Snapshot ${taking.id}'s cloud account gone has no key`,
+    )
+    // Nothing written for a refusal.
+    assert.equal(transfers(r, taking.id).length, 0)
+    assert.deepEqual(
+      audits(r)
+        .filter((entry) => entry.action === 'testSnapshot.transfer')
+        .map((entry) => entry.target),
+      [s],
+    )
+    r.cloud.release(transfers(r, s)[0]!.action_id!)
+    await copied(r, s, 'done')
+  })
+
+  it('U5.1 refuses a copy to the region a snapshot from before regions were kept was taken in', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-old')
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_snapshots SET regions=NULL, region='nyc3' WHERE id=?",
+      )
+      .run(s)
+    await rejects(
+      r.snapshots.transfer(r.lease.actor, s, { region: 'nyc3' }),
+      Conflict,
+      `Snapshot ${s} is already in nyc3`,
+    )
+    assert.equal(transfers(r, s).length, 0)
+  })
+
+  it('U5.2 waits six hours for a copy; one past them is done when the provider lists the region, else failed; the listing shows each', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-long')
+    const t = await snapshotOf(r, a, 'u5-lost')
+    r.cloud.holdActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.snapshots.transfer(r.lease.actor, t, { region: 'sfo3' })
+    await r.relay.until(
+      () =>
+        transfers(r, s)[0]?.action_id != null &&
+        transfers(r, t)[0]?.action_id != null,
+      'the action ids',
+    )
+    // Past the hour an action may run: still waited for.
+    r.clock.advance(2 * HOUR)
+    await delay(50)
+    assert.equal(transfers(r, s)[0]!.state, 'running')
+    assert.equal(transfers(r, t)[0]!.state, 'running')
+    // The provider made the copy of one; its action never says so.
+    const image = r.cloud.snapshotList.get(row(r, s).provider_id!)!
+    image.regions = [...(image.regions ?? []), 'sfo3']
+    r.clock.advance(4 * HOUR)
+    await copied(r, s, 'done')
+    await copied(r, t, 'failed')
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3', 'sfo3'])
+    assert.match(transfers(r, t)[0]!.reason!, /did not finish$/)
+    assert.deepEqual(r.snapshots.get(t).regions, ['nyc3'])
+    const listed = new Map(
+      r.snapshots.list().map((entry) => [entry.id, entry.transfers]),
+    )
+    assert.equal(listed.get(s)?.[0]?.state, 'done')
+    assert.equal(listed.get(t)?.[0]?.state, 'failed')
+    assert.deepEqual(listed.get(s), r.snapshots.get(s).transfers)
+  })
+
+  it('U5.2 copies a snapshot: running with its action saved, the regions grow, then done; the expiry moved and the copy audited', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-copy')
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3'])
+    assert.equal('transfers' in r.snapshots.get(s), false)
+    const expiresBefore = row(r, s).expires_at
+    r.clock.advance(HOUR)
+    r.cloud.holdActions.add('transfer')
+    const started = await r.snapshots.transfer(r.lease.actor, 'u5-copy', {
+      region: 'sfo3',
+    })
+    assert.equal(started.id, s)
+    assert.deepEqual(started.regions, ['nyc3'])
+    assert.deepEqual(started.transfers, [
+      { region: 'sfo3', state: 'running', startedAt: r.clock.now() },
+    ])
+    assert.equal(started.expiresAt, r.clock.now() + 168 * HOUR)
+    assert(started.expiresAt > expiresBefore)
+    await r.relay.until(
+      () => transfers(r, s)[0]?.action_id != null,
+      'the action id',
+    )
+    const providerId = row(r, s).provider_id!
+    assert(r.cloud.actionCalls.includes(`startTransfer ${providerId} sfo3`))
+    const action = r.cloud.actions.get(transfers(r, s)[0]!.action_id!)!
+    assert.deepEqual(action.body, { type: 'transfer', region: 'sfo3' })
+    r.clock.advance(5000)
+    r.cloud.release(action.actionId)
+    await copied(r, s, 'done')
+    const done = r.snapshots.get(s)
+    assert.deepEqual(done.regions, ['nyc3', 'sfo3'])
+    assert.deepEqual(done.transfers, [
+      {
+        region: 'sfo3',
+        state: 'done',
+        startedAt: started.transfers![0]!.startedAt,
+        endedAt: transfers(r, s)[0]!.ended_at!,
+      },
+    ])
+    assert.equal(transfers(r, s)[0]!.actor, r.lease.actor.label)
+    // Newest first in the answer: a second copy of another snapshot's.
+    r.cloud.holdActions.clear()
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=\'["sfo3"]\' WHERE id=?')
+      .run(s)
+    r.clock.advance(1000)
+    await r.snapshots.transfer(r.other.actor, s, { region: 'nyc3' })
+    await copied(r, s, 'done')
+    assert.deepEqual(
+      r.snapshots.get(s).transfers!.map((entry) => entry.region),
+      ['nyc3', 'sfo3'],
+    )
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3', 'sfo3'])
+    assert.deepEqual(
+      audits(r).filter((entry) => entry.action === 'testSnapshot.transfer'),
+      [
+        {
+          action: 'testSnapshot.transfer',
+          target: s,
+          via: r.lease.actor.label,
+        },
+        {
+          action: 'testSnapshot.transfer',
+          target: s,
+          via: r.other.actor.label,
+        },
+      ],
+    )
+  })
+
+  it('U5.3 fails a copy whose action errors, or whose start the provider refuses, with the provider’s sentence; the regions stay', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-failed')
+    r.cloud.errorActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await copied(r, s, 'failed')
+    const failed = transfers(r, s)[0]!
+    assert.equal(
+      failed.reason,
+      `DigitalOcean action ${failed.action_id} failed`,
+    )
+    assert.equal(failed.ended_at, r.clock.now())
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3'])
+    assert.deepEqual(r.snapshots.get(s).transfers![0], {
+      region: 'sfo3',
+      state: 'failed',
+      reason: failed.reason,
+      startedAt: failed.started_at,
+      endedAt: failed.ended_at,
+    })
+    r.cloud.errorActions.clear()
+    r.cloud.failStart = 'rate'
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await copied(r, s, 'failed')
+    assert.equal(transfers(r, s)[1]!.reason, 'Fake rate')
+    assert.equal(transfers(r, s)[1]!.action_id, null)
+    r.cloud.failStart = undefined
+    // The snapshot gone from the listing after the copy completed.
+    r.cloud.holdActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.relay.until(
+      () => transfers(r, s)[2]?.action_id != null,
+      'the action id',
+    )
+    const name = row(r, s).provider_name
+    const image = row(r, s).provider_id!
+    r.cloud.release(transfers(r, s)[2]!.action_id!)
+    r.cloud.snapshotList.delete(image)
+    await copied(r, s, 'failed')
+    assert.equal(
+      transfers(r, s)[2]!.reason,
+      `Snapshot ${name} is missing after its copy to sfo3 completed`,
+    )
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3'])
+  })
+
+  it('U5.4 asks the listing again past a 429 or a 5xx after the action, and ends the copy done', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-listing')
+    r.cloud.failListings = 2
+    r.cloud.failPolls = 1
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.relay.until(() => {
+      r.clock.advance(5000)
+      return transfers(r, s)[0]?.state !== 'running'
+    }, 'settled')
+    assert.equal(transfers(r, s)[0]!.state, 'done', transfers(r, s)[0]!.reason!)
+    assert.equal(r.cloud.failListings, 0)
+    assert.equal(r.cloud.missedPolls, 1)
+    assert.deepEqual(r.snapshots.get(s).regions, ['nyc3', 'sfo3'])
+  })
+
+  it('U5.5 after a restart, resumes a copy with its action, fails one without, and fails one whose account lost its key', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-resume')
+    const t = await snapshotOf(r, a, 'u5-unsent')
+    const k = await snapshotOf(r, a, 'u5-keyless')
+    r.cloud.holdActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.relay.until(
+      () => transfers(r, s)[0]?.action_id != null,
+      'the action id',
+    )
+    await r.snapshots.stop()
+    // The master died between the row and the post: no action id.
+    const insert = r.relay.database.db.prepare(
+      "INSERT INTO test_snapshot_transfers(snapshot,region,actor,state,started_at) VALUES(?,'sfo3','key:x','running',?)",
+    )
+    insert.run(t, r.clock.now())
+    insert.run(k, r.clock.now())
+    r.relay.database.db
+      .prepare("UPDATE test_snapshots SET account='gone' WHERE id=?")
+      .run(k)
+    assert.equal(transfers(r, s)[0]!.state, 'running')
+    const next = r.restart()
+    void next.recover()
+    const actionId = transfers(r, s)[0]!.action_id!
+    await r.relay.until(
+      () =>
+        r.relay.logs.includes(
+          `Resuming the copy of ${s} to sfo3 (action ${actionId})`,
+        ),
+      'the resume line',
+    )
+    await copied(r, t, 'failed')
+    assert.equal(
+      transfers(r, t)[0]!.reason,
+      'The master restarted before the action was sent',
+    )
+    assert(
+      r.relay.logs.includes(`No action to resume for the copy of ${t} to sfo3`),
+    )
+    await copied(r, k, 'failed')
+    assert.equal(
+      transfers(r, k)[0]!.reason,
+      `The copy of ${k} to sfo3 cannot be resumed: cloud account gone has no key`,
+    )
+    r.cloud.release(actionId)
+    await copied(r, s, 'done')
+    assert.deepEqual(next.get(s).regions, ['nyc3', 'sfo3'])
+    // A resumed action that errors fails the copy.
+    await next.transfer(r.lease.actor, t, { region: 'sfo3' })
+    await r.relay.until(
+      () => transfers(r, t)[1]?.action_id != null,
+      'the second action id',
+    )
+    await next.stop()
+    const again = r.restart()
+    void again.recover()
+    await r.relay.until(
+      () =>
+        r.relay.logs.some((line) =>
+          line.startsWith(`Resuming the copy of ${t}`),
+        ),
+      'the second resume line',
+    )
+    r.cloud.release(transfers(r, t)[1]!.action_id!, 'errored')
+    await copied(r, t, 'failed')
+    assert.match(
+      transfers(r, t)[1]!.reason!,
+      /^DigitalOcean action \d+ failed$/,
+    )
+  })
+
+  it('U5.5b after a restart, leaves a sent copy whose account has no key running, and resumes it once the key is back', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-stranded')
+    r.cloud.holdActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.relay.until(
+      () => transfers(r, s)[0]?.action_id != null,
+      'the action id',
+    )
+    await r.snapshots.stop()
+    const setAccount = (account: string): void => {
+      r.relay.database.db
+        .prepare('UPDATE test_snapshots SET account=? WHERE id=?')
+        .run(account, s)
+    }
+    setAccount('gone')
+    const next = r.restart()
+    const reaper = new Reaper({
+      now: r.clock.now,
+      log: (line): void => {
+        r.relay.logs.push(line)
+      },
+    })
+    for (const source of next.reapSources()) reaper.register(source)
+    void next.recover()
+    const reason = `The copy of ${s} to sfo3 cannot be resumed: cloud account gone has no key`
+    await r.relay.until(() => r.relay.logs.includes(reason), 'the no-key line')
+    assert.equal(transfers(r, s)[0]!.state, 'running')
+    // Still running, it holds the snapshot from delete.
+    assert.throws(() => next.delete(r.lease.actor, s), Conflict)
+    // Without the key, a reaper tick leaves it.
+    await reaper.tick()
+    assert.equal(transfers(r, s)[0]!.state, 'running')
+    const actionId = transfers(r, s)[0]!.action_id!
+    setAccount('do-test')
+    await reaper.tick()
+    await r.relay.until(
+      () =>
+        r.relay.logs.includes(
+          `Resuming the copy of ${s} to sfo3 (action ${actionId})`,
+        ),
+      'the resume line',
+    )
+    r.cloud.release(actionId)
+    await copied(r, s, 'done')
+    assert.deepEqual(next.get(s).regions, ['nyc3', 'sfo3'])
+  })
+
+  it('U5.6 holds a snapshot being copied from delete and the TTL reaper until the copy ends', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const reaper = snapshotReaper(r)
+    const s = await snapshotOf(r, a, 'u5-held')
+    r.cloud.holdActions.add('transfer')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await r.relay.until(
+      () => transfers(r, s)[0]?.action_id != null,
+      'the action id',
+    )
+    assert.throws(
+      () => r.snapshots.delete(r.lease.actor, s),
+      (error: Error) =>
+        error instanceof Conflict &&
+        error.message === `Snapshot ${s} is being copied to sfo3`,
+    )
+    // Past its expiry, the reaper leaves it while the copy runs.
+    expire(r, s, r.clock.now() - 1)
+    await reaper.tick()
+    assert.equal(row(r, s).state, 'available')
+    r.cloud.release(transfers(r, s)[0]!.action_id!)
+    await copied(r, s, 'done')
+    await reaper.tick()
+    await settled(r, s, 'deleted')
+    assert.equal(row(r, s).deleted_via, 'ttl')
+  })
+
+  it('U5.7 bills each done copy as storage of its own from its end; the line counts the snapshot once', async () => {
+    const r = rig()
+    const a = await machine(r)
+    r.cloud.snapshotSizeGb = 10
+    const s = await snapshotOf(r, a, 'u5-spend')
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await copied(r, s, 'done')
+    // A failed copy costs nothing.
+    r.cloud.errorActions.add('transfer')
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=\'["nyc3"]\' WHERE id=?')
+      .run(s)
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await copied(r, s, 'failed')
+    const dec = Date.UTC(2026, 11, 1)
+    const jan = Date.UTC(2027, 0, 1)
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET completed_at=? WHERE id=?')
+      .run(dec, s)
+    // The copy was done a quarter of the way into December.
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_snapshot_transfers SET ended_at=? WHERE snapshot=? AND state='done'",
+      )
+      .run(dec + (jan - dec) / 4, s)
+    const rows = await r.snapshots.spendSource().rows(dec, jan)
+    const close = (actual: number, expected: number): void =>
+      assert(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`)
+    assert.deepEqual(
+      rows.map((entry) => entry.item),
+      [s, `${s}@sfo3`],
+    )
+    close(rows[0]!.dollars, 10 * 0.06)
+    close(rows[1]!.dollars, 10 * 0.06 * 0.75)
+    assert.equal(rows[1]!.owner, 'instance')
+    assert.equal(rows[1]!.kind, 'testSnapshots')
+    // Deleted mid-December: both end there.
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET deleted_at=? WHERE id=?')
+      .run(dec + (jan - dec) / 2, s)
+    const ended = await r.snapshots.spendSource().rows(dec, jan)
+    close(ended[0]!.dollars, 10 * 0.06 * 0.5)
+    close(ended[1]!.dollars, 10 * 0.06 * 0.25)
+    // Up to now, 1.5 days in: the snapshot's 36 hours and the copy's 24.
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET deleted_at=NULL WHERE id=?')
+      .run(s)
+    const now = r.clock.now()
+    r.relay.database.db
+      .prepare(
+        "UPDATE test_snapshot_transfers SET ended_at=? WHERE snapshot=? AND state='done'",
+      )
+      .run(dec + HOUR * 12, s)
+    const line = await r.snapshots.spendLine('2026-12')
+    assert.equal(line.count, 1)
+    const hours = (now - dec) / HOUR
+    close(
+      line.dollars,
+      Math.round(((10 * 0.06 * (2 * hours - 12)) / (31 * 24)) * 1e6) / 1e6,
+    )
+  })
+
+  it('U5.10 makes a machine from the snapshot in the region it was copied to', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'u5-made')
+    await rejects(
+      r.snapshots.resolveFrom(s, {
+        ...from(s),
+        labels: [],
+        region: 'sfo3',
+      } as never),
+      MachineRefusal,
+      `Snapshot ${s} is in nyc3, not sfo3; copy it there with mason snapshot transfer`,
+    )
+    await r.snapshots.transfer(r.lease.actor, s, { region: 'sfo3' })
+    await copied(r, s, 'done')
+    const made = await r.relay.machines.create(r.lease.actor, {
+      ...from(s),
+      region: 'sfo3',
+    })
+    assert.equal(made.region, 'sfo3')
+    assert.equal(made.fromSnapshot, s)
+    await r.relay.until(
+      () => machineRow(r, made.id).state === 'ready',
+      `${made.id} ready`,
+      20_000,
+      () => `${machineRow(r, made.id).state}; ${r.relay.logs.join('; ')}`,
+    )
+    assert.equal(r.doTest.made.at(-1)!.offer.region, 'sfo3')
   })
 })

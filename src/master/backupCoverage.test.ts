@@ -150,6 +150,7 @@ const HOURLY = [
   'address_assignments',
   'test_snapshots',
   'test_restores',
+  'test_snapshot_transfers',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']
@@ -2035,6 +2036,11 @@ describe('Backup coverage of the 1.x master schema', function () {
         'ts-aaaaaaaaaa',
       )
       master.database.audit(localOperator, 'testSnapshot.use', 'ts-aaaaaaaaaa')
+      master.database.audit(
+        localOperator,
+        'testSnapshot.transfer',
+        'ts-aaaaaaaaaa',
+      )
       assert.equal(live().length, 0, 'a snapshot row scheduled a backup')
       await master.settings.set(localOperator, 'testMachines', {
         snapshotTtlHours: 72,
@@ -2043,7 +2049,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       await fire(live()[0]!)
     })
 
-    it('U13.22v a restore keeps snapshot rows, restore rows and testMachines.snapshotTtlHours', async () => {
+    it('U13.22v U5.8 a restore keeps snapshot rows, restore rows, transfer rows and testMachines.snapshotTtlHours', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -2055,6 +2061,10 @@ describe('Backup coverage of the 1.x master schema', function () {
         `INSERT INTO test_restores(machine,snapshot,actor,prior_state,action_id,state,started_at,ended_at)
          VALUES('tm-aaaaaaaaaa','ts-aaaaaaaaaa','key:k1','ready','2702','done',?,?)`,
       ).run(clock - 3_600_000, clock - 3_500_000)
+      db.prepare(
+        `INSERT INTO test_snapshot_transfers(snapshot,region,actor,action_id,state,started_at,ended_at)
+         VALUES('ts-aaaaaaaaaa','sfo3','key:k1','2703','done',?,?)`,
+      ).run(clock - 3_400_000, clock - 3_300_000)
       await master.settings.set(localOperator, 'testMachines', {
         snapshotTtlHours: 240,
       })
@@ -2070,7 +2080,11 @@ describe('Backup coverage of the 1.x master schema', function () {
       })
       const restored = new MasterDatabase(new DatabaseSync(target))
       try {
-        for (const table of ['test_snapshots', 'test_restores']) {
+        for (const table of [
+          'test_snapshots',
+          'test_restores',
+          'test_snapshot_transfers',
+        ]) {
           assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
           assert(rowsOf(restored.db, table).length > 0, table)
         }

@@ -284,7 +284,9 @@ export interface TestMachineSpendRow {
  * a whole, the same for every caller.
  */
 export interface TestMachineSpendSnapshots {
+  /** The snapshots stored: each counted once, however many regions it is copied to. */
   count: number
+  /** Their storage, each region copy billed as storage of its own from when its copy was done. */
   dollars: number
 }
 

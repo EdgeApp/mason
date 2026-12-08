@@ -1051,3 +1051,60 @@ func TestE2E_MasonSnapshot(t *testing.T) {
 		t.Errorf("--data: exit %d", r.code)
 	}
 }
+
+// TestE2E_MasonSnapshotTransfer runs the built mason snapshot transfer
+// against a stand-in master answering snapshot.api.json's copy exchanges:
+// it posts the region, waits for the copy and prints the region it is in,
+// stops after the first line with --no-wait, and exits 1 with the reason
+// of a failed copy.
+func TestE2E_MasonSnapshotTransfer(t *testing.T) {
+	e := newBinE2E(t)
+	s := newSnapshotStandIn(t, "e2e-key")
+	home := filepath.Join(e.dir, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".mason"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf(`{"version":1,"defaults":{},"targets":{"t":{"url":%q,"pin":%q,"key":"e2e-key","node":"master"}}}`, s.URL, s.pin)
+	if err := os.WriteFile(filepath.Join(home, ".mason", "config.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"HOME=" + home}
+	run := func(args ...string) binResult {
+		t.Helper()
+		return e.run(env, "", append(args, "--target", "t")...)
+	}
+
+	// A copy: the first line at once, then the region once it is done.
+	s.answer(t, "snapshot.api.json", "transfer", "transferring", "transferred")
+	if r := run("snapshot", "transfer", "ts-abcdefghij", "sfo3"); r.code != 0 ||
+		r.stdout != "ts-abcdefghij copying to sfo3\nts-abcdefghij in sfo3\n" {
+		t.Errorf("transfer: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	if r := run("snapshot", "show", "ts-abcdefghij"); r.code != 0 || !strings.Contains(r.stdout, "regions:      nyc3, sfo3\n") ||
+		!strings.Contains(r.stdout, "copy:         sfo3 done ") {
+		t.Errorf("show: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	// --no-wait asks once and stops.
+	s.answer(t, "snapshot.api.json", "transfer")
+	if r := run("snapshot", "transfer", "ts-abcdefghij", "sfo3", "--no-wait"); r.code != 0 ||
+		r.stdout != "ts-abcdefghij copying to sfo3\n" {
+		t.Errorf("--no-wait: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	s.mu.Lock()
+	served := s.served
+	s.mu.Unlock()
+	if served != 1 {
+		t.Errorf("--no-wait made %d requests", served)
+	}
+	// A failed copy exits 1 with its reason.
+	s.answer(t, "snapshot.api.json", "transfer", "transferFailed")
+	if r := run("snapshot", "transfer", "ts-abcdefghij", "sfo3"); r.code != 1 ||
+		r.stdout != "ts-abcdefghij copying to sfo3\n" ||
+		!strings.Contains(r.stderr, "Copy to sfo3 failed: DigitalOcean action 2704 failed") {
+		t.Errorf("failed: %q %q exit %d", r.stdout, r.stderr, r.code)
+	}
+	// A usage error is exit 2.
+	if r := run("snapshot", "transfer", "ts-abcdefghij"); r.code != 2 {
+		t.Errorf("no region: exit %d", r.code)
+	}
+}

@@ -12,24 +12,28 @@ import (
 // recordedSnapshots is snapshot.api.json: the snapshot routes' answers,
 // written by hand and checked against the routes by snapshotsApi.test.ts.
 type recordedSnapshots struct {
-	Take          exchange `json:"take"`
-	TakeStop      exchange `json:"takeStop"`
-	Creating      exchange `json:"creating"`
-	Available     exchange `json:"available"`
-	Failed        exchange `json:"failed"`
-	CreatingStop  exchange `json:"creatingStop"`
-	AvailableStop exchange `json:"availableStop"`
-	ShowByName    exchange `json:"showByName"`
-	List          exchange `json:"list"`
-	ListMachine   exchange `json:"listMachine"`
-	ListDeleted   exchange `json:"listDeleted"`
-	Delete        exchange `json:"delete"`
-	Deleting      exchange `json:"deleting"`
-	Deleted       exchange `json:"deleted"`
-	Taken         exchange `json:"taken"`
-	NoSnapshots   exchange `json:"noSnapshots"`
-	Busy          exchange `json:"busy"`
-	Missing       exchange `json:"missing"`
+	Take           exchange `json:"take"`
+	TakeStop       exchange `json:"takeStop"`
+	Creating       exchange `json:"creating"`
+	Available      exchange `json:"available"`
+	Failed         exchange `json:"failed"`
+	CreatingStop   exchange `json:"creatingStop"`
+	AvailableStop  exchange `json:"availableStop"`
+	ShowByName     exchange `json:"showByName"`
+	List           exchange `json:"list"`
+	ListMachine    exchange `json:"listMachine"`
+	ListDeleted    exchange `json:"listDeleted"`
+	Delete         exchange `json:"delete"`
+	Deleting       exchange `json:"deleting"`
+	Deleted        exchange `json:"deleted"`
+	Taken          exchange `json:"taken"`
+	NoSnapshots    exchange `json:"noSnapshots"`
+	Busy           exchange `json:"busy"`
+	Missing        exchange `json:"missing"`
+	Transfer       exchange `json:"transfer"`
+	Transferring   exchange `json:"transferring"`
+	Transferred    exchange `json:"transferred"`
+	TransferFailed exchange `json:"transferFailed"`
 }
 
 func loadSnapshots(t *testing.T) recordedSnapshots {
@@ -49,9 +53,10 @@ func loadSnapshots(t *testing.T) recordedSnapshots {
 func fastSnapshots(t *testing.T) {
 	t.Helper()
 	fastMachines(t)
-	poll := snapshotPoll
-	t.Cleanup(func() { snapshotPoll = poll })
+	poll, transfer, wait := snapshotPoll, transferPoll, transferWait
+	t.Cleanup(func() { snapshotPoll, transferPoll, transferWait = poll, transfer, wait })
 	snapshotPoll = time.Millisecond
+	transferPoll = time.Millisecond
 }
 
 // with is an exchange with its answer's fields replaced.
@@ -411,11 +416,77 @@ func TestSnapshotShowAndDelete(t *testing.T) {
 	}
 }
 
+func TestSnapshotTransfer(t *testing.T) {
+	fastSnapshots(t)
+	rec := loadSnapshots(t)
+	// It posts the region, then reads the snapshot by id until the copy is done.
+	m := newMachinesAPI(t, rec.Transfer, rec.Transferring, rec.Transferring, rec.Transferred)
+	out, _, err := runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...)
+	if err != nil || out != "ts-abcdefghij copying to sfo3\nts-abcdefghij in sfo3\n" {
+		t.Errorf("transfer = %q, %v", out, err)
+	}
+	if len(m.bodies) != 1 || m.bodies[0] != `{"region":"sfo3"}` {
+		t.Errorf("body = %v", m.bodies)
+	}
+	if seen := m.seen(); len(seen) < 2 || seen[0] != "POST /api/v2/snapshots/ts-abcdefghij/regions" || seen[1] != "GET /api/v2/snapshots/ts-abcdefghij" {
+		t.Errorf("seen = %v", seen)
+	}
+	// --no-wait stops after the first line.
+	m = newMachinesAPI(t, rec.Transfer)
+	out, _, err = runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3", "--no-wait"}, m.args()...)...)
+	if err != nil || out != "ts-abcdefghij copying to sfo3\n" || len(m.seen()) != 1 {
+		t.Errorf("--no-wait = %q, %v %v", out, err, m.seen())
+	}
+	// A failed copy exits 1 with its reason.
+	m = newMachinesAPI(t, rec.Transfer, rec.TransferFailed)
+	out, _, err = runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...)
+	if exitCode(err) != 1 || out != "ts-abcdefghij copying to sfo3\n" || err.Error() != "Copy to sfo3 failed: DigitalOcean action 2704 failed" {
+		t.Errorf("failed = %q, %v", out, err)
+	}
+	// Still copying past the wait exits 1 naming the snapshot.
+	transferWait = 5 * time.Millisecond
+	m = newMachinesAPI(t, rec.Transfer, rec.Transferring)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "ts-abcdefghij is still copying to sfo3: mason snapshot show ts-abcdefghij" {
+		t.Errorf("stuck: %v", err)
+	}
+	transferWait = 6 * time.Hour
+	// The master lost while it waits.
+	m = lostAfter(t, 1, rec.Transfer, rec.Transferring)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "Lost the master; the copy goes on: mason snapshot show ts-abcdefghij" {
+		t.Errorf("lost: %v", err)
+	}
+	// An answer with no copy to the region, and the master's refusal.
+	m = newMachinesAPI(t, with(t, rec.Transfer, map[string]any{"transfers": nil}))
+	if _, _, err := runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...); err == nil ||
+		err.Error() != "the snapshot answer has no copy to sfo3" {
+		t.Errorf("no copy: %v", err)
+	}
+	refused := exchange{Method: "POST", Path: rec.Transfer.Path, Status: 409, Answer: json.RawMessage(`{"error":"Snapshot ts-abcdefghij is being copied to sfo3"}`)}
+	m = newMachinesAPI(t, refused)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"snapshot", "transfer", "ts-abcdefghij", "sfo3"}, m.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 409: Snapshot ts-abcdefghij is being copied to sfo3" {
+		t.Errorf("refused: %v", err)
+	}
+	// Show lists each copy.
+	m = newMachinesAPI(t, rec.TransferFailed)
+	out, _, err = runMachine(machineEnv(t), append([]string{"snapshot", "show", "ts-abcdefghij"}, m.args()...)...)
+	if err != nil || !strings.Contains(out, "copy:         sfo3 failed 2026-11-30T09:30:00Z: DigitalOcean action 2704 failed\n") {
+		t.Errorf("show = %q, %v", out, err)
+	}
+	for _, argv := range [][]string{{"snapshot", "transfer", "e1-live"}, {"snapshot", "transfer", "ts-abcdefghij", "sfo3", "nyc3"}, {"snapshot", "transfer", "x", "sfo3", "--data", t.TempDir()}} {
+		if _, _, err := runMachine([]string{"HOME=" + t.TempDir()}, argv...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+}
+
 func TestSnapshotHelp(t *testing.T) {
 	sentence := "<s> is a snapshot id (ts-…), or the name of a snapshot being taken or\n   available; use the id for a failed or deleting one."
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "snapshot", "--help")
 	for _, want := range []string{"mason snapshot list [--machine <id>] [--deleted] [--json]", "mason snapshot show <s> [--json]",
-		"mason snapshot delete <s> [--no-wait]", sentence} {
+		"mason snapshot delete <s> [--no-wait]", "mason snapshot transfer <s> <region> [--no-wait]", sentence} {
 		if err != nil || !strings.Contains(out, want) {
 			t.Errorf("snapshot help lacks %q: %q, %v", want, out, err)
 		}

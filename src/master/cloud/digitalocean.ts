@@ -209,13 +209,19 @@ export interface CloudProvider {
   startSnapshot?(id: string, name: string): Promise<ProviderAction>
   /** Posts a restore of a machine from a snapshot of it, without waiting. */
   startRestore?(id: string, snapshotId: string): Promise<ProviderAction>
+  /** Posts a copy of a snapshot to another region, without waiting; `waitAction` waits for it. */
+  startTransfer?(snapshotId: string, region: string): Promise<ProviderAction>
   /**
    * Waits for an action until it completes; throws when it errors, when it
-   * has run an hour from its own start, or with `signal`'s reason when the
-   * signal aborts. A poll the provider rate-limits or fails is missed, and
-   * the wait goes on.
+   * has run `limitMs` (an hour) from its own start, or with `signal`'s
+   * reason when the signal aborts. A poll the provider rate-limits or fails
+   * is missed, and the wait goes on.
    */
-  waitAction?(actionId: string, signal?: AbortSignal): Promise<void>
+  waitAction?(
+    actionId: string,
+    signal?: AbortSignal,
+    limitMs?: number,
+  ): Promise<void>
   /** A machine's actions, every page. */
   dropletActions?(id: string): Promise<ProviderActionEntry[]>
   /** Powers a machine on and waits; an aborted `signal` ends the wait. */
@@ -473,10 +479,11 @@ export class DigitalOcean implements CloudProvider {
     id: string,
     body: object,
     signal?: AbortSignal,
+    on = 'droplets',
   ): Promise<ProviderAction> {
     const { action } = await this.call<{ action: DropletAction }>(
       'POST',
-      `/droplets/${id}/actions`,
+      `/${on}/${id}/actions`,
       body,
       signal,
     )
@@ -571,8 +578,30 @@ export class DigitalOcean implements CloudProvider {
     })
   }
 
-  async waitAction(actionId: string, signal?: AbortSignal): Promise<void> {
-    await this.waitFor(actionId, `DigitalOcean action ${actionId}`, signal)
+  /** DigitalOcean's image `transfer` action: the snapshot is copied to `region`. */
+  async startTransfer(
+    snapshotId: string,
+    region: string,
+  ): Promise<ProviderAction> {
+    return await this.postAction(
+      snapshotId,
+      { type: 'transfer', region },
+      undefined,
+      'images',
+    )
+  }
+
+  async waitAction(
+    actionId: string,
+    signal?: AbortSignal,
+    limitMs = ACTION_MS,
+  ): Promise<void> {
+    await this.waitFor(
+      actionId,
+      `DigitalOcean action ${actionId}`,
+      signal,
+      limitMs,
+    )
   }
 
   async dropletActions(id: string): Promise<ProviderActionEntry[]> {

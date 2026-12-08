@@ -1210,10 +1210,12 @@ describe('Master database, setup and import', function () {
           )
           .all(type) as Json[]
       ).map((row) => row.name)
+    // 48's copies table stays: only 43's tables were dropped.
     assert.deepEqual(names('table'), [
       'test_machine_output',
       'test_machines',
       'test_restores',
+      'test_snapshot_transfers',
       'test_snapshots',
       'test_storage',
     ])
@@ -1223,6 +1225,7 @@ describe('Master database, setup and import', function () {
         'test_machines_owner',
         'test_machines_state',
         'test_restores_machine',
+        'test_snapshot_transfers_snapshot',
         'test_snapshots_live_name',
         'test_snapshots_machine',
         'test_snapshots_state',
@@ -1616,6 +1619,78 @@ describe('Master database, setup and import', function () {
       { schema: String(MASTER_SCHEMA), ref: 'arn:old', session_minutes: null },
     )
     restored.db.close()
+  })
+
+  it('U5.8 migration 48 adds test_snapshot_transfers to a schema 47 database, keeps its snapshots, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-48.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    // Back to schema 47, with a snapshot.
+    made.db.exec(`
+      DROP TABLE test_snapshot_transfers;
+      INSERT INTO test_snapshots(id,name,machine,creator,provider,provider_name,os,version,arch,size,region,regions,mode,state,created_at,expires_at)
+        VALUES('ts-aaaaaaaaaa','kept','tm-aaaaaaaaaa','key:k1','digitalocean','p','ubuntu','24.04','x64','s','nyc3','["nyc3"]','live','available',1,2);
+      UPDATE meta SET value='47' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    db.exec('PRAGMA foreign_keys=ON')
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 48)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as Json
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(
+      (
+        db.prepare('PRAGMA table_info(test_snapshot_transfers)').all() as Json[]
+      ).map((column) => column.name),
+      [
+        'id',
+        'snapshot',
+        'region',
+        'actor',
+        'action_id',
+        'state',
+        'reason',
+        'started_at',
+        'ended_at',
+      ],
+    )
+    assert(
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='test_snapshot_transfers'",
+          )
+          .all() as Json[]
+      ).some((index) => index.name === 'test_snapshot_transfers_snapshot'),
+    )
+    const insert = db.prepare(
+      "INSERT INTO test_snapshot_transfers(snapshot,region,actor,state,started_at) VALUES(?,'sfo3','key:k1',?,3)",
+    )
+    insert.run('ts-aaaaaaaaaa', 'running')
+    // Only the three states, and only a snapshot that exists.
+    assert.throws(() => insert.run('ts-aaaaaaaaaa', 'copying'), /CHECK/)
+    assert.throws(() => insert.run('ts-nonenonene', 'done'), /FOREIGN KEY/)
+    // Replayed (a database rewound to 47): the table and its row stay.
+    db.exec("UPDATE meta SET value='47' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.deepEqual(
+      (
+        db
+          .prepare('SELECT snapshot,region,state FROM test_snapshot_transfers')
+          .all() as Json[]
+      ).map((entry) => ({ ...entry })),
+      [{ snapshot: 'ts-aaaaaaaaaa', region: 'sfo3', state: 'running' }],
+    )
+    assert.equal(
+      (db.prepare('SELECT name FROM test_snapshots').get() as Json).name,
+      'kept',
+    )
+    db.close()
   })
 
   it('finds a key by its token: v1 by id, builder by digest, anything else nowhere', () => {
