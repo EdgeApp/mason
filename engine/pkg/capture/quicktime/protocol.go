@@ -68,6 +68,7 @@ type status struct {
 	PID      int    `json:"pid,omitempty"`
 	Version  string `json:"version,omitempty"`
 	Protocol int    `json:"protocol,omitempty"`
+	Camera   string `json:"camera,omitempty"` // the permission mode's answer
 }
 
 // readFrame reads one frame. Its payload is freshly allocated.

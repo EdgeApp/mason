@@ -7,7 +7,15 @@
 // for as an AVCaptureSession, and sends the device's own H.264 samples and
 // LPCM audio, undecoded, over a unix socket.
 //
-// Usage: MaestroDCapture --socket <path> --protocol 1
+// Usage: MaestroDCapture --socket <path> --protocol 1 [--permission status|request]
+//
+// With --permission the helper only reports, or asks for, its Camera
+// permission: after its hello it sends {"state":"permission","camera":
+// "authorized"|"not-determined"|"denied"|"restricted"} and exits. In
+// request mode, while macOS has not decided, it first sends
+// {"state":"waiting-permission"} and asks (macOS shows its prompt). It never
+// switches the screen-capture devices on and never opens a device, so the
+// USB iPhones on the Mac are not re-enumerated.
 //
 // Protocol 1. The first connection is the control connection: the helper
 // sends hello{protocol, pid, version}, then Camera statuses; maestro-d
@@ -118,18 +126,20 @@ final class Conn {
 
 var socketPath = ""
 var requestedProtocol = 0
+var permissionMode = ""
 do {
   var it = CommandLine.arguments.dropFirst().makeIterator()
   while let arg = it.next() {
     switch arg {
     case "--socket": socketPath = it.next() ?? ""
     case "--protocol": requestedProtocol = Int(it.next() ?? "") ?? 0
+    case "--permission": permissionMode = it.next() ?? "-"
     default: break
     }
   }
 }
-if socketPath.isEmpty || requestedProtocol != protocolVersion {
-  FileHandle.standardError.write("usage: MaestroDCapture --socket <path> --protocol \(protocolVersion)\n".data(using: .utf8)!)
+if socketPath.isEmpty || requestedProtocol != protocolVersion || !["", "status", "request"].contains(permissionMode) {
+  FileHandle.standardError.write("usage: MaestroDCapture --socket <path> --protocol \(protocolVersion) [--permission status|request]\n".data(using: .utf8)!)
   exit(2)
 }
 
@@ -144,6 +154,40 @@ guard let control = Conn(path: socketPath) else {
   exit(3)
 }
 control.status(["state": "hello", "protocol": protocolVersion, "pid": Int(getpid()), "version": helperVersion])
+
+// MARK: - Permission mode
+
+func cameraState(_ s: AVAuthorizationStatus) -> String {
+  switch s {
+  case .authorized: return "authorized"
+  case .notDetermined: return "not-determined"
+  case .restricted: return "restricted"
+  default: return "denied"
+  }
+}
+
+if !permissionMode.isEmpty {
+  // maestro-d closing the connection (its wait is over) ends the helper,
+  // and with it any prompt it raised.
+  Thread {
+    var b = [UInt8](repeating: 0, count: 256)
+    while read(control.fd, &b, b.count) > 0 {}
+    exit(0)
+  }.start()
+  let current = AVCaptureDevice.authorizationStatus(for: .video)
+  if permissionMode == "request" && current == .notDetermined {
+    control.status(["state": "waiting-permission"])
+    AVCaptureDevice.requestAccess(for: .video) { _ in
+      control.status(["state": "permission", "camera": cameraState(AVCaptureDevice.authorizationStatus(for: .video))])
+      control.close()
+      exit(0)
+    }
+    RunLoop.main.run()
+  }
+  control.status(["state": "permission", "camera": cameraState(current)])
+  control.close()
+  exit(0)
+}
 
 // MARK: - Device capture
 

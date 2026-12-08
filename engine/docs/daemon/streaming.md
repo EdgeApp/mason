@@ -376,9 +376,10 @@ rebuild.
 
 macOS treats screen capture of a USB iPhone as a camera, so the helper
 needs Camera access. The first time a Mac's helper starts, macOS shows
-**"MaestroDCapture" would like to access the camera**. Someone at the
-Mac has to click **Allow**, once per Mac (and per signing identity, see
-above):
+**"MaestroDCapture" would like to access the Camera.**, with **Don't
+Allow** and **Allow**. Someone at the Mac has to click **Allow**, once per
+Mac (and per signing identity, see above), unless the engine asks ahead
+and accepts it itself ([Asking ahead](#asking-ahead)):
 
 - While the prompt is open, the attach waits up to 120 s and the daemon
   logs "approve camera access for MaestroDCapture on this Mac". After
@@ -392,7 +393,62 @@ above):
   MaestroDCapture. To be asked again, reset the decision with
   `tccutil reset Camera app.edge.maestro-d.capture` and attach again.
 - A Mac reached only over SSH, with nobody at its screen, cannot answer
-  the prompt; approve it once from the screen (or Screen Sharing).
+  the prompt; approve it once from the screen (or Screen Sharing), or let
+  the engine accept it over Screen Sharing ([Asking ahead](#asking-ahead)).
+
+### Asking ahead
+
+The helper has a permission mode, `MaestroDCapture --socket <path>
+--protocol 1 --permission status|request`: after its hello it sends one
+status, `{"state": "permission", "camera": "authorized" | "not-determined"
+| "denied" | "restricted"}`, and exits. In `request` mode, while macOS has
+not decided, it first sends `{"state": "waiting-permission"}` and asks, so
+the prompt shows. It never turns the capture channel on and never opens a
+device, so asking re-enumerates no iPhone and drops no WebDriverAgent
+connection: the first real capture turns the channel on, as before. It is
+the same app, built and signed the same way, so its answer is the
+capture's. Its launches share the capture's
+[relaunch rule](#usb-re-enumeration-and-the-attach-order): a check within
+10 s of a capture launch (or a capture within 10 s of a check) that does
+not connect is launched once more after the window.
+
+The engine reads and asks through
+[`/v1/host/capture-permission`](rest.md#host-capture-permission):
+
+- `GET` answers the engine's cached state at once and never waits for
+  the helper. Nothing checks on its own (no timer, no check at start): the
+  first read, and any read once an answer other than `authorized` is a
+  minute old, starts one check in the background, and a later read sees
+  it (`unknown` until the first answer; the first check can build the
+  helper, so it may take a few minutes). An `authorized` answer is not
+  checked again: a check launches the helper, and a capture launched
+  within launchd's 10 s relaunch window of it could wait 10 s more to
+  start. A check that gets no answer keeps the last state and is tried
+  again 10 s later. Mason reads it only while a node lists a physical
+  iPhone, so a Mac without one never builds or launches the helper for
+  it.
+- `POST` (admin socket only) asks: unless the cached state is
+  `not-determined` it first checks afresh, so a permission reset with
+  `tccutil` is seen; then, when macOS has not decided,
+  it launches the helper in `request` mode for up to 10 min and answers
+  `waiting`. Another `POST` while it waits starts no second request. The
+  helper's answer becomes the state; a request that ends without one goes
+  back to `not-determined`.
+- When the computer device's [Screen Sharing credentials](../macos.md)
+  are set and Screen Sharing is on (`screenSharing: "ready"`), the `POST`
+  also accepts the prompt: it logs in to this Mac's Screen Sharing with
+  the computer device's account, looks for the prompt once a second for
+  up to 30 s, and clicks its **Allow** (never **Don't Allow**). The
+  helper's answer, not the click, decides `accept.result`: `accepted`
+  only when the helper then reports `authorized`, else `failed` with the
+  reason ("prompt not found", a login failure), and someone at the Mac
+  clicks Allow instead. `accepting` is `true` while that accept runs. When
+  Screen Sharing turns `ready` only after the request began, the request
+  has no accept until another `POST`, which starts one.
+- A permission turned off later (System Settings → Privacy & Security →
+  Camera) reads `denied` once a capture is refused for
+  `camera-permission`. macOS never asks again for a denied
+  permission, so nothing is asked; turn it back on there.
 
 ### USB re-enumeration and the attach order
 

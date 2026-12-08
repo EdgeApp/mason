@@ -87,7 +87,7 @@ func Default() *Host {
 	defaultOnce.Do(func() {
 		defaultHost = newHost(hostConfig{
 			app:            ensureHelperApp,
-			launch:         launchHelper,
+			launch:         func(app, socket string) error { return launchHelper(app, socket) },
 			tmpDir:         os.TempDir,
 			now:            time.Now,
 			sleep:          time.Sleep,
@@ -563,6 +563,7 @@ func (h *Host) readControl(hp *helper) {
 		if err != nil {
 			continue
 		}
+		refused := false
 		h.mu.Lock()
 		switch st.State {
 		case stateWaitingPermission:
@@ -578,6 +579,7 @@ func (h *Host) readControl(hp *helper) {
 			err := &capture.Unavailable{Reason: reason, Message: st.Message}
 			if reason == capture.ReasonCameraPermission {
 				hp.denied = err
+				refused = true
 			}
 			for _, s := range h.devices {
 				if s.helper == hp {
@@ -587,6 +589,9 @@ func (h *Host) readControl(hp *helper) {
 		}
 		h.notifyLocked()
 		h.mu.Unlock()
+		if refused {
+			notePermissionDenied()
+		}
 	}
 	h.mu.Lock()
 	hp.gone = true

@@ -50,6 +50,15 @@ type Deps struct {
 	// ctx ends the command. nil refuses the shell route with INTERNAL.
 	DeviceShell func(ctx context.Context, deviceID, platform, command string) (string, error)
 
+	// CapturePermission answers the host's iPhone screen-capture
+	// permission at once, from the engine's cache (GET
+	// /v1/host/capture-permission); PrimeCapture asks macOS for it when it
+	// has not decided, accepting the prompt over Screen Sharing when it can,
+	// and answers the state as it then stands (POST, admin socket only).
+	// nil answers unsupported.
+	CapturePermission func(ctx context.Context) CapturePermission
+	PrimeCapture      func(ctx context.Context) CapturePermission
+
 	// TVInfo reports whether id is a physical Apple TV this host has ever
 	// listed, and its name. It answers from memory, never running devicectl,
 	// and a TV once seen stays a TV, so the answer holds while devicectl

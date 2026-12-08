@@ -680,6 +680,7 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts", leased(s.handleListArtifacts))
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts/{path...}", leased(s.handleGetArtifact))
 	s.auditRoutes(mux, kind)
+	s.hostCaptureRoutes(mux, kind)
 	if kind == listenUnix {
 		if s.cfg.HubCluster != nil {
 			mux.Handle("PUT /v1/hub/cluster", s.cfg.HubCluster)

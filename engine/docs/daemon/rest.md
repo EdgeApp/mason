@@ -1461,6 +1461,47 @@ platform the query does not run on (iOS, the browser, the computer) is
 `UNSUPPORTED`. The device need not be attached. Every call, a refusal
 included, is an audit record `shell:<query>` with the body as sent.
 
+## Host capture permission
+
+### `GET /v1/host/capture-permission`, `POST /v1/host/capture-permission`
+
+The Mac's permission for screen capture of its USB iPhones: macOS's Camera
+permission for the capture helper, MaestroDCapture
+([streaming.md](streaming.md#asking-ahead)). `GET` reads the engine's
+cached state on any listener and answers at once; `POST` asks macOS for it
+when it has not decided, and accepts the prompt over Screen Sharing when
+the computer device's credentials are set. `POST` is served on the admin
+socket only: the front socket, TCP and the mesh answer `403 FORBIDDEN`.
+Off macOS both answer `unsupported`.
+
+```sh
+curl -s --unix-socket <admin.sock> http://x/v1/host/capture-permission
+curl -s --unix-socket <admin.sock> -X POST http://x/v1/host/capture-permission
+```
+
+```json
+{
+  "ok": true, "exitCode": 0,
+  "state": "waiting",
+  "checkedAt": "2026-12-07T16:20:01Z",
+  "promptedAt": "2026-12-07T16:20:02Z",
+  "screenSharing": "ready",
+  "accept": {"by": "vnc", "result": "accepted", "at": "2026-12-07T16:20:12Z"},
+  "app": "MaestroDCapture"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `authorized`, `not-determined`, `waiting` (a request's prompt is on screen), `denied`, `restricted`, `unsupported` (not macOS) or `unknown` (not checked yet) |
+| `checkedAt` | When macOS last answered; the zero time before any answer |
+| `promptedAt` | When the latest request raised the prompt |
+| `screenSharing` | The computer device's state: `ready`, `credentials-missing`, `login-unavailable` or `screen-sharing-off`; only `ready` lets the engine accept the prompt |
+| `accept` | The latest Screen Sharing accept: `result` `accepted` (the helper then reported `authorized`) or `failed` with `error` |
+| `accepting` | `true` while a Screen Sharing accept runs for the request in flight. A request that began before Screen Sharing was `ready` has none until another `POST` starts one |
+| `app` | The app name the prompt shows |
+| `checkError` | Why the latest check got no answer (the helper did not build, launch or connect), until a check or request answers; `state` stays the last answer, or `unknown`. A read starts the next check 10 s after such a failure, twice as long after each further one in a row, up to 5 minutes |
+
 ## Artifacts
 
 ### `GET /v1/devices/{id}/artifacts`

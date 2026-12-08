@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -430,6 +431,22 @@ func TestSocketPath(t *testing.T) {
 	dir, path = socketPath(long, 501, 4242)
 	if dir != "/tmp/maestro-d-cap-501" || path != "/tmp/maestro-d-cap-501/4242.sock" {
 		t.Fatalf("fallback %s %s", dir, path)
+	}
+	// The boundary: the directory falls back as soon as the longest
+	// permission socket beside the Host's would not fit, so the Host and
+	// the permission calls always share one directory (and its
+	// last-launch record).
+	for _, extra := range []int{0, 1} {
+		hostLen := len("/maestro-d-cap-501/4242.sock")
+		tmp := "/" + strings.Repeat("y", maxSocketPath-permSocketRoom-hostLen-1+extra)
+		hostDir, hostPath := socketPath(tmp, 501, 4242)
+		permDir, permPath := permissionSocket(tmp, 501, 4242, math.MaxInt64)
+		if hostDir != permDir || len(permPath) > maxSocketPath || len(hostPath) > maxSocketPath {
+			t.Errorf("extra %d: host %s, permission %s (%d)", extra, hostPath, permPath, len(permPath))
+		}
+		if fellBack := hostDir == "/tmp/maestro-d-cap-501"; fellBack != (extra == 1) {
+			t.Errorf("extra %d: dir %s", extra, hostDir)
+		}
 	}
 }
 

@@ -39,6 +39,7 @@ func DaemonDeps() daemon.Deps { return daemonDeps() }
 // daemonDeps builds the dependencies the daemon server needs from the CLI's
 // driver and device code.
 func daemonDeps() daemon.Deps {
+	capture := defaultHostCapture()
 	return daemon.Deps{
 		Version:            version.Version,
 		NewDriver:          daemonNewDriver,
@@ -54,6 +55,8 @@ func daemonDeps() daemon.Deps {
 		InstallApp:         daemonInstallApp,
 		UninstallApp:       daemonUninstallApp,
 		DeviceShell:        daemonDeviceShell,
+		CapturePermission:  capture.Status,
+		PrimeCapture:       capture.Prime,
 		AppID:              appIDOf,
 		TVInfo:             physicalTVInfo,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
