@@ -942,7 +942,10 @@ export class AddressPairs implements MachineAddresses {
     })
   }
 
-  /** The filter a request with a pair resolves through (`MachineAddresses`). */
+  /**
+   * The filter a request with a pair resolves through (`MachineAddresses`).
+   * A named pair must be free and, with `region`, in that region (422).
+   */
   filter(request: MachineRequest): OfferFilter | undefined {
     if (request.addressPair !== true) return undefined
     const refusal = (platform: string): string =>
@@ -972,6 +975,11 @@ export class AddressPairs implements MachineAddresses {
     const state = this.stateOf(pair)
     if (state !== 'free')
       throw new MachineRefusal(422, `Address pair ${name} is ${state}`)
+    if (request.region != null && request.region !== pair.region)
+      throw new MachineRefusal(
+        422,
+        `Address pair ${name} is in ${pair.region}, not ${request.region}`,
+      )
     return {
       holds: (provider, offer): boolean =>
         provider.name === 'digitalocean' &&

@@ -20,6 +20,7 @@ import {
   readFixtureFile,
   type FixtureEntry,
 } from './fixtureProvider.js'
+import { listPlatforms, resolve } from './catalog.js'
 import { TestMachines } from './machines.js'
 import { MachineProviders } from './providers.js'
 import { CloudSpend } from './spend.js'
@@ -116,6 +117,14 @@ describe('The fixture provider', () => {
         [{ ...entries(root)[0], priceHourly: '1' }],
         /vm-a's priceHourly is a number of dollars/,
       ],
+      [
+        [{ ...entries(root)[0], region: 'Fixture A' }],
+        /vm-a's region is a region slug, as fixture-a/,
+      ],
+      [
+        [{ ...entries(root)[0], region: 7 }],
+        /vm-a's region is a region slug, as fixture-a/,
+      ],
     ]
     for (const [value, sentence] of cases) {
       const file = path.join(root, 'bad.json')
@@ -194,6 +203,43 @@ describe('The fixture provider', () => {
       /No fixture machine vm-z/,
     )
     await provider.destroy('vm-z')
+  })
+
+  it('offers each entry in its region, fixture when it names none, and a request resolves by region', async () => {
+    const root = dir()
+    const file = path.join(root, 'regions.json')
+    const [a, b] = entries(root)
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...a, region: 'fixture-a' },
+        { ...b, name: 'vm-c', platform: 'ubuntu@24.04', region: 'fixture-b' },
+        { ...b },
+      ]),
+    )
+    const provider = new FixtureProvider(readFixtureFile(file))
+    const { offers } = await provider.platforms()
+    assert.deepEqual(
+      offers.map((offer) => [offer.entry, offer.region]),
+      [
+        ['vm-a', 'fixture-a'],
+        ['vm-c', 'fixture-b'],
+        ['vm-b', 'fixture'],
+      ],
+    )
+    const gathered = {
+      answered: [{ provider, catalog: { offers, skipped: 0 } }],
+    }
+    const ubuntu = { os: 'ubuntu', version: '24.04' }
+    assert.equal(resolve(ubuntu, gathered).offer.entry, 'vm-a')
+    assert.equal(
+      resolve({ ...ubuntu, region: 'fixture-b' }, gathered).offer.entry,
+      'vm-c',
+    )
+    assert.deepEqual(
+      listPlatforms(gathered, 'fixture').map((platform) => platform.os),
+      ['debian'],
+    )
   })
 
   it('frees the entry when its bootstrap fails', async () => {

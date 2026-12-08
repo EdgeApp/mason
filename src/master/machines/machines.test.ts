@@ -493,6 +493,45 @@ describe('Test machines', function () {
       )
     })
 
+    it('takes a region slug and keeps it, and refuses one that is not', () => {
+      assert.deepEqual(machineRequest(body({ region: 'sfo3' }), 10080), {
+        os: 'ubuntu',
+        version: '>=24.04',
+        region: 'sfo3',
+        ttlMinutes: 30,
+        purpose: 'a test',
+        labels: [],
+      })
+      assert.equal(
+        machineRequest(
+          {
+            fromSnapshot: 's',
+            region: 'fixture-b',
+            ttlMinutes: 30,
+            purpose: 'p',
+          },
+          10080,
+        ).region,
+        'fixture-b',
+      )
+      assert.equal('region' in machineRequest(body({}), 10080), false)
+      for (const value of [
+        '',
+        'SFO3',
+        'sfo 3',
+        'a'.repeat(41),
+        7,
+        true,
+        ['sfo3'],
+      ])
+        assert.throws(
+          () => machineRequest(body({ region: value }), 10080),
+          (error: Error) =>
+            !(error instanceof MachineRefusal) &&
+            error.message === 'region is a region slug, as sfo3',
+        )
+    })
+
     it('takes a script of exactly 1 MiB and answers 413 one byte past it', () => {
       const fitted = ('#!/bin/bash\ntrue\n' + '#\n'.repeat(600_000)).slice(
         0,
@@ -884,6 +923,26 @@ describe('Test machines', function () {
           .n,
         0,
       )
+    })
+
+    it('resolves in the region asked, and refuses a region with no offer before anything is written', async () => {
+      const r = await rig()
+      r.provider.hold = true
+      await assert.rejects(
+        r.machines.create(lease, body({ region: 'sfo3' })),
+        (error: unknown) =>
+          error instanceof MachineRefusal &&
+          error.status === 422 &&
+          error.message === 'No region sfo3 offers ubuntu@>=24.04',
+      )
+      assert.equal(
+        r.database.db.prepare('SELECT count(*) AS n FROM test_machines').get()!
+          .n,
+        0,
+      )
+      const made = await r.machines.create(lease, body({ region: 'nyc3' }))
+      assert.equal(made.region, 'nyc3')
+      assert.equal(state(r, made.id).region, 'nyc3')
     })
 
     it('refuses an outbound machine with 502 when its agent has no https origin to dial', async () => {

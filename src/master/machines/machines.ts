@@ -21,6 +21,7 @@ import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
 import {
   noneAnswered,
   NoPlatform,
+  regionOf,
   resolve,
   type OfferFilter,
   type Resolved,
@@ -227,6 +228,8 @@ export interface MachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /** The region to make the machine in: only its offers count. */
+  region?: string
   /** The pool pair to give the machine; implies `addressPair`. */
   addressPairName?: string
   /** The snapshot to make the machine from: an id, or a live snapshot's name. */
@@ -246,6 +249,7 @@ const FIELDS = [
   'publicIp',
   'addressPair',
   'snapshot',
+  'region',
   'addressPairName',
   'fromSnapshot',
 ]
@@ -361,6 +365,7 @@ export function machineRequest(
       throw new Error('The init script starts with #!, as #!/bin/bash')
     out.initScript = body.initScript
   }
+  if (body.region != null) out.region = regionOf(body.region)
   if (body.addressPairName != null) {
     if (
       typeof body.addressPairName !== 'string' ||
@@ -743,6 +748,7 @@ export class TestMachines extends EventEmitter {
           version: request.version!,
           ...(request.arch == null ? {} : { arch: request.arch }),
           ...(request.lts == null ? {} : { lts: request.lts }),
+          ...(request.region == null ? {} : { region: request.region }),
           ...Object.fromEntries(
             (
               ['minCores', 'minMemoryGb', 'minDiskGb', ...CAPABILITIES] as const

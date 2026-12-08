@@ -5,7 +5,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
-import { isLts } from './catalog.js'
+import { isLts, REGION_SLUG } from './catalog.js'
 import type {
   Capabilities,
   MachineProvider,
@@ -34,9 +34,11 @@ export interface FixtureEntry {
   reset?: string[]
   /** Its size's dollars an hour, so a create reserves without a cloud; default 0. */
   priceHourly?: number
+  /** The region it is offered in, a slug; `fixture` when absent. */
+  region?: string
 }
 
-/** The fixture provider's region and its one size per entry. */
+/** The region of an entry that names none; each entry is one size. */
 export const FIXTURE_REGION = 'fixture'
 
 function platformOf(entry: FixtureEntry): {
@@ -87,6 +89,13 @@ export function readFixtureFile(file: string): FixtureEntry[] {
       throw new Error(
         `${file}: ${entry.name}'s priceHourly is a number of dollars`,
       )
+    if (
+      entry.region != null &&
+      (typeof entry.region !== 'string' || !REGION_SLUG.test(entry.region))
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s region is a region slug, as fixture-a`,
+      )
   }
   return list
 }
@@ -128,9 +137,9 @@ async function run(
 /**
  * The test provider over pre-made machines, on a `--test-endpoints` master
  * started with `MASON_TEST_MACHINES=<file>`. Each free entry is its own
- * offer, with that entry's reach. Creating takes the entry the offer names
- * and runs its `bootstrap` with the user data on stdin; destroying runs its
- * `reset` and frees it. Price 0.
+ * offer, in that entry's region and with its reach. Creating takes the
+ * entry the offer names and runs its `bootstrap` with the user data on
+ * stdin; destroying runs its `reset` and frees it. Price 0.
  */
 export class FixtureProvider implements MachineProvider {
   readonly name = 'fixture'
@@ -168,7 +177,7 @@ export class FixtureProvider implements MachineProvider {
           ...platform,
           ...(isLts(platform.os, platform.version) ? { lts: true } : {}),
           image: entry.name,
-          region: FIXTURE_REGION,
+          region: entry.region ?? FIXTURE_REGION,
           sizes: [
             {
               slug: entry.name,

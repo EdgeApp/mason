@@ -1191,6 +1191,30 @@ describe('The address pool', function () {
       )
     })
 
+    it('refuses a named pair in another region than the request’s, naming its region', () => {
+      // pair-3 is in sfo3.
+      const same = pairs.filter(
+        request({ addressPairName: 'pair-3.example.com', region: 'sfo3' }),
+      )!
+      assert.equal(
+        same.holds(provider('digitalocean', 'do-a'), offer('sfo3')),
+        true,
+      )
+      assert.throws(
+        () =>
+          pairs.filter(
+            request({ addressPairName: 'pair-3.example.com', region: 'nyc3' }),
+          ),
+        machineRefused('Address pair pair-3.example.com is in sfo3, not nyc3'),
+      )
+      // Without a name the region is resolution's to apply: the filter is unchanged.
+      const any = pairs.filter(request({ region: 'nyc3' }))!
+      assert.equal(
+        any.holds(provider('digitalocean', 'do-a'), offer('sfo3')),
+        true,
+      )
+    })
+
     it('holds the pair in the machine’s transaction, or refuses and writes nothing', () => {
       insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
       pairs.hold(

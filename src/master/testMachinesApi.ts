@@ -4,6 +4,7 @@ import {
   listPlatforms,
   noneAnswered,
   NoPlatform,
+  regionOf,
   resolve,
   type PlatformRequest,
 } from './machines/catalog.js'
@@ -93,6 +94,15 @@ export function platformRequest(req: Request): PlatformRequest | undefined {
 }
 
 /**
+ * The platforms route's `?region=`, read once for both the listing and a
+ * request's resolution: a slug, else 400 `region is a region slug, as sfo3`.
+ */
+export function regionQuery(req: Request): string | undefined {
+  const text = field(req, 'region')
+  return text == null ? undefined : regionOf(text)
+}
+
+/**
  * `/api/v2/test-machines`: machines asked for by platform, never by
  * provider. Create's own body parser reads bodies up to 8 MB (a 1 MiB
  * init script, escaped), before `masterApi`'s 1 MB one, so the router is
@@ -108,6 +118,8 @@ export function testMachinesApi(master: Master): Router {
     json(async (req, res): Promise<TestMachinePlatforms | undefined> => {
       allow(actorOf(res), 'testMachines.lease')
       const request = platformRequest(req)
+      const region = regionQuery(req)
+      if (request != null && region != null) request.region = region
       const gathered = await master.machineProviders.gather()
       try {
         if (gathered.asked > 0 && gathered.answered.length === 0)
@@ -116,7 +128,7 @@ export function testMachinesApi(master: Master): Router {
             failed: gathered.failed,
           })
         const answer: TestMachinePlatforms = {
-          platforms: listPlatforms(gathered),
+          platforms: listPlatforms(gathered, region),
           skipped: gathered.answered.reduce(
             (sum, entry) => sum + entry.catalog.skipped,
             0,

@@ -849,7 +849,8 @@ export class TestSnapshots implements SnapshotUse {
   /**
    * Create's `fromSnapshot`, before its insert: any available snapshot,
    * whoever took it (404 for none or a deleted one, 409 for one in another
-   * state); a platform the request gives must be the snapshot's (422).
+   * state); a platform the request gives must be the snapshot's (422),
+   * and a region it gives one of the snapshot's (422, naming them).
    * Then P10's resolution over the snapshot's platform in each of its
    * regions its account's catalog lists, with the request's minimums and
    * flags and the disk raised to the snapshot's minimum, and, for a
@@ -875,6 +876,13 @@ export class TestSnapshots implements SnapshotUse {
       throw new MachineRefusal(
         422,
         `Snapshot ${found.id} is ${found.os} ${found.version} ${found.arch}, which does not satisfy ${request.os}@${request.version ?? '*'}${request.arch == null ? '' : ` on ${request.arch}`}`,
+      )
+    const regions =
+      found.regions == null ? [] : (JSON.parse(found.regions) as string[])
+    if (request.region != null && !regions.includes(request.region))
+      throw new MachineRefusal(
+        422,
+        `Snapshot ${found.id} is in ${regions.length === 0 ? 'no region' : regions.join(', ')}, not ${request.region}; copy it there with mason snapshot transfer`,
       )
     const account = found.account
     const provider = this.options.providers
@@ -910,8 +918,7 @@ export class TestSnapshots implements SnapshotUse {
       os: found.os,
       version: found.version,
       arch: found.arch,
-      regions:
-        found.regions == null ? [] : (JSON.parse(found.regions) as string[]),
+      regions,
       image: found.provider_id!,
     })
     if (offers.length === 0)
@@ -927,6 +934,7 @@ export class TestSnapshots implements SnapshotUse {
           version: found.version,
           arch: found.arch,
           ...(request.lts == null ? {} : { lts: request.lts }),
+          ...(request.region == null ? {} : { region: request.region }),
           ...(request.minCores == null ? {} : { minCores: request.minCores }),
           ...(request.minMemoryGb == null
             ? {}

@@ -18,8 +18,8 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 )
 
-const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
-   mason machine create <os>@<range> --ttl <duration> [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--snapshot] [--no-wait] [--json]
+const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
+   mason machine create <os>@<range> --ttl <duration> [--region <region>] [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--snapshot] [--no-wait] [--json]
    mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>] [the create options above]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
@@ -46,7 +46,8 @@ platforms lists every platform the providers offer, with the capabilities
 minimums and flags, it prints what the request resolves to: the exact
 version, the provider, region and size, and its hourly price; a request
 nothing satisfies exits 1 with the reason. A provider that did not answer
-is named on stderr.
+is named on stderr. --region <region> (sfo3) keeps only that region's
+offers, for the listing and the resolution alike.
 
 create asks for a machine for --ttl (30m, 2h; whole minutes, rounded up)
 and prints its id, then follows it: the init script's (--init) output and
@@ -56,6 +57,8 @@ the reason).
 --no-wait prints the id alone; --json prints only the final machine as JSON
 on stdout, and the rest on stderr. --purpose defaults to "mason machine
 create <this computer's name>"; --label may be given more than once.
+--region <region> makes the machine in that region: a named pair must be
+in it, and a snapshot (--from-snapshot) stored in it.
 --from-snapshot <s> makes a new machine on a snapshot's disk, whoever took
 the snapshot: its platform is the snapshot's and its region one of the
 snapshot's, with its own id and keys. <os>@<range> is optional with it,
@@ -182,7 +185,7 @@ func machine(env Env, argv []string) error {
 	action, rest := argv[0], argv[1:]
 	switch action {
 	case "platforms":
-		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk"),
+		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk", "--region"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot"})
 		if err != nil {
 			return err
@@ -191,7 +194,7 @@ func machine(env Env, argv []string) error {
 			return machinePlatformsCommand(env, a)
 		}
 	case "create":
-		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot"),
+		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot", "--region"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot", "--no-wait"})
 		if err != nil {
 			return err
@@ -331,6 +334,14 @@ func machinePlatformsCommand(env Env, a *args) error {
 	if len(a.positional) == 0 && len(query) != 0 {
 		return usagef("the minimums and flags need <os>@<range>: %s", machineLine)
 	}
+	// The region narrows the bare listing too, so it needs no request.
+	region, err := a.single("--region")
+	if err != nil {
+		return err
+	}
+	if region != "" {
+		query.Set("region", region)
+	}
 	r, err := machineRemote(env, a)
 	if err != nil {
 		return err
@@ -417,6 +428,8 @@ type machineRequest struct {
 	PublicIP    bool     `json:"publicIp,omitempty"`
 	AddressPair bool     `json:"addressPair,omitempty"`
 	Snapshot    bool     `json:"snapshot,omitempty"`
+	// Region is the region slug to make the machine in.
+	Region string `json:"region,omitempty"`
 	// AddressPairName names the pair; it implies AddressPair.
 	AddressPairName string `json:"addressPairName,omitempty"`
 	// FromSnapshot is the snapshot to make the machine from: an id or a live snapshot's name.
@@ -578,11 +591,11 @@ func (p *progress) line(s string) {
 // machineCreate is mason machine create.
 func machineCreate(env Env, a *args) error {
 	var body machineRequest
-	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot")
+	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot", "--region")
 	if err != nil {
 		return err
 	}
-	body.FromSnapshot = v[5]
+	body.FromSnapshot, body.Region = v[5], v[6]
 	if len(a.positional) == 1 {
 		osName, versions, _ := strings.Cut(a.positional[0], "@")
 		if osName == "" {

@@ -28,6 +28,11 @@ export interface TestMachinePlatformsQuery {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /**
+   * A region slug (`sfo3`): the listing shows only the platforms offered
+   * there, and the request resolves only among that region's offers.
+   */
+  region?: string
 }
 
 /** What a provider can do for a machine: a public address, an address pair, snapshots. */
@@ -178,6 +183,12 @@ export interface TestMachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /**
+   * The region slug (`sfo3`) to make the machine in: the request resolves
+   * only among that region's offers. A named pair must be in it, and a
+   * snapshot must be stored in it.
+   */
+  region?: string
   /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
   addressPairName?: string
   /**

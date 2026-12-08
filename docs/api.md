@@ -4256,6 +4256,18 @@ permission list does not include testMachines.lease`.
 curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-machines/platforms"
 curl -sS -H "Authorization: Bearer $KEY" \
   "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%3E%3D24.04+%3C26&minCores=2&minMemoryGb=4"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?region=ams3&request=debian"
+```
+
+```ts
+import type { TestMachinePlatformsQuery } from "@mason/api";
+
+// What `mason machine platforms debian --region ams3` sends.
+export const query: TestMachinePlatformsQuery = {
+  request: "debian",
+  region: "ams3",
+};
 ```
 
 ```ts
@@ -4301,10 +4313,12 @@ export const answer: TestMachinePlatforms = {
   every region; a platform's listed capabilities are the union over its
   regions.
 - **Providers**, in order: the fixture provider on a master started with
-  `--test-endpoints` and a fixture file, then each DigitalOcean cloud
-  account the `testMachines` setting names (by default every DigitalOcean
-  account, in stored order). An account with no key is left out; a NoMac
-  account is never a test-machine provider.
+  `--test-endpoints` and a fixture file (`MASON_TEST_MACHINES=<file>`, a
+  list of pre-made machines; each free entry is one offer, in the entry's
+  `region`, a slug, or `fixture` when it names none), then each DigitalOcean
+  cloud account the `testMachines` setting names (by default every
+  DigitalOcean account, in stored order). An account with no key is left
+  out; a NoMac account is never a test-machine provider.
 - **A provider that fails** is left out of that request and listed in
   `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
   error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
@@ -4316,27 +4330,33 @@ export const answer: TestMachinePlatforms = {
 **The request** is `request=<os>@<range>` (`<os>` alone is any version),
 with `minCores`, `minMemoryGb` and `minDiskGb` (positive whole numbers),
 `arch` (default `x64`), and the flags `lts`, `publicIp`, `addressPair` and
-`snapshot` (`true` or `false`). A range is space-separated comparators, all
-of which must hold: `>=`, `>`, `<=`, `<`, `=` or a bare version (exact),
-`^24.04` (up to the next first part, `<25`), `~24.04` (up to the next last
-part, `<24.05`) and `*`. Versions compare part by part, so `24.04` equals
-`24.4`. Anything else is 400 `Version range <text> is invalid`.
+`snapshot` (`true` or `false`). `region=<slug>` (`sfo3`) keeps only that
+region's offers, for the listing as well as the request, so it may be given
+without `request`; one that is not a slug is 400 `region is a region slug,
+as sfo3`. A range is space-separated comparators, all of which must hold:
+`>=`, `>`, `<=`, `<`, `=` or a bare version (exact), `^24.04` (up to the
+next first part, `<25`), `~24.04` (up to the next last part, `<24.05`) and
+`*`. Versions compare part by part, so `24.04` equals `24.4`. Anything else
+is 400 `Version range <text> is invalid`.
 
 **Resolution** keeps the platforms whose os and arch match, whose version is
-in range and, with `lts`, is LTS; picks the newest version; then, among that
-version's regions that have every capability the request sets, the cheapest
-size with the minimum cores, memory and disk. A price tie goes to the
-`testMachines.regions` order, then the provider order, then the provider's
-own region order. Nothing left is 422 with the reason that cut the last
-candidate, and `failed`, since a provider that did not answer might have
-matched:
+in range and, with `lts`, is LTS; with `region`, only their offers in that
+region (none there is 422 `No region <region> offers <os>@<range>`), so a
+region resolves to its own newest version; picks the newest version; then,
+among that version's regions that have every capability the request sets,
+the cheapest size with the minimum cores, memory and disk. A price tie goes
+to the `testMachines.regions` order, then the provider order, then the
+provider's own region order. Nothing left is 422 with the reason that cut
+the last candidate, and `failed`, since a provider that did not answer might
+have matched:
 
 ```json
 { "error": "No platform satisfies debian@>=99", "failed": [] }
 ```
 
 The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
-memory`, `GB of disk`) and `No region offers addressPair for ubuntu 24.04`.
+memory`, `GB of disk`), `No region offers addressPair for ubuntu 24.04` and
+`No region sfo1 offers debian@*`.
 
 ### Machines
 
@@ -4370,7 +4390,9 @@ export const request: TestMachineRequest = {
   (default 10080); `purpose`, 1 to 200 characters; `labels`, up to 10, each 1
   to 60 letters, digits, `:`, `-` or `_` and none starting with `mason-`,
   which Mason keeps for its own tags (they become the machine's tags);
-  `initScript`, a script starting with `#!`; `fromSnapshot`, a snapshot to
+  `initScript`, a script starting with `#!`; `region`, a region slug
+  (`sfo3`) the machine must be made in, which resolution reads as the
+  platforms route's `region` does; `fromSnapshot`, a snapshot to
   make the machine from (section 22), with which `platform` is optional.
   Any other field, and each bad value, is 400 with a sentence naming it.
 - **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
@@ -4527,14 +4549,15 @@ a field left out is absent, and its default applies.
 
 ### mason machine
 
-`mason machine platforms [<os>@<range>] [--min-cores n] [--min-memory gb]
-[--min-disk gb] [--lts] [--public-ip] [--address-pair] [--snapshot]
-[--json]` prints the platform table, or with `<os>@<range>` the
-resolution, and names each provider that did not answer on stderr as
-`mason: provider <provider> did not answer: <reason>`. It exits 0 with a
-listing or a resolution and 1 on the 422 or the 502. It runs over HTTPS only
-(`--target`, else `MASON_TARGET`, else the builds default); a control
-socket (`--data`) is refused with exit 2.
+`mason machine platforms [<os>@<range>] [--region r] [--min-cores n]
+[--min-memory gb] [--min-disk gb] [--lts] [--public-ip] [--address-pair]
+[--snapshot] [--json]` prints the platform table, or with `<os>@<range>` the
+resolution; `--region` sends `region`, which narrows either. It names each
+provider that did not answer on stderr as `mason: provider <provider> did
+not answer: <reason>`. It exits 0 with a listing or a resolution and 1 on
+the 422 or the 502. It runs over HTTPS only (`--target`, else
+`MASON_TARGET`, else the builds default); a control socket (`--data`) is
+refused with exit 2.
 
 ```sh
 mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
@@ -4546,16 +4569,27 @@ ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
   capabilities: publicIp addressPair snapshot
 ```
 
-`mason machine create <os>@<range> --ttl <duration> [--arch a] [--lts]
-[--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
+```sh
+mason machine platforms debian --region ams3
+```
+
+```
+debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb in ams3
+  1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour
+  capabilities: publicIp snapshot
+```
+
+`mason machine create <os>@<range> --ttl <duration> [--region r] [--arch a]
+[--lts] [--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
 [--label l]… [--init file] [--public-ip] [--address-pair] [--snapshot]
-[--no-wait] [--json]` makes a machine. `--ttl` is required (`30m`, `2h`);
-`--purpose` defaults to `mason machine create <host name>`. It prints the
-id, then follows the machine every second: each state as it changes and
-the init script's output as it comes. It exits 0 at `ready`, and 1 at
-`init-failed` or `destroyed` with the reason. `--no-wait` prints the id
-only. With `--json`, stdout holds only the final machine and the rest goes
-to stderr. Through a host, `--init` is bounded by the host's 512 KB.
+[--no-wait] [--json]` makes a machine; `--region` sends `region`. `--ttl` is
+required (`30m`, `2h`); `--purpose` defaults to `mason machine create <host
+name>`. It prints the id, then follows the machine every second: each state
+as it changes and the init script's output as it comes. It exits 0 at
+`ready`, and 1 at `init-failed` or `destroyed` with the reason. `--no-wait`
+prints the id only. With `--json`, stdout holds only the final machine and
+the rest goes to stderr. Through a host, `--init` is bounded by the host's
+512 KB.
 
 ```sh
 mason machine create ubuntu@'>=24.04' --min-cores 4 --ttl 2h --init setup.sh
@@ -4975,6 +5009,10 @@ region that offers <os> <version>` when there is none), and
 implies `addressPair` (`addressPair: false` with a name is 400
 `addressPairName needs addressPair`; an unknown name is 422 `No address pair
 <name>`, and one that is not free 422 `Address pair <name> is <state>`).
+With `region`, a named pair must be in it: one in another region is 422
+`Address pair <name> is in <pair region>, not <region>`. Without a name,
+`region` and `addressPair` together resolve only to that region, and only
+when it has a free pair.
 The pair is held (`pending`) in the machine's own transaction, so a request
 that finds none free writes nothing and never asks the provider for a
 droplet. Once the droplet's address is known, before the first SSH attempt
@@ -5432,7 +5470,10 @@ Any caller with `testMachines.lease` may use any snapshot, whoever took it.
 `platform` may then be left out: the machine's platform is the snapshot's.
 Given, its `os` and `arch` must be the snapshot's and its range must hold
 the snapshot's version, else 422 `Snapshot <id> is ubuntu 24.04 x64, which
-does not satisfy debian@>=12`. The other fields keep their rules.
+does not satisfy debian@>=12`. `region`, given, must be one of the
+snapshot's `regions`, else 422 `Snapshot <id> is in nyc3, sfo3, not ams3;
+copy it there with mason snapshot transfer`; the machine is then made in
+that region. The other fields keep their rules.
 
 ```sh
 curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -5451,15 +5492,16 @@ export const request: TestMachineRequest = {
 ```
 
 - **Resolution.** The machine is made in the snapshot's cloud account, in
-  one of the snapshot's regions that the account's catalog offers now, with
-  the request's minimums and flags and a disk at least the snapshot's
-  minimum (`minDiskGb`). It does not need the platform's base image to be
-  in the catalog any more; `lts` holds for an LTS snapshot only. No region
-  offered is 422 `No region of snapshot <id> is offered now`; no size or
-  capability that fits is the usual 422 sentence. The account without a key
-  is 409 `Snapshot <id>'s cloud account <a> has no key`, and one that
-  `testMachines.accounts` no longer names 409 `Snapshot <id>'s cloud account
-  <a> is not in testMachines.accounts`.
+  one of the snapshot's regions that the account's catalog offers now (the
+  request's `region`, when it gives one), with the request's minimums and
+  flags and a disk at least the snapshot's minimum (`minDiskGb`). It does
+  not need the platform's base image to be in the catalog any more; `lts`
+  holds for an LTS snapshot only. No region offered is 422 `No region of
+  snapshot <id> is offered now`; no size or capability that fits is the
+  usual 422 sentence. The account without a key is 409 `Snapshot <id>'s
+  cloud account <a> has no key`, and one that `testMachines.accounts` no
+  longer names 409 `Snapshot <id>'s cloud account <a> is not in
+  testMachines.accounts`.
 - **Refusals,** after the request and budget checks: an unknown snapshot,
   a deleted one, or a name no live snapshot has is 404 `No snapshot <s>`;
   one that is not `available` is 409 `Snapshot <id> is <state>`. The

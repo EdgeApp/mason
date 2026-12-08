@@ -7,6 +7,8 @@ import {
   noneAnswered,
   NoPlatform,
   platformOfSlug,
+  regionOf,
+  REGION_REFUSAL,
   resolve,
   snapshotOffers,
   type DigitalOceanPages,
@@ -367,6 +369,76 @@ describe('The DigitalOcean platform catalog and resolution', () => {
     )
     assert.equal(ask({ os: 'debian' }, two).answer.provider, 'digitalocean two')
     assert.equal(ask({ os: 'debian' }, two, ['ams3']).answer.region, 'ams3')
+  })
+
+  it('with a region, resolves among that region’s offers alone, its own newest version first', () => {
+    // 25.04 is only in ams3: nyc1's newest is 24.10.
+    assert.equal(ask({ os: 'ubuntu' }).answer.version, '25.04')
+    const nyc1 = ask({ os: 'ubuntu', region: 'nyc1' })
+    assert.equal(nyc1.answer.version, '24.10')
+    assert.equal(nyc1.answer.region, 'nyc1')
+    const ams3 = ask({ os: 'ubuntu', region: 'ams3' })
+    assert.deepEqual(
+      [ams3.answer.version, ams3.answer.region],
+      ['25.04', 'ams3'],
+    )
+    // The region wins over the regions setting's preference.
+    assert.equal(
+      ask({ os: 'debian', region: 'nyc1' }, doOnly, ['ams3']).answer.region,
+      'nyc1',
+    )
+    // Without one, the price ties and the preference are unchanged.
+    assert.equal(ask({ os: 'debian' }, doOnly, ['ams3']).answer.region, 'ams3')
+    // The minimums and flags still apply inside the region.
+    assert.equal(
+      ask({ os: 'debian', region: 'ams3', minCores: 4 }).answer.size,
+      's-4vcpu-8gb',
+    )
+    // A region with no offer of the request, or none at all, is refused.
+    refused(
+      () => ask({ os: 'fedora', version: '44', region: 'ams3' }),
+      'No region ams3 offers fedora@44',
+    )
+    refused(
+      () => ask({ os: 'debian', region: 'sfo1' }),
+      'No region sfo1 offers debian@*',
+    )
+    // A request nothing satisfies anywhere names the platform first.
+    refused(
+      () => ask({ os: 'debian', version: '>=99', region: 'ams3' }),
+      'No platform satisfies debian@>=99',
+    )
+  })
+
+  it('with a region, lists only the platforms offered there', () => {
+    const names = (region?: string): string[] =>
+      listPlatforms(doOnly, region).map(
+        (platform) => `${platform.os} ${platform.version}`,
+      )
+    assert.deepEqual(names('ams3'), [
+      'debian 12',
+      'rockylinux 9',
+      'ubuntu 25.04',
+      'ubuntu 24.10',
+      'ubuntu 24.04',
+      'ubuntu 22.04',
+    ])
+    assert.equal(names('nyc1').includes('ubuntu 25.04'), false)
+    assert.equal(names('nyc1').includes('fedora 44'), true)
+    assert.deepEqual(names('sfo1'), [])
+    assert.equal(names().length, names('nyc1').length + 1)
+  })
+
+  it('reads a region as a slug, else refuses it', () => {
+    assert.equal(regionOf('sfo3'), 'sfo3')
+    assert.equal(regionOf('fixture-a'), 'fixture-a')
+    for (const value of ['', 'SFO3', '3sfo', 'sfo 3', 'a'.repeat(41), 7, null])
+      assert.throws(
+        () => regionOf(value),
+        (error: Error) =>
+          error.message === 'region is a region slug, as sfo3' &&
+          error.message === REGION_REFUSAL,
+      )
   })
 
   it('keeps only regions with every capability the request sets', () => {

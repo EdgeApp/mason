@@ -41,6 +41,8 @@ interface Exchange {
   accounts: string[]
   method: string
   path: string
+  /** The request body, recorded for the exchanges a route test replays. */
+  body?: Json
   status: number
   answer: Json
 }
@@ -145,6 +147,7 @@ describe('The test-machine platforms route', function () {
       'unmatched',
       'failed',
       'unanswered',
+      'platformsRegion',
     ]) {
       const exchange = recorded[name]!
       await holding(exchange.accounts)
@@ -152,6 +155,66 @@ describe('The test-machine platforms route', function () {
       assert.equal(reply.status, exchange.status, `${name}: ${reply.text}`)
       assert.deepEqual(reply.json, exchange.answer, name)
       if (reply.status === 200) asTestMachinePlatforms(reply.json)
+    }
+  })
+
+  it('answers the region exchanges machine.api.json records: the narrowed resolution and the refused create', async () => {
+    const listed = recorded.platformsRegion!
+    await holding(listed.accounts)
+    // Without the region the same request resolves elsewhere.
+    assert.equal(
+      (await get('/api/v2/test-machines/platforms?request=debian')).json
+        .resolution.region,
+      'nyc1',
+    )
+    const refused = recorded.createRegionRefused!
+    await holding(refused.accounts)
+    const reply = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(reply.status, refused.status, reply.text)
+    assert.deepEqual(reply.json, refused.answer)
+    const machines = await get('/api/v2/test-machines')
+    assert.deepEqual(machines.json, [])
+  })
+
+  it('narrows the bare listing and the resolution to ?region=, and refuses a region that is not a slug', async () => {
+    await holding(['do-test'])
+    const every = (await get('/api/v2/test-machines/platforms')).json
+    const ams3 = (await get('/api/v2/test-machines/platforms?region=ams3')).json
+    assert.deepEqual(ams3, every)
+    // sfo1 is listed unavailable: nothing is offered there.
+    const sfo1 = await get('/api/v2/test-machines/platforms?region=sfo1')
+    assert.equal(sfo1.status, 200)
+    assert.deepEqual(sfo1.json, { platforms: [], skipped: 3, failed: [] })
+    const none = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=sfo1',
+    )
+    assert.equal(none.status, 422)
+    assert.deepEqual(none.json, {
+      error: 'No region sfo1 offers debian@*',
+      failed: [],
+    })
+    assert.equal(
+      (
+        await get(
+          '/api/v2/test-machines/platforms?request=ubuntu%40%5E24&minCores=2&region=fra1',
+        )
+      ).json.resolution.region,
+      'fra1',
+    )
+    for (const [query, sentence] of [
+      ['region=SFO3', 'region is a region slug, as sfo3'],
+      ['region=', 'region is a region slug, as sfo3'],
+      ['request=debian&region=a%20b', 'region is a region slug, as sfo3'],
+      ['region=sfo3&region=nyc1', 'region is given once'],
+    ]) {
+      const reply = await get(`/api/v2/test-machines/platforms?${query}`)
+      assert.equal(reply.status, 400, query)
+      assert.equal(reply.json.error, sentence, query)
     }
   })
 

@@ -49,6 +49,10 @@ type recordedMachines struct {
 	ShowRestored exchange `json:"showRestored"`
 	// ShowFromSnapshot is a machine made from a snapshot.
 	ShowFromSnapshot exchange `json:"showFromSnapshot"`
+	// PlatformsRegion is the platforms route with ?region= and a request.
+	PlatformsRegion exchange `json:"platformsRegion"`
+	// CreateRegionRefused is a create in a region nothing is offered in; its body is recorded.
+	CreateRegionRefused exchange `json:"createRegionRefused"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -278,6 +282,60 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 	})
 }
 
+func TestMachinePlatformsRegion(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.PlatformsRegion)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--region", "ams3"}, m.args()...)...)
+	want := "debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb in ams3\n" +
+		"  1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour\n" +
+		"  capabilities: publicIp snapshot\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("platforms --region = %q, %q, %v", out, errOut, err)
+	}
+	if got := m.seen(); len(got) != 1 || got[0] != "GET "+rec.PlatformsRegion.Path {
+		t.Errorf("requests = %v", got)
+	}
+	// The region alone narrows the bare listing: it needs no <os>@<range>.
+	bare := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms?region=sfo1", Status: 200,
+		Answer: json.RawMessage(`{"platforms":[],"skipped":3,"failed":[]}`)})
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "--region", "sfo1"}, bare.args()...)...)
+	if err != nil || errOut != "" || out != "PLATFORM  ARCH  LTS  CAPABILITIES  PROVIDERS\n3 provider images are not a platform\n" {
+		t.Errorf("platforms --region alone = %q, %q, %v (%v)", out, errOut, err, bare.seen())
+	}
+	// A region nothing is offered in: the route's 422, exit 1.
+	refused := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms?region=sfo1&request=debian", Status: 422,
+		Answer: json.RawMessage(`{"error":"No region sfo1 offers debian@*","failed":[]}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--region", "sfo1"}, refused.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 422: No region sfo1 offers debian@*" {
+		t.Errorf("422: %v", err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "--region", "a", "--region", "b"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two regions: %v", err)
+	}
+}
+
+func TestMachineCreateRegion(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.CreateRegionRefused)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--region", "sfo1", "--ttl", "30m", "--purpose", "p"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No region sfo1 offers debian@*" || out != "" || errOut != "" {
+		t.Errorf("create --region = %q, %q, %v", out, errOut, err)
+	}
+	if len(m.bodies) != 1 || !jsonEqual(t, []byte(m.bodies[0]), rec.CreateRegionRefused.Body) {
+		t.Errorf("body = %v, want %s", m.bodies, rec.CreateRegionRefused.Body)
+	}
+	// With --from-snapshot the region goes with it.
+	made := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "--from-snapshot", "frozen", "--region", "nyc3", "--ttl", "30m", "--purpose", "p", "--no-wait"}, made.args()...)...); err != nil ||
+		len(made.bodies) != 1 || made.bodies[0] != `{"ttlMinutes":30,"purpose":"p","region":"nyc3","fromSnapshot":"frozen"}` {
+		t.Errorf("--from-snapshot --region: %v %v", err, made.bodies)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--ttl", "5m", "--region", "a", "--region", "b"}, made.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two regions: %v", err)
+	}
+}
+
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
 	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
@@ -285,7 +343,8 @@ func TestMachineHelp(t *testing.T) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
 	}
-	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>]") {
+	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>] [--region <region>]") ||
+		!strings.Contains(out, "mason machine create <os>@<range> --ttl <duration> [--region <region>]") {
 		t.Errorf("help = %q, %v", out, err)
 	}
 }

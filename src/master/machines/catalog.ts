@@ -122,6 +122,19 @@ export function digitalOceanPlatforms(
   return { offers, skipped }
 }
 
+/** A region slug, as DigitalOcean's (`sfo3`) and the fixture provider's (`fixture-a`) read. */
+export const REGION_SLUG = /^[a-z][a-z0-9-]{0,39}$/
+
+/** The 400 sentence for a region that is not a slug. */
+export const REGION_REFUSAL = 'region is a region slug, as sfo3'
+
+/** A request's `region`, checked: a slug, else 400 `region is a region slug, as sfo3`. */
+export function regionOf(value: unknown): string {
+  if (typeof value !== 'string' || !REGION_SLUG.test(value))
+    throw new Error(REGION_REFUSAL)
+  return value
+}
+
 /** What a test-machine request asks for, as resolution reads it. */
 export interface PlatformRequest {
   os: string
@@ -135,6 +148,8 @@ export interface PlatformRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /** Only this region's offers count; none there is 422 `No region <region> offers <os>@<range>`. */
+  region?: string
 }
 
 /** A request no offer satisfies: 422, with the reason that cut the last candidate. */
@@ -166,11 +181,13 @@ const requestText = (request: PlatformRequest): string =>
 /**
  * Resolves a request over the providers that answered, in the provider
  * order: the platforms whose os and arch match (x64 by default), whose
- * version is in range and, for `lts`, is LTS; the newest version; among
- * its offers whose region has every capability the request sets, the
- * cheapest size meeting the minimums, ties going to the `regions` order,
- * then the provider order, then the provider's own region order. `accept`,
- * when given, narrows the offers after the capability flags.
+ * version is in range and, for `lts`, is LTS; with `region`, only their
+ * offers in that region; the newest version left, so a region resolves to
+ * its own newest; among its offers whose region has every capability the
+ * request sets, the cheapest size meeting the minimums, ties going to the
+ * `regions` order, then the provider order, then the provider's own region
+ * order. `accept`, when given, narrows the offers after the capability
+ * flags.
  */
 export function resolve(
   request: PlatformRequest,
@@ -180,7 +197,7 @@ export function resolve(
 ): Resolved {
   const range = parseRange(request.version)
   const arch = request.arch ?? 'x64'
-  const candidates = gathered.answered.flatMap(({ provider, catalog }, rank) =>
+  let candidates = gathered.answered.flatMap(({ provider, catalog }, rank) =>
     catalog.offers
       .map((offer, index) => ({ provider, offer, rank, index }))
       .filter(
@@ -195,6 +212,12 @@ export function resolve(
     throw new NoPlatform(
       `No platform satisfies ${requestText(request)}${request.lts === true ? ' (LTS)' : ''}${arch === 'x64' ? '' : ` on ${arch}`}`,
     )
+  const region = request.region
+  if (region != null) {
+    candidates = candidates.filter(({ offer }) => offer.region === region)
+    if (candidates.length === 0)
+      throw new NoPlatform(`No region ${region} offers ${requestText(request)}`)
+  }
   const newest = candidates.reduce((best, entry) =>
     compareVersions(entry.offer.version, best.offer.version) > 0 ? entry : best,
   ).offer.version
@@ -261,14 +284,17 @@ export function resolve(
 /**
  * Every platform the answering providers offer, once each: its
  * capabilities are the union over its regions, its providers the labels
- * that offer it. Sorted by os, then newest version first.
+ * that offer it. With `region`, only the offers in that region count.
+ * Sorted by os, then newest version first.
  */
 export function listPlatforms(
   gathered: Pick<GatheredOffers, 'answered'>,
+  region?: string,
 ): TestMachinePlatform[] {
   const out = new Map<string, TestMachinePlatform>()
   for (const { provider, catalog } of gathered.answered)
     for (const offer of catalog.offers) {
+      if (region != null && offer.region !== region) continue
       const key = `${offer.os}\n${offer.version}\n${offer.arch}`
       let platform = out.get(key)
       if (platform == null) {

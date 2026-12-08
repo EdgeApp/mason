@@ -2699,6 +2699,66 @@ describe('Making a test machine from a snapshot', function () {
     assert.equal(row(r, s).expires_at, expiry)
   })
 
+  it('with a region, resolves there when the snapshot is stored in it, and refuses one it is not in', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-region')
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
+      .run(JSON.stringify(['ams3', 'sfo3', 'nyc3']), s)
+    const resolve = (
+      region: string,
+    ): ReturnType<typeof r.snapshots.resolveFrom> =>
+      r.snapshots.resolveFrom(s, {
+        ...from(s),
+        labels: [],
+        region,
+      } as never)
+    // sfo3 would win without a region; with one, the machine is made there.
+    assert.equal((await resolve('nyc3')).resolved.offer.region, 'nyc3')
+    assert.equal((await resolve('sfo3')).resolved.offer.region, 'sfo3')
+    await rejects(
+      resolve('fra1'),
+      MachineRefusal,
+      `Snapshot ${s} is in ams3, sfo3, nyc3, not fra1; copy it there with mason snapshot transfer`,
+    )
+    await assert.rejects(
+      resolve('fra1'),
+      (error: MachineRefusal) => error.status === 422,
+    )
+    // Stored in the region, but the catalog does not offer it there now.
+    await rejects(
+      resolve('ams3'),
+      MachineRefusal,
+      'No region ams3 offers ubuntu@24.04',
+    )
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=NULL WHERE id=?')
+      .run(s)
+    await rejects(
+      resolve('nyc3'),
+      MachineRefusal,
+      `Snapshot ${s} is in no region, not nyc3; copy it there with mason snapshot transfer`,
+    )
+    // Through create: the machine is made in the region asked.
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET regions=? WHERE id=?')
+      .run(JSON.stringify(['sfo3', 'nyc3']), s)
+    const made = await r.relay.machines.create(r.lease.actor, {
+      ...from(s),
+      region: 'nyc3',
+    })
+    assert.equal(made.region, 'nyc3')
+    assert.equal(made.fromSnapshot, s)
+    await r.relay.until(
+      () => machineRow(r, made.id).state === 'ready',
+      `${made.id} ready`,
+      20_000,
+      () => `${machineRow(r, made.id).state}; ${r.relay.logs.join('; ')}`,
+    )
+    assert.equal(r.doTest.made.at(-1)!.offer.region, 'nyc3')
+  })
+
   it('refuses an unknown, deleted or unavailable snapshot and a spent budget, writing nothing and leaving the expiry alone', async () => {
     const budget = { dollars: 200 }
     const r = rig({ budget: () => budget.dollars })
