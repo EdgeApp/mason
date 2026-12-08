@@ -246,7 +246,7 @@ func runHubFlow(ctx context.Context, client *daemon.Client, device report.Device
 // command those boundary captures when they have no more specific diagnostics.
 func assignFlowCapture(result *daemon.StepResult) {
 	a := result.Artifacts
-	if a == (report.CommandArtifacts{}) {
+	if a.IsZero() {
 		return
 	}
 	if len(result.SubSteps) == 0 {
@@ -272,6 +272,9 @@ func assignFlowCapture(result *daemon.StepResult) {
 	if last.ViewHierarchy == "" {
 		last.ViewHierarchy = a.ViewHierarchy
 	}
+	if len(last.StallScreens) == 0 && last.StallWindow == "" { // maestro-d: a browser stall's evidence
+		last.StallScreens, last.StallWindow = a.StallScreens, a.StallWindow
+	}
 }
 
 // Collect each referenced file once, including screenshots inside compound steps.
@@ -279,7 +282,11 @@ func assignFlowCapture(result *daemon.StepResult) {
 func collectHubReportAssets(commands []report.Command, refs map[string][]*string) {
 	for i := range commands {
 		c := &commands[i]
-		for _, field := range []*string{&c.Artifacts.ScreenshotBefore, &c.Artifacts.ScreenshotAfter, &c.Artifacts.ViewHierarchy} {
+		fields := []*string{&c.Artifacts.ScreenshotBefore, &c.Artifacts.ScreenshotAfter, &c.Artifacts.ViewHierarchy, &c.Artifacts.StallWindow}
+		for k := range c.Artifacts.StallScreens {
+			fields = append(fields, &c.Artifacts.StallScreens[k])
+		}
+		for _, field := range fields {
 			if *field != "" {
 				refs[*field] = append(refs[*field], field)
 				*field = ""

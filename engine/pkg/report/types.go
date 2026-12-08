@@ -278,6 +278,27 @@ type CommandArtifacts struct {
 	ScreenshotBefore string `json:"screenshotBefore,omitempty"`
 	ScreenshotAfter  string `json:"screenshotAfter,omitempty"`
 	ViewHierarchy    string `json:"viewHierarchy,omitempty"`
+	// maestro-d: a browser command that timed out (core.StallEvidence):
+	// the whole screen, one PNG per display, and the window's state as
+	// JSON.
+	StallScreens []string `json:"stallScreens,omitempty"`
+	StallWindow  string   `json:"stallWindow,omitempty"`
+}
+
+// stallFiles answers a's stall evidence: its screens, then its window
+// state, if any.
+func (a CommandArtifacts) stallFiles() []string {
+	files := append([]string(nil), a.StallScreens...)
+	if a.StallWindow != "" {
+		files = append(files, a.StallWindow)
+	}
+	return files
+}
+
+// IsZero reports whether a holds no artifact.
+func (a CommandArtifacts) IsZero() bool {
+	return a.ScreenshotBefore == "" && a.ScreenshotAfter == "" && a.ViewHierarchy == "" &&
+		len(a.StallScreens) == 0 && a.StallWindow == ""
 }
 
 // ============================================================================

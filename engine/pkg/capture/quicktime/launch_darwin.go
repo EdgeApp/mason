@@ -4,6 +4,7 @@ package quicktime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -36,14 +37,20 @@ var runCommand = func(ctx context.Context, name string, args ...string) ([]byte,
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
+// permSocketRoom is what a permission call adds to the Host's socket name
+// at most: "-p" and an int64 (permissionSocket).
+const permSocketRoom = len("-p") + 19
+
 // socketPath is the Host's socket: <tmp>/maestro-d-cap-<uid>/<pid>.sock,
-// or the same under /tmp when that is too long for a unix socket.
+// or the same under /tmp when that, or a permission call's longer
+// <pid>-p<n>.sock beside it, is too long for a unix socket. The two always
+// share one directory, and so its last-launch record.
 func socketPath(tmp string, uid, pid int) (dir, path string) {
 	name := fmt.Sprintf("maestro-d-cap-%d", uid)
 	sock := fmt.Sprintf("%d.sock", pid)
 	dir = filepath.Join(tmp, name)
 	path = filepath.Join(dir, sock)
-	if len(path) > maxSocketPath {
+	if len(path)+permSocketRoom > maxSocketPath {
 		dir = filepath.Join("/tmp", name)
 		path = filepath.Join(dir, sock)
 	}
@@ -78,17 +85,19 @@ func (h *Host) listenLocked() error {
 }
 
 // launchArgs is the open(1) command line that starts the helper app as
-// a new instance, in the background and hidden.
-func launchArgs(app, socket string) []string {
-	return []string{"-n", "-g", "-j", "-a", app, "--args", "--socket", socket, "--protocol", strconv.Itoa(ProtocolVersion)}
+// a new instance, in the background and hidden. extra (the permission
+// mode's --permission <mode>) follows --protocol.
+func launchArgs(app, socket string, extra ...string) []string {
+	args := []string{"-n", "-g", "-j", "-a", app, "--args", "--socket", socket, "--protocol", strconv.Itoa(ProtocolVersion)}
+	return append(args, extra...)
 }
 
 // launchHelper starts the helper through LaunchServices, which makes macOS
 // attribute the Camera prompt to the helper app.
-func launchHelper(app, socket string) error {
+func launchHelper(app, socket string, extra ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if out, err := runCommand(ctx, "open", launchArgs(app, socket)...); err != nil {
+	if out, err := runCommand(ctx, "open", launchArgs(app, socket, extra...)...); err != nil {
 		return fmt.Errorf("open %s: %w: %s", app, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -124,8 +133,7 @@ func writeLastLaunch(dir string, t time.Time) {
 }
 
 // launch builds (on first use) and launches the helper, and waits for its
-// control connection. A helper launched within relaunchWindow of the
-// previous launch that does not connect is launched once more.
+// control connection (launchConnected).
 func (h *Host) launch(hp *helper) {
 	app, err := h.cfg.app()
 	if err != nil {
@@ -133,30 +141,57 @@ func (h *Host) launch(hp *helper) {
 		return
 	}
 	logger.Warn("screen capture switches every USB iOS device on this Mac into capture mode; other processes using those devices lose their connections now")
+	err = launchConnected(nil, h.dir, func() error { return h.cfg.launch(app, h.sockPath) }, hp.connected,
+		h.cfg.connectTimeout, h.cfg.now, h.cfg.sleep)
+	if err != nil {
+		h.helperFailed(hp, &capture.Unavailable{Reason: capture.ReasonHelperFailed, Message: err.Error()})
+	}
+}
+
+// errLaunchAbandoned is launchConnected's answer once its caller gave up.
+var errLaunchAbandoned = errors.New("the caller stopped waiting for the capture helper")
+
+// launchConnected launches a helper and waits up to connectTimeout for
+// connected. Every helper launch, a capture's or a permission check's, goes
+// through it with the same socket directory, so they share dir's
+// last-launch record: it is written before each launch, and a helper
+// launched within relaunchWindow of the previous launch that does not
+// connect is launched once more, after the window (launchd may not start an
+// app again within 10 s of its previous launch). Once done closes (the
+// caller gave up; nil for never) it neither writes the record nor launches
+// again. It answers launch's error, errLaunchAbandoned, or that the helper
+// did not connect.
+func launchConnected(done <-chan struct{}, dir string, launch func() error, connected <-chan struct{}, connectTimeout time.Duration,
+	now func() time.Time, sleep func(time.Duration)) error {
 	for attempt := 0; ; attempt++ {
-		prev := readLastLaunch(h.dir)
-		at := h.cfg.now()
-		writeLastLaunch(h.dir, at)
-		if err := h.cfg.launch(app, h.sockPath); err != nil {
-			h.helperFailed(hp, &capture.Unavailable{Reason: capture.ReasonHelperFailed, Message: err.Error()})
-			return
+		prev := readLastLaunch(dir)
+		at := now()
+		writeLastLaunch(dir, at)
+		if err := launch(); err != nil {
+			return err
 		}
-		t := time.NewTimer(h.cfg.connectTimeout)
+		t := time.NewTimer(connectTimeout)
 		select {
-		case <-hp.connected:
+		case <-connected:
 			t.Stop()
-			return
+			return nil
+		case <-done:
+			t.Stop()
+			return errLaunchAbandoned
 		case <-t.C:
 		}
 		if attempt == 0 && !prev.IsZero() && at.Sub(prev) < relaunchWindow {
-			if rest := relaunchWindow - h.cfg.now().Sub(prev); rest > 0 {
-				h.cfg.sleep(rest)
+			if rest := relaunchWindow - now().Sub(prev); rest > 0 {
+				sleep(rest)
+			}
+			select {
+			case <-done:
+				return errLaunchAbandoned
+			default:
 			}
 			logger.Warn("capture helper relaunched within 10 s of the previous launch; retrying once")
 			continue
 		}
-		h.helperFailed(hp, &capture.Unavailable{Reason: capture.ReasonHelperFailed,
-			Message: fmt.Sprintf("the capture helper did not connect within %s", h.cfg.connectTimeout)})
-		return
+		return fmt.Errorf("the capture helper did not connect within %s", connectTimeout)
 	}
 }

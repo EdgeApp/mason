@@ -164,6 +164,20 @@ function handler(req, res) {
         }),
       )
     }
+    if (url.pathname === '/v1/devices/mock-1/shell' && req.method === 'POST') {
+      return send(
+        200,
+        ok({
+          device: 'mock-1',
+          data: {
+            query: body.query,
+            package: body.args.package,
+            versionName: '4.20.3',
+            versionCode: '4203',
+          },
+        }),
+      )
+    }
     if (url.pathname.includes('/commands/')) {
       if (detachedCommand) {
         detachedCommand = false
@@ -323,6 +337,31 @@ describe('claim()', () => {
     await md.close()
     assert.equal(leaseRequests('DELETE').length, 1)
     assert.equal(findLease(md.leaseKey, 'mock-1'), undefined)
+  })
+
+  test('shell() posts the query and its arguments under the lease', async () => {
+    leaseState = 'active'
+    const md = await Mason.connect({ hub: addr, token: 't' })
+    const dev = await md.claim('res-1', { attach: { platform: 'mock' } })
+    const res = await dev.shell('packageInfo', { package: 'com.example.app' })
+    assert.deepEqual(res, {
+      query: 'packageInfo',
+      package: 'com.example.app',
+      versionName: '4.20.3',
+      versionCode: '4203',
+    })
+    const req = requests.at(-1)
+    assert.equal(req.method, 'POST')
+    assert.equal(req.url, '/v1/devices/mock-1/shell')
+    assert.deepEqual(req.body, {
+      query: 'packageInfo',
+      args: { package: 'com.example.app' },
+    })
+    assert.equal(req.headers['x-maestro-lease'], 'res-1')
+    await dev.shell('packageInfo')
+    assert.deepEqual(requests.at(-1).body, { query: 'packageInfo', args: {} })
+    await assert.rejects(() => dev.shell(''), TypeError)
+    await md.close()
   })
 
   test('a failed attach puts back the lease the device had in this process', async () => {

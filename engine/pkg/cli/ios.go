@@ -219,6 +219,7 @@ func configuredIOSDriver(client *wdadriver.Client, platformInfo *core.PlatformIn
 	udid := platformInfo.DeviceID
 	wdaDrv := wdadriver.NewDriver(client, platformInfo, udid)
 	wdaDrv.SetTVMode(isTV)
+	wdaDrv.SetRunnerApp(wdadriver.RunnerAppID(cfg.WDABundleID))
 	if restart != nil {
 		wdaDrv.SetRestartHook(restart)
 	}

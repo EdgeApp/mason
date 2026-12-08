@@ -662,6 +662,45 @@ export interface AICheckResult {
   costUsd: number
 }
 
+/** A Dynamic Type size `setTextSize` accepts, smallest first. */
+export type TextSize =
+  | 'extraSmall'
+  | 'small'
+  | 'medium'
+  | 'large'
+  | 'extraLarge'
+  | 'extraExtraLarge'
+  | 'extraExtraExtraLarge'
+  | 'accessibilityMedium'
+  | 'accessibilityLarge'
+  | 'accessibilityExtraLarge'
+  | 'accessibilityExtraExtraLarge'
+  | 'accessibilityExtraExtraExtraLarge'
+
+/**
+ * What `setTextSize` and `resetTextSize` answer, in the step's `data`. iOS
+ * only (the WebDriverAgent driver): other devices reject both with
+ * `UNSUPPORTED`.
+ */
+export interface TextSizeResult {
+  /**
+   * The size now in effect (`default` is answered as `large`). On a
+   * physical iPhone `device` means no size is set: the app follows the
+   * device's own Settings.
+   */
+  size: TextSize | 'device'
+  /** The size before this step, `device` likewise. */
+  previous: TextSize | 'device'
+  /**
+   * `simulator`: the whole simulator (`simctl ui content_size`); `app`: the
+   * app under test on a physical iPhone, relaunched with
+   * `-UIPreferredContentSizeCategoryName`.
+   */
+  scope: 'simulator' | 'app'
+  /** The app relaunched (scope `app` only). */
+  appId?: string
+}
+
 /** What `keyboardVisible` answers, in the step's `data`. */
 export interface KeyboardVisibleResult {
   visible: boolean
@@ -731,6 +770,22 @@ export interface InstallAppResult {
   cached?: boolean
   /** The download's ETag. */
   etag?: string
+}
+
+/**
+ * What `shell(query, args)` answers: the query's name and its fields. For
+ * `packageInfo`, an Android package's versions and install times as
+ * `dumpsys package` prints them; a field it does not print is ''.
+ */
+export interface DeviceShellResult {
+  query: string
+  package?: string
+  versionName?: string
+  versionCode?: string
+  /** As printed, e.g. '2026-11-30 10:12:44' (device local time). */
+  firstInstallTime?: string
+  lastUpdateTime?: string
+  [field: string]: unknown
 }
 
 export interface BootOptions {

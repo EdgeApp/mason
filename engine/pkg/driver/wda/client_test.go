@@ -1389,3 +1389,95 @@ func TestCreateSessionBundleID(t *testing.T) {
 		})
 	}
 }
+
+// pasteboardTexts are U1's texts with their exact UTF-8 bytes: ASCII, a
+// decomposed accent (e + U+0301) and an emoji.
+var pasteboardTexts = []struct {
+	text  string
+	bytes []byte
+}{
+	{"Edge clip 123", []byte("Edge clip 123")},
+	{"café", []byte{0x63, 0x61, 0x66, 0x65, 0xcc, 0x81}},
+	{"\U0001F680", []byte{0xf0, 0x9f, 0x9a, 0x80}},
+}
+
+// TestSetPasteboardSendsExactBytes: the body is the base64 of the text's
+// UTF-8 bytes, unnormalized, with contentType plaintext, on the session.
+func TestSetPasteboardSendsExactBytes(t *testing.T) {
+	for _, tc := range pasteboardTexts {
+		var path string
+		var body map[string]interface{}
+		server := mockWDAServer(func(w http.ResponseWriter, r *http.Request) {
+			path = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			jsonResponse(w, map[string]interface{}{"value": nil})
+		})
+		client := &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "s1"}
+		if err := client.SetPasteboard(tc.text); err != nil {
+			t.Fatalf("SetPasteboard(%q): %v", tc.text, err)
+		}
+		server.Close()
+		if path != "/session/s1/wda/setPasteboard" {
+			t.Errorf("path = %q", path)
+		}
+		if body["contentType"] != "plaintext" {
+			t.Errorf("contentType = %v", body["contentType"])
+		}
+		got, err := base64.StdEncoding.DecodeString(fmt.Sprint(body["content"]))
+		if err != nil {
+			t.Fatalf("content is not base64: %v", err)
+		}
+		if string(got) != string(tc.bytes) {
+			t.Errorf("SetPasteboard(%q) sent % x, want % x", tc.text, got, tc.bytes)
+		}
+	}
+}
+
+// TestGetPasteboardDecodesExactBytes: the answer's base64 decodes to the
+// same bytes, and the request names contentType plaintext.
+func TestGetPasteboardDecodesExactBytes(t *testing.T) {
+	for _, tc := range pasteboardTexts {
+		var path string
+		var body map[string]interface{}
+		server := mockWDAServer(func(w http.ResponseWriter, r *http.Request) {
+			path = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			jsonResponse(w, map[string]interface{}{"value": base64.StdEncoding.EncodeToString(tc.bytes)})
+		})
+		client := &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "s1"}
+		got, err := client.GetPasteboard()
+		server.Close()
+		if err != nil {
+			t.Fatalf("GetPasteboard: %v", err)
+		}
+		if path != "/session/s1/wda/getPasteboard" || body["contentType"] != "plaintext" {
+			t.Errorf("request %s %v", path, body)
+		}
+		if got != tc.text {
+			t.Errorf("GetPasteboard = % x, want % x", got, tc.bytes)
+		}
+	}
+}
+
+// TestPasteboardErrors: a WDA error value is returned by both; an answer
+// that is not a string, or not base64, is an error of GetPasteboard.
+func TestPasteboardErrors(t *testing.T) {
+	answer := map[string]interface{}{"value": map[string]interface{}{"error": "unknown error", "message": "pasteboard unavailable"}}
+	server := mockWDAServer(func(w http.ResponseWriter, r *http.Request) { jsonResponse(w, answer) })
+	defer server.Close()
+	client := &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "s1"}
+	if err := client.SetPasteboard("x"); err == nil || !strings.Contains(err.Error(), "pasteboard unavailable") {
+		t.Errorf("SetPasteboard error = %v", err)
+	}
+	if _, err := client.GetPasteboard(); err == nil || !strings.Contains(err.Error(), "pasteboard unavailable") {
+		t.Errorf("GetPasteboard error = %v", err)
+	}
+	answer = map[string]interface{}{"value": 7}
+	if _, err := client.GetPasteboard(); err == nil || !strings.Contains(err.Error(), "invalid pasteboard response") {
+		t.Errorf("GetPasteboard non-string error = %v", err)
+	}
+	answer = map[string]interface{}{"value": "not base64!"}
+	if _, err := client.GetPasteboard(); err == nil || !strings.Contains(err.Error(), "decode pasteboard") {
+		t.Errorf("GetPasteboard bad base64 error = %v", err)
+	}
+}

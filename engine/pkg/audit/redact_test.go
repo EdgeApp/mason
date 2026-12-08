@@ -476,6 +476,8 @@ var stepExamples = map[flow.StepType]string{
 	flow.StepStopSampler:            "stopSampler: {kind: cpu}",
 	flow.StepSetDisplayDensity:      "setDisplayDensity: 420",
 	flow.StepResetDisplayDensity:    "resetDisplayDensity",
+	flow.StepSetTextSize:            "setTextSize: accessibilityLarge",
+	flow.StepResetTextSize:          "resetTextSize",
 	flow.StepPointerDown:            `pointerDown: {point: "100, 100", pointerType: mouse}`,
 	flow.StepPointerMove:            `pointerMove: {point: "200, 140", steps: 5}`,
 	flow.StepPointerUp:              `pointerUp: {point: "200, 140"}`,

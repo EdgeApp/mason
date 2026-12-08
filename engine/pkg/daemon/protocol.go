@@ -326,8 +326,15 @@ func wireArtifacts(a report.CommandArtifacts) report.CommandArtifacts {
 	if wireSeparator == "/" {
 		return a
 	}
-	for _, p := range []*string{&a.ScreenshotBefore, &a.ScreenshotAfter, &a.ViewHierarchy} {
+	for _, p := range []*string{&a.ScreenshotBefore, &a.ScreenshotAfter, &a.ViewHierarchy, &a.StallWindow} {
 		*p = strings.ReplaceAll(*p, wireSeparator, "/")
+	}
+	if a.StallScreens != nil {
+		screens := make([]string, len(a.StallScreens))
+		for i, s := range a.StallScreens {
+			screens[i] = strings.ReplaceAll(s, wireSeparator, "/")
+		}
+		a.StallScreens = screens
 	}
 	return a
 }
@@ -400,6 +407,13 @@ func ResultFromOutcome(device, reportDir string, o *executor.StepOutcome) StepRe
 		}
 		if artifacts.ViewHierarchy != "" {
 			details["hierarchy"] = artifacts.ViewHierarchy
+		}
+		// maestro-d: a timed-out browser command's evidence (executor/stall.go)
+		if len(artifacts.StallScreens) > 0 {
+			details["stallScreens"] = artifacts.StallScreens
+		}
+		if artifacts.StallWindow != "" {
+			details["stallWindow"] = artifacts.StallWindow
 		}
 		if reportDir != "" {
 			details["reportDir"] = reportDir

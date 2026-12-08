@@ -503,7 +503,7 @@ func TestHubTestReturnsConsoleFailureAndHonorsCaptureSetting(t *testing.T) {
 	if out.Success || out.TestReport == nil || len(out.TestReport.ConsoleLogs) != 1 || out.TestReport.ConsoleLogs[0] != driver.ConsoleLogReport()[0] {
 		t.Fatalf("flow-level failure lost its console diagnostics: %+v", out)
 	}
-	if driver.captures != 0 || out.Artifacts != (report.CommandArtifacts{}) || s.fr.config.Artifacts != ArtifactAlways {
+	if driver.captures != 0 || !out.Artifacts.IsZero() || s.fr.config.Artifacts != ArtifactAlways {
 		t.Fatalf("test capture policy leaked across the session: %d captures, %+v", driver.captures, out.Artifacts)
 	}
 }

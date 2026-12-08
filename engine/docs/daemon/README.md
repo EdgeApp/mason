@@ -127,6 +127,7 @@ runners prune their build caches when they start.
 | `bin/`, `drivers/`, `browsers/`, `profiles/`, `hub/`, `leases.json` | always | never |
 | `computer.json` (in `$MAESTRO_D_HOME`) | the computer device's Screen Sharing and macOS credentials, mode 0600 ([macos.md](../macos.md)) | never |
 | `cache/text-helper/<hash>/MaestroDText` | the computer device's text-recognition helper, built on first use | when its source changes |
+| `cache/windows-helper/<hash>/MaestroDWindows` | the browser driver's window-list helper for [stalls](rest.md#browser-stalls), built when a headed browser starts | when its source changes |
 
 On Windows, where neither a daemon's lock nor its pid can be tested, the
 sweep leaves report and run directories alone and deletes only blobs and

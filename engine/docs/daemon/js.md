@@ -48,6 +48,10 @@ against `cwd` (default `process.cwd()`), so a script that writes a
 screenshot and reads it back runs unchanged. `device.installApp(file)`,
 `device.uninstallApp(appId)`, `device.artifacts()` and
 `device.artifact(path)` are `POST/DELETE …/apps` and `GET …/artifacts`.
+`device.shell(query, args)` runs a read-only query on the allowlist in the
+device's shell under its lease on a hub ([`POST …/shell`](rest.md#post-v1devicesidshell)):
+`await device.shell('packageInfo', {package: 'com.android.chrome'})` resolves
+a `DeviceShellResult`, `{query, package, versionName, versionCode, firstInstallTime, lastUpdateTime}`.
 Those artifacts are fetchable while the device is attached. The report
 directory stays after `detach()` for local readers and is swept 3 days after
 its last write; `attach({…, discardReports: true})` deletes it at detach
@@ -232,7 +236,9 @@ typed by the exported result types: `keyboardVisible()` gives
 `KeyboardVisibleResult` (`{visible, state?, frame?, bottomInset?}`;
 `state`, `frame` and `bottomInset` on Android only), `startSampler(kind)` gives
 `SamplerStarted` and `stopSampler(kind)` `SamplerResult` (`{kind, unit,
-appId, intervalMs, durationMs, count, min, max, mean, samples}`), and
+appId, intervalMs, durationMs, count, min, max, mean, samples}`), `setTextSize(size)` and
+`resetTextSize()` give `TextSizeResult` (`{size, previous, scope, appId?}`;
+iOS only, see [rest.md](rest.md)), and
 `assertWithAI(assertion)` and `assertNoDefectsWithAI()` give
 `AICheckResult` (`{verdict, confidence, model, escalations, observed,
 costUsd}`): every verdict resolves, so read `data.verdict` rather than

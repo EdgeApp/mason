@@ -117,6 +117,24 @@ export function setFakeAdminListingBody(
   else writeFileSync(file, body)
 }
 
+/**
+ * Sets what the fake engine's admin socket answers at `GET
+ * /v1/host/capture-permission` (its fields beside `ok: true`); a `POST`
+ * answers it too, its state turned to `waiting` (and kept so) when it was
+ * `not-determined`, and `accepting` set when it was `waiting` with Screen
+ * Sharing `ready` and no `accept`, as the engine's Prime does. Undefined makes both 404,
+ * an engine without the route.
+ */
+export function setFakeCapturePermission(
+  home: string,
+  status: Record<string, unknown> | undefined,
+): void {
+  mkdirSync(home, { recursive: true })
+  const file = path.join(home, 'fake-engine-capture.json')
+  if (status == null) rmSync(file, { force: true })
+  else writeFileSync(file, JSON.stringify(status))
+}
+
 /** The leases ended on a fake engine's admin socket (`DELETE /v1/leases/<id>`), in order. */
 export function fakeEndedLeases(home: string): string[] {
   const file = path.join(home, 'fake-engine-ended.jsonl')
@@ -1022,6 +1040,34 @@ async function serve(argv: string[]): Promise<void> {
       }
       if (req.method === 'PUT' && req.url === '/v1/logs/limit') {
         logLimit(home, req, res)
+        return
+      }
+      if (req.url === '/v1/host/capture-permission') {
+        const file = path.join(home, 'fake-engine-capture.json')
+        if (!existsSync(file)) {
+          res.writeHead(404).end()
+          return
+        }
+        const status = JSON.parse(readFileSync(file, 'utf8')) as Record<
+          string,
+          unknown
+        >
+        if (req.method === 'POST' && status.state === 'not-determined') {
+          status.state = 'waiting'
+          if (status.screenSharing === 'ready') status.accepting = true
+          writeFileSync(file, JSON.stringify(status))
+        } else if (
+          req.method === 'POST' &&
+          status.state === 'waiting' &&
+          status.screenSharing === 'ready' &&
+          status.accept == null
+        ) {
+          status.accepting = true
+          writeFileSync(file, JSON.stringify(status))
+        }
+        res
+          .writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ ok: true, ...status }))
         return
       }
       // The admin listing a rename's preview reads: its one linked peer,

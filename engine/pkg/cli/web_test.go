@@ -2,6 +2,7 @@ package cli
 
 import (
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
@@ -58,5 +59,14 @@ func TestParseWindowSize(t *testing.T) {
 				t.Errorf("parseWindowSize(%q) = %d, %d; want %d, %d", tt.in, w, h, tt.wantW, tt.wantH)
 			}
 		})
+	}
+}
+
+func TestBuildWebDriverConfig_StallTimeout(t *testing.T) {
+	if got := buildWebDriverConfig(&RunConfig{StallTimeout: 15 * time.Second}).StallTimeout; got != 15*time.Second {
+		t.Errorf("StallTimeout = %s", got)
+	}
+	if got := buildWebDriverConfig(&RunConfig{}).StallTimeout; got != 0 {
+		t.Errorf("unset StallTimeout = %s", got)
 	}
 }

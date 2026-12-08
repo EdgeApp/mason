@@ -17,6 +17,7 @@ import type {
   DaemonEvent,
   DeviceInfo,
   DeviceMinutes,
+  DeviceShellResult,
   Envelope,
   HierarchyNode,
   InstallAppResult,
@@ -465,6 +466,20 @@ export class MaestroDevice {
     if (typeof appId !== 'string' || appId === '') throw new TypeError('uninstallApp() takes an app id')
     return this.withDevice(opts, async (base) => {
       await this.transport.json<Envelope>(devicePath(base, `/apps/${encodeURIComponent(appId)}`), { method: 'DELETE', signal: this.sig(opts) })
+    })
+  }
+
+  /**
+   * Run a read-only query in the device's shell, under the device's lease
+   * on a hub: one of an allowlist of named queries, never a command.
+   * `packageInfo` with `{ package }` answers an Android package's
+   * versionName, versionCode, firstInstallTime and lastUpdateTime.
+   */
+  async shell(query: string, args: Record<string, string> = {}, opts: CallOptions = {}): Promise<DeviceShellResult> {
+    if (typeof query !== 'string' || query === '') throw new TypeError('shell() takes a query name')
+    return this.withDevice(opts, async (base) => {
+      const res = await this.transport.json<Envelope & { data: DeviceShellResult }>(devicePath(base, '/shell'), { method: 'POST', body: { query, args }, signal: this.sig(opts) })
+      return res.data
     })
   }
 

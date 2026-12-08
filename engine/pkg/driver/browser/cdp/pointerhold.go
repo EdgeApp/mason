@@ -67,9 +67,9 @@ func (d *Driver) pointerPoint(name, point string, x, y *int) (float64, float64, 
 	return float64(px), float64(py), true, nil
 }
 
-// PointerDown presses the mouse (or a touch) at the step's point and keeps
+// pointerDown presses the mouse (or a touch) at the step's point and keeps
 // it pressed after the step ends.
-func (d *Driver) PointerDown(step *flow.PointerDownStep) *core.CommandResult {
+func (d *Driver) pointerDown(step *flow.PointerDownStep) *core.CommandResult {
 	kind, err := flow.NormalizePointerType("pointerDown", step.PointerType)
 	if err != nil {
 		return errorResult(err, err.Error())
@@ -107,9 +107,9 @@ func (d *Driver) PointerDown(step *flow.PointerDownStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Pressed the %s at (%.0f, %.0f) and holding", kind, x, y), nil)
 }
 
-// PointerMove moves the held pointer, or the free mouse, to the step's
+// pointerMove moves the held pointer, or the free mouse, to the step's
 // point in its steps moves.
-func (d *Driver) PointerMove(step *flow.PointerMoveStep) *core.CommandResult {
+func (d *Driver) pointerMove(step *flow.PointerMoveStep) *core.CommandResult {
 	kind, err := flow.NormalizePointerType("pointerMove", step.PointerType)
 	if err != nil {
 		return errorResult(err, err.Error())
@@ -162,9 +162,9 @@ func (d *Driver) PointerMove(step *flow.PointerMoveStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Moved the held %s to (%.0f, %.0f)", h.kind, x, y), nil)
 }
 
-// PointerUp releases the held pointer, at the step's point when it names
+// pointerUp releases the held pointer, at the step's point when it names
 // one (moving there first), else where it is.
-func (d *Driver) PointerUp(step *flow.PointerUpStep) *core.CommandResult {
+func (d *Driver) pointerUp(step *flow.PointerUpStep) *core.CommandResult {
 	kind, err := flow.NormalizePointerType("pointerUp", step.PointerType)
 	if err != nil {
 		return errorResult(err, err.Error())
@@ -210,8 +210,8 @@ func (d *Driver) PointerUp(step *flow.PointerUpStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Released the %s at (%.0f, %.0f)", h.kind, x, y), nil)
 }
 
-// KeyDown presses the step's key and keeps it down after the step ends.
-func (d *Driver) KeyDown(step *flow.KeyDownStep) (result *core.CommandResult) {
+// keyDown presses the step's key and keeps it down after the step ends.
+func (d *Driver) keyDown(step *flow.KeyDownStep) (result *core.CommandResult) {
 	defer recoverInputResult(&result, fmt.Sprintf("keyDown: failed to press %s", step.Key))
 	key, err := holdKey(step.Key)
 	if err != nil {
@@ -237,8 +237,8 @@ func (d *Driver) KeyDown(step *flow.KeyDownStep) (result *core.CommandResult) {
 	return successResult(fmt.Sprintf("Pressed %s and holding", step.Key), nil)
 }
 
-// KeyUp releases a key KeyDown holds.
-func (d *Driver) KeyUp(step *flow.KeyUpStep) (result *core.CommandResult) {
+// keyUp releases a key KeyDown holds.
+func (d *Driver) keyUp(step *flow.KeyUpStep) (result *core.CommandResult) {
 	defer recoverInputResult(&result, fmt.Sprintf("keyUp: failed to release %s", step.Key))
 	key, err := holdKey(step.Key)
 	if err != nil {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import type { Role } from '../../../shared/permissions.js'
 import {
@@ -15,7 +15,7 @@ import {
 } from '../../test/render.js'
 import { duration, nodeOf, startsAt, typeOf } from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
-import { settling } from './NodesTab.js'
+import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
 import { liveStep, makeRetimer, media, play } from './Viewer.js'
 
@@ -30,6 +30,13 @@ afterEach(() => {
   cleanup()
   Object.assign(feedTiming, timing)
 })
+
+/** Waits ms with React's updates inside act, as the page's polls land. */
+const idle = async (ms: number): Promise<void> => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+}
 
 const inAnHour = (): string => new Date(Date.now() + 3_600_000).toISOString()
 const later = (hours: number): string =>
@@ -552,7 +559,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.change(within(sheet).getByLabelText(/^Minutes/), {
         target: { value: 'x' },
       })
@@ -588,7 +597,9 @@ describe('Test devices', () => {
       fireEvent.click(
         await screen.findByRole('button', { name: 'Lease Pixel 8' }),
       )
-      const sheet = await screen.findByRole('dialog', { name: 'Lease Pixel 8' })
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Lease Pixel 8',
+      })
       fireEvent.click(within(sheet).getByRole('button', { name: 'Lease' }))
       await within(sheet).findByText('a-1 is leased')
     })
@@ -1244,6 +1255,369 @@ describe('Test devices → Nodes', () => {
     } finally {
       settling.ms = saved
     }
+  })
+
+  describe('iPhone screen capture', () => {
+    const CAPTURE = {
+      app: 'MaestroDCapture',
+      screenSharing: 'credentials-missing',
+      checkedAt: '2026-12-07T08:00:00Z',
+    }
+    // Today, so the sheet, which reads the clock, says it without a day.
+    const day = new Date()
+    const todayAt = (hour: number, minute: number): Date =>
+      new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute)
+    const acceptedAt = todayAt(9, 41).toISOString()
+    const STATES: Array<{
+      capture: Record<string, unknown>
+      status: string
+      label: string
+      sentence: string
+    }> = [
+      // Not determined, no request in flight: no prompt is on screen, so it
+      // never says Click Allow.
+      {
+        capture: { ...CAPTURE, state: 'not-determined' },
+        status: 'unconfirmed',
+        label: 'Screen capture: not allowed yet',
+        sentence:
+          'macOS has not asked on w1 for camera access for “MaestroDCapture” yet. Mason will ask shortly, and the prompt then shows on that Mac.',
+      },
+      // A request ended unanswered: its prompt closed, and the node asks
+      // again after its backoff.
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'not-determined',
+          promptedAt: todayAt(9, 30).toISOString(),
+        },
+        status: 'unconfirmed',
+        label: 'Screen capture: not allowed yet',
+        sentence:
+          'The camera prompt for “MaestroDCapture” on w1 closed without an answer. Mason will ask again, and the prompt then shows on that Mac.',
+      },
+      {
+        capture: { ...CAPTURE, state: 'waiting' },
+        status: 'unconfirmed',
+        label: 'Screen capture: accept on w1',
+        sentence:
+          'macOS is asking on w1 for camera access for “MaestroDCapture”. Click Allow on that Mac so Mason can stream and record its iPhones.',
+      },
+      // Screen Sharing turned ready after the prompt went up: no accept
+      // runs yet, so it does not say Mason is accepting.
+      {
+        capture: { ...CAPTURE, state: 'waiting', screenSharing: 'ready' },
+        status: 'unconfirmed',
+        label: 'Screen capture: accept on w1',
+        sentence:
+          'macOS is asking on w1 for camera access for “MaestroDCapture”. Click Allow on that Mac so Mason can stream and record its iPhones.',
+      },
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'waiting',
+          screenSharing: 'ready',
+          accepting: true,
+        },
+        status: 'running',
+        label: 'Screen capture: Mason is accepting',
+        sentence:
+          'Mason is accepting the camera prompt on w1 over Screen Sharing.',
+      },
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'authorized',
+          screenSharing: 'ready',
+          accept: { by: 'vnc', result: 'accepted', at: acceptedAt },
+        },
+        status: 'ready',
+        label: 'Screen capture: allowed',
+        sentence: `Allowed: Mason accepted the camera prompt on w1 over Screen Sharing at 0941 `,
+      },
+      {
+        capture: { ...CAPTURE, state: 'authorized' },
+        status: 'ready',
+        label: 'Screen capture: allowed',
+        sentence: 'Allowed.',
+      },
+      // A failed accept while its request is in flight: the prompt is
+      // still on screen.
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'waiting',
+          screenSharing: 'ready',
+          promptedAt: todayAt(9, 30).toISOString(),
+          accept: {
+            by: 'vnc',
+            result: 'failed',
+            error: 'prompt not found',
+            at: acceptedAt,
+          },
+        },
+        status: 'unconfirmed',
+        label: 'Screen capture: accept on w1',
+        sentence:
+          'Mason could not accept the prompt over Screen Sharing (prompt not found). Click Allow on w1.',
+      },
+      // The same once that request ended unanswered: the prompt has closed.
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'not-determined',
+          screenSharing: 'ready',
+          promptedAt: todayAt(9, 30).toISOString(),
+          accept: {
+            by: 'vnc',
+            result: 'failed',
+            error: 'prompt not found',
+            at: acceptedAt,
+          },
+        },
+        status: 'unconfirmed',
+        label: 'Screen capture: not allowed yet',
+        sentence:
+          'The camera prompt for “MaestroDCapture” on w1 closed without an answer; Mason could not accept it over Screen Sharing (prompt not found). Mason will ask again, and the prompt then shows on that Mac.',
+      },
+      {
+        capture: { ...CAPTURE, state: 'denied' },
+        status: 'error',
+        label: 'Screen capture: off',
+        sentence:
+          'Camera access for “MaestroDCapture” is off on w1. Turn it on in System Settings → Privacy & Security → Camera on that Mac; Mason does not change it.',
+      },
+      {
+        capture: { ...CAPTURE, state: 'restricted' },
+        status: 'error',
+        label: 'Screen capture: off',
+        sentence:
+          'Camera access for “MaestroDCapture” is off on w1. Turn it on in System Settings → Privacy & Security → Camera on that Mac; Mason does not change it.',
+      },
+      {
+        capture: { ...CAPTURE, state: 'unknown' },
+        status: 'unchecked',
+        label: 'Screen capture: checking',
+        sentence: 'Mason is checking w1’s camera access for “MaestroDCapture”.',
+      },
+      {
+        capture: {
+          ...CAPTURE,
+          state: 'unknown',
+          checkError: 'build the capture helper: xcrun: not found',
+        },
+        status: 'error',
+        label: 'Screen capture: check failed',
+        sentence:
+          'Mason could not check w1’s camera access for “MaestroDCapture”: build the capture helper: xcrun: not found. It keeps trying.',
+      },
+    ]
+
+    it('U22 says each state in the Nodes row and the node’s sheet, with its pill', async () => {
+      for (const state of STATES) {
+        const now = todayAt(12, 0).getTime()
+        const said = captureState(
+          workerView({ capture: state.capture }) as Parameters<
+            typeof captureState
+          >[0],
+          now,
+        )
+        assert.equal(said?.status, state.status)
+        assert.equal(said?.label, state.label)
+        assert(said?.sentence.startsWith(state.sentence), said?.sentence)
+        openNodes({
+          '/api/v2/nodes/fp-w1/devices': workerView({ capture: state.capture }),
+        })
+        const edit = await screen.findByRole('button', { name: 'Edit w1' })
+        const line = edit.closest('li')!
+        within(line).getByText(state.label)
+        fireEvent.click(edit)
+        const sheet = await screen.findByRole('dialog', {
+          name: 'w1’s test devices',
+        })
+        const section = within(sheet).getByRole('region', {
+          name: 'iPhone screen capture',
+        })
+        within(section).getByText('iPhone screen capture on w1')
+        within(section).getByText(state.label)
+        assert(
+          (section.textContent ?? '').includes(state.sentence),
+          section.textContent ?? '',
+        )
+        cleanup()
+      }
+      assert.equal(
+        captureState(
+          workerView({
+            capture: { ...CAPTURE, state: 'unsupported' },
+          }) as Parameters<typeof captureState>[0],
+        ),
+        null,
+      )
+    })
+
+    it('U22 shows no section and adds no poll for a node that reports no capture', async () => {
+      const saved = { ...settling }
+      settling.ms = 30
+      settling.decidedMs = 30
+      try {
+        let reads = 0
+        openNodes({
+          '/api/v2/nodes/fp-w1/devices': () => {
+            reads++
+            return new Response(JSON.stringify(workerView()))
+          },
+        })
+        fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+        const sheet = await screen.findByRole('dialog', {
+          name: 'w1’s test devices',
+        })
+        assert.equal(
+          within(sheet).queryByRole('region', {
+            name: 'iPhone screen capture',
+          }),
+          null,
+        )
+        assert.doesNotMatch(document.body.textContent ?? '', /Screen capture/)
+        const settled = reads
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        assert.equal(reads, settled)
+      } finally {
+        Object.assign(settling, saved)
+      }
+    })
+
+    it('U22 polls every settling.ms while it is unknown or waits, and every settling.decidedMs once decided, and shows a grant and a revocation without a reload', async () => {
+      // Each cadence is told from the other by reads only it could make. A
+      // busy machine only slows the timers, so the checks wait for a lower
+      // bound and cap an upper one; none counts reads in a fixed window.
+      const saved = { ...settling }
+      settling.ms = 20
+      settling.decidedMs = 60_000
+      try {
+        let reads = 0
+        let state = 'unknown'
+        openNodes({
+          '/api/v2/nodes/fp-w1/devices': () => {
+            reads++
+            return new Response(
+              JSON.stringify(workerView({ capture: { ...CAPTURE, state } })),
+            )
+          },
+        })
+        fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+        const sheet = await screen.findByRole('dialog', {
+          name: 'w1’s test devices',
+        })
+        const section = (): HTMLElement =>
+          within(sheet).getByRole('region', { name: 'iPhone screen capture' })
+        // Unknown until the engine's first answer: read again every settling.ms.
+        await until(
+          () => section().textContent?.includes('Mason is checking'),
+          'the checking sentence',
+          5000,
+        )
+        state = 'waiting'
+        await until(
+          () => section().textContent?.includes('Click Allow on that Mac'),
+          'the accept sentence',
+          5000,
+        )
+        // Waiting: read again every settling.ms. At settling.decidedMs (a
+        // minute here) there would be no further read at all.
+        const start = reads
+        await until(() => reads - start >= 4, 'four reads while waiting', 5000)
+        // Decided: read again every settling.decidedMs, not every settling.ms.
+        settling.decidedMs = 300
+        state = 'authorized'
+        await until(
+          () => section().textContent?.includes('Allowed.'),
+          'the grant',
+          5000,
+        )
+        await idle(50)
+        const decided = reads
+        await until(() => reads - decided >= 2, 'reads once decided', 5000)
+        // The row and the sheet each read: in 600 ms at 300 ms that is about
+        // four; at settling.ms it would be about sixty.
+        const capped = reads
+        await idle(600)
+        assert(
+          reads - capped <= 10,
+          `${reads - capped} reads in 600 ms once decided`,
+        )
+        state = 'denied'
+        await until(
+          () => section().textContent?.includes('is off on w1'),
+          'the revocation',
+          5000,
+        )
+        state = 'authorized'
+        await until(
+          () => section().textContent?.includes('Allowed.'),
+          'the grant again',
+          5000,
+        )
+      } finally {
+        Object.assign(settling, saved)
+      }
+    })
+
+    it('U22 polls an unknown whose checks keep failing every settling.decidedMs, and says why', async () => {
+      const saved = { ...settling }
+      settling.ms = 20
+      settling.decidedMs = 300
+      try {
+        let reads = 0
+        let checkError: string | undefined = undefined
+        openNodes({
+          '/api/v2/nodes/fp-w1/devices': () => {
+            reads++
+            return new Response(
+              JSON.stringify(
+                workerView({
+                  capture: { ...CAPTURE, state: 'unknown', checkError },
+                }),
+              ),
+            )
+          },
+        })
+        fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+        const sheet = await screen.findByRole('dialog', {
+          name: 'w1’s test devices',
+        })
+        const section = (): HTMLElement =>
+          within(sheet).getByRole('region', { name: 'iPhone screen capture' })
+        await until(
+          () => section().textContent?.includes('Mason is checking'),
+          'the checking sentence',
+          5000,
+        )
+        checkError = 'the helper did not connect'
+        await until(
+          () =>
+            section().textContent?.includes(
+              'Mason could not check w1’s camera access',
+            ),
+          'the failed check',
+          5000,
+        )
+        within(section()).getByText('Screen capture: check failed')
+        await idle(50)
+        const failed = reads
+        await until(() => reads - failed >= 2, 'reads once failed', 5000)
+        // The row and the sheet each read: in 600 ms at 300 ms that is about
+        // four; at settling.ms it would be about sixty.
+        const capped = reads
+        await idle(600)
+        assert(
+          reads - capped <= 10,
+          `${reads - capped} reads in 600 ms while checks fail`,
+        )
+      } finally {
+        Object.assign(settling, saved)
+      }
+    })
   })
 
   it('shows the node’s error, and a save the master refuses', async () => {

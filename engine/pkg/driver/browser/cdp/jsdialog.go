@@ -330,9 +330,9 @@ func finishNavigation(nav *pendingNavigation, accepted bool) error {
 	return nil
 }
 
-// JavascriptDialog answers the dialog open on the current tab, waiting up
+// javascriptDialog answers the dialog open on the current tab, waiting up
 // to the step's timeout for one to open.
-func (d *Driver) JavascriptDialog(step *flow.JavascriptDialogStep) *core.CommandResult {
+func (d *Driver) javascriptDialog(step *flow.JavascriptDialogStep) *core.CommandResult {
 	page := d.page
 	d.watchDialogs(page)
 	t := &d.dialogs
@@ -371,9 +371,9 @@ func autoHint(auto *core.JavascriptDialogInfo, step string) string {
 // errNoDialog is the error of an answer with no dialog to answer.
 var errNoDialog = errors.New("no JavaScript dialog is open")
 
-// AnswerJavascriptDialog accepts or dismisses the dialog open on the
+// answerJavascriptDialog accepts or dismisses the dialog open on the
 // current tab, then lets a navigation it held up finish.
-func (d *Driver) AnswerJavascriptDialog(step *flow.AnswerJavascriptDialogStep) *core.CommandResult {
+func (d *Driver) answerJavascriptDialog(step *flow.AnswerJavascriptDialogStep) *core.CommandResult {
 	if err := flow.ValidateAnswerJavascriptDialog(step); err != nil {
 		return errorResult(err, "")
 	}

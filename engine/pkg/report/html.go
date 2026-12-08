@@ -90,6 +90,7 @@ type CommandHTMLData struct {
 	ScreenshotBefore string // base64 or path
 	ScreenshotAfter  string // base64 or path
 	HasScreenshots   bool
+	StallScreens     []string // maestro-d: base64 or path, the whole screen at a stall
 }
 
 func buildHTMLData(index *Index, flows []FlowDetail, cfg HTMLConfig) HTMLData {
@@ -134,6 +135,13 @@ func buildHTMLData(index *Index, flows []FlowDetail, cfg HTMLConfig) HTMLData {
 				} else {
 					cmd.ScreenshotAfter = c.Artifacts.ScreenshotAfter
 				}
+				cmd.HasScreenshots = true
+			}
+			for _, s := range c.Artifacts.StallScreens {
+				if cfg.EmbedAssets {
+					s = loadAsBase64(filepath.Join(cfg.ReportDir, s))
+				}
+				cmd.StallScreens = append(cmd.StallScreens, s)
 				cmd.HasScreenshots = true
 			}
 
@@ -1752,7 +1760,8 @@ const htmlTemplate = `<!DOCTYPE html>
             const status = cmd.status || 'pending';
             const keyValue = extractKeyValue(cmd);
             const hasSubCommands = cmd.subCommands && cmd.subCommands.length > 0;
-            const hasScreenshots = cmd.artifacts && (cmd.artifacts.screenshotBefore || cmd.artifacts.screenshotAfter);
+            const hasStall = cmd.artifacts && ((cmd.artifacts.stallScreens && cmd.artifacts.stallScreens.length > 0) || cmd.artifacts.stallWindow);
+            const hasScreenshots = cmd.artifacts && (cmd.artifacts.screenshotBefore || cmd.artifacts.screenshotAfter || hasStall);
             const hasDetails = cmd.yaml || cmd.error || hasScreenshots;
             const isExpandable = hasDetails || hasSubCommands;
 
@@ -1797,6 +1806,20 @@ const htmlTemplate = `<!DOCTYPE html>
                     }
                     if (cmd.artifacts.screenshotAfter) {
                         html += '<img class="screenshot" src="' + cmd.artifacts.screenshotAfter + '" onclick="event.stopPropagation(); openModal(this.src)" title="After">';
+                    }
+                    html += '</div>';
+                }
+
+                // maestro-d: the whole screen and the window's state when a browser command timed out
+                if (hasStall) {
+                    html += '<div class="command-stall"><div class="error-type">Screen at the stall</div>';
+                    html += '<div class="command-screenshots">';
+                    (cmd.artifacts.stallScreens || []).forEach((src, k) => {
+                        html += '<img class="screenshot" src="' + src + '" onclick="event.stopPropagation(); openModal(this.src)" title="Whole screen ' + (k + 1) + '">';
+                    });
+                    html += '</div>';
+                    if (cmd.artifacts.stallWindow) {
+                        html += '<a class="stall-window" href="' + cmd.artifacts.stallWindow + '" onclick="event.stopPropagation()">Window state (JSON)</a>';
                     }
                     html += '</div>';
                 }

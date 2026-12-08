@@ -1161,7 +1161,7 @@ export interface OpenTabParams {
   tabLabel?: string
 }
 
-/** Pastes text. */
+/** Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text). */
 export interface PasteTextParams {
   optional?: boolean
   label?: string
@@ -1268,6 +1268,15 @@ export interface ResetDisplayDensityParams {
 
 /** Resets all browser permissions. */
 export interface ResetPermissionsParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+}
+
+/** Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument. */
+export interface ResetTextSizeParams {
   optional?: boolean
   label?: string
   timeout?: number
@@ -1550,6 +1559,19 @@ export interface SetStatusBarParams {
   time?: string
   /** The battery level demo mode shows, 0–100 (default 100) */
   battery?: number
+}
+
+/** Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED. */
+export interface SetTextSizeParams {
+  optional?: boolean
+  label?: string
+  timeout?: number
+  /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
+  platform?: string
+  /** extraSmall, small, medium, large, extraLarge, extraExtraLarge, extraExtraExtraLarge, accessibilityMedium, accessibilityLarge, accessibilityExtraLarge, accessibilityExtraExtraLarge, accessibilityExtraExtraExtraLarge, or default (large); ${VAR} allowed */
+  size?: string
+  /** Physical iPhone: the app to relaunch at the size (default: the app the session last launched) */
+  appId?: string
 }
 
 /** Sets the device's whole network shape through the call its host's config.json configures for it. */
@@ -1996,7 +2018,7 @@ export const COMMANDS = {
   openLink: { name: 'openLink', scalar: 'link', bareField: 'link', valueLess: false, compound: false, doc: 'Opens a URL.' },
   openNotifications: { name: 'openNotifications', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Pulls down the Android notification shade. Android-only (no-op on iOS).' },
   openTab: { name: 'openTab', scalar: 'url', bareField: 'url', valueLess: false, compound: false, doc: 'Opens a new browser tab.' },
-  pasteText: { name: 'pasteText', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Pastes text.' },
+  pasteText: { name: 'pasteText', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Pastes text: the flow\'s copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu\'s Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).' },
   pointerDown: { name: 'pointerDown', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session\'s end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED.' },
   pointerMove: { name: 'pointerMove', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED.' },
   pointerUp: { name: 'pointerUp', scalar: 'point', bareField: 'point', valueLess: false, compound: false, doc: 'Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED.' },
@@ -2005,6 +2027,7 @@ export const COMMANDS = {
   repeat: { name: 'repeat', scalar: null, bareField: null, valueLess: false, compound: true, doc: 'Repeats steps.' },
   resetDisplayDensity: { name: 'resetDisplayDensity', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Puts an Android device\'s display density back to its physical one (wm density reset).' },
   resetPermissions: { name: 'resetPermissions', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Resets all browser permissions.' },
+  resetTextSize: { name: 'resetTextSize', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Puts iOS Dynamic Type back to the size before setTextSize: a simulator\'s starting size, or on a physical iPhone the device\'s own size, relaunching the app without the launch argument.' },
   resetTrafficShape: { name: 'resetTrafficShape', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Removes the device\'s network shape through the call its host\'s config.json configures for it.' },
   retry: { name: 'retry', scalar: null, bareField: null, valueLess: false, compound: true, doc: 'Retries steps on failure.', files: { file: { kind: 'flow' } } },
   runBrowserScript: { name: 'runBrowserScript', scalar: 'file', bareField: 'file', valueLess: false, compound: false, doc: 'Loads and executes a JS file in the browser page context.', files: { file: { kind: 'path' } } },
@@ -2026,6 +2049,7 @@ export const COMMANDS = {
   setOrientation: { name: 'setOrientation', scalar: 'orientation', bareField: 'orientation', valueLess: false, compound: false, doc: 'Sets device orientation.' },
   setPermissions: { name: 'setPermissions', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets app permissions. Permission values: "allow", "deny", "unset" Permission shortcuts: location, camera, contacts, phone, microphone, bluetooth, storage, notifications, medialibrary, calendar, sms, all' },
   setStatusBar: { name: 'setStatusBar', scalar: 'mode', bareField: 'mode', valueLess: false, compound: false, doc: 'Puts the status bar into demo mode (a fixed clock, a full battery, full signal, no notifications) or back to live: simctl status_bar on an iOS simulator, System UI demo mode on Android. A physical iPhone, iPad or Apple TV has no override and answers UNSUPPORTED, as do the browser and the computer device; supportsStatusBar(device) in the JavaScript client tells ahead.' },
+  setTextSize: { name: 'setTextSize', scalar: 'size', bareField: 'size', valueLess: false, compound: false, doc: 'Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.' },
   setTrafficShape: { name: 'setTrafficShape', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Sets the device\'s whole network shape through the call its host\'s config.json configures for it.' },
   startRecording: { name: 'startRecording', scalar: 'path', bareField: 'path', valueLess: false, compound: false, doc: 'Starts recording the screen into the session\'s recordings/<name>.mp4 on the device\'s host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file\'s path relative to the report.' },
   startSampler: { name: 'startSampler', scalar: 'kind', bareField: 'kind', valueLess: false, compound: false, doc: 'Starts sampling the app\'s cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED.' },
@@ -2118,6 +2142,7 @@ export interface CommandParams {
   repeat: RepeatParams
   resetDisplayDensity: ResetDisplayDensityParams
   resetPermissions: ResetPermissionsParams
+  resetTextSize: ResetTextSizeParams
   resetTrafficShape: ResetTrafficShapeParams
   retry: RetryParams
   runBrowserScript: RunBrowserScriptParams
@@ -2139,6 +2164,7 @@ export interface CommandParams {
   setOrientation: SetOrientationParams
   setPermissions: SetPermissionsParams
   setStatusBar: SetStatusBarParams
+  setTextSize: SetTextSizeParams
   setTrafficShape: SetTrafficShapeParams
   startRecording: StartRecordingParams
   startSampler: StartSamplerParams

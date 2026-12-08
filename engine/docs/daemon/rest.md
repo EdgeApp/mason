@@ -625,6 +625,7 @@ curl -s -H "$H" $D/v1/devices/FAKE-IOS-UDID-0001/attach -d '{
 | `discardReports` | `--discard-reports` | delete the daemon-owned report directory at detach; by default it stays and the housekeeping sweep deletes it 3 days after its last write |
 | `flowDir` | | directory relative paths in steps resolve against |
 | `extra` | | any other `test` flag by its long name, e.g. `{"caps": "…", "headed": true}` |
+| `extra.stallTimeoutMs` | | web: how long a browser command may run past its own waits before it is answered as a stall, with the screen and the window's state captured ([stalls](#browser-stalls)); default 60000 |
 | `ai` | `--ai-keys-file` | `{"jevKey", "anthropicKey"}`, both optional: the keys the session's [AI checks](config.md#ai) spend when the daemon's own config.json has no `ai` block. Held in the session for those checks only: never in session variables, reports, logs or any answer. A daemon with its own `ai` block ignores them, and a hub never forwards them to the hub that owns the device |
 
 Answers `{"ok": true, "device": {…}}`. Errors: `DEVICE_NOT_FOUND`,
@@ -1030,7 +1031,7 @@ The response is a **step result**:
 | `skipped` | the step's `platform` did not match the device |
 | `optional`, `error` | the step failed but was optional: `ok` stays true |
 | `element` | the element a selector resolved to, when there was one |
-| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
+| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), `{size, previous, scope, appId?}` for `setTextSize` and `resetTextSize`, the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
 | `artifacts` | screenshot / hierarchy paths relative to `reportDir` |
 | `outputs` | for a remote or client-named call, the files its output fields wrote (`outputs/<path>`, relative to `reportDir`); see [outputs](#outputs) |
 | `subSteps` | nested results for `repeat`, `retry`, `runFlow` |
@@ -1040,6 +1041,21 @@ The response is a **step result**:
 `UNSUPPORTED` with the message `UNSUPPORTED: status bar override on a
 physical iOS device` on a physical iPhone, iPad or Apple TV, and changes
 nothing; a browser or the computer device answers `UNSUPPORTED` too.
+
+**Text size.** `setTextSize` (`{"size": "accessibilityLarge"}`, or
+`"default"` for `large`; optionally `appId`) sets iOS Dynamic Type until
+`resetTextSize` or the session's end. On a simulator it sets the whole
+simulator with `simctl ui content_size` and reads it back; `resetTextSize`
+sets the size the simulator had before the first `setTextSize`. On a
+physical iPhone it relaunches the app under test (`appId`, or the app the
+session last launched, else `USAGE`) with
+`-UIPreferredContentSizeCategoryName`, and every later `launchApp` carries
+the same argument; `resetTextSize` relaunches the app without it, so it
+follows the device's own size (`device` in the answer). Both answer
+`{size, previous, scope, appId?}`, `scope` being `simulator` or `app`. When
+the session ends, a simulator gets its starting size back and a physical
+iPhone's app is terminated, never relaunched. Android, the browser, the
+computer device and tvOS answer `UNSUPPORTED`.
 
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
@@ -1129,6 +1145,37 @@ Unknown `{name}`: `USAGE`. A value the parser rejects (unknown field, wrong
 type): `USAGE` with the parser's message. The step failing: `COMMAND_FAILED`
 with `error.step`, `error.details.screenshot` and `error.details.hierarchy`
 when artifacts were captured.
+
+#### Browser stalls
+
+On `web`, a command that has not returned within its own waits (its find
+timeout, default 17 s, a `duration`, a `timeout`, a navigation's page load)
+plus the stall limit (`extra.stallTimeoutMs`, default 60 s) answers
+`COMMAND_FAILED` "browser command tapOn stalled for 1m17s; the screen and
+window state were captured" at once. A longer command raises its limit
+with its own `timeout`. `evalBrowserScript` and `runBrowserScript` run for
+as long as the script takes, with no stall limit, unless they name a
+`timeout`: then they stall past that `timeout` plus the stall limit. The
+command is left to finish: the next one waits for it up to its own limit and answers a stall too while it
+is still stuck, and the screenshot and hierarchy routes answer "browser is
+stalled on tapOn" without waiting. Detach kills the browser within about
+10 s. A stall, and in a headed browser a command whose own bounded wait
+ran out (`context deadline exceeded`, not "element not found"), capture
+the whole screen (one PNG per display) and the browser window's state; a
+stall's replace the after-screenshot and hierarchy, which would go through
+the stuck page, and a run-out wait's sit beside them. They are saved only
+when the step's artifacts are kept (on failure or always); under `never`
+nothing is captured, and the stall's message ends at "stalled for 1m0s".
+`error.details.stallScreens` lists the PNGs
+and `error.details.stallWindow` names a JSON file with `state` (`visible`,
+`covered` with `coveredBy` and `coveredFraction`: another app's normal, floating or panel window in front; the Dock, Notification Center, the menu bar and its status items never cover, `minimized`, `hidden` (another Space, the app hidden, a locked screen),
+or `headless`), CDP's `cdpState` and `bounds`, `screenRecording`
+(`granted` or `denied`: denied, macOS shows the capture only the wallpaper
+and the menu bar), `screenLocked` and `error` for what could not be
+captured. Both are report-relative paths, fetched with
+`GET /v1/devices/{id}/artifacts/{path}`. The window list comes from the
+`MaestroDWindows` helper, built with `xcrun swiftc` on first use; away from
+macOS the state is CDP's alone and there is no screen capture.
 
 ### `POST /v1/devices/{id}/steps` — a batch
 
@@ -1373,6 +1420,87 @@ Farm installs over the existing app.
 
 Uninstalls by bundle id or package name. A cloud device has no uninstall
 during its session: `USAGE` (release the device instead).
+
+## Device shell
+
+### `POST /v1/devices/{id}/shell`
+
+```sh
+curl -s -H "$H" -H "X-Maestro-Lease: $LEASE" $D/v1/devices/R5CT1234567/shell \
+  -d '{"query": "packageInfo", "args": {"package": "com.android.chrome"}}'
+```
+
+Runs a read-only query in the device's shell. The body names one query on
+an allowlist and its arguments; it never carries a command. The allowlist:
+
+| query | platforms | args | answers |
+| --- | --- | --- | --- |
+| `packageInfo` | android | `package`, a package name (`com.example.app`) | `versionName`, `versionCode`, `firstInstallTime`, `lastUpdateTime` from `dumpsys package`, the times as printed in the device's local time |
+
+```json
+{ "ok": true, "exitCode": 0, "device": "R5CT1234567",
+  "data": { "query": "packageInfo", "package": "com.android.chrome", "versionName": "158.0.8127.107",
+            "versionCode": "812710704", "firstInstallTime": "2026-08-17 20:54:24", "lastUpdateTime": "2026-12-05 19:42:15" } }
+```
+
+`packageInfo` reads the package's first `Package [<pkg>]` block, so an
+updated system app answers its installed update, not the factory version
+listed under `Hidden system packages`. A field `dumpsys` does not print is
+`""`. A package that is not installed is `COMMAND_FAILED` "package <pkg>
+is not installed".
+
+It runs only on a hub, under the device's lease: the hub's lease gate
+answers `LEASE_REQUIRED` without one, `FORBIDDEN` "lease … is held by …"
+for another principal's, and `LEASE_EXPIRED` for an ended one. Then, in
+order: a daemon that is not a hub answers `LEASE_REQUIRED`; a body with any
+field but `query` and `args` (a `command`, `cmd`, `argv`) is `FORBIDDEN`; a
+query off the allowlist is `FORBIDDEN` naming the allowlist; a missing,
+unknown or malformed argument is `USAGE`; a Device Farm device is `USAGE`;
+an id the daemon does not know is `DEVICE_NOT_FOUND`; a device of a
+platform the query does not run on (iOS, the browser, the computer) is
+`UNSUPPORTED`. The device need not be attached. Every call, a refusal
+included, is an audit record `shell:<query>` with the body as sent.
+
+## Host capture permission
+
+### `GET /v1/host/capture-permission`, `POST /v1/host/capture-permission`
+
+The Mac's permission for screen capture of its USB iPhones: macOS's Camera
+permission for the capture helper, MaestroDCapture
+([streaming.md](streaming.md#asking-ahead)). `GET` reads the engine's
+cached state on any listener and answers at once; `POST` asks macOS for it
+when it has not decided, and accepts the prompt over Screen Sharing when
+the computer device's credentials are set. `POST` is served on the admin
+socket only: the front socket, TCP and the mesh answer `403 FORBIDDEN`.
+Off macOS both answer `unsupported`.
+
+```sh
+curl -s --unix-socket <admin.sock> http://x/v1/host/capture-permission
+curl -s --unix-socket <admin.sock> -X POST http://x/v1/host/capture-permission
+```
+
+```json
+{
+  "ok": true, "exitCode": 0,
+  "state": "waiting",
+  "checkedAt": "2026-12-07T16:20:01Z",
+  "promptedAt": "2026-12-07T16:20:02Z",
+  "screenSharing": "ready",
+  "accept": {"by": "vnc", "result": "accepted", "at": "2026-12-07T16:20:12Z"},
+  "app": "MaestroDCapture"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `authorized`, `not-determined`, `waiting` (a request's prompt is on screen), `denied`, `restricted`, `unsupported` (not macOS) or `unknown` (not checked yet) |
+| `checkedAt` | When macOS last answered; the zero time before any answer |
+| `promptedAt` | When the latest request raised the prompt |
+| `screenSharing` | The computer device's state: `ready`, `credentials-missing`, `login-unavailable` or `screen-sharing-off`; only `ready` lets the engine accept the prompt |
+| `accept` | The latest Screen Sharing accept: `result` `accepted` (the helper then reported `authorized`) or `failed` with `error` |
+| `accepting` | `true` while a Screen Sharing accept runs for the request in flight. A request that began before Screen Sharing was `ready` has none until another `POST` starts one |
+| `app` | The app name the prompt shows |
+| `checkError` | Why the latest check got no answer (the helper did not build, launch or connect), until a check or request answers; `state` stays the last answer, or `unknown`. A read starts the next check 10 s after such a failure, twice as long after each further one in a row, up to 5 minutes |
 
 ## Artifacts
 

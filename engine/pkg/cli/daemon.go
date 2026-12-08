@@ -506,7 +506,7 @@ func daemonCommands() []*cli.Command {
 		daemonStartCommand, daemonServeCommand, daemonStopCommand, daemonStatusCommand, daemonPsCommand,
 		daemonDeviceCommand, devicefarmCommand, daemonAttachCommand, daemonDetachCommand,
 		daemonRunCommand, daemonGetCommand, daemonStreamCommand, daemonSetCommand, daemonEvalCommand, daemonCommandsCommand,
-		installCommand, installAppCommand, uninstallCommand, leaseFileCommand, packCommand, hubAliasCommand, common.VersionCommand(), leaseCommand, reserveCommand, claimCommand, renewCommand, releaseCommand,
+		installCommand, installAppCommand, uninstallCommand, shellCommand, leaseFileCommand, packCommand, hubAliasCommand, common.VersionCommand(), leaseCommand, reserveCommand, claimCommand, renewCommand, releaseCommand,
 		gcCommand,
 	}, oneShotCommands()...)
 }

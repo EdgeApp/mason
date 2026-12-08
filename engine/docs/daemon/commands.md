@@ -70,7 +70,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`openLink`](#openlink) | `link` | Opens a URL. |
 | [`openNotifications`](#opennotifications) | _none_ | Pulls down the Android notification shade. Android-only (no-op on iOS). |
 | [`openTab`](#opentab) | `url` | Opens a new browser tab. |
-| [`pasteText`](#pastetext) | _none_ | Pastes text. |
+| [`pasteText`](#pastetext) | _none_ | Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text). |
 | [`pointerDown`](#pointerdown) | `point` | Presses the pointer at a point and keeps it pressed after the step ends, until pointerUp (or the session's end) releases it, so the steps between see the page mid-press: the browser only (CDP Input.dispatchMouseEvent mousePressed, or dispatchTouchEvent touchStart). A second pointerDown while one is held fails. Other drivers answer UNSUPPORTED. |
 | [`pointerMove`](#pointermove) | `point` | Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. |
 | [`pointerUp`](#pointerup) | `point` | Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. |
@@ -79,6 +79,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`repeat`](#repeat) | — | Repeats steps. |
 | [`resetDisplayDensity`](#resetdisplaydensity) | _none_ | Puts an Android device's display density back to its physical one (wm density reset). |
 | [`resetPermissions`](#resetpermissions) | _none_ | Resets all browser permissions. |
+| [`resetTextSize`](#resettextsize) | _none_ | Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument. |
 | [`resetTrafficShape`](#resettrafficshape) | _none_ | Removes the device's network shape through the call its host's config.json configures for it. |
 | [`retry`](#retry) | — | Retries steps on failure. |
 | [`runBrowserScript`](#runbrowserscript) | `file` | Loads and executes a JS file in the browser page context. |
@@ -100,6 +101,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`setOrientation`](#setorientation) | `orientation` | Sets device orientation. |
 | [`setPermissions`](#setpermissions) | — | Sets app permissions. Permission values: "allow", "deny", "unset" Permission shortcuts: location, camera, contacts, phone, microphone, bluetooth, storage, notifications, medialibrary, calendar, sms, all |
 | [`setStatusBar`](#setstatusbar) | `mode` | Puts the status bar into demo mode (a fixed clock, a full battery, full signal, no notifications) or back to live: simctl status_bar on an iOS simulator, System UI demo mode on Android. A physical iPhone, iPad or Apple TV has no override and answers UNSUPPORTED, as do the browser and the computer device; supportsStatusBar(device) in the JavaScript client tells ahead. |
+| [`setTextSize`](#settextsize) | `size` | Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED. |
 | [`setTrafficShape`](#settrafficshape) | — | Sets the device's whole network shape through the call its host's config.json configures for it. |
 | [`startRecording`](#startrecording) | `path` | Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report. |
 | [`startSampler`](#startsampler) | `kind` | Starts sampling the app's cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED. |
@@ -1624,7 +1626,7 @@ await m.openTab({ url: '<url>', … })
 
 ## `pasteText`
 
-Pastes text.
+Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).
 
 ```sh
 maestro-d pasteText
@@ -1802,6 +1804,24 @@ maestro-d resetPermissions
 ```
 ```js
 await m.resetPermissions()
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `resetTextSize`
+
+Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument.
+
+```sh
+maestro-d resetTextSize
+```
+```js
+await m.resetTextSize()
 ```
 
 | Key | Type | Description |
@@ -2274,6 +2294,28 @@ await m.setStatusBar({ mode: '<mode>', … })
 | `mode` | `string` | demo or live |
 | `time` | `string` | The clock demo mode shows, H:MM (default 9:41) |
 | `battery` | `number` | The battery level demo mode shows, 0–100 (default 100) |
+
+## `setTextSize`
+
+Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.
+
+```sh
+maestro-d setTextSize <size>
+maestro-d setTextSize --size <size> [--key value …]
+```
+```js
+await m.setTextSize('<size>')
+await m.setTextSize({ size: '<size>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `size` | `string` | extraSmall, small, medium, large, extraLarge, extraExtraLarge, extraExtraExtraLarge, accessibilityMedium, accessibilityLarge, accessibilityExtraLarge, accessibilityExtraExtraLarge, accessibilityExtraExtraExtraLarge, or default (large); ${VAR} allowed |
+| `appId` | `string` | Physical iPhone: the app to relaunch at the size (default: the app the session last launched) |
 
 ## `setTrafficShape`
 

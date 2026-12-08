@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -1385,33 +1386,174 @@ func TestPressKeyVolume_Up(t *testing.T) {
 // setClipboard / pasteText tests
 // =============================================================================
 
-// TestSetClipboardNotSupported tests that setClipboard returns an error.
-func TestSetClipboardNotSupported(t *testing.T) {
-	driver := &Driver{
-		client: &Client{},
-		info:   &core.PlatformInfo{Platform: "ios"},
+// TestSetClipboardSimulatorWritesThePasteboard: on a simulator setClipboard
+// posts the text to /wda/setPasteboard from the background, and GetState
+// reports it.
+func TestSetClipboardSimulatorWritesThePasteboard(t *testing.T) {
+	f := newFakePasteWDA(t, "tap")
+	d := pasteDriver(t, f, true)
+	result := d.Execute(&flow.SetClipboardStep{Text: "cafe\u0301"})
+	if !result.Success || result.Message != "Set clipboard to: cafe\u0301" {
+		t.Fatalf("setClipboard = %v %q", result.Success, result.Message)
 	}
-
-	step := &flow.SetClipboardStep{}
-	result := driver.setClipboard(step)
-
-	if result.Success {
-		t.Error("Expected failure for setClipboard on iOS")
+	if got := f.called(); got != "setPasteboard" {
+		t.Errorf("calls: %s", got)
+	}
+	if string(f.pasteboard) != "cafe\u0301" {
+		t.Errorf("pasteboard = % x", f.pasteboard)
+	}
+	if state := d.GetState(); state.ClipboardText != "cafe\u0301" {
+		t.Errorf("GetState().ClipboardText = %q", state.ClipboardText)
 	}
 }
 
-// TestPasteTextNotSupported tests that pasteText returns an error.
-func TestPasteTextNotSupported(t *testing.T) {
-	driver := &Driver{
-		client: &Client{},
-		info:   &core.PlatformInfo{Platform: "ios"},
+// TestSetClipboardDeviceWritesFromTheFront: on a physical device the runner
+// app is brought to the front for the write (iOS drops a background app's
+// write) and the app that was in front is brought back.
+func TestSetClipboardDeviceWritesFromTheFront(t *testing.T) {
+	f := newFakePasteWDA(t, "tap")
+	d := pasteDriver(t, f, false)
+	d.SetRunnerApp(RunnerAppID("app.example.fake.wda"))
+	result := d.Execute(&flow.SetClipboardStep{Text: "\U0001F680"})
+	if !result.Success {
+		t.Fatalf("setClipboard failed: %s", result.Message)
+	}
+	want := "front? → activate app.example.fake.wda.xctrunner → setPasteboard → activate com.apple.mobilesafari → front?"
+	if got := f.called(); got != want {
+		t.Errorf("calls:\n got %s\nwant %s", got, want)
+	}
+	if string(f.pasteboard) != "\U0001F680" || d.GetState().ClipboardText != "\U0001F680" {
+		t.Errorf("pasteboard % x, state %q", f.pasteboard, d.GetState().ClipboardText)
+	}
+}
+
+// TestSetClipboardWaitsForTheAppToBeDescribed: WebDriverAgent goes on naming
+// the runner for a moment after the app is brought back; setClipboard waits
+// until it names the app, and gives up after pasteboardBackWait.
+func TestSetClipboardWaitsForTheAppToBeDescribed(t *testing.T) {
+	for _, lag := range []int{2, -1} {
+		f := newFakePasteWDA(t, "tap")
+		f.frontLag = lag
+		d := pasteDriver(t, f, false)
+		wait := pasteboardBackWait
+		pasteboardBackWait = 150 * time.Millisecond
+		result := d.Execute(&flow.SetClipboardStep{Text: "x"})
+		pasteboardBackWait = wait
+		if !result.Success {
+			t.Fatalf("lag %d: setClipboard failed: %s", lag, result.Message)
+		}
+		got := f.called()
+		after := got[strings.Index(got, "activate com.apple.mobilesafari"):]
+		n := strings.Count(after, "front?")
+		if lag > 0 && n != lag+1 {
+			t.Errorf("lag %d: %d lookups after the return: %s", lag, n, got)
+		}
+		if lag < 0 && n < 2 {
+			t.Errorf("never described: %d lookups: %s", n, got)
+		}
+	}
+}
+
+// TestSetClipboardDeviceHomeScreenAndDefaults: with the home screen (or
+// nothing known) in front, the write ends with the home button; without
+// SetRunnerApp the runner is WebDriverAgent's own.
+func TestSetClipboardDeviceHomeScreenAndDefaults(t *testing.T) {
+	for _, front := range []string{springboardBundleID, defaultRunnerApp} {
+		f := newFakePasteWDA(t, "tap")
+		f.front = front
+		d := pasteDriver(t, f, false)
+		if result := d.Execute(&flow.SetClipboardStep{Text: "Edge clip 123"}); !result.Success {
+			t.Fatalf("setClipboard failed: %s", result.Message)
+		}
+		want := "front? → activate " + defaultRunnerApp + " → setPasteboard"
+		if front == springboardBundleID {
+			want += " → press home"
+		}
+		if got := f.called(); got != want {
+			t.Errorf("front %s calls:\n got %s\nwant %s", front, got, want)
+		}
+	}
+	if RunnerAppID("") != defaultRunnerApp {
+		t.Errorf("RunnerAppID(\"\") = %q", RunnerAppID(""))
+	}
+}
+
+// TestSetClipboardDeviceFrontLookupFails: when WebDriverAgent cannot say
+// which app is in front, the write brings back the app the session last
+// launched and never presses home, and so does an answer naming no app;
+// with no app launched it leaves the runner
+// in front and the result says so.
+func TestSetClipboardDeviceFrontLookupFails(t *testing.T) {
+	f := newFakePasteWDA(t, "tap")
+	f.frontFails = 1
+	d := pasteDriver(t, f, false)
+	d.lastLaunch = launchRecord{bundleID: "com.example.app"}
+	result := d.Execute(&flow.SetClipboardStep{Text: "x"})
+	if !result.Success || result.Message != "Set clipboard to: x" {
+		t.Fatalf("setClipboard = %v %q", result.Success, result.Message)
+	}
+	want := "front? → activate " + defaultRunnerApp + " → setPasteboard → activate com.example.app → front?"
+	if got := f.called(); got != want {
+		t.Errorf("calls:\n got %s\nwant %s", got, want)
 	}
 
-	step := &flow.PasteTextStep{}
-	result := driver.pasteText(step)
+	// An answer naming no app is a failed lookup, never the home screen.
+	f = newFakePasteWDA(t, "tap")
+	f.front = ""
+	d = pasteDriver(t, f, false)
+	d.lastLaunch = launchRecord{bundleID: "com.example.app"}
+	if result := d.Execute(&flow.SetClipboardStep{Text: "x"}); !result.Success || result.Message != "Set clipboard to: x" {
+		t.Fatalf("setClipboard with an empty answer = %v %q", result.Success, result.Message)
+	}
+	if got := f.called(); strings.Contains(got, "press home") || !strings.Contains(got, "activate com.example.app") {
+		t.Errorf("an empty answer: calls %s", got)
+	}
 
-	if result.Success {
-		t.Error("Expected failure for pasteText on iOS")
+	f = newFakePasteWDA(t, "tap")
+	f.frontFails = 1
+	d = pasteDriver(t, f, false)
+	result = d.Execute(&flow.SetClipboardStep{Text: "x"})
+	if !result.Success || !strings.Contains(result.Message, "runner is left in front") {
+		t.Fatalf("setClipboard = %v %q", result.Success, result.Message)
+	}
+	want = "front? → activate " + defaultRunnerApp + " → setPasteboard"
+	if got := f.called(); got != want {
+		t.Errorf("calls:\n got %s\nwant %s", got, want)
+	}
+	if string(f.pasteboard) != "x" || d.GetState().ClipboardText != "x" {
+		t.Errorf("pasteboard %q, state %q", f.pasteboard, d.GetState().ClipboardText)
+	}
+}
+
+// TestSetClipboardFailures: empty text is refused without a request; tvOS
+// keeps its refusal; a failed activation, write or return is the error.
+func TestSetClipboardFailures(t *testing.T) {
+	f := newFakePasteWDA(t, "tap")
+	d := pasteDriver(t, f, false)
+	if result := d.Execute(&flow.SetClipboardStep{}); result.Success || result.Message != "setClipboard requires text" {
+		t.Errorf("empty text = %v %q", result.Success, result.Message)
+	}
+	d.SetTVMode(true)
+	if result := d.Execute(&flow.SetClipboardStep{Text: "x"}); result.Success || !strings.Contains(result.Error.Error(), "not supported via WDA") {
+		t.Errorf("tvOS = %v %q", result.Success, result.Message)
+	}
+	if got := f.called(); got != "" {
+		t.Errorf("refusals made requests: %s", got)
+	}
+	for _, tc := range []struct{ path, front, want string }{
+		{"/wda/apps/activate", "", "bring WebDriverAgent's runner"},
+		{"/wda/setPasteboard", "", "injected failure"},
+		{"/wda/pressButton", springboardBundleID, "bring the home screen back to the front"},
+	} {
+		f := newFakePasteWDA(t, "tap")
+		f.front, f.failPath = tc.front, tc.path
+		result := pasteDriver(t, f, false).Execute(&flow.SetClipboardStep{Text: "x"})
+		if result.Success || !strings.Contains(result.Message, tc.want) {
+			t.Errorf("%s failing: %v %q", tc.path, result.Success, result.Message)
+		}
+	}
+	if frontName("com.apple.mobilesafari") != "com.apple.mobilesafari" {
+		t.Error("frontName of an app")
 	}
 }
 

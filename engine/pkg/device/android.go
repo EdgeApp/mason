@@ -292,22 +292,12 @@ func (d *AndroidDevice) GetAppVersionAndBuild(packageName string) (version, buil
 		return "", ""
 	}
 
-	// Parse output lines: "    versionName=2.2.0" and
-	// "    versionCode=10009107 minSdk=24 targetSdk=34" — the version code
-	// shares its line with other fields, so it stops at the first space.
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case version == "" && strings.HasPrefix(line, "versionName="):
-			version = strings.TrimSpace(strings.TrimPrefix(line, "versionName="))
-		case build == "" && strings.HasPrefix(line, "versionCode="):
-			if fields := strings.Fields(strings.TrimPrefix(line, "versionCode=")); len(fields) > 0 {
-				build = fields[0]
-			}
-		}
-	}
-
-	return version, build
+	// maestro-d: the leased device shell's packageInfo query reads the same
+	// output with the same parser (core.ParsePackageInfo), so the two never
+	// disagree. This grep has no `Package [` header, so every line is read;
+	// a package that is not installed leaves both empty.
+	info, _ := core.ParsePackageInfo(out, packageName)
+	return info.VersionName, info.VersionCode
 }
 
 // IsInstalled checks if a package is installed.

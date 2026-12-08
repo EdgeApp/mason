@@ -41,7 +41,7 @@ run by masond.
 
 // deviceWords are the engine commands that act on one device; mason runs
 // them as `device <id> <command>`, besides every one-shot.
-var deviceWords = []string{"run", "get", "set", "eval", "commands", "hierarchy", "uninstall", "installApp"}
+var deviceWords = []string{"run", "get", "set", "eval", "commands", "hierarchy", "uninstall", "installApp", "shell"}
 
 // deviceVerbs are the engine's device management commands, which mason
 // spells `devices <verb>`.

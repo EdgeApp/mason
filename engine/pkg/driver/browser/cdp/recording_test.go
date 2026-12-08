@@ -48,9 +48,10 @@ type fakeFrames struct {
 	gotW     int
 	gotH     int
 	stopped  bool
+	sent     bool // the last stop asked to send PageStopScreencast
 }
 
-func (f *fakeFrames) start(w, h int, onFrame func([]byte, time.Time)) (func() error, error) {
+func (f *fakeFrames) start(w, h int, onFrame func([]byte, time.Time)) (func(bool) error, error) {
 	f.gotW, f.gotH = w, h
 	if f.startErr != nil {
 		return nil, f.startErr
@@ -60,8 +61,8 @@ func (f *fakeFrames) start(w, h int, onFrame func([]byte, time.Time)) (func() er
 		onFrame(fr, at)
 		at = at.Add(f.gap)
 	}
-	return func() error {
-		f.stopped = true
+	return func(send bool) error {
+		f.stopped, f.sent = true, send
 		return f.stopErr
 	}, nil
 }
@@ -256,12 +257,12 @@ func TestFrameRecording_DiscardedOnClose(t *testing.T) {
 	withFFmpeg(t, "/usr/bin/false")
 	src := &fakeFrames{frames: [][]byte{testJPEG(t, 50, 50, 0)}}
 	d := &Driver{viewportW: 50, viewportH: 50, frames: src}
-	d.discardRecording() // none running
+	d.discardRecording(true) // none running
 	if err := d.StartFrameRecording(); err != nil {
 		t.Fatal(err)
 	}
 	dir := d.rec.dir
-	d.discardRecording()
+	d.discardRecording(true)
 	if _, err := os.Stat(dir); !src.stopped || d.rec != nil || !os.IsNotExist(err) {
 		t.Fatalf("stopped %v, rec %v, dir %v", src.stopped, d.rec, err)
 	}

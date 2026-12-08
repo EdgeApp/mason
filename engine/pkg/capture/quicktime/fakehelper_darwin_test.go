@@ -36,6 +36,13 @@ type fakeHelper struct {
 	noConnect  int32         // launches (1-based) that never connect
 	protocol   int           // hello protocol (default 1)
 	behaviour  func(udid string) deviceBehaviour
+	// The permission mode: camera is the answer ("" never answers, "close"
+	// closes the connection instead); waits sends waiting-permission in
+	// request mode and answers once grant closes.
+	camera     string
+	permWaits  bool
+	skipLaunch map[int32]bool // launches (1-based) that never connect, beside noConnect
+	extras     [][]string     // each permission launch's extra arguments
 
 	launches atomic.Int32
 	ops      chan controlOp
@@ -57,11 +64,50 @@ func newFakeHelper(t *testing.T) *fakeHelper {
 // launch is the Host's launch seam.
 func (f *fakeHelper) launch(app, socket string) error {
 	n := f.launches.Add(1)
-	if n <= f.noConnect {
+	if n <= f.noConnect || f.skipLaunch[n] {
 		return nil
 	}
 	go f.run(socket, int(n))
 	return nil
+}
+
+// launchPermission is the permission calls' launch seam.
+func (f *fakeHelper) launchPermission(app, socket string, extra ...string) error {
+	n := f.launches.Add(1)
+	f.mu.Lock()
+	f.extras = append(f.extras, extra)
+	f.mu.Unlock()
+	if n <= f.noConnect || f.skipLaunch[n] {
+		return nil
+	}
+	mode := ""
+	if len(extra) == 2 && extra[0] == "--permission" {
+		mode = extra[1]
+	}
+	go f.runPermission(socket, int(n), mode)
+	return nil
+}
+
+// runPermission is MaestroDCapture --permission <mode>.
+func (f *fakeHelper) runPermission(socket string, pid int, mode string) {
+	c, err := net.Dial("unix", socket)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	_ = writeFrame(c, statusFrame(status{State: stateHello, Protocol: ProtocolVersion, PID: pid, Version: "fake"}))
+	switch f.camera {
+	case "":
+		_, _ = c.Read(make([]byte, 1)) // until the caller closes
+		return
+	case "close":
+		return
+	}
+	if mode == "request" && f.permWaits {
+		_ = writeFrame(c, statusFrame(status{State: stateWaitingPermission}))
+		<-f.grant
+	}
+	_ = writeFrame(c, statusFrame(status{State: statePermission, Camera: f.camera}))
 }
 
 func (f *fakeHelper) run(socket string, pid int) {

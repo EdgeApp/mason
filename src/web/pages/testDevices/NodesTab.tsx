@@ -1,10 +1,11 @@
 // The Test devices page's Nodes tab, on the master for testDevices.manage:
 // the master's own engine and every paired node, each with how many devices
 // it shares, whether it applied its configuration, and WebDriverAgent's
-// signing when it shares an iPhone. Each opens the node's editor
-// (NodeEditor.tsx).
+// signing when it shares an iPhone, and the host's iPhone screen-capture
+// permission when it has one. Each opens the node's editor (NodeEditor.tsx).
 import { useEffect, useState, type JSX } from 'react'
 import { asNodeViews, NODES_PATH } from '../../../shared/api/admin.js'
+import { absoluteTime } from '../../../shared/format.js'
 import {
   asNodeDevicesView,
   MASTER_NODE,
@@ -18,26 +19,130 @@ import { EmptyState } from '../../ui/EmptyState.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { NodeEditor } from './NodeEditor.js'
 
-/** How often a node's view is read again while it settles; a test shortens it. */
-export const settling = { ms: 2_000 }
+/**
+ * How often a node's view is read again: every `ms` while it settles, and
+ * every `decidedMs` while a connected node reports a decided capture
+ * permission (a revocation or a later grant shows); a test shortens them.
+ */
+export const settling = { ms: 2_000, decidedMs: 15_000 }
 
 /**
  * A node's configuration view, read again every `settling.ms` while a
- * connected node has not applied its last change or WebDriverAgent builds.
+ * connected node has not applied its last change, WebDriverAgent builds, or
+ * its capture permission is not decided yet (`unknown` before the engine's
+ * first answer, `not-determined`, `waiting`), so the first answer shows
+ * quickly; every `settling.decidedMs` while it reports a decided one, so a
+ * revocation or a later grant shows, and while it is `unknown` because the
+ * engine's checks keep failing (`checkError`), which the sheet says.
  */
 export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
   const read = useResource(nodeDevicesPath(fingerprint), asNodeDevicesView)
   const view = read.data
+  const capture = view?.capture?.state
   const busy =
     view != null &&
-    ((view.pending && view.node.connected) || view.wda?.state === 'building')
+    ((view.pending && view.node.connected) ||
+      view.wda?.state === 'building' ||
+      capture === 'not-determined' ||
+      capture === 'waiting' ||
+      (capture === 'unknown' && view.capture?.checkError == null))
+  const decided =
+    !busy &&
+    view != null &&
+    view.node.connected &&
+    capture != null &&
+    capture !== 'unsupported'
+  const every = busy ? settling.ms : decided ? settling.decidedMs : undefined
   const { reload } = read
   useEffect(() => {
-    if (!busy) return undefined
-    const timer = setInterval(reload, settling.ms)
+    if (every == null) return undefined
+    const timer = setInterval(reload, every)
     return (): void => clearInterval(timer)
-  }, [busy, reload])
+  }, [every, reload])
   return read
+}
+
+/**
+ * The host's iPhone screen-capture permission as the tab and the node's
+ * sheet say it: a pill, and the sentence that says what to do. None for a
+ * node that reports none, or a host that is not a Mac.
+ */
+export function captureState(
+  view: NodeDevicesView,
+  now: number = Date.now(),
+): { status: string; label: string; sentence: string } | null {
+  const capture = view.capture
+  if (capture == null || capture.state === 'unsupported') return null
+  const node = view.node.name
+  const app = `“${capture.app}”`
+  const accept = capture.accept
+  switch (capture.state) {
+    case 'authorized':
+      return {
+        status: 'ready',
+        label: 'Screen capture: allowed',
+        sentence:
+          accept?.result === 'accepted'
+            ? `Allowed: Mason accepted the camera prompt on ${node} over Screen Sharing at ${absoluteTime(Date.parse(accept.at), now).replace(/^Today /, '')}.`
+            : 'Allowed.',
+      }
+    case 'denied':
+    case 'restricted':
+      return {
+        status: 'error',
+        label: 'Screen capture: off',
+        sentence: `Camera access for ${app} is off on ${node}. Turn it on in System Settings → Privacy & Security → Camera on that Mac; Mason does not change it.`,
+      }
+    case 'unknown':
+      if (capture.checkError != null)
+        return {
+          status: 'error',
+          label: 'Screen capture: check failed',
+          sentence: `Mason could not check ${node}’s camera access for ${app}: ${capture.checkError}. It keeps trying.`,
+        }
+      return {
+        status: 'unchecked',
+        label: 'Screen capture: checking',
+        sentence: `Mason is checking ${node}’s camera access for ${app}.`,
+      }
+    case 'not-determined': {
+      // No request is in flight, so no prompt is on screen: one that went
+      // unanswered closed with its request, and the node asks again after
+      // its backoff.
+      const failed =
+        accept?.result === 'failed'
+          ? `; Mason could not accept it over Screen Sharing (${accept.error ?? 'no reason given'})`
+          : ''
+      return {
+        status: 'unconfirmed',
+        label: 'Screen capture: not allowed yet',
+        sentence:
+          capture.promptedAt == null
+            ? `macOS has not asked on ${node} for camera access for ${app} yet. Mason will ask shortly, and the prompt then shows on that Mac.`
+            : `The camera prompt for ${app} on ${node} closed without an answer${failed}. Mason will ask again, and the prompt then shows on that Mac.`,
+      }
+    }
+    default:
+      break
+  }
+  const ask = `accept on ${node}`
+  if (accept?.result === 'failed')
+    return {
+      status: 'unconfirmed',
+      label: `Screen capture: ${ask}`,
+      sentence: `Mason could not accept the prompt over Screen Sharing (${accept.error ?? 'no reason given'}). Click Allow on ${node}.`,
+    }
+  if (capture.state === 'waiting' && capture.accepting === true)
+    return {
+      status: 'running',
+      label: 'Screen capture: Mason is accepting',
+      sentence: `Mason is accepting the camera prompt on ${node} over Screen Sharing.`,
+    }
+  return {
+    status: 'unconfirmed',
+    label: `Screen capture: ${ask}`,
+    sentence: `macOS is asking on ${node} for camera access for ${app}. Click Allow on that Mac so Mason can stream and record its iPhones.`,
+  }
 }
 
 /** Where a node's configuration stands, as the tab says it. */
@@ -103,6 +208,7 @@ function NodeLine({
     )
   const applied = appliedState(view)
   const wda = wdaState(view)
+  const capture = captureState(view)
   const shared = view.shared.length
   return (
     <li className="m-list__row">
@@ -121,6 +227,9 @@ function NodeLine({
           <StatusPill status={applied.status} label={applied.label} quiet />
           {wda != null && (
             <StatusPill status={wda.status} label={wda.label} quiet />
+          )}
+          {capture != null && (
+            <StatusPill status={capture.status} label={capture.label} quiet />
           )}
         </div>
       </div>

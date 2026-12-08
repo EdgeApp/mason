@@ -397,3 +397,23 @@ func TestOnSignalExit(t *testing.T) {
 		t.Errorf("ran %v", ran)
 	}
 }
+
+// maestro-d: a hub run's browser stall evidence lands on the flow's last
+// command and its files are fetched like the screenshots.
+func TestHubStallEvidenceIsKeptAndCollected(t *testing.T) {
+	result := &daemon.StepResult{Step: "runFlow",
+		Artifacts: report.CommandArtifacts{StallScreens: []string{"assets/f/cmd-000-stall-screen.png"}, StallWindow: "assets/f/cmd-000-stall-window.json"}}
+	result.Error = &daemon.ErrorBody{Code: daemon.CodeCommandFailed}
+	assignFlowCapture(result)
+	if len(result.SubSteps) != 1 || len(result.SubSteps[0].Artifacts.StallScreens) != 1 || result.SubSteps[0].Artifacts.StallWindow == "" {
+		t.Fatalf("%+v", result.SubSteps)
+	}
+	refs := map[string][]*string{}
+	collectHubReportAssets(result.SubSteps, refs)
+	if len(refs) != 2 || refs["assets/f/cmd-000-stall-screen.png"] == nil || refs["assets/f/cmd-000-stall-window.json"] == nil {
+		t.Fatalf("refs %v", refs)
+	}
+	if a := result.SubSteps[0].Artifacts; a.StallScreens[0] != "" || a.StallWindow != "" {
+		t.Errorf("remote references kept: %+v", a)
+	}
+}

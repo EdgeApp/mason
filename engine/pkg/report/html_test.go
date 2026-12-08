@@ -917,3 +917,37 @@ func TestGenerateHTMLShowsVersionWithoutAppID(t *testing.T) {
 		t.Error("App line fell back to a dash despite a known version")
 	}
 }
+
+// maestro-d: a stall's whole-screen captures are listed with the step,
+// embedded when assets are, and the page renders them and the window JSON.
+func TestBuildHTMLData_StallScreens(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets", "flow-000"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shot := filepath.Join("assets", "flow-000", "cmd-000-stall-screen.png")
+	if err := os.WriteFile(filepath.Join(dir, shot), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := int64(1)
+	index := &Index{Version: Version, Flows: []FlowEntry{{ID: "flow-000", Duration: &d}}}
+	flows := []FlowDetail{{ID: "flow-000", Commands: []Command{{ID: "cmd-000", Type: "tapOn", Status: StatusFailed,
+		Artifacts: CommandArtifacts{StallScreens: []string{shot}, StallWindow: "assets/flow-000/cmd-000-stall-window.json"}}}}}
+	cmd := buildHTMLData(index, flows, HTMLConfig{}).Flows[0].Commands[0]
+	if !cmd.HasScreenshots || len(cmd.StallScreens) != 1 || cmd.StallScreens[0] != shot {
+		t.Errorf("paths: %+v", cmd)
+	}
+	cmd = buildHTMLData(index, flows, HTMLConfig{EmbedAssets: true, ReportDir: dir}).Flows[0].Commands[0]
+	if len(cmd.StallScreens) != 1 || !strings.HasPrefix(cmd.StallScreens[0], "data:image/png;base64,") {
+		t.Errorf("embedded: %+v", cmd.StallScreens)
+	}
+	html, err := renderHTML(buildHTMLData(index, flows, HTMLConfig{Title: "Stall"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"cmd.artifacts.stallScreens", "Screen at the stall", "Window state (JSON)", "cmd-000-stall-window.json"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("HTML lacks %q", want)
+		}
+	}
+}

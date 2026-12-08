@@ -37,14 +37,16 @@ const minFrameDuration = time.Millisecond
 // screencast, or a fake in tests.
 type frameSource interface {
 	// start begins sending frames of at most w×h pixels to onFrame, each
-	// with the time it was drawn, until the returned stop is called.
-	start(w, h int, onFrame func(jpeg []byte, at time.Time)) (stop func() error, err error)
+	// with the time it was drawn, until the returned stop is called. stop
+	// with send false only ends the frame loop and sends the browser
+	// nothing, for a page that is stuck.
+	start(w, h int, onFrame func(jpeg []byte, at time.Time)) (stop func(send bool) error, err error)
 }
 
 // pageScreencast is the frameSource of a page: its CDP screencast.
 type pageScreencast struct{ page *rod.Page }
 
-func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func() error, error) {
+func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func(bool) error, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	page := p.page.Context(ctx)
 	wait := page.EachEvent(func(e *proto.PageScreencastFrame) {
@@ -67,8 +69,11 @@ func (p pageScreencast) start(w, h int, onFrame func([]byte, time.Time)) (func()
 		<-done
 		return nil, err
 	}
-	return func() error {
-		err := proto.PageStopScreencast{}.Call(p.page)
+	return func(send bool) error {
+		var err error
+		if send {
+			err = proto.PageStopScreencast{}.Call(p.page)
+		}
 		cancel()
 		<-done
 		return err
@@ -99,7 +104,7 @@ type recordedFrame struct {
 type webRecording struct {
 	dir  string // the frames' temporary directory
 	w, h int    // the video's size: the viewport's, rounded down to even
-	stop func() error
+	stop func(send bool) error
 
 	mu     sync.Mutex
 	frames []recordedFrame
@@ -159,6 +164,11 @@ func (d *Driver) frameSource() frameSource {
 // runs or no FFmpeg is found, so a recording that cannot be encoded never
 // starts.
 func (d *Driver) StartFrameRecording() error {
+	// maestro-d: the screencast starts on the page, so a stuck step goes
+	// first (stall.go).
+	if err := d.guardStuck(string(flow.StepStartRecording)); err != nil {
+		return err
+	}
 	d.recMu.Lock()
 	defer d.recMu.Unlock()
 	if d.rec != nil {
@@ -184,7 +194,14 @@ func (d *Driver) StartFrameRecording() error {
 
 // StopFrameRecording implements core.FrameRecorder: it stops the
 // screencast and encodes the frames into an MP4 at dest.
+//
+// It has no stall limit: the encode grows with the recording and does not
+// touch the page. A step still stuck on the page is waited for first, up
+// to the stall limit, and answers a stall past it (stall.go).
 func (d *Driver) StopFrameRecording(dest string) (core.RecordingStats, error) {
+	if err := d.guardStuck(string(flow.StepStopRecording)); err != nil {
+		return core.RecordingStats{}, err
+	}
 	d.recMu.Lock()
 	r := d.rec
 	d.rec = nil
@@ -193,7 +210,7 @@ func (d *Driver) StopFrameRecording(dest string) (core.RecordingStats, error) {
 		return core.RecordingStats{}, errors.New("no recording is running")
 	}
 	end := time.Now()
-	stopErr := r.stop()
+	stopErr := r.stop(true)
 	defer func() { _ = os.RemoveAll(r.dir) }()
 	r.mu.Lock()
 	frames, werr := r.frames, r.err
@@ -215,7 +232,7 @@ func (d *Driver) StopFrameRecording(dest string) (core.RecordingStats, error) {
 	if err := os.WriteFile(listPath, []byte(list), 0o600); err != nil {
 		return core.RecordingStats{}, err
 	}
-	if err := encodeMP4(ffmpeg, listPath, dest, r.w, r.h); err != nil {
+	if err := encode(ffmpeg, listPath, dest, r.w, r.h); err != nil {
 		return core.RecordingStats{}, err
 	}
 	return core.RecordingStats{Duration: total, Frames: len(frames)}, nil
@@ -247,6 +264,9 @@ func concatList(frames []recordedFrame, end time.Time) (string, time.Duration) {
 	return b.String(), total
 }
 
+// encode is encodeMP4; tests replace it.
+var encode = encodeMP4
+
 // encodeMP4 runs FFmpeg on a concat script of JPEG frames: an H.264 MP4
 // (FFmpeg's default MP4 encoder) of w×h, frames scaled to fit and padded,
 // with the script's frame timing (MP4 keeps variable frame rates). There
@@ -266,14 +286,15 @@ func encodeMP4(ffmpeg, list, dest string, w, h int) error {
 }
 
 // discardRecording stops a recording left running when the driver closes,
-// without encoding it.
-func (d *Driver) discardRecording() {
+// without encoding it. With send false (a stuck page) it sends the page no
+// PageStopScreencast: it only ends the frame loop and removes the frames.
+func (d *Driver) discardRecording(send bool) {
 	d.recMu.Lock()
 	r := d.rec
 	d.rec = nil
 	d.recMu.Unlock()
 	if r != nil {
-		_ = r.stop()
+		_ = r.stop(send)
 		_ = os.RemoveAll(r.dir)
 	}
 }

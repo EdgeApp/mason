@@ -129,6 +129,10 @@ const (
 	StepSetDisplayDensity   StepType = "setDisplayDensity"
 	StepResetDisplayDensity StepType = "resetDisplayDensity"
 
+	// maestro-d: iOS Dynamic Type (device_steps.go)
+	StepSetTextSize   StepType = "setTextSize"
+	StepResetTextSize StepType = "resetTextSize"
+
 	// maestro-d: pointer gestures (pointer_steps.go)
 	StepHoverOn  StepType = "hoverOn"
 	StepHoldOn   StepType = "holdOn"
@@ -424,7 +428,15 @@ type CopyTextFromStep struct {
 	Selector Selector `yaml:",inline"`
 }
 
-// PasteTextStep pastes text.
+// PasteTextStep pastes text: the flow's copiedText when it has one, typed,
+// else the device clipboard. Android pastes at the caret. iOS taps the
+// focused field near the right end of its part on screen above the
+// keyboard (short of a clear or dictation button in it) and pastes with
+// the edit menu's Paste item, found by its icon (iOS 26, any language) or
+// its English label; the paste goes where that tap leaves the caret: after
+// the text only when the text ends before the tap point (an empty field, a
+// short left-to-right value), else inside it (a long or multi-line value,
+// right-to-left text).
 type PasteTextStep struct {
 	BaseStep `yaml:",inline"`
 }

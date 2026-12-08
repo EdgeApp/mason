@@ -69,10 +69,18 @@ func (d *Driver) findElement(sel flow.Selector, optional bool, stepTimeoutMs int
 
 	hint := d.crossOriginHint()
 	if lastErr != nil {
-		return nil, nil, fmt.Errorf("element '%s' not found within %v%s: %w", sel.Describe(), timeout, hint, lastErr)
+		return nil, nil, &elementNotFoundError{fmt.Errorf("element '%s' not found within %v%s: %w", sel.Describe(), timeout, hint, lastErr)}
 	}
-	return nil, nil, fmt.Errorf("element '%s' not found within %v%s", sel.Describe(), timeout, hint)
+	return nil, nil, &elementNotFoundError{fmt.Errorf("element '%s' not found within %v%s", sel.Describe(), timeout, hint)}
 }
+
+// elementNotFoundError is the finder's answer when no element matched
+// before its timeout. maestro-d: it is not a run-out wait (stall.go), even
+// when its last attempt's own wait ran out.
+type elementNotFoundError struct{ err error }
+
+func (e *elementNotFoundError) Error() string { return e.err.Error() }
+func (e *elementNotFoundError) Unwrap() error { return e.err }
 
 // crossOriginHint returns a human-readable suffix listing how many cross-origin
 // iframes the most recent JS-side traversal had to skip, or an empty string if

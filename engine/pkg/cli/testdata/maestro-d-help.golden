@@ -60,6 +60,7 @@ COMMANDS:
    install     Install an app (.apk, .app, .ipa) on a device
    installApp  Install an app build from a URL, downloaded by the device's own daemon
    uninstall   Uninstall an app from a device by bundle id or package name
+   shell       Run a read-only query in a leased device's shell (packageInfo: an Android package's versions and install times)
    pack        Hash local files, or a flow and everything it uses, into the units a client uploads to a hub
    hub         Run maestro-d-hub
    version     Print the build version
@@ -92,7 +93,7 @@ COMMANDS:
      inputRandomText         Generates random input.
      eraseText               Erases text.
      copyTextFrom            Copies text from element.
-     pasteText               Pastes text.
+     pasteText               Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).
      setClipboard            Sets the clipboard to a specific text value.
      assertVisible           Asserts element is visible.
      assertNotVisible        Asserts element is not visible.
@@ -165,6 +166,8 @@ COMMANDS:
      stopSampler             Stops a sampler startSampler started and answers {kind, unit, appId, intervalMs, durationMs, count, min, max, mean, samples: [{atMs, value}]}, the same fields on every platform.
      setDisplayDensity       Sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.
      resetDisplayDensity     Puts an Android device's display density back to its physical one (wm density reset).
+     setTextSize             Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.
+     resetTextSize           Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument.
      hoverOn                 Moves the pointer onto an element (at its point:, default the centre) or a point on the screen without pressing, then waits duration: the browser and the computer device. A touch screen has no hover: Android and iOS answer UNSUPPORTED.
      holdOn                  Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS.
      dragPath                Presses at the first point, moves through each later point in turn and releases at the last, one unbroken stroke: on the browser (the mouse), iOS (WebDriverAgent) and Android (uiautomator2, and devicelab through input motionevent on Android 11 or later); other drivers answer UNSUPPORTED.

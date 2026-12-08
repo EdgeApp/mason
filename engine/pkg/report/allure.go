@@ -240,6 +240,7 @@ func buildAllureStep(cmd Command) AllureStep {
 			Type:   "image/png",
 		})
 	}
+	attachments = append(attachments, stallAttachments(cmd.Artifacts, "Stall screen")...)
 
 	return AllureStep{
 		Name:        name,
@@ -275,10 +276,32 @@ func collectAttachmentsRecursive(commands []Command, attachments *[]AllureAttach
 				Type:   "image/png",
 			})
 		}
+		*attachments = append(*attachments, stallAttachments(cmd.Artifacts, "Screenshot")...)
 		if len(cmd.SubCommands) > 0 {
 			collectAttachmentsRecursive(cmd.SubCommands, attachments)
 		}
 	}
+}
+
+// stallAttachments answers the attachments of a browser command's stall
+// evidence: each screen, named screenName, then the window state.
+func stallAttachments(a CommandArtifacts, screenName string) []AllureAttachment {
+	var attachments []AllureAttachment
+	for _, path := range a.StallScreens {
+		attachments = append(attachments, AllureAttachment{
+			Name:   screenName,
+			Source: filepath.Base(path),
+			Type:   "image/png",
+		})
+	}
+	if a.StallWindow != "" {
+		attachments = append(attachments, AllureAttachment{
+			Name:   "Stall window",
+			Source: filepath.Base(a.StallWindow),
+			Type:   "application/json",
+		})
+	}
+	return attachments
 }
 
 // CopyAllureAttachments copies report screenshots to a flat Allure results directory.
@@ -291,7 +314,8 @@ func CopyAllureAttachments(reportDir, allureDir string, flows []FlowDetail) {
 
 func copyCommandAttachments(reportDir, allureDir string, commands []Command) {
 	for _, cmd := range commands {
-		for _, path := range []string{cmd.Artifacts.ScreenshotBefore, cmd.Artifacts.ScreenshotAfter} {
+		paths := append([]string{cmd.Artifacts.ScreenshotBefore, cmd.Artifacts.ScreenshotAfter}, cmd.Artifacts.stallFiles()...)
+		for _, path := range paths {
 			if !filepath.IsLocal(filepath.FromSlash(path)) {
 				continue
 			}

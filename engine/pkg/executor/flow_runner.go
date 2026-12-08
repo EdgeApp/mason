@@ -101,6 +101,10 @@ func (fr *FlowRunner) runWithScript(script *ScriptEngine) FlowResult {
 	logger.Info("Flow file: %s", fr.flow.SourcePath)
 	logger.Info("Total steps: %d", len(fr.flow.Steps))
 
+	// maestro-d: a timed-out browser command captures its evidence only
+	// when this flow's artifact policy keeps it (stall.go).
+	defer keepStallEvidence(fr.driver, fr.config.Artifacts)()
+
 	// Create flow writer for this flow's updates
 	fr.flowWriter = report.NewFlowWriter(fr.detail, fr.config.OutputDir, fr.indexWriter)
 
@@ -605,6 +609,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeStatusBarStep(s)
 	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
 		result = fr.executeDensityStep(step)
+	case *flow.SetTextSizeStep, *flow.ResetTextSizeStep: // maestro-d: iOS Dynamic Type, undone at the session's end (devicesteps.go)
+		result = fr.executeTextSizeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
@@ -680,7 +686,10 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 
 	// Capture after screenshot (on failure or always)
 	shouldCaptureAfter := captureAlways || (captureOnFailure && !result.Success)
-	if shouldCaptureAfter {
+	if shouldCaptureAfter && result.Evidence != nil { // maestro-d: a timed-out browser command (stall.go)
+		fr.saveStallEvidence(idx, result.Evidence, &artifacts)
+	}
+	if shouldCaptureAfter && !stalled(result) {
 		afterArtifacts := fr.captureArtifacts(idx, "after")
 		artifacts.ScreenshotAfter = afterArtifacts.ScreenshotAfter
 		artifacts.ViewHierarchy = afterArtifacts.ViewHierarchy
@@ -1333,8 +1342,11 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 		return fr.executeSubFlowWithRetry(*subFlow, maxRetries)
 	}
 
-	// Execute inline steps with retry
+	// Execute inline steps with retry. The last failed attempt's stall
+	// evidence (maestro-d: a timed-out browser command) stays on the
+	// result, so executeStep saves it as it does a step's own.
 	var lastErr error
+	var lastEvidence *core.StallEvidence
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if fr.ctx.Err() != nil {
 			return &core.CommandResult{
@@ -1348,7 +1360,7 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 		for _, nestedStep := range step.Steps {
 			result := fr.executeNestedStep(nestedStep)
 			if !result.Success && !nestedStep.IsOptional() {
-				lastErr = result.Error
+				lastErr, lastEvidence = result.Error, result.Evidence
 				success = false
 				break
 			}
@@ -1363,9 +1375,10 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 	}
 
 	return &core.CommandResult{
-		Success: false,
-		Error:   lastErr,
-		Message: fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+		Success:  false,
+		Error:    lastErr,
+		Message:  fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+		Evidence: lastEvidence,
 	}
 }
 
@@ -1714,6 +1727,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeStatusBarStep(s)
 	case *flow.SetDisplayDensityStep, *flow.ResetDisplayDensityStep: // maestro-d: wm density, reset at the session's end (devicesteps.go)
 		result = fr.executeDensityStep(step)
+	case *flow.SetTextSizeStep, *flow.ResetTextSizeStep: // maestro-d: iOS Dynamic Type, undone at the session's end (devicesteps.go)
+		result = fr.executeTextSizeStep(step)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
@@ -1930,9 +1945,11 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 	}
 }
 
-// executeSubFlowWithRetry executes a sub-flow with retry logic.
+// executeSubFlowWithRetry executes a sub-flow with retry logic. As inline
+// retry steps, it keeps the last failed attempt's stall evidence.
 func (fr *FlowRunner) executeSubFlowWithRetry(subFlow flow.Flow, maxRetries int) *core.CommandResult {
 	var lastErr error
+	var lastEvidence *core.StallEvidence
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if fr.ctx.Err() != nil {
@@ -1950,13 +1967,14 @@ func (fr *FlowRunner) executeSubFlowWithRetry(subFlow flow.Flow, maxRetries int)
 				Message: fmt.Sprintf("Retry succeeded on attempt %d", attempt),
 			}
 		}
-		lastErr = result.Error
+		lastErr, lastEvidence = result.Error, result.Evidence
 	}
 
 	return &core.CommandResult{
-		Success: false,
-		Error:   lastErr,
-		Message: fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+		Success:  false,
+		Error:    lastErr,
+		Message:  fmt.Sprintf("Retry failed after %d attempts", maxRetries),
+		Evidence: lastEvidence,
 	}
 }
 

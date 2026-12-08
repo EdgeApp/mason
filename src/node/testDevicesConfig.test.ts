@@ -14,6 +14,7 @@ import {
 import path from 'node:path'
 import { afterEach, describe, it } from 'mocha'
 import type {
+  CapturePermissionView,
   DiscoveredDevice,
   TestDevicesConfig,
   TestDevicesSeed,
@@ -27,10 +28,14 @@ import {
   fakeEngineStarts,
   setFakeAdminListing,
   setFakeAdminListingBody,
+  setFakeCapturePermission,
 } from '../test/fakeEngine.js'
 import { EngineSupervisor } from './engine.js'
 import {
   adbDirectory,
+  CAPTURE_PRIME_BACKOFF_MS,
+  CAPTURE_PRIME_MAX_MS,
+  discoveredReport,
   ownDevices,
   findXctestrun,
   parseXcodeMajor,
@@ -90,6 +95,8 @@ interface Harness {
   engine: EngineSupervisor
   node: TestDevicesNode
   reports: DiscoveredDevice[][]
+  /** Each report's capture permission, beside `reports`. */
+  captures: Array<CapturePermissionView | undefined>
   lines: string[]
   /** Whether reports reach the master (the link is up). */
   linked: { up: boolean }
@@ -112,6 +119,7 @@ async function harness(
     before?: (h: { dir: string; home: string }) => void
     built?: (event: WdaBuilt) => boolean
     wda?: WdaBuildTools
+    now?: () => number
   } = {},
 ): Promise<Harness> {
   const dir = root(`td-${name}-`)
@@ -128,6 +136,7 @@ async function harness(
   options.before?.({ dir, home })
   const lines: string[] = []
   const reports: DiscoveredDevice[][] = []
+  const captures: Array<CapturePermissionView | undefined> = []
   const linked = { up: true }
   const holder: { node?: TestDevicesNode } = {}
   const engine = new EngineSupervisor(
@@ -144,9 +153,10 @@ async function harness(
   const node = new TestDevicesNode({
     dir,
     engine: (): EngineSupervisor => engine,
-    report: (devices): boolean => {
+    report: (devices, capture): boolean => {
       if (!linked.up) return false
       reports.push(devices)
+      captures.push(capture)
       return true
     },
     log: (line): void => {
@@ -156,9 +166,10 @@ async function harness(
     firstListingMs: 2000,
     ...(options.built == null ? {} : { built: options.built }),
     ...(options.wda == null ? {} : { wda: options.wda }),
+    ...(options.now == null ? {} : { now: options.now }),
   })
   holder.node = node
-  const h = { dir, home, engine, node, reports, lines, linked }
+  const h = { dir, home, engine, node, reports, captures, lines, linked }
   running.push(h)
   if (options.start !== false) {
     node.start()
@@ -459,6 +470,275 @@ describe("A node's device configuration", function () {
     assert.equal(h.reports.length, 1)
   })
 
+  it('primes the capture permission once per not-determined while it has a physical iPhone, and reports it with its devices', async () => {
+    const IPHONE = {
+      id: '00000000-FAKE-UDID@${name}',
+      platform: 'ios',
+      kind: 'device',
+    }
+    const ANDROID = { id: 'FAKESERIAL01@${name}', platform: 'android' }
+    const SIMULATOR = {
+      id: 'sim-1@${name}',
+      platform: 'ios',
+      kind: 'simulator',
+    }
+    const STATUS = {
+      state: 'not-determined',
+      app: 'MaestroDCapture',
+      screenSharing: 'credentials-missing',
+      checkedAt: '2026-12-07T08:00:00Z',
+      exitCode: 0,
+    }
+    const h = await harness('capture', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, { devices: [ANDROID, SIMULATOR] })
+        setFakeCapturePermission(home, STATUS)
+      },
+    })
+    const captureCalls = (): Array<{ method: string }> =>
+      fakeAdminRequests(h.home).filter(
+        (r) => r.url === '/v1/host/capture-permission',
+      )
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // Android and a simulator only: no read, no prime, no capture.
+    assert.deepEqual(captureCalls(), [])
+    assert.equal(h.captures[0], undefined)
+    // An iPhone appears: one GET reads not-determined, one POST primes it.
+    setFakeAdminListing(h.home, { devices: [ANDROID, IPHONE] })
+    await until(
+      () => h.captures.some((c) => c?.state === 'waiting'),
+      5000,
+      'the waiting report',
+    )
+    const waiting = h.captures.find((c) => c != null)
+    assert.deepEqual(JSON.parse(JSON.stringify(waiting)), {
+      state: 'waiting',
+      app: 'MaestroDCapture',
+      screenSharing: 'credentials-missing',
+      checkedAt: '2026-12-07T08:00:00Z',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(
+      captureCalls().filter((r) => r.method === 'POST').length,
+      1,
+      'not primed again while waiting',
+    )
+    assert(captureCalls().filter((r) => r.method === 'GET').length >= 3)
+    const reportsWaiting = h.reports.length
+    // A capture-only change is reported.
+    setFakeCapturePermission(h.home, { ...STATUS, state: 'authorized' })
+    await until(
+      () => h.captures.at(-1)?.state === 'authorized',
+      5000,
+      'the authorized report',
+    )
+    assert.equal(h.reports.length, reportsWaiting + 1)
+    // A request that ended without an answer: not-determined again, primed again.
+    setFakeCapturePermission(h.home, STATUS)
+    await until(
+      () =>
+        captureCalls().filter((r) => r.method === 'POST').length === 2 ||
+        undefined,
+      5000,
+      'the second prime',
+    )
+    // Authorized: no POST.
+    setFakeCapturePermission(h.home, { ...STATUS, state: 'authorized' })
+    await until(
+      () => h.captures.at(-1)?.state === 'authorized',
+      5000,
+      'authorized again',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(captureCalls().filter((r) => r.method === 'POST').length, 2)
+    // The last iPhone goes: the capture is dropped, and nothing is read.
+    setFakeAdminListing(h.home, { devices: [ANDROID] })
+    await until(
+      () =>
+        (h.reports.at(-1)?.length === 1 && h.captures.at(-1) == null) ||
+        undefined,
+      5000,
+      'the report without the iPhone',
+    )
+    const calls = captureCalls().length
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(captureCalls().length, calls)
+    // A non-Mac answers unsupported: reported as none.
+    setFakeCapturePermission(h.home, { ...STATUS, state: 'unsupported' })
+    setFakeAdminListing(h.home, { devices: [IPHONE] })
+    await until(
+      () =>
+        (h.reports.at(-1)?.length === 1 &&
+          h.reports.at(-1)?.[0]?.platform === 'ios') ||
+        undefined,
+      5000,
+      'the iPhone report',
+    )
+    assert.equal(h.captures.at(-1), undefined)
+    // An engine without the route (404): no capture, no prime.
+    setFakeCapturePermission(h.home, undefined)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(h.captures.at(-1), undefined)
+    assert.equal(captureCalls().filter((r) => r.method === 'POST').length, 2)
+    assert.deepEqual(discoveredReport([], undefined), { devices: [] })
+  })
+
+  it('primes again only after a growing backoff when a prime ends without an answer, and says the repeat once', async () => {
+    const clock = { now: 1_000_000 }
+    const h = await harness('capture-retry', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, {
+          devices: [{ id: 'u@${name}', platform: 'ios', kind: 'device' }],
+        })
+      },
+      now: () => clock.now,
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    const node = h.node as unknown as {
+      capturePermission: () => Promise<CapturePermissionView | undefined>
+    }
+    const view = (state: string): { status: number; body: string } => ({
+      status: 200,
+      body: JSON.stringify({
+        state,
+        app: 'A',
+        screenSharing: 'credentials-missing',
+      }),
+    })
+    // No discovery cycle runs beside the calls below.
+    h.node.stop()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const answers: Array<{ status: number; body: string }> = []
+    const sent: string[] = []
+    const admin = h.engine.admin.bind(h.engine)
+    h.engine.admin = async (
+      method,
+      requestPath,
+      options,
+    ): Promise<{ status: number; body: string }> => {
+      if (requestPath !== '/v1/host/capture-permission')
+        return await admin(method, requestPath, options)
+      sent.push(method)
+      return answers.shift() ?? { status: 500, body: '' }
+    }
+    const asked = (): number =>
+      h.lines.filter((l) => l.includes('asking macOS on this host')).length
+    const repeated = (): number =>
+      h.lines.filter((l) => l.includes('macOS has not answered')).length
+    const before = asked()
+
+    // A GET that reads not-determined, and a POST the engine answers 404 to.
+    answers.push(view('not-determined'), { status: 404, body: '' })
+    assert.equal((await node.capturePermission())?.state, 'not-determined')
+    assert.deepEqual(sent.splice(0), ['GET', 'POST'])
+    assert.equal(asked(), before + 1)
+    // Within the backoff: read, not primed.
+    clock.now += CAPTURE_PRIME_BACKOFF_MS - 1
+    answers.push(view('not-determined'))
+    assert.equal((await node.capturePermission())?.state, 'not-determined')
+    assert.deepEqual(sent.splice(0), ['GET'])
+    // Past it: primed again, and the repeat is said. The POST answers
+    // waiting, and the request stays open (the engine keeps it up to
+    // 10 minutes), longer than the backoff.
+    clock.now += 1
+    answers.push(view('not-determined'), view('waiting'))
+    assert.equal((await node.capturePermission())?.state, 'waiting')
+    assert.deepEqual(sent.splice(0), ['GET', 'POST'])
+    assert.equal(repeated(), 1)
+    clock.now += 9 * 60_000
+    answers.push(view('waiting'))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET'])
+    // It ends back at not-determined: the doubled backoff starts now, not
+    // at the POST, so the prompt is not raised again at once.
+    answers.push(view('not-determined'))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET'])
+    clock.now += 2 * CAPTURE_PRIME_BACKOFF_MS - 1
+    answers.push(view('not-determined'))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET'])
+    clock.now += 1
+    answers.push(view('not-determined'), { status: 200, body: '{' })
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET', 'POST'])
+    assert.equal(repeated(), 1, 'the repeat is said once')
+    assert.equal(asked(), before + 1)
+    // An answer ends the backoff: the next not-determined primes at once.
+    answers.push(view('authorized'))
+    await node.capturePermission()
+    answers.push(view('not-determined'), view('waiting'))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET', 'GET', 'POST'])
+    assert.equal(asked(), before + 2)
+    assert(CAPTURE_PRIME_MAX_MS >= CAPTURE_PRIME_BACKOFF_MS)
+  })
+
+  it('primes once more when Screen Sharing turns ready while the prompt waits with no accept', async () => {
+    const h = await harness('capture-accept', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, {
+          devices: [{ id: 'u@${name}', platform: 'ios', kind: 'device' }],
+        })
+      },
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    const node = h.node as unknown as {
+      capturePermission: () => Promise<CapturePermissionView | undefined>
+    }
+    h.node.stop()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const answers: Array<{ status: number; body: string }> = []
+    const sent: string[] = []
+    const admin = h.engine.admin.bind(h.engine)
+    h.engine.admin = async (
+      method,
+      requestPath,
+      options,
+    ): Promise<{ status: number; body: string }> => {
+      if (requestPath !== '/v1/host/capture-permission')
+        return await admin(method, requestPath, options)
+      sent.push(method)
+      return answers.shift() ?? { status: 500, body: '' }
+    }
+    const view = (
+      fields: Record<string, unknown>,
+    ): { status: number; body: string } => ({
+      status: 200,
+      body: JSON.stringify({
+        state: 'waiting',
+        app: 'A',
+        promptedAt: '2026-12-07T08:00:00Z',
+        ...fields,
+      }),
+    })
+    // The prompt waits; Screen Sharing is not ready: only read.
+    answers.push(view({ screenSharing: 'credentials-missing' }))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET'])
+    // It turns ready with no accept: one POST, which starts the accept.
+    answers.push(
+      view({ screenSharing: 'ready' }),
+      view({ screenSharing: 'ready', accepting: true }),
+    )
+    assert.equal((await node.capturePermission())?.accepting, true)
+    assert.deepEqual(sent.splice(0), ['GET', 'POST'])
+    // Not again for the same prompt, while it runs or once it has ended.
+    answers.push(view({ screenSharing: 'ready', accepting: true }))
+    await node.capturePermission()
+    answers.push(view({ screenSharing: 'ready' }))
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET', 'GET'])
+    // A later prompt gets its own.
+    answers.push(
+      view({ screenSharing: 'ready', promptedAt: '2026-12-07T09:00:00Z' }),
+      view({ screenSharing: 'ready', accepting: true }),
+    )
+    await node.capturePermission()
+    assert.deepEqual(sent.splice(0), ['GET', 'POST'])
+  })
+
   it('ends only the named device’s leases', async () => {
     const h = await harness('end', {
       before: ({ home }) =>
@@ -562,7 +842,9 @@ describe("A node's device configuration", function () {
     assert(!existsSync(testDevicesDir(h.dir)))
     assert(!existsSync(path.join(h.home, 'computer.json')))
     assert(existsSync(removedMarker(h.dir)))
-    assert.deepEqual(json(path.join(h.home, 'config.json')), { hubDevices: [] })
+    assert.deepEqual(json(path.join(h.home, 'config.json')), {
+      hubDevices: [],
+    })
   })
 
   it('applies the seed as revision 0 at the first READY, and answers the master the same seed until its first push', async () => {

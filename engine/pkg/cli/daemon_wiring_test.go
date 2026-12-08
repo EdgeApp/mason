@@ -2,6 +2,7 @@ package cli
 
 import (
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
@@ -129,5 +130,22 @@ func TestAttachToRunConfigConfiguredWDA(t *testing.T) {
 	}
 	if rc := attachToRunConfig("00000000-0000000000000000", daemon.AttachConfig{Platform: "ios"}); rc.TeamID != "TEAMENV001" {
 		t.Errorf("environment's team: %q", rc.TeamID)
+	}
+}
+
+// extra.stallTimeoutMs is the browser's stall limit; absent, zero or
+// negative leaves the driver's default.
+func TestAttachToRunConfigStallTimeout(t *testing.T) {
+	rc := attachToRunConfig("web", daemon.AttachConfig{Platform: "web", Extra: map[string]any{"stallTimeoutMs": float64(15000)}})
+	if rc.StallTimeout != 15*time.Second {
+		t.Errorf("stallTimeoutMs 15000: %s", rc.StallTimeout)
+	}
+	if got := buildWebDriverConfig(rc).StallTimeout; got != 15*time.Second {
+		t.Errorf("cdp.Config.StallTimeout = %s", got)
+	}
+	for _, extra := range []map[string]any{nil, {"stallTimeoutMs": float64(0)}, {"stallTimeoutMs": float64(-5)}, {"stallTimeoutMs": "15000"}} {
+		if rc := attachToRunConfig("web", daemon.AttachConfig{Platform: "web", Extra: extra}); rc.StallTimeout != 0 {
+			t.Errorf("%v: %s", extra, rc.StallTimeout)
+		}
 	}
 }

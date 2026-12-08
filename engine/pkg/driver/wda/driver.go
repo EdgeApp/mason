@@ -96,6 +96,16 @@ type Driver struct {
 	// restartWDA restarts WDA after a session start it reset and returns
 	// its address (SetRestartHook); nil returns the reset.
 	restartWDA func(context.Context) (string, error)
+
+	// runnerApp is WebDriverAgent's runner app (SetRunnerApp); clipboard is
+	// the text setClipboard last put on the pasteboard, for GetState.
+	runnerApp string
+	clipboard string
+
+	// maestro-d: setTextSize (textsize.go). lastLaunch is the last
+	// launchApp; text is the size set and how to undo it.
+	lastLaunch launchRecord
+	text       textSizeState
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as
@@ -621,6 +631,9 @@ func (d *Driver) GetState() *core.StateSnapshot {
 
 	// WDA does not keep the session's app, so only foregroundApp is reported.
 	state.SetForeground(d.foreground.Lookup(d.client.ActiveAppID), "")
+	// iOS lets WebDriverAgent read the pasteboard only from the front, so
+	// the state reports what setClipboard wrote, as the Android drivers do.
+	state.ClipboardText = d.clipboard
 
 	return state
 }

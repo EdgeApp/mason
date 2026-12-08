@@ -28,7 +28,7 @@ func masonPath(path string) string {
 	first, rest, _ := strings.Cut(path, " ")
 	_, oneShot := daemon.CommandSpecs[first]
 	switch {
-	case oneShot || slices.Contains([]string{"run", "get", "set", "eval", "commands", "hierarchy", "uninstall", "installApp"}, first):
+	case oneShot || slices.Contains([]string{"run", "get", "set", "eval", "commands", "hierarchy", "uninstall", "installApp", "shell"}, first):
 		return "device <id> " + path
 	case first == "device" && slices.Contains([]string{"catalog", "create", "delete", "start", "stop"}, rest):
 		return "devices " + rest
@@ -305,6 +305,10 @@ func TestRewriteRules(t *testing.T) {
 		"maestro-d tapOn Login":                                          "mason device <id> tapOn Login",
 		"maestro-d device catalog --platform ios":                        "mason devices catalog --platform ios",
 		"maestro-d start --http 127.0.0.1:7433":                          "mason daemon start --http 127.0.0.1:7433",
+		"maestro-d shell packageInfo com.android.chrome --device e1":     "mason device <id> shell packageInfo com.android.chrome",
+		"maestro-d uninstall io.appium.settings --device e1 --json":      "mason device <id> uninstall io.appium.settings --json",
+		"maestro-d attach --device e1 --app-file app.apk":                "mason daemon attach --device e1 --app-file app.apk",
+		"maestro-d install app.apk --device e1":                          "mason install app.apk --device e1",
 		"`maestro-d test`":                                               "`mason test`",
 		"maestro-d,":                                                     "mason,",
 		"maestro-d's tree":                                               "mason's tree",

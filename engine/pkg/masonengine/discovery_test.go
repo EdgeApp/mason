@@ -21,6 +21,7 @@ type fakeDeps struct {
 	opened    []string
 	installed []string
 	removed   []string
+	shelled   []string
 	tvAsked   []string
 	// touched records every catalog, boot, stop, create and delete hook
 	// that reached the deps.
@@ -51,6 +52,10 @@ func (f *fakeDeps) deps() daemon.Deps {
 		UninstallApp: func(ctx context.Context, id, platform, appID string) error {
 			f.removed = append(f.removed, id)
 			return nil
+		},
+		DeviceShell: func(ctx context.Context, id, platform, command string) (string, error) {
+			f.shelled = append(f.shelled, id)
+			return "out", nil
 		},
 		IOSCatalog: func() (*simulator.Catalog, error) {
 			f.touched = append(f.touched, "ios catalog")
@@ -164,15 +169,17 @@ func TestDiscovery_Mock(t *testing.T) {
 		_, _, _, openErr := d.NewDriver(ctx, id, daemon.AttachConfig{})
 		installErr := d.InstallApp(ctx, id, "", "/a.apk")
 		removeErr := d.UninstallApp(ctx, id, "", "a")
+		_, shellErr := d.DeviceShell(ctx, id, "android", "dumpsys package 'a.b'")
 		refused := id != "mock-2"
-		for _, err := range []error{openErr, installErr, removeErr} {
+		for _, err := range []error{openErr, installErr, removeErr, shellErr} {
 			if (err != nil) != refused || (refused && code(err) != daemon.CodeDeviceNotFound) {
 				t.Fatalf("%s: %v", id, err)
 			}
 		}
 	}
-	if !slices.Equal(plain.opened, []string{"mock-2"}) || !slices.Equal(plain.installed, []string{"mock-2"}) || !slices.Equal(plain.removed, []string{"mock-2"}) {
-		t.Fatalf("reached the deps: %v %v %v", plain.opened, plain.installed, plain.removed)
+	if !slices.Equal(plain.opened, []string{"mock-2"}) || !slices.Equal(plain.installed, []string{"mock-2"}) || !slices.Equal(plain.removed, []string{"mock-2"}) ||
+		!slices.Equal(plain.shelled, []string{"mock-2"}) {
+		t.Fatalf("reached the deps: %v %v %v %v", plain.opened, plain.installed, plain.removed, plain.shelled)
 	}
 }
 
@@ -196,8 +203,12 @@ func TestDiscovery_Only(t *testing.T) {
 		_, _, _, openErr := d.NewDriver(ctx, id, daemon.AttachConfig{})
 		installErr := d.InstallApp(ctx, id, "", "/a.apk")
 		removeErr := d.UninstallApp(ctx, id, "", "a")
+		out, shellErr := d.DeviceShell(ctx, id, "android", "dumpsys package 'a.b'")
+		if (out == "out") != (id == "mock-2") {
+			t.Fatalf("%s: shell answered %q", id, out)
+		}
 		refused := id == "mock-1"
-		for _, err := range []error{openErr, installErr, removeErr} {
+		for _, err := range []error{openErr, installErr, removeErr, shellErr} {
 			if (err != nil) != refused {
 				t.Fatalf("%s: %v", id, err)
 			}
@@ -208,8 +219,9 @@ func TestDiscovery_Only(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Equal(full.opened, []string{"mock-2"}) || !slices.Equal(full.installed, []string{"mock-2"}) || !slices.Equal(full.removed, []string{"mock-2"}) {
-		t.Fatalf("reached the deps: %v %v %v", full.opened, full.installed, full.removed)
+	if !slices.Equal(full.opened, []string{"mock-2"}) || !slices.Equal(full.installed, []string{"mock-2"}) || !slices.Equal(full.removed, []string{"mock-2"}) ||
+		!slices.Equal(full.shelled, []string{"mock-2"}) {
+		t.Fatalf("reached the deps: %v %v %v %v", full.opened, full.installed, full.removed, full.shelled)
 	}
 	// Boot, create and image installs are refused for every id; stop and
 	// delete reach the deps only for a listed one; the catalog stays.
@@ -246,7 +258,7 @@ func TestDiscovery_Only(t *testing.T) {
 	}
 	// Without the hooks, only the lister and TVInfo are wrapped.
 	bare := onlyListed(daemon.Deps{}, []string{"x"})
-	if bare.ListDevices != nil || bare.NewDriver != nil || bare.InstallApp != nil || bare.UninstallApp != nil {
+	if bare.ListDevices != nil || bare.NewDriver != nil || bare.InstallApp != nil || bare.UninstallApp != nil || bare.DeviceShell != nil {
 		t.Fatal("bare deps grew hooks")
 	}
 	if _, ok := bare.TVInfo("x"); ok {

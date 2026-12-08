@@ -781,7 +781,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "url", Type: "string", Doc: ""},
 		{Key: "tabLabel", Type: "string", Doc: "Optional name for switching back"},
 	}},
-	"pasteText": {Name: "pasteText", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Pastes text.", Fields: []FieldSpec{
+	"pasteText": {Name: "pasteText", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Pastes text: the flow's copiedText when it has one, typed, else the device clipboard. Android pastes at the caret. iOS taps the focused field near the right end of its part on screen above the keyboard (short of a clear or dictation button in it) and pastes with the edit menu's Paste item, found by its icon (iOS 26, any language) or its English label; the paste goes where that tap leaves the caret: after the text only when the text ends before the tap point (an empty field, a short left-to-right value), else inside it (a long or multi-line value, right-to-left text).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -847,6 +847,12 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
 	"resetPermissions": {Name: "resetPermissions", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Resets all browser permissions.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+	}},
+	"resetTextSize": {Name: "resetTextSize", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -1031,6 +1037,14 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "mode", Type: "string", Doc: "demo or live"},
 		{Key: "time", Type: "string", Doc: "The clock demo mode shows, H:MM (default 9:41)"},
 		{Key: "battery", Type: "*int", Doc: "The battery level demo mode shows, 0–100 (default 100)"},
+	}},
+	"setTextSize": {Name: "setTextSize", Scalar: "size", BareField: "size", ValueLess: false, Compound: false, FreeForm: false, Doc: "Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "size", Type: "string", Doc: "extraSmall, small, medium, large, extraLarge, extraExtraLarge, extraExtraExtraLarge, accessibilityMedium, accessibilityLarge, accessibilityExtraLarge, accessibilityExtraExtraLarge, accessibilityExtraExtraExtraLarge, or default (large); ${VAR} allowed"},
+		{Key: "appId", Type: "string", Doc: "Physical iPhone: the app to relaunch at the size (default: the app the session last launched)"},
 	}},
 	"setTrafficShape": {Name: "setTrafficShape", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Sets the device's whole network shape through the call its host's config.json configures for it.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

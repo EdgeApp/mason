@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1108,5 +1109,77 @@ func TestAllurePerFlowDevice(t *testing.T) {
 	}
 	if labelMap["thread"] != "device-abc" {
 		t.Errorf("thread = %q, want device-abc (per-flow device)", labelMap["thread"])
+	}
+}
+
+// maestro-d: a browser command that stalled keeps no after-screenshot; its
+// Allure step attaches the stall's screens and window state instead, and
+// they are copied into the results.
+func TestAllureStalledCommandAttachesItsStallEvidence(t *testing.T) {
+	tmpDir := t.TempDir()
+	now := time.Now()
+	d := int64(5000)
+
+	assetsDir := filepath.Join(tmpDir, "assets", "flow-000")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	for name, data := range map[string]string{
+		"cmd-000-stall-screen.png":   "screen-1",
+		"cmd-000-stall-screen-2.png": "screen-2",
+		"cmd-000-stall-window.json":  "{}",
+	} {
+		if err := os.WriteFile(filepath.Join(assetsDir, name), []byte(data), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	index := &Index{
+		Version: "1.0.0", Status: StatusFailed, StartTime: now, LastUpdated: now,
+		Device:  Device{ID: "test", Name: "Mac", Platform: "web"},
+		Summary: Summary{Total: 1, Failed: 1},
+		Flows: []FlowEntry{{
+			Index: 0, ID: "flow-000", Name: "Stall", SourceFile: "flows/stall.yaml",
+			DataFile: "flows/flow-000.json", Status: StatusFailed, Duration: &d, StartTime: &now,
+		}},
+	}
+	flow0 := FlowDetail{
+		ID: "flow-000", Name: "Stall", StartTime: now, Duration: &d,
+		Commands: []Command{{
+			ID: "cmd-000", Type: "tapOn", Status: StatusFailed, StartTime: &now,
+			Artifacts: CommandArtifacts{
+				StallScreens: []string{"assets/flow-000/cmd-000-stall-screen.png", "assets/flow-000/cmd-000-stall-screen-2.png"},
+				StallWindow:  "assets/flow-000/cmd-000-stall-window.json",
+			},
+		}},
+	}
+	writeTestReport(t, tmpDir, index, []FlowDetail{flow0})
+
+	if err := GenerateAllure(tmpDir); err != nil {
+		t.Fatalf("GenerateAllure: %v", err)
+	}
+	resultsDir := filepath.Join(tmpDir, "allure-results")
+	data, _ := os.ReadFile(filepath.Join(resultsDir, "flow-000-result.json"))
+	var result AllureResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+
+	want := []AllureAttachment{
+		{Name: "Stall screen", Source: "cmd-000-stall-screen.png", Type: "image/png"},
+		{Name: "Stall screen", Source: "cmd-000-stall-screen-2.png", Type: "image/png"},
+		{Name: "Stall window", Source: "cmd-000-stall-window.json", Type: "application/json"},
+	}
+	if len(result.Steps) != 1 || !reflect.DeepEqual(result.Steps[0].Attachments, want) {
+		t.Fatalf("step attachments = %+v, want %+v", result.Steps, want)
+	}
+	if len(result.Attachments) != 3 || result.Attachments[0].Name != "Screenshot" || result.Attachments[2].Source != "cmd-000-stall-window.json" {
+		t.Errorf("flow attachments = %+v", result.Attachments)
+	}
+	CopyAllureAttachments(tmpDir, resultsDir, []FlowDetail{flow0})
+	for _, name := range []string{"cmd-000-stall-screen.png", "cmd-000-stall-screen-2.png", "cmd-000-stall-window.json"} {
+		if _, err := os.Stat(filepath.Join(resultsDir, name)); err != nil {
+			t.Errorf("%s not copied: %v", name, err)
+		}
 	}
 }

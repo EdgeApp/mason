@@ -91,6 +91,11 @@ type CommandResult struct {
 
 	// Debug information (internal details, not for reporting)
 	Debug interface{} `json:"-"`
+
+	// maestro-d: what a timed-out browser command captured (stall.go).
+	// The executor saves it in place of the after-screenshot and
+	// hierarchy, which would go through the stuck page.
+	Evidence *StallEvidence `json:"-"`
 }
 
 // SuccessResult creates a successful command result.
