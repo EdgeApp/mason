@@ -4341,6 +4341,8 @@ curl -sS -H "Authorization: Bearer $KEY" \
   "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%3E%3D24.04+%3C26&minCores=2&minMemoryGb=4"
 curl -sS -H "Authorization: Bearer $KEY" \
   "$MASON/api/v2/test-machines/platforms?region=ams3&request=debian"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%5E24&minCores=4&minMemoryGb=8&cpuClass=premium-amd"
 ```
 
 ```ts
@@ -4365,6 +4367,7 @@ export const answer: TestMachinePlatforms = {
       lts: true,
       capabilities: { publicIp: true, addressPair: true, snapshot: true },
       providers: ["digitalocean do-test"],
+      cpuClasses: ["regular", "premium-amd"],
     },
   ],
   skipped: 3,
@@ -4374,6 +4377,7 @@ export const answer: TestMachinePlatforms = {
     provider: "digitalocean do-test",
     region: "nyc1",
     size: "s-2vcpu-4gb",
+    cpuClass: "regular",
     cores: 2,
     memoryGb: 4,
     diskGb: 80,
@@ -4391,6 +4395,14 @@ export const answer: TestMachinePlatforms = {
   counted in `skipped`. `lts` is set for Ubuntu's even-year `.04` releases
   only. A platform is offered in each available region that lists both the
   image and a size.
+- **CPU classes.** Each size is of one CPU class, read from DigitalOcean's
+  size slug: `s-…-amd` is `premium-amd`, `s-…-intel` `premium-intel`, any
+  other `s-…` `regular`; `c-…` and `c2-…` are `cpu-optimized`
+  (`cpu-optimized-intel` with `-intel`); `g-…` and `gd-…`
+  `general-purpose`; `m-…`, `m3-…` and `m6-…` `memory-optimized`; `so-…`
+  and `so1_5-…` `storage-optimized`; `gpu-…` `gpu`; anything else `other`.
+  A platform's `cpuClasses` lists the classes of the sizes offered for it,
+  in that order, and a resolution's `cpuClass` is its size's.
 - **Capabilities.** `publicIp`, `addressPair` (a DNS name and address pair)
   and `snapshot`, per platform and region. DigitalOcean has all three in
   every region; a platform's listed capabilities are the union over its
@@ -4398,7 +4410,11 @@ export const answer: TestMachinePlatforms = {
 - **Providers**, in order: the fixture provider on a master started with
   `--test-endpoints` and a fixture file (`MASON_TEST_MACHINES=<file>`, a
   list of pre-made machines; each free entry is one offer, in the entry's
-  `region`, a slug, or `fixture` when it names none; an entry's
+  `region`, a slug, or `fixture` when it names none, and its one size (the
+  entry's name) of the entry's `cpuClass`, one of the classes above, or
+  `regular` when it names none (a fixture machine's or snapshot's
+  `cpuClass` is read from the file the master runs with now, so it follows
+  a changed or missing entry); an entry's
   `createFailures`, `[{status, retryAfterSeconds?}]` with status 429, 500,
   502, 503 or 504, fails its first creates in the master's process in turn
   as DigitalOcean's answer would, 429 `rate` and a 5xx `unavailable`), then
@@ -4419,7 +4435,12 @@ with `minCores`, `minMemoryGb` and `minDiskGb` (positive whole numbers),
 `snapshot` (`true` or `false`). `region=<slug>` (`sfo3`) keeps only that
 region's offers, for the listing as well as the request, so it may be given
 without `request`; one that is not a slug is 400 `region is a region slug,
-as sfo3`. A range is space-separated comparators, all of which must hold:
+as sfo3`. `cpuClass=<class>` keeps only sizes of that CPU class, for the
+listing (a platform with no size of the class is left out, and each lists
+that class alone) as well as the request, so it too may be given without
+`request`; any other value is 400 `cpuClass is one of regular, premium-amd,
+premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose,
+memory-optimized, storage-optimized, gpu, other`. A range is space-separated comparators, all of which must hold:
 `>=`, `>`, `<=`, `<`, `=` or a bare version (exact), `^24.04` (up to the
 next first part, `<25`), `~24.04` (up to the next last part, `<24.05`) and
 `*`. Versions compare part by part, so `24.04` equals `24.4`. Anything else
@@ -4430,7 +4451,10 @@ in range and, with `lts`, is LTS; with `region`, only their offers in that
 region (none there is 422 `No region <region> offers <os>@<range>`), so a
 region resolves to its own newest version; picks the newest version; then,
 among that version's regions that have every capability the request sets,
-the cheapest size with the minimum cores, memory and disk. A price tie goes
+the cheapest size with the minimum cores, memory and disk, of the request's
+`cpuClass` when it gives one (without one any class counts, as before). So
+`cpuClass=premium-amd` with `minCores=4&minMemoryGb=8` resolves to
+`s-4vcpu-8gb-amd`, though the regular `s-4vcpu-8gb` is cheaper. A price tie goes
 to the `testMachines.regions` order, then the provider order, then the
 provider's own region order. Nothing left is 422 with the reason that cut
 the last candidate, and `failed`, since a provider that did not answer might
@@ -4441,8 +4465,11 @@ have matched:
 ```
 
 The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
-memory`, `GB of disk`), `No region offers addressPair for ubuntu 24.04` and
-`No region sfo1 offers debian@*`.
+memory`, `GB of disk`), `No region offers addressPair for ubuntu 24.04`,
+`No region sfo1 offers debian@*`, and with a class `No cpu-optimized size
+for debian 13` (no size of the class at all) or `No premium-amd size has 16
+cores, 8 GB of memory for ubuntu 24.04` (none meeting the minimums asked),
+each followed by ` in <region>` when the request gives a region.
 
 ### Machines
 
@@ -4478,7 +4505,9 @@ export const request: TestMachineRequest = {
   which Mason keeps for its own tags (they become the machine's tags);
   `initScript`, a script starting with `#!`; `region`, a region slug
   (`sfo3`) the machine must be made in, which resolution reads as the
-  platforms route's `region` does; `addressPairName` or `addressPairLabel`,
+  platforms route's `region` does; `cpuClass`, the CPU class to make it in
+  (the cheapest size of that class meeting the minimums), read as the
+  platforms route's `cpuClass` is; `addressPairName` or `addressPairLabel`,
   the pool pair to give the machine or a label a free one must carry
   (section 21, A machine made with a pair); `fromSnapshot`, a snapshot to
   make the machine from (section 22), with which `platform` is optional.
@@ -4511,6 +4540,11 @@ provider is asked, has none) and for a machine with outbound reach, which
 the master never dials. A held
 pair's reserved IP is `addressPair.ip`, not `address`.
 
+`size` is the size the machine was made in, the provider's slug (a fixture
+entry's name), and `cpuClass` that size's class: the slug's for
+DigitalOcean, the entry's for the fixture provider. Both are read from what
+the master stored at create, so a machine made before them answers them too.
+
 ```ts
 import type { TestMachine } from "@mason/api";
 
@@ -4521,6 +4555,8 @@ export const machine: TestMachine = {
   memoryGb: 4,
   diskGb: 80,
   region: "nyc1",
+  size: "s-2vcpu-4gb",
+  cpuClass: "regular",
   provider: "digitalocean do-test",
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
   address: "198.51.100.20",
@@ -4662,10 +4698,12 @@ a field left out is absent, and its default applies.
 
 ### mason machine
 
-`mason machine platforms [<os>@<range>] [--region r] [--min-cores n]
-[--min-memory gb] [--min-disk gb] [--lts] [--public-ip] [--address-pair]
-[--snapshot] [--json]` prints the platform table, or with `<os>@<range>` the
-resolution; `--region` sends `region`, which narrows either. It names each
+`mason machine platforms [<os>@<range>] [--region r] [--cpu-class c]
+[--min-cores n] [--min-memory gb] [--min-disk gb] [--lts] [--public-ip]
+[--address-pair] [--snapshot] [--json]` prints the platform table, or with
+`<os>@<range>` the resolution, its size followed by its class; `--region`
+sends `region` and `--cpu-class` sends `cpuClass`, each of which narrows
+either. It names each
 provider that did not answer on stderr as `mason: provider <provider> did
 not answer: <reason>`. It exits 0 with a listing or a resolution and 1 on
 the 422 or the 502. It runs over HTTPS only (`--target`, else
@@ -4677,9 +4715,19 @@ mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
 ```
 
 ```
-ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb (regular) in nyc1
   2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
   capabilities: publicIp addressPair snapshot
+```
+
+```sh
+mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4 --cpu-class premium-amd
+```
+
+```
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb-amd (premium-amd) in nyc1
+  2 cores, 4 GB memory, 80 GB disk, $0.04167 an hour
+  capabilities: publicIp snapshot
 ```
 
 ```sh
@@ -4687,15 +4735,16 @@ mason machine platforms debian --region ams3
 ```
 
 ```
-debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb in ams3
+debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3
   1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour
   capabilities: publicIp snapshot
 ```
 
-`mason machine create <os>@<range> --ttl <duration> [--region r] [--arch a]
-[--lts] [--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
-[--label l]… [--init file] [--public-ip] [--address-pair] [--snapshot]
-[--no-wait] [--json]` makes a machine; `--region` sends `region`. `--ttl` is
+`mason machine create <os>@<range> --ttl <duration> [--region r]
+[--cpu-class c] [--arch a] [--lts] [--min-cores n] [--min-memory gb]
+[--min-disk gb] [--purpose text] [--label l]… [--init file] [--public-ip]
+[--address-pair] [--snapshot] [--no-wait] [--json]` makes a machine;
+`--region` sends `region` and `--cpu-class` `cpuClass`. `--ttl` is
 required (`30m`, `2h`); `--purpose` defaults to `mason machine create <host
 name>`. It prints the id, then follows the machine every second: each state
 as it changes and the init script's output as it comes. It exits 0 at
@@ -4720,7 +4769,8 @@ ready
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
 for `destroyed`) and `mason machine spend [--by key|project] [--month
 YYYY-MM] [--json]` read and end machines as the routes above do; `show`
-prints `public ip: <address>` after `region:` once the machine has one. `spend`
+prints `size slug: <slug> (<class>)` after its `size:` line, and `public
+ip: <address>` after `region:` once the machine has one. `spend`
 prints its rows and `Total $<dollars> for <month>`, then the instance-wide
 `snapshots  <count> $<dollars>` line.
 
@@ -5218,6 +5268,8 @@ export const paired: TestMachine = {
   memoryGb: 1,
   diskGb: 25,
   region: "nyc3",
+  size: "s-1vcpu-1gb",
+  cpuClass: "regular",
   provider: "digitalocean do-test",
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
   addressPair: { name: "pair-1.example.com", ip: "203.0.113.10" },
@@ -5520,6 +5572,7 @@ export const snapshot: TestSnapshot = {
   region: "nyc3",
   regions: ["nyc3"],
   size: "s-2vcpu-4gb",
+  cpuClass: "regular",
   sizeGb: 2.31,
   minDiskGb: 80,
   mode: "stop",
@@ -5537,7 +5590,10 @@ export const snapshot: TestSnapshot = {
 `deleted` (with `deletedVia`: `request` for a `DELETE`, `ttl` for the
 reaper). `regions`, `sizeGb` and
 `minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
-machine state before the hold; `ttlHours` is the TTL in force.
+machine state before the hold; `ttlHours` is the TTL in force. `size` is
+the machine's size slug and `cpuClass` its CPU class (section 20, Platforms
+and resolution); a machine made from the snapshot (`fromSnapshot`) resolves
+its own size, and takes `cpuClass` like any create.
 `regions` grows as the snapshot is copied to other regions; `transfers`
 lists those copies, newest first, and is absent until one is asked for:
 

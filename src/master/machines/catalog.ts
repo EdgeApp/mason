@@ -1,7 +1,9 @@
-import type {
-  TestMachineCapabilities,
-  TestMachinePlatform,
-  TestMachineResolution,
+import {
+  CPU_CLASSES,
+  type TestMachineCapabilities,
+  type TestMachineCpuClass,
+  type TestMachinePlatform,
+  type TestMachineResolution,
 } from '../../shared/api/testMachines.js'
 import {
   CAPABILITIES,
@@ -75,6 +77,56 @@ export function isLts(os: string, version: string): boolean {
 }
 
 /**
+ * A DigitalOcean size slug's CPU class: `s-…-amd` premium-amd, `s-…-intel`
+ * premium-intel, other `s-…` regular, `c-…`/`c2-…` cpu-optimized
+ * (cpu-optimized-intel with `-intel`), `g-…`/`gd-…` general-purpose,
+ * `m-…`/`m3-…`/`m6-…` memory-optimized, `so-…`/`so1_5-…` storage-optimized,
+ * `gpu-…` gpu, anything else other.
+ */
+export function cpuClassOf(slug: string): TestMachineCpuClass {
+  const prefix = slug.split('-', 1)[0]!
+  const intel = slug.endsWith('-intel')
+  switch (prefix) {
+    case 's':
+      return slug.endsWith('-amd')
+        ? 'premium-amd'
+        : intel
+          ? 'premium-intel'
+          : 'regular'
+    case 'c':
+    case 'c2':
+      return intel ? 'cpu-optimized-intel' : 'cpu-optimized'
+    case 'g':
+    case 'gd':
+      return 'general-purpose'
+    case 'm':
+    case 'm3':
+    case 'm6':
+      return 'memory-optimized'
+    case 'so':
+    case 'so1_5':
+      return 'storage-optimized'
+    case 'gpu':
+      return 'gpu'
+    default:
+      return 'other'
+  }
+}
+
+/** The 400 sentence for a CPU class that is not one of `CPU_CLASSES`. */
+export const CPU_CLASS_REFUSAL = `cpuClass is one of ${CPU_CLASSES.join(', ')}`
+
+/** A request's `cpuClass`, checked: one of `CPU_CLASSES`, else 400 listing them. */
+export function cpuClassFrom(value: unknown): TestMachineCpuClass {
+  if (
+    typeof value !== 'string' ||
+    !(CPU_CLASSES as readonly string[]).includes(value)
+  )
+    throw new Error(CPU_CLASS_REFUSAL)
+  return value as TestMachineCpuClass
+}
+
+/**
  * DigitalOcean's platforms: one offer per distribution image and region
  * where the region is available and lists the image, with the available
  * sizes offered there, in the API's region order. An image with no slug,
@@ -108,6 +160,7 @@ export function digitalOceanPlatforms(
           memoryGb: size.memory / 1024,
           diskGb: size.disk,
           priceHourly: size.price_hourly,
+          cpuClass: cpuClassOf(size.slug),
         }))
       if (here.length === 0) continue
       offers.push({
@@ -150,6 +203,8 @@ export interface PlatformRequest {
   snapshot?: boolean
   /** Only this region's offers count; none there is 422 `No region <region> offers <os>@<range>`. */
   region?: string
+  /** Only sizes of this CPU class count; none meeting the minimums is 422 `No <class> size has …`. */
+  cpuClass?: TestMachineCpuClass
 }
 
 /** A request no offer satisfies: 422, with the reason that cut the last candidate. */
@@ -174,6 +229,20 @@ export interface Resolved {
   answer: TestMachineResolution
 }
 
+/** The minimums a request asks, as a class refusal names them: `4 cores, 8 GB of memory`. */
+const minimumsText = (request: PlatformRequest): string =>
+  (
+    [
+      [request.minCores, 'cores'],
+      [request.minMemoryGb, 'GB of memory'],
+      [request.minDiskGb, 'GB of disk'],
+    ] as const
+  )
+    .flatMap(([minimum, unit]) =>
+      minimum == null ? [] : [`${minimum} ${unit}`],
+    )
+    .join(', ')
+
 /** `<os>@<range>`, as the request reads. */
 const requestText = (request: PlatformRequest): string =>
   `${request.os}@${request.version}`
@@ -184,7 +253,8 @@ const requestText = (request: PlatformRequest): string =>
  * version is in range and, for `lts`, is LTS; with `region`, only their
  * offers in that region; the newest version left, so a region resolves to
  * its own newest; among its offers whose region has every capability the
- * request sets, the cheapest size meeting the minimums, ties going to the
+ * request sets, the cheapest size meeting the minimums (of `cpuClass`,
+ * when the request gives one), ties going to the
  * `regions` order, then the provider order, then the provider's own region
  * order. `accept`, when given, narrows the offers after the capability
  * flags.
@@ -245,11 +315,24 @@ export function resolve(
     ['memoryGb', request.minMemoryGb, 'GB of memory'],
     ['diskGb', request.minDiskGb, 'GB of disk'],
   ]
+  const cpuClass = request.cpuClass
+  if (cpuClass != null) {
+    sizes = sizes.filter(({ size }) => size.cpuClass === cpuClass)
+    const asked = minimums.filter(([, minimum]) => minimum != null)
+    if (sizes.length === 0 && asked.length === 0)
+      throw new NoPlatform(
+        `No ${cpuClass} size for ${named}${region == null ? '' : ` in ${region}`}`,
+      )
+  }
   for (const [field, minimum, unit] of minimums) {
     if (minimum == null) continue
     sizes = sizes.filter(({ size }) => (size[field] as number) >= minimum)
     if (sizes.length === 0)
-      throw new NoPlatform(`No size has ${minimum} ${unit} for ${named}`)
+      throw new NoPlatform(
+        cpuClass == null
+          ? `No size has ${minimum} ${unit} for ${named}`
+          : `No ${cpuClass} size has ${minimumsText(request)} for ${named}${region == null ? '' : ` in ${region}`}`,
+      )
   }
   const preference = (region: string): number => {
     const index = regions.indexOf(region)
@@ -272,6 +355,7 @@ export function resolve(
       provider: providerLabel(provider),
       region: offer.region,
       size: size.slug,
+      cpuClass: size.cpuClass,
       cores: size.cores,
       memoryGb: size.memoryGb,
       diskGb: size.diskGb,
@@ -284,17 +368,24 @@ export function resolve(
 /**
  * Every platform the answering providers offer, once each: its
  * capabilities are the union over its regions, its providers the labels
- * that offer it. With `region`, only the offers in that region count.
- * Sorted by os, then newest version first.
+ * that offer it. With `region`, only the offers in that region count;
+ * with `cpuClass`, only the offers with a size of that class, and only
+ * those sizes. Sorted by os, then newest version first.
  */
 export function listPlatforms(
   gathered: Pick<GatheredOffers, 'answered'>,
   region?: string,
+  cpuClass?: TestMachineCpuClass,
 ): TestMachinePlatform[] {
   const out = new Map<string, TestMachinePlatform>()
   for (const { provider, catalog } of gathered.answered)
     for (const offer of catalog.offers) {
       if (region != null && offer.region !== region) continue
+      const sizes =
+        cpuClass == null
+          ? offer.sizes
+          : offer.sizes.filter((size) => size.cpuClass === cpuClass)
+      if (cpuClass != null && sizes.length === 0) continue
       const key = `${offer.os}\n${offer.version}\n${offer.arch}`
       let platform = out.get(key)
       if (platform == null) {
@@ -309,15 +400,23 @@ export function listPlatforms(
             snapshot: false,
           },
           providers: [],
+          cpuClasses: [],
         }
         out.set(key, platform)
       }
+      for (const size of sizes)
+        if (!platform.cpuClasses.includes(size.cpuClass))
+          platform.cpuClasses.push(size.cpuClass)
       const capabilities: TestMachineCapabilities = platform.capabilities
       for (const flag of CAPABILITIES)
         capabilities[flag] = capabilities[flag] || offer.capabilities[flag]
       const label = providerLabel(provider)
       if (!platform.providers.includes(label)) platform.providers.push(label)
     }
+  for (const platform of out.values())
+    platform.cpuClasses.sort(
+      (a, b) => CPU_CLASSES.indexOf(a) - CPU_CLASSES.indexOf(b),
+    )
   return [...out.values()].sort(
     (a, b) =>
       a.os.localeCompare(b.os) ||

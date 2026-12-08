@@ -16,6 +16,7 @@ import {
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
 import { localOperator } from '../roles.js'
+import { cpuClassOf } from './catalog.js'
 import {
   MachineRefusal,
   type MachineAddresses,
@@ -33,6 +34,7 @@ import type {
   MachineProvider,
   PlatformCatalog,
   PlatformOffer,
+  SizeOffer,
 } from './providers.js'
 import { Reaper } from './reaper.js'
 import { BudgetRefusal, CloudSpend, type SpendRow } from './spend.js'
@@ -58,11 +60,18 @@ class Clock {
 }
 
 /** Sizes in every region of do-test's catalog, cheapest first. */
-const SIZES = [
+const SIZES: SizeOffer[] = [
   { slug: 's-10gb', cores: 1, memoryGb: 1, diskGb: 10, priceHourly: 0.005 },
   { slug: 's-50gb', cores: 1, memoryGb: 2, diskGb: 50, priceHourly: 0.01 },
   { slug: 's-160gb', cores: 4, memoryGb: 8, diskGb: 160, priceHourly: 0.07 },
-]
+  {
+    slug: 's-4vcpu-8gb-amd',
+    cores: 4,
+    memoryGb: 8,
+    diskGb: 160,
+    priceHourly: 0.08,
+  },
+].map((size) => ({ ...size, cpuClass: cpuClassOf(size.slug) }))
 
 /** One base-image offer of do-test's catalog. */
 const baseOffer = (
@@ -172,7 +181,10 @@ function rig(machines: Partial<TestMachinesOptions> = {}): Rig {
     new TestSnapshots({
       database: relay.database,
       machines: relay.machines,
-      providers: { list: (): MachineProvider[] => providers },
+      providers: {
+        list: (): MachineProvider[] => providers,
+        cpuClass: (_provider: string, size: string) => cpuClassOf(size),
+      },
       cloudOf: (account) => (account === 'do-test' ? cloud : undefined),
       setting: () => setting,
       budget: () => budget.dollars,
@@ -2774,6 +2786,45 @@ describe('Making a test machine from a snapshot', function () {
       () => `${machineRow(r, made.id).state}; ${r.relay.logs.join('; ')}`,
     )
     assert.equal(r.doTest.made.at(-1)!.offer.region, 'nyc3')
+  })
+
+  it('U8.5 U8.6 with a CPU class, resolves to the class’s cheapest size, and the snapshot answers its class', async () => {
+    const r = rig()
+    const a = await machine(r)
+    const s = await snapshotOf(r, a, 'e3-class')
+    // The snapshot names its machine's size and that size's class: the
+    // rig's machine is made in size fake, which is no DigitalOcean class.
+    const shown = r.snapshots.view(row(r, s))
+    assert.deepEqual([shown.size, shown.cpuClass], ['fake', 'other'])
+    r.relay.database.db
+      .prepare('UPDATE test_snapshots SET size=? WHERE id=?')
+      .run('s-2vcpu-4gb-amd', s)
+    assert.equal(r.snapshots.view(row(r, s)).cpuClass, 'premium-amd')
+    const resolve = (
+      extra: Record<string, unknown>,
+    ): ReturnType<typeof r.snapshots.resolveFrom> =>
+      r.snapshots.resolveFrom(s, {
+        ...from(s),
+        labels: [],
+        ...extra,
+      } as never)
+    const plain = (await resolve({})).resolved
+    assert.equal(plain.size.cpuClass, 'regular')
+    const amd = (await resolve({ cpuClass: 'premium-amd' })).resolved
+    assert.deepEqual(
+      [amd.size.slug, amd.answer.cpuClass],
+      ['s-4vcpu-8gb-amd', 'premium-amd'],
+    )
+    await rejects(
+      resolve({ cpuClass: 'gpu' }),
+      MachineRefusal,
+      'No gpu size has 25 GB of disk for ubuntu 24.04',
+    )
+    await rejects(
+      resolve({ cpuClass: 'premium-amd', minCores: 8 }),
+      MachineRefusal,
+      'No premium-amd size has 8 cores, 25 GB of disk for ubuntu 24.04',
+    )
   })
 
   it('refuses an unknown, deleted or unavailable snapshot and a spent budget, writing nothing and leaving the expiry alone', async () => {

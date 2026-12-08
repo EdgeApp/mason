@@ -6,7 +6,12 @@ import {
   asString,
   asValue,
 } from 'cleaners'
-import { asTestMachineState, type TestMachineState } from './testMachines.js'
+import {
+  asTestMachineCpuClass,
+  asTestMachineState,
+  type TestMachineCpuClass,
+  type TestMachineState,
+} from './testMachines.js'
 
 /**
  * `GET /api/v2/snapshots` (`?machine=<id>`, `?deleted=1`), master only
@@ -116,6 +121,8 @@ export interface TestSnapshot {
   regions: string[]
   /** The machine's size slug. */
   size: string
+  /** That size's CPU class. */
+  cpuClass: TestMachineCpuClass
   sizeGb?: number
   /** The smallest disk a machine made from it may have. */
   minDiskGb?: number
@@ -157,6 +164,7 @@ export const asTestSnapshot = asObject<TestSnapshot>({
   region: asString,
   regions: asArray(asString),
   size: asString,
+  cpuClass: asTestMachineCpuClass,
   sizeGb: asOptional(asNumber),
   minDiskGb: asOptional(asNumber),
   mode: asValue('live', 'stop'),

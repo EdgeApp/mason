@@ -127,6 +127,14 @@ describe('The fixture provider', () => {
         /vm-a's region is a region slug, as fixture-a/,
       ],
       [
+        [{ ...entries(root)[0], cpuClass: 'fast' }],
+        /vm-a's cpuClass is one of regular, premium-amd, .*, other$/,
+      ],
+      [
+        [{ ...entries(root)[0], cpuClass: 7 }],
+        /vm-a's cpuClass is one of regular/,
+      ],
+      [
         [{ ...entries(root)[0], createFailures: { status: 429 } }],
         /vm-a's createFailures are \{status, retryAfterSeconds\?\}/,
       ],
@@ -271,6 +279,75 @@ describe('The fixture provider', () => {
       listPlatforms(gathered, 'fixture').map((platform) => platform.os),
       ['debian'],
     )
+  })
+
+  it('U8.6 offers each entry’s size in its CPU class, regular when it names none, and answers a machine’s class from its entry', async () => {
+    const root = dir()
+    const file = path.join(root, 'classes.json')
+    const [a, b] = entries(root)
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...a, region: 'fixture-c', priceHourly: 0.01 },
+        {
+          ...a,
+          name: 'vm-amd',
+          region: 'fixture-c',
+          cpuClass: 'premium-amd',
+          priceHourly: 0.02,
+        },
+        { ...b },
+      ]),
+    )
+    const provider = new FixtureProvider(readFixtureFile(file))
+    const { offers } = await provider.platforms()
+    assert.deepEqual(
+      offers.map((offer) => [offer.entry, offer.sizes[0]!.cpuClass]),
+      [
+        ['vm-a', 'regular'],
+        ['vm-amd', 'premium-amd'],
+        ['vm-b', 'regular'],
+      ],
+    )
+    const gathered = {
+      answered: [{ provider, catalog: { offers, skipped: 0 } }],
+    }
+    const ubuntu = { os: 'ubuntu', version: '24.04', region: 'fixture-c' }
+    assert.equal(resolve(ubuntu, gathered).offer.entry, 'vm-a')
+    const amd = resolve({ ...ubuntu, cpuClass: 'premium-amd' }, gathered)
+    assert.deepEqual(
+      [amd.offer.entry, amd.answer.size, amd.answer.cpuClass],
+      ['vm-amd', 'vm-amd', 'premium-amd'],
+    )
+    assert.deepEqual(
+      listPlatforms(gathered, 'fixture-c').map(
+        (platform) => platform.cpuClasses,
+      ),
+      [['regular', 'premium-amd']],
+    )
+    assert.equal(provider.cpuClassOf('vm-amd'), 'premium-amd')
+    assert.equal(provider.cpuClassOf('vm-a'), 'regular')
+    assert.equal(provider.cpuClassOf('no-such-entry'), 'regular')
+    // The providers answer a stored size's class: the entry's for the
+    // fixture provider, the slug's for DigitalOcean.
+    const providers = new MachineProviders({
+      fixture: (): FixtureProvider => provider,
+      accounts: (): [] => [],
+      setting: (): undefined => undefined,
+      providerOf: (): undefined => undefined,
+    })
+    assert.equal(providers.cpuClass('fixture', 'vm-amd'), 'premium-amd')
+    assert.equal(
+      providers.cpuClass('digitalocean', 's-4vcpu-8gb-amd'),
+      'premium-amd',
+    )
+    assert.equal(providers.cpuClass('digitalocean', 'vm-amd'), 'other')
+    const none = new MachineProviders({
+      accounts: (): [] => [],
+      setting: (): undefined => undefined,
+      providerOf: (): undefined => undefined,
+    })
+    assert.equal(none.cpuClass('fixture', 's-1vcpu-1gb'), 'regular')
   })
 
   it('U3.9 fails an entry’s first creates by its createFailures, as DigitalOcean’s status would, then makes it', async () => {

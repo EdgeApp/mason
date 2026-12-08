@@ -76,6 +76,7 @@ const offer = (overrides: Partial<PlatformOffer> = {}): PlatformOffer => ({
       memoryGb: 1,
       diskGb: 25,
       priceHourly: 0.01,
+      cpuClass: 'regular',
     },
   ],
   capabilities: { publicIp: true, addressPair: false, snapshot: false },
@@ -533,6 +534,41 @@ describe('Test machines', function () {
         )
     })
 
+    it('U8.3 takes a known CPU class and keeps it, and refuses an unknown one listing the classes', () => {
+      assert.equal(
+        machineRequest(body({ cpuClass: 'premium-amd' }), 10080).cpuClass,
+        'premium-amd',
+      )
+      assert.equal('cpuClass' in machineRequest(body({}), 10080), false)
+      for (const value of ['fast', 'Premium-AMD', '', 7, ['regular']])
+        assert.throws(
+          () => machineRequest(body({ cpuClass: value }), 10080),
+          (error: Error) =>
+            !(error instanceof MachineRefusal) &&
+            error.message ===
+              'cpuClass is one of regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose, memory-optimized, storage-optimized, gpu, other',
+        )
+    })
+
+    it('U8.2 resolves within the CPU class asked, and refuses a class with no size before anything is written', async () => {
+      const r = await rig()
+      r.provider.hold = true
+      await assert.rejects(
+        r.machines.create(lease, body({ cpuClass: 'premium-amd' })),
+        (error: unknown) =>
+          error instanceof MachineRefusal &&
+          error.status === 422 &&
+          error.message === 'No premium-amd size for ubuntu 24.04',
+      )
+      assert.equal(
+        r.database.db.prepare('SELECT count(*) AS n FROM test_machines').get()!
+          .n,
+        0,
+      )
+      const made = await r.machines.create(lease, body({ cpuClass: 'regular' }))
+      assert.deepEqual([made.size, made.cpuClass], ['s-1vcpu-1gb', 'regular'])
+    })
+
     it('takes a script of exactly 1 MiB and answers 413 one byte past it', () => {
       const fitted = ('#!/bin/bash\ntrue\n' + '#\n'.repeat(600_000)).slice(
         0,
@@ -673,9 +709,13 @@ describe('Test machines', function () {
       assert(!text.includes('PRIVATE'))
       assert(!text.includes('echo hi'))
       assert(!text.includes(row.host_key.split(' ')[1]!))
+      // U8.5: the size it was made in and its class, from the stored slug.
+      assert.equal(answer.size, 's-1vcpu-1gb')
+      assert.equal(answer.cpuClass, 'regular')
       assert.deepEqual(Object.keys(answer).sort(), [
         'capabilities',
         'cores',
+        'cpuClass',
         'createdAt',
         'diskGb',
         'expiresAt',
@@ -688,6 +728,7 @@ describe('Test machines', function () {
         'provider',
         'purpose',
         'region',
+        'size',
         'state',
       ])
       assert.equal(answer.expiresAt, answer.createdAt + 30 * 60_000)
@@ -753,6 +794,7 @@ describe('Test machines', function () {
             memoryGb: 1,
             diskGb: 25,
             priceHourly: price,
+            cpuClass: 'regular',
           },
         ],
       })

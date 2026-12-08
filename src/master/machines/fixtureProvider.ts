@@ -5,6 +5,10 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import {
+  CPU_CLASSES,
+  type TestMachineCpuClass,
+} from '../../shared/api/testMachines.js'
 import { isLts, REGION_SLUG } from './catalog.js'
 import type {
   Capabilities,
@@ -36,6 +40,8 @@ export interface FixtureEntry {
   priceHourly?: number
   /** The region it is offered in, a slug; `fixture` when absent. */
   region?: string
+  /** Its one size's CPU class, one of `CPU_CLASSES`; `regular` when absent. */
+  cpuClass?: TestMachineCpuClass
   /**
    * The answers its first creates in this process fail with, in order, as
    * DigitalOcean's status would: 429 `rate`, a 5xx `unavailable`, with the
@@ -109,6 +115,13 @@ export function readFixtureFile(file: string): FixtureEntry[] {
     )
       throw new Error(
         `${file}: ${entry.name}'s region is a region slug, as fixture-a`,
+      )
+    if (
+      entry.cpuClass != null &&
+      !(CPU_CLASSES as readonly unknown[]).includes(entry.cpuClass)
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s cpuClass is one of ${CPU_CLASSES.join(', ')}`,
       )
     if (
       entry.createFailures != null &&
@@ -218,6 +231,7 @@ export class FixtureProvider implements MachineProvider {
               memoryGb: entry.memoryGb,
               diskGb: entry.diskGb,
               priceHourly: entry.priceHourly ?? 0,
+              cpuClass: entry.cpuClass ?? 'regular',
             },
           ],
           capabilities: {
@@ -316,6 +330,11 @@ export class FixtureProvider implements MachineProvider {
     return Promise.resolve(
       this.entries.find((entry) => entry.name === size)?.priceHourly ?? 0,
     )
+  }
+
+  /** The class of the entry whose size `size` is (its name); `regular` for any other. */
+  cpuClassOf(size: string): TestMachineCpuClass {
+    return this.entry(size)?.cpuClass ?? 'regular'
   }
 
   /** The fixture's machines are never orphans: the master's rows name them all. */

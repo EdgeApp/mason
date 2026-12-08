@@ -1013,6 +1013,7 @@ describe('DigitalOcean provider', () => {
               memoryGb: 1,
               diskGb: 25,
               priceHourly: 0.00893,
+              cpuClass: 'regular',
             },
           ],
           capabilities: { publicIp: true, addressPair: true, snapshot: true },

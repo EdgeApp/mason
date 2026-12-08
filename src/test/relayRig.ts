@@ -63,7 +63,14 @@ export class FakeMachines implements MachineProvider {
           image: 'fake',
           region: 'here',
           sizes: [
-            { slug: 'fake', cores: 1, memoryGb: 1, diskGb: 1, priceHourly: 0 },
+            {
+              slug: 'fake',
+              cores: 1,
+              memoryGb: 1,
+              diskGb: 1,
+              priceHourly: 0,
+              cpuClass: 'regular',
+            },
           ],
           capabilities: {
             publicIp: false,

@@ -1,5 +1,5 @@
 {
-  "comment": "mason snapshot and mason machine snapshot: the snapshot routes' answers, written by hand in the TestSnapshot shape (src/shared/api/snapshots.ts), checked against the routes by src/master/snapshotsApi.test.ts and read by snapshot_test.go. take is a live snapshot's 202, takeStop a stop snapshot's; creating, available, failed, availableStop and the deleting and deleted exchanges are GET /api/v2/snapshots/:id answers as the snapshot goes on. taken, noSnapshots, busy and missing are refusals. transfer is a copy to sfo3's 202; transferring, transferred and transferFailed are GET /api/v2/snapshots/:id answers as a copy goes on, to done or failed.",
+  "comment": "mason snapshot and mason machine snapshot: the snapshot routes' answers, written by hand in the TestSnapshot shape (src/shared/api/snapshots.ts), checked against the routes by src/master/snapshotsApi.test.ts and read by snapshot_test.go. take is a live snapshot's 202, takeStop a stop snapshot's; creating, available, failed, availableStop and the deleting and deleted exchanges are GET /api/v2/snapshots/:id answers as the snapshot goes on. taken, noSnapshots, busy and missing are refusals. transfer is a copy to sfo3's 202; transferring, transferred and transferFailed are GET /api/v2/snapshots/:id answers as a copy goes on, to done or failed. Every snapshot answer names cpuClass, its size's CPU class.",
   "take": {
     "method": "POST",
     "path": "/api/v2/test-machines/tm-abcdefghij/snapshots",
@@ -17,6 +17,7 @@
       "region": "nyc3",
       "regions": [],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "creating",
@@ -42,6 +43,7 @@
       "region": "nyc3",
       "regions": [],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "stop",
       "ttlHours": 168,
       "state": "creating",
@@ -67,6 +69,7 @@
       "region": "nyc3",
       "regions": [],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "creating",
@@ -94,6 +97,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",
@@ -122,6 +126,7 @@
       "region": "nyc3",
       "regions": [],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "failed",
@@ -148,6 +153,7 @@
       "region": "nyc3",
       "regions": [],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "stop",
       "ttlHours": 168,
       "state": "creating",
@@ -176,6 +182,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "stop",
       "ttlHours": 168,
       "state": "available",
@@ -207,6 +214,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",
@@ -238,6 +246,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "stop",
         "ttlHours": 168,
         "state": "available",
@@ -264,6 +273,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "live",
         "ttlHours": 48,
         "state": "available",
@@ -287,6 +297,7 @@
         "region": "nyc3",
         "regions": [],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "live",
         "ttlHours": 48,
         "state": "failed",
@@ -317,6 +328,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "stop",
         "ttlHours": 168,
         "state": "available",
@@ -343,6 +355,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "live",
         "ttlHours": 48,
         "state": "available",
@@ -375,6 +388,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "stop",
         "ttlHours": 168,
         "state": "available",
@@ -401,6 +415,7 @@
           "nyc3"
         ],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "live",
         "ttlHours": 48,
         "state": "deleted",
@@ -426,6 +441,7 @@
         "region": "nyc3",
         "regions": [],
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "mode": "live",
         "ttlHours": 48,
         "state": "failed",
@@ -455,6 +471,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "deleting",
@@ -486,6 +503,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "deleting",
@@ -517,6 +535,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "deleted",
@@ -581,6 +600,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",
@@ -618,6 +638,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",
@@ -656,6 +677,7 @@
         "sfo3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",
@@ -694,6 +716,7 @@
         "nyc3"
       ],
       "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "mode": "live",
       "ttlHours": 48,
       "state": "available",

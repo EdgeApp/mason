@@ -33,7 +33,34 @@ export interface TestMachinePlatformsQuery {
    * there, and the request resolves only among that region's offers.
    */
   region?: string
+  /** A CPU class: the request resolves to the cheapest size of that class. */
+  cpuClass?: TestMachineCpuClass
 }
+
+/**
+ * The CPU classes a size can be of, as DigitalOcean's size slugs name them:
+ * `regular` (shared `s-…`), `premium-amd` (`s-…-amd`), `premium-intel`
+ * (`s-…-intel`), `cpu-optimized` (`c-…`, `c2-…`), `cpu-optimized-intel`
+ * (those with `-intel`), `general-purpose` (`g-…`, `gd-…`),
+ * `memory-optimized` (`m-…`, `m3-…`, `m6-…`), `storage-optimized`
+ * (`so-…`, `so1_5-…`), `gpu` (`gpu-…`), and `other` for any other slug.
+ */
+export const CPU_CLASSES = [
+  'regular',
+  'premium-amd',
+  'premium-intel',
+  'cpu-optimized',
+  'cpu-optimized-intel',
+  'general-purpose',
+  'memory-optimized',
+  'storage-optimized',
+  'gpu',
+  'other',
+] as const
+
+export type TestMachineCpuClass = (typeof CPU_CLASSES)[number]
+
+export const asTestMachineCpuClass = asValue(...CPU_CLASSES)
 
 /** What a provider can do for a machine: a public address, an address pair, snapshots. */
 export interface TestMachineCapabilities {
@@ -53,6 +80,8 @@ export interface TestMachinePlatform {
   capabilities: TestMachineCapabilities
   /** The providers that offer it: `digitalocean <account>`, `fixture`. */
   providers: string[]
+  /** The CPU classes its sizes are of, in `CPU_CLASSES` order. */
+  cpuClasses: TestMachineCpuClass[]
 }
 
 /** The exact platform, provider, region and size a request resolves to. */
@@ -61,6 +90,8 @@ export interface TestMachineResolution {
   provider: string
   region: string
   size: string
+  /** The size's CPU class. */
+  cpuClass: TestMachineCpuClass
   cores: number
   memoryGb: number
   diskGb: number
@@ -117,6 +148,7 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       lts: asOptional(asBoolean),
       capabilities: asTestMachineCapabilities,
       providers: asArray(asString),
+      cpuClasses: asArray(asTestMachineCpuClass),
     }),
   ),
   skipped: asNumber,
@@ -127,6 +159,7 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       provider: asString,
       region: asString,
       size: asString,
+      cpuClass: asTestMachineCpuClass,
       cores: asNumber,
       memoryGb: asNumber,
       diskGb: asNumber,
@@ -189,6 +222,11 @@ export interface TestMachineRequest {
    * snapshot must be stored in it.
    */
   region?: string
+  /**
+   * A CPU class (`CPU_CLASSES`): the request resolves to the cheapest size
+   * of that class meeting the minimums; any class when absent.
+   */
+  cpuClass?: TestMachineCpuClass
   /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
   addressPairName?: string
   /**
@@ -213,6 +251,10 @@ export interface TestMachine {
   memoryGb: number
   diskGb: number
   region: string
+  /** The size it was made in: the provider's slug (a fixture entry's name). */
+  size: string
+  /** The size's CPU class. */
+  cpuClass: TestMachineCpuClass
   /** `digitalocean <account>` or `fixture`. */
   provider: string
   capabilities: TestMachineCapabilities
@@ -319,6 +361,8 @@ export const asTestMachine = asObject<TestMachine>({
   memoryGb: asNumber,
   diskGb: asNumber,
   region: asString,
+  size: asString,
+  cpuClass: asTestMachineCpuClass,
   provider: asString,
   capabilities: asTestMachineCapabilities,
   address: asOptional(asString),

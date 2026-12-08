@@ -254,7 +254,7 @@ export interface TestSnapshotsOptions {
   database: MasterDatabase
   machines: TestMachines
   /** The test-machine providers: a machine made from a snapshot is made in the snapshot's account. */
-  providers: Pick<MachineProviders, 'list'>
+  providers: Pick<MachineProviders, 'list' | 'cpuClass'>
   /** A cloud account's provider while it has a key (`Pools.providerOf`). */
   cloudOf: (account: string) => CloudProvider | undefined
   /** The `testMachines` setting. */
@@ -377,6 +377,7 @@ export class TestSnapshots implements SnapshotUse {
       region: row.region,
       regions: regionsOf(row),
       size: row.size,
+      cpuClass: this.options.providers.cpuClass(row.provider, row.size),
       ...(row.size_gb == null ? {} : { sizeGb: row.size_gb }),
       ...(row.min_disk_gb == null ? {} : { minDiskGb: row.min_disk_gb }),
       mode: row.mode,
@@ -1047,6 +1048,7 @@ export class TestSnapshots implements SnapshotUse {
           arch: found.arch,
           ...(request.lts == null ? {} : { lts: request.lts }),
           ...(request.region == null ? {} : { region: request.region }),
+          ...(request.cpuClass == null ? {} : { cpuClass: request.cpuClass }),
           ...(request.minCores == null ? {} : { minCores: request.minCores }),
           ...(request.minMemoryGb == null
             ? {}

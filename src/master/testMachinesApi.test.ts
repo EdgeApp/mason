@@ -78,7 +78,10 @@ class FakeDigitalOcean {
         res.end(JSON.stringify(value))
       }
       if (req.headers.authorization !== `Bearer ${TOKENS['do-test']}`) {
-        send(401, { id: 'Unauthorized', message: 'Unable to authenticate you' })
+        send(401, {
+          id: 'Unauthorized',
+          message: 'Unable to authenticate you',
+        })
         return
       }
       const field = url.pathname.replace('/v2/', '') as keyof DigitalOceanPages
@@ -148,6 +151,7 @@ describe('The test-machine platforms route', function () {
       'failed',
       'unanswered',
       'platformsRegion',
+      'platformsCpuClass',
     ]) {
       const exchange = recorded[name]!
       await holding(exchange.accounts)
@@ -179,6 +183,78 @@ describe('The test-machine platforms route', function () {
     assert.deepEqual(reply.json, refused.answer)
     const machines = await get('/api/v2/test-machines')
     assert.deepEqual(machines.json, [])
+  })
+
+  it('U8.4 answers the CPU class exchanges machine.api.json records: the class’s cheapest size, the refused create, and an unknown class', async () => {
+    const amd = recorded.platformsCpuClass!
+    await holding(amd.accounts)
+    // Without the class the same request resolves to the cheaper regular size.
+    const plain = (await get(recorded.resolution!.path)).json.resolution
+    assert.deepEqual([plain.size, plain.cpuClass], ['s-2vcpu-4gb', 'regular'])
+    assert.deepEqual(
+      [amd.answer.resolution.size, amd.answer.resolution.cpuClass],
+      ['s-2vcpu-4gb-amd', 'premium-amd'],
+    )
+    const refused = recorded.createCpuClassRefused!
+    await holding(refused.accounts)
+    const reply = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(reply.status, refused.status, reply.text)
+    assert.deepEqual(reply.json, refused.answer)
+    assert.deepEqual((await get('/api/v2/test-machines')).json, [])
+    const classes =
+      'cpuClass is one of regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose, memory-optimized, storage-optimized, gpu, other'
+    const fast = await c.api(
+      'POST',
+      '/api/v2/test-machines',
+      { ...(refused.body as object), cpuClass: 'fast' },
+      keys.lease,
+    )
+    assert.equal(fast.status, 400)
+    assert.equal(fast.json.error, classes)
+    for (const [query, sentence] of [
+      ['request=debian&cpuClass=fast', classes],
+      ['request=debian&cpuClass=', classes],
+      ['request=debian&cpuClass=gpu&cpuClass=gpu', 'cpuClass is given once'],
+    ]) {
+      const bad = await get(`/api/v2/test-machines/platforms?${query}`)
+      assert.equal(bad.status, 400, query)
+      assert.equal(bad.json.error, sentence, query)
+    }
+    // The class narrows a region's resolution too.
+    const both = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=ams3&cpuClass=premium-amd',
+    )
+    assert.deepEqual(
+      [both.json.resolution.region, both.json.resolution.size],
+      ['ams3', 's-2vcpu-4gb-amd'],
+    )
+    // And the bare listing: only platforms with a size of the class, and
+    // only that class.
+    const every = (await get('/api/v2/test-machines/platforms')).json
+    assert(
+      every.platforms.some(
+        (platform: { cpuClasses: string[] }) => platform.cpuClasses.length > 1,
+      ),
+    )
+    const premium = (
+      await get('/api/v2/test-machines/platforms?cpuClass=premium-amd')
+    ).json
+    assert(premium.platforms.length > 0)
+    for (const platform of premium.platforms)
+      assert.deepEqual(platform.cpuClasses, ['premium-amd'])
+    const gpu = await get('/api/v2/test-machines/platforms?cpuClass=gpu')
+    assert.equal(gpu.status, 200)
+    assert.deepEqual(gpu.json.platforms, [])
+    const fastListing = await get(
+      '/api/v2/test-machines/platforms?cpuClass=fast',
+    )
+    assert.equal(fastListing.status, 400)
+    assert.equal(fastListing.json.error, classes)
   })
 
   it('narrows the bare listing and the resolution to ?region=, and refuses a region that is not a slug', async () => {
@@ -498,7 +574,14 @@ class InProcessProvider implements MachineProvider {
           image: 'vm',
           region: 'fixture',
           sizes: [
-            { slug: 'vm', cores: 2, memoryGb: 4, diskGb: 20, priceHourly: 0.5 },
+            {
+              slug: 'vm',
+              cores: 2,
+              memoryGb: 4,
+              diskGb: 20,
+              priceHourly: 0.5,
+              cpuClass: 'regular',
+            },
           ],
           capabilities: {
             publicIp: false,

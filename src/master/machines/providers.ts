@@ -1,3 +1,4 @@
+import type { TestMachineCpuClass } from '../../shared/api/testMachines.js'
 import type { CloudAccount } from '../cloud/accounts.js'
 import {
   ProviderError,
@@ -5,6 +6,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { cpuClassOf } from './catalog.js'
 import type { TestMachinesSetting } from './settings.js'
 
 /**
@@ -28,6 +30,8 @@ export interface SizeOffer {
   diskGb: number
   /** Dollars per hour. */
   priceHourly: number
+  /** Its CPU class: `cpuClassOf(slug)` for DigitalOcean, the entry's for the fixture provider. */
+  cpuClass: TestMachineCpuClass
 }
 
 /**
@@ -72,6 +76,8 @@ export interface MachineProvider {
   destroy(id: string): Promise<void>
   priceHourly(size: string): Promise<number>
   list(tag: string): Promise<ProviderMachine[]>
+  /** A size's CPU class, when the slug alone does not tell it (the fixture provider's entries). */
+  cpuClassOf?(size: string): TestMachineCpuClass
 }
 
 /** A cloud provider as test machines use it: every offer is inbound. */
@@ -185,6 +191,21 @@ export class MachineProviders {
       out.push(this.options.wrap?.(provider) ?? provider)
     }
     return out
+  }
+
+  /**
+   * The CPU class of a size a machine or snapshot was made in, from the
+   * stored slug: the fixture provider's entry's class, else the slug's
+   * (`cpuClassOf`). Nothing is stored for it, so a fixture machine's class
+   * follows the fixture file the master runs with now: a master restarted
+   * without the entry (or with its class changed) answers the slug's class
+   * (`regular` for a fixture name) or the new one. A DigitalOcean slug's
+   * class never changes.
+   */
+  cpuClass(provider: string, size: string): TestMachineCpuClass {
+    const fixture =
+      provider === 'fixture' ? this.options.fixture?.() : undefined
+    return fixture?.cpuClassOf?.(size) ?? cpuClassOf(size)
   }
 
   /**

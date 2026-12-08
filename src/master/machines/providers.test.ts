@@ -29,7 +29,14 @@ const offer = (
   image: `ubuntu-${version.replace('.', '-')}-x64`,
   region: 'nyc1',
   sizes: [
-    { slug: 's-1', cores: 1, memoryGb: 1, diskGb: 25, priceHourly: 0.01 },
+    {
+      slug: 's-1',
+      cores: 1,
+      memoryGb: 1,
+      diskGb: 25,
+      priceHourly: 0.01,
+      cpuClass: 'regular',
+    },
   ],
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
   reach: 'inbound',

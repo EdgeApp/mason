@@ -6,6 +6,7 @@ import type { Client as SshClient } from 'ssh2'
 import type {
   TestMachine,
   TestMachineCapabilities,
+  TestMachineCpuClass,
   TestMachineLogs,
   TestMachineProviderFailure,
   TestMachineRestore,
@@ -21,6 +22,7 @@ import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
 import { bootstrapScript, LABEL, machineTags } from './bootstrap.js'
 import {
+  cpuClassFrom,
   noneAnswered,
   NoPlatform,
   regionOf,
@@ -243,6 +245,8 @@ export interface MachineRequest {
   snapshot?: boolean
   /** The region to make the machine in: only its offers count. */
   region?: string
+  /** Only sizes of this CPU class count. */
+  cpuClass?: TestMachineCpuClass
   /** The pool pair to give the machine; implies `addressPair`. */
   addressPairName?: string
   /** A free pool pair carrying this label; implies `addressPair`. */
@@ -265,6 +269,7 @@ const FIELDS = [
   'addressPair',
   'snapshot',
   'region',
+  'cpuClass',
   'addressPairName',
   'addressPairLabel',
   'fromSnapshot',
@@ -382,6 +387,7 @@ export function machineRequest(
     out.initScript = body.initScript
   }
   if (body.region != null) out.region = regionOf(body.region)
+  if (body.cpuClass != null) out.cpuClass = cpuClassFrom(body.cpuClass)
   if (body.addressPairName != null) {
     if (
       typeof body.addressPairName !== 'string' ||
@@ -612,6 +618,8 @@ export class TestMachines extends EventEmitter {
       memoryGb: row.memory_gb,
       diskGb: row.disk_gb,
       region: row.region,
+      size: row.size,
+      cpuClass: this.options.providers.cpuClass(row.provider, row.size),
       provider: providerLabel({
         name: row.provider,
         ...(row.account == null ? {} : { account: row.account }),
@@ -814,6 +822,7 @@ export class TestMachines extends EventEmitter {
           ...(request.arch == null ? {} : { arch: request.arch }),
           ...(request.lts == null ? {} : { lts: request.lts }),
           ...(request.region == null ? {} : { region: request.region }),
+          ...(request.cpuClass == null ? {} : { cpuClass: request.cpuClass }),
           ...Object.fromEntries(
             (
               ['minCores', 'minMemoryGb', 'minDiskGb', ...CAPABILITIES] as const
