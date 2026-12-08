@@ -103,15 +103,29 @@ export async function fileSha256(file: string): Promise<string> {
   return hash.digest('hex')
 }
 
-/** How the running Mason was installed. */
-export interface RunningInstall {
-  /** `system`: under /opt/mason, updated through the helper; `user`: under ~/.mason/app; `checkout`: a source tree. */
-  kind: 'system' | 'user' | 'checkout'
-  /** The directory holding `lib/`. */
-  appRoot: string
-  /** The directory holding the versions, for release installs. */
-  prefix?: string
-}
+/**
+ * How the running Mason was installed: `system`, under /opt/mason,
+ * updated through the helper; `user`, under ~/.mason/app; `checkout`, a
+ * source tree. A user install always names its `bindir`, so nothing links
+ * its programs into a home's ~/.local/bin by default.
+ */
+export type RunningInstall =
+  | {
+      kind: 'system' | 'checkout'
+      /** The directory holding `lib/`. */
+      appRoot: string
+      /** The directory holding the versions, for release installs. */
+      prefix?: string
+    }
+  | {
+      kind: 'user'
+      /** The directory holding `lib/`. */
+      appRoot: string
+      /** The directory holding the versions. */
+      prefix?: string
+      /** Where it links `mason` and `masond`: `~/.local/bin` for the running install. */
+      bindir: string
+    }
 
 /**
  * A release directory's entry points: `bin/masond` (and the root `mason`
@@ -131,10 +145,13 @@ export function runningInstall(
   const release = isRelease(appRoot)
   if (!release) return { kind: 'checkout', appRoot }
   const prefix = path.dirname(appRoot)
+  if (!prefix.startsWith(home + path.sep))
+    return { kind: 'system', appRoot, prefix }
   return {
-    kind: prefix.startsWith(home + path.sep) ? 'user' : 'system',
+    kind: 'user',
     appRoot,
     prefix,
+    bindir: path.join(home, '.local', 'bin'),
   }
 }
 

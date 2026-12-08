@@ -1202,10 +1202,12 @@ describe('Releases, install.sh and updates', function () {
       assert.equal(unit.status, 0, unit.out)
       assert.match(unit.stdout, /masond worker \[options\]/)
       // The 1.x release is still there, and a runningInstall of either is a release.
-      assert.equal(
-        runningInstall(path.join(prefix, '1.2.2'), home).kind,
-        'user',
-      )
+      assert.deepEqual(runningInstall(path.join(prefix, '1.2.2'), home), {
+        kind: 'user',
+        appRoot: path.join(prefix, '1.2.2'),
+        prefix,
+        bindir: path.join(home, '.local', 'bin'),
+      })
       assert.deepEqual(
         runningInstall(path.join(prefix, '2.99.1'), '/nowhere'),
         {
@@ -1325,6 +1327,7 @@ describe('Releases, install.sh and updates', function () {
             kind: 'user',
             appRoot: path.join(prefix, '2.99.1'),
             prefix,
+            bindir: path.join(home, '.local', 'bin'),
           }),
           system: () =>
             ({
@@ -1422,6 +1425,7 @@ describe('Releases, install.sh and updates', function () {
             kind: 'user',
             appRoot: path.join(prefix, '2.99.1'),
             prefix,
+            bindir: path.join(home, '.local', 'bin'),
           }),
           system: () =>
             ({
@@ -2560,6 +2564,7 @@ describe('Releases, install.sh and updates', function () {
               kind: 'user',
               appRoot: path.join(prefixes.alpha, '0.1.0'),
               prefix: prefixes.alpha,
+              bindir: path.join(dir, 'alpha-bin'),
             },
             restart: (): void => {
               restarts.push('alpha')
@@ -2593,6 +2598,12 @@ describe('Releases, install.sh and updates', function () {
       )
       assert.equal(readlinkSync(path.join(prefixes.alpha, 'current')), '2.99.1')
       assert(existsSync(path.join(prefixes.alpha, '2.99.1', 'mason')))
+      // The links go to the install's own bin directory, never the real home's.
+      for (const program of ['mason', 'masond'])
+        assert.equal(
+          readlinkSync(path.join(dir, 'alpha-bin', program)),
+          path.join(prefixes.alpha, 'current', 'bin', program),
+        )
       await c.until(() => restarts.includes('alpha'), 5000, 'restart')
       const beta = await c.until(
         () => master.updates.state(c.fingerprint('beta')),
