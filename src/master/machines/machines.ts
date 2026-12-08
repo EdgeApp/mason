@@ -12,6 +12,7 @@ import type {
   TestMachineSpend,
   TestMachineState,
 } from '../../shared/api/testMachines.js'
+import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
 import { isTransient, type ProviderError } from '../cloud/digitalocean.js'
 import type { MasterDatabase } from '../database.js'
@@ -244,6 +245,8 @@ export interface MachineRequest {
   region?: string
   /** The pool pair to give the machine; implies `addressPair`. */
   addressPairName?: string
+  /** A free pool pair carrying this label; implies `addressPair`. */
+  addressPairLabel?: string
   /** The snapshot to make the machine from: an id, or a live snapshot's name. */
   fromSnapshot?: string
 }
@@ -263,6 +266,7 @@ const FIELDS = [
   'snapshot',
   'region',
   'addressPairName',
+  'addressPairLabel',
   'fromSnapshot',
 ]
 
@@ -389,6 +393,23 @@ export function machineRequest(
       throw new Error('addressPairName needs addressPair')
     out.addressPair = true
     out.addressPairName = body.addressPairName
+  }
+  if (body.addressPairLabel != null) {
+    if (
+      typeof body.addressPairLabel !== 'string' ||
+      !PAIR_LABEL.test(body.addressPairLabel)
+    )
+      throw new Error(
+        'addressPairLabel is an address pair label: 1 to 60 lower-case letters, digits, colons, hyphens or underscores',
+      )
+    if (out.addressPairName != null)
+      throw new Error(
+        'addressPairName and addressPairLabel cannot both be given',
+      )
+    if (out.addressPair === false)
+      throw new Error('addressPairLabel needs addressPair')
+    out.addressPair = true
+    out.addressPairLabel = body.addressPairLabel
   }
   return out
 }

@@ -20,6 +20,9 @@ type recordedAddresses struct {
 	RemoveUnknown     exchange `json:"removeUnknown"`
 	ListEmpty         exchange `json:"listEmpty"`
 	ImportBoth        exchange `json:"importBoth"`
+	Labels            exchange `json:"labels"`
+	ListLabel         exchange `json:"listLabel"`
+	LabelsCleared     exchange `json:"labelsCleared"`
 	ListHeld          exchange `json:"listHeld"`
 	SpendMonth        exchange `json:"spendMonth"`
 	SpendBadMonth     exchange `json:"spendBadMonth"`
@@ -42,15 +45,15 @@ func TestAddressList(t *testing.T) {
 	rec := loadAddresses(t)
 	m := newMachinesAPI(t, rec.ListHeld, rec.ListAvailable)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "list"}, m.args()...)...)
-	want := "NAME                IP            ACCOUNT  REGION  STATE     MACHINE        REASON\n" +
-		"pair-1.example.com  203.0.113.10  do-test  nyc3    assigned  tm-abcdefghij  -\n" +
-		"pair-2.example.com  203.0.113.11  do-test  sfo3    outside   -              -\n"
+	want := "NAME                IP            ACCOUNT  REGION  STATE     MACHINE        LABELS  REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    assigned  tm-abcdefghij  -       -\n" +
+		"pair-2.example.com  203.0.113.11  do-test  sfo3    outside   -              -       -\n"
 	if err != nil || errOut != "" || out != want {
 		t.Errorf("list = %q, %q, %v", out, errOut, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--available"}, m.args()...)...)
-	want = "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  REASON\n" +
-		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        -\n"
+	want = "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  LABELS  REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        -       -\n"
 	if err != nil || out != want {
 		t.Errorf("list --available = %q, %v", out, err)
 	}
@@ -64,7 +67,7 @@ func TestAddressList(t *testing.T) {
 	invalid := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses", Status: 200,
 		Answer: json.RawMessage(`{"pairs":[{"name":"pair-3.example.com","ip":"203.0.113.12","account":"do-test","region":"nyc3","state":"invalid","reason":"the reserved IP 203.0.113.12 is gone"}]}`)})
 	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list"}, invalid.args()...)...)
-	if err != nil || !strings.Contains(out, "invalid  -        the reserved IP 203.0.113.12 is gone\n") {
+	if err != nil || !strings.Contains(out, "invalid  -        -       the reserved IP 203.0.113.12 is gone\n") {
 		t.Errorf("invalid = %q, %v", out, err)
 	}
 	empty := newMachinesAPI(t, rec.ListEmpty, exchange{Method: "GET", Path: "/api/v2/addresses?available=1", Status: 200, Answer: json.RawMessage(`{"pairs":[]}`)})
@@ -178,6 +181,9 @@ func TestAddressUsage(t *testing.T) {
 		{"address", "candidates", "--account"},
 		{"address", "import"},
 		{"address", "import", "--bogus"},
+		{"address", "label"},
+		{"address", "label", "--bogus", "a"},
+		{"address", "list", "--label"},
 		{"address", "remove"},
 		{"address", "remove", "a", "b"},
 		{"address", "remove", "--json", "a"},
@@ -192,6 +198,7 @@ func TestAddressUsage(t *testing.T) {
 		{"address", "candidates", "--account", "a", "--account", "b"},
 		{"address", "import", "x", "--account", "a", "--account", "b"},
 		{"address", "spend", "--month", "2026-10", "--month", "2026-11"},
+		{"address", "list", "--label", "a", "--label", "b"},
 	} {
 		if _, _, err := runMachine(machineEnv(t), append(argv, m.args()...)...); exitCode(err) != 2 || !strings.Contains(err.Error(), "may be given once") {
 			t.Errorf("%v: %v", argv, err)
@@ -206,6 +213,7 @@ func TestAddressUsage(t *testing.T) {
 		{"address", "candidates"},
 		{"address", "import", "x"},
 		{"address", "remove", "x"},
+		{"address", "label", "x", "a"},
 		{"address", "spend"},
 	} {
 		_, _, err := runMachine([]string{"HOME=" + t.TempDir()}, append(argv, "--data", t.TempDir())...)
@@ -221,7 +229,7 @@ func TestAddressUsage(t *testing.T) {
 
 func TestAddressHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "address", "--help")
-	for _, sub := range []string{"list [--available]", "candidates [--account <id>]", "import <name>...", "remove <name>", "spend [--month YYYY-MM]"} {
+	for _, sub := range []string{"list [--available] [--label <label>]", "candidates [--account <id>]", "import <name>...", "label <name> [<label>...]", "remove <name>", "spend [--month YYYY-MM]"} {
 		if err != nil || !strings.Contains(out, "mason address "+sub) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
@@ -263,5 +271,54 @@ func TestAddressSpend(t *testing.T) {
 	bad := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/addresses/spend", Status: 200, Answer: json.RawMessage(`[]`)})
 	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "spend"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
 		t.Errorf("a list is not the answer: %v", err)
+	}
+}
+
+func TestAddressLabel(t *testing.T) {
+	rec := loadAddresses(t)
+	m := newMachinesAPI(t, rec.Labels, rec.LabelsCleared, rec.Labels)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"address", "label", "pair-1.example.com", "slice-a", "ci"}, m.args()...)...)
+	if err != nil || errOut != "" || out != "pair-1.example.com is labelled slice-a, ci\n" {
+		t.Errorf("label = %q, %q, %v", out, errOut, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "label", "pair-1.example.com"}, m.args()...)...)
+	if err != nil || out != "pair-1.example.com has no labels\n" {
+		t.Errorf("clear = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "label", "pair-1.example.com", "slice-a", "ci", "--json"}, m.args()...)...)
+	if err != nil || out != compact(t, rec.Labels.Answer) {
+		t.Errorf("label --json = %q, %v", out, err)
+	}
+	if got := m.bodies; len(got) != 3 || !jsonEqual(t, []byte(got[0]), rec.Labels.Body) || !jsonEqual(t, []byte(got[1]), rec.LabelsCleared.Body) {
+		t.Errorf("bodies = %v", got)
+	}
+	if got := m.seen(); strings.Join(got, " ") != "PUT /api/v2/addresses/pair-1.example.com/labels PUT /api/v2/addresses/pair-1.example.com/labels PUT /api/v2/addresses/pair-1.example.com/labels" {
+		t.Errorf("requests = %v", got)
+	}
+	refused := newMachinesAPI(t, exchange{Method: "PUT", Path: "/api/v2/addresses/nope.example.com/labels", Status: 404,
+		Answer: json.RawMessage(`{"error":"No address pair nope.example.com"}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "label", "nope.example.com", "a"}, refused.args()...)...); exitCode(err) != 1 || err.Error() != "HTTP 404: No address pair nope.example.com" {
+		t.Errorf("404: %v", err)
+	}
+	bad := newMachinesAPI(t, exchange{Method: "PUT", Path: "/api/v2/addresses/x/labels", Status: 200, Answer: json.RawMessage(`[]`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"address", "label", "x", "a"}, bad.args()...)...); err == nil || !strings.Contains(err.Error(), "not the JSON expected") {
+		t.Errorf("a list is not the answer: %v", err)
+	}
+
+	// list --label sends the label and shows the LABELS column.
+	listed := newMachinesAPI(t, rec.ListLabel,
+		exchange{Method: "GET", Path: "/api/v2/addresses?available=1&label=slice-a", Status: 200, Answer: json.RawMessage(`{"pairs":[]}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--label", "slice-a"}, listed.args()...)...)
+	want := "NAME                IP            ACCOUNT  REGION  STATE  MACHINE  LABELS      REASON\n" +
+		"pair-1.example.com  203.0.113.10  do-test  nyc3    free   -        slice-a,ci  -\n"
+	if err != nil || out != want {
+		t.Errorf("list --label = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"address", "list", "--available", "--label", "slice-a"}, listed.args()...)...)
+	if err != nil || out != "No free address pairs labelled slice-a\n" {
+		t.Errorf("list --available --label = %q, %v", out, err)
+	}
+	if got := listed.seen(); strings.Join(got, " ") != "GET /api/v2/addresses?label=slice-a GET /api/v2/addresses?available=1&label=slice-a" {
+		t.Errorf("requests = %v", got)
 	}
 }

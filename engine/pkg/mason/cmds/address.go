@@ -10,15 +10,16 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-const addressUsage = `mason address list [--available] [--json]
+const addressUsage = `mason address list [--available] [--label <label>] [--json]
    mason address candidates [--account <id>] [--json]
    mason address import <name>... [--account <id>] [--json]
+   mason address label <name> [<label>...] [--json]
    mason address remove <name>
    mason address spend [--month YYYY-MM] [--json]
    (each with --target <name>, or --url <origin> with --key-file)`
 
 // addressLine is the one-line usage a usage error prints.
-const addressLine = "mason address list [--available] | candidates [--account <id>] | import <name>... [--account <id>] | remove <name> | spend [--month YYYY-MM]"
+const addressLine = "mason address list [--available] [--label <label>] | candidates [--account <id>] | import <name>... [--account <id>] | label <name> [<label>...] | remove <name> | spend [--month YYYY-MM]"
 
 // addressesPath is the address pool's route (src/shared/api/addresses.ts).
 const addressesPath = "/api/v2/addresses"
@@ -30,8 +31,13 @@ An address pair is a DigitalOcean reserved IP with an A record in one of
 the account's domains. The master keeps a pool of them, which test
 machines are given; nobody types a pair in.
 list shows each pair's name, IP, account, region and state (free, pending,
-assigned, outside, invalid) and the machine holding it; --available shows
-only the free ones. candidates lists the account's reserved IPs that have
+assigned, outside, invalid), the machine holding it and its labels;
+--available shows only the free ones, --label <label> only the pairs
+carrying that label. label replaces a pair's labels with the ones given
+(none clears them), in any state: up to 10, each 1 to 60 lower-case
+letters, digits, colons, hyphens or underscores. A machine asks for a free
+pair carrying a label with mason machine create --address-pair-label.
+candidates lists the account's reserved IPs that have
 an A record now (--account names the DigitalOcean account when there is
 more than one), import adds the named candidates to the pool (all or
 none), and remove takes a pair no machine holds out of it. Mason never
@@ -39,7 +45,7 @@ creates, changes or deletes a reserved IP; it rewrites a pool pair's own A
 record when it drifts. spend shows each pair's hours in a month (this one by
 default, UTC) by where it was, and what its unassigned hours cost: $5 a
 month at most, reported but not counted against the cloud budget. list and
-spend need testMachines.lease; candidates, import and remove need
+spend need testMachines.lease; candidates, import, label and remove need
 testMachines.manage.
 Over HTTPS only (--target, else MASON_TARGET, else the builds default): a
 control socket is refused.`, func(c *cli.Context, argv []string) error {
@@ -49,13 +55,14 @@ control socket is refused.`, func(c *cli.Context, argv []string) error {
 
 // addressPair is one pool pair as the listing answers it.
 type addressPair struct {
-	Name    string `json:"name"`
-	IP      string `json:"ip"`
-	Account string `json:"account"`
-	Region  string `json:"region"`
-	State   string `json:"state"`
-	Machine string `json:"machine"`
-	Reason  string `json:"reason"`
+	Name    string   `json:"name"`
+	IP      string   `json:"ip"`
+	Account string   `json:"account"`
+	Region  string   `json:"region"`
+	State   string   `json:"state"`
+	Machine string   `json:"machine"`
+	Reason  string   `json:"reason"`
+	Labels  []string `json:"labels"`
 }
 
 // addressPairs is the listing's answer, and an import's.
@@ -99,7 +106,7 @@ func address(env Env, argv []string) error {
 	action, rest := argv[0], argv[1:]
 	switch action {
 	case "list":
-		a, err := parseArgs(rest, valued(), []string{"--available", "--json"})
+		a, err := parseArgs(rest, valued("--label"), []string{"--available", "--json"})
 		if err != nil {
 			return err
 		}
@@ -121,6 +128,14 @@ func address(env Env, argv []string) error {
 		}
 		if len(a.positional) > 0 {
 			return addressImport(env, a)
+		}
+	case "label":
+		a, err := parseArgs(rest, valued(), []string{"--json"})
+		if err != nil {
+			return err
+		}
+		if len(a.positional) > 0 {
+			return addressLabel(env, a)
 		}
 	case "remove":
 		a, err := parseArgs(rest, valued(), nil)
@@ -156,13 +171,24 @@ func orDash(s string) string {
 
 // addressList is mason address list.
 func addressList(env Env, a *args) error {
+	label, err := a.single("--label")
+	if err != nil {
+		return err
+	}
 	r, err := addressRemote(env, a)
 	if err != nil {
 		return err
 	}
-	path := addressesPath
+	query := url.Values{}
 	if a.flags["--available"] {
-		path += "?available=1"
+		query.Set("available", "1")
+	}
+	if label != "" {
+		query.Set("label", label)
+	}
+	path := addressesPath
+	if len(query) > 0 {
+		path += "?" + query.Encode()
 	}
 	var answer raw
 	if err := r.json("GET", path, nil, &answer); err != nil {
@@ -180,15 +206,47 @@ func addressList(env Env, a *args) error {
 		if a.flags["--available"] {
 			none = "No free address pairs"
 		}
+		if label != "" {
+			none += " labelled " + label
+		}
 		_, err := fmt.Fprintln(env.Stdout, none)
 		return err
 	}
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tIP\tACCOUNT\tREGION\tSTATE\tMACHINE\tREASON")
+	fmt.Fprintln(w, "NAME\tIP\tACCOUNT\tREGION\tSTATE\tMACHINE\tLABELS\tREASON")
 	for _, p := range list.Pairs {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.IP, p.Account, p.Region, p.State, orDash(p.Machine), orDash(p.Reason))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.IP, p.Account, p.Region, p.State, orDash(p.Machine), orDash(strings.Join(p.Labels, ",")), orDash(p.Reason))
 	}
 	return w.Flush()
+}
+
+// addressLabel is mason address label: the pair's labels become the ones given.
+func addressLabel(env Env, a *args) error {
+	r, err := addressRemote(env, a)
+	if err != nil {
+		return err
+	}
+	name, labels := a.positional[0], a.positional[1:]
+	if labels == nil {
+		labels = []string{}
+	}
+	var answer raw
+	if err := r.json("PUT", addressesPath+"/"+url.PathEscape(name)+"/labels", map[string]any{"labels": labels}, &answer); err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printCompact(env.Stdout, answer)
+	}
+	var pair addressPair
+	if err := json.Unmarshal(answer, &pair); err != nil {
+		return fmt.Errorf("the address pair answer is not the JSON expected: %w", err)
+	}
+	if len(pair.Labels) == 0 {
+		_, err = fmt.Fprintf(env.Stdout, "%s has no labels\n", pair.Name)
+		return err
+	}
+	_, err = fmt.Fprintf(env.Stdout, "%s is labelled %s\n", pair.Name, strings.Join(pair.Labels, ", "))
+	return err
 }
 
 // addressCandidatesCommand is mason address candidates.

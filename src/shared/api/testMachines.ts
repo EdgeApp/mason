@@ -192,6 +192,12 @@ export interface TestMachineRequest {
   /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
   addressPairName?: string
   /**
+   * A free address pair carrying this label (`mason address label`) is
+   * given the machine; implies `addressPair`, and cannot be given with
+   * `addressPairName`.
+   */
+  addressPairLabel?: string
+  /**
    * Makes the machine on a snapshot's disk: a snapshot id (`ts-…`), or the
    * name of a snapshot being taken or available. Its platform is the
    * snapshot's, and its region one of the snapshot's.

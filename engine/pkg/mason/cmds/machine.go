@@ -19,7 +19,7 @@ import (
 )
 
 const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
-   mason machine create <os>@<range> --ttl <duration> [--region <region>] [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--snapshot] [--no-wait] [--json]
+   mason machine create <os>@<range> --ttl <duration> [--region <region>] [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--address-pair-label <label>] [--snapshot] [--no-wait] [--json]
    mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>] [the create options above]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
@@ -72,7 +72,8 @@ default) by key or by project, then prints one instance-wide line for the
 snapshots stored that month and their storage.
 --address-pair gives the machine one of the master's DNS/IP address pairs
 (mason address), in a region that has a free one; --address-pair-name
-names the pair. The pair's reserved IP is assigned once the machine is up,
+names the pair, and --address-pair-label <label> asks for a free pair
+carrying that label (mason address label); the two cannot both be given. The pair's reserved IP is assigned once the machine is up,
 before its init script, which runs with MASON_ADDRESS_NAME and
 MASON_ADDRESS_IP. address claim assigns a free pair (the one named, else
 the first in the machine's region) to a live machine, and address release
@@ -195,7 +196,7 @@ func machine(env Env, argv []string) error {
 			return machinePlatformsCommand(env, a)
 		}
 	case "create":
-		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot", "--region"),
+		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot", "--region", "--address-pair-label"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot", "--no-wait"})
 		if err != nil {
 			return err
@@ -433,6 +434,8 @@ type machineRequest struct {
 	Region string `json:"region,omitempty"`
 	// AddressPairName names the pair; it implies AddressPair.
 	AddressPairName string `json:"addressPairName,omitempty"`
+	// AddressPairLabel asks for a free pair carrying the label; it implies AddressPair.
+	AddressPairLabel string `json:"addressPairLabel,omitempty"`
 	// FromSnapshot is the snapshot to make the machine from: an id or a live snapshot's name.
 	FromSnapshot string `json:"fromSnapshot,omitempty"`
 }
@@ -593,7 +596,7 @@ func (p *progress) line(s string) {
 // machineCreate is mason machine create.
 func machineCreate(env Env, a *args) error {
 	var body machineRequest
-	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot", "--region")
+	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot", "--region", "--address-pair-label")
 	if err != nil {
 		return err
 	}
@@ -641,8 +644,14 @@ func machineCreate(env Env, a *args) error {
 		body.InitScript = &s
 	}
 	body.PublicIP, body.AddressPair, body.Snapshot = a.flags["--public-ip"], a.flags["--address-pair"], a.flags["--snapshot"]
+	if v[4] != "" && v[7] != "" {
+		return usagef("--address-pair-name and --address-pair-label cannot both be given: %s", machineLine)
+	}
 	if v[4] != "" {
 		body.AddressPair, body.AddressPairName = true, v[4]
+	}
+	if v[7] != "" {
+		body.AddressPair, body.AddressPairLabel = true, v[7]
 	}
 	r, err := machineRemote(env, a)
 	if err != nil {

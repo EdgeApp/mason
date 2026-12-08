@@ -604,6 +604,44 @@ describe('Test machines', function () {
         )
     })
 
+    it('U4.4 reads addressPairLabel as a label that implies addressPair, never beside addressPairName', () => {
+      for (const extra of [{}, { addressPair: true }])
+        assert.deepEqual(
+          machineRequest(body({ addressPairLabel: 'slice-a', ...extra }), 600),
+          {
+            os: 'ubuntu',
+            version: '>=24.04',
+            ttlMinutes: 30,
+            purpose: 'a test',
+            labels: [],
+            addressPair: true,
+            addressPairLabel: 'slice-a',
+          },
+        )
+      const badLabel =
+        'addressPairLabel is an address pair label: 1 to 60 lower-case letters, digits, colons, hyphens or underscores'
+      for (const [extra, sentence] of [
+        [
+          {
+            addressPairLabel: 'slice-a',
+            addressPairName: 'pair-1.example.com',
+          },
+          'addressPairName and addressPairLabel cannot both be given',
+        ],
+        [
+          { addressPairLabel: 'slice-a', addressPair: false },
+          'addressPairLabel needs addressPair',
+        ],
+        [{ addressPairLabel: 'Slice' }, badLabel],
+        [{ addressPairLabel: 7 }, badLabel],
+        [{ addressPairLabel: '' }, badLabel],
+      ] as Array<[Record<string, unknown>, string]>)
+        assert.throws(
+          () => machineRequest(body(extra), 600),
+          (error: Error) => error.message === sentence,
+        )
+    })
+
     it('makes unguessable ids', () => {
       const ids = new Set(Array.from({ length: 200 }, () => machineId()))
       assert.equal(ids.size, 200)

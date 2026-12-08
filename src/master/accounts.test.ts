@@ -1648,6 +1648,7 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/addresses': 'testMachines.manage',
       'GET /api/v2/addresses/candidates': 'testMachines.manage',
       'DELETE /api/v2/addresses/:name': 'testMachines.manage',
+      'PUT /api/v2/addresses/:name/labels': 'testMachines.manage',
       'POST /api/v2/test-machines/:id/address': 'testMachines.lease',
       'DELETE /api/v2/test-machines/:id/address': 'testMachines.lease',
       'GET /api/v2/addresses/spend': 'testMachines.lease',

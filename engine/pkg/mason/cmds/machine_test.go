@@ -951,6 +951,31 @@ func TestMachineAddressInAnswers(t *testing.T) {
 	}
 }
 
+func TestMachineCreateLabelledPair(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "30m", "--purpose", "p",
+		"--address-pair-label", "slice-a", "--no-wait"}, m.args()...)...); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want := `{"platform":{"os":"ubuntu","version":"24.04"},"ttlMinutes":30,"purpose":"p","addressPair":true,"addressPairLabel":"slice-a"}`
+	if len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+	for _, argv := range [][]string{
+		{"--address-pair-label", "a", "--address-pair-label", "b"},
+		{"--address-pair-label", "a", "--address-pair-name", "pair-1.example.com"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(append([]string{"machine", "create", "ubuntu", "--ttl", "5m"}, argv...), m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if len(m.bodies) != 1 {
+		t.Errorf("a usage error asked the master: %v", m.bodies)
+	}
+}
+
 func TestMachineCreateAddressPairName(t *testing.T) {
 	fastMachines(t)
 	rec := loadMachines(t)

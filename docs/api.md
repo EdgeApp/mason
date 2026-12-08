@@ -4395,7 +4395,9 @@ export const request: TestMachineRequest = {
   which Mason keeps for its own tags (they become the machine's tags);
   `initScript`, a script starting with `#!`; `region`, a region slug
   (`sfo3`) the machine must be made in, which resolution reads as the
-  platforms route's `region` does; `fromSnapshot`, a snapshot to
+  platforms route's `region` does; `addressPairName` or `addressPairLabel`,
+  the pool pair to give the machine or a label a free one must carry
+  (section 21, A machine made with a pair); `fromSnapshot`, a snapshot to
   make the machine from (section 22), with which `platform` is optional.
   Any other field, and each bad value, is 400 with a sentence naming it.
 - **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
@@ -4892,7 +4894,9 @@ routes; a host forwards them to its master as it forwards the rest of
 ### The pool and its states
 
 **`GET /api/v2/addresses`** (`testMachines.lease`) lists the pool by name;
-`?available=1` lists only the `free` pairs.
+`?available=1` lists only the `free` pairs, and `?label=<label>` only the
+pairs carrying that label (the two combine). A label that is not one (see
+Labels) is 400 `label is an address pair label`.
 
 ```sh
 curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/addresses"
@@ -4918,10 +4922,13 @@ export const answer: AddressPairs = {
       account: "do-test",
       region: "sfo3",
       state: "free",
+      labels: ["slice-a"],
     },
   ],
 };
 ```
+
+A pair's `labels` are its own (see Labels), absent when it has none.
 
 A pair's `state` is one of:
 
@@ -5006,10 +5013,47 @@ A cloud account whose pool has pairs cannot be removed: the refusal names
 them, `Account <id> is used by address pair <name>; change or remove it
 first`.
 
+### Labels
+
+**`PUT /api/v2/addresses/:name/labels`** (`testMachines.manage`, checked
+before the body is read) with `{labels: [...]}` replaces a pair's labels and
+answers the pair as the listing does; `{labels: []}` clears them. A pair
+takes labels in any state. Up to 10, each 1 to 60 lower-case letters,
+digits, `:`, `-` or `_`, starting with a letter or digit; a label given
+twice is kept once. A bad body is 400 `A labels request is {labels}, a
+list`, more than 10 is 400 `An address pair has at most 10 labels`, a bad
+label 400 `The label <label> is 1 to 60 lower-case letters, …`, and an
+unknown pair 404 `No address pair <name>`. Each change is one
+`addressPair.labels` audit row, and the pool is backed up within the
+debounce. An imported pair has no labels; reconciliation and the DNS fix
+keep them. A machine asks for a free pair carrying a label with
+`addressPairLabel` (A machine made with a pair).
+
+```sh
+curl -sS -X PUT -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"labels":["slice-a","ci"]}' "$MASON/api/v2/addresses/pair-1.example.com/labels"
+```
+
+```ts
+import type { AddressLabelsRequest, AddressPair } from "@mason/api";
+
+export const body: AddressLabelsRequest = { labels: ["slice-a", "ci"] };
+
+export const answer: AddressPair = {
+  name: "pair-1.example.com",
+  ip: "203.0.113.10",
+  account: "do-test",
+  region: "nyc3",
+  state: "free",
+  labels: ["slice-a", "ci"],
+};
+```
+
 ### The addressPairs setting
 
 The pool is the `addressPairs` settings area, `{pairs: [{name, ip, account,
-region, domain, label, recordId, addedAt, addedBy}]}`, so it is in every
+region, domain, label, recordId, addedAt, addedBy, labels?}]}` (`label` is
+the A record's relative name; `labels` the pair's own), so it is in every
 backup. Only the address routes change it: `PUT
 /api/v2/settings/addressPairs` is refused with 403 `Address pairs are
 changed with mason address`. Where each pair is lives in the
@@ -5042,6 +5086,14 @@ With `region`, a named pair must be in it: one in another region is 422
 `Address pair <name> is in <pair region>, not <region>`. Without a name,
 `region` and `addressPair` together resolve only to that region, and only
 when it has a free pair.
+`addressPairLabel` asks for a free pair carrying that label (see Labels),
+and implies `addressPair` (`addressPair: false` with it is 400
+`addressPairLabel needs addressPair`; with `addressPairName` it is 400
+`addressPairName and addressPairLabel cannot both be given`). Resolution
+then counts only accounts and regions with a free pair carrying the label,
+and the machine holds the first such pair by name in its region: none is 422
+`No free address pair labelled <label> in a region that offers <os>
+<version>`. The claim route takes a name only.
 The pair is held (`pending`) in the machine's own transaction, so a request
 that finds none free writes nothing and never asks the provider for a
 droplet. Once the droplet's address is known, before the first SSH attempt
@@ -5246,24 +5298,29 @@ export const budget: CloudBudget = {
 ### mason address
 
 ```
-mason address list [--available] [--json]
+mason address list [--available] [--label <label>] [--json]
 mason address candidates [--account <id>] [--json]
 mason address import <name>... [--account <id>] [--json]
+mason address label <name> [<label>...] [--json]
 mason address remove <name>
 mason address spend [--month YYYY-MM] [--json]
-mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] …
+mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] [--address-pair-label <label>] …
 mason machine address claim <id> [<name>] [--json]
 mason machine address release <id>
 ```
 
 Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
 control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
-MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
+MACHINE LABELS REASON` (`--label` sends `label`; `LABELS` is the pair's
+labels joined by commas, or `-`), `label` sends the labels given (none
+clears them) and prints `<name> is labelled <labels>` or `<name> has no
+labels`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
 and a `Skipped <name>: <reason>` line for each skipped name, `import`
 prints `Added <name> (<ip>, <region>)` for each name, `remove` prints
 `Removed <name>`, and `spend` prints `NAME IP ACCOUNT UNASSIGNED ASSIGNED
 OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line. `mason machine create --address-pair-name <name>` sends
-`addressPair` and `addressPairName`; `mason machine address claim` prints
+`addressPair` and `addressPairName`, and `--address-pair-label <label>`
+`addressPair` and `addressPairLabel` (the two flags cannot both be given); `mason machine address claim` prints
 `Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from
 <id>`. `mason machine list` shows each machine's `FLAGS` (its capability
 words, joined by commas, or `-`) and `ADDRESS` (its pair, or `-`), and

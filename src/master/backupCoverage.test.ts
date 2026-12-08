@@ -1702,7 +1702,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22t a restore keeps the addressPairs pool and the address_assignments rows; an import backs up within the debounce, claims and releases do not', async () => {
+    it('U13.22t (U4.6) a restore keeps the addressPairs pool, its labels and the address_assignments rows; an import or a labels change backs up within the debounce, claims and releases do not', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -1717,6 +1717,7 @@ describe('Backup coverage of the 1.x master schema', function () {
             ip: '203.0.113.11',
             label: 'pair-2',
             recordId: '2',
+            labels: ['slice-a', 'ci:e2e'],
           },
         ],
       }
@@ -1746,6 +1747,19 @@ describe('Backup coverage of the 1.x master schema', function () {
         'pair-2.example.com',
       )
       assert.equal(live().length, 1, 'an import is a settings edit')
+      let edited = 0
+      const count = (): void => {
+        edited++
+      }
+      master.database.edits.add(count)
+      master.database.audit(
+        localOperator,
+        'addressPair.labels',
+        'pair-2.example.com',
+      )
+      master.database.edits.delete(count)
+      assert.equal(edited, 1, 'a labels change is a settings edit')
+      assert.equal(live().length, 1, 'a labels change joins the debounce')
       await fire(live()[0]!)
       assert.equal(runs().at(-1)!.status, 'succeeded')
       const target = path.join(c.root, 'restored-pairs.sqlite')

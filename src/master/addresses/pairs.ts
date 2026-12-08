@@ -28,7 +28,7 @@ import {
 } from '../machines/spend.js'
 import type { Actor } from '../roles.js'
 import type { Settings } from '../settings.js'
-import { storedPairs, type StoredAddressPair } from './settings.js'
+import { PAIR_LABEL, storedPairs, type StoredAddressPair } from './settings.js'
 import type {
   AddressCandidate,
   AddressCandidates,
@@ -97,6 +97,34 @@ export interface AddressPairsOptions {
 type ReservedIps = Required<
   Pick<CloudProvider, 'reservedIp' | 'assignReservedIp' | 'unassignReservedIp'>
 >
+
+/** Whether a stored pair carries a label. */
+function hasLabel(pair: StoredAddressPair, label: string): boolean {
+  return pair.labels?.includes(label) === true
+}
+
+/** A labels body: `{labels}`, up to 10, each `PAIR_LABEL`; repeats kept once. */
+export function pairLabels(body: unknown): string[] {
+  const input = body as { labels?: unknown } | null | undefined
+  if (
+    input == null ||
+    typeof input !== 'object' ||
+    Array.isArray(input) ||
+    Object.keys(input).some((key) => key !== 'labels') ||
+    !Array.isArray(input.labels)
+  )
+    throw new AddressRefusal(400, 'A labels request is {labels}, a list')
+  const labels = input.labels as unknown[]
+  if (labels.length > 10)
+    throw new AddressRefusal(400, 'An address pair has at most 10 labels')
+  for (const label of labels)
+    if (typeof label !== 'string' || !PAIR_LABEL.test(label))
+      throw new AddressRefusal(
+        400,
+        `The label ${String(label).slice(0, 60)} is 1 to 60 lower-case letters, digits, colons, hyphens or underscores, starting with a letter or digit`,
+      )
+  return [...new Set(labels as string[])]
+}
 
 /** The master's own actors, as its audit rows name them. */
 const masterActor = (label: string): Actor => ({ role: 'admin', label })
@@ -540,16 +568,41 @@ export class AddressPairs implements MachineAddresses {
       out.state = 'invalid'
       out.reason = finding
     }
+    if (pair.labels != null && pair.labels.length > 0)
+      out.labels = [...pair.labels]
     return out
   }
 
-  /** `GET /api/v2/addresses`: every pool pair by name, or only the free ones. */
-  list(available: boolean): AddressPairsAnswer {
+  /**
+   * `GET /api/v2/addresses`: every pool pair by name, or only the free ones;
+   * with `label`, only the pairs carrying it.
+   */
+  list(available: boolean, label?: string): AddressPairsAnswer {
     return {
       pairs: this.pool()
+        .filter((pair) => label == null || hasLabel(pair, label))
         .map((pair) => this.view(pair))
         .filter((pair) => !available || pair.state === 'free'),
     }
+  }
+
+  /**
+   * `PUT /api/v2/addresses/:name/labels`: replaces a pair's labels, in any
+   * state; `[]` clears them. One `addressPair.labels` audit row; answers
+   * the pair.
+   */
+  setLabels(actor: Actor, name: string, body: unknown): AddressPair {
+    const labels = pairLabels(body)
+    this.options.database.transaction(() => {
+      const pool = this.pool()
+      const pair = pool.find((entry) => entry.name === name)
+      if (pair == null) throw new AddressRefusal(404, `No address pair ${name}`)
+      if (labels.length > 0) pair.labels = labels
+      else delete pair.labels
+      this.store(pool, actor)
+      this.options.database.audit(actor, 'addressPair.labels', name)
+    })
+    return this.view(this.pair(name)!)
   }
 
   /**
@@ -611,27 +664,35 @@ export class AddressPairs implements MachineAddresses {
     return this.regionsWhere(account, (state) => state !== 'invalid')
   }
 
-  /** The regions of an account's pool pairs whose state passes `test`. */
+  /** The regions of an account's pool pairs (carrying `label` when given) whose state passes `test`. */
   private regionsWhere(
     account: string,
     test: (state: AddressPair['state']) => boolean,
+    label?: string,
   ): Set<string> {
     return new Set(
       this.pool()
-        .filter((pair) => pair.account === account && test(this.stateOf(pair)))
+        .filter(
+          (pair) =>
+            pair.account === account &&
+            (label == null || hasLabel(pair, label)) &&
+            test(this.stateOf(pair)),
+        )
         .map((pair) => pair.region),
     )
   }
 
-  /** The first `free` pair, by name, in an account and region. */
+  /** The first `free` pair, by name, in an account and region, carrying `label` when given. */
   private firstFree(
     account: string,
     region: string,
+    label?: string,
   ): StoredAddressPair | undefined {
     return this.pool().find(
       (pair) =>
         pair.account === account &&
         pair.region === region &&
+        (label == null || hasLabel(pair, label)) &&
         this.stateOf(pair) === 'free',
     )
   }
@@ -944,12 +1005,16 @@ export class AddressPairs implements MachineAddresses {
 
   /**
    * The filter a request with a pair resolves through (`MachineAddresses`).
-   * A named pair must be free and, with `region`, in that region (422).
+   * A named pair must be free and, with `region`, in that region (422); with
+   * `addressPairLabel` only free pairs carrying the label count.
    */
   filter(request: MachineRequest): OfferFilter | undefined {
     if (request.addressPair !== true) return undefined
+    const label = request.addressPairLabel
     const refusal = (platform: string): string =>
-      `No free address pair in a region that offers ${platform}`
+      label == null
+        ? `No free address pair in a region that offers ${platform}`
+        : `No free address pair labelled ${label} in a region that offers ${platform}`
     const name = request.addressPairName
     if (name == null) {
       // Each account's regions with a free pair, read once per request.
@@ -957,7 +1022,11 @@ export class AddressPairs implements MachineAddresses {
       const freeIn = (account: string): Set<string> => {
         let regions = free.get(account)
         if (regions == null) {
-          regions = this.regionsWhere(account, (state) => state === 'free')
+          regions = this.regionsWhere(
+            account,
+            (state) => state === 'free',
+            label,
+          )
           free.set(account, regions)
         }
         return regions
@@ -992,7 +1061,8 @@ export class AddressPairs implements MachineAddresses {
   /**
    * Holds a pair for a machine being made, inside its create transaction:
    * the named one, else the first free one in the offer's account and
-   * region. None free now is a 422 and nothing is written.
+   * region (carrying `addressPairLabel` when given). None free now is a 422
+   * and nothing is written.
    */
   hold(
     id: string,
@@ -1008,7 +1078,7 @@ export class AddressPairs implements MachineAddresses {
         ? this.pair(name)
         : account == null
           ? undefined
-          : this.firstFree(account, offer.region)
+          : this.firstFree(account, offer.region, request.addressPairLabel)
     if (name != null) {
       const state = pair == null ? undefined : this.stateOf(pair)
       if (pair == null) throw new MachineRefusal(422, `No address pair ${name}`)
@@ -1022,7 +1092,9 @@ export class AddressPairs implements MachineAddresses {
     )
       throw new MachineRefusal(
         422,
-        `No free address pair in a region that offers ${offer.os} ${offer.version}`,
+        request.addressPairLabel == null
+          ? `No free address pair in a region that offers ${offer.os} ${offer.version}`
+          : `No free address pair labelled ${request.addressPairLabel} in a region that offers ${offer.os} ${offer.version}`,
       )
     this.pending(pair, id, actor, 'create')
   }
