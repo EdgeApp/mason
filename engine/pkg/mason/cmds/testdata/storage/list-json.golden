@@ -11,7 +11,11 @@
       "createdAt": 1796202000000,
       "expiresAt": 1796205600000,
       "bytes": 5242880,
-      "measuredAt": 1796202000000
+      "measuredAt": 1796202000000,
+      "labels": [
+        "ci",
+        "run:42"
+      ]
     },
     {
       "name": "ci-cache",
@@ -23,7 +27,8 @@
       "state": "creating",
       "createdAt": 1796112900000,
       "expiresAt": 1796808600000,
-      "bytes": 0
+      "bytes": 0,
+      "labels": []
     },
     {
       "name": "old-run",
@@ -36,7 +41,8 @@
       "createdAt": 1796112900000,
       "expiresAt": 1796202000000,
       "bytes": 812,
-      "error": "Spaces answered 503"
+      "error": "Spaces answered 503",
+      "labels": []
     }
   ]
 }

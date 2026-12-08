@@ -18,8 +18,8 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 )
 
-const machineUsage = `mason machine platforms [<os>@<range>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
-   mason machine create <os>@<range> --ttl <duration> [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--snapshot] [--no-wait] [--json]
+const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
+   mason machine create <os>@<range> --ttl <duration> [--region <region>] [--cpu-class <class>] [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--address-pair-label <label>] [--snapshot] [--no-wait] [--json]
    mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>] [the create options above]
    mason machine list [--all] [--json]
    mason machine show <id> [--json]
@@ -46,7 +46,13 @@ platforms lists every platform the providers offer, with the capabilities
 minimums and flags, it prints what the request resolves to: the exact
 version, the provider, region and size, and its hourly price; a request
 nothing satisfies exits 1 with the reason. A provider that did not answer
-is named on stderr.
+is named on stderr. --region <region> (sfo3) keeps only that region's
+offers, for the listing and the resolution alike. --cpu-class <class>
+(regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel,
+general-purpose, memory-optimized, storage-optimized, gpu, other) lists
+only the platforms with a size of that class and resolves to the cheapest
+size of that class meeting the minimums; the resolution names the size's
+class either way.
 
 create asks for a machine for --ttl (30m, 2h; whole minutes, rounded up)
 and prints its id, then follows it: the init script's (--init) output and
@@ -56,19 +62,25 @@ the reason).
 --no-wait prints the id alone; --json prints only the final machine as JSON
 on stdout, and the rest on stderr. --purpose defaults to "mason machine
 create <this computer's name>"; --label may be given more than once.
+--region <region> makes the machine in that region: a named pair must be
+in it, and a snapshot (--from-snapshot) stored in it. --cpu-class <class>
+makes it in the cheapest size of that class meeting the minimums.
 --from-snapshot <s> makes a new machine on a snapshot's disk, whoever took
 the snapshot: its platform is the snapshot's and its region one of the
 snapshot's, with its own id and keys. <os>@<range> is optional with it,
 and when given must match the snapshot (as must --arch and --lts, which
 need it). No init script runs unless --init is given.
-list shows your machines (--all: every machine), show one machine, logs its
-init output (--follow until the script ends), destroy ends a machine and
-waits until it is destroyed, and spend sums a month's spend (UTC; this month
-by default) by key or by project, then prints one instance-wide line for
-the snapshots stored that month and their storage.
+list shows your machines (--all: every machine), show one machine (with
+its size slug and CPU class, and its public ip once the provider has given
+one), logs its init output
+(--follow until the script ends), destroy ends a machine and waits until
+it is destroyed, and spend sums a month's spend (UTC; this month by
+default) by key or by project, then prints one instance-wide line for the
+snapshots stored that month and their storage.
 --address-pair gives the machine one of the master's DNS/IP address pairs
 (mason address), in a region that has a free one; --address-pair-name
-names the pair. The pair's reserved IP is assigned once the machine is up,
+names the pair, and --address-pair-label <label> asks for a free pair
+carrying that label (mason address label); the two cannot both be given. The pair's reserved IP is assigned once the machine is up,
 before its init script, which runs with MASON_ADDRESS_NAME and
 MASON_ADDRESS_IP. address claim assigns a free pair (the one named, else
 the first in the machine's region) to a live machine, and address release
@@ -138,6 +150,7 @@ type machinePlatforms struct {
 		Provider     string              `json:"provider"`
 		Region       string              `json:"region"`
 		Size         string              `json:"size"`
+		CPUClass     string              `json:"cpuClass"`
 		Cores        float64             `json:"cores"`
 		MemoryGb     float64             `json:"memoryGb"`
 		DiskGb       float64             `json:"diskGb"`
@@ -182,7 +195,7 @@ func machine(env Env, argv []string) error {
 	action, rest := argv[0], argv[1:]
 	switch action {
 	case "platforms":
-		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk"),
+		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk", "--region", "--cpu-class"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot"})
 		if err != nil {
 			return err
@@ -191,7 +204,7 @@ func machine(env Env, argv []string) error {
 			return machinePlatformsCommand(env, a)
 		}
 	case "create":
-		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot"),
+		a, err := parseArgs(rest, valued("--ttl", "--arch", "--min-cores", "--min-memory", "--min-disk", "--purpose", "--label", "--init", "--address-pair-name", "--from-snapshot", "--region", "--address-pair-label", "--cpu-class"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot", "--no-wait"})
 		if err != nil {
 			return err
@@ -331,6 +344,17 @@ func machinePlatformsCommand(env Env, a *args) error {
 	if len(a.positional) == 0 && len(query) != 0 {
 		return usagef("the minimums and flags need <os>@<range>: %s", machineLine)
 	}
+	// The region and the CPU class narrow the bare listing too, so they
+	// need no request.
+	for _, f := range [][2]string{{"--region", "region"}, {"--cpu-class", "cpuClass"}} {
+		value, err := a.single(f[0])
+		if err != nil {
+			return err
+		}
+		if value != "" {
+			query.Set(f[1], value)
+		}
+	}
 	r, err := machineRemote(env, a)
 	if err != nil {
 		return err
@@ -356,7 +380,11 @@ func machinePlatformsCommand(env Env, a *args) error {
 		if at := strings.IndexByte(name, '@'); at != -1 {
 			name = name[:at]
 		}
-		fmt.Fprintf(env.Stdout, "%s %s %s on %s: %s in %s\n", name, res.Version, arch, res.Provider, res.Size, res.Region)
+		size := res.Size
+		if res.CPUClass != "" {
+			size += " (" + res.CPUClass + ")"
+		}
+		fmt.Fprintf(env.Stdout, "%s %s %s on %s: %s in %s\n", name, res.Version, arch, res.Provider, size, res.Region)
 		fmt.Fprintf(env.Stdout, "  %s cores, %s GB memory, %s GB disk, $%s an hour\n", number(res.Cores), number(res.MemoryGb), number(res.DiskGb), number(res.PriceHourly))
 		fmt.Fprintf(env.Stdout, "  capabilities: %s\n", res.Capabilities.words())
 		return nil
@@ -417,8 +445,14 @@ type machineRequest struct {
 	PublicIP    bool     `json:"publicIp,omitempty"`
 	AddressPair bool     `json:"addressPair,omitempty"`
 	Snapshot    bool     `json:"snapshot,omitempty"`
+	// Region is the region slug to make the machine in.
+	Region string `json:"region,omitempty"`
+	// CPUClass is the CPU class to make the machine in: the cheapest size of it.
+	CPUClass string `json:"cpuClass,omitempty"`
 	// AddressPairName names the pair; it implies AddressPair.
 	AddressPairName string `json:"addressPairName,omitempty"`
+	// AddressPairLabel asks for a free pair carrying the label; it implies AddressPair.
+	AddressPairLabel string `json:"addressPairLabel,omitempty"`
 	// FromSnapshot is the snapshot to make the machine from: an id or a live snapshot's name.
 	FromSnapshot string `json:"fromSnapshot,omitempty"`
 }
@@ -449,8 +483,11 @@ type testMachine struct {
 	MemoryGb     float64             `json:"memoryGb"`
 	DiskGb       float64             `json:"diskGb"`
 	Region       string              `json:"region"`
+	Size         string              `json:"size"`     // the provider's size slug
+	CPUClass     string              `json:"cpuClass"` // that size's CPU class
 	Provider     string              `json:"provider"`
 	Capabilities machineCapabilities `json:"capabilities"`
+	Address      string              `json:"address"` // its public IPv4, once the provider gives one
 	AddressPair  *machinePair        `json:"addressPair"`
 	State        string              `json:"state"`
 	Reason       string              `json:"reason"`
@@ -578,11 +615,11 @@ func (p *progress) line(s string) {
 // machineCreate is mason machine create.
 func machineCreate(env Env, a *args) error {
 	var body machineRequest
-	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot")
+	v, err := a.singles("--ttl", "--arch", "--purpose", "--init", "--address-pair-name", "--from-snapshot", "--region", "--address-pair-label", "--cpu-class")
 	if err != nil {
 		return err
 	}
-	body.FromSnapshot = v[5]
+	body.FromSnapshot, body.Region, body.CPUClass = v[5], v[6], v[8]
 	if len(a.positional) == 1 {
 		osName, versions, _ := strings.Cut(a.positional[0], "@")
 		if osName == "" {
@@ -626,8 +663,14 @@ func machineCreate(env Env, a *args) error {
 		body.InitScript = &s
 	}
 	body.PublicIP, body.AddressPair, body.Snapshot = a.flags["--public-ip"], a.flags["--address-pair"], a.flags["--snapshot"]
+	if v[4] != "" && v[7] != "" {
+		return usagef("--address-pair-name and --address-pair-label cannot both be given: %s", machineLine)
+	}
 	if v[4] != "" {
 		body.AddressPair, body.AddressPairName = true, v[4]
+	}
+	if v[7] != "" {
+		body.AddressPair, body.AddressPairLabel = true, v[7]
 	}
 	r, err := machineRemote(env, a)
 	if err != nil {
@@ -775,7 +818,17 @@ func machineShow(env Env, a *args) error {
 	field("id", m.ID)
 	field("platform", m.Platform.OS+" "+m.Platform.Version+" "+m.Platform.Arch)
 	field("size", fmt.Sprintf("%s cores, %s GB memory, %s GB disk", number(m.Cores), number(m.MemoryGb), number(m.DiskGb)))
+	if m.Size != "" {
+		slug := m.Size
+		if m.CPUClass != "" {
+			slug += " (" + m.CPUClass + ")"
+		}
+		field("size slug", slug)
+	}
 	field("region", m.Region)
+	if m.Address != "" {
+		field("public ip", m.Address)
+	}
 	field("provider", m.Provider)
 	field("capabilities", m.Capabilities.words())
 	if m.AddressPair != nil {

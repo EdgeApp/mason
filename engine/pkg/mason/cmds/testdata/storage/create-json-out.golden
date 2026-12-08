@@ -6,5 +6,6 @@
   "accessKeyId": "DO00TESTKEYID",
   "owner": "account:acc1",
   "createdAt": 1796202000000,
-  "expiresAt": 1796205600000
+  "expiresAt": 1796205600000,
+  "labels": []
 }

@@ -36,7 +36,14 @@ const offer = (region: string): PlatformOffer => ({
   image: 'ubuntu-24-04-x64',
   region,
   sizes: [
-    { slug: 's-1', cores: 1, memoryGb: 1, diskGb: 25, priceHourly: 0.01 },
+    {
+      slug: 's-1',
+      cores: 1,
+      memoryGb: 1,
+      diskGb: 25,
+      priceHourly: 0.01,
+      cpuClass: 'regular',
+    },
   ],
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
   reach: 'inbound',

@@ -1,9 +1,11 @@
 import express, { Router, type Request } from 'express'
 import { actorOf, apiErrors, authenticate, Conflict, json } from './api.js'
 import {
+  cpuClassFrom,
   listPlatforms,
   noneAnswered,
   NoPlatform,
+  regionOf,
   resolve,
   type PlatformRequest,
 } from './machines/catalog.js'
@@ -18,6 +20,7 @@ import { UNBACKED_CA } from './relay/sshCa.js'
 import type { Master } from './runtime.js'
 import type {
   TestMachine,
+  TestMachineCpuClass,
   TestMachineLogs,
   TestMachinePlatforms,
   TestMachinePlatformsRefusal,
@@ -93,6 +96,24 @@ export function platformRequest(req: Request): PlatformRequest | undefined {
 }
 
 /**
+ * The platforms route's `?region=`, read once for both the listing and a
+ * request's resolution: a slug, else 400 `region is a region slug, as sfo3`.
+ */
+export function regionQuery(req: Request): string | undefined {
+  const text = field(req, 'region')
+  return text == null ? undefined : regionOf(text)
+}
+
+/**
+ * The platforms route's `?cpuClass=`, read once for both the listing and a
+ * request's resolution: a class, else 400 listing them.
+ */
+export function cpuClassQuery(req: Request): TestMachineCpuClass | undefined {
+  const text = field(req, 'cpuClass')
+  return text == null ? undefined : cpuClassFrom(text)
+}
+
+/**
  * `/api/v2/test-machines`: machines asked for by platform, never by
  * provider. Create's own body parser reads bodies up to 8 MB (a 1 MiB
  * init script, escaped), before `masterApi`'s 1 MB one, so the router is
@@ -108,6 +129,10 @@ export function testMachinesApi(master: Master): Router {
     json(async (req, res): Promise<TestMachinePlatforms | undefined> => {
       allow(actorOf(res), 'testMachines.lease')
       const request = platformRequest(req)
+      const region = regionQuery(req)
+      const cpuClass = cpuClassQuery(req)
+      if (request != null && region != null) request.region = region
+      if (request != null && cpuClass != null) request.cpuClass = cpuClass
       const gathered = await master.machineProviders.gather()
       try {
         if (gathered.asked > 0 && gathered.answered.length === 0)
@@ -116,7 +141,7 @@ export function testMachinesApi(master: Master): Router {
             failed: gathered.failed,
           })
         const answer: TestMachinePlatforms = {
-          platforms: listPlatforms(gathered),
+          platforms: listPlatforms(gathered, region, cpuClass),
           skipped: gathered.answered.reduce(
             (sum, entry) => sum + entry.catalog.skipped,
             0,

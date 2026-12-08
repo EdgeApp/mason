@@ -4070,12 +4070,13 @@ DigitalOcean then serves that object to anyone at the bucket URL. A
 check them, so a test's data stays private only while its uploads send no
 ACL header (or `private`). Deleting the Space deletes every object in it.
 
-| Method and path                     | What it does                                                                        |
-| ----------------------------------- | ----------------------------------------------------------------------------------- |
-| `POST /api/v2/test-storage`         | Makes a Space and its key; answers the key's secret, once (201).                    |
-| `GET /api/v2/test-storage`          | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days. |
-| `GET /api/v2/test-storage/:name`    | One Space, deleted ones included.                                                   |
-| `DELETE /api/v2/test-storage/:name` | Revokes its key, then empties and deletes the Space in the background (202).        |
+| Method and path                       | What it does                                                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v2/test-storage`           | Makes a Space and its key; answers the key's secret, once (201).                                                           |
+| `GET /api/v2/test-storage`            | The caller's live Spaces, newest first; `?deleted=1` adds those deleted in 30 days; `?label=<l>` keeps those labelled `l`. |
+| `GET /api/v2/test-storage/:name`      | One Space, deleted ones included.                                                                                          |
+| `PUT /api/v2/test-storage/:name/cors` | Changes or clears the Space's CORS; answers the Space.                                                                     |
+| `DELETE /api/v2/test-storage/:name`   | Revokes its key, then empties and deletes the Space in the background (202).                                               |
 
 **Who may call.** Every route checks `testStorage.use` (manager) before it
 reads its body or name, and `testStorage.admin` (admin) sees and deletes
@@ -4095,7 +4096,8 @@ only its own. A Space the caller may not see is 404, the same as an
 unknown name.
 
 **Create.** The body is `{ "region": "sfo3", "ttlHours": 24, "name":
-"ci-artifacts-42" }`:
+"ci-artifacts-42", "cors": { "origins": ["https://example.com"],
+"methods": ["GET", "PUT"] }, "labels": ["ci", "run:42"] }`:
 
 - `region` is one of `sfo3`, `nyc3`, `ams3`, `fra1`, `lon1`, `sgp1`,
   `syd1`, `blr1`, `tor1`, `atl1`;
@@ -4104,7 +4106,14 @@ unknown name.
   is not extended: make a new Space;
 - `name` is optional, a Space name (3 to 63 lowercase letters, digits and
   dashes, a letter or digit at each end); without it Mason names the Space
-  `mason-ts-<16 hex digits>`.
+  `mason-ts-<16 hex digits>`;
+- `cors` is optional: the Space's CORS (see "CORS" below), set before the
+  create answers. Without it the Space has none, and a browser page cannot
+  call it;
+- `labels` is optional, as a test machine's: up to 10, each 1 to 60
+  letters, digits, `:`, `-` or `_`, none starting with `mason-`;
+  duplicates are dropped. They are set at create only, and
+  `GET /api/v2/test-storage?label=<l>` finds the Spaces carrying one.
 
 The answer is the only time the secret is shown. Mason stores the key's id,
 so it can revoke it, and never its secret:
@@ -4122,8 +4131,18 @@ export const created: TestSpaceCreated = {
   owner: "key:0123456789abcdef0123456789abcdef",
   createdAt: 1796083200000,
   expiresAt: 1796169600000,
+  cors: {
+    origins: ["https://example.com"],
+    methods: ["GET", "PUT"],
+    allowedHeaders: ["*"],
+    maxAgeSeconds: 3000,
+  },
+  labels: ["ci", "run:42"],
 };
 ```
+
+The answer carries `cors` only when the request asked for it, every default
+filled in, and always `labels` (`[]` when the request gave none).
 
 Mason makes the Space and the key with a short-lived full-access key minted
 from the cloud account's API token (`mason-tss-<master>-<name>-setup`,
@@ -4132,7 +4151,9 @@ it answers checks that the key can write, read and delete in the Space. A
 new key is refused by DigitalOcean for a few seconds, so a create usually
 takes 5 to 20 seconds and at most about three minutes. The key cannot reach another
 Space, make a bucket, or change a bucket's configuration (versioning,
-lifecycle, CORS), which DigitalOcean keeps to full-access keys.
+lifecycle, CORS), which DigitalOcean keeps to full-access keys: Mason sets
+a Space's CORS itself, with the setup key, right after it makes the
+bucket.
 `<master>` is the 10 hex digits that name this master's cloud resources,
 so another master on the same DigitalOcean account never touches these
 keys.
@@ -4161,16 +4182,123 @@ keys.
   when there is no DigitalOcean cloud account or more than one and the area
   names none; `testStorage.account names <id>, which is not a DigitalOcean
 account` when the account it names is gone.
+- 400 `labels are at most 10, each 1 to 60 letters, digits, colons,
+hyphens or underscores`, and 400 `The label <l> starts with mason-, which
+Mason keeps for its own tags`, the sentences a test machine's labels get.
+- 400 for a `cors` that breaks the rules under "CORS", naming the field
+  (`cors.origins is 1 to 20 origins, each * or an http(s) origin with no
+path, as https://example.com`).
 - 502 `Test Space <name> could not be made: <the provider's sentence>`: a
-  DigitalOcean failure after the name was reserved. Whatever was made is
-  removed again, and the row ends `deleted` with reason `failedCreate`.
+  DigitalOcean failure after the name was reserved, setting its CORS
+  included. Whatever was made is removed again, and the row ends `deleted`
+  with reason `failedCreate`.
 
 **A Space** in the list and the read has no key id and no secret:
 `{ "name", "region", "endpoint", "bucketUrl", "owner", "ownerLabel",
 "state", "createdAt", "expiresAt", "bytes", "measuredAt", "deletedAt",
-"deleteReason", "error" }`. `state` is `creating`, `ready`, `deleting` or
+"deleteReason", "error", "cors", "labels" }`. `state` is `creating`, `ready`, `deleting` or
 `deleted`; `ownerLabel` is the person's or the key's name when it was made;
-`error` is the last teardown failure while it is retried.
+`error` is the last teardown failure while it is retried; `cors` is the
+Space's CORS, its defaults filled in, and absent when it has none;
+`labels` are its labels from create, `[]` when none.
+
+**Listing by label.** `GET /api/v2/test-storage?label=<l>` keeps, of the
+Spaces the caller sees (every one for `testStorage.admin`), those carrying
+`l`; with `deleted=1` it keeps the recently deleted ones carrying it too.
+A `label` that is not one label is 400
+`label is one label: 1 to 60 letters, digits, colons, hyphens or underscores`.
+
+```sh
+curl "$MASON/api/v2/test-storage?label=ci" \
+  -H "Authorization: Bearer $MASON_API_KEY"
+```
+
+```ts
+import type { TestSpaces } from "@mason/api";
+
+export const labelled: TestSpaces = {
+  spaces: [
+    {
+      name: "ci-artifacts-42",
+      region: "sfo3",
+      endpoint: "https://sfo3.digitaloceanspaces.com",
+      bucketUrl: "https://ci-artifacts-42.sfo3.digitaloceanspaces.com",
+      owner: "key:0123456789abcdef0123456789abcdef",
+      ownerLabel: "ci",
+      state: "ready",
+      createdAt: 1796083200000,
+      expiresAt: 1796169600000,
+      bytes: 0,
+      labels: ["ci", "run:42"],
+    },
+  ],
+};
+```
+
+**CORS.** A Space has at most one CORS rule, so a page served from its
+origins may call the Space with its methods (a browser upload or download
+with the Space's key, or with a presigned URL). The rule is
+`TestSpaceCors`:
+
+- `origins`: 1 to 20, each `*` or an `http` or `https` origin with no path,
+  query or trailing slash (`https://example.com`, `http://localhost:3000`);
+- `methods`: 1 to 5 distinct of `GET`, `HEAD`, `PUT`, `POST`, `DELETE`;
+- `allowedHeaders`: optional, up to 20 request header names or `*`;
+  `["*"]` when left out;
+- `maxAgeSeconds`: optional, how long a browser keeps the preflight's
+  answer, a whole number from 0 to 86400; 3000 when left out.
+
+Each bad field is 400 naming it, as `origins`, `methods`,
+`allowedHeaders` or `maxAgeSeconds` (`cors.<field>` at create).
+
+`PUT /api/v2/test-storage/:name/cors` changes a Space's CORS; its body is
+the rule, or `{ "origins": [] }`, with no other field, to clear it. It is
+the owner's or `testStorage.admin`'s, as the read and the delete are, and
+answers the Space:
+
+```sh
+curl -X PUT "$MASON/api/v2/test-storage/ci-artifacts-42/cors" \
+  -H "Authorization: Bearer $MASON_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"origins":["https://app.example.com"],"methods":["GET","PUT"]}'
+```
+
+```ts
+import type { TestSpaceCorsRequest } from "@mason/api";
+
+export const change: TestSpaceCorsRequest = {
+  origins: ["https://app.example.com", "http://localhost:3000"],
+  methods: ["GET", "HEAD", "PUT"],
+  maxAgeSeconds: 600,
+};
+export const clear: TestSpaceCorsRequest = { origins: [] };
+```
+
+- **A setup key.** Mason applies it with a full-access key made for the
+  change (`mason-tss-<master>-<name>-setup`) and deleted after (tried
+  three times, 5 s apart; one still left is deleted by name at the reaper's
+  next hourly measure of the account, or at the Space's teardown), then
+  stores it and writes a `testStorage.cors` audit row
+  (`<name> set` or `<name> cleared`), which backs up within the debounce.
+- **Only while ready.** A Space that is `creating`, `deleting` or `deleted`
+  is 409 `Test Space <name> is <state>; its CORS changes only while it is
+ready`; a second change while one runs is 409
+  `Test Space <name>'s CORS is already being changed`, and so is a delete
+  of that Space until the change ends.
+- **A failure leaves it.** A DigitalOcean failure is 502
+  `The CORS of test Space <name> could not be changed: <the provider's
+sentence>`, and the Space keeps the CORS it had.
+- **Another's Space** is 404, as for a read.
+
+**mason storage.** `mason storage create --region <r> --cors-origin <o>
+--cors-method <m>` (each repeatable, both or neither) sends `cors` and
+prints a `cors <methods> from <origins>` line; `mason storage cors <name>
+--origin <o>... --method <m>...` changes it and prints `<name> allows
+<methods> from <origins>`, and `mason storage cors <name> --clear` clears
+it (`<name> has no CORS`). `mason storage create --label <l>...` sends
+`labels` and prints a `labels <l>, <l>` line; `mason storage list --label
+<l>` sends `?label=<l>`, and the list's LABELS column shows each Space's
+labels (`-` for none). `--json` prints the answer.
 
 **Delete** answers 202 with the Space, `deleting`, and works in the
 background: it revokes the key first, so its holder cannot keep writing,
@@ -4256,6 +4384,20 @@ permission list does not include testMachines.lease`.
 curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/test-machines/platforms"
 curl -sS -H "Authorization: Bearer $KEY" \
   "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%3E%3D24.04+%3C26&minCores=2&minMemoryGb=4"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?region=ams3&request=debian"
+curl -sS -H "Authorization: Bearer $KEY" \
+  "$MASON/api/v2/test-machines/platforms?request=ubuntu%40%5E24&minCores=4&minMemoryGb=8&cpuClass=premium-amd"
+```
+
+```ts
+import type { TestMachinePlatformsQuery } from "@mason/api";
+
+// What `mason machine platforms debian --region ams3` sends.
+export const query: TestMachinePlatformsQuery = {
+  request: "debian",
+  region: "ams3",
+};
 ```
 
 ```ts
@@ -4270,6 +4412,7 @@ export const answer: TestMachinePlatforms = {
       lts: true,
       capabilities: { publicIp: true, addressPair: true, snapshot: true },
       providers: ["digitalocean do-test"],
+      cpuClasses: ["regular", "premium-amd"],
     },
   ],
   skipped: 3,
@@ -4279,6 +4422,7 @@ export const answer: TestMachinePlatforms = {
     provider: "digitalocean do-test",
     region: "nyc1",
     size: "s-2vcpu-4gb",
+    cpuClass: "regular",
     cores: 2,
     memoryGb: 4,
     diskGb: 80,
@@ -4296,15 +4440,32 @@ export const answer: TestMachinePlatforms = {
   counted in `skipped`. `lts` is set for Ubuntu's even-year `.04` releases
   only. A platform is offered in each available region that lists both the
   image and a size.
+- **CPU classes.** Each size is of one CPU class, read from DigitalOcean's
+  size slug: `s-…-amd` is `premium-amd`, `s-…-intel` `premium-intel`, any
+  other `s-…` `regular`; `c-…` and `c2-…` are `cpu-optimized`
+  (`cpu-optimized-intel` with `-intel`); `g-…` and `gd-…`
+  `general-purpose`; `m-…`, `m3-…` and `m6-…` `memory-optimized`; `so-…`
+  and `so1_5-…` `storage-optimized`; `gpu-…` `gpu`; anything else `other`.
+  A platform's `cpuClasses` lists the classes of the sizes offered for it,
+  in that order, and a resolution's `cpuClass` is its size's.
 - **Capabilities.** `publicIp`, `addressPair` (a DNS name and address pair)
   and `snapshot`, per platform and region. DigitalOcean has all three in
   every region; a platform's listed capabilities are the union over its
   regions.
 - **Providers**, in order: the fixture provider on a master started with
-  `--test-endpoints` and a fixture file, then each DigitalOcean cloud
-  account the `testMachines` setting names (by default every DigitalOcean
-  account, in stored order). An account with no key is left out; a NoMac
-  account is never a test-machine provider.
+  `--test-endpoints` and a fixture file (`MASON_TEST_MACHINES=<file>`, a
+  list of pre-made machines; each free entry is one offer, in the entry's
+  `region`, a slug, or `fixture` when it names none, and its one size (the
+  entry's name) of the entry's `cpuClass`, one of the classes above, or
+  `regular` when it names none (a fixture machine's or snapshot's
+  `cpuClass` is read from the file the master runs with now, so it follows
+  a changed or missing entry); an entry's
+  `createFailures`, `[{status, retryAfterSeconds?}]` with status 429, 500,
+  502, 503 or 504, fails its first creates in the master's process in turn
+  as DigitalOcean's answer would, 429 `rate` and a 5xx `unavailable`), then
+  each DigitalOcean cloud account the `testMachines` setting names (by
+  default every DigitalOcean account, in stored order). An account with no
+  key is left out; a NoMac account is never a test-machine provider.
 - **A provider that fails** is left out of that request and listed in
   `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
   error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
@@ -4316,27 +4477,44 @@ export const answer: TestMachinePlatforms = {
 **The request** is `request=<os>@<range>` (`<os>` alone is any version),
 with `minCores`, `minMemoryGb` and `minDiskGb` (positive whole numbers),
 `arch` (default `x64`), and the flags `lts`, `publicIp`, `addressPair` and
-`snapshot` (`true` or `false`). A range is space-separated comparators, all
-of which must hold: `>=`, `>`, `<=`, `<`, `=` or a bare version (exact),
-`^24.04` (up to the next first part, `<25`), `~24.04` (up to the next last
-part, `<24.05`) and `*`. Versions compare part by part, so `24.04` equals
-`24.4`. Anything else is 400 `Version range <text> is invalid`.
+`snapshot` (`true` or `false`). `region=<slug>` (`sfo3`) keeps only that
+region's offers, for the listing as well as the request, so it may be given
+without `request`; one that is not a slug is 400 `region is a region slug,
+as sfo3`. `cpuClass=<class>` keeps only sizes of that CPU class, for the
+listing (a platform with no size of the class is left out, and each lists
+that class alone) as well as the request, so it too may be given without
+`request`; any other value is 400 `cpuClass is one of regular, premium-amd,
+premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose,
+memory-optimized, storage-optimized, gpu, other`. A range is space-separated comparators, all of which must hold:
+`>=`, `>`, `<=`, `<`, `=` or a bare version (exact), `^24.04` (up to the
+next first part, `<25`), `~24.04` (up to the next last part, `<24.05`) and
+`*`. Versions compare part by part, so `24.04` equals `24.4`. Anything else
+is 400 `Version range <text> is invalid`.
 
 **Resolution** keeps the platforms whose os and arch match, whose version is
-in range and, with `lts`, is LTS; picks the newest version; then, among that
-version's regions that have every capability the request sets, the cheapest
-size with the minimum cores, memory and disk. A price tie goes to the
-`testMachines.regions` order, then the provider order, then the provider's
-own region order. Nothing left is 422 with the reason that cut the last
-candidate, and `failed`, since a provider that did not answer might have
-matched:
+in range and, with `lts`, is LTS; with `region`, only their offers in that
+region (none there is 422 `No region <region> offers <os>@<range>`), so a
+region resolves to its own newest version; picks the newest version; then,
+among that version's regions that have every capability the request sets,
+the cheapest size with the minimum cores, memory and disk, of the request's
+`cpuClass` when it gives one (without one any class counts, as before). So
+`cpuClass=premium-amd` with `minCores=4&minMemoryGb=8` resolves to
+`s-4vcpu-8gb-amd`, though the regular `s-4vcpu-8gb` is cheaper. A price tie goes
+to the `testMachines.regions` order, then the provider order, then the
+provider's own region order. Nothing left is 422 with the reason that cut
+the last candidate, and `failed`, since a provider that did not answer might
+have matched:
 
 ```json
 { "error": "No platform satisfies debian@>=99", "failed": [] }
 ```
 
 The other reasons read `No size has 64 cores for ubuntu 24.04` (or `GB of
-memory`, `GB of disk`) and `No region offers addressPair for ubuntu 24.04`.
+memory`, `GB of disk`), `No region offers addressPair for ubuntu 24.04`,
+`No region sfo1 offers debian@*`, and with a class `No cpu-optimized size
+for debian 13` (no size of the class at all) or `No premium-amd size has 16
+cores, 8 GB of memory for ubuntu 24.04` (none meeting the minimums asked),
+each followed by ` in <region>` when the request gives a region.
 
 ### Machines
 
@@ -4370,7 +4548,13 @@ export const request: TestMachineRequest = {
   (default 10080); `purpose`, 1 to 200 characters; `labels`, up to 10, each 1
   to 60 letters, digits, `:`, `-` or `_` and none starting with `mason-`,
   which Mason keeps for its own tags (they become the machine's tags);
-  `initScript`, a script starting with `#!`; `fromSnapshot`, a snapshot to
+  `initScript`, a script starting with `#!`; `region`, a region slug
+  (`sfo3`) the machine must be made in, which resolution reads as the
+  platforms route's `region` does; `cpuClass`, the CPU class to make it in
+  (the cheapest size of that class meeting the minimums), read as the
+  platforms route's `cpuClass` is; `addressPairName` or `addressPairLabel`,
+  the pool pair to give the machine or a label a free one must carry
+  (section 21, A machine made with a pair); `fromSnapshot`, a snapshot to
   make the machine from (section 22), with which `platform` is optional.
   Any other field, and each bad value, is 400 with a sentence naming it.
 - **The init script** may be up to 1 MiB (1,048,576 bytes of UTF-8). Past
@@ -4394,6 +4578,18 @@ export const request: TestMachineRequest = {
 The answer is 201 with the machine, `creating`; the rest runs in the
 background. No answer ever holds a key, a token or the script.
 
+`address` is the machine's public IPv4 (a droplet's public address, which
+is also the address its traffic leaves from) once the provider has given
+one; it is absent before that (a create's answer, which comes before the
+provider is asked, has none) and for a machine with outbound reach, which
+the master never dials. A held
+pair's reserved IP is `addressPair.ip`, not `address`.
+
+`size` is the size the machine was made in, the provider's slug (a fixture
+entry's name), and `cpuClass` that size's class: the slug's for
+DigitalOcean, the entry's for the fixture provider. Both are read from what
+the master stored at create, so a machine made before them answers them too.
+
 ```ts
 import type { TestMachine } from "@mason/api";
 
@@ -4404,8 +4600,11 @@ export const machine: TestMachine = {
   memoryGb: 4,
   diskGb: 80,
   region: "nyc1",
+  size: "s-2vcpu-4gb",
+  cpuClass: "regular",
   provider: "digitalocean do-test",
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
+  address: "198.51.100.20",
   state: "ready",
   purpose: "nightly e2e",
   labels: ["ci"],
@@ -4443,8 +4642,24 @@ machine stays `creating` until the agent has connected.
 | `snapshotting`, `restoring` | A `stop` snapshot or a restore holds it (section 22): its sessions end and no new one is admitted; it goes back to the state it was in. Its answer's `restore` is its latest restore. |
 | `destroying`, `destroyed` | It is being, or was, destroyed; `reason` says why when the master did it. |
 
-A provider error destroys the machine with reason `create-failed: <error>`;
-no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
+A create the provider answers 429 (`rate`) or 5xx (`unavailable`), or
+cannot be reached for, is tried again: after the wait its `Retry-After`
+(seconds or an HTTP date) asks for, or on a 429 with `ratelimit-remaining`
+0 its `ratelimit-reset`, else (or when that wait is under a second, or would
+end past the window)
+after 5 s, 10 s, 20 s, 40 s, then 60 s each time, counting every attempt
+made, while the next attempt starts within the 15 minutes a machine may stay
+`creating`. Each retry is in the master's log and is the machine's last
+failure. Once a create has failed with a 5xx, each later attempt first lists
+the master's `mason-tm-<master>` droplets and takes the one named with the
+machine's id, should the lost answer have made it, until a listing answers
+without one. A destroy during the wait ends it at once (an outbound agent
+connecting or another machine's destroy does not), and the destroy of a
+machine whose create failed with a 5xx, or that a restart found `creating`
+with no droplet recorded, destroys such a droplet too. Any other provider error, or
+a retry that would start past the window, destroys the machine with reason
+`create-failed: <error>`, followed by ` (after <n> attempts)` when more
+than one ran; no SSH in 15 minutes destroys it as `stuck: <the last failure>` (`the host
 key never matched the pinned key` when only the key was wrong). Once a
 machine has answered, a connection that meets another host key destroys it
 with reason `host-key-mismatch`.
@@ -4473,9 +4688,10 @@ audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
 
 Every 30 s the master's reaper destroys machines past their TTL (reason
 `ttl`) and machines `creating` for 15 minutes (`stuck`). It also destroys
-orphans: droplets tagged `mason-tm-<master>` that no live machine names, in
-the accounts machines were made in, once two listings a tick apart both
-show them.
+orphans: droplets tagged `mason-tm-<master>` that no live machine names, or
+that name a live machine which has a different droplet (a second one made by
+a create whose answer was lost), in the accounts machines were made in, once
+two listings a tick apart both show them.
 
 **`GET /api/v2/test-machines/spend?by=key|project&month=YYYY-MM`**
 (`testMachines.lease`; default `by=key` and this month, UTC) answers each
@@ -4527,35 +4743,60 @@ a field left out is absent, and its default applies.
 
 ### mason machine
 
-`mason machine platforms [<os>@<range>] [--min-cores n] [--min-memory gb]
-[--min-disk gb] [--lts] [--public-ip] [--address-pair] [--snapshot]
-[--json]` prints the platform table, or with `<os>@<range>` the
-resolution, and names each provider that did not answer on stderr as
-`mason: provider <provider> did not answer: <reason>`. It exits 0 with a
-listing or a resolution and 1 on the 422 or the 502. It runs over HTTPS only
-(`--target`, else `MASON_TARGET`, else the builds default); a control
-socket (`--data`) is refused with exit 2.
+`mason machine platforms [<os>@<range>] [--region r] [--cpu-class c]
+[--min-cores n] [--min-memory gb] [--min-disk gb] [--lts] [--public-ip]
+[--address-pair] [--snapshot] [--json]` prints the platform table, or with
+`<os>@<range>` the resolution, its size followed by its class; `--region`
+sends `region` and `--cpu-class` sends `cpuClass`, each of which narrows
+either. It names each
+provider that did not answer on stderr as `mason: provider <provider> did
+not answer: <reason>`. It exits 0 with a listing or a resolution and 1 on
+the 422 or the 502. It runs over HTTPS only (`--target`, else
+`MASON_TARGET`, else the builds default); a control socket (`--data`) is
+refused with exit 2.
 
 ```sh
 mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4
 ```
 
 ```
-ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb (regular) in nyc1
   2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour
   capabilities: publicIp addressPair snapshot
 ```
 
-`mason machine create <os>@<range> --ttl <duration> [--arch a] [--lts]
-[--min-cores n] [--min-memory gb] [--min-disk gb] [--purpose text]
-[--label l]… [--init file] [--public-ip] [--address-pair] [--snapshot]
-[--no-wait] [--json]` makes a machine. `--ttl` is required (`30m`, `2h`);
-`--purpose` defaults to `mason machine create <host name>`. It prints the
-id, then follows the machine every second: each state as it changes and
-the init script's output as it comes. It exits 0 at `ready`, and 1 at
-`init-failed` or `destroyed` with the reason. `--no-wait` prints the id
-only. With `--json`, stdout holds only the final machine and the rest goes
-to stderr. Through a host, `--init` is bounded by the host's 512 KB.
+```sh
+mason machine platforms ubuntu@'>=24.04 <26' --min-cores 2 --min-memory 4 --cpu-class premium-amd
+```
+
+```
+ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb-amd (premium-amd) in nyc1
+  2 cores, 4 GB memory, 80 GB disk, $0.04167 an hour
+  capabilities: publicIp snapshot
+```
+
+```sh
+mason machine platforms debian --region ams3
+```
+
+```
+debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3
+  1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour
+  capabilities: publicIp snapshot
+```
+
+`mason machine create <os>@<range> --ttl <duration> [--region r]
+[--cpu-class c] [--arch a] [--lts] [--min-cores n] [--min-memory gb]
+[--min-disk gb] [--purpose text] [--label l]… [--init file] [--public-ip]
+[--address-pair] [--snapshot] [--no-wait] [--json]` makes a machine;
+`--region` sends `region` and `--cpu-class` `cpuClass`. `--ttl` is
+required (`30m`, `2h`); `--purpose` defaults to `mason machine create <host
+name>`. It prints the id, then follows the machine every second: each state
+as it changes and the init script's output as it comes. It exits 0 at
+`ready`, and 1 at `init-failed` or `destroyed` with the reason. `--no-wait`
+prints the id only. With `--json`, stdout holds only the final machine and
+the rest goes to stderr. Through a host, `--init` is bounded by the host's
+512 KB.
 
 ```sh
 mason machine create ubuntu@'>=24.04' --min-cores 4 --ttl 2h --init setup.sh
@@ -4572,7 +4813,9 @@ ready
 `mason machine list [--all] [--json]`, `mason machine show <id> [--json]`,
 `mason machine logs <id> [--follow]`, `mason machine destroy <id>` (waits
 for `destroyed`) and `mason machine spend [--by key|project] [--month
-YYYY-MM] [--json]` read and end machines as the routes above do. `spend`
+YYYY-MM] [--json]` read and end machines as the routes above do; `show`
+prints `size slug: <slug> (<class>)` after its `size:` line, and `public
+ip: <address>` after `region:` once the machine has one. `spend`
 prints its rows and `Total $<dollars> for <month>`, then the instance-wide
 `snapshots  <count> $<dollars>` line.
 
@@ -4829,7 +5072,9 @@ routes; a host forwards them to its master as it forwards the rest of
 ### The pool and its states
 
 **`GET /api/v2/addresses`** (`testMachines.lease`) lists the pool by name;
-`?available=1` lists only the `free` pairs.
+`?available=1` lists only the `free` pairs, and `?label=<label>` only the
+pairs carrying that label (the two combine). A label that is not one (see
+Labels) is 400 `label is an address pair label`.
 
 ```sh
 curl -sS -H "Authorization: Bearer $KEY" "$MASON/api/v2/addresses"
@@ -4855,10 +5100,13 @@ export const answer: AddressPairs = {
       account: "do-test",
       region: "sfo3",
       state: "free",
+      labels: ["slice-a"],
     },
   ],
 };
 ```
+
+A pair's `labels` are its own (see Labels), absent when it has none.
 
 A pair's `state` is one of:
 
@@ -4943,10 +5191,47 @@ A cloud account whose pool has pairs cannot be removed: the refusal names
 them, `Account <id> is used by address pair <name>; change or remove it
 first`.
 
+### Labels
+
+**`PUT /api/v2/addresses/:name/labels`** (`testMachines.manage`, checked
+before the body is read) with `{labels: [...]}` replaces a pair's labels and
+answers the pair as the listing does; `{labels: []}` clears them. A pair
+takes labels in any state. Up to 10, each 1 to 60 lower-case letters,
+digits, `:`, `-` or `_`, starting with a letter or digit; a label given
+twice is kept once. A bad body is 400 `A labels request is {labels}, a
+list`, more than 10 is 400 `An address pair has at most 10 labels`, a bad
+label 400 `The label <label> is 1 to 60 lower-case letters, …`, and an
+unknown pair 404 `No address pair <name>`. Each change is one
+`addressPair.labels` audit row, and the pool is backed up within the
+debounce. An imported pair has no labels; reconciliation and the DNS fix
+keep them. A machine asks for a free pair carrying a label with
+`addressPairLabel` (A machine made with a pair).
+
+```sh
+curl -sS -X PUT -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"labels":["slice-a","ci"]}' "$MASON/api/v2/addresses/pair-1.example.com/labels"
+```
+
+```ts
+import type { AddressLabelsRequest, AddressPair } from "@mason/api";
+
+export const body: AddressLabelsRequest = { labels: ["slice-a", "ci"] };
+
+export const answer: AddressPair = {
+  name: "pair-1.example.com",
+  ip: "203.0.113.10",
+  account: "do-test",
+  region: "nyc3",
+  state: "free",
+  labels: ["slice-a", "ci"],
+};
+```
+
 ### The addressPairs setting
 
 The pool is the `addressPairs` settings area, `{pairs: [{name, ip, account,
-region, domain, label, recordId, addedAt, addedBy}]}`, so it is in every
+region, domain, label, recordId, addedAt, addedBy, labels?}]}` (`label` is
+the A record's relative name; `labels` the pair's own), so it is in every
 backup. Only the address routes change it: `PUT
 /api/v2/settings/addressPairs` is refused with 403 `Address pairs are
 changed with mason address`. Where each pair is lives in the
@@ -4975,6 +5260,18 @@ region that offers <os> <version>` when there is none), and
 implies `addressPair` (`addressPair: false` with a name is 400
 `addressPairName needs addressPair`; an unknown name is 422 `No address pair
 <name>`, and one that is not free 422 `Address pair <name> is <state>`).
+With `region`, a named pair must be in it: one in another region is 422
+`Address pair <name> is in <pair region>, not <region>`. Without a name,
+`region` and `addressPair` together resolve only to that region, and only
+when it has a free pair.
+`addressPairLabel` asks for a free pair carrying that label (see Labels),
+and implies `addressPair` (`addressPair: false` with it is 400
+`addressPairLabel needs addressPair`; with `addressPairName` it is 400
+`addressPairName and addressPairLabel cannot both be given`). Resolution
+then counts only accounts and regions with a free pair carrying the label,
+and the machine holds the first such pair by name in its region: none is 422
+`No free address pair labelled <label> in a region that offers <os>
+<version>`. The claim route takes a name only.
 The pair is held (`pending`) in the machine's own transaction, so a request
 that finds none free writes nothing and never asks the provider for a
 droplet. Once the droplet's address is known, before the first SSH attempt
@@ -5016,6 +5313,8 @@ export const paired: TestMachine = {
   memoryGb: 1,
   diskGb: 25,
   region: "nyc3",
+  size: "s-1vcpu-1gb",
+  cpuClass: "regular",
   provider: "digitalocean do-test",
   capabilities: { publicIp: true, addressPair: true, snapshot: true },
   addressPair: { name: "pair-1.example.com", ip: "203.0.113.10" },
@@ -5179,24 +5478,29 @@ export const budget: CloudBudget = {
 ### mason address
 
 ```
-mason address list [--available] [--json]
+mason address list [--available] [--label <label>] [--json]
 mason address candidates [--account <id>] [--json]
 mason address import <name>... [--account <id>] [--json]
+mason address label <name> [<label>...] [--json]
 mason address remove <name>
 mason address spend [--month YYYY-MM] [--json]
-mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] …
+mason machine create <os>@<range> --ttl <duration> [--address-pair] [--address-pair-name <name>] [--address-pair-label <label>] …
 mason machine address claim <id> [<name>] [--json]
 mason machine address release <id>
 ```
 
 Each runs over HTTPS against `--target` (or `--url` with `--key-file`); a
 control socket is refused. `list` prints `NAME IP ACCOUNT REGION STATE
-MACHINE REASON`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
+MACHINE LABELS REASON` (`--label` sends `label`; `LABELS` is the pair's
+labels joined by commas, or `-`), `label` sends the labels given (none
+clears them) and prints `<name> is labelled <labels>` or `<name> has no
+labels`, `candidates` prints `NAME IP REGION DOMAIN IN POOL HELD`
 and a `Skipped <name>: <reason>` line for each skipped name, `import`
 prints `Added <name> (<ip>, <region>)` for each name, `remove` prints
 `Removed <name>`, and `spend` prints `NAME IP ACCOUNT UNASSIGNED ASSIGNED
 OUTSIDE GONE DOLLARS` and a `Total for <month>: $<total>` line. `mason machine create --address-pair-name <name>` sends
-`addressPair` and `addressPairName`; `mason machine address claim` prints
+`addressPair` and `addressPairName`, and `--address-pair-label <label>`
+`addressPair` and `addressPairLabel` (the two flags cannot both be given); `mason machine address claim` prints
 `Assigned <name> (<ip>) to <id>` and `release` prints `Released <name> from
 <id>`. `mason machine list` shows each machine's `FLAGS` (its capability
 words, joined by commas, or `-`) and `ADDRESS` (its pair, or `-`), and
@@ -5313,6 +5617,7 @@ export const snapshot: TestSnapshot = {
   region: "nyc3",
   regions: ["nyc3"],
   size: "s-2vcpu-4gb",
+  cpuClass: "regular",
   sizeGb: 2.31,
   minDiskGb: 80,
   mode: "stop",
@@ -5330,7 +5635,25 @@ export const snapshot: TestSnapshot = {
 `deleted` (with `deletedVia`: `request` for a `DELETE`, `ttl` for the
 reaper). `regions`, `sizeGb` and
 `minDiskGb` come with `available`; `priorState` is a `stop` snapshot's
-machine state before the hold; `ttlHours` is the TTL in force.
+machine state before the hold; `ttlHours` is the TTL in force. `size` is
+the machine's size slug and `cpuClass` its CPU class (section 20, Platforms
+and resolution); a machine made from the snapshot (`fromSnapshot`) resolves
+its own size, and takes `cpuClass` like any create.
+`regions` grows as the snapshot is copied to other regions; `transfers`
+lists those copies, newest first, and is absent until one is asked for:
+
+```ts
+import type { TestSnapshotTransfer } from "@mason/api";
+
+export const transfers: TestSnapshotTransfer[] = [
+  {
+    region: "sfo3",
+    state: "done",
+    startedAt: 1796031000000,
+    endedAt: 1796031240000,
+  },
+];
+```
 
 ### Reading and deleting
 
@@ -5346,8 +5669,10 @@ machine state before the hold; `ttlHours` is the TTL in force.
   snapshot `deleting`, then deletes it at DigitalOcean and makes it
   `deleted`; its name is free at once. A `failed` snapshot with no disk is
   `deleted` at once. A `creating` snapshot is 409 `Snapshot <id> is
-  creating`, and one in use 409 `Snapshot <id> is in use by <machine>`. A
-  provider failure leaves it `deleting`; deleting it again retries.
+  creating`, one in use 409 `Snapshot <id> is in use by <machine>`, and one
+  being copied to another region 409 `Snapshot <id> is being copied to
+  <region>`. A provider failure leaves it `deleting`; deleting it again
+  retries.
 
 A key without `testMachines.lease` is 403 on every snapshot route before
 any id or body is read. Each snapshot taken and deleted writes an audit row,
@@ -5432,7 +5757,10 @@ Any caller with `testMachines.lease` may use any snapshot, whoever took it.
 `platform` may then be left out: the machine's platform is the snapshot's.
 Given, its `os` and `arch` must be the snapshot's and its range must hold
 the snapshot's version, else 422 `Snapshot <id> is ubuntu 24.04 x64, which
-does not satisfy debian@>=12`. The other fields keep their rules.
+does not satisfy debian@>=12`. `region`, given, must be one of the
+snapshot's `regions`, else 422 `Snapshot <id> is in nyc3, sfo3, not ams3;
+copy it there with mason snapshot transfer`; the machine is then made in
+that region. The other fields keep their rules.
 
 ```sh
 curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -5451,15 +5779,16 @@ export const request: TestMachineRequest = {
 ```
 
 - **Resolution.** The machine is made in the snapshot's cloud account, in
-  one of the snapshot's regions that the account's catalog offers now, with
-  the request's minimums and flags and a disk at least the snapshot's
-  minimum (`minDiskGb`). It does not need the platform's base image to be
-  in the catalog any more; `lts` holds for an LTS snapshot only. No region
-  offered is 422 `No region of snapshot <id> is offered now`; no size or
-  capability that fits is the usual 422 sentence. The account without a key
-  is 409 `Snapshot <id>'s cloud account <a> has no key`, and one that
-  `testMachines.accounts` no longer names 409 `Snapshot <id>'s cloud account
-  <a> is not in testMachines.accounts`.
+  one of the snapshot's regions that the account's catalog offers now (the
+  request's `region`, when it gives one), with the request's minimums and
+  flags and a disk at least the snapshot's minimum (`minDiskGb`). It does
+  not need the platform's base image to be in the catalog any more; `lts`
+  holds for an LTS snapshot only. No region offered is 422 `No region of
+  snapshot <id> is offered now`; no size or capability that fits is the
+  usual 422 sentence. The account without a key is 409 `Snapshot <id>'s
+  cloud account <a> has no key`, and one that `testMachines.accounts` no
+  longer names 409 `Snapshot <id>'s cloud account <a> is not in
+  testMachines.accounts`.
 - **Refusals,** after the request and budget checks: an unknown snapshot,
   a deleted one, or a name no live snapshot has is 404 `No snapshot <s>`;
   one that is not `available` is 409 `Snapshot <id> is <state>`. The
@@ -5478,19 +5807,69 @@ export const request: TestMachineRequest = {
   `testSnapshot.use` with the snapshot as target, each with the caller's
   label as `via`.
 
+### Copying a snapshot to another region
+
+**`POST /api/v2/snapshots/:id/regions`** (`testMachines.lease`) takes
+`{region}` and copies an available snapshot (by id or live name) to another
+region of its cloud account, with DigitalOcean's image `transfer` action. It
+answers 202 with the snapshot, its new copy `running` first in `transfers`.
+The permission is checked before the body is read. When the copy is done,
+the region is in the snapshot's `regions`, and a machine is made there with
+`fromSnapshot` and that `region`.
+
+```sh
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"region":"sfo3"}' \
+  "$MASON/api/v2/snapshots/before-upgrade/regions"
+```
+
+```ts
+import type { TestSnapshotTransferRequest } from "@mason/api";
+
+export const request: TestSnapshotTransferRequest = { region: "sfo3" };
+```
+
+- **`region`** is a region slug, as `sfo3` (else 400 `region is a region
+  slug, as sfo3`); any other body field is 400.
+- **Refusals,** in this order: the budget, spent (409 `The monthly cloud
+  budget of $<n> is spent`) or unreadable (503); an unknown or deleted
+  snapshot (404 `No snapshot <s>`); one that is not `available` (409
+  `Snapshot <id> is <state>`); one already in the region, its own
+  `region` included (409 `Snapshot <id> is already in <region>`); one being copied (409 `Snapshot <id> is being
+  copied to <region>`, one copy at a time); its cloud account without a key
+  (409); a region the account's catalog does not list (422 `<account> has no
+  region <region>`), or a catalog that cannot be read (502).
+- **The copy.** `transfers[].state` is `running`, then `done`, or `failed`
+  with `reason` (the provider's sentence). A done copy re-reads the
+  snapshot's regions from DigitalOcean. A failed one leaves `regions` as
+  they were; asking again starts a new copy. A poll of the action or a
+  listing that DigitalOcean rate-limits or fails is asked again, as for a
+  snapshot. A copy not done six hours after its action started is done
+  when DigitalOcean's listing already has the snapshot in the region, and
+  fails otherwise.
+- **Use.** An accepted copy sets the snapshot's `expiresAt` to now plus its
+  TTL. While it runs, the snapshot cannot be deleted and the reaper leaves
+  it, even past its expiry.
+- **A master restart.** The action's id is saved as soon as it is posted,
+  and a restarted master resumes waiting for it. A copy whose action was
+  never posted fails, `The master restarted before the action was sent`.
+- **Audit.** Each accepted copy writes `testSnapshot.transfer`, with the
+  snapshot as target and the caller's label as `via`.
+
 ### Expiry, the reaper and spend
 
 A snapshot's TTL is its `ttlHours`, else `testMachines.snapshotTtlHours`
 (168 by default), at most 720 hours. Taking it, a restore from it and a
 machine made from it each set its `expiresAt` to now plus that TTL, so the
-TTL measures the time since the snapshot was last used: a shared snapshot
+TTL measures the time since the snapshot was last used (a copy to another
+region is a use too): a shared snapshot
 in use stays, one nobody uses expires. Reading and listing do not renew it.
 
 The master's reaper (every 30 s) deletes:
 
 - **expired snapshots**: an `available` snapshot past its `expiresAt`, and
-  not in use (a restore running from it, or a machine being made from it),
-  becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
+  not in use (a restore running from it, or a machine being made from it)
+  and not being copied to another region, becomes `deleting`, then `deleted` with `deletedVia` `ttl`. Its audit row
   is `testSnapshot.delete` with `via` `reaper ttl`. A `failed` snapshot
   holds no disk and is left as it is.
 - **failed deletes**: a `deleting` snapshot whose provider delete failed is
@@ -5510,10 +5889,14 @@ account, deletes nothing.
 Snapshot storage is billed to the Mason instance as a whole: each
 snapshot costs its `sizeGb` × $0.06 a month, from when it became
 `available` until it is `deleted`, counted in `cloud.monthlyBudget` with
-the pools and test machines. A snapshot is refused once that budget is
-spent; a restore costs nothing and is not. `GET
+the pools and test machines. Each copy to another region is billed as
+storage of its own, at the same size and price, from when the copy was
+`done` until the snapshot is `deleted`. A snapshot or a copy is refused once
+that budget is spent; a restore costs nothing and is not. `GET
 /api/v2/test-machines/spend` answers the month's snapshots as one
-`snapshots: {count, dollars}` line beside the per-key or per-project rows,
+`snapshots: {count, dollars}` line beside the per-key or per-project rows
+(`count` is the snapshots stored, each once whatever its copies; `dollars`
+includes the copies),
 and `GET /api/v2/cloud/budget` counts them in its `testMachines` share.
 
 ### mason machine snapshot and mason snapshot
@@ -5583,5 +5966,31 @@ snapshot (id, name, machine, platform, region, size in GB, state, expiry,
 creator); `mason snapshot show <s> [--json]` one; `mason snapshot delete
 <s> [--no-wait]` deletes one and waits until it is `deleted`. `<s>` is a
 snapshot id (`ts-…`), or the name of a snapshot being taken or available;
-use the id for a failed or deleting one. All of them run over HTTPS only; a
-control socket is exit 2.
+use the id for a failed or deleting one. `mason snapshot show` prints a
+`copy` line for each copy to another region (`<region> <state> <started>`,
+and the reason when it failed).
+
+`mason snapshot transfer <s> <region> [--no-wait]` copies a snapshot to
+another region: it prints `<id> copying to <region>`, then reads the
+snapshot every 5 seconds for up to six hours, as long as the master waits
+for the copy, and prints `<id> in <region>` once the copy is done (exit 0).
+A failed copy is exit 1, `Copy to <region> failed: <reason>`; one still
+running after the six hours is exit 1, `<id> is still copying to <region>:
+mason snapshot show <id>`; a master lost during
+the wait is exit 1, `Lost the master; the copy goes on: mason snapshot show
+<id>`. `--no-wait` stops after the first line.
+
+```sh
+mason snapshot transfer before-upgrade sfo3
+mason machine create --from-snapshot before-upgrade --region sfo3 --ttl 1h
+```
+
+```
+ts-abcdefghij copying to sfo3
+ts-abcdefghij in sfo3
+tm-cdefghijkl
+creating
+ready
+```
+
+All of them run over HTTPS only; a control socket is exit 2.

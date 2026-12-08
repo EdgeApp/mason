@@ -28,7 +28,39 @@ export interface TestMachinePlatformsQuery {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /**
+   * A region slug (`sfo3`): the listing shows only the platforms offered
+   * there, and the request resolves only among that region's offers.
+   */
+  region?: string
+  /** A CPU class: the request resolves to the cheapest size of that class. */
+  cpuClass?: TestMachineCpuClass
 }
+
+/**
+ * The CPU classes a size can be of, as DigitalOcean's size slugs name them:
+ * `regular` (shared `s-…`), `premium-amd` (`s-…-amd`), `premium-intel`
+ * (`s-…-intel`), `cpu-optimized` (`c-…`, `c2-…`), `cpu-optimized-intel`
+ * (those with `-intel`), `general-purpose` (`g-…`, `gd-…`),
+ * `memory-optimized` (`m-…`, `m3-…`, `m6-…`), `storage-optimized`
+ * (`so-…`, `so1_5-…`), `gpu` (`gpu-…`), and `other` for any other slug.
+ */
+export const CPU_CLASSES = [
+  'regular',
+  'premium-amd',
+  'premium-intel',
+  'cpu-optimized',
+  'cpu-optimized-intel',
+  'general-purpose',
+  'memory-optimized',
+  'storage-optimized',
+  'gpu',
+  'other',
+] as const
+
+export type TestMachineCpuClass = (typeof CPU_CLASSES)[number]
+
+export const asTestMachineCpuClass = asValue(...CPU_CLASSES)
 
 /** What a provider can do for a machine: a public address, an address pair, snapshots. */
 export interface TestMachineCapabilities {
@@ -48,6 +80,8 @@ export interface TestMachinePlatform {
   capabilities: TestMachineCapabilities
   /** The providers that offer it: `digitalocean <account>`, `fixture`. */
   providers: string[]
+  /** The CPU classes its sizes are of, in `CPU_CLASSES` order. */
+  cpuClasses: TestMachineCpuClass[]
 }
 
 /** The exact platform, provider, region and size a request resolves to. */
@@ -56,6 +90,8 @@ export interface TestMachineResolution {
   provider: string
   region: string
   size: string
+  /** The size's CPU class. */
+  cpuClass: TestMachineCpuClass
   cores: number
   memoryGb: number
   diskGb: number
@@ -112,6 +148,7 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       lts: asOptional(asBoolean),
       capabilities: asTestMachineCapabilities,
       providers: asArray(asString),
+      cpuClasses: asArray(asTestMachineCpuClass),
     }),
   ),
   skipped: asNumber,
@@ -122,6 +159,7 @@ export const asTestMachinePlatforms = asObject<TestMachinePlatforms>({
       provider: asString,
       region: asString,
       size: asString,
+      cpuClass: asTestMachineCpuClass,
       cores: asNumber,
       memoryGb: asNumber,
       diskGb: asNumber,
@@ -178,8 +216,25 @@ export interface TestMachineRequest {
   publicIp?: boolean
   addressPair?: boolean
   snapshot?: boolean
+  /**
+   * The region slug (`sfo3`) to make the machine in: the request resolves
+   * only among that region's offers. A named pair must be in it, and a
+   * snapshot must be stored in it.
+   */
+  region?: string
+  /**
+   * A CPU class (`CPU_CLASSES`): the request resolves to the cheapest size
+   * of that class meeting the minimums; any class when absent.
+   */
+  cpuClass?: TestMachineCpuClass
   /** The address pair (its DNS name) to give the machine; implies `addressPair`. */
   addressPairName?: string
+  /**
+   * A free address pair carrying this label (`mason address label`) is
+   * given the machine; implies `addressPair`, and cannot be given with
+   * `addressPairName`.
+   */
+  addressPairLabel?: string
   /**
    * Makes the machine on a snapshot's disk: a snapshot id (`ts-…`), or the
    * name of a snapshot being taken or available. Its platform is the
@@ -196,9 +251,19 @@ export interface TestMachine {
   memoryGb: number
   diskGb: number
   region: string
+  /** The size it was made in: the provider's slug (a fixture entry's name). */
+  size: string
+  /** The size's CPU class. */
+  cpuClass: TestMachineCpuClass
   /** `digitalocean <account>` or `fixture`. */
   provider: string
   capabilities: TestMachineCapabilities
+  /**
+   * The machine's public IPv4, also its egress address, once the provider
+   * has given one; absent before that and for a machine that dials out.
+   * A held pair's reserved address is `addressPair.ip`.
+   */
+  address?: string
   /** The address pair it holds, while it holds one. */
   addressPair?: { name: string; ip: string }
   state: TestMachineState
@@ -261,7 +326,9 @@ export interface TestMachineSpendRow {
  * a whole, the same for every caller.
  */
 export interface TestMachineSpendSnapshots {
+  /** The snapshots stored: each counted once, however many regions it is copied to. */
   count: number
+  /** Their storage, each region copy billed as storage of its own from when its copy was done. */
   dollars: number
 }
 
@@ -294,8 +361,11 @@ export const asTestMachine = asObject<TestMachine>({
   memoryGb: asNumber,
   diskGb: asNumber,
   region: asString,
+  size: asString,
+  cpuClass: asTestMachineCpuClass,
   provider: asString,
   capabilities: asTestMachineCapabilities,
+  address: asOptional(asString),
   addressPair: asOptional(asObject({ name: asString, ip: asString })),
   state: asTestMachineState,
   reason: asOptional(asString),

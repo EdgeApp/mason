@@ -150,6 +150,7 @@ const HOURLY = [
   'address_assignments',
   'test_snapshots',
   'test_restores',
+  'test_snapshot_transfers',
 ]
 /** The backup's own record. */
 const BOOKKEEPING = ['backup_runs']
@@ -1525,6 +1526,109 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
+    it('U6.7 a test Space’s cors backs up with its create and with each change, and a restore keeps it', async () => {
+      const owner = await storageOwner('Cora')
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      const cors = {
+        origins: ['https://example.com'],
+        methods: ['GET', 'PUT'],
+        allowedHeaders: ['*'],
+        maxAgeSeconds: 3000,
+      }
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-cors',
+        cors: { origins: cors.origins, methods: cors.methods },
+      })
+      await fire(live()[0]!)
+      let snapshot = pushedSnapshot()
+      try {
+        assert.deepEqual(
+          JSON.parse(storageRow(snapshot, 'coverage-cors')!.cors!),
+          cors,
+        )
+      } finally {
+        snapshot.close()
+      }
+      await quiet()
+      clock += 120_000
+      await master.testStorage.setCors(owner, 'coverage-cors', { origins: [] })
+      assert.equal(lastEdit(), 'testStorage.cors')
+      assert.equal(live().length, 1)
+      assert.equal(live()[0]!.ms, 0, 'at once')
+      await fire(live()[0]!)
+      snapshot = pushedSnapshot()
+      try {
+        assert.equal(storageRow(snapshot, 'coverage-cors')!.cors, null)
+      } finally {
+        snapshot.close()
+      }
+      await quiet()
+      clock += 120_000
+      await master.testStorage.setCors(owner, 'coverage-cors', cors)
+      await fire(live()[0]!)
+      // A name of its own in the run's fresh root: nothing to delete first.
+      const target = path.join(c.root, 'restored-cors.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-cors-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target), () => clock)
+      try {
+        assert.deepEqual(
+          JSON.parse(storageRow(restored.db, 'coverage-cors')!.cors!),
+          cors,
+        )
+      } finally {
+        restored.db.close()
+      }
+    })
+
+    it('U9.4 a test Space’s labels back up with its create, and a restore keeps them', async () => {
+      const owner = await storageOwner('Lena')
+      await quiet()
+      const master = c.master.master!
+      clock += 120_000
+      await master.testStorage.create(owner, {
+        region: 'sfo3',
+        name: 'coverage-labels',
+        labels: ['ci', 'run:42'],
+      })
+      await fire(live()[0]!)
+      const snapshot = pushedSnapshot()
+      try {
+        assert.equal(
+          storageRow(snapshot, 'coverage-labels')!.labels,
+          '["ci","run:42"]',
+        )
+      } finally {
+        snapshot.close()
+      }
+      // A name of its own in the run's fresh root: nothing to delete first.
+      const target = path.join(c.root, 'restored-labels.sqlite')
+      await restoreBackup({
+        repository: bare,
+        branch: 'backups',
+        key: master.backups.keyText(),
+        target,
+        scratch: path.join(c.root, 'restore-labels-scratch'),
+      })
+      const restored = new MasterDatabase(new DatabaseSync(target), () => clock)
+      try {
+        assert.equal(
+          storageRow(restored.db, 'coverage-labels')!.labels,
+          '["ci","run:42"]',
+        )
+      } finally {
+        restored.db.close()
+      }
+    })
+
     it('U13.22p a restore keeps test machines and their init output', async () => {
       await quiet()
       const master = c.master.master!
@@ -1702,7 +1806,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       }
     })
 
-    it('U13.22t a restore keeps the addressPairs pool and the address_assignments rows; an import backs up within the debounce, claims and releases do not', async () => {
+    it('U13.22t (U4.6) a restore keeps the addressPairs pool, its labels and the address_assignments rows; an import or a labels change backs up within the debounce, claims and releases do not', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -1717,6 +1821,7 @@ describe('Backup coverage of the 1.x master schema', function () {
             ip: '203.0.113.11',
             label: 'pair-2',
             recordId: '2',
+            labels: ['slice-a', 'ci:e2e'],
           },
         ],
       }
@@ -1746,6 +1851,19 @@ describe('Backup coverage of the 1.x master schema', function () {
         'pair-2.example.com',
       )
       assert.equal(live().length, 1, 'an import is a settings edit')
+      let edited = 0
+      const count = (): void => {
+        edited++
+      }
+      master.database.edits.add(count)
+      master.database.audit(
+        localOperator,
+        'addressPair.labels',
+        'pair-2.example.com',
+      )
+      master.database.edits.delete(count)
+      assert.equal(edited, 1, 'a labels change is a settings edit')
+      assert.equal(live().length, 1, 'a labels change joins the debounce')
       await fire(live()[0]!)
       assert.equal(runs().at(-1)!.status, 'succeeded')
       const target = path.join(c.root, 'restored-pairs.sqlite')
@@ -2021,6 +2139,11 @@ describe('Backup coverage of the 1.x master schema', function () {
         'ts-aaaaaaaaaa',
       )
       master.database.audit(localOperator, 'testSnapshot.use', 'ts-aaaaaaaaaa')
+      master.database.audit(
+        localOperator,
+        'testSnapshot.transfer',
+        'ts-aaaaaaaaaa',
+      )
       assert.equal(live().length, 0, 'a snapshot row scheduled a backup')
       await master.settings.set(localOperator, 'testMachines', {
         snapshotTtlHours: 72,
@@ -2029,7 +2152,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       await fire(live()[0]!)
     })
 
-    it('U13.22v a restore keeps snapshot rows, restore rows and testMachines.snapshotTtlHours', async () => {
+    it('U13.22v U5.8 a restore keeps snapshot rows, restore rows, transfer rows and testMachines.snapshotTtlHours', async () => {
       await quiet()
       const master = c.master.master!
       const db = master.database.db
@@ -2041,6 +2164,10 @@ describe('Backup coverage of the 1.x master schema', function () {
         `INSERT INTO test_restores(machine,snapshot,actor,prior_state,action_id,state,started_at,ended_at)
          VALUES('tm-aaaaaaaaaa','ts-aaaaaaaaaa','key:k1','ready','2702','done',?,?)`,
       ).run(clock - 3_600_000, clock - 3_500_000)
+      db.prepare(
+        `INSERT INTO test_snapshot_transfers(snapshot,region,actor,action_id,state,started_at,ended_at)
+         VALUES('ts-aaaaaaaaaa','sfo3','key:k1','2703','done',?,?)`,
+      ).run(clock - 3_400_000, clock - 3_300_000)
       await master.settings.set(localOperator, 'testMachines', {
         snapshotTtlHours: 240,
       })
@@ -2056,7 +2183,11 @@ describe('Backup coverage of the 1.x master schema', function () {
       })
       const restored = new MasterDatabase(new DatabaseSync(target))
       try {
-        for (const table of ['test_snapshots', 'test_restores']) {
+        for (const table of [
+          'test_snapshots',
+          'test_restores',
+          'test_snapshot_transfers',
+        ]) {
           assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
           assert(rowsOf(restored.db, table).length > 0, table)
         }

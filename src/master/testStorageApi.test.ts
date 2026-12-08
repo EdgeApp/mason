@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { after, before, describe, it } from 'mocha'
 import { pinnedFetch } from '../node/pinnedFetch.js'
 import {
@@ -19,6 +20,45 @@ import type { Master } from './runtime.js'
 // API replies are read field by field.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
+
+/** A testdata/storage answer of the Go CLI's tests. */
+const recording = (name: string): Json =>
+  JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL(
+          `../../engine/pkg/mason/cmds/testdata/storage/${name}`,
+          import.meta.url,
+        ),
+      ),
+      'utf8',
+    ),
+  )
+
+/**
+ * Whether a route's answer and a recording have the same keys at every
+ * level and the same value types; an array's every recorded element is
+ * held to the route's first.
+ */
+function sameShape(answered: Json, recorded: Json, at: string): void {
+  assert.equal(typeof answered, typeof recorded, `${at}: type`)
+  assert.equal(Array.isArray(answered), Array.isArray(recorded), `${at}: array`)
+  if (Array.isArray(answered)) {
+    if (answered.length > 0)
+      recorded.forEach((entry: Json, index: number) => {
+        sameShape(answered[0], entry, `${at}[${index}]`)
+      })
+    return
+  }
+  if (answered == null || typeof answered !== 'object') return
+  assert.deepEqual(
+    Object.keys(answered).sort(),
+    Object.keys(recorded).sort(),
+    `${at}: keys`,
+  )
+  for (const key of Object.keys(answered))
+    sameShape(answered[key], recorded[key], `${at}.${key}`)
+}
 
 describe('The test storage API', function () {
   this.timeout(120_000)
@@ -64,6 +104,7 @@ describe('The test storage API', function () {
     })
     for (const [name, role] of [
       ['mona', 'manager'],
+      ['max', 'manager'],
       ['devon', 'developer'],
     ] as Array<[string, Role]>)
       people[name] = (
@@ -317,12 +358,292 @@ describe('The test storage API', function () {
     assert.equal(large.status, 413)
   })
 
+  it('U6.4 the cors route changes and clears a Space’s cors, for its owner or an admin, and refuses the rest', async () => {
+    const route = '/api/v2/test-storage/api-cors/cors'
+    const made = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-cors',
+      cors: { origins: ['https://example.com'], methods: ['GET'] },
+    })
+    assert.equal(made.status, 201, JSON.stringify(made.json))
+    assert.deepEqual(made.json.cors, {
+      origins: ['https://example.com'],
+      methods: ['GET'],
+      allowedHeaders: ['*'],
+      maxAgeSeconds: 3000,
+    })
+    const changed = await asPerson('mona', 'PUT', route, {
+      origins: ['https://a.example', 'https://b.example'],
+      methods: ['GET', 'PUT'],
+      allowedHeaders: ['content-type'],
+      maxAgeSeconds: 600,
+    })
+    assert.equal(changed.status, 200, JSON.stringify(changed.json))
+    assert.deepEqual(asTestSpace(changed.json).cors, {
+      origins: ['https://a.example', 'https://b.example'],
+      methods: ['GET', 'PUT'],
+      allowedHeaders: ['content-type'],
+      maxAgeSeconds: 600,
+    })
+    assert.deepEqual(spaces.corsRule('api-cors')?.headers, ['content-type'])
+    const read = await asPerson('mona', 'GET', '/api/v2/test-storage/api-cors')
+    assert.deepEqual(read.json.cors, changed.json.cors)
+    // Another manager's is 404; a developer is 403; a bad body is 400.
+    assert.deepEqual(
+      (await asPerson('max', 'PUT', route, { origins: [] })).json,
+      { error: 'No test Space named api-cors' },
+    )
+    assert.equal(
+      (await asPerson('devon', 'PUT', route, { origins: [] })).status,
+      403,
+    )
+    const bad = await asPerson('mona', 'PUT', route, {
+      origins: ['https://a.example/path'],
+      methods: ['GET'],
+    })
+    assert.equal(bad.status, 400)
+    assert.equal(
+      bad.json.error,
+      'origins is 1 to 20 origins, each * or an http(s) origin with no path, as https://example.com',
+    )
+    // A Spaces failure is 502 and leaves the row as it was.
+    spaces.failNext.set('DeleteBucketCors', 1)
+    const down = await asPerson('mona', 'PUT', route, { origins: [] })
+    assert.equal(down.status, 502)
+    assert.equal(
+      down.json.error,
+      'The CORS of test Space api-cors could not be changed: Clearing the CORS of Space api-cors: InternalError',
+    )
+    assert.deepEqual(
+      (await asPerson('mona', 'GET', '/api/v2/test-storage/api-cors')).json
+        .cors,
+      changed.json.cors,
+    )
+    // The admin clears it (DELETE ?cors), audited.
+    const cleared = await c.api('PUT', route, { origins: [] })
+    assert.equal(cleared.status, 200, cleared.text)
+    assert.equal(cleared.json.cors, undefined)
+    assert.equal(spaces.corsRule('api-cors'), undefined)
+    assert.deepEqual(
+      (
+        master()
+          .database.db.prepare(
+            "SELECT target FROM audit WHERE action='testStorage.cors' ORDER BY id",
+          )
+          .all() as Json[]
+      ).map((entry) => entry.target),
+      ['api-cors set', 'api-cors cleared'],
+    )
+    // Not ready: 409.
+    const db = master().database.db
+    db.prepare(
+      "UPDATE test_storage SET state='deleting' WHERE name='api-cors'",
+    ).run()
+    try {
+      const refused = await asPerson('mona', 'PUT', route, { origins: [] })
+      assert.equal(refused.status, 409)
+      assert.equal(
+        refused.json.error,
+        'Test Space api-cors is deleting; its CORS changes only while it is ready',
+      )
+    } finally {
+      db.prepare(
+        "UPDATE test_storage SET state='ready' WHERE name='api-cors'",
+      ).run()
+    }
+  })
+
+  it('U6.9 the testdata/storage recordings, cors ones among them, match the routes’ answers', async () => {
+    const make = async (name: string, extra: Json = {}): Promise<Json> => {
+      const made = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+        region: 'sfo3',
+        name,
+        ...extra,
+      })
+      assert.equal(made.status, 201, JSON.stringify(made.json))
+      return made.json
+    }
+    sameShape(
+      await make('rec-created'),
+      recording('created.json'),
+      'created.json',
+    )
+    const withCors = recording('created-cors.json')
+    const createdCors = await make('rec-created-cors', {
+      cors: { origins: withCors.cors.origins, methods: withCors.cors.methods },
+    })
+    sameShape(createdCors, withCors, 'created-cors.json')
+    assert.deepEqual(createdCors.cors, withCors.cors)
+    const set = recording('cors.json')
+    const route = '/api/v2/test-storage/rec-created-cors/cors'
+    const changed = await asPerson('mona', 'PUT', route, {
+      origins: set.cors.origins,
+      methods: set.cors.methods,
+    })
+    sameShape(changed.json, set, 'cors.json')
+    assert.deepEqual(changed.json.cors, set.cors)
+    const cleared = await asPerson('mona', 'PUT', route, { origins: [] })
+    sameShape(cleared.json, recording('cors-cleared.json'), 'cors-cleared.json')
+    // Each listed Space, its row set to the recording's state.
+    await make('rec-list', { labels: ['rec'] })
+    const db = master().database.db
+    for (const [index, entry] of (
+      recording('list.json').spaces as Json[]
+    ).entries()) {
+      db.prepare(
+        'UPDATE test_storage SET state=?,bytes=?,measured_at=?,error=? WHERE name=?',
+      ).run(
+        entry.state,
+        entry.bytes,
+        entry.measuredAt ?? null,
+        entry.error ?? null,
+        'rec-list',
+      )
+      const listed = await asPerson('mona', 'GET', '/api/v2/test-storage')
+      const answered = (listed.json.spaces as Json[]).find(
+        (space) => space.name === 'rec-list',
+      )
+      sameShape(
+        { spaces: [answered] },
+        { spaces: [entry] },
+        `list.json[${index}]`,
+      )
+    }
+    db.prepare(
+      "UPDATE test_storage SET state='ready',measured_at=NULL,error=NULL WHERE name='rec-list'",
+    ).run()
+    // A recording missing a field the route answers fails, and so does the reverse.
+    const lacking = { ...set }
+    delete lacking.cors
+    assert.throws(() => {
+      sameShape(changed.json, lacking, 'lacking')
+    }, /lacking: keys/)
+    assert.throws(() => {
+      sameShape(cleared.json, set, 'extra')
+    }, /extra: keys/)
+    assert.throws(() => {
+      sameShape(changed.json, { ...set, bytes: '0' }, 'typed')
+    }, /typed\.bytes: type/)
+  })
+
   it('TA4 an account holding a live test Space cannot be removed', async () => {
     const removed = await c.api('DELETE', '/api/v2/cloud/accounts/e2e')
     assert.equal(removed.status, 400)
     assert.equal(
       removed.json.error,
-      'Account e2e is used by test storage (1 Spaces); change or remove it first',
+      'Account e2e is used by test storage (5 Spaces); change or remove it first',
+    )
+  })
+
+  it('U9.3 U9.5 labels at create, in every answer and in ?label=, and the label recordings, match the routes', async () => {
+    const made = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-label',
+      labels: ['ci', 'run:42'],
+    })
+    assert.equal(made.status, 201, JSON.stringify(made.json))
+    const recorded = recording('created-labels.json')
+    sameShape(made.json, recorded, 'created-labels.json')
+    assert.deepEqual(made.json.labels, recorded.labels)
+    assert.deepEqual(
+      (await asPerson('mona', 'GET', '/api/v2/test-storage/api-label')).json
+        .labels,
+      ['ci', 'run:42'],
+    )
+    // Measured, as the recording's Space is.
+    master()
+      .database.db.prepare(
+        "UPDATE test_storage SET bytes=5242880,measured_at=1 WHERE name='api-label'",
+      )
+      .run()
+    // Max's labelled Space: hidden from Mona, shown to the admin.
+    assert.equal(
+      (
+        await asPerson('max', 'POST', '/api/v2/test-storage', {
+          region: 'sfo3',
+          name: 'api-label-max',
+          labels: ['ci'],
+        })
+      ).status,
+      201,
+    )
+    const names = (answer: Json): string[] =>
+      (answer.spaces as Json[]).map((space) => space.name).sort()
+    const labelled = await asPerson(
+      'mona',
+      'GET',
+      '/api/v2/test-storage?label=run%3A42',
+    )
+    assert.equal(labelled.status, 200)
+    assert.deepEqual(names(labelled.json), ['api-label'])
+    sameShape(labelled.json, recording('list-label.json'), 'list-label.json')
+    assert.deepEqual(
+      names(
+        (await asPerson('mona', 'GET', '/api/v2/test-storage?label=ci')).json,
+      ),
+      ['api-label'],
+    )
+    assert.deepEqual(
+      names((await c.api('GET', '/api/v2/test-storage?label=ci')).json),
+      ['api-label', 'api-label-max'],
+    )
+    // A bad label, or two, is 400.
+    for (const query of ['label=has%20space', 'label=a&label=b']) {
+      const bad = await asPerson('mona', 'GET', `/api/v2/test-storage?${query}`)
+      assert.equal(bad.status, 400, query)
+      assert.equal(
+        bad.json.error,
+        'label is one label: 1 to 60 letters, digits, colons, hyphens or underscores',
+      )
+    }
+    const refused = await asPerson('mona', 'POST', '/api/v2/test-storage', {
+      region: 'sfo3',
+      name: 'api-label-bad',
+      labels: ['mason-own'],
+    })
+    assert.equal(refused.status, 400)
+    assert.equal(
+      refused.json.error,
+      'The label mason-own starts with mason-, which Mason keeps for its own tags',
+    )
+    // Deleted: the 202 carries them; ?label= finds it again with deleted=1.
+    const deleting = await asPerson(
+      'mona',
+      'DELETE',
+      '/api/v2/test-storage/api-label',
+    )
+    assert.equal(deleting.status, 202)
+    assert.deepEqual(deleting.json.labels, ['ci', 'run:42'])
+    await c.until(
+      () =>
+        (
+          master()
+            .database.db.prepare(
+              "SELECT state FROM test_storage WHERE name='api-label'",
+            )
+            .get() as { state: string }
+        ).state === 'deleted',
+      10_000,
+      'the teardown',
+    )
+    assert.deepEqual(
+      names(
+        (await asPerson('mona', 'GET', '/api/v2/test-storage?label=run%3A42'))
+          .json,
+      ),
+      [],
+    )
+    assert.deepEqual(
+      names(
+        (
+          await asPerson(
+            'mona',
+            'GET',
+            '/api/v2/test-storage?label=run%3A42&deleted=1',
+          )
+        ).json,
+      ),
+      ['api-label'],
     )
   })
 })

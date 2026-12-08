@@ -5,7 +5,11 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
-import { isLts } from './catalog.js'
+import {
+  CPU_CLASSES,
+  type TestMachineCpuClass,
+} from '../../shared/api/testMachines.js'
+import { isLts, REGION_SLUG } from './catalog.js'
 import type {
   Capabilities,
   MachineProvider,
@@ -34,9 +38,27 @@ export interface FixtureEntry {
   reset?: string[]
   /** Its size's dollars an hour, so a create reserves without a cloud; default 0. */
   priceHourly?: number
+  /** The region it is offered in, a slug; `fixture` when absent. */
+  region?: string
+  /** Its one size's CPU class, one of `CPU_CLASSES`; `regular` when absent. */
+  cpuClass?: TestMachineCpuClass
+  /**
+   * The answers its first creates in this process fail with, in order, as
+   * DigitalOcean's status would: 429 `rate`, a 5xx `unavailable`, with the
+   * wait a `Retry-After` would ask for.
+   */
+  createFailures?: FixtureCreateFailure[]
 }
 
-/** The fixture provider's region and its one size per entry. */
+/** A create the fixture provider fails as DigitalOcean would answer it. */
+export interface FixtureCreateFailure {
+  status: 429 | 500 | 502 | 503 | 504
+  retryAfterSeconds?: number
+}
+
+const FAILURE_STATUSES = [429, 500, 502, 503, 504]
+
+/** The region of an entry that names none; each entry is one size. */
 export const FIXTURE_REGION = 'fixture'
 
 function platformOf(entry: FixtureEntry): {
@@ -87,6 +109,37 @@ export function readFixtureFile(file: string): FixtureEntry[] {
       throw new Error(
         `${file}: ${entry.name}'s priceHourly is a number of dollars`,
       )
+    if (
+      entry.region != null &&
+      (typeof entry.region !== 'string' || !REGION_SLUG.test(entry.region))
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s region is a region slug, as fixture-a`,
+      )
+    if (
+      entry.cpuClass != null &&
+      !(CPU_CLASSES as readonly unknown[]).includes(entry.cpuClass)
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s cpuClass is one of ${CPU_CLASSES.join(', ')}`,
+      )
+    if (
+      entry.createFailures != null &&
+      !(
+        Array.isArray(entry.createFailures) &&
+        entry.createFailures.every(
+          (failure) =>
+            FAILURE_STATUSES.includes(failure?.status) &&
+            (failure.retryAfterSeconds == null ||
+              (typeof failure.retryAfterSeconds === 'number' &&
+                Number.isFinite(failure.retryAfterSeconds) &&
+                failure.retryAfterSeconds >= 0)),
+        )
+      )
+    )
+      throw new Error(
+        `${file}: ${entry.name}'s createFailures are {status, retryAfterSeconds?}, status one of ${FAILURE_STATUSES.join(', ')}`,
+      )
   }
   return list
 }
@@ -128,13 +181,15 @@ async function run(
 /**
  * The test provider over pre-made machines, on a `--test-endpoints` master
  * started with `MASON_TEST_MACHINES=<file>`. Each free entry is its own
- * offer, with that entry's reach. Creating takes the entry the offer names
- * and runs its `bootstrap` with the user data on stdin; destroying runs its
- * `reset` and frees it. Price 0.
+ * offer, in that entry's region and with its reach. Creating takes the
+ * entry the offer names and runs its `bootstrap` with the user data on
+ * stdin; destroying runs its `reset` and frees it. Price 0.
  */
 export class FixtureProvider implements MachineProvider {
   readonly name = 'fixture'
   private readonly taken = new Set<string>()
+  /** Creates each entry has failed, by its `createFailures`. */
+  private readonly failed = new Map<string, number>()
 
   constructor(
     private readonly entries: FixtureEntry[],
@@ -168,7 +223,7 @@ export class FixtureProvider implements MachineProvider {
           ...platform,
           ...(isLts(platform.os, platform.version) ? { lts: true } : {}),
           image: entry.name,
-          region: FIXTURE_REGION,
+          region: entry.region ?? FIXTURE_REGION,
           sizes: [
             {
               slug: entry.name,
@@ -176,6 +231,7 @@ export class FixtureProvider implements MachineProvider {
               memoryGb: entry.memoryGb,
               diskGb: entry.diskGb,
               priceHourly: entry.priceHourly ?? 0,
+              cpuClass: entry.cpuClass ?? 'regular',
             },
           ],
           capabilities: {
@@ -202,6 +258,20 @@ export class FixtureProvider implements MachineProvider {
         `Fixture machine ${entry.name} was taken since the request resolved`,
         'capacity',
       )
+    const failures = this.failed.get(entry.name) ?? 0
+    const failure = entry.createFailures?.[failures]
+    if (failure != null) {
+      this.failed.set(entry.name, failures + 1)
+      throw new ProviderError(
+        `Fixture machine ${entry.name}: create answered ${failure.status}`,
+        failure.status === 429 ? 'rate' : 'unavailable',
+        undefined,
+        failure.status,
+        failure.retryAfterSeconds == null
+          ? undefined
+          : failure.retryAfterSeconds * 1000,
+      )
+    }
     this.taken.add(entry.name)
     try {
       await run(
@@ -260,6 +330,11 @@ export class FixtureProvider implements MachineProvider {
     return Promise.resolve(
       this.entries.find((entry) => entry.name === size)?.priceHourly ?? 0,
     )
+  }
+
+  /** The class of the entry whose size `size` is (its name); `regular` for any other. */
+  cpuClassOf(size: string): TestMachineCpuClass {
+    return this.entry(size)?.cpuClass ?? 'regular'
   }
 
   /** The fixture's machines are never orphans: the master's rows name them all. */

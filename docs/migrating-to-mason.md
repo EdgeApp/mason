@@ -214,12 +214,38 @@ reaches a maestro-d 3.4.x hub, and still reads `MAESTRO_D_HUB`,
 ignores `MAESTRO_D_HUB` and, with no `url`, opens this machine's named
 daemon; `connect` still dials a `url` it is given.
 
-The client does not reach a Mason target yet. A target serves its devices
-under `/api/v2/test-devices` with an API key, and the client always sends
-`/v1/…` at the origin of the URL it is given. Until it does (a cut-over
-item, section 12), a JavaScript caller that needs a target's devices runs
-the `mason` command with `--target` (with `execFile`), or calls the REST
-routes of section 7.
+The client reaches a Mason target: give it the target's
+`/api/v2/test-devices` URL, an API key as `token`, and the node's
+certificate pin, which `masond status` prints on that node:
+
+```js
+import { Mason } from '@edge.app/mason-cli'
+
+const mason = await Mason.connect({
+  url: 'https://mason.example.com/api/v2/test-devices',
+  token: process.env.MASON_API_KEY,
+  pin: 'sha256//…',
+})
+const devices = await mason.devices()
+const device = await mason.lease({ device: devices[0].id })
+const leases = await mason.leases()
+await device.tapOn('Login')
+await device.release()
+await mason.close()
+```
+
+A url with a path is a target: every call goes to that path plus what
+follows the client's `/v1/` (`/v1/devices` is sent as
+`/api/v2/test-devices/devices`), as to a hub: no working directory is sent,
+files are uploaded and outputs fetched back. A url with no path keeps
+`/v1/`. `hub: true` beside such a url is accepted and changes nothing.
+The pin is checked on every connection before any request is sent; a
+mismatch rejects `DAEMON_UNAVAILABLE`. A pin needs an `https://` url and
+does not go with `ca`. `Mason.attach({ url, token, pin, device })`
+connects to the target and attaches the device in one call.
+
+The key needs `testDevices.read` to list devices and leases, and
+`testDevices.lease` to lease and drive a device (section 3).
 
 ## 7. REST
 
@@ -294,8 +320,9 @@ and a hub token) moves like this:
 - Downloading a Mason build and installing it becomes
   `mason test --build <run id|branch>`, or `GET /api/v2/builds/:id/download`
   then `mason install`.
-- Until the JavaScript client reaches a Mason target (section 6), the
-  runner's device calls go through the `mason` command.
+- The runner's device calls go through the JavaScript client with the
+  target's `url` (`https://<origin>/api/v2/test-devices`), the API key as
+  `token`, and the node's `pin` (section 6).
 
 ## 9. Moving test infrastructure onto Mason
 

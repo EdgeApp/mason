@@ -14,7 +14,8 @@ function field(value: unknown, name: string): string | undefined {
 
 /**
  * Snapshots of test machines: `POST /api/v2/test-machines/:id/snapshots`,
- * `POST /api/v2/test-machines/:id/restore` and `/api/v2/snapshots`.
+ * `POST /api/v2/test-machines/:id/restore`, `/api/v2/snapshots` and
+ * `POST /api/v2/snapshots/:id/regions` (a copy to another region).
  * Snapshots are the Mason instance's, so every route needs
  * `testMachines.lease` alone, checked before a body is read or an id
  * looked up; taking one, and restoring a machine from one of its own, also
@@ -91,6 +92,30 @@ export function snapshotsApi(master: Master): Router {
     json((req, res): TestSnapshot => {
       allow(actorOf(res), 'testMachines.lease')
       return master.testSnapshots.get(String(req.params.id))
+    }),
+  )
+  router.post(
+    '/api/v2/snapshots/:id/regions',
+    // The permission is checked before the body is read or the id looked up.
+    (_req, res, next) => {
+      allow(actorOf(res), 'testMachines.lease')
+      next()
+    },
+    express.json({ limit: '64kb' }),
+    json(async (req, res): Promise<TestSnapshot | undefined> => {
+      try {
+        const snapshot = await master.testSnapshots.transfer(
+          actorOf(res),
+          String(req.params.id),
+          req.body as unknown,
+        )
+        res.status(202)
+        return snapshot
+      } catch (error) {
+        if (!(error instanceof MachineRefusal)) throw error
+        res.status(error.status).json({ error: error.message })
+        return undefined
+      }
     }),
   )
   router.delete(

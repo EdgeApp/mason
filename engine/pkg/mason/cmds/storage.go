@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -20,13 +21,14 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-const storageUsage = `mason storage create --region <r> [--ttl <hours>] [--name <name>] [--out <file>] [--json]
-   mason storage list [--deleted] [--json]
+const storageUsage = `mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json]
+   mason storage list [--deleted] [--label <l>] [--json]
+   mason storage cors <name> (--origin <o>... --method <m>... | --clear) [--json]
    mason storage delete <name> [--no-wait]
    (each with --target <name> or --url/--key-file/--pin, else the default target)`
 
 // storageLine is the one-line usage a usage error prints.
-const storageLine = "mason storage create --region <r> [--ttl <hours>] [--name <name>] [--out <file>] [--json] | list [--deleted] [--json] | delete <name> [--no-wait]"
+const storageLine = "mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json] | list [--deleted] [--label <l>] [--json] | cors <name> (--origin <o>... --method <m>... | --clear) [--json] | delete <name> [--no-wait]"
 
 // testStoragePath is the master's test-storage API (src/shared/api/testStorage.ts).
 const testStoragePath = "/api/v2/test-storage"
@@ -56,7 +58,15 @@ stops it (exit 130), the file is removed again, though an interrupted
 Space may still be made. --ttl is in hours; the
 master deletes the Space when it passes (168 by default). list shows
 your test Spaces (every one with testStorage.admin) and never a secret;
---deleted adds those deleted in the last 30 days. delete revokes the
+--deleted adds those deleted in the last 30 days. --cors-origin and
+--cors-method (each repeatable, both or neither) give the Space CORS at
+create, so a page served from those origins may call it with those
+methods; cors changes it later with --origin and --method, or clears it
+with --clear. An origin is * or an http(s) origin with no path; a method
+is GET, HEAD, PUT, POST or DELETE. --label (repeatable) labels the Space
+at create, as a test machine's labels: up to 10, each 1 to 60 letters,
+digits, colons, hyphens or underscores; list --label <l> shows only the
+Spaces carrying l. delete revokes the
 key, then empties and deletes the Space, and waits until it is gone
 unless --no-wait. Test storage is the master's HTTPS API, reached
 directly or through a host.`, func(c *cli.Context, argv []string) error {
@@ -67,18 +77,47 @@ directly or through a host.`, func(c *cli.Context, argv []string) error {
 // testSpace is a test Space as the master answers it (TestSpace and
 // TestSpaceCreated in src/shared/api/testStorage.ts).
 type testSpace struct {
-	Name            string  `json:"name"`
-	Region          string  `json:"region"`
-	Endpoint        string  `json:"endpoint"`
-	BucketURL       string  `json:"bucketUrl"`
-	AccessKeyID     string  `json:"accessKeyId"`
-	SecretAccessKey string  `json:"secretAccessKey"`
-	Owner           string  `json:"owner"`
-	OwnerLabel      string  `json:"ownerLabel"`
-	State           string  `json:"state"`
-	ExpiresAt       float64 `json:"expiresAt"`
-	Bytes           float64 `json:"bytes"`
-	Error           string  `json:"error"`
+	Name            string     `json:"name"`
+	Region          string     `json:"region"`
+	Endpoint        string     `json:"endpoint"`
+	BucketURL       string     `json:"bucketUrl"`
+	AccessKeyID     string     `json:"accessKeyId"`
+	SecretAccessKey string     `json:"secretAccessKey"`
+	Owner           string     `json:"owner"`
+	OwnerLabel      string     `json:"ownerLabel"`
+	State           string     `json:"state"`
+	ExpiresAt       float64    `json:"expiresAt"`
+	Bytes           float64    `json:"bytes"`
+	Error           string     `json:"error"`
+	Cors            *spaceCors `json:"cors"`
+	Labels          []string   `json:"labels"`
+}
+
+// spaceCors is a test Space's CORS (TestSpaceCors in
+// src/shared/api/testStorage.ts).
+type spaceCors struct {
+	Origins        []string `json:"origins"`
+	Methods        []string `json:"methods"`
+	AllowedHeaders []string `json:"allowedHeaders,omitempty"`
+	MaxAgeSeconds  *float64 `json:"maxAgeSeconds,omitempty"`
+}
+
+// corsLine is a Space's CORS as one line: GET, PUT from https://a, https://b.
+func corsLine(c *spaceCors) string {
+	return strings.Join(c.Methods, ", ") + " from " + strings.Join(c.Origins, ", ")
+}
+
+// corsBody is the CORS --origin/--method (or --cors-origin/--cors-method)
+// ask for: both given or neither (nil).
+func corsBody(a *args, origin, method string) (map[string]any, error) {
+	origins, methods := a.values[origin], a.values[method]
+	if len(origins) == 0 && len(methods) == 0 {
+		return nil, nil
+	}
+	if len(origins) == 0 || len(methods) == 0 {
+		return nil, usagef("%s and %s are given together", origin, method)
+	}
+	return map[string]any{"origins": origins, "methods": methods}, nil
 }
 
 func storage(env Env, argv []string) error {
@@ -86,7 +125,7 @@ func storage(env Env, argv []string) error {
 		return usagef("usage: %s (see `mason storage --help`)", storageLine)
 	}
 	action, rest := argv[0], argv[1:]
-	a, err := parseArgs(rest, valued("--region", "--ttl", "--name", "--out"), []string{"--json", "--deleted", "--no-wait"})
+	a, err := parseArgs(rest, valued("--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method", "--origin", "--method", "--label"), []string{"--json", "--deleted", "--no-wait", "--clear"})
 	if err != nil {
 		return err
 	}
@@ -95,6 +134,8 @@ func storage(env Env, argv []string) error {
 		return storageCreate(env, a)
 	case "list":
 		return storageList(env, a)
+	case "cors":
+		return storageCors(env, a)
 	case "delete":
 		return storageDelete(env, a)
 	}
@@ -130,7 +171,7 @@ func (a *args) only(action string, values, switches []string) error {
 }
 
 func storageCreate(env Env, a *args) error {
-	if err := a.only("create", []string{"--region", "--ttl", "--name", "--out"}, []string{"--json"}); err != nil {
+	if err := a.only("create", []string{"--region", "--ttl", "--name", "--out", "--cors-origin", "--cors-method", "--label"}, []string{"--json"}); err != nil {
 		return err
 	}
 	v, err := a.singles("--region", "--ttl", "--name", "--out")
@@ -139,9 +180,19 @@ func storageCreate(env Env, a *args) error {
 	}
 	region, ttl, name, out := v[0], v[1], v[2], v[3]
 	if region == "" || len(a.positional) != 0 {
-		return usagef("usage: mason storage create --region <r> [--ttl <hours>] [--name <name>] [--out <file>] [--json]")
+		return usagef("usage: mason storage create --region <r> [--ttl <hours>] [--name <name>] [--cors-origin <o>... --cors-method <m>...] [--label <l>...] [--out <file>] [--json]")
 	}
 	body := map[string]any{"region": region}
+	if labels := a.values["--label"]; len(labels) > 0 {
+		body["labels"] = labels
+	}
+	cors, err := corsBody(a, "--cors-origin", "--cors-method")
+	if err != nil {
+		return err
+	}
+	if cors != nil {
+		body["cors"] = cors
+	}
 	if ttl != "" {
 		hours, err := strconv.Atoi(ttl)
 		if err != nil {
@@ -209,6 +260,12 @@ func storageCreate(env Env, a *args) error {
 	w := env.Stdout
 	fmt.Fprintf(w, "Space %s in %s, until %s\n", s.Name, s.Region, utcMinute(s.ExpiresAt))
 	fmt.Fprintf(w, "endpoint %s\nbucket url %s\nkey id %s\n", s.Endpoint, s.BucketURL, s.AccessKeyID)
+	if s.Cors != nil {
+		fmt.Fprintf(w, "cors %s\n", corsLine(s.Cors))
+	}
+	if len(s.Labels) > 0 {
+		fmt.Fprintf(w, "labels %s\n", strings.Join(s.Labels, ", "))
+	}
 	if out != "" {
 		_, err = fmt.Fprintf(w, "Secret written to %s\n", out)
 		return err
@@ -272,19 +329,30 @@ func writeIndented(f *os.File, answer raw) error {
 }
 
 func storageList(env Env, a *args) error {
-	if err := a.only("list", nil, []string{"--json", "--deleted"}); err != nil {
+	if err := a.only("list", []string{"--label"}, []string{"--json", "--deleted"}); err != nil {
+		return err
+	}
+	label, err := a.single("--label")
+	if err != nil {
 		return err
 	}
 	if len(a.positional) != 0 {
-		return usagef("usage: mason storage list [--deleted] [--json]")
+		return usagef("usage: mason storage list [--deleted] [--label <l>] [--json]")
 	}
 	r, err := storageRemote(env, a)
 	if err != nil {
 		return err
 	}
-	path := testStoragePath
+	query := url.Values{}
 	if a.flags["--deleted"] {
-		path += "?deleted=1"
+		query.Set("deleted", "1")
+	}
+	if label != "" {
+		query.Set("label", label)
+	}
+	path := testStoragePath
+	if len(query) > 0 {
+		path += "?" + query.Encode()
 	}
 	var answer raw
 	if err := r.json("GET", path, nil, &answer); err != nil {
@@ -310,13 +378,13 @@ func storageList(env Env, a *args) error {
 // expiry in UTC.
 func spaceTable(w io.Writer, spaces []testSpace) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tREGION\tSTATE\tSIZE\tEXPIRES\tOWNER")
+	fmt.Fprintln(tw, "NAME\tREGION\tSTATE\tSIZE\tEXPIRES\tOWNER\tLABELS")
 	for _, s := range spaces {
 		owner := s.OwnerLabel
 		if owner == "" {
 			owner = s.Owner
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, s.Region, s.State, binarySize(s.Bytes), utcMinute(s.ExpiresAt), owner)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, s.Region, s.State, binarySize(s.Bytes), utcMinute(s.ExpiresAt), owner, orDash(strings.Join(s.Labels, ",")))
 	}
 	return tw.Flush()
 }
@@ -337,6 +405,50 @@ func binarySize(n float64) string {
 // utcMinute is a time in milliseconds as 2006-01-02 15:04Z, in UTC.
 func utcMinute(ms float64) string {
 	return time.UnixMilli(int64(ms)).UTC().Format("2006-01-02 15:04Z")
+}
+
+// storageCors changes a Space's CORS (--origin and --method) or clears it
+// (--clear), and prints what the Space now allows.
+func storageCors(env Env, a *args) error {
+	if err := a.only("cors", []string{"--origin", "--method"}, []string{"--clear", "--json"}); err != nil {
+		return err
+	}
+	const usage = "usage: mason storage cors <name> (--origin <o>... --method <m>... | --clear) [--json]"
+	if len(a.positional) != 1 {
+		return usagef(usage)
+	}
+	name := a.positional[0]
+	body, err := corsBody(a, "--origin", "--method")
+	if err != nil {
+		return err
+	}
+	if (body == nil) == !a.flags["--clear"] {
+		return usagef(usage)
+	}
+	if body == nil {
+		body = map[string]any{"origins": []string{}}
+	}
+	r, err := storageRemote(env, a)
+	if err != nil {
+		return err
+	}
+	var answer raw
+	if err := r.json("PUT", testStoragePath+"/"+url.PathEscape(name)+"/cors", body, &answer); err != nil {
+		return err
+	}
+	if a.flags["--json"] {
+		return printIndented(env.Stdout, answer)
+	}
+	var s testSpace
+	if err := json.Unmarshal(answer, &s); err != nil || s.Name == "" {
+		return fmt.Errorf("the test-storage answer is not a Space: %s", answer)
+	}
+	if s.Cors == nil {
+		_, err = fmt.Fprintf(env.Stdout, "%s has no CORS\n", s.Name)
+		return err
+	}
+	_, err = fmt.Fprintf(env.Stdout, "%s allows %s\n", s.Name, corsLine(s.Cors))
+	return err
 }
 
 func storageDelete(env Env, a *args) error {

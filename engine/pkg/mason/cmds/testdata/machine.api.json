@@ -1,5 +1,5 @@
 {
-  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image.",
+  "comment": "mason machine platforms: the platforms route's answers (written by hand, checked against the route by src/master/testMachinesApi.test.ts for the digitalocean pages below; read by machine_test.go). accounts names the cloud accounts the master holds for each exchange: do-test answers the pages, do-refused is refused 401. The test-machine exchanges (create through spendProject; accounts [] for each, create's request body not recorded) are written by hand in the TestMachine, TestMachine[], TestMachineLogs and TestMachineSpend shapes. A run that follows a machine asks for its logs again and again: logsSequence holds, for the create and createFailed runs, the logs exchanges in the order they are answered (the same path may answer more than once), each an exchange whose answer is one TestMachineLogs. do-test holds no address pair, so no offer has addressPair. showFailed is createFailed's machine once its init failed, and destroyed is create's machine once destroy ended it. The address exchanges (claim through releaseNone) are tm-abcdefghij, a ready machine in do-test's nyc3, and pair-1.example.com (203.0.113.10, nyc3), the only pair in the pool: claim takes it (with no name), claimAgain is refused, showPaired and listPaired answer it on the machine, release takes it off, and releaseNone finds none; addressesApi.test.ts checks them against the routes. restore is the restore route's 202 (POST /api/v2/test-machines/:id/restore, request body not recorded): show's machine restoring, with its restore running; showRestored is that machine once the restore is done (restore carries the machine's latest restore, absent when it has none). showFromSnapshot is a machine made from a snapshot with no init script (POST /api/v2/test-machines {fromSnapshot}): fromSnapshot is the snapshot it was made from, absent on a machine made from a base image. platformsRegion is the platforms route with ?region=ams3 and a request: the listing keeps the platforms offered in ams3 (every one, in these pages) and the request resolves among ams3's offers alone (without the region, debian resolves in nyc1). createRegionRefused is a create (POST /api/v2/test-machines, its body recorded) asking for sfo1, a region DigitalOcean lists as unavailable, so nothing is offered there. address is the machine's public IPv4 (TEST-NET-2), on every answer once DigitalOcean has given the droplet one: create and createFailed answer a machine still waiting for it, so they have none. Every platform lists cpuClasses, the CPU classes of the sizes offered for it (regular and premium-amd in these pages); every resolution names its size's cpuClass, and every machine answer its size (the slug; a fixture entry's name) and that size's cpuClass. platformsCpuClass is the resolution exchange with ?cpuClass=premium-amd: the listing keeps the platforms with a premium-amd size, each listing that class alone, and the cheapest premium-amd size meeting the minimums wins over the cheaper regular one. createCpuClassRefused is a create (its body recorded) asking for cpu-optimized, a class no size in these pages is of.",
   "digitalocean": {
     "regions": [
       {
@@ -436,6 +436,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -449,6 +453,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -462,6 +470,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -475,6 +487,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -488,6 +504,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -501,6 +521,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -514,6 +538,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -527,6 +555,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -540,6 +572,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -553,6 +589,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -566,6 +606,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -580,6 +624,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -594,6 +642,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -608,6 +660,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         }
       ],
@@ -635,6 +691,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -648,6 +708,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -661,6 +725,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -674,6 +742,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -687,6 +759,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -700,6 +776,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -713,6 +793,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -726,6 +810,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -739,6 +827,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -752,6 +844,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -765,6 +861,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -779,6 +879,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -793,6 +897,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -807,6 +915,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         }
       ],
@@ -817,6 +929,7 @@
         "provider": "digitalocean do-test",
         "region": "nyc1",
         "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "cores": 2,
         "memoryGb": 4,
         "diskGb": 80,
@@ -862,6 +975,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -875,6 +992,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -888,6 +1009,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -901,6 +1026,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -914,6 +1043,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -927,6 +1060,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -940,6 +1077,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -953,6 +1094,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -966,6 +1111,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -979,6 +1128,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -992,6 +1145,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -1006,6 +1163,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -1020,6 +1181,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         },
         {
@@ -1034,6 +1199,10 @@
           },
           "providers": [
             "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
           ]
         }
       ],
@@ -1067,6 +1236,576 @@
       ]
     }
   },
+  "platformsRegion": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms?region=ams3&request=debian",
+    "status": 200,
+    "answer": {
+      "platforms": [
+        {
+          "os": "almalinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "debian",
+          "version": "13",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "44",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "43",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "26.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "22.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "regular",
+            "premium-amd"
+          ]
+        }
+      ],
+      "skipped": 3,
+      "failed": [],
+      "resolution": {
+        "version": "13",
+        "provider": "digitalocean do-test",
+        "region": "ams3",
+        "size": "s-1vcpu-512mb-10gb",
+        "cpuClass": "regular",
+        "cores": 1,
+        "memoryGb": 0.5,
+        "diskGb": 10,
+        "priceHourly": 0.00595,
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": false,
+          "snapshot": true
+        }
+      }
+    }
+  },
+  "createRegionRefused": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "POST",
+    "path": "/api/v2/test-machines",
+    "body": {
+      "platform": {
+        "os": "debian",
+        "version": "*"
+      },
+      "ttlMinutes": 30,
+      "purpose": "p",
+      "region": "sfo1"
+    },
+    "status": 422,
+    "answer": {
+      "error": "No region sfo1 offers debian@*",
+      "failed": []
+    }
+  },
+  "platformsCpuClass": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "GET",
+    "path": "/api/v2/test-machines/platforms?cpuClass=premium-amd&minCores=2&minMemoryGb=4&request=ubuntu%40%3E%3D24.04+%3C26",
+    "status": 200,
+    "answer": {
+      "platforms": [
+        {
+          "os": "almalinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "almalinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "centos-stream",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "debian",
+          "version": "13",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "44",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "fedora",
+          "version": "43",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "10",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "9",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "rockylinux",
+          "version": "8",
+          "arch": "x64",
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "26.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "24.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        },
+        {
+          "os": "ubuntu",
+          "version": "22.04",
+          "arch": "x64",
+          "lts": true,
+          "capabilities": {
+            "publicIp": true,
+            "addressPair": false,
+            "snapshot": true
+          },
+          "providers": [
+            "digitalocean do-test"
+          ],
+          "cpuClasses": [
+            "premium-amd"
+          ]
+        }
+      ],
+      "skipped": 3,
+      "failed": [],
+      "resolution": {
+        "version": "24.04",
+        "provider": "digitalocean do-test",
+        "region": "nyc1",
+        "size": "s-2vcpu-4gb-amd",
+        "cpuClass": "premium-amd",
+        "cores": 2,
+        "memoryGb": 4,
+        "diskGb": 80,
+        "priceHourly": 0.04167,
+        "capabilities": {
+          "publicIp": true,
+          "addressPair": false,
+          "snapshot": true
+        }
+      }
+    }
+  },
+  "createCpuClassRefused": {
+    "accounts": [
+      "do-test"
+    ],
+    "method": "POST",
+    "path": "/api/v2/test-machines",
+    "body": {
+      "platform": {
+        "os": "debian",
+        "version": "*"
+      },
+      "ttlMinutes": 30,
+      "purpose": "p",
+      "cpuClass": "cpu-optimized"
+    },
+    "status": 422,
+    "answer": {
+      "error": "No cpu-optimized size for debian 13",
+      "failed": []
+    }
+  },
   "create": {
     "accounts": [],
     "method": "POST",
@@ -1083,6 +1822,8 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
@@ -1117,6 +1858,8 @@
       "memoryGb": 1,
       "diskGb": 25,
       "region": "nyc3",
+      "size": "vm-small",
+      "cpuClass": "regular",
       "provider": "fixture",
       "capabilities": {
         "publicIp": false,
@@ -1148,12 +1891,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "ready",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1184,12 +1930,15 @@
       "memoryGb": 1,
       "diskGb": 25,
       "region": "nyc3",
+      "size": "vm-small",
+      "cpuClass": "regular",
       "provider": "fixture",
       "capabilities": {
         "publicIp": false,
         "addressPair": false,
         "snapshot": false
       },
+      "address": "198.51.100.21",
       "state": "init-failed",
       "reason": "init script failed",
       "purpose": "nightly package check",
@@ -1218,12 +1967,15 @@
         "memoryGb": 4,
         "diskGb": 80,
         "region": "nyc3",
+        "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "provider": "digitalocean do-test",
         "capabilities": {
           "publicIp": true,
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "state": "ready",
         "purpose": "mason machine create devbox",
         "labels": [
@@ -1256,12 +2008,15 @@
         "memoryGb": 4,
         "diskGb": 80,
         "region": "nyc3",
+        "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "provider": "digitalocean do-test",
         "capabilities": {
           "publicIp": true,
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "state": "ready",
         "purpose": "mason machine create devbox",
         "labels": [
@@ -1286,12 +2041,15 @@
         "memoryGb": 1,
         "diskGb": 25,
         "region": "nyc3",
+        "size": "vm-small",
+        "cpuClass": "regular",
         "provider": "fixture",
         "capabilities": {
           "publicIp": false,
           "addressPair": false,
           "snapshot": false
         },
+        "address": "198.51.100.21",
         "state": "init-failed",
         "reason": "init script failed",
         "purpose": "nightly package check",
@@ -1352,12 +2110,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "destroying",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1388,12 +2149,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "destroyed",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1483,12 +2247,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "restoring",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1525,12 +2292,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "state": "ready",
       "purpose": "mason machine create devbox",
       "labels": [
@@ -1568,12 +2338,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.22",
       "state": "ready",
       "purpose": "e3",
       "labels": [
@@ -1731,12 +2504,15 @@
       "memoryGb": 4,
       "diskGb": 80,
       "region": "nyc3",
+      "size": "s-2vcpu-4gb",
+      "cpuClass": "regular",
       "provider": "digitalocean do-test",
       "capabilities": {
         "publicIp": true,
         "addressPair": true,
         "snapshot": true
       },
+      "address": "198.51.100.20",
       "addressPair": {
         "name": "pair-1.example.com",
         "ip": "203.0.113.10"
@@ -1772,12 +2548,15 @@
         "memoryGb": 4,
         "diskGb": 80,
         "region": "nyc3",
+        "size": "s-2vcpu-4gb",
+        "cpuClass": "regular",
         "provider": "digitalocean do-test",
         "capabilities": {
           "publicIp": true,
           "addressPair": true,
           "snapshot": true
         },
+        "address": "198.51.100.20",
         "addressPair": {
           "name": "pair-1.example.com",
           "ip": "203.0.113.10"

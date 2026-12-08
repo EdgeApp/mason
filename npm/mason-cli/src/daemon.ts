@@ -21,7 +21,12 @@ import {
 import { uploadPath } from './pack.js'
 import { ENV_DEVICE, readHubInfo, pidAlive, resolveName } from './runfiles.js'
 import { ensureDaemon, waitForExit, type SpawnOptions } from './spawn.js'
-import { devicePath, type DeviceBase, Transport } from './transport.js'
+import {
+  devicePath,
+  type DeviceBase,
+  Transport,
+  urlPrefix,
+} from './transport.js'
 import type {
   AttachOptions,
   BootOptions,
@@ -72,7 +77,10 @@ export interface ConnectOptions extends SpawnOptions {
    * `$MAESTRO_D_HUB` and, with no `url`, opens this machine's named daemon:
    * a program that also drives a hub sets it for the daemon it starts for
    * itself. `connect` still dials a `url` given beside it; `attach` hands
-   * that `url` to the device attach and never dials it.
+   * that `url` to the device attach and never dials it, unless it is a
+   * Mason target's (its path ends in `/api/v2/test-devices`) beside
+   * `hub: true`. `true` beside a `url` with a path is redundant: the url is
+   * the target.
    */
   hub?: string | true | false
   /** Connect through this home’s local hub socket. Never starts a process. */
@@ -81,6 +89,12 @@ export interface ConnectOptions extends SpawnOptions {
    * Connect to a daemon's TCP listener (`http://host:7788`) instead of the
    * local unix socket. Nothing is spawned in this mode. Unlike `hub`, calls
    * still send the working directory (a loopback daemon shares the disk).
+   *
+   * A url with a path is a target (a Mason master's or host's
+   * `https://<origin>/api/v2/test-devices`): every call goes to that path
+   * plus what follows the client's `/v1/`, as to a hub (no working
+   * directory; outputs fetched back), with `token` (an API key) as the
+   * bearer.
    */
   url?: string
   /**
@@ -88,6 +102,13 @@ export interface ConnectOptions extends SpawnOptions {
    * self-signed certificate. Default `$MAESTRO_D_CA`.
    */
   ca?: string | Buffer
+  /**
+   * The server's public key pin, `sha256//<base64>` as `masond status`
+   * prints it: every TLS connection is checked against it, in place of the
+   * certificate chain, before any request is sent. https:// only, not with
+   * `ca`.
+   */
+  pin?: string
   /** Aborts every request made through this handle. */
   signal?: AbortSignal
 }
@@ -267,18 +288,22 @@ export class Mason {
       return local
     }
     const name = resolveName(opts.daemon ?? opts.name)
+    // A url with a path is a target, in hub mode: a redundant hub: true
+    // beside it keeps it the target, as hub: false does.
+    const target = opts.url !== undefined && isTargetURL(opts.url)
     const hub =
-      opts.hub === false
+      opts.hub === false || (opts.hub === true && target)
         ? undefined
         : (opts.hub ??
           (opts.url ? undefined : process.env[ENV_HUB] || undefined))
     if (hub !== undefined || opts.url) {
       const url = hub !== undefined ? hubURL(hub) : (opts.url as string)
+      const hubMode = hub !== undefined || target
       const token = opts.token ?? (process.env[ENV_TOKEN] || undefined)
       const ca = readCA(opts.ca ?? (process.env[ENV_CA] || undefined))
-      const t = new Transport({ url, token, ca, hub: hub !== undefined })
+      const t = new Transport({ url, token, ca, pin: opts.pin, hub: hubMode })
       const d = new Mason(
-        hub !== undefined ? t.describe : name,
+        hubMode ? t.describe : name,
         t,
         false,
         baseURL(url),
@@ -316,6 +341,7 @@ export class Mason {
       hubSocket,
       url,
       ca,
+      pin,
       signal,
       spawn,
       idleTimeout,
@@ -331,12 +357,16 @@ export class Mason {
     // machine's daemon), url is handed to the device attach, which the
     // daemon keeps as the session's url without navigating to it (a web
     // start page is appId), and is never a daemon to dial; without one it
-    // is the daemon's address.
+    // is the daemon's address. A Mason target's url beside hub: true is
+    // the address too.
+    const masonTarget =
+      hub === true && url !== undefined && isMasonTargetURL(url)
     const pageURL =
-      typeof hub === 'string' ||
-      hub === true ||
-      hub === false ||
-      hubSocket === true
+      !masonTarget &&
+      (typeof hub === 'string' ||
+        hub === true ||
+        hub === false ||
+        hubSocket === true)
     const d = await Mason.connect({
       daemon,
       name,
@@ -344,6 +374,7 @@ export class Mason {
       hubSocket,
       url: pageURL ? undefined : url,
       ca,
+      pin,
       signal,
       spawn,
       idleTimeout,
@@ -812,6 +843,18 @@ export class Mason {
       }
     }
     return [...devices.values()]
+  }
+
+  /**
+   * The hub's leases and reservations this caller may see
+   * (`GET /v1/leases`; on a target, `…/test-devices/leases`).
+   */
+  async leases(opts: { signal?: AbortSignal } = {}): Promise<Lease[]> {
+    const res = await this.transport.json<Envelope & { leases?: Lease[] }>(
+      '/v1/leases',
+      { signal: this.sig(opts.signal) },
+    )
+    return res.leases ?? []
   }
 
   /** One device by id. */
@@ -1367,6 +1410,28 @@ function readCA(ca: string | Buffer | undefined): string | Buffer | undefined {
       cause: err,
     })
   }
+}
+
+/** The path Mason serves a node's test devices under. */
+const TEST_DEVICES_PATH = '/api/v2/test-devices'
+
+/** The path of a url (`host:port` is http://), trailing slashes removed. */
+function urlPath(url: string): string {
+  try {
+    return urlPrefix(new URL(url.includes('://') ? url : `http://${url}`))
+  } catch {
+    return ''
+  }
+}
+
+/** True for a url with a path: a target, reached in hub mode. */
+function isTargetURL(url: string): boolean {
+  return urlPath(url) !== ''
+}
+
+/** True for a url whose path ends in Mason's `/api/v2/test-devices`. */
+function isMasonTargetURL(url: string): boolean {
+  return urlPath(url).endsWith(TEST_DEVICES_PATH)
 }
 
 /** A base URL as the CLI keys leases.json by it: no trailing slash, http:// when bare. */

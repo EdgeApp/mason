@@ -6,7 +6,12 @@ import {
   asString,
   asValue,
 } from 'cleaners'
-import { asTestMachineState, type TestMachineState } from './testMachines.js'
+import {
+  asTestMachineCpuClass,
+  asTestMachineState,
+  type TestMachineCpuClass,
+  type TestMachineState,
+} from './testMachines.js'
 
 /**
  * `GET /api/v2/snapshots` (`?machine=<id>`, `?deleted=1`), master only
@@ -30,6 +35,34 @@ export const testMachineSnapshotsPath = (machine: string): string =>
  */
 export const testMachineRestorePath = (machine: string): string =>
   `/api/v2/test-machines/${encodeURIComponent(machine)}/restore`
+
+/**
+ * `POST /api/v2/snapshots/:id/regions` `{region}` (`testMachines.lease`):
+ * copies an available snapshot to another region of its account (202, the
+ * snapshot with the copy `running` first in `transfers`); its `regions`
+ * gains the region when the copy is done.
+ */
+export const testSnapshotRegionsPath = (snapshot: string): string =>
+  `${testSnapshotPath(snapshot)}/regions`
+
+/** What `POST /api/v2/snapshots/:id/regions` takes. */
+export interface TestSnapshotTransferRequest {
+  /** A region slug of the snapshot's account, as `sfo3`. */
+  region: string
+}
+
+/** A copy's state: `running` until the provider's action ends. */
+export type TestSnapshotTransferState = 'running' | 'done' | 'failed'
+
+/** One copy of a snapshot to another region. Times are milliseconds since the epoch. */
+export interface TestSnapshotTransfer {
+  region: string
+  state: TestSnapshotTransferState
+  /** Why it failed: the provider's sentence, or the master's. */
+  reason?: string
+  startedAt: number
+  endedAt?: number
+}
 
 /** A snapshot's state. `failed`, `deleting` and `deleted` hold no name. */
 export type TestSnapshotState =
@@ -88,6 +121,8 @@ export interface TestSnapshot {
   regions: string[]
   /** The machine's size slug. */
   size: string
+  /** That size's CPU class. */
+  cpuClass: TestMachineCpuClass
   sizeGb?: number
   /** The smallest disk a machine made from it may have. */
   minDiskGb?: number
@@ -105,9 +140,11 @@ export interface TestSnapshot {
   creator: string
   createdAt: number
   completedAt?: number
-  /** Taking, restoring from and creating from it each set this to now + its TTL. */
+  /** Taking, restoring from, creating from and copying it each set this to now + its TTL. */
   expiresAt: number
   deletedAt?: number
+  /** Its copies to other regions, newest first; absent when none was asked for. */
+  transfers?: TestSnapshotTransfer[]
 }
 
 export const asTestSnapshotState = asValue(
@@ -127,6 +164,7 @@ export const asTestSnapshot = asObject<TestSnapshot>({
   region: asString,
   regions: asArray(asString),
   size: asString,
+  cpuClass: asTestMachineCpuClass,
   sizeGb: asOptional(asNumber),
   minDiskGb: asOptional(asNumber),
   mode: asValue('live', 'stop'),
@@ -140,6 +178,17 @@ export const asTestSnapshot = asObject<TestSnapshot>({
   completedAt: asOptional(asNumber),
   expiresAt: asNumber,
   deletedAt: asOptional(asNumber),
+  transfers: asOptional(
+    asArray(
+      asObject<TestSnapshotTransfer>({
+        region: asString,
+        state: asValue('running', 'done', 'failed'),
+        reason: asOptional(asString),
+        startedAt: asNumber,
+        endedAt: asOptional(asNumber),
+      }),
+    ),
+  ),
 })
 
 export const asTestSnapshots = asArray(asTestSnapshot)

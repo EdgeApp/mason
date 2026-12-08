@@ -11,6 +11,7 @@ import { localOperator } from './roles.js'
 import {
   asAddressCandidates,
   asAddressClaim,
+  asAddressPair,
   asAddressPairs,
   asAddressReleased,
   asAddressRemoved,
@@ -145,6 +146,9 @@ describe('The address routes', function () {
       'removeUnknown',
       'listEmpty',
       'importBoth',
+      'labels',
+      'listLabel',
+      'labelsCleared',
       'listHeld',
       'spendMonth',
       'spendBadMonth',
@@ -214,9 +218,11 @@ describe('The address routes', function () {
           ? asAddressCandidates
           : name === 'remove'
             ? asAddressRemoved
-            : name.startsWith('spend')
-              ? asAddressSpend
-              : asAddressPairs)(reply.json)
+            : name.startsWith('labels')
+              ? asAddressPair
+              : name.startsWith('spend')
+                ? asAddressSpend
+                : asAddressPairs)(reply.json)
     }
     await empty()
   })
@@ -272,6 +278,109 @@ describe('The address routes', function () {
       (await call('GET', '/api/v2/addresses?available=1')).json,
       { pairs: [] },
     )
+  })
+
+  it('U4.1 sets and clears a pair’s labels with testMachines.manage, checked before the body, audited; 400 per bad label, 404 unknown', async () => {
+    const master = c.master.master!
+    const since = (
+      master.database.db.prepare('SELECT max(id) AS id FROM audit').get() as {
+        id: number
+      }
+    ).id
+    await call('POST', '/api/v2/addresses', {
+      names: ['pair-1.example.com', 'pair-2.example.com'],
+    })
+    const route = '/api/v2/addresses/pair-1.example.com/labels'
+    // A body that is not JSON is never read without the permission.
+    for (const key of [keys.lease, keys.manager, keys.developer]) {
+      const reply = await c.api('PUT', route, '{not json', key)
+      assert.equal(reply.status, 403, reply.text)
+    }
+    assert.equal(
+      (await call('PUT', route, { labels: ['a'] }, 'nope')).status,
+      401,
+    )
+    const set = await call('PUT', route, {
+      labels: ['slice-a', 'slice-a', 'ci:e2e'],
+    })
+    assert.equal(set.status, 200, set.text)
+    assert.deepEqual(set.json.labels, ['slice-a', 'ci:e2e'])
+    asAddressPair(set.json)
+    for (const [body, status, sentence] of [
+      [{ labels: ['Bad'] }, 400, /^The label Bad is 1 to 60 lower-case/],
+      [{ labels: 'a' }, 400, /^A labels request is \{labels\}, a list$/],
+      [
+        { labels: Array.from({ length: 11 }, (_, i) => `l${i}`) },
+        400,
+        /^An address pair has at most 10 labels$/,
+      ],
+    ] as Array<[Json, number, RegExp]>) {
+      const reply = await call('PUT', route, body)
+      assert.equal(reply.status, status, reply.text)
+      assert.match(reply.json.error, sentence)
+    }
+    const unknown = await call(
+      'PUT',
+      '/api/v2/addresses/nope.example.com/labels',
+      { labels: ['a'] },
+    )
+    assert.equal(unknown.status, 404)
+    assert.equal(unknown.json.error, 'No address pair nope.example.com')
+    // A held pair takes labels too.
+    insertClaim(
+      master.database.db,
+      'pair-2.example.com',
+      '203.0.113.11',
+      'do-test',
+      'tm-cdefghijkl',
+      'assigned',
+    )
+    const held = await call(
+      'PUT',
+      '/api/v2/addresses/pair-2.example.com/labels',
+      {
+        labels: ['slice-a'],
+      },
+    )
+    assert.equal(held.status, 200, held.text)
+    assert.equal(held.json.state, 'assigned')
+    const labelled = await call(
+      'GET',
+      '/api/v2/addresses?label=slice-a',
+      undefined,
+      keys.lease,
+    )
+    assert.deepEqual(
+      labelled.json.pairs.map((pair: Json) => pair.name),
+      ['pair-1.example.com', 'pair-2.example.com'],
+    )
+    assert.deepEqual(
+      (
+        await call('GET', '/api/v2/addresses?label=slice-a&available=1')
+      ).json.pairs.map((pair: Json) => pair.name),
+      ['pair-1.example.com'],
+    )
+    for (const [query, sentence] of [
+      ['label=Bad', 'label is an address pair label'],
+      ['label=a&label=b', 'label is given once'],
+    ]) {
+      const reply = await call('GET', `/api/v2/addresses?${query}`)
+      assert.equal(reply.status, 400, query)
+      assert.equal(reply.json.error, sentence, query)
+    }
+    const cleared = await call('PUT', route, { labels: [] })
+    assert.equal(cleared.status, 200)
+    assert.equal('labels' in cleared.json, false)
+    const rows = master.database.db
+      .prepare(
+        "SELECT target,via FROM audit WHERE action='addressPair.labels' AND id>? ORDER BY id",
+      )
+      .all(since) as Array<{ target: string; via: string }>
+    assert.deepEqual(
+      rows.map((row) => row.target),
+      ['pair-1.example.com', 'pair-2.example.com', 'pair-1.example.com'],
+    )
+    await empty()
   })
 
   it('reads its queries and bodies', async () => {

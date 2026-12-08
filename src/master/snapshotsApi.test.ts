@@ -55,6 +55,7 @@ const required = (value: Json): string[] =>
           'deletedVia',
           'completedAt',
           'deletedAt',
+          'transfers',
         ].includes(key),
     )
     .sort()
@@ -159,6 +160,7 @@ describe('The snapshot routes', function () {
       ['GET', '/api/v2/snapshots', undefined],
       ['GET', '/api/v2/snapshots/ts-aaaaaaaaaa', undefined],
       ['DELETE', '/api/v2/snapshots/ts-aaaaaaaaaa', undefined],
+      ['POST', '/api/v2/snapshots/ts-aaaaaaaaaa/regions', { region: 7 }],
     ] as const) {
       const reply = await api(method, route, body, keys.developer)
       assert.equal(reply.status, 403, `${method} ${route}: ${reply.text}`)
@@ -487,6 +489,167 @@ describe('The snapshot routes', function () {
       .all()
       .map((row) => ({ ...row }))
     assert.deepEqual(audit, [{ target: id }])
+  })
+
+  it('U5.1 U5.9 transfer copies a snapshot to another region: 202 running, then done with the region, or failed; each refusal with its status, in the shapes snapshot.api.json records', async () => {
+    const id = await machine()
+    const taken = await api('POST', `/api/v2/test-machines/${id}/snapshots`, {
+      name: 'route-transfer',
+    })
+    await until(taken.json.id, 'available')
+    const sid = taken.json.id as string
+    const keysOf = (value: Json): string[] => Object.keys(value).sort()
+    cloud.holdActions.add('transfer')
+    const started = await api(
+      'POST',
+      `/api/v2/snapshots/route-transfer/regions`,
+      {
+        region: 'sfo3',
+      },
+    )
+    assert.equal(started.status, recorded.transfer!.status, started.text)
+    asTestSnapshot(started.json)
+    assert.deepEqual(keysOf(started.json), keysOf(recorded.transfer!.answer))
+    assert.deepEqual(
+      keysOf(started.json.transfers[0]),
+      keysOf(recorded.transfer!.answer.transfers[0]),
+    )
+    assert.equal(started.json.transfers[0].state, 'running')
+    const running = await api('GET', `/api/v2/snapshots/${sid}`)
+    assert.deepEqual(
+      keysOf(running.json),
+      keysOf(recorded.transferring!.answer),
+    )
+    // Each refusal while it runs, and after.
+    const copying = await api('POST', `/api/v2/snapshots/${sid}/regions`, {
+      region: 'sfo3',
+    })
+    assert.equal(copying.status, 409)
+    assert.deepEqual(copying.json, {
+      error: `Snapshot ${sid} is being copied to sfo3`,
+    })
+    const held = await api('DELETE', `/api/v2/snapshots/${sid}`)
+    assert.equal(held.status, 409)
+    assert.deepEqual(held.json, {
+      error: `Snapshot ${sid} is being copied to sfo3`,
+    })
+    cloud.holdActions.clear()
+    for (const action of cloud.actions.values())
+      if (action.status === 'in-progress') cloud.release(action.actionId)
+    const end = Date.now() + 20_000
+    let done: Json
+    for (;;) {
+      done = (await api('GET', `/api/v2/snapshots/${sid}`)).json
+      if (done.transfers[0].state !== 'running') break
+      if (Date.now() > end)
+        throw new Error(`never copied: ${JSON.stringify(done)}`)
+      await delay(20)
+    }
+    assert.equal(done.transfers[0].state, 'done')
+    assert.deepEqual(done.regions, ['nyc3', 'sfo3'])
+    assert.deepEqual(keysOf(done), keysOf(recorded.transferred!.answer))
+    assert.deepEqual(
+      keysOf(done.transfers[0]),
+      keysOf(recorded.transferred!.answer.transfers[0]),
+    )
+    for (const [route, body, status, sentence] of [
+      [
+        `/api/v2/snapshots/${sid}/regions`,
+        { region: 'sfo3' },
+        409,
+        `Snapshot ${sid} is already in sfo3`,
+      ],
+      [
+        `/api/v2/snapshots/${sid}/regions`,
+        { region: 'fra1' },
+        422,
+        'do-test has no region fra1',
+      ],
+      [
+        '/api/v2/snapshots/ts-aaaaaaaaaa/regions',
+        { region: 'sfo3' },
+        404,
+        'No snapshot ts-aaaaaaaaaa',
+      ],
+      [
+        `/api/v2/snapshots/${sid}/regions`,
+        { region: 'SFO3' },
+        400,
+        'region is a region slug, as sfo3',
+      ],
+      [
+        `/api/v2/snapshots/${sid}/regions`,
+        { region: 'sfo3', to: 1 },
+        400,
+        'A transfer request has no field to',
+      ],
+    ] as const) {
+      const reply = await api('POST', route, body)
+      assert.equal(reply.status, status, reply.text)
+      assert.deepEqual(reply.json, { error: sentence })
+    }
+    // A copy whose action errors is failed with the provider's sentence.
+    c.master
+      .master!.database.db.prepare(
+        'UPDATE test_snapshots SET regions=\'["nyc3"]\' WHERE id=?',
+      )
+      .run(sid)
+    cloud.errorActions.add('transfer')
+    try {
+      const failing = await api('POST', `/api/v2/snapshots/${sid}/regions`, {
+        region: 'sfo3',
+      })
+      assert.equal(failing.status, 202, failing.text)
+      let failed: Json
+      for (;;) {
+        failed = (await api('GET', `/api/v2/snapshots/${sid}`)).json
+        if (failed.transfers[0].state !== 'running') break
+        if (Date.now() > end) throw new Error('never failed')
+        await delay(20)
+      }
+      assert.equal(failed.transfers[0].state, 'failed')
+      assert.match(
+        failed.transfers[0].reason,
+        /^DigitalOcean action \d+ failed$/,
+      )
+      assert.deepEqual(failed.regions, ['nyc3'])
+      assert.deepEqual(keysOf(failed), keysOf(recorded.transferFailed!.answer))
+      assert.deepEqual(
+        keysOf(failed.transfers[0]),
+        keysOf(recorded.transferFailed!.answer.transfers[0]),
+      )
+    } finally {
+      cloud.errorActions.clear()
+    }
+    // A spent budget is 409 before anything else.
+    const master = c.master.master!
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 0,
+      pools: [],
+    })
+    try {
+      const spent = await api(
+        'POST',
+        '/api/v2/snapshots/ts-aaaaaaaaaa/regions',
+        {
+          region: 'sfo3',
+        },
+      )
+      assert.equal(spent.status, 409, spent.text)
+      assert.equal(spent.json.error, 'The monthly cloud budget of $0 is spent')
+    } finally {
+      await master.settings.set(localOperator, 'cloud', {
+        monthlyBudget: 200,
+        pools: [],
+      })
+    }
+    const audit = master.database.db
+      .prepare(
+        "SELECT target FROM audit WHERE action='testSnapshot.transfer' ORDER BY id",
+      )
+      .all()
+      .map((row) => ({ ...row }))
+    assert.deepEqual(audit, [{ target: sid }, { target: sid }])
   })
 
   it('records every exchange in a shape the routes answer', () => {

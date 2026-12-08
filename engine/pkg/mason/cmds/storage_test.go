@@ -159,6 +159,121 @@ func TestStorageCreate(t *testing.T) {
 	})
 }
 
+// TestStorageCors (U6.8): create's --cors-origin/--cors-method body, cors
+// with --origin/--method and with --clear, against the recorded answers
+// testStorageApi.test.ts checks against the route (U6.9).
+func TestStorageCors(t *testing.T) {
+	path := "/api/v2/test-storage/mason-ts-0123456789abcdef/cors"
+	t.Run("create sends cors and prints it", func(t *testing.T) {
+		api := newFakeAPI(t, []exchange{{Method: "POST", Path: "/api/v2/test-storage", Body: json.RawMessage(`{"region":"sfo3","cors":{"origins":["https://example.com"],"methods":["GET","PUT"]}}`), Status: 201, Answer: storageFixture(t, "created-cors.json")}})
+		env, argv := storageEnv(t, api, "storage", "create", "--region", "sfo3", "--cors-origin", "https://example.com", "--cors-method", "GET", "--cors-method", "PUT")
+		out, err := runCmd(env, argv...)
+		if want := string(storageFixture(t, "create-cors.golden")); err != nil || out != want {
+			t.Errorf("create --cors-* = %v\n%s\nwant\n%s", err, out, want)
+		}
+	})
+	t.Run("cors sets the origins and methods", func(t *testing.T) {
+		api := newFakeAPI(t, []exchange{{Method: "PUT", Path: path, Body: json.RawMessage(`{"origins":["https://app.example.com","http://localhost:3000"],"methods":["GET","HEAD","PUT"]}`), Status: 200, Answer: storageFixture(t, "cors.json")}})
+		env, argv := storageEnv(t, api, "storage", "cors", "mason-ts-0123456789abcdef", "--origin", "https://app.example.com", "--method", "GET", "--origin", "http://localhost:3000", "--method", "HEAD", "--method", "PUT")
+		out, err := runCmd(env, argv...)
+		if want := "mason-ts-0123456789abcdef allows GET, HEAD, PUT from https://app.example.com, http://localhost:3000\n"; err != nil || out != want {
+			t.Errorf("cors = %v %q, want %q", err, out, want)
+		}
+	})
+	t.Run("--clear sends no origins", func(t *testing.T) {
+		cleared := storageFixture(t, "cors-cleared.json")
+		api := newFakeAPI(t, []exchange{
+			{Method: "PUT", Path: path, Body: json.RawMessage(`{"origins":[]}`), Status: 200, Answer: cleared},
+			{Method: "PUT", Path: path, Body: json.RawMessage(`{"origins":[]}`), Status: 200, Answer: cleared},
+		})
+		env, argv := storageEnv(t, api, "storage", "cors", "mason-ts-0123456789abcdef", "--clear")
+		out, err := runCmd(env, argv...)
+		if want := "mason-ts-0123456789abcdef has no CORS\n"; err != nil || out != want {
+			t.Errorf("cors --clear = %v %q, want %q", err, out, want)
+		}
+		out, err = runCmd(env, append(argv, "--json")...)
+		if err != nil || !jsonEqual(t, []byte(out), cleared) {
+			t.Errorf("cors --clear --json = %v\n%s", err, out)
+		}
+	})
+	t.Run("a refusal exits 1 with the master's sentence", func(t *testing.T) {
+		sentence := "Test Space mason-ts-0123456789abcdef is deleting; its CORS changes only while it is ready"
+		answer, _ := json.Marshal(map[string]string{"error": sentence})
+		api := newFakeAPI(t, []exchange{{Method: "PUT", Path: path, Body: json.RawMessage(`{"origins":[]}`), Status: 409, Answer: answer}})
+		env, argv := storageEnv(t, api, "storage", "cors", "mason-ts-0123456789abcdef", "--clear")
+		if _, err := runCmd(env, argv...); exitCode(err) != 1 || !strings.Contains(err.Error(), sentence) {
+			t.Errorf("refused cors: %v", err)
+		}
+	})
+	t.Run("an answer that is not a Space", func(t *testing.T) {
+		api := newFakeAPI(t, []exchange{{Method: "PUT", Path: path, Body: json.RawMessage(`{"origins":[]}`), Status: 200, Answer: []byte(`{}`)}})
+		env, argv := storageEnv(t, api, "storage", "cors", "mason-ts-0123456789abcdef", "--clear")
+		if _, err := runCmd(env, argv...); exitCode(err) != 1 || !strings.Contains(err.Error(), "is not a Space") {
+			t.Errorf("not a Space: %v", err)
+		}
+	})
+}
+
+// TestStorageLabels (U9.6): create's --label body and labels line, list
+// --label's query and the LABELS column, against the recorded answers
+// testStorageApi.test.ts checks against the route (U9.5).
+func TestStorageLabels(t *testing.T) {
+	t.Run("create sends labels and prints them", func(t *testing.T) {
+		created := storageFixture(t, "created-labels.json")
+		api := newFakeAPI(t, []exchange{
+			{Method: "POST", Path: "/api/v2/test-storage", Body: json.RawMessage(`{"region":"sfo3","labels":["ci","run:42"]}`), Status: 201, Answer: created},
+			{Method: "POST", Path: "/api/v2/test-storage", Body: json.RawMessage(`{"region":"sfo3","labels":["ci","run:42"]}`), Status: 201, Answer: created},
+		})
+		env, argv := storageEnv(t, api, "storage", "create", "--region", "sfo3", "--label", "ci", "--label", "run:42")
+		out, err := runCmd(env, argv...)
+		if want := string(storageFixture(t, "create-labels.golden")); err != nil || out != want {
+			t.Errorf("create --label = %v\n%s\nwant\n%s", err, out, want)
+		}
+		out, err = runCmd(env, append(argv, "--json")...)
+		if err != nil || !jsonEqual(t, []byte(out), created) {
+			t.Errorf("create --label --json = %v\n%s", err, out)
+		}
+	})
+	t.Run("a create without --label sends none", func(t *testing.T) {
+		api := newFakeAPI(t, []exchange{{Method: "POST", Path: "/api/v2/test-storage", Body: json.RawMessage(`{"region":"sfo3"}`), Status: 201, Answer: storageFixture(t, "created.json")}})
+		env, argv := storageEnv(t, api, "storage", "create", "--region", "sfo3")
+		if out, err := runCmd(env, argv...); err != nil || strings.Contains(out, "labels") {
+			t.Errorf("create = %v\n%s", err, out)
+		}
+	})
+	t.Run("list --label sends the label and shows LABELS", func(t *testing.T) {
+		labelled := storageFixture(t, "list-label.json")
+		api := newFakeAPI(t, []exchange{
+			{Method: "GET", Path: "/api/v2/test-storage?label=ci", Status: 200, Answer: labelled},
+			{Method: "GET", Path: "/api/v2/test-storage?deleted=1&label=run%3A42", Status: 200, Answer: labelled},
+			{Method: "GET", Path: "/api/v2/test-storage?label=none", Status: 200, Answer: []byte(`{"spaces":[]}`)},
+		})
+		env, argv := storageEnv(t, api, "storage", "list", "--label", "ci")
+		out, err := runCmd(env, argv...)
+		want := string(storageFixture(t, "list-label.golden"))
+		if err != nil || out != want {
+			t.Errorf("list --label = %v\n%s\nwant\n%s", err, out, want)
+		}
+		env, argv = storageEnv(t, api, "storage", "list", "--deleted", "--label", "run:42")
+		if out, err = runCmd(env, argv...); err != nil || out != want {
+			t.Errorf("list --deleted --label = %v\n%s", err, out)
+		}
+		env, argv = storageEnv(t, api, "storage", "list", "--label", "none")
+		if out, err = runCmd(env, argv...); err != nil || out != "No test Spaces\n" {
+			t.Errorf("list --label none = %v %q", err, out)
+		}
+	})
+	t.Run("a refused label exits 1 with the master's sentence", func(t *testing.T) {
+		sentence := "The label mason-x starts with mason-, which Mason keeps for its own tags"
+		answer, _ := json.Marshal(map[string]string{"error": sentence})
+		api := newFakeAPI(t, []exchange{{Method: "POST", Path: "/api/v2/test-storage", Body: json.RawMessage(`{"region":"sfo3","labels":["mason-x"]}`), Status: 400, Answer: answer}})
+		env, argv := storageEnv(t, api, "storage", "create", "--region", "sfo3", "--label", "mason-x")
+		if _, err := runCmd(env, argv...); exitCode(err) != 1 || !strings.Contains(err.Error(), sentence) {
+			t.Errorf("refused label: %v", err)
+		}
+	})
+}
+
 func TestStorageCreateTimeout(t *testing.T) {
 	if createTimeout != 270*time.Second || createTimeout >= 5*time.Minute {
 		t.Errorf("createTimeout = %s: it must be 270s, below the 5-minute http.Client Timeout that client.New sets, so its sentence fires first", createTimeout)
@@ -254,6 +369,20 @@ func TestStorageUsage(t *testing.T) {
 		{"storage", "delete"},
 		{"storage", "delete", "a", "b"},
 		{"storage", "delete", "a", "--json"},
+		{"storage", "create", "--region", "sfo3", "--cors-origin", "https://a.example"},
+		{"storage", "create", "--region", "sfo3", "--cors-method", "GET"},
+		{"storage", "create", "--region", "sfo3", "--origin", "https://a.example", "--method", "GET"},
+		{"storage", "cors"},
+		{"storage", "cors", "a"},
+		{"storage", "cors", "a", "b", "--clear"},
+		{"storage", "cors", "a", "--origin", "https://a.example"},
+		{"storage", "cors", "a", "--method", "GET"},
+		{"storage", "cors", "a", "--clear", "--origin", "https://a.example", "--method", "GET"},
+		{"storage", "cors", "a", "--cors-origin", "https://a.example", "--cors-method", "GET"},
+		{"storage", "cors", "a", "--clear", "--no-wait"},
+		{"storage", "list", "--label", "a", "--label", "b"},
+		{"storage", "cors", "a", "--clear", "--label", "x"},
+		{"storage", "delete", "a", "--label", "x"},
 	} {
 		if _, err := runCmd(env, append(argv, remote...)...); exitCode(err) != 2 {
 			t.Errorf("%v: exit %d, %v", argv, exitCode(err), err)

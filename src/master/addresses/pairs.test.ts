@@ -1191,6 +1191,30 @@ describe('The address pool', function () {
       )
     })
 
+    it('refuses a named pair in another region than the request’s, naming its region', () => {
+      // pair-3 is in sfo3.
+      const same = pairs.filter(
+        request({ addressPairName: 'pair-3.example.com', region: 'sfo3' }),
+      )!
+      assert.equal(
+        same.holds(provider('digitalocean', 'do-a'), offer('sfo3')),
+        true,
+      )
+      assert.throws(
+        () =>
+          pairs.filter(
+            request({ addressPairName: 'pair-3.example.com', region: 'nyc3' }),
+          ),
+        machineRefused('Address pair pair-3.example.com is in sfo3, not nyc3'),
+      )
+      // Without a name the region is resolution's to apply: the filter is unchanged.
+      const any = pairs.filter(request({ region: 'nyc3' }))!
+      assert.equal(
+        any.holds(provider('digitalocean', 'do-a'), offer('sfo3')),
+        true,
+      )
+    })
+
     it('holds the pair in the machine’s transaction, or refuses and writes nothing', () => {
       insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
       pairs.hold(
@@ -2634,6 +2658,266 @@ describe('The address pool', function () {
       await reaper.tick()
       await pairs.reaped()
       assert.equal(listings, 2)
+    })
+  })
+
+  describe('labels', () => {
+    const lease: Actor = { role: 'manager', label: 'key:k1' }
+    const request = (extra: Partial<MachineRequest> = {}): MachineRequest => ({
+      os: 'ubuntu',
+      version: '*',
+      ttlMinutes: 30,
+      purpose: 'p',
+      labels: [],
+      addressPair: true,
+      ...extra,
+    })
+    const offer = (region: string): PlatformOffer => ({
+      os: 'ubuntu',
+      version: '24.04',
+      arch: 'x64',
+      image: 'ubuntu-24-04-x64',
+      region,
+      sizes: [],
+      capabilities: { publicIp: true, addressPair: true, snapshot: true },
+      reach: 'inbound',
+    })
+    const doA = { name: 'digitalocean', account: 'do-a' } as MachineProvider
+    const machineRefused =
+      (sentence: string) =>
+      (error: unknown): boolean => {
+        assert(error instanceof MachineRefusal, String(error))
+        assert.equal(error.status, 422)
+        assert.equal(error.message, sentence)
+        return true
+      }
+    const labelsOf = (): Record<string, string[] | undefined> =>
+      Object.fromEntries(pairs.pool().map((pair) => [pair.name, pair.labels]))
+    beforeEach(async () => {
+      await pairs.import(manager, {
+        names: [
+          'pair-1.example.com',
+          'pair-2.example.com',
+          'pair-3.example.com',
+        ],
+      })
+    })
+
+    it('U4.1 replaces and clears a pair’s labels in any state, audited, and answers the pair', () => {
+      const before = edits
+      assert.deepEqual(
+        pairs.setLabels(manager, 'pair-2.example.com', {
+          labels: ['slice-a', 'ci:e2e', 'slice-a'],
+        }),
+        {
+          name: 'pair-2.example.com',
+          ip: '203.0.113.11',
+          account: 'do-a',
+          region: 'nyc3',
+          state: 'free',
+          labels: ['slice-a', 'ci:e2e'],
+        },
+      )
+      assert.equal(edits, before + 1)
+      insertClaim(
+        database.db,
+        'pair-2.example.com',
+        '203.0.113.11',
+        'do-a',
+        'm-1',
+        'assigned',
+      )
+      const held = pairs.setLabels(manager, 'pair-2.example.com', {
+        labels: ['slice-b'],
+      })
+      assert.equal(held.state, 'assigned')
+      assert.deepEqual(held.labels, ['slice-b'])
+      const cleared = pairs.setLabels(manager, 'pair-2.example.com', {
+        labels: [],
+      })
+      assert.equal(cleared.labels, undefined)
+      assert.equal(labelsOf()['pair-2.example.com'], undefined)
+      assert.deepEqual(
+        audit().filter((row) => row.startsWith('addressPair.labels')),
+        [
+          'addressPair.labels pair-2.example.com',
+          'addressPair.labels pair-2.example.com',
+          'addressPair.labels pair-2.example.com',
+        ],
+      )
+    })
+
+    it('U4.1 refuses each bad body with 400 and an unknown pair with 404, writing nothing', () => {
+      pairs.setLabels(manager, 'pair-1.example.com', { labels: ['keep'] })
+      const shape = 'A labels request is {labels}, a list'
+      const bad = (label: string): string =>
+        `The label ${label} is 1 to 60 lower-case letters, digits, colons, hyphens or underscores, starting with a letter or digit`
+      for (const [body, sentence] of [
+        [undefined, shape],
+        [null, shape],
+        [[], shape],
+        [{}, shape],
+        [{ labels: 'a' }, shape],
+        [{ labels: [], other: 1 }, shape],
+        [
+          { labels: Array.from({ length: 11 }, (_, i) => `l${i}`) },
+          'An address pair has at most 10 labels',
+        ],
+        [{ labels: ['Upper'] }, bad('Upper')],
+        [{ labels: [''] }, bad('')],
+        [{ labels: ['-lead'] }, bad('-lead')],
+        [{ labels: ['a'.repeat(61)] }, bad('a'.repeat(60))],
+        [{ labels: [7] }, bad('7')],
+        [{ labels: ['a b'] }, bad('a b')],
+      ] as Array<[unknown, string]>)
+        assert.throws(
+          () => pairs.setLabels(manager, 'pair-1.example.com', body),
+          refused(400, sentence),
+        )
+      assert.doesNotThrow(() =>
+        pairs.setLabels(manager, 'pair-1.example.com', {
+          labels: Array.from({ length: 10 }, (_, i) => `l${i}`),
+        }),
+      )
+      pairs.setLabels(manager, 'pair-1.example.com', { labels: ['keep'] })
+      assert.throws(
+        () => pairs.setLabels(manager, 'nope.example.com', { labels: ['a'] }),
+        refused(404, 'No address pair nope.example.com'),
+      )
+      assert.deepEqual(labelsOf()['pair-1.example.com'], ['keep'])
+    })
+
+    it('U4.2 keeps labels through reconciliation and the DNS fix’s re-store; an import leaves them absent', async () => {
+      pairs.setLabels(manager, 'pair-1.example.com', { labels: ['slice-a'] })
+      pairs.setLabels(manager, 'pair-3.example.com', { labels: ['slice-b'] })
+      // The DNS fix re-stores the pool with the record's new id.
+      const recordId = pairs.pool()[0]!.recordId
+      a.removeRecord('example.com', recordId)
+      await pairs.reconcile()
+      clock += DNS_CHECK_MS
+      await pairs.reconcile()
+      assert.notEqual(pairs.pool()[0]!.recordId, recordId)
+      assert.deepEqual(labelsOf(), {
+        'pair-1.example.com': ['slice-a'],
+        'pair-2.example.com': undefined,
+        'pair-3.example.com': ['slice-b'],
+      })
+      pairs.remove(manager, 'pair-2.example.com')
+      await pairs.import(manager, { names: ['pair-2.example.com'] })
+      assert.deepEqual(labelsOf(), {
+        'pair-1.example.com': ['slice-a'],
+        'pair-2.example.com': undefined,
+        'pair-3.example.com': ['slice-b'],
+      })
+      assert.equal(
+        pairs.list(false).pairs.find((p) => p.name === 'pair-2.example.com')!
+          .labels,
+        undefined,
+      )
+      const stored = JSON.parse(
+        (
+          database.db
+            .prepare("SELECT value FROM settings WHERE area='addressPairs'")
+            .get() as { value: string }
+        ).value,
+      ) as { pairs: Array<Record<string, unknown>> }
+      const imported = stored.pairs.find(
+        (pair) => pair.name === 'pair-2.example.com',
+      )!
+      assert.equal('labels' in imported, false)
+    })
+
+    it('U4.3 lists the pairs carrying a label, alone and with available', () => {
+      pairs.setLabels(manager, 'pair-1.example.com', { labels: ['slice-a'] })
+      pairs.setLabels(manager, 'pair-3.example.com', {
+        labels: ['slice-a', 'other'],
+      })
+      insertClaim(
+        database.db,
+        'pair-1.example.com',
+        '203.0.113.10',
+        'do-a',
+        'm-1',
+        'assigned',
+      )
+      const names = (available: boolean, label?: string): string[] =>
+        pairs.list(available, label).pairs.map((pair) => pair.name)
+      assert.deepEqual(names(false, 'slice-a'), [
+        'pair-1.example.com',
+        'pair-3.example.com',
+      ])
+      assert.deepEqual(names(true, 'slice-a'), ['pair-3.example.com'])
+      assert.deepEqual(names(false, 'other'), ['pair-3.example.com'])
+      assert.deepEqual(names(false, 'none'), [])
+      assert.deepEqual(names(false), [
+        'pair-1.example.com',
+        'pair-2.example.com',
+        'pair-3.example.com',
+      ])
+    })
+
+    it('U4.5 filters and holds only a free pair carrying the label, in the resolved region', () => {
+      pairs.setLabels(manager, 'pair-2.example.com', { labels: ['slice-a'] })
+      pairs.setLabels(manager, 'pair-3.example.com', { labels: ['slice-b'] })
+      const labelled = pairs.filter(request({ addressPairLabel: 'slice-a' }))!
+      assert.equal(labelled.holds(doA, offer('nyc3')), true)
+      assert.equal(labelled.holds(doA, offer('sfo3')), false)
+      assert.equal(
+        labelled.holds(
+          { name: 'digitalocean', account: 'do-b' } as MachineProvider,
+          offer('nyc3'),
+        ),
+        false,
+      )
+      assert.equal(
+        labelled.refusal('ubuntu 24.04'),
+        'No free address pair labelled slice-a in a region that offers ubuntu 24.04',
+      )
+      const b2 = pairs.filter(request({ addressPairLabel: 'slice-b' }))!
+      assert.equal(b2.holds(doA, offer('sfo3')), true)
+      assert.equal(b2.holds(doA, offer('nyc3')), false)
+      // An unlabelled request is unchanged: every free pair counts.
+      const any = pairs.filter(request())!
+      assert.equal(
+        any.refusal('ubuntu 24.04'),
+        'No free address pair in a region that offers ubuntu 24.04',
+      )
+      assert.equal(any.holds(doA, offer('sfo3')), true)
+      // hold takes the labelled pair in nyc3, not pair-1 that sorts first.
+      insertMachine(database.db, 'm-1', 'do-a', 'd-1', 'creating')
+      pairs.hold(
+        'm-1',
+        request({ addressPairLabel: 'slice-a' }),
+        doA,
+        offer('nyc3'),
+        lease,
+      )
+      assert.equal(states()['pair-2.example.com'], 'pending')
+      assert.equal(states()['pair-1.example.com'], 'free')
+      // The only slice-a pair is held now: none free is 422 naming the label.
+      assert.equal(
+        pairs
+          .filter(request({ addressPairLabel: 'slice-a' }))!
+          .holds(doA, offer('nyc3')),
+        false,
+      )
+      assert.throws(
+        () =>
+          pairs.hold(
+            'm-2',
+            request({ addressPairLabel: 'slice-a' }),
+            doA,
+            offer('nyc3'),
+            lease,
+          ),
+        machineRefused(
+          'No free address pair labelled slice-a in a region that offers ubuntu 24.04',
+        ),
+      )
+      // An unlabelled hold still takes the first free pair.
+      insertMachine(database.db, 'm-3', 'do-a', 'd-3', 'creating')
+      pairs.hold('m-3', request(), doA, offer('nyc3'), lease)
+      assert.equal(states()['pair-1.example.com'], 'pending')
     })
   })
 

@@ -41,6 +41,8 @@ interface Exchange {
   accounts: string[]
   method: string
   path: string
+  /** The request body, recorded for the exchanges a route test replays. */
+  body?: Json
   status: number
   answer: Json
 }
@@ -76,7 +78,10 @@ class FakeDigitalOcean {
         res.end(JSON.stringify(value))
       }
       if (req.headers.authorization !== `Bearer ${TOKENS['do-test']}`) {
-        send(401, { id: 'Unauthorized', message: 'Unable to authenticate you' })
+        send(401, {
+          id: 'Unauthorized',
+          message: 'Unable to authenticate you',
+        })
         return
       }
       const field = url.pathname.replace('/v2/', '') as keyof DigitalOceanPages
@@ -145,6 +150,8 @@ describe('The test-machine platforms route', function () {
       'unmatched',
       'failed',
       'unanswered',
+      'platformsRegion',
+      'platformsCpuClass',
     ]) {
       const exchange = recorded[name]!
       await holding(exchange.accounts)
@@ -152,6 +159,138 @@ describe('The test-machine platforms route', function () {
       assert.equal(reply.status, exchange.status, `${name}: ${reply.text}`)
       assert.deepEqual(reply.json, exchange.answer, name)
       if (reply.status === 200) asTestMachinePlatforms(reply.json)
+    }
+  })
+
+  it('answers the region exchanges machine.api.json records: the narrowed resolution and the refused create', async () => {
+    const listed = recorded.platformsRegion!
+    await holding(listed.accounts)
+    // Without the region the same request resolves elsewhere.
+    assert.equal(
+      (await get('/api/v2/test-machines/platforms?request=debian')).json
+        .resolution.region,
+      'nyc1',
+    )
+    const refused = recorded.createRegionRefused!
+    await holding(refused.accounts)
+    const reply = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(reply.status, refused.status, reply.text)
+    assert.deepEqual(reply.json, refused.answer)
+    const machines = await get('/api/v2/test-machines')
+    assert.deepEqual(machines.json, [])
+  })
+
+  it('U8.4 answers the CPU class exchanges machine.api.json records: the class’s cheapest size, the refused create, and an unknown class', async () => {
+    const amd = recorded.platformsCpuClass!
+    await holding(amd.accounts)
+    // Without the class the same request resolves to the cheaper regular size.
+    const plain = (await get(recorded.resolution!.path)).json.resolution
+    assert.deepEqual([plain.size, plain.cpuClass], ['s-2vcpu-4gb', 'regular'])
+    assert.deepEqual(
+      [amd.answer.resolution.size, amd.answer.resolution.cpuClass],
+      ['s-2vcpu-4gb-amd', 'premium-amd'],
+    )
+    const refused = recorded.createCpuClassRefused!
+    await holding(refused.accounts)
+    const reply = await c.api(
+      refused.method,
+      refused.path,
+      refused.body,
+      keys.lease,
+    )
+    assert.equal(reply.status, refused.status, reply.text)
+    assert.deepEqual(reply.json, refused.answer)
+    assert.deepEqual((await get('/api/v2/test-machines')).json, [])
+    const classes =
+      'cpuClass is one of regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose, memory-optimized, storage-optimized, gpu, other'
+    const fast = await c.api(
+      'POST',
+      '/api/v2/test-machines',
+      { ...(refused.body as object), cpuClass: 'fast' },
+      keys.lease,
+    )
+    assert.equal(fast.status, 400)
+    assert.equal(fast.json.error, classes)
+    for (const [query, sentence] of [
+      ['request=debian&cpuClass=fast', classes],
+      ['request=debian&cpuClass=', classes],
+      ['request=debian&cpuClass=gpu&cpuClass=gpu', 'cpuClass is given once'],
+    ]) {
+      const bad = await get(`/api/v2/test-machines/platforms?${query}`)
+      assert.equal(bad.status, 400, query)
+      assert.equal(bad.json.error, sentence, query)
+    }
+    // The class narrows a region's resolution too.
+    const both = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=ams3&cpuClass=premium-amd',
+    )
+    assert.deepEqual(
+      [both.json.resolution.region, both.json.resolution.size],
+      ['ams3', 's-2vcpu-4gb-amd'],
+    )
+    // And the bare listing: only platforms with a size of the class, and
+    // only that class.
+    const every = (await get('/api/v2/test-machines/platforms')).json
+    assert(
+      every.platforms.some(
+        (platform: { cpuClasses: string[] }) => platform.cpuClasses.length > 1,
+      ),
+    )
+    const premium = (
+      await get('/api/v2/test-machines/platforms?cpuClass=premium-amd')
+    ).json
+    assert(premium.platforms.length > 0)
+    for (const platform of premium.platforms)
+      assert.deepEqual(platform.cpuClasses, ['premium-amd'])
+    const gpu = await get('/api/v2/test-machines/platforms?cpuClass=gpu')
+    assert.equal(gpu.status, 200)
+    assert.deepEqual(gpu.json.platforms, [])
+    const fastListing = await get(
+      '/api/v2/test-machines/platforms?cpuClass=fast',
+    )
+    assert.equal(fastListing.status, 400)
+    assert.equal(fastListing.json.error, classes)
+  })
+
+  it('narrows the bare listing and the resolution to ?region=, and refuses a region that is not a slug', async () => {
+    await holding(['do-test'])
+    const every = (await get('/api/v2/test-machines/platforms')).json
+    const ams3 = (await get('/api/v2/test-machines/platforms?region=ams3')).json
+    assert.deepEqual(ams3, every)
+    // sfo1 is listed unavailable: nothing is offered there.
+    const sfo1 = await get('/api/v2/test-machines/platforms?region=sfo1')
+    assert.equal(sfo1.status, 200)
+    assert.deepEqual(sfo1.json, { platforms: [], skipped: 3, failed: [] })
+    const none = await get(
+      '/api/v2/test-machines/platforms?request=debian&region=sfo1',
+    )
+    assert.equal(none.status, 422)
+    assert.deepEqual(none.json, {
+      error: 'No region sfo1 offers debian@*',
+      failed: [],
+    })
+    assert.equal(
+      (
+        await get(
+          '/api/v2/test-machines/platforms?request=ubuntu%40%5E24&minCores=2&region=fra1',
+        )
+      ).json.resolution.region,
+      'fra1',
+    )
+    for (const [query, sentence] of [
+      ['region=SFO3', 'region is a region slug, as sfo3'],
+      ['region=', 'region is a region slug, as sfo3'],
+      ['request=debian&region=a%20b', 'region is a region slug, as sfo3'],
+      ['region=sfo3&region=nyc1', 'region is given once'],
+    ]) {
+      const reply = await get(`/api/v2/test-machines/platforms?${query}`)
+      assert.equal(reply.status, 400, query)
+      assert.equal(reply.json.error, sentence, query)
     }
   })
 
@@ -435,7 +574,14 @@ class InProcessProvider implements MachineProvider {
           image: 'vm',
           region: 'fixture',
           sizes: [
-            { slug: 'vm', cores: 2, memoryGb: 4, diskGb: 20, priceHourly: 0.5 },
+            {
+              slug: 'vm',
+              cores: 2,
+              memoryGb: 4,
+              diskGb: 20,
+              priceHourly: 0.5,
+              cpuClass: 'regular',
+            },
           ],
           capabilities: {
             publicIp: false,
@@ -599,7 +745,17 @@ describe('The test-machine routes', function () {
     assert.equal(made.status, 201, made.text)
     const id = asTestMachine(made.json).id
     assert.doesNotMatch(made.text, /PRIVATE|echo one/)
+    // U2.2 create answers before the provider is asked, so with no
+    // address; once the provider has given it, get and the listing carry it.
+    assert.equal('address' in made.json, false)
     const ready = asTestMachine(await until(id, 'ready'))
+    assert.equal(ready.address, '127.0.0.1')
+    assert.equal(
+      asTestMachines((await api('GET', '/api/v2/test-machines')).json).find(
+        (entry) => entry.id === id,
+      )?.address,
+      '127.0.0.1',
+    )
     assert.deepEqual(ready.platform, {
       os: 'ubuntu',
       version: '24.04',
@@ -842,6 +998,7 @@ describe('The test-machine routes', function () {
           (key) =>
             ![
               'reason',
+              'address',
               'addressPair',
               'readyAt',
               'destroyedAt',
@@ -867,6 +1024,16 @@ describe('The test-machine routes', function () {
         name,
       )
     }
+    // address is the public IPv4 once the provider gives one: create's
+    // answer, live or recorded, comes before the provider is asked.
+    for (const name of ['create', 'createFailed'])
+      assert.equal('address' in fixture[name]!.answer, false, name)
+    for (const name of ['show', 'showFailed', 'destroy', 'destroyed'])
+      assert.match(
+        asTestMachine(fixture[name]!.answer).address ?? '',
+        /^\d+\.\d+\.\d+\.\d+$/,
+        name,
+      )
     // A restored machine's answers: show's keys, and restore.
     for (const name of ['restore', 'showRestored']) {
       const answer = asTestMachine(fixture[name]!.answer)

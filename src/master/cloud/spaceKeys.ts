@@ -41,8 +41,9 @@ export async function settled<T>(
  * account's regions; a Space is reached only at its own region.
  *
  * A caller that later finds a leftover setup key by its name passes
- * `undeleted`: a failure to delete the key is told to it, and the result or
- * error of `use` stands. Without it, that failure is thrown.
+ * `undeleted`: the delete is then tried three times, five seconds apart
+ * (`wait`), a last failure is told to it, and the result or error of `use`
+ * stands. Without it, a failure to delete the key is thrown.
  */
 export async function withSetupKey<T>(
   provider: CloudProvider,
@@ -50,6 +51,7 @@ export async function withSetupKey<T>(
   client: (region: string, credentials: SpaceCredentials) => SpaceClient,
   use: (at: SpaceAt) => Promise<T>,
   undeleted?: (error: unknown) => void,
+  wait: (ms: number) => Promise<void> = sleep,
 ): Promise<T> {
   const setup = await provider.createSpacesKey!(`${keyName}-setup`, [
     { bucket: '', permission: 'fullaccess' },
@@ -61,11 +63,19 @@ export async function withSetupKey<T>(
     }
     return await use((region) => client(region, credentials))
   } finally {
-    try {
-      await provider.deleteSpacesKey!(setup.id)
-    } catch (error) {
-      if (undeleted == null) throw error
-      undeleted(error)
+    // A full-access key is account-wide: a failed delete is tried again.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await provider.deleteSpacesKey!(setup.id)
+        break
+      } catch (error) {
+        if (undeleted == null) throw error
+        if (attempt >= 3) {
+          undeleted(error)
+          break
+        }
+        await wait(5_000)
+      }
     }
   }
 }

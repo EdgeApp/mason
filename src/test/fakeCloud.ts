@@ -79,7 +79,7 @@ export class FakeCloud implements CloudProvider {
   readonly errorActions = new Set<string>()
   /** Action types whose next actions stay `in-progress` until `release()`. */
   readonly holdActions = new Set<string>()
-  /** Makes `startSnapshot` and `startRestore` throw this kind before posting. */
+  /** Makes `startSnapshot`, `startRestore` and `startTransfer` throw this kind before posting. */
   failStart: ProviderError['kind'] | undefined
   /** Snapshots that start: their size and minimum disk. */
   snapshotSizeGb = 2.5
@@ -335,6 +335,15 @@ export class FakeCloud implements CloudProvider {
       }
       this.snapshotList.set(snapshot.id, snapshot)
     }
+    const image = action.droplet.startsWith('image:')
+      ? this.snapshotList.get(action.droplet.slice('image:'.length))
+      : undefined
+    if (action.type === 'transfer' && image != null) {
+      const region = String(action.body.region)
+      image.regions = [...(image.regions ?? []), region].filter(
+        (entry, index, all) => all.indexOf(entry) === index,
+      )
+    }
     if (action.type === 'restore' && machine != null)
       machine.restored.push(String(action.body.image))
     if (
@@ -408,6 +417,37 @@ export class FakeCloud implements CloudProvider {
       type: 'restore',
       image: snapshotId,
     })
+    return { actionId: action.actionId, startedAt: action.startedAt }
+  }
+
+  /**
+   * DigitalOcean's image `transfer`: an action on the image (`image:<id>`
+   * in `droplet`), done at once unless held or errored; the image gains
+   * the region when it completes. 404 for an image the account lacks.
+   */
+  async startTransfer(
+    snapshotId: string,
+    region: string,
+  ): Promise<ProviderAction> {
+    this.actionCalls.push(`startTransfer ${snapshotId} ${region}`)
+    if (this.failStart != null)
+      throw new ProviderError(`Fake ${this.failStart}`, this.failStart)
+    if (!this.snapshotList.has(snapshotId))
+      throw new ProviderError(
+        `DigitalOcean POST /images/${snapshotId}/actions: 404 not found`,
+        'missing',
+      )
+    const action: FakeAction = {
+      actionId: String(this.next++),
+      droplet: `image:${snapshotId}`,
+      type: 'transfer',
+      status: 'in-progress',
+      startedAt: this.clock.now(),
+      body: { type: 'transfer', region },
+    }
+    this.actions.set(action.actionId, action)
+    if (this.errorActions.has('transfer')) action.status = 'errored'
+    else if (!this.holdActions.has('transfer')) this.complete(action)
     return { actionId: action.actionId, startedAt: action.startedAt }
   }
 

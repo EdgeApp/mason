@@ -49,6 +49,14 @@ type recordedMachines struct {
 	ShowRestored exchange `json:"showRestored"`
 	// ShowFromSnapshot is a machine made from a snapshot.
 	ShowFromSnapshot exchange `json:"showFromSnapshot"`
+	// PlatformsCPUClass is the resolution exchange with ?cpuClass=premium-amd.
+	PlatformsCPUClass exchange `json:"platformsCpuClass"`
+	// CreateCPUClassRefused is a create asking for a class no size is of; its body is recorded.
+	CreateCPUClassRefused exchange `json:"createCpuClassRefused"`
+	// PlatformsRegion is the platforms route with ?region= and a request.
+	PlatformsRegion exchange `json:"platformsRegion"`
+	// CreateRegionRefused is a create in a region nothing is offered in; its body is recorded.
+	CreateRegionRefused exchange `json:"createRegionRefused"`
 	// LogsSequence is the logs exchanges a followed create answers, in order.
 	LogsSequence struct {
 		Create       []exchange `json:"create"`
@@ -185,7 +193,7 @@ func TestMachinePlatformsResolution(t *testing.T) {
 	rec := loadMachines(t)
 	m := newMachinesAPI(t, rec.Resolution)
 	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4"}, m.args()...)...)
-	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb in nyc1\n" +
+	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb (regular) in nyc1\n" +
 		"  2 cores, 4 GB memory, 80 GB disk, $0.03571 an hour\n" +
 		"  capabilities: publicIp snapshot\n"
 	if err != nil || errOut != "" || out != want {
@@ -278,6 +286,133 @@ func TestMachinePlatformsRefusals(t *testing.T) {
 	})
 }
 
+func TestMachinePlatformsRegion(t *testing.T) {
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.PlatformsRegion)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--region", "ams3"}, m.args()...)...)
+	want := "debian 13 x64 on digitalocean do-test: s-1vcpu-512mb-10gb (regular) in ams3\n" +
+		"  1 cores, 0.5 GB memory, 10 GB disk, $0.00595 an hour\n" +
+		"  capabilities: publicIp snapshot\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("platforms --region = %q, %q, %v", out, errOut, err)
+	}
+	if got := m.seen(); len(got) != 1 || got[0] != "GET "+rec.PlatformsRegion.Path {
+		t.Errorf("requests = %v", got)
+	}
+	// The region alone narrows the bare listing: it needs no <os>@<range>.
+	bare := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms?region=sfo1", Status: 200,
+		Answer: json.RawMessage(`{"platforms":[],"skipped":3,"failed":[]}`)})
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "--region", "sfo1"}, bare.args()...)...)
+	if err != nil || errOut != "" || out != "PLATFORM  ARCH  LTS  CAPABILITIES  PROVIDERS\n3 provider images are not a platform\n" {
+		t.Errorf("platforms --region alone = %q, %q, %v (%v)", out, errOut, err, bare.seen())
+	}
+	// A region nothing is offered in: the route's 422, exit 1.
+	refused := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms?region=sfo1&request=debian", Status: 422,
+		Answer: json.RawMessage(`{"error":"No region sfo1 offers debian@*","failed":[]}`)})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--region", "sfo1"}, refused.args()...)...); exitCode(err) != 1 ||
+		err.Error() != "HTTP 422: No region sfo1 offers debian@*" {
+		t.Errorf("422: %v", err)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "--region", "a", "--region", "b"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two regions: %v", err)
+	}
+}
+
+func TestMachineCreateRegion(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.CreateRegionRefused)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--region", "sfo1", "--ttl", "30m", "--purpose", "p"}, m.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No region sfo1 offers debian@*" || out != "" || errOut != "" {
+		t.Errorf("create --region = %q, %q, %v", out, errOut, err)
+	}
+	if len(m.bodies) != 1 || !jsonEqual(t, []byte(m.bodies[0]), rec.CreateRegionRefused.Body) {
+		t.Errorf("body = %v, want %s", m.bodies, rec.CreateRegionRefused.Body)
+	}
+	// With --from-snapshot the region goes with it.
+	made := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "--from-snapshot", "frozen", "--region", "nyc3", "--ttl", "30m", "--purpose", "p", "--no-wait"}, made.args()...)...); err != nil ||
+		len(made.bodies) != 1 || made.bodies[0] != `{"ttlMinutes":30,"purpose":"p","region":"nyc3","fromSnapshot":"frozen"}` {
+		t.Errorf("--from-snapshot --region: %v %v", err, made.bodies)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--ttl", "5m", "--region", "a", "--region", "b"}, made.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two regions: %v", err)
+	}
+}
+
+func TestMachineCpuClass(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	// platforms --cpu-class goes into the query, and the resolution names the class.
+	m := newMachinesAPI(t, rec.PlatformsCPUClass)
+	out, errOut, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@>=24.04 <26", "--min-cores", "2", "--min-memory", "4", "--cpu-class", "premium-amd"}, m.args()...)...)
+	want := "ubuntu 24.04 x64 on digitalocean do-test: s-2vcpu-4gb-amd (premium-amd) in nyc1\n" +
+		"  2 cores, 4 GB memory, 80 GB disk, $0.04167 an hour\n" +
+		"  capabilities: publicIp snapshot\n"
+	if err != nil || errOut != "" || out != want {
+		t.Errorf("platforms --cpu-class = %q, %q, %v", out, errOut, err)
+	}
+	if got := m.seen(); len(got) != 1 || got[0] != "GET "+rec.PlatformsCPUClass.Path {
+		t.Errorf("requests = %v", got)
+	}
+	// Like the region, the class narrows the bare listing.
+	gpu := newMachinesAPI(t, exchange{Method: "GET", Status: 200, Answer: json.RawMessage(`{"platforms":[],"skipped":0,"failed":[]}`),
+		Path: "/api/v2/test-machines/platforms?cpuClass=gpu"})
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "--cpu-class", "gpu"}, gpu.args()...)...); err != nil {
+		t.Errorf("--cpu-class alone: %v (%v)", err, gpu.seen())
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian", "--cpu-class", "a", "--cpu-class", "b"}, m.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two classes on platforms: %v", err)
+	}
+	// create --cpu-class sends it; the route's 422 is exit 1.
+	c := newMachinesAPI(t, rec.CreateCPUClassRefused)
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--cpu-class", "cpu-optimized", "--ttl", "30m", "--purpose", "p"}, c.args()...)...)
+	if exitCode(err) != 1 || err.Error() != "HTTP 422: No cpu-optimized size for debian 13" || out != "" || errOut != "" {
+		t.Errorf("create --cpu-class = %q, %q, %v", out, errOut, err)
+	}
+	if len(c.bodies) != 1 || !jsonEqual(t, []byte(c.bodies[0]), rec.CreateCPUClassRefused.Body) {
+		t.Errorf("body = %v, want %s", c.bodies, rec.CreateCPUClassRefused.Body)
+	}
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "debian", "--ttl", "5m", "--cpu-class", "a", "--cpu-class", "b"}, c.args()...)...); exitCode(err) != 2 {
+		t.Errorf("two classes on create: %v", err)
+	}
+	// show prints the size slug and its class; --json passes both through.
+	s := newMachinesAPI(t, rec.Show, rec.ShowFailed)
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, s.args()...)...)
+	if err != nil || !strings.Contains(out, "size:         2 cores, 4 GB memory, 80 GB disk\nsize slug:    s-2vcpu-4gb (regular)\nregion:") {
+		t.Errorf("show = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-bcdefghijk"}, s.args()...)...)
+	if err != nil || !strings.Contains(out, "size slug:    vm-small (regular)\n") {
+		t.Errorf("show fixture = %q, %v", out, err)
+	}
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij", "--json"}, s.args()...)...)
+	if err != nil || !strings.Contains(out, `"size":"s-2vcpu-4gb","cpuClass":"regular"`) {
+		t.Errorf("show --json = %q, %v", out, err)
+	}
+	// An older master's answer without them: no size slug line.
+	old := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij", Status: 200,
+		Answer: json.RawMessage(`{"id":"tm-abcdefghij","platform":{"os":"ubuntu","version":"24.04","arch":"x64"},"cores":2,"memoryGb":4,"diskGb":80,"region":"nyc3","provider":"digitalocean do-test","capabilities":{"publicIp":true,"addressPair":false,"snapshot":false},"state":"ready","purpose":"p","labels":[],"owner":"key:k1","createdAt":1796029200000,"expiresAt":1796036400000}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, old.args()...)...)
+	if err != nil || strings.Contains(out, "size slug") {
+		t.Errorf("show without a size = %q, %v", out, err)
+	}
+	// A size with no class still prints its slug.
+	bare := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/tm-abcdefghij", Status: 200,
+		Answer: json.RawMessage(`{"id":"tm-abcdefghij","platform":{"os":"ubuntu","version":"24.04","arch":"x64"},"cores":2,"memoryGb":4,"diskGb":80,"region":"nyc3","size":"s-2vcpu-4gb","provider":"digitalocean do-test","capabilities":{"publicIp":true,"addressPair":false,"snapshot":false},"state":"ready","purpose":"p","labels":[],"owner":"key:k1","createdAt":1796029200000,"expiresAt":1796036400000}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, bare.args()...)...)
+	if err != nil || !strings.Contains(out, "size slug:    s-2vcpu-4gb\n") {
+		t.Errorf("show without a class = %q, %v", out, err)
+	}
+	// A resolution without a class prints the size alone.
+	plain := newMachinesAPI(t, exchange{Method: "GET", Path: "/api/v2/test-machines/platforms?request=debian", Status: 200,
+		Answer: json.RawMessage(`{"platforms":[],"skipped":0,"failed":[],"resolution":{"version":"12","provider":"fixture","region":"fixture","size":"vm","cores":1,"memoryGb":1,"diskGb":1,"priceHourly":0,"capabilities":{"publicIp":false,"addressPair":false,"snapshot":false}}}`)})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "debian"}, plain.args()...)...)
+	if err != nil || !strings.HasPrefix(out, "debian 12 x64 on fixture: vm in fixture\n") {
+		t.Errorf("resolution without a class = %q, %v", out, err)
+	}
+}
+
 func TestMachineHelp(t *testing.T) {
 	out, _, err := runMachine([]string{"HOME=" + t.TempDir()}, "machine", "--help")
 	for _, sub := range []string{"platforms [<os>@<range>]", "create <os>@<range> --ttl <duration>", "list [--all]", "show <id>", "logs <id> [--follow]", "destroy <id>", "spend [--by key|project]", "address claim <id> [<name>]", "address release <id>", "snapshot <id> [--name <name>]", "restore <id> <s> [--no-wait] [--json]", "create --from-snapshot <s> --ttl <duration> [<os>@<range>]"} {
@@ -285,7 +420,8 @@ func TestMachineHelp(t *testing.T) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
 	}
-	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>]") {
+	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>]") ||
+		!strings.Contains(out, "mason machine create <os>@<range> --ttl <duration> [--region <region>] [--cpu-class <class>]") {
 		t.Errorf("help = %q, %v", out, err)
 	}
 }
@@ -589,7 +725,9 @@ func TestMachineShow(t *testing.T) {
 	want := "id:           tm-abcdefghij\n" +
 		"platform:     ubuntu 24.04 x64\n" +
 		"size:         2 cores, 4 GB memory, 80 GB disk\n" +
+		"size slug:    s-2vcpu-4gb (regular)\n" +
 		"region:       nyc3\n" +
+		"public ip:    198.51.100.20\n" +
 		"provider:     digitalocean do-test\n" +
 		"capabilities: publicIp addressPair snapshot\n" +
 		"state:        ready\n" +
@@ -605,7 +743,7 @@ func TestMachineShow(t *testing.T) {
 		t.Errorf("show =\n%s\nwant\n%s(%q %v)", out, want, errOut, err)
 	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-bcdefghijk"}, m.args()...)...)
-	for _, line := range []string{"capabilities: -\n", "state:        init-failed\n", "reason:       init script failed\n", "labels:       -\n", "init exit:    3\n"} {
+	for _, line := range []string{"region:       nyc3\npublic ip:    198.51.100.21\n", "capabilities: -\n", "state:        init-failed\n", "reason:       init script failed\n", "labels:       -\n", "init exit:    3\n"} {
 		if err != nil || !strings.Contains(out, line) {
 			t.Errorf("show failed lacks %q:\n%s(%v)", line, out, err)
 		}
@@ -613,9 +751,18 @@ func TestMachineShow(t *testing.T) {
 	if strings.Contains(out, "ready:") {
 		t.Errorf("show failed has a ready time:\n%s", out)
 	}
+	// A machine the provider has not given an address yet shows no public ip.
+	waiting := newMachinesAPI(t, exchange{Method: "GET", Path: rec.Create.Path + "/tm-abcdefghij", Status: 200, Answer: rec.Create.Answer})
+	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, waiting.args()...)...)
+	if err != nil || strings.Contains(out, "public ip:") || !strings.Contains(out, "region:       nyc3\nprovider:") {
+		t.Errorf("show waiting for an address =\n%s(%v)", out, err)
+	}
 	out, _, err = runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij", "--json"}, m.args()...)...)
 	if err != nil || out != compact(t, rec.Show.Answer) {
 		t.Errorf("show --json = %q, %v", out, err)
+	}
+	if !strings.Contains(out, `"address":"198.51.100.20"`) {
+		t.Errorf("show --json lacks the address: %q", out)
 	}
 	gone := newMachinesAPI(t, rec.Destroyed)
 	if out, _, err := runMachine(machineEnv(t), append([]string{"machine", "show", "tm-abcdefghij"}, gone.args()...)...); err != nil ||
@@ -879,6 +1026,31 @@ func TestMachineAddressInAnswers(t *testing.T) {
 		"tm-abcdefghij  ubuntu 24.04  ready  nyc3    digitalocean do-test  2026-11-30T11:00:00Z  publicIp,addressPair,snapshot  pair-1.example.com  mason machine create devbox\n"
 	if err != nil || out != want {
 		t.Errorf("list paired = %q, %v", out, err)
+	}
+}
+
+func TestMachineCreateLabelledPair(t *testing.T) {
+	fastMachines(t)
+	rec := loadMachines(t)
+	m := newMachinesAPI(t, rec.Create)
+	if _, _, err := runMachine(machineEnv(t), append([]string{"machine", "create", "ubuntu@24.04", "--ttl", "30m", "--purpose", "p",
+		"--address-pair-label", "slice-a", "--no-wait"}, m.args()...)...); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want := `{"platform":{"os":"ubuntu","version":"24.04"},"ttlMinutes":30,"purpose":"p","addressPair":true,"addressPairLabel":"slice-a"}`
+	if len(m.bodies) != 1 || m.bodies[0] != want {
+		t.Errorf("body = %v", m.bodies)
+	}
+	for _, argv := range [][]string{
+		{"--address-pair-label", "a", "--address-pair-label", "b"},
+		{"--address-pair-label", "a", "--address-pair-name", "pair-1.example.com"},
+	} {
+		if _, _, err := runMachine(machineEnv(t), append(append([]string{"machine", "create", "ubuntu", "--ttl", "5m"}, argv...), m.args()...)...); exitCode(err) != 2 {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	if len(m.bodies) != 1 {
+		t.Errorf("a usage error asked the master: %v", m.bodies)
 	}
 }
 

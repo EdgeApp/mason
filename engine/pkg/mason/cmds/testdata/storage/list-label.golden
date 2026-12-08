@@ -1,0 +1,2 @@
+NAME                       REGION  STATE  SIZE     EXPIRES            OWNER  LABELS
+mason-ts-0123456789abcdef  sfo3    ready  5.0 MiB  2026-12-02 10:00Z  mona   ci,run:42

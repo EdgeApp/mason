@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 47
+export const MASTER_SCHEMA = 50
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -948,6 +948,40 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void => {
     allowNoSlots(db)
     addBackupDigest(db)
+  },
+  // 48: copies of a snapshot to another region, one row per copy asked
+  // for. A copy keeps the provider's action id, so a restarted master
+  // resumes it; rows are never deleted, and a done copy is billed from
+  // its end.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS test_snapshot_transfers (
+      id INTEGER PRIMARY KEY,
+      snapshot TEXT NOT NULL REFERENCES test_snapshots(id),
+      region TEXT NOT NULL, actor TEXT NOT NULL, action_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('running','done','failed')),
+      reason TEXT, started_at INTEGER NOT NULL, ended_at INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS test_snapshot_transfers_snapshot
+      ON test_snapshot_transfers(snapshot);`)
+  },
+  // 49: a test Space's CORS, as JSON with its defaults filled in; NULL
+  // when it has none.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_storage)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'cors'))
+      db.exec('ALTER TABLE test_storage ADD COLUMN cors TEXT')
+  },
+  // 50: a test Space's labels, a JSON array set at create; existing Spaces
+  // have none.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(test_storage)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'labels'))
+      db.exec(
+        "ALTER TABLE test_storage ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
+      )
   },
 ]
 

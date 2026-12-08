@@ -1,0 +1,13 @@
+{
+  "name": "mason-ts-0123456789abcdef",
+  "region": "sfo3",
+  "endpoint": "https://sfo3.digitaloceanspaces.com",
+  "bucketUrl": "https://mason-ts-0123456789abcdef.sfo3.digitaloceanspaces.com",
+  "owner": "account:acc1",
+  "ownerLabel": "mona",
+  "state": "ready",
+  "createdAt": 1796202000000,
+  "expiresAt": 1796205600000,
+  "bytes": 0,
+  "labels": []
+}

@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { KeyObject } from 'node:crypto'
 import { createWriteStream, mkdirSync, rmSync } from 'node:fs'
-import { homedir } from 'node:os'
 import path from 'node:path'
 import type { Stream } from '../link/link.js'
 import { helperRequest } from '../helper/server.js'
@@ -118,7 +117,7 @@ export async function receiveUpdate(
         file,
         {
           prefix: context.install.prefix!,
-          bindir: path.join(homedir(), '.local', 'bin'),
+          bindir: context.install.bindir,
         },
         manifest,
       )

@@ -5,11 +5,13 @@ import express, {
 } from 'express'
 import { actorOf, apiErrors, authenticate, json } from './api.js'
 import { AddressRefusal } from './addresses/pairs.js'
+import { PAIR_LABEL } from './addresses/settings.js'
 import { allow } from './permissions.js'
 import type { Master } from './runtime.js'
 import type {
   AddressCandidates,
   AddressClaim,
+  AddressPair,
   AddressPairs,
   AddressReleased,
   AddressRemoved,
@@ -35,7 +37,7 @@ const refusals: ErrorRequestHandler = (error, req, res, next) => {
 
 /**
  * `/api/v2/addresses`: the pool of DNS/IP address pairs. Listing and spend
- * need `testMachines.lease`; candidates, import and removal need
+ * need `testMachines.lease`; candidates, import, labels and removal need
  * `testMachines.manage`. `/api/v2/test-machines/:id/address` claims and
  * releases a machine's pair (`testMachines.lease`, on a machine the caller
  * may reach). Every route checks its permission before it reads the body,
@@ -77,8 +79,31 @@ export function addressesApi(master: Master): Router {
       const available = field(req, 'available')
       if (available != null && !['1', 'true', '0', 'false'].includes(available))
         throw new Error('available is 1 or absent')
-      return master.addressPairs.list(available === '1' || available === 'true')
+      const label = field(req, 'label')
+      if (label != null && !PAIR_LABEL.test(label))
+        throw new Error('label is an address pair label')
+      return master.addressPairs.list(
+        available === '1' || available === 'true',
+        label,
+      )
     }),
+  )
+  router.put(
+    '/api/v2/addresses/:name/labels',
+    // The permission is checked before the body is read.
+    (_req, res, next) => {
+      allow(actorOf(res), 'testMachines.manage')
+      next()
+    },
+    express.json({ limit: '64kb' }),
+    json(
+      (req, res): AddressPair =>
+        master.addressPairs.setLabels(
+          actorOf(res),
+          String(req.params.name),
+          req.body as unknown,
+        ),
+    ),
   )
   router.post(
     '/api/v2/addresses',

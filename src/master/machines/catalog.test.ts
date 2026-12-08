@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'mocha'
+import { CPU_CLASSES } from '../../shared/api/testMachines.js'
 import {
+  CPU_CLASS_REFUSAL,
+  cpuClassFrom,
+  cpuClassOf,
   digitalOceanPlatforms,
   isLts,
   listPlatforms,
   noneAnswered,
   NoPlatform,
   platformOfSlug,
+  regionOf,
+  REGION_REFUSAL,
   resolve,
   snapshotOffers,
   type DigitalOceanPages,
@@ -234,6 +240,7 @@ describe('The DigitalOcean platform catalog and resolution', () => {
       memoryGb: 0.5,
       diskGb: 10,
       priceHourly: 0.00595,
+      cpuClass: 'regular',
     })
     // A region with no size there offers nothing.
     assert.deepEqual(
@@ -266,7 +273,14 @@ describe('The DigitalOcean platform catalog and resolution', () => {
           image: 'vm-a',
           region: 'fixture',
           sizes: [
-            { slug: 'vm-a', cores: 2, memoryGb: 4, diskGb: 40, priceHourly: 0 },
+            {
+              slug: 'vm-a',
+              cores: 2,
+              memoryGb: 4,
+              diskGb: 40,
+              priceHourly: 0,
+              cpuClass: 'regular',
+            },
           ],
           capabilities: { publicIp: false, addressPair: true, snapshot: false },
           reach: 'inbound',
@@ -302,6 +316,7 @@ describe('The DigitalOcean platform catalog and resolution', () => {
         lts: true,
         capabilities: all,
         providers: ['fixture', 'digitalocean do'],
+        cpuClasses: ['regular'],
       },
     )
     assert.equal(
@@ -332,6 +347,7 @@ describe('The DigitalOcean platform catalog and resolution', () => {
       provider: 'digitalocean do',
       region: 'nyc1',
       size: 's-2vcpu-4gb',
+      cpuClass: 'regular',
       cores: 2,
       memoryGb: 4,
       diskGb: 80,
@@ -367,6 +383,200 @@ describe('The DigitalOcean platform catalog and resolution', () => {
     )
     assert.equal(ask({ os: 'debian' }, two).answer.provider, 'digitalocean two')
     assert.equal(ask({ os: 'debian' }, two, ['ams3']).answer.region, 'ams3')
+  })
+
+  it('with a region, resolves among that region’s offers alone, its own newest version first', () => {
+    // 25.04 is only in ams3: nyc1's newest is 24.10.
+    assert.equal(ask({ os: 'ubuntu' }).answer.version, '25.04')
+    const nyc1 = ask({ os: 'ubuntu', region: 'nyc1' })
+    assert.equal(nyc1.answer.version, '24.10')
+    assert.equal(nyc1.answer.region, 'nyc1')
+    const ams3 = ask({ os: 'ubuntu', region: 'ams3' })
+    assert.deepEqual(
+      [ams3.answer.version, ams3.answer.region],
+      ['25.04', 'ams3'],
+    )
+    // The region wins over the regions setting's preference.
+    assert.equal(
+      ask({ os: 'debian', region: 'nyc1' }, doOnly, ['ams3']).answer.region,
+      'nyc1',
+    )
+    // Without one, the price ties and the preference are unchanged.
+    assert.equal(ask({ os: 'debian' }, doOnly, ['ams3']).answer.region, 'ams3')
+    // The minimums and flags still apply inside the region.
+    assert.equal(
+      ask({ os: 'debian', region: 'ams3', minCores: 4 }).answer.size,
+      's-4vcpu-8gb',
+    )
+    // A region with no offer of the request, or none at all, is refused.
+    refused(
+      () => ask({ os: 'fedora', version: '44', region: 'ams3' }),
+      'No region ams3 offers fedora@44',
+    )
+    refused(
+      () => ask({ os: 'debian', region: 'sfo1' }),
+      'No region sfo1 offers debian@*',
+    )
+    // A request nothing satisfies anywhere names the platform first.
+    refused(
+      () => ask({ os: 'debian', version: '>=99', region: 'ams3' }),
+      'No platform satisfies debian@>=99',
+    )
+  })
+
+  it('with a region, lists only the platforms offered there', () => {
+    const names = (region?: string): string[] =>
+      listPlatforms(doOnly, region).map(
+        (platform) => `${platform.os} ${platform.version}`,
+      )
+    assert.deepEqual(names('ams3'), [
+      'debian 12',
+      'rockylinux 9',
+      'ubuntu 25.04',
+      'ubuntu 24.10',
+      'ubuntu 24.04',
+      'ubuntu 22.04',
+    ])
+    assert.equal(names('nyc1').includes('ubuntu 25.04'), false)
+    assert.equal(names('nyc1').includes('fedora 44'), true)
+    assert.deepEqual(names('sfo1'), [])
+    assert.equal(names().length, names('nyc1').length + 1)
+  })
+
+  it('names each DigitalOcean size slug’s CPU class', () => {
+    const cases: Array<[string, string]> = [
+      ['s-1vcpu-1gb', 'regular'],
+      ['s-4vcpu-8gb', 'regular'],
+      ['s-4vcpu-8gb-240gb-intel', 'premium-intel'],
+      ['s-4vcpu-8gb-intel', 'premium-intel'],
+      ['s-4vcpu-8gb-amd', 'premium-amd'],
+      ['c-4', 'cpu-optimized'],
+      ['c2-4vcpu-8gb', 'cpu-optimized'],
+      ['c-4-intel', 'cpu-optimized-intel'],
+      ['c2-4vcpu-8gb-intel', 'cpu-optimized-intel'],
+      ['g-2vcpu-8gb', 'general-purpose'],
+      ['gd-2vcpu-8gb', 'general-purpose'],
+      ['m-2vcpu-16gb', 'memory-optimized'],
+      ['m3-2vcpu-16gb', 'memory-optimized'],
+      ['m6-2vcpu-16gb', 'memory-optimized'],
+      ['so-2vcpu-16gb', 'storage-optimized'],
+      ['so1_5-2vcpu-16gb', 'storage-optimized'],
+      ['gpu-h100x1-80gb', 'gpu'],
+      ['512mb', 'other'],
+      ['vm-a', 'other'],
+      ['', 'other'],
+    ]
+    for (const [slug, cpuClass] of cases)
+      assert.equal(cpuClassOf(slug), cpuClass, slug)
+    // Every class but other is named by some slug above.
+    assert.deepEqual(
+      [...new Set(cases.map(([, cpuClass]) => cpuClass))].sort(),
+      [...CPU_CLASSES].sort(),
+    )
+    // The catalog carries each size's class.
+    const classed = digitalOceanPlatforms({
+      ...pages,
+      sizes: [size('s-4vcpu-8gb-amd', 4, 8192, 160, 0.08)],
+    })
+    assert.equal(classed.offers[0]!.sizes[0]!.cpuClass, 'premium-amd')
+  })
+
+  it('reads a CPU class as one of the classes, else refuses it listing them', () => {
+    for (const cpuClass of CPU_CLASSES)
+      assert.equal(cpuClassFrom(cpuClass), cpuClass)
+    for (const value of ['fast', 'Regular', '', 7, null])
+      assert.throws(
+        () => cpuClassFrom(value),
+        (error: Error) =>
+          error.message === CPU_CLASS_REFUSAL &&
+          error.message ===
+            'cpuClass is one of regular, premium-amd, premium-intel, cpu-optimized, cpu-optimized-intel, general-purpose, memory-optimized, storage-optimized, gpu, other',
+      )
+  })
+
+  it('with a CPU class, resolves to the cheapest size of that class meeting the minimums', () => {
+    const classPages: DigitalOceanPages = {
+      ...pages,
+      sizes: [
+        size('s-2vcpu-4gb', 2, 4096, 80, 0.03571),
+        size('s-4vcpu-8gb', 4, 8192, 160, 0.07143),
+        size('s-2vcpu-4gb-amd', 2, 4096, 80, 0.04167),
+        size('s-4vcpu-8gb-amd', 4, 8192, 160, 0.08333),
+        size('s-8vcpu-16gb-amd', 8, 16384, 320, 0.16667),
+        size('s-4vcpu-8gb-intel', 4, 8192, 160, 0.08333, ['ams3']),
+      ],
+    }
+    const classCatalog = digitalOceanPlatforms(classPages)
+    const from = answered([digitalocean(classCatalog), classCatalog])
+    const pick = (request: Partial<PlatformRequest>): Resolved =>
+      ask({ os: 'debian', ...request }, from)
+    // Without a class the pick is unchanged: the cheapest of any class.
+    assert.deepEqual(
+      [pick({}).answer.size, pick({}).answer.cpuClass],
+      ['s-2vcpu-4gb', 'regular'],
+    )
+    // The class's cheapest wins over a cheaper size of another class.
+    const amd = pick({ cpuClass: 'premium-amd' })
+    assert.deepEqual(
+      [amd.answer.size, amd.answer.cpuClass, amd.size.cpuClass],
+      ['s-2vcpu-4gb-amd', 'premium-amd', 'premium-amd'],
+    )
+    // The minimums apply within the class: the old runner's choice.
+    assert.equal(
+      pick({ cpuClass: 'premium-amd', minCores: 4, minMemoryGb: 8 }).answer
+        .size,
+      's-4vcpu-8gb-amd',
+    )
+    assert.equal(
+      pick({ cpuClass: 'regular', minCores: 4 }).answer.size,
+      's-4vcpu-8gb',
+    )
+    // A class offered only in another region: the region narrows first.
+    assert.equal(pick({ cpuClass: 'premium-intel' }).answer.region, 'ams3')
+    refused(
+      () => pick({ cpuClass: 'premium-intel', region: 'nyc1' }),
+      'No premium-intel size for debian 12 in nyc1',
+    )
+    // None of the class, or none meeting the minimums, is refused naming it.
+    refused(
+      () => pick({ cpuClass: 'cpu-optimized' }),
+      'No cpu-optimized size for debian 12',
+    )
+    refused(
+      () => pick({ cpuClass: 'premium-amd', minCores: 16, minMemoryGb: 8 }),
+      'No premium-amd size has 16 cores, 8 GB of memory for debian 12',
+    )
+    refused(
+      () => pick({ cpuClass: 'premium-amd', minDiskGb: 999, region: 'ams3' }),
+      'No premium-amd size has 999 GB of disk for debian 12 in ams3',
+    )
+    refused(
+      () => pick({ cpuClass: 'cpu-optimized', minCores: 2 }),
+      'No cpu-optimized size has 2 cores for debian 12',
+    )
+    // Without a class the minimums' sentence is unchanged.
+    refused(() => pick({ minCores: 16 }), 'No size has 16 cores for debian 12')
+    // The listing names the classes each platform is offered in.
+    const debian = listPlatforms(from).find(
+      (platform) => platform.os === 'debian',
+    )!
+    assert.deepEqual(debian.cpuClasses, [
+      'regular',
+      'premium-amd',
+      'premium-intel',
+    ])
+  })
+
+  it('reads a region as a slug, else refuses it', () => {
+    assert.equal(regionOf('sfo3'), 'sfo3')
+    assert.equal(regionOf('fixture-a'), 'fixture-a')
+    for (const value of ['', 'SFO3', '3sfo', 'sfo 3', 'a'.repeat(41), 7, null])
+      assert.throws(
+        () => regionOf(value),
+        (error: Error) =>
+          error.message === 'region is a region slug, as sfo3' &&
+          error.message === REGION_REFUSAL,
+      )
   })
 
   it('keeps only regions with every capability the request sets', () => {
@@ -528,7 +738,14 @@ describe('The DigitalOcean platform catalog and resolution', () => {
           image: 'vm',
           region: 'fixture',
           sizes: [
-            { slug: 'vm', cores: 1, memoryGb: 1, diskGb: 10, priceHourly: 0 },
+            {
+              slug: 'vm',
+              cores: 1,
+              memoryGb: 1,
+              diskGb: 10,
+              priceHourly: 0,
+              cpuClass: 'regular',
+            },
           ],
           capabilities: {
             publicIp: false,

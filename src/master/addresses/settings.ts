@@ -1,6 +1,9 @@
 import { Forbidden } from '../roles.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
 
+/** A pair's own label, as `PUT /api/v2/addresses/:name/labels` and `addressPairLabel` take it. */
+export const PAIR_LABEL = /^[a-z0-9][a-z0-9:_-]{0,59}$/
+
 /** One pool pair as the `addressPairs` area stores it. */
 export interface StoredAddressPair {
   /** The full DNS name; unique in the pool. */
@@ -17,6 +20,11 @@ export interface StoredAddressPair {
   addedAt: number
   /** The actor's label. */
   addedBy: string
+  /**
+   * The pair's own labels (`mason address label`), apart from the A
+   * record's `label`; absent when it has none.
+   */
+  labels?: string[]
 }
 
 /** The `addressPairs` setting: the pool. */

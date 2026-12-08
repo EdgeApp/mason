@@ -100,9 +100,38 @@ export class ProviderError extends Error {
     readonly code?: string,
     /** The HTTP status the provider answered, when it answered one. */
     readonly status?: number,
+    /** How long the provider asked to wait before the next try, when it said. */
+    readonly retryAfterMs?: number,
   ) {
     super(message)
   }
+}
+
+/**
+ * How long a 429 or 503 asks to wait: `Retry-After` (delta-seconds or an
+ * HTTP date), else, on a 429 whose `ratelimit-remaining` is 0 (the hourly
+ * allowance spent), `ratelimit-reset` (Unix seconds). DigitalOcean sends
+ * `ratelimit-reset` on every answer, as when the window's oldest request
+ * expires, so it says nothing about a 503 or a per-minute burst 429. Never
+ * below 0; undefined when no header says.
+ */
+export function retryAfterMs(
+  headers: Headers,
+  now: number,
+  status = 429,
+): number | undefined {
+  const after = headers.get('retry-after')?.trim()
+  if (after != null && after !== '') {
+    if (/^\d+$/.test(after)) return Number(after) * 1000
+    const at = Date.parse(after)
+    if (Number.isFinite(at)) return Math.max(0, at - now)
+  }
+  if (status !== 429 || headers.get('ratelimit-remaining')?.trim() !== '0')
+    return undefined
+  const reset = headers.get('ratelimit-reset')?.trim()
+  if (reset != null && /^\d+$/.test(reset))
+    return Math.max(0, Number(reset) * 1000 - now)
+  return undefined
 }
 
 /** What a provider offers a new machine, for the pool form. */
@@ -180,13 +209,19 @@ export interface CloudProvider {
   startSnapshot?(id: string, name: string): Promise<ProviderAction>
   /** Posts a restore of a machine from a snapshot of it, without waiting. */
   startRestore?(id: string, snapshotId: string): Promise<ProviderAction>
+  /** Posts a copy of a snapshot to another region, without waiting; `waitAction` waits for it. */
+  startTransfer?(snapshotId: string, region: string): Promise<ProviderAction>
   /**
    * Waits for an action until it completes; throws when it errors, when it
-   * has run an hour from its own start, or with `signal`'s reason when the
-   * signal aborts. A poll the provider rate-limits or fails is missed, and
-   * the wait goes on.
+   * has run `limitMs` (an hour) from its own start, or with `signal`'s
+   * reason when the signal aborts. A poll the provider rate-limits or fails
+   * is missed, and the wait goes on.
    */
-  waitAction?(actionId: string, signal?: AbortSignal): Promise<void>
+  waitAction?(
+    actionId: string,
+    signal?: AbortSignal,
+    limitMs?: number,
+  ): Promise<void>
   /** A machine's actions, every page. */
   dropletActions?(id: string): Promise<ProviderActionEntry[]>
   /** Powers a machine on and waits; an aborted `signal` ends the wait. */
@@ -344,13 +379,24 @@ export class DigitalOcean implements CloudProvider {
     }
     if (response.status === 204) return undefined as T
     const text = await response.text()
-    const parsed = text === '' ? {} : (JSON.parse(text) as { message?: string })
-    if (response.ok) return parsed as T
+    if (response.ok) return (text === '' ? {} : JSON.parse(text)) as T
+    // A refusal's body may be an edge's HTML page: its status still decides the kind.
+    let parsed: { message?: string } = {}
+    try {
+      if (text !== '') parsed = JSON.parse(text) as { message?: string }
+    } catch {
+      parsed = {}
+    }
+    if (typeof parsed !== 'object' || parsed == null) parsed = {}
     const message =
       `DigitalOcean ${method} ${route.split('?')[0]}: ${response.status} ${parsed.message ?? ''}`.trim()
     const status = response.status
+    const wait =
+      status === 429 || status === 503
+        ? retryAfterMs(response.headers, this.now(), status)
+        : undefined
     const refusal = (kind: ProviderError['kind']): ProviderError =>
-      new ProviderError(message, kind, undefined, status)
+      new ProviderError(message, kind, undefined, status, wait)
     if (status === 401 || status === 403) throw refusal('auth')
     if (status === 404) throw refusal('missing')
     if (status === 429) throw refusal('rate')
@@ -433,10 +479,11 @@ export class DigitalOcean implements CloudProvider {
     id: string,
     body: object,
     signal?: AbortSignal,
+    on = 'droplets',
   ): Promise<ProviderAction> {
     const { action } = await this.call<{ action: DropletAction }>(
       'POST',
-      `/droplets/${id}/actions`,
+      `/${on}/${id}/actions`,
       body,
       signal,
     )
@@ -531,8 +578,30 @@ export class DigitalOcean implements CloudProvider {
     })
   }
 
-  async waitAction(actionId: string, signal?: AbortSignal): Promise<void> {
-    await this.waitFor(actionId, `DigitalOcean action ${actionId}`, signal)
+  /** DigitalOcean's image `transfer` action: the snapshot is copied to `region`. */
+  async startTransfer(
+    snapshotId: string,
+    region: string,
+  ): Promise<ProviderAction> {
+    return await this.postAction(
+      snapshotId,
+      { type: 'transfer', region },
+      undefined,
+      'images',
+    )
+  }
+
+  async waitAction(
+    actionId: string,
+    signal?: AbortSignal,
+    limitMs = ACTION_MS,
+  ): Promise<void> {
+    await this.waitFor(
+      actionId,
+      `DigitalOcean action ${actionId}`,
+      signal,
+      limitMs,
+    )
   }
 
   async dropletActions(id: string): Promise<ProviderActionEntry[]> {

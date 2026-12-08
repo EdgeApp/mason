@@ -9,8 +9,9 @@ import {
 } from 'cleaners'
 
 /**
- * `GET /api/v2/addresses[?available=1]`, master only (`testMachines.lease`):
- * the pool of DNS/IP address pairs and where each one is. `POST` imports
+ * `GET /api/v2/addresses[?available=1][&label=<l>]`, master only
+ * (`testMachines.lease`): the pool of DNS/IP address pairs and where each
+ * one is; `label` keeps the pairs carrying it. `POST` imports
  * pairs and `DELETE /api/v2/addresses/:name` removes one
  * (`testMachines.manage`).
  */
@@ -20,6 +21,18 @@ export const ADDRESS_CANDIDATES_PATH = '/api/v2/addresses/candidates'
 /** `DELETE /api/v2/addresses/:name`. */
 export const addressPath = (name: string): string =>
   `${ADDRESSES_PATH}/${encodeURIComponent(name)}`
+
+/**
+ * `PUT /api/v2/addresses/:name/labels` `{labels}` (`testMachines.manage`)
+ * replaces a pair's labels; `[]` clears them. Answers the pair.
+ */
+export const addressLabelsPath = (name: string): string =>
+  `${addressPath(name)}/labels`
+
+/** `PUT /api/v2/addresses/:name/labels`: up to 10, each `^[a-z0-9][a-z0-9:_-]{0,59}$`. */
+export interface AddressLabelsRequest {
+  labels: string[]
+}
 
 /**
  * `POST /api/v2/test-machines/:id/address` claims a pair for a machine
@@ -56,6 +69,8 @@ export interface AddressPair {
   assignedAt?: number
   /** Why it is `invalid`. */
   reason?: string
+  /** Its labels (`mason address label`); absent when it has none. */
+  labels?: string[]
 }
 
 /** What the listing (and an import) answers. */
@@ -105,19 +120,20 @@ export const asAddressPairState = asValue(
   'invalid',
 )
 
+export const asAddressPair = asObject<AddressPair>({
+  name: asString,
+  ip: asString,
+  account: asString,
+  region: asString,
+  state: asAddressPairState,
+  machine: asOptional(asString),
+  assignedAt: asOptional(asNumber),
+  reason: asOptional(asString),
+  labels: asOptional(asArray(asString)),
+})
+
 export const asAddressPairs = asObject<AddressPairs>({
-  pairs: asArray(
-    asObject({
-      name: asString,
-      ip: asString,
-      account: asString,
-      region: asString,
-      state: asAddressPairState,
-      machine: asOptional(asString),
-      assignedAt: asOptional(asNumber),
-      reason: asOptional(asString),
-    }),
-  ),
+  pairs: asArray(asAddressPair),
 })
 
 export const asAddressCandidates = asObject<AddressCandidates>({
