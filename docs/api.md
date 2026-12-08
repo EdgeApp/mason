@@ -3758,6 +3758,33 @@ for the node. A node one minor release behind cannot take a configuration:
 after it is upgraded`. A changed adb path restarts the node's engine once,
 with the path's directory first on its `PATH`.
 
+**iPhone screen capture.** Streaming or recording a USB iPhone needs macOS's
+Camera permission for the engine's capture helper on the Mac it is plugged
+into. While a node's engine lists a physical iPhone or iPad, the node reads
+its engine's `GET /v1/host/capture-permission` with every discovery report
+(every 5 s) and reports it as `capture`; the first time it reads
+`not-determined` it asks its engine to prime it (`POST`, admin socket), so
+macOS shows its prompt on that Mac at once, with no capture started. When
+the engine holds the Mac's Screen Sharing credentials (the node's screen,
+`mac`, with its [test secrets](#test-secrets)) it clicks Allow itself.
+`capture` is in the view while the node's last report lists a physical
+iPhone, or while the permission is not `authorized`: `state`
+(`not-determined`, `waiting`, `authorized`, `denied`, `restricted` or
+`unknown`), `app` (the name the prompt shows), `screenSharing` (`ready`
+when the engine can accept the prompt itself), `promptedAt`, `accept`
+(`{by: "vnc", result: "accepted" | "failed", error?, at}`), `accepting`
+(`true` while the engine is accepting the prompt over Screen Sharing; a
+node primes again when Screen Sharing turns `ready` while the prompt
+waits with no accept), and
+`checkError` (why the engine's latest check got no answer, until one
+does). The Nodes tab and the node's sheet say what to do: click Allow on
+that Mac while its prompt is up (`waiting`), that Mason is accepting or
+accepted it, that Mason will ask (again) while it is `not-determined` with
+no prompt up, or, when it is off, to
+turn it on in System Settings → Privacy & Security → Camera; Mason never
+changes a decided permission. While still `unknown` they say Mason is
+checking, or, once a check has failed, why it could not. A node of an earlier release reports none.
+
 **Unsharing a leased device.** Leases on devices that stay shared are never
 touched. A device unshared while it is leased or reserved stops being
 offered, but its holder keeps it until the lease or reservation ends; the

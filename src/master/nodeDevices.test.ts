@@ -951,6 +951,72 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
+    it('keeps a node’s capture permission from its reports and shows it while it lists a physical iPhone or it is not settled', async () => {
+      const u = unit()
+      const link = await u.connect('mldsa65:w')
+      const report = (params: unknown): void => {
+        u.devices.methods().events['testDevices.discovered']!(
+          params,
+          link as unknown as Link,
+        )
+      }
+      const IPHONE = {
+        id: '00000000-FAKE-UDID',
+        platform: 'ios',
+        kind: 'device',
+      }
+      const ANDROID = { id: 'FAKESERIAL01', platform: 'android' }
+      const capture = {
+        state: 'waiting',
+        app: 'MaestroDCapture',
+        screenSharing: 'ready',
+        checkedAt: '2026-12-07T08:00:00Z',
+        promptedAt: '2026-12-07T08:00:01Z',
+      }
+      const shown = (): unknown => {
+        const view = u.devices.view('mldsa65:w').capture
+        return view == null ? undefined : JSON.parse(JSON.stringify(view))
+      }
+      // An older node's report: no capture.
+      report({ devices: [IPHONE] })
+      assert.equal(shown(), undefined)
+      report({ devices: [IPHONE], capture })
+      assert.deepEqual(shown(), capture)
+      const accepted = {
+        ...capture,
+        state: 'authorized',
+        accept: { by: 'vnc', result: 'accepted', at: '2026-12-07T08:00:05Z' },
+      }
+      report({ devices: [IPHONE, ANDROID], capture: accepted })
+      assert.deepEqual(shown(), accepted)
+      // Authorized without a physical iPhone listed: not shown.
+      report({ devices: [ANDROID], capture: accepted })
+      assert.equal(shown(), undefined)
+      // Not settled: shown, iPhone or not.
+      report({ devices: [ANDROID], capture: { ...capture, state: 'denied' } })
+      assert.equal((shown() as { state: string }).state, 'denied')
+      report({
+        devices: [ANDROID],
+        capture: { ...capture, state: 'unsupported' },
+      })
+      assert.equal(shown(), undefined)
+      // Malformed: dropped, the devices kept.
+      report({
+        devices: [IPHONE, ANDROID],
+        capture: { state: 'maybe', app: 1 },
+      })
+      assert.equal(shown(), undefined)
+      assert.deepEqual(
+        u.devices.view('mldsa65:w').discovered.map((device) => device.id),
+        ['00000000-FAKE-UDID', 'FAKESERIAL01'],
+      )
+      // The node is removed: forgotten.
+      report({ devices: [IPHONE], capture })
+      assert.notEqual(shown(), undefined)
+      u.registry.emit('removed', 'mldsa65:w')
+      assert.equal(u.devices.view('mldsa65:w').capture, undefined)
+    })
+
     it('unshares: at once when free; after the lease or reservation ends when held, or once the device is gone; at once when the manager ends the lease', async () => {
       const u = unit()
       const ended: unknown[] = []

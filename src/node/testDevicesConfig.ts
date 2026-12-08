@@ -29,6 +29,8 @@ import {
 } from 'cleaners'
 import type { MethodTable } from '../link/link.js'
 import {
+  asCapturePermissionView,
+  type CapturePermissionView,
   COMPUTER_DEVICE,
   type DeviceShaping,
   type DiscoveredDevice,
@@ -59,10 +61,36 @@ import {
   testDevicesDir,
 } from './testDevicesSeed.js'
 
+/** The engine admin route of the host's iPhone screen-capture permission. */
+export const CAPTURE_PERMISSION_PATH = '/v1/host/capture-permission'
+
+/** A physical iPhone or iPad: what needs the host's capture permission. */
+export const isPhysicalIos = (device: DiscoveredDevice): boolean =>
+  device.platform === 'ios' && device.kind === 'device'
+
+/** A `testDevices.discovered` report's params: the devices, and the capture permission when there is one. */
+export function discoveredReport(
+  devices: DiscoveredDevice[],
+  capture: CapturePermissionView | undefined,
+): { devices: DiscoveredDevice[]; capture?: CapturePermissionView } {
+  return capture == null ? { devices } : { devices, capture }
+}
+
 /** How often the node reads its engine's devices for its discovery report. */
 export const DISCOVERY_MS = 5000
 /** How long a READY waits for the engine's first devices, for a node that shared every local one. */
 export const FIRST_LISTING_MS = 15_000
+/**
+ * After a capture prime that ended without macOS's answer, how long the
+ * node waits before it primes again (the engine's 60 s status cache); each
+ * repeat doubles it, up to `CAPTURE_PRIME_MAX_MS`.
+ */
+export const CAPTURE_PRIME_BACKOFF_MS = 60_000
+export const CAPTURE_PRIME_MAX_MS = 30 * 60_000
+
+/** A capture permission state that is macOS's answer, which ends a prime's backoff. */
+const captureDecided = (state: CapturePermissionView['state']): boolean =>
+  state === 'authorized' || state === 'denied' || state === 'restricted'
 
 /** The engine settings a node applies when no push has come: the engine's own defaults. */
 const DEFAULT_ENGINE: PushedEngine = {
@@ -170,6 +198,20 @@ const seconds = (n: number): string => `${Math.round(n)}s`
 export class TestDevicesNode {
   private state: State | undefined
   private lastReport: string | undefined
+  /**
+   * The latest prime that has had no answer from macOS: its backoff delay,
+   * when the next prime may go (unset while the prime's request is still
+   * open: the backoff starts when the node sees it end), and whether a
+   * repeat was said.
+   */
+  private capturePrime:
+    | { next?: number; delay: number; repeatSaid: boolean }
+    | undefined
+  /**
+   * The `promptedAt` of the waiting prompt the node last primed again for
+   * an accept, so it asks once per prompt.
+   */
+  private captureAcceptAsked: string | undefined
   /** The engine's last listing was not JSON: said once, until one is read. */
   private listingUnreadable = false
   private poll: NodeJS.Timeout | undefined
@@ -184,11 +226,20 @@ export class TestDevicesNode {
       /** The node's data directory. */
       dir: string
       engine: () => EngineSupervisor | undefined
-      /** Sends a discovery report to the master; false while it cannot (the link is down). */
-      report: (devices: DiscoveredDevice[]) => boolean
+      /**
+       * Sends a discovery report to the master, with the host's capture
+       * permission while it has a physical iPhone; false while it cannot
+       * (the link is down).
+       */
+      report: (
+        devices: DiscoveredDevice[],
+        capture: CapturePermissionView | undefined,
+      ) => boolean
       log: (line: string) => void
       discoveryMs?: number
       firstListingMs?: number
+      /** The clock, for the capture prime's backoff. */
+      now?: () => number
       /** Sends `testDevices.wdaBuilt` to the master; false while it cannot. */
       built?: (event: WdaBuilt) => boolean
       /** The tools the WebDriverAgent build runs, and where. */
@@ -783,14 +834,103 @@ export class TestDevicesNode {
     try {
       const devices = await this.ownDevices()
       if (devices == null) return
-      const text = JSON.stringify(devices)
+      const capture = devices.some(isPhysicalIos)
+        ? await this.capturePermission()
+        : undefined
+      const text = JSON.stringify({ devices, capture })
       if (!force && text === this.lastReport) return
-      if (this.options.report(devices)) this.lastReport = text
+      if (this.options.report(devices, capture)) this.lastReport = text
     } catch (error) {
       this.options.log(
         `testDevices: the devices could not be reported: ${(error as Error)?.message ?? String(error)}`,
       )
     }
+  }
+
+  /**
+   * The host's capture permission, read from the engine while the node has
+   * a physical iPhone. When it reads `not-determined` it asks the engine to
+   * prime it (the macOS prompt), and answers what that POST answers. The
+   * backoff alone spaces the primes: one that ends without macOS's answer
+   * (the POST fails, or the request, which the engine keeps open up to 10
+   * minutes, ends back at `not-determined`) is repeated only after a delay
+   * that doubles each time, counted from when the node sees it end, and the
+   * repeat is said once; an answer (authorized, denied, restricted) ends the
+   * backoff.
+   * While the prompt waits with Screen Sharing ready and no accept started
+   * or tried, it primes once more for that prompt, which starts the accept.
+   * An engine without the route, or a non-Mac (`unsupported`), reports none.
+   */
+  private async capturePermission(): Promise<
+    CapturePermissionView | undefined
+  > {
+    const engine = this.options.engine()
+    if (engine == null) return undefined
+    const read = async (
+      method: 'GET' | 'POST',
+    ): Promise<CapturePermissionView | undefined> => {
+      try {
+        const answer = await engine.admin(method, CAPTURE_PERMISSION_PATH)
+        if (answer.status !== 200) return undefined
+        return asMaybe(asCapturePermissionView)(
+          JSON.parse(answer.body) as unknown,
+        )
+      } catch {
+        return undefined
+      }
+    }
+    let capture = await read('GET')
+    if (capture?.state === 'not-determined') {
+      const now = this.options.now?.() ?? Date.now()
+      const backoff = this.capturePrime
+      // The open prime has just ended without an answer: its backoff starts now.
+      if (backoff != null && backoff.next == null)
+        backoff.next = now + backoff.delay
+      // Still backing off: a later cycle primes.
+      if (backoff?.next != null && now < backoff.next) return capture
+      if (backoff == null)
+        this.options.log(
+          `testDevices: asking macOS on this host for camera access for ${capture.app}, for its iPhone screen capture`,
+        )
+      else if (!backoff.repeatSaid)
+        this.options.log(
+          `testDevices: macOS has not answered for ${capture.app}'s camera access on this host; asking again, then at most every ${Math.round(CAPTURE_PRIME_MAX_MS / 60_000)} minutes`,
+        )
+      const delay =
+        backoff == null
+          ? CAPTURE_PRIME_BACKOFF_MS
+          : Math.min(backoff.delay * 2, CAPTURE_PRIME_MAX_MS)
+      const prime: { next?: number; delay: number; repeatSaid: boolean } = {
+        delay,
+        repeatSaid: backoff != null,
+      }
+      this.capturePrime = prime
+      const primed = await read('POST')
+      if (primed == null || primed.state === 'not-determined') {
+        // The prime ended at once without an answer: a later cycle asks
+        // again, after the backoff, counted from now.
+        prime.next = (this.options.now?.() ?? Date.now()) + delay
+        return primed ?? capture
+      }
+      capture = primed
+    }
+    // Screen Sharing turned ready while the prompt waits with no accept
+    // (its credentials were saved after the request began): prime again,
+    // once per prompt, so the engine accepts it.
+    if (
+      capture?.state === 'waiting' &&
+      capture.screenSharing === 'ready' &&
+      capture.accepting !== true &&
+      capture.accept == null &&
+      this.captureAcceptAsked !== (capture.promptedAt ?? '')
+    ) {
+      this.captureAcceptAsked = capture.promptedAt ?? ''
+      capture = (await read('POST')) ?? capture
+    }
+    if (capture != null && captureDecided(capture.state))
+      this.capturePrime = undefined
+    if (capture == null || capture.state === 'unsupported') return undefined
+    return capture
   }
 
   /** The seed's configuration: `--share-device` names matched to ids, every own device for `shareLocal`. */

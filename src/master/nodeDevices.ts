@@ -10,6 +10,8 @@ import {
   asNull,
 } from 'cleaners'
 import {
+  asCapturePermissionView,
+  type CapturePermissionView,
   asDiscoveredDevice,
   COMPUTER_DEVICE,
   DEVICE_WORKERS_PATH,
@@ -401,6 +403,8 @@ export class NodeDevices {
   private readonly retries = new Map<string, NodeJS.Timeout>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly reports = new Map<string, DiscoveredDevice[]>()
+  /** Each node's host capture permission, from its last report that carried one. */
+  private readonly captures = new Map<string, CapturePermissionView>()
   /**
    * Each node's physical iPhones and iPads as last reported, kept while one
    * is briefly away: `missingSince` is when a report first left it out, and
@@ -487,6 +491,7 @@ export class NodeDevices {
     this.applied.delete(fingerprint)
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
+    this.captures.delete(fingerprint)
     this.iphones.delete(fingerprint)
     clearTimeout(this.iphoneTimers.get(fingerprint))
     this.iphoneTimers.delete(fingerprint)
@@ -978,6 +983,12 @@ export class NodeDevices {
       .slice(0, 1000)
     const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
+    // An older node sends no capture; a malformed one is dropped, the devices kept.
+    const capture = asMaybe(asObject({ capture: asCapturePermissionView }))(
+      params,
+    )?.capture
+    if (capture == null) this.captures.delete(fingerprint)
+    else this.captures.set(fingerprint, capture)
     const seen =
       this.iphones.get(fingerprint) ??
       new Map<string, { device: DiscoveredDevice; missingSince?: number }>()
@@ -1119,6 +1130,7 @@ export class NodeDevices {
     const notice = this.notices.get(fingerprint)
     const applied = this.applied.get(fingerprint) ?? null
     const wda = this.options.wdaStatus?.(fingerprint)
+    const capture = this.captureView(fingerprint)
     return {
       node,
       shared: rows.map((row) => this.deviceView(row)),
@@ -1140,7 +1152,25 @@ export class NodeDevices {
           (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0)),
       ...(notice == null ? {} : { notice }),
       ...(wda == null ? {} : { wda }),
+      ...(capture == null ? {} : { capture }),
     }
+  }
+
+  /**
+   * The node's capture permission as its view shows it: while its last
+   * report lists a physical iPhone, or the permission is not settled
+   * (`authorized`, `unsupported`).
+   */
+  private captureView(fingerprint: string): CapturePermissionView | undefined {
+    const capture = this.captures.get(fingerprint)
+    if (capture == null) return undefined
+    const iphone = (this.reports.get(fingerprint) ?? []).some(
+      (device) => device.platform === 'ios' && device.kind === 'device',
+    )
+    return iphone ||
+      (capture.state !== 'authorized' && capture.state !== 'unsupported')
+      ? capture
+      : undefined
   }
 
   /** Each shared device's stored `lease_max_seconds`, by device id. */

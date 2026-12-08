@@ -7,7 +7,8 @@
 // "Unshare and end lease" ends the lease first. The node's
 // own screen (`mac`) and the adb path are here too. Save is one PUT of the
 // whole configuration. "Build again" rebuilds WebDriverAgent for a node
-// whose build failed or is ready.
+// whose build failed or is ready. A host Mac with an iPhone says whether
+// its screen capture may use the camera, and what to do when it may not.
 import { useState, type JSX } from 'react'
 import { asUnknown } from 'cleaners'
 import {
@@ -30,7 +31,12 @@ import { CheckboxInput, TextAreaInput, TextInput } from '../../ui/Field.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
-import { appliedState, useNodeView, wdaState } from './NodesTab.js'
+import {
+  appliedState,
+  captureState,
+  useNodeView,
+  wdaState,
+} from './NodesTab.js'
 
 /** One shared device as the form holds it: text fields as typed. */
 export interface DraftDevice {
@@ -392,6 +398,7 @@ export function NodeEditor({
   }
   const applied = view == null ? undefined : appliedState(view)
   const wda = view == null ? undefined : wdaState(view)
+  const capture = view == null ? null : captureState(view)
   const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
   const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
   return (
@@ -450,31 +457,50 @@ export function NodeEditor({
               </p>
             )}
             <div className="m-testdevices__editor">
-              <section aria-label="Found devices" className="m-stack">
-                <h3 className="m-t-headline">Found on {view.node.name}</h3>
-                {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
-                  .length === 0 ? (
-                  <p className="m-secondary">
-                    {view.node.connected
-                      ? 'Its engine found no devices.'
-                      : 'The node is offline; nothing found yet.'}
-                  </p>
-                ) : (
-                  <ul className="m-list">
-                    {view.discovered
-                      .filter((device) => device.id !== COMPUTER_DEVICE)
-                      .map((device) => (
-                        <Found
-                          key={device.id}
-                          device={device}
-                          shared={sharedIds.has(device.id)}
-                          waiting={waitingIds.has(device.id)}
-                          onShare={() => share(device)}
-                        />
-                      ))}
-                  </ul>
+              <div className="m-stack m-stack--lg">
+                <section aria-label="Found devices" className="m-stack">
+                  <h3 className="m-t-headline">Found on {view.node.name}</h3>
+                  {view.discovered.filter((d) => d.id !== COMPUTER_DEVICE)
+                    .length === 0 ? (
+                    <p className="m-secondary">
+                      {view.node.connected
+                        ? 'Its engine found no devices.'
+                        : 'The node is offline; nothing found yet.'}
+                    </p>
+                  ) : (
+                    <ul className="m-list">
+                      {view.discovered
+                        .filter((device) => device.id !== COMPUTER_DEVICE)
+                        .map((device) => (
+                          <Found
+                            key={device.id}
+                            device={device}
+                            shared={sharedIds.has(device.id)}
+                            waiting={waitingIds.has(device.id)}
+                            onShare={() => share(device)}
+                          />
+                        ))}
+                    </ul>
+                  )}
+                </section>
+                {capture != null && (
+                  <section
+                    aria-label="iPhone screen capture"
+                    className="m-stack"
+                  >
+                    <h3 className="m-t-headline">
+                      iPhone screen capture on {view.node.name}
+                    </h3>
+                    <div className="m-row">
+                      <StatusPill
+                        status={capture.status}
+                        label={capture.label}
+                      />
+                    </div>
+                    <p>{capture.sentence}</p>
+                  </section>
                 )}
-              </section>
+              </div>
               <section aria-label="Shared devices" className="m-stack">
                 <h3 className="m-t-headline">Shared</h3>
                 {draft.filter((d) => d.id !== COMPUTER_DEVICE).length === 0 &&

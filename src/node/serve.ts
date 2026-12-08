@@ -81,9 +81,13 @@ import {
 } from './systemLog.js'
 import { LocalTail } from './localTail.js'
 import type { QueueGate } from '../master/logs/ingest.js'
-import { TestDevicesNode } from './testDevicesConfig.js'
+import { discoveredReport, TestDevicesNode } from './testDevicesConfig.js'
 import { recordSeed } from './testDevicesSeed.js'
-import type { DiscoveredDevice, WdaBuilt } from '../shared/api/testDevices.js'
+import type {
+  CapturePermissionView,
+  DiscoveredDevice,
+  WdaBuilt,
+} from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
 export const defaultPorts = {
@@ -505,14 +509,16 @@ export async function startNode(
     // and the service log's trim (set by the master's LogShipping).
     let localTail: LocalTail | undefined
     // Where its discovery reports go: the master's link, or in process on a master.
-    let reportTo: (devices: DiscoveredDevice[]) => boolean = (): boolean =>
-      false
+    let reportTo: (
+      devices: DiscoveredDevice[],
+      capture: CapturePermissionView | undefined,
+    ) => boolean = (): boolean => false
     // Where a WebDriverAgent build's end goes, the same way.
     let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
     const testDevicesNode = new TestDevicesNode({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
-      report: (devices): boolean => reportTo(devices),
+      report: (devices, capture): boolean => reportTo(devices, capture),
       built: (event): boolean => builtTo(event),
       log,
     })
@@ -1006,10 +1012,13 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
-      reportTo = (devices): boolean => {
+      reportTo = (devices, capture): boolean => {
         const current = nodeLinks.current()
         if (current == null || current.closed) return false
-        current.event('testDevices.discovered', { devices })
+        current.event(
+          'testDevices.discovered',
+          discoveredReport(devices, capture),
+        )
         return true
       }
       builtTo = (event): boolean => {
@@ -1081,8 +1090,11 @@ export async function startNode(
       master.start(options.pollMs)
       // The master's own engine is configured under its fingerprint, in process.
       if (engine != null) {
-        reportTo = (devices): boolean => {
-          running.nodeDevices.discovered(identity.fingerprint, { devices })
+        reportTo = (devices, capture): boolean => {
+          running.nodeDevices.discovered(
+            identity.fingerprint,
+            discoveredReport(devices, capture),
+          )
           return true
         }
         builtTo = (event): boolean => {

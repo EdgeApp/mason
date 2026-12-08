@@ -2561,6 +2561,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         "document.querySelector('dialog[open]')?.textContent.includes('Applied')",
         'the editor says Applied',
       )
+      // Mock devices only, no physical iPhone: the node reads no capture
+      // permission, so neither its row nor its sheet has a capture pill.
+      await holds(
+        manager,
+        "!document.body.textContent.includes('Screen capture') && document.querySelector('section[aria-label=\"iPhone screen capture\"]') == null",
+        'no capture pill without a physical iPhone',
+      )
       await manager.shot('test-devices-n8-nodes.png')
       // n8-2 is never shared.
       await new Promise((resolve) => setTimeout(resolve, 2000))

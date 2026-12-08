@@ -117,6 +117,39 @@ export interface WdaStatus {
   error?: string
 }
 
+/**
+ * A host Mac's camera permission for its iPhone screen-capture helper, as
+ * its engine answers `GET /v1/host/capture-permission`: reported by a node
+ * whose devices include a physical iPhone or iPad.
+ */
+export interface CapturePermissionView {
+  state:
+    | 'authorized'
+    | 'not-determined'
+    | 'waiting'
+    | 'denied'
+    | 'restricted'
+    | 'unsupported'
+    | 'unknown'
+  /** The app name macOS's prompt shows. */
+  app: string
+  /** Whether the engine can accept the prompt itself: `ready`, or why not. */
+  screenSharing: string
+  checkedAt?: string
+  promptedAt?: string
+  /** Whether an accept over Screen Sharing runs for the prompt now. */
+  accepting?: boolean
+  /** The latest attempt to accept the prompt over Screen Sharing. */
+  accept?: {
+    by: string
+    result: 'accepted' | 'failed'
+    error?: string
+    at: string
+  }
+  /** Why the engine's latest check got no answer, until one does. */
+  checkError?: string
+}
+
 /** What a node answered for its last configuration. */
 export interface NodeDevicesApplied {
   revision: number
@@ -144,6 +177,8 @@ export interface NodeDevicesView {
   /** Why the node cannot apply its configuration yet (an older Mason). */
   notice?: string
   wda?: WdaStatus
+  /** The host Mac's iPhone screen-capture permission, from the node's last report. */
+  capture?: CapturePermissionView
 }
 
 /** `PUT /api/v2/nodes/:fingerprint/devices`: the whole configuration. */
@@ -382,6 +417,32 @@ const asWdaStatus = asObject<WdaStatus>({
   error: asOptional(asString),
 })
 
+export const asCapturePermissionView = asObject<CapturePermissionView>({
+  state: asValue(
+    'authorized',
+    'not-determined',
+    'waiting',
+    'denied',
+    'restricted',
+    'unsupported',
+    'unknown',
+  ),
+  app: asString,
+  screenSharing: asString,
+  checkedAt: asOptional(asString),
+  promptedAt: asOptional(asString),
+  accepting: asOptional(asBoolean),
+  accept: asOptional(
+    asObject({
+      by: asString,
+      result: asValue('accepted', 'failed'),
+      error: asOptional(asString),
+      at: asString,
+    }),
+  ),
+  checkError: asOptional(asString),
+})
+
 export const asNodeDevicesView = asObject<NodeDevicesView>({
   node: asObject({
     fingerprint: asString,
@@ -410,6 +471,7 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
   pending: asBoolean,
   notice: asOptional(asString),
   wda: asOptional(asWdaStatus),
+  capture: asOptional(asCapturePermissionView),
 })
 
 export const asTestDevicesSetting = asObject<TestDevicesSetting>({
