@@ -9,13 +9,18 @@
 // the same id after a reset or refused connection, PEER_UNAVAILABLE, or a
 // gateway's 502/504.
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as http from 'node:http'
 import * as https from 'node:https'
 import * as tls from 'node:tls'
-import { Readable, Transform, type TransformCallback } from 'node:stream'
+import {
+  type Duplex,
+  Readable,
+  Transform,
+  type TransformCallback,
+} from 'node:stream'
 
 import { codeFromHeaders, MasonError } from './errors.js'
 import type { Envelope, Lease } from '@edge.app/mason-types/testing'
@@ -69,11 +74,22 @@ async function resolvePath(
 
 export interface TransportOptions {
   socketPath?: string
-  /** `http://127.0.0.1:7788`, `127.0.0.1:7788` or `https://hub:7433`. */
+  /**
+   * `http://127.0.0.1:7788`, `127.0.0.1:7788` or `https://hub:7433`. A path
+   * (`https://mason.example.com/api/v2/test-devices`) is the prefix every
+   * request's `/v1` is replaced by.
+   */
   url?: string
   token?: string
   /** PEM trust roots added to the system's for an https:// url (a self-signed hub). */
   ca?: string | Buffer
+  /**
+   * The server's leaf public key, `sha256//<base64 SHA-256 of its
+   * SubjectPublicKeyInfo>` (the form `masond status` prints): checked on
+   * every TLS socket before any request byte is sent, in place of the
+   * certificate chain. https:// only, and not with `ca`.
+   */
+  pin?: string
   /** The url is a hub (`hub` / MAESTRO_D_HUB): calls send no host directories. */
   hub?: boolean
   /** Milliseconds before each retry (default RETRY_DELAYS); [] disables retries. */
@@ -155,6 +171,88 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/**
+ * The `sha256//<base64>` pin of a DER certificate: the SHA-256 of its
+ * SubjectPublicKeyInfo, as `masond status` prints it and Go's `--pin`
+ * takes it. (A peer certificate's `pubkey` is not that for every key
+ * type: for an EC key it is the bare point.)
+ */
+export function certificatePin(der: Buffer): string {
+  const spki = new X509Certificate(der).publicKey.export({
+    type: 'spki',
+    format: 'der',
+  })
+  return `sha256//${createHash('sha256').update(spki).digest('base64')}`
+}
+
+const PIN_FORM = /^sha256\/\/[A-Za-z0-9+/]{43}=$/
+
+/**
+ * An https agent whose sockets are checked against a pin: each connects
+ * without the chain check, waits for the handshake, and is handed to the
+ * request only when the leaf's public key matches, so no request byte (and
+ * no bearer) reaches a server whose key does not.
+ */
+class PinnedAgent extends https.Agent {
+  constructor(
+    opts: https.AgentOptions,
+    private readonly pin: string,
+    private readonly origin: string,
+  ) {
+    super(opts)
+  }
+
+  override createConnection(
+    options: http.ClientRequestArgs,
+    cb?: (err: Error | null, stream: Duplex) => void,
+  ): undefined {
+    // No resumed session: every socket's handshake shows the leaf's key.
+    const { session: _session, ...connect } = options as tls.ConnectionOptions
+    const sock = tls.connect({ ...connect, rejectUnauthorized: false })
+    let settled = false
+    const settle = (err: Error | null): void => {
+      if (settled) return
+      settled = true
+      sock.removeListener('error', onError)
+      sock.removeListener('timeout', onTimeout)
+      if (err) {
+        sock.destroy()
+        cb?.(err, sock)
+      } else cb?.(null, sock)
+    }
+    const onError = (err: Error): void => settle(err)
+    // The request's timeout arms only once it has the socket, so the
+    // socket's own (the request's `timeout`) bounds the handshake.
+    const onTimeout = (): void =>
+      settle(
+        MasonError.of(
+          'DAEMON_UNAVAILABLE',
+          `${this.origin} did not finish the TLS handshake within ${String(options.timeout)}ms`,
+        ),
+      )
+    sock.once('error', onError)
+    sock.once('timeout', onTimeout)
+    sock.once('secureConnect', () => {
+      const raw = sock.getPeerCertificate()?.raw
+      let pin: string | undefined
+      try {
+        pin = raw === undefined ? undefined : certificatePin(raw)
+      } catch {
+        pin = undefined
+      }
+      settle(
+        pin === this.pin
+          ? null
+          : MasonError.of(
+              'DAEMON_UNAVAILABLE',
+              `${this.origin}'s certificate does not match the pin`,
+            ),
+      )
+    })
+    return undefined
+  }
+}
+
 /** The device id of a /v1/devices/{id}… path. */
 function pathDevice(path: string): string | undefined {
   const m = /^\/v1\/devices\/([^/?]+)/.exec(path)
@@ -168,8 +266,19 @@ function pathDevice(path: string): string | undefined {
 
 export class Transport {
   private readonly agent: http.Agent
+  /** The agent of event and screen streams, made at the first; `close()` destroys it. */
+  private streamAgent?: http.Agent
   /** The trust roots of an https:// transport given a ca. */
   private readonly ca?: string[]
+  /** The pin every TLS socket is checked against. */
+  private readonly pin?: string
+  /** The url's origin, for errors. */
+  private readonly origin: string
+  /**
+   * The url's path, trailing slashes removed (`/api/v2/test-devices`), that
+   * replaces the leading `/v1` of every request; '' for none.
+   */
+  readonly prefix: string
   private readonly socketPath?: string
   private readonly host: string
   private readonly port: number
@@ -198,11 +307,13 @@ export class Transport {
 
   constructor(opts: TransportOptions) {
     this.secure = false
+    this.prefix = ''
     if (opts.socketPath) {
       this.socketPath = opts.socketPath
       this.host = 'mason'
       this.port = 0
       this.describe = opts.socketPath
+      this.origin = opts.socketPath
       this.tcp = false
     } else if (opts.url) {
       const u = new URL(
@@ -216,31 +327,66 @@ export class Transport {
       this.secure = u.protocol === 'https:'
       this.host = u.hostname.replace(/^\[(.*)\]$/, '$1')
       this.port = Number(u.port || (this.secure ? 443 : 80))
-      this.describe = u.origin
+      this.prefix = urlPrefix(u)
+      this.origin = u.origin
+      this.describe = u.origin + this.prefix
       this.tcp = true
     } else {
       throw new TypeError('Transport needs a socketPath or url')
     }
+    if (opts.pin !== undefined) {
+      if (!this.secure)
+        throw MasonError.of('USAGE', 'pin: a pin needs an https:// url')
+      if (opts.ca)
+        throw MasonError.of('USAGE', 'pin: give a pin or a ca, not both')
+      if (!PIN_FORM.test(opts.pin))
+        throw MasonError.of(
+          'USAGE',
+          `pin: expected sha256//<base64 SHA-256 of the public key>, got ${JSON.stringify(opts.pin)}`,
+        )
+      this.pin = opts.pin
+    }
+    if (this.secure && opts.ca)
+      this.ca = [...tls.rootCertificates, opts.ca.toString()]
     this.hub = opts.hub === true
     this.retryDelays = this.tcp ? (opts.retryDelays ?? RETRY_DELAYS) : []
     // The daemon serialises steps per device; keep a few idle sockets so a
     // long step and an event stream do not fight over one connection.
-    if (this.secure) {
-      const agentOpts: https.AgentOptions = { keepAlive: true, maxSockets: 8 }
-      if (opts.ca) {
-        this.ca = [...tls.rootCertificates, opts.ca.toString()]
-        agentOpts.ca = this.ca
-      }
-      this.agent = new https.Agent(agentOpts)
-    } else {
-      this.agent = new http.Agent({ keepAlive: true, maxSockets: 8 })
-    }
+    this.agent = this.trustAgent({ keepAlive: true, maxSockets: 8 })
     if (opts.token) this.token = opts.token
   }
 
-  /** Close idle keep-alive sockets. */
+  /**
+   * An agent carrying this transport's trust: its ca, or its pin, checked
+   * on every socket it opens.
+   */
+  private trustAgent(opts: {
+    keepAlive: boolean
+    maxSockets: number
+  }): http.Agent {
+    if (!this.secure) return new http.Agent(opts)
+    if (this.pin !== undefined)
+      return new PinnedAgent(opts, this.pin, this.origin)
+    const agentOpts: https.AgentOptions = { ...opts }
+    if (this.ca) agentOpts.ca = this.ca
+    return new https.Agent(agentOpts)
+  }
+
+  /**
+   * The path sent for one of the client's own `/v1/…` paths: with a prefix,
+   * its leading `/v1` replaced by the prefix; else unchanged.
+   */
+  wirePath(path: string): string {
+    if (this.prefix === '') return path
+    const m = /^\/v1(?=[/?]|$)/.exec(path)
+    return m ? this.prefix + path.slice(m[0].length) : path
+  }
+
+  /** Close idle keep-alive sockets, and the streams' agent with its sockets. */
   close(): void {
     this.agent.destroy()
+    this.streamAgent?.destroy()
+    this.streamAgent = undefined
   }
 
   private cachedLease(path: string): string | undefined {
@@ -404,7 +550,10 @@ export class Transport {
     // On a hub this client names its output files and fetches them back.
     if (this.hub && method === 'POST') headers[CLIENT_OUTPUTS_HEADER] = '1'
 
-    const reqOpts = { ...this.baseOptions(method, headers, opts.signal), path }
+    const reqOpts = {
+      ...this.baseOptions(method, headers, opts.signal),
+      path: this.wirePath(path),
+    }
     if (opts.timeout) reqOpts.timeout = opts.timeout
 
     return new Promise<RawResponse>((resolve, reject) => {
@@ -461,7 +610,10 @@ export class Transport {
     if (this.token) headers.Authorization = `Bearer ${this.token}`
     const credential = lease ?? this.cachedLease(path)
     if (credential) headers[LEASE_HEADER] = credential
-    const reqOpts = { ...this.baseOptions('PUT', headers, signal), path }
+    const reqOpts = {
+      ...this.baseOptions('PUT', headers, signal),
+      path: this.wirePath(path),
+    }
     return new Promise<RawResponse>((resolve, reject) => {
       const req = this.request(reqOpts, (res) => {
         const chunks: Buffer[] = []
@@ -560,14 +712,12 @@ export class Transport {
     if (this.token) headers.Authorization = `Bearer ${this.token}`
     if (lease) headers[LEASE_HEADER] = lease
     // An event stream holds its socket for as long as it runs, so it does
-    // not take one of the pool's: a socket of its own, with the same trust
-    // roots.
+    // not take one of the pool's: a socket of its own, with the same trust.
     const reqOpts: https.RequestOptions = {
       ...this.baseOptions('GET', headers, signal),
-      path,
-      agent: false,
+      path: this.wirePath(path),
+      agent: this.ownSocket(),
     }
-    if (this.ca) reqOpts.ca = this.ca
 
     const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
       const req = this.request(reqOpts, resolve)
@@ -645,10 +795,9 @@ export class Transport {
     // body. It ends the body here instead.
     const reqOpts: https.RequestOptions = {
       ...this.baseOptions('GET', headers),
-      path,
-      agent: false,
+      path: this.wirePath(path),
+      agent: this.ownSocket(),
     }
-    if (this.ca) reqOpts.ca = this.ca
     if (signal?.aborted) throw MasonError.of('INTERRUPTED', 'request aborted')
 
     let req: http.ClientRequest | undefined
@@ -722,6 +871,21 @@ export class Transport {
     }
   }
 
+  /**
+   * The agent of a request that keeps its socket (an event or screen
+   * stream): one the transport keeps for its streams, not the pool's, with
+   * the transport's trust and no keep-alive, so each stream has a socket of
+   * its own that ends with it. Over a unix socket, none (a fresh
+   * connection).
+   */
+  private ownSocket(): http.Agent | false {
+    if (this.socketPath) return false
+    return (this.streamAgent ??= this.trustAgent({
+      keepAlive: false,
+      maxSockets: Infinity,
+    }))
+  }
+
   private transportError(err: unknown, signal?: AbortSignal): MasonError {
     if (err instanceof MasonError) return err
     const e = err as NodeJS.ErrnoException
@@ -734,6 +898,11 @@ export class Transport {
       { cause: err },
     )
   }
+}
+
+/** A url's path with trailing slashes removed: '' for none or `/`. */
+export function urlPrefix(u: URL): string {
+  return u.pathname.replace(/\/+$/, '')
 }
 
 /**
