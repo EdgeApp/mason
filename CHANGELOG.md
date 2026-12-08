@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 2.3.0 (2026-12-08)
+
+- added: A test machine request takes a `region` (`POST /api/v2/test-machines`, the platforms route, `mason machine create|platforms --region`) and a `cpuClass` (`premium-amd` for the AMD sizes); every test-machine answer carries its public IPv4 `address`, `size` and `cpuClass`, and `mason machine show` prints the address (EdgeApp/mason#38).
+- added: Address pairs take labels (`PUT /api/v2/addresses/:name/labels`, `?label=` on the listing), and a machine request can ask for a pair by label with `addressPairLabel` (EdgeApp/mason#38).
+- added: `POST /api/v2/snapshots/:id/regions` copies a snapshot to another region; it is `mason snapshot transfer` (EdgeApp/mason#38).
+- added: A test Space takes `cors` and `labels` at create, `PUT /api/v2/test-storage/:name/cors` changes its CORS later, and the listing filters by `?label=` (EdgeApp/mason#38).
+- added: `@edge.app/mason-cli` reaches a Mason target: `Mason.connect({ url: 'https://<origin>/api/v2/test-devices', token, pin })` (EdgeApp/mason#38).
+- changed: A test machine create that DigitalOcean answers with 429 or a 5xx is retried with backoff, honouring `Retry-After`, within the create's stuck window (EdgeApp/mason#38).
+- changed: A user install links `mason` and `masond` into its own `bindir` (EdgeApp/mason#38).
+- fixed: A pinned client request whose TLS handshake stalls fails `DAEMON_UNAVAILABLE` after the request timeout instead of hanging (EdgeApp/mason#38).
+
 ## 2.2.0 (2026-12-08)
 
 - added: iPhone `setClipboard` and `pasteText` (WebDriverAgent, simulator and physical iPhone). `setClipboard` writes the device pasteboard with the text's exact UTF-8 bytes; `pasteText` pastes it into the focused field through the system edit menu, finding the Paste item by its icon in any language, and answers the field's value. A flow's state reports the text `setClipboard` last wrote, as on Android (EdgeApp/mason#17).

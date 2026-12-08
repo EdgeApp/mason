@@ -1,6 +1,6 @@
 {
   "name": "@edge.app/mason-types",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "TypeScript types for Mason: Masonfiles, and the testing commands and client",
   "license": "Apache-2.0",
   "repository": {
