@@ -232,7 +232,9 @@ typed by the exported result types: `keyboardVisible()` gives
 `KeyboardVisibleResult` (`{visible, state?, frame?, bottomInset?}`;
 `state`, `frame` and `bottomInset` on Android only), `startSampler(kind)` gives
 `SamplerStarted` and `stopSampler(kind)` `SamplerResult` (`{kind, unit,
-appId, intervalMs, durationMs, count, min, max, mean, samples}`), and
+appId, intervalMs, durationMs, count, min, max, mean, samples}`), `setTextSize(size)` and
+`resetTextSize()` give `TextSizeResult` (`{size, previous, scope, appId?}`;
+iOS only, see [rest.md](rest.md)), and
 `assertWithAI(assertion)` and `assertNoDefectsWithAI()` give
 `AICheckResult` (`{verdict, confidence, model, escalations, observed,
 costUsd}`): every verdict resolves, so read `data.verdict` rather than

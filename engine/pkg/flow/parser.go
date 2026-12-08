@@ -282,6 +282,7 @@ func isStepType(key string) bool {
 		StepSetTrafficShape, StepResetTrafficShape, // maestro-d
 		StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler, // maestro-d
 		StepSetDisplayDensity, StepResetDisplayDensity, // maestro-d
+		StepSetTextSize, StepResetTextSize, // maestro-d
 		StepHoverOn, StepHoldOn, StepDragPath, // maestro-d
 		StepPointerDown, StepPointerMove, StepPointerUp, StepKeyDown, StepKeyUp, // maestro-d
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
@@ -754,6 +755,22 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 
 	case StepResetDisplayDensity: // maestro-d (device_steps.go)
 		return &ResetDisplayDensityStep{BaseStep: BaseStep{StepType: stepType}}, nil
+
+	case StepSetTextSize: // maestro-d (device_steps.go)
+		var s SetTextSizeStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.Size = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateTextSize(s.Size); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepResetTextSize: // maestro-d (device_steps.go)
+		return &ResetTextSizeStep{BaseStep: BaseStep{StepType: stepType}}, nil
 
 	case StepHoverOn: // maestro-d (pointer_steps.go)
 		var s HoverOnStep

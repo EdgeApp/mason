@@ -31,6 +31,7 @@ const (
 func outcomeCode(err error) string {
 	var unsupported *UnsupportedError
 	var driverUnsupported *core.UnsupportedError // maestro-d: a driver's own refusal
+	var driverUsage *core.UsageError             // maestro-d: a driver's refusal of how it was called
 	var config *netshape.ConfigError
 	var usage *UsageError
 	var value *netshape.ValueError
@@ -39,7 +40,7 @@ func outcomeCode(err error) string {
 		return ""
 	case errors.As(err, &unsupported), errors.As(err, &driverUnsupported):
 		return codeUnsupported
-	case errors.As(err, &config), errors.As(err, &usage), errors.As(err, &value):
+	case errors.As(err, &config), errors.As(err, &usage), errors.As(err, &value), errors.As(err, &driverUsage):
 		return codeUsage
 	}
 	return ""

@@ -22,6 +22,7 @@ maestro-d back                            # value-less commands take nothing
 maestro-d launchApp co.edgesecure.app --clearState
 maestro-d setLocation --latitude 37.77 --longitude -122.41
 maestro-d setStatusBar demo --time 9:41 --battery 100   # live puts it back; UNSUPPORTED on a physical iPhone or iPad
+maestro-d setTextSize accessibilityLarge             # iOS Dynamic Type; resetTextSize goes back to the starting size
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean

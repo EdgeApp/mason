@@ -84,3 +84,36 @@ func TestDisplayDensitySteps_Parse(t *testing.T) {
 		t.Error("the density steps are not step types")
 	}
 }
+
+func TestTextSizeSteps_Parse(t *testing.T) {
+	for y, want := range map[string][2]string{
+		"setTextSize: accessibilityLarge":                     {"accessibilityLarge", ""},
+		"setTextSize: default":                                {"default", ""},
+		"setTextSize:\n  size: small\n  appId: com.example.a": {"small", "com.example.a"},
+		"setTextSize:\n  size: ${SIZE}":                       {"${SIZE}", ""},
+	} {
+		s, err := ParseStep([]byte(y), "t")
+		d, ok := s.(*SetTextSizeStep)
+		if err != nil || !ok || d.Size != want[0] || d.AppID != want[1] || d.Type() != StepSetTextSize {
+			t.Fatalf("%q: %#v %v", y, s, err)
+		}
+		if d.Describe() != "setTextSize: "+want[0] {
+			t.Errorf("Describe = %q", d.Describe())
+		}
+	}
+	s, err := ParseStep([]byte("resetTextSize"), "t")
+	if _, ok := s.(*ResetTextSizeStep); err != nil || !ok || s.Type() != StepResetTextSize {
+		t.Fatalf("resetTextSize: %#v %v", s, err)
+	}
+	for _, y := range []string{"setTextSize: huge", "setTextSize: Large", "setTextSize:", "setTextSize:\n  size: [1]"} {
+		if _, err := ParseStep([]byte(y), "t"); err == nil {
+			t.Errorf("%q parsed", y)
+		}
+	}
+	if _, err := ParseStep([]byte("setTextSize: huge"), "t"); err == nil || !strings.Contains(err.Error(), "accessibilityExtraExtraExtraLarge") {
+		t.Errorf("an unknown size names the sizes: %v", err)
+	}
+	if !IsStepType("setTextSize") || !IsStepType("resetTextSize") {
+		t.Error("the text size steps are not step types")
+	}
+}

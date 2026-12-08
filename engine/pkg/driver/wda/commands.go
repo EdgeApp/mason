@@ -1135,8 +1135,10 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	// an app that is already running, so it must be terminated first.
 	stopFirst := step.StopApp != nil && *step.StopApp
 
-	// maestro-d: setClipboard brings this launch back after a write.
+	// maestro-d: setTextSize relaunches this launch, and while a size is
+	// set on a physical iPhone every launch carries it (textsize.go).
 	d.lastLaunch = launchRecord{bundleID: bundleID, args: launchArgs, env: launchEnv}
+	launchArgs = d.withTextSizeArg(bundleID, launchArgs)
 
 	d.SetExpectedApp(bundleID)
 	return d.launchInSession(bundleID, launchArgs, launchEnv, stopFirst, false)

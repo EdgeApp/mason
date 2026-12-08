@@ -662,6 +662,45 @@ export interface AICheckResult {
   costUsd: number
 }
 
+/** A Dynamic Type size `setTextSize` accepts, smallest first. */
+export type TextSize =
+  | 'extraSmall'
+  | 'small'
+  | 'medium'
+  | 'large'
+  | 'extraLarge'
+  | 'extraExtraLarge'
+  | 'extraExtraExtraLarge'
+  | 'accessibilityMedium'
+  | 'accessibilityLarge'
+  | 'accessibilityExtraLarge'
+  | 'accessibilityExtraExtraLarge'
+  | 'accessibilityExtraExtraExtraLarge'
+
+/**
+ * What `setTextSize` and `resetTextSize` answer, in the step's `data`. iOS
+ * only (the WebDriverAgent driver): other devices reject both with
+ * `UNSUPPORTED`.
+ */
+export interface TextSizeResult {
+  /**
+   * The size now in effect (`default` is answered as `large`). On a
+   * physical iPhone `device` means no size is set: the app follows the
+   * device's own Settings.
+   */
+  size: TextSize | 'device'
+  /** The size before this step, `device` likewise. */
+  previous: TextSize | 'device'
+  /**
+   * `simulator`: the whole simulator (`simctl ui content_size`); `app`: the
+   * app under test on a physical iPhone, relaunched with
+   * `-UIPreferredContentSizeCategoryName`.
+   */
+  scope: 'simulator' | 'app'
+  /** The app relaunched (scope `app` only). */
+  appId?: string
+}
+
 /** What `keyboardVisible` answers, in the step's `data`. */
 export interface KeyboardVisibleResult {
   visible: boolean

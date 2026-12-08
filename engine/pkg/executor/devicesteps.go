@@ -74,6 +74,54 @@ func (fr *FlowRunner) executeDensityStep(step flow.Step) *core.CommandResult {
 	return errorResult(fmt.Errorf("not a display density step: %s", step.Type()))
 }
 
+// executeTextSizeStep runs setTextSize and resetTextSize through a driver
+// that can set iOS Dynamic Type (core.TextSizeController: the WebDriverAgent
+// driver), and notes a set for the session's end to undo. Anything else
+// answers UNSUPPORTED.
+func (fr *FlowRunner) executeTextSizeStep(step flow.Step) *core.CommandResult {
+	fr.script.ExpandStep(step)
+	c, ok := core.Unwrap(fr.driver).(core.TextSizeController)
+	if !ok {
+		platform := strings.ToLower(driverPlatform(fr.driver))
+		return unsupportedResult(fmt.Sprintf("%s is iOS only (the WebDriverAgent driver, simulator or physical iPhone), not this %s device's driver", step.Type(), platform))
+	}
+	switch s := step.(type) {
+	case *flow.SetTextSizeStep:
+		size, err := core.ParseTextSize(s.Size)
+		if err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		res, err := c.SetTextSize(size, s.AppID)
+		var usage *core.UsageError
+		if errors.As(err, &usage) {
+			return errorResult(&UsageError{Err: err})
+		}
+		// A failed call may still have applied, so the end of the
+		// session undoes it either way.
+		fr.undo.textSize = true
+		if err != nil {
+			return errorResult(err)
+		}
+		return &core.CommandResult{Success: true, Message: textSizeMessage("set to", res), Data: res.Data()}
+	case *flow.ResetTextSizeStep:
+		res, err := c.ResetTextSize()
+		if err != nil {
+			return errorResult(err)
+		}
+		fr.undo.textSize = false
+		return &core.CommandResult{Success: true, Message: textSizeMessage("reset to", res), Data: res.Data()}
+	}
+	return errorResult(fmt.Errorf("not a text size step: %s", step.Type()))
+}
+
+// textSizeMessage says what a text size step did, and where.
+func textSizeMessage(what string, r core.TextSizeResult) string {
+	if r.Scope == core.TextSizeScopeApp {
+		return fmt.Sprintf("text size %s %s for %s", what, r.Size, r.AppID)
+	}
+	return fmt.Sprintf("text size %s %s on the %s", what, r.Size, r.Scope)
+}
+
 // sample is one reading, atMs after the sampler started.
 type sample struct {
 	AtMs  int64   `json:"atMs"`

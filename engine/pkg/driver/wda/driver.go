@@ -102,9 +102,10 @@ type Driver struct {
 	runnerApp string
 	clipboard string
 
-	// maestro-d: lastLaunch is the last launchApp, which setClipboard
-	// brings back after a write.
+	// maestro-d: setTextSize (textsize.go). lastLaunch is the last
+	// launchApp; text is the size set and how to undo it.
 	lastLaunch launchRecord
+	text       textSizeState
 }
 
 // viewportCache holds the app's viewport in interface-orientation points, as

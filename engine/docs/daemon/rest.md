@@ -1030,7 +1030,7 @@ The response is a **step result**:
 | `skipped` | the step's `platform` did not match the device |
 | `optional`, `error` | the step failed but was optional: `ok` stays true |
 | `element` | the element a selector resolved to, when there was one |
-| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
+| `data` | command output where there is one: the copied text for `copyTextFrom`, the typed text for `inputRandom*`, the script's value for `evalWebViewScript`, the recording's path relative to the report directory for `startRecording` and `stopRecording` (`recordings/<name>.mp4`; on the browser `stopRecording` gives `{path, durationMs, frames}`), `{visible, state?, frame?, bottomInset?}` for `keyboardVisible` (`state`, `frame` and `bottomInset` on Android only), `{size, previous, scope, appId?}` for `setTextSize` and `resetTextSize`, the sampler for `startSampler` and `stopSampler`, and the verdict for the [AI checks](#ai-checks) |
 | `artifacts` | screenshot / hierarchy paths relative to `reportDir` |
 | `outputs` | for a remote or client-named call, the files its output fields wrote (`outputs/<path>`, relative to `reportDir`); see [outputs](#outputs) |
 | `subSteps` | nested results for `repeat`, `retry`, `runFlow` |
@@ -1040,6 +1040,21 @@ The response is a **step result**:
 `UNSUPPORTED` with the message `UNSUPPORTED: status bar override on a
 physical iOS device` on a physical iPhone, iPad or Apple TV, and changes
 nothing; a browser or the computer device answers `UNSUPPORTED` too.
+
+**Text size.** `setTextSize` (`{"size": "accessibilityLarge"}`, or
+`"default"` for `large`; optionally `appId`) sets iOS Dynamic Type until
+`resetTextSize` or the session's end. On a simulator it sets the whole
+simulator with `simctl ui content_size` and reads it back; `resetTextSize`
+sets the size the simulator had before the first `setTextSize`. On a
+physical iPhone it relaunches the app under test (`appId`, or the app the
+session last launched, else `USAGE`) with
+`-UIPreferredContentSizeCategoryName`, and every later `launchApp` carries
+the same argument; `resetTextSize` relaunches the app without it, so it
+follows the device's own size (`device` in the answer). Both answer
+`{size, previous, scope, appId?}`, `scope` being `simulator` or `app`. When
+the session ends, a simulator gets its starting size back and a physical
+iPhone's app is terminated, never relaunched. Android, the browser, the
+computer device and tvOS answer `UNSUPPORTED`.
 
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the

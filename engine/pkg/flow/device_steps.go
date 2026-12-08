@@ -2,7 +2,7 @@ package flow
 
 // maestro-d: device steps a test needs beyond upstream's: the status bar's
 // demo mode, whether the software keyboard is up, the performance samplers,
-// and the Android display density.
+// the Android display density and iOS Dynamic Type.
 
 import (
 	"fmt"
@@ -194,6 +194,49 @@ func ParseDisplayDensity(v string) (int, error) {
 		return 0, fmt.Errorf("setDisplayDensity: density must be %d–%d, got %d", MinDisplayDensity, MaxDisplayDensity, dpi)
 	}
 	return dpi, nil
+}
+
+// SetTextSizeStep sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED.
+type SetTextSizeStep struct {
+	BaseStep `yaml:",inline"`
+	Size     string `yaml:"size"`  // extraSmall, small, medium, large, extraLarge, extraExtraLarge, extraExtraExtraLarge, accessibilityMedium, accessibilityLarge, accessibilityExtraLarge, accessibilityExtraExtraLarge, accessibilityExtraExtraExtraLarge, or default (large); ${VAR} allowed
+	AppID    string `yaml:"appId"` // Physical iPhone: the app to relaunch at the size (default: the app the session last launched)
+}
+
+// Describe names the size.
+func (s *SetTextSizeStep) Describe() string { return "setTextSize: " + s.Size }
+
+// ResetTextSizeStep puts iOS Dynamic Type back to the size before setTextSize: a simulator's starting size, or on a physical iPhone the device's own size, relaunching the app without the launch argument.
+type ResetTextSizeStep struct {
+	BaseStep `yaml:",inline"`
+}
+
+// TextSizeDefault is the setTextSize size that stands for large, iOS's own default.
+const TextSizeDefault = "default"
+
+// TextSizeNames lists the Dynamic Type sizes setTextSize accepts, smallest
+// first (core.ParseTextSize maps each to its simctl and UIKit values).
+var TextSizeNames = []string{
+	"extraSmall", "small", "medium", "large", "extraLarge", "extraExtraLarge", "extraExtraExtraLarge",
+	"accessibilityMedium", "accessibilityLarge", "accessibilityExtraLarge", "accessibilityExtraExtraLarge", "accessibilityExtraExtraExtraLarge",
+}
+
+// ValidateTextSize checks a setTextSize size. One that still holds a ${VAR}
+// is checked once the executor has expanded it.
+func ValidateTextSize(v string) error {
+	if strings.Contains(v, "${") {
+		return nil
+	}
+	t := strings.TrimSpace(v)
+	if t == TextSizeDefault {
+		return nil
+	}
+	for _, n := range TextSizeNames {
+		if t == n {
+			return nil
+		}
+	}
+	return fmt.Errorf("setTextSize: size must be default or one of %s, got %q", strings.Join(TextSizeNames, ", "), v)
 }
 
 // AIThresholds overrides the AI checks' stopping points. Each is optional.

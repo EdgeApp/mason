@@ -129,6 +129,10 @@ const (
 	StepSetDisplayDensity   StepType = "setDisplayDensity"
 	StepResetDisplayDensity StepType = "resetDisplayDensity"
 
+	// maestro-d: iOS Dynamic Type (device_steps.go)
+	StepSetTextSize   StepType = "setTextSize"
+	StepResetTextSize StepType = "resetTextSize"
+
 	// maestro-d: pointer gestures (pointer_steps.go)
 	StepHoverOn  StepType = "hoverOn"
 	StepHoldOn   StepType = "holdOn"
