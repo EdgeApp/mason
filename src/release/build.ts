@@ -27,6 +27,10 @@ import {
 
 const run = promisify(execFile)
 
+/**
+ * Tarball platforms. `linux-x64` is Linux x86_64 (`uname` `x86_64` or
+ * `amd64`). The others are Linux ARM64, macOS ARM64 and macOS x64.
+ */
 export const platforms = [
   'darwin-arm64',
   'darwin-x64',
@@ -35,12 +39,35 @@ export const platforms = [
 ] as const
 export type ReleasePlatform = (typeof platforms)[number]
 
+/** The two archives a release publishes: the service tarball, and the CLI. */
+export const releaseProducts = ['mason', 'cli'] as const
+export type ReleaseProduct = (typeof releaseProducts)[number]
+
+/**
+ * `products` empty or omitted is both archives. An unknown name is refused
+ * before anything is built.
+ */
+export function normalizeProducts(
+  products: readonly string[] | undefined,
+): ReleaseProduct[] {
+  if (products == null || products.length === 0) return ['mason', 'cli']
+  const out: ReleaseProduct[] = []
+  for (const product of products) {
+    if (product !== 'mason' && product !== 'cli')
+      throw new Error(`Unknown product ${product}`)
+    if (!out.includes(product)) out.push(product)
+  }
+  return out
+}
+
 export interface ReleaseOptions {
   /** The Mason repository (a checkout with `lib/` built). */
   repo: string
   version: string
   out: string
   platforms?: ReleasePlatform[]
+  /** Which archives to build. Both when omitted. */
+  products?: readonly ReleaseProduct[]
   /** The Node.js runtime each tarball carries; the builder's own by default. */
   nodeVersion?: string
   /** nodejs.org/dist, or a mirror for tests. */
@@ -199,45 +226,63 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   rmSync(work, { recursive: true, force: true })
   mkdirSync(work, { recursive: true })
   mkdirSync(options.out, { recursive: true })
-  // The node and its web app: tsc's output and the React app's bundle,
-  // built from the development install, with its packages' licences.
-  const bundles = path.join(options.repo, 'lib', 'web', 'bundles')
-  const bundled = path.join(bundles, 'THIRD_PARTY_LICENCES.md')
-  if (
-    !existsSync(path.join(options.repo, 'lib', 'cli.js')) ||
-    !existsSync(path.join(bundles, 'index.html')) ||
-    !existsSync(bundled)
-  )
-    throw new Error('Build lib/ first (npm run build)')
+  const products = normalizeProducts(options.products)
+  const wantMason = products.includes('mason')
+  const wantCli = products.includes('cli')
+  const chosen = options.platforms ?? platforms
+  // The service tarball carries the node and its web app. Checked before the
+  // licence files, which a directory with neither also lacks.
+  if (wantMason) {
+    const bundles = path.join(options.repo, 'lib', 'web', 'bundles')
+    if (
+      !existsSync(path.join(options.repo, 'lib', 'cli.js')) ||
+      !existsSync(path.join(bundles, 'index.html')) ||
+      !existsSync(path.join(bundles, 'THIRD_PARTY_LICENCES.md'))
+    )
+      throw new Error('Build lib/ first (npm run build)')
+  }
   // Apache-2.0 section 4: every redistribution carries the licence and the
   // NOTICE, and a release is one.
   const legal = ['LICENSE', 'NOTICE']
   if (legal.some((name) => !existsSync(path.join(options.repo, name))))
     throw new Error(`LICENSE and NOTICE must be at the root of ${options.repo}`)
 
-  let modules = options.modules
-  if (modules == null) {
-    const deps = path.join(work, 'deps')
-    mkdirSync(deps)
-    for (const file of ['package.json', 'package-lock.json'])
-      copyFileSync(path.join(options.repo, file), path.join(deps, file))
-    log('$ npm ci --omit=dev --ignore-scripts\n')
-    await run(
-      'npm',
-      ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
-      {
-        cwd: deps,
-        env: baseEnvironment(),
-        maxBuffer: 64 * 1024 * 1024,
-      },
+  // A CLI-only release carries neither the node nor production modules.
+  let masonModules = ''
+  let notice = ''
+  let nodeSums = ''
+  if (wantMason) {
+    const bundled = path.join(
+      options.repo,
+      'lib',
+      'web',
+      'bundles',
+      'THIRD_PARTY_LICENCES.md',
     )
-    modules = path.join(deps, 'node_modules')
+    let modules = options.modules
+    if (modules == null) {
+      const deps = path.join(work, 'deps')
+      mkdirSync(deps)
+      for (const file of ['package.json', 'package-lock.json'])
+        copyFileSync(path.join(options.repo, file), path.join(deps, file))
+      log('$ npm ci --omit=dev --ignore-scripts\n')
+      await run(
+        'npm',
+        ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
+        {
+          cwd: deps,
+          env: baseEnvironment(),
+          maxBuffer: 64 * 1024 * 1024,
+        },
+      )
+      modules = path.join(deps, 'node_modules')
+    }
+    masonModules = modules
+    // React and the web app's other packages are development dependencies,
+    // so the production modules leave them out; the bundle lists theirs.
+    notice = `${licences(modules)}\n# Bundled into the web app (lib/web/bundles)\n\n${readFileSync(bundled, 'utf8')}`
+    nodeSums = await fetchText(`${nodeSource}/v${nodeVersion}/SHASUMS256.txt`)
   }
-  // React and the web app's other packages are development dependencies,
-  // so the production modules leave them out; the bundle lists theirs.
-  const notice = `${licences(modules)}\n# Bundled into the web app (lib/web/bundles)\n\n${readFileSync(bundled, 'utf8')}`
-  const sums = await fetchText(`${nodeSource}/v${nodeVersion}/SHASUMS256.txt`)
-  const chosen = options.platforms ?? platforms
   const binaries =
     options.binaries ??
     (await goBuild({
@@ -267,133 +312,140 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   }
 
   for (const platform of chosen) {
-    const top = `mason-${options.version}`
-    const root = path.join(work, platform, top)
-    mkdirSync(root, { recursive: true })
-    // The Node.js runtime, verified against the release's published sums.
-    const runtime = `node-v${nodeVersion}-${platform}.tar.gz`
-    const line = sums
-      .split('\n')
-      .find((entry) => entry.trim().endsWith(`  ${runtime}`))
-    if (line == null)
-      throw new Error(`Node.js ${nodeVersion} publishes no ${runtime}`)
-    const archive = path.join(work, runtime)
-    if (!existsSync(archive))
-      await download(
-        `${nodeSource}/v${nodeVersion}/${runtime}`,
-        archive,
-        { algorithm: 'sha256', digest: line.trim().split(/\s+/)[0]! },
-        context,
-      )
-    const node = path.join(root, 'node')
-    await extract(archive, node, 1)
-    for (const extra of [
-      'include',
-      'share',
-      'lib',
-      'CHANGELOG.md',
-      'README.md',
-    ])
-      rmSync(path.join(node, extra), { recursive: true, force: true })
-    for (const name of readdirSync(path.join(node, 'bin')))
-      if (name !== 'node') rmSync(path.join(node, 'bin', name), { force: true })
-    // Mason itself, with the web app's bundle (lib/web/bundles), without its tests.
-    cpSync(path.join(options.repo, 'lib'), path.join(root, 'lib'), {
-      recursive: true,
-      filter: libFilter(path.join(options.repo, 'lib')),
-    })
-    // The fonts, icons and logo the web app is drawn with, and their licences.
-    cpSync(path.join(options.repo, 'assets'), path.join(root, 'assets'), {
-      recursive: true,
-    })
-    // Apple's Profile Service roots, which hosts verify device callbacks against.
-    mkdirSync(path.join(root, 'src', 'devices'), { recursive: true })
-    for (const name of readdirSync(path.join(options.repo, 'src', 'devices')))
-      if (name.endsWith('.pem'))
-        copyFileSync(
-          path.join(options.repo, 'src', 'devices', name),
-          path.join(root, 'src', 'devices', name),
+    if (wantMason) {
+      const top = `mason-${options.version}`
+      const root = path.join(work, platform, top)
+      mkdirSync(root, { recursive: true })
+      // The Node.js runtime, verified against the release's published sums.
+      const runtime = `node-v${nodeVersion}-${platform}.tar.gz`
+      const line = nodeSums
+        .split('\n')
+        .find((entry) => entry.trim().endsWith(`  ${runtime}`))
+      if (line == null)
+        throw new Error(`Node.js ${nodeVersion} publishes no ${runtime}`)
+      const archive = path.join(work, runtime)
+      if (!existsSync(archive))
+        await download(
+          `${nodeSource}/v${nodeVersion}/${runtime}`,
+          archive,
+          { algorithm: 'sha256', digest: line.trim().split(/\s+/)[0]! },
+          context,
         )
-    const pkg = JSON.parse(
-      readFileSync(path.join(options.repo, 'package.json'), 'utf8'),
-    ) as Record<string, unknown>
-    writeFileSync(
-      path.join(root, 'package.json'),
-      JSON.stringify(
-        {
-          name: pkg.name,
-          version: options.version,
-          private: true,
-          type: 'module',
-          ...(pkg.license == null ? {} : { license: pkg.license }),
-          // Where `mason releases fetch` and updates find later releases.
-          ...(pkg.repository == null ? {} : { repository: pkg.repository }),
-          ...(pkg.masonReleases == null
-            ? {}
-            : { masonReleases: pkg.masonReleases }),
-          dependencies: pkg.dependencies,
-        },
-        null,
-        2,
-      ) + '\n',
-    )
-    cpSync(modules, path.join(root, 'node_modules'), { recursive: true })
-    // Only this platform's argon2 binary. `npm ci` compiled one for the
-    // building computer into build/, which node-gyp-build would load before
-    // the prebuild, so it goes.
-    rmSync(path.join(root, 'node_modules', 'argon2', 'build'), {
-      recursive: true,
-      force: true,
-    })
-    const prebuilds = path.join(root, 'node_modules', 'argon2', 'prebuilds')
-    if (existsSync(prebuilds))
-      for (const name of readdirSync(prebuilds))
-        if (name !== platform)
-          rmSync(path.join(prebuilds, name), { recursive: true, force: true })
-    if (
-      platform === 'darwin-x64' &&
-      !existsSync(path.join(prebuilds, platform))
-    ) {
-      const built = await (options.buildArgon2X64 ?? buildArgon2X64)(
-        path.join(modules, 'argon2'),
-        nodeVersion,
+      const node = path.join(root, 'node')
+      await extract(archive, node, 1)
+      for (const extra of [
+        'include',
+        'share',
+        'lib',
+        'CHANGELOG.md',
+        'README.md',
+      ])
+        rmSync(path.join(node, extra), { recursive: true, force: true })
+      for (const name of readdirSync(path.join(node, 'bin')))
+        if (name !== 'node')
+          rmSync(path.join(node, 'bin', name), { force: true })
+      // Mason itself, with the web app's bundle (lib/web/bundles), without its tests.
+      cpSync(path.join(options.repo, 'lib'), path.join(root, 'lib'), {
+        recursive: true,
+        filter: libFilter(path.join(options.repo, 'lib')),
+      })
+      // The fonts, icons and logo the web app is drawn with, and their licences.
+      cpSync(path.join(options.repo, 'assets'), path.join(root, 'assets'), {
+        recursive: true,
+      })
+      // Apple's Profile Service roots, which hosts verify device callbacks against.
+      mkdirSync(path.join(root, 'src', 'devices'), { recursive: true })
+      for (const name of readdirSync(path.join(options.repo, 'src', 'devices')))
+        if (name.endsWith('.pem'))
+          copyFileSync(
+            path.join(options.repo, 'src', 'devices', name),
+            path.join(root, 'src', 'devices', name),
+          )
+      const pkg = JSON.parse(
+        readFileSync(path.join(options.repo, 'package.json'), 'utf8'),
+      ) as Record<string, unknown>
+      writeFileSync(
+        path.join(root, 'package.json'),
+        JSON.stringify(
+          {
+            name: pkg.name,
+            version: options.version,
+            private: true,
+            type: 'module',
+            ...(pkg.license == null ? {} : { license: pkg.license }),
+            // Where `mason releases fetch` and updates find later releases.
+            ...(pkg.repository == null ? {} : { repository: pkg.repository }),
+            ...(pkg.masonReleases == null
+              ? {}
+              : { masonReleases: pkg.masonReleases }),
+            dependencies: pkg.dependencies,
+          },
+          null,
+          2,
+        ) + '\n',
       )
-      mkdirSync(path.join(prebuilds, platform), { recursive: true })
-      copyFileSync(built, path.join(prebuilds, platform, 'argon2.node'))
+      cpSync(masonModules, path.join(root, 'node_modules'), { recursive: true })
+      // Only this platform's argon2 binary. `npm ci` compiled one for the
+      // building computer into build/, which node-gyp-build would load before
+      // the prebuild, so it goes.
+      rmSync(path.join(root, 'node_modules', 'argon2', 'build'), {
+        recursive: true,
+        force: true,
+      })
+      const prebuilds = path.join(root, 'node_modules', 'argon2', 'prebuilds')
+      if (existsSync(prebuilds))
+        for (const name of readdirSync(prebuilds))
+          if (name !== platform)
+            rmSync(path.join(prebuilds, name), { recursive: true, force: true })
+      if (
+        platform === 'darwin-x64' &&
+        !existsSync(path.join(prebuilds, platform))
+      ) {
+        const built = await (options.buildArgon2X64 ?? buildArgon2X64)(
+          path.join(masonModules, 'argon2'),
+          nodeVersion,
+        )
+        mkdirSync(path.join(prebuilds, platform), { recursive: true })
+        copyFileSync(built, path.join(prebuilds, platform, 'argon2.node'))
+      }
+      writeFileSync(path.join(root, 'THIRD_PARTY_LICENCES.md'), notice)
+      for (const name of legal)
+        copyFileSync(path.join(options.repo, name), path.join(root, name))
+      placeBinaries(binaries, platform, root, goCommands)
+      writeFileSync(path.join(root, 'bin', 'masond'), launcher, { mode: 0o755 })
+      // Whatever the builder's umask, everyone may run it, as a root install needs.
+      chmodSync(path.join(root, 'bin', 'masond'), 0o755)
+      // 1.x links and service units run <release>/mason.
+      symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
+      const tarball = path.join(
+        options.out,
+        tarballName(options.version, platform),
+      )
+      await pack(tarball, path.join(work, platform), top)
+      files.push(tarball)
+      log(`Built ${path.basename(tarball)}\n`)
     }
-    writeFileSync(path.join(root, 'THIRD_PARTY_LICENCES.md'), notice)
-    for (const name of legal)
-      copyFileSync(path.join(options.repo, name), path.join(root, name))
-    placeBinaries(binaries, platform, root, goCommands)
-    writeFileSync(path.join(root, 'bin', 'masond'), launcher, { mode: 0o755 })
-    // Whatever the builder's umask, everyone may run it, as a root install needs.
-    chmodSync(path.join(root, 'bin', 'masond'), 0o755)
-    // 1.x links and service units run <release>/mason.
-    symlinkSync(path.join('bin', 'mason'), path.join(root, 'mason'))
-    const tarball = path.join(
-      options.out,
-      tarballName(options.version, platform),
-    )
-    await pack(tarball, path.join(work, platform), top)
-    files.push(tarball)
-    log(`Built ${path.basename(tarball)}\n`)
 
-    const cliTop = `mason-cli-${options.version}`
-    const cliRoot = path.join(work, `cli-${platform}`, cliTop)
-    placeBinaries(binaries, platform, cliRoot, ['mason'])
-    for (const name of legal)
-      copyFileSync(path.join(options.repo, name), path.join(cliRoot, name))
-    const cliArchive = path.join(
-      options.out,
-      cliArchiveName(options.version, platform),
-    )
-    await pack(cliArchive, path.dirname(cliRoot), cliTop)
-    cliFiles.push(cliArchive)
-    log(`Built ${path.basename(cliArchive)}\n`)
+    if (wantCli) {
+      const cliTop = `mason-cli-${options.version}`
+      const cliRoot = path.join(work, `cli-${platform}`, cliTop)
+      placeBinaries(binaries, platform, cliRoot, ['mason'])
+      for (const name of legal)
+        copyFileSync(path.join(options.repo, name), path.join(cliRoot, name))
+      const cliArchive = path.join(
+        options.out,
+        cliArchiveName(options.version, platform),
+      )
+      await pack(cliArchive, path.dirname(cliRoot), cliTop)
+      cliFiles.push(cliArchive)
+      log(`Built ${path.basename(cliArchive)}\n`)
+    }
   }
-  const installer = path.join(options.out, 'install.sh')
-  copyFileSync(path.join(options.repo, 'install.sh'), installer)
-  files.push(installer)
+  if (wantMason) {
+    const installer = path.join(options.out, 'install.sh')
+    copyFileSync(path.join(options.repo, 'install.sh'), installer)
+    files.push(installer)
+  }
   const sumsOf = async (list: string[], name: string): Promise<string> => {
     const lines: string[] = []
     for (const file of list)
@@ -401,10 +453,11 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     writeFileSync(path.join(options.out, name), lines.join('\n') + '\n')
     return path.join(options.out, name)
   }
-  const serviceSums = await sumsOf(files, 'SHA256SUMS')
-  const cliSums = await sumsOf(cliFiles, 'SHA256SUMS.cli')
+  const built: string[] = []
+  if (wantMason) built.push(...files, await sumsOf(files, 'SHA256SUMS'))
+  if (wantCli) built.push(...cliFiles, await sumsOf(cliFiles, 'SHA256SUMS.cli'))
   rmSync(work, { recursive: true, force: true })
-  return [...files, serviceSums, ...cliFiles, cliSums]
+  return built
 }
 
 /**
@@ -456,7 +509,7 @@ export function releaseVersion(
   }
 }
 
-/** `scripts/release.ts --out <dir> [--version <package.json version[-pre]>] [--platform <p>]… [--publish v<version> [--prerelease]]`. */
+/** `scripts/release.ts --out <dir> [--version <package.json version[-pre]>] [--platform <p>]… [--product mason|cli]… [--publish v<version> [--prerelease]]`. */
 export async function releaseMain(
   argv: string[],
   repo: string,
@@ -476,7 +529,7 @@ export async function releaseMain(
   const out = value('--out')
   if (out == null) {
     console.error(
-      'Usage: scripts/release.ts --out <dir> [--version <package.json version[-pre]>] [--platform <p>]… [--publish v<version> [--repo <owner/name>] [--prerelease]]',
+      'Usage: scripts/release.ts --out <dir> [--version <package.json version[-pre]>] [--platform <p>]… [--product mason|cli]… [--publish v<version> [--repo <owner/name>] [--prerelease]]',
     )
     return 2
   }
@@ -490,6 +543,16 @@ export async function releaseMain(
     ...(tag == null ? {} : { tag }),
     prerelease: argv.includes('--prerelease'),
   })
+  const askedProducts = argv.flatMap((arg, i) =>
+    arg === '--product' ? [argv[i + 1]] : [],
+  )
+  if (
+    askedProducts.some((product) => product == null || product.startsWith('--'))
+  )
+    throw new Error('--product needs mason or cli')
+  const products = normalizeProducts(
+    askedProducts.filter((product): product is string => product != null),
+  )
   const chosen = argv.flatMap((arg, i) =>
     arg === '--platform' ? [argv[i + 1] as ReleasePlatform] : [],
   )
@@ -518,25 +581,31 @@ export async function releaseMain(
     version,
     out: outDir,
     platforms: releasePlatforms,
+    products,
     log,
     ...overrides.build,
     binaries,
   })
   // The npm packages go beside the release, in <out>/npm, and are never
-  // published: --publish uploads only the release's own files.
-  const tarballs = await (overrides.pack ?? npmPack)({
-    repo,
-    out: outDir,
-    version,
-    platforms: releasePlatforms,
-    binaries,
-    log,
-  })
+  // published: --publish uploads only the release's own files. A single
+  // product builds one archive family and skips the packages.
+  const building = normalizeProducts(overrides.build?.products ?? products)
+  const both = building.includes('mason') && building.includes('cli')
+  if (both) {
+    const tarballs = await (overrides.pack ?? npmPack)({
+      repo,
+      out: outDir,
+      version,
+      platforms: releasePlatforms,
+      binaries,
+      log,
+    })
+    log(
+      `Packed ${tarballs.length} npm packages into ${path.join(outDir, 'npm')}\n`,
+    )
+  }
   rmSync(path.join(outDir, 'stage'), { recursive: true, force: true })
   rmSync(goOut, { recursive: true, force: true })
-  log(
-    `Packed ${tarballs.length} npm packages into ${path.join(outDir, 'npm')}\n`,
-  )
   const gh =
     overrides.gh ??
     (async (args: string[]): Promise<void> => {
