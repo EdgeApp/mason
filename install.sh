@@ -83,19 +83,20 @@ if [[ $cli == 1 ]]; then
   what='CLI archive'
   sums=SHA256SUMS.cli
   programs=(mason)
-  user_prefix=$HOME/.mason/cli
+  user_prefix=.mason/cli
   system_prefix=/opt/mason-cli
 else
   kind=mason
   what=tarball
   sums=SHA256SUMS
   programs=(mason masond)
-  user_prefix=$HOME/.mason/app
+  user_prefix=.mason/app
   system_prefix=/opt/mason
 fi
 
+# Only --user reads HOME: cloud-init runs a droplet's first boot without it.
 if [[ $user == 1 ]]; then
-  prefix=${MASON_PREFIX:-$user_prefix}
+  prefix=${MASON_PREFIX:-$HOME/$user_prefix}
   bindir=${MASON_BIN:-$HOME/.local/bin}
   as_root=()
   # ~/.mason is also the node's data directory, which must be private.

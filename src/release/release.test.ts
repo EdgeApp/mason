@@ -885,6 +885,34 @@ describe('Releases, install.sh and updates', function () {
       assert(!leaked.out.includes('secret-token-x'), leaked.out)
     })
 
+    it('U9.1 installs a system release with no HOME, as a droplet’s first boot runs it', async () => {
+      const home = root()
+      mkdirSync(path.join(home, 'tmp'))
+      const prefix = path.join(home, 'opt')
+      const bin = path.join(home, 'bin')
+      // cloud-init runs a droplet's user data with no HOME in its environment.
+      const installed = await run(
+        'bash',
+        [path.join(releases['2.99.1']!, 'install.sh'), '--version', '2.99.1'],
+        {
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          TMPDIR: path.join(home, 'tmp'),
+          MASON_GITHUB_API: github.base,
+          MASON_PREFIX: prefix,
+          MASON_BIN: bin,
+        },
+      )
+      assert.equal(installed.status, 0, installed.out)
+      assert.match(
+        installed.out,
+        /Installed Mason 2\.99\.1 in .*\/opt\/2\.99\.1/,
+      )
+      assert.equal(
+        readlinkSync(path.join(bin, 'masond')),
+        path.join(prefix, 'current', 'bin', 'masond'),
+      )
+    })
+
     it('U9.1 installs and starts a role in one command, as root through sudo, and uninstalls it keeping the data', async () => {
       const home = root()
       mkdirSync(path.join(home, 'tmp'))
