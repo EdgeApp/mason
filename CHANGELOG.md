@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 2.3.1 (2026-12-09)
+
+- fixed: `install.sh` installs a system release without `HOME`, as cloud-init runs a droplet's first boot. Since 2.0.0 it read `HOME` for every install and stopped with `HOME: unbound variable` before downloading anything, so a DigitalOcean pool machine, cloud host or cloud node started from a base image never installed Mason or paired (EdgeApp/mason#40).
+
 ## 2.3.0 (2026-12-08)
 
 - added: A test machine request takes a `region` (`POST /api/v2/test-machines`, the platforms route, `mason machine create|platforms --region`) and a `cpuClass` (`premium-amd` for the AMD sizes); every test-machine answer carries its public IPv4 `address`, `size` and `cpuClass`, and `mason machine show` prints the address (EdgeApp/mason#38).
