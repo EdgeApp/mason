@@ -561,6 +561,25 @@ type RunConfig struct {
 	// StallTimeout is how long a browser command may run past its own
 	// waits before it is a stall (web only; zero = the driver's 60 s).
 	StallTimeout time.Duration
+	// maestro-d: GPU is extra.gpu ("off" | "on"; empty leaves the browser
+	// to decide), and GPUBackend extra.gpuBackend, the flags GPU on adds
+	// (web only; a hub's browser devices, pkg/browsers).
+	GPU        string
+	GPUBackend []string
+	// maestro-d: WebOnly is extra.webOnly, which a hub sets for a browser
+	// device a remote caller attaches: navigation to http, https and
+	// about:blank only (web only).
+	WebOnly bool
+	// maestro-d: NoSystemEnv keeps the process's own environment out of
+	// the start URL's ${NAME} but for PassEnv's names: an attach on a
+	// daemon whose sessions import none of it (a hub,
+	// AttachConfig.ImportEnv off). Zero imports it all, as `test` does.
+	NoSystemEnv bool
+	PassEnv     []string
+	// maestro-d: StartURL, when set, is the browser's start URL as a hub
+	// expanded and checked it (daemon.AttachConfig.StartURL): opened as
+	// it is, in place of AppID's expansion (web only).
+	StartURL *string
 
 	// Device
 	Platform string

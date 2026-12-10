@@ -1558,7 +1558,10 @@ the first that confirms the GPU. The probe runs when the hub starts, on
 browser reports another browser version or GPU driver than the probe's
 `fingerprint` (a Generic browser, which runs with the GPU off, only another
 browser version); never on a timer. The last result is kept in
-`<home>/browser-probe.json` (mode 0600) and loaded at the next start. Each
+`<home>/browser-probe.json` (mode 0600) and loaded at the next start, and
+the last one that found a browser in `<home>/browser-probe-ok.json`: a
+browser a lease holds attaches with it after a later probe failed, across a
+restart too. Each
 probe logs `browser probe started (trigger: start|recheck|fingerprint)` and
 `browser probe ended (…)` with what it found in `daemon.log`.
 

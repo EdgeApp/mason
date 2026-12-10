@@ -69,8 +69,10 @@ type hubEnv struct {
 	// tv, when set, lists a ready Apple TV, TV-1 "Lab TV"; tvKnown makes
 	// Deps.TVInfo know it.
 	tv, tvKnown bool
-	// lists counts live discoveries; onList, when set, runs in each.
+	// lists counts live discoveries; onList, when set, runs in each;
+	// listed records each discovery's platform.
 	lists  atomic.Int32
+	listed []string
 	onList func()
 	// stepDelay slows each mock step; onAttach, when set, runs in each
 	// driver start.
@@ -86,6 +88,13 @@ var hubEnvShared = []string{"mock-1", "mock-2", "mock-9", "SIM-UP", "SIM-DOWN", 
 	"avd:Pixel", "avd:Pixel_9", "avd:Lab Pixel", "avd:Pixel_Shared"}
 
 func newHubEnv(t *testing.T, cfg daemon.Config) *hubEnv {
+	t.Helper()
+	return newHubEnvWith(t, cfg, nil)
+}
+
+// newHubEnvWith is newHubEnv with wrap applied to the deps before the hub
+// is bound (a browser pool's UseBrowsers).
+func newHubEnvWith(t *testing.T, cfg daemon.Config, wrap func(*Server, daemon.Deps) daemon.Deps) *hubEnv {
 	t.Helper()
 	t.Setenv(daemon.EnvHome, t.TempDir())
 	env := &hubEnv{t: t, clock: &fakeClock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}, booted: map[string]bool{}}
@@ -110,6 +119,7 @@ func newHubEnv(t *testing.T, cfg daemon.Config) *hubEnv {
 	deps.ListDevices = func(platform string) []daemon.DeviceInfo {
 		env.lists.Add(1)
 		env.mu.Lock()
+		env.listed = append(env.listed, platform)
 		if f := env.onList; f != nil {
 			env.mu.Unlock()
 			f()
@@ -178,6 +188,9 @@ func newHubEnv(t *testing.T, cfg daemon.Config) *hubEnv {
 		delete(env.booted, d.ID)
 		env.mu.Unlock()
 		return nil
+	}
+	if wrap != nil {
+		deps = wrap(env.s.Server, deps)
 	}
 	env.s.bind(t, cfg, deps)
 	env.s.leases.now = env.clock.now
@@ -1451,6 +1464,31 @@ func TestLeases_ShareDeviceLooksASerialUpOnce(t *testing.T) {
 	env.s.shareMu.Unlock()
 	if kept {
 		t.Fatal("kept an answer a device change overtook")
+	}
+}
+
+// A browser's lease events keep the remembered share answers: they change
+// no other device's sharing, and shared answers a browser from its pool.
+func TestLeases_BrowserLeaseEventsKeepShareAnswers(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{DeviceConfig: daemontest.DeviceConfig(t, "avd:Pixel_Shared")})
+	env.mu.Lock()
+	env.emuAVD = "Pixel_Shared"
+	env.mu.Unlock()
+	if !env.s.shared("emulator-5554") {
+		t.Fatal("the emulator is not shared")
+	}
+	before := env.lists.Load()
+	for _, typ := range []string{"lease.scheduled", "lease.released", "lease.expired", "lease.revoked", "lease.missed"} {
+		env.s.Events().Publish(daemon.Event{Type: typ, Device: daemon.BrowserIDPrefix + "gpu-1"})
+	}
+	env.s.shared("emulator-5554")
+	if n := env.lists.Load() - before; n != 0 {
+		t.Fatalf("browser lease events forgot the answer: %d discoveries", n)
+	}
+	env.s.Events().Publish(daemon.Event{Type: "lease.released", Device: "emulator-5554"})
+	env.s.shared("emulator-5554")
+	if env.lists.Load() != before+1 {
+		t.Fatal("a phone's lease end kept the answer")
 	}
 }
 
@@ -2840,6 +2878,7 @@ func TestLeases_ShareTransitionEvents(t *testing.T) {
 	if _, err := env.s.config.snapshot(time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
+	env.s.config.waitPublished()
 	env.s.Events().Publish(daemon.Event{Type: "step", Device: "mock-1", Message: "private"})
 	env.s.Events().Publish(daemon.Event{Type: "step", Device: "mock-2", Message: "end"})
 	events := map[string]int{}

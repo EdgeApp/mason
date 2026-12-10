@@ -1267,7 +1267,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
-		{Key: "saveTo", Type: "string", Doc: "Directory to save downloaded file"},
+		{Key: "saveTo", Type: "string", Doc: "Directory to save downloaded file", Output: true},
 		{Key: "assertFilename", Type: "string", Doc: "Expected filename (optional)"},
 	}},
 	"waitForRequest": {Name: "waitForRequest", Scalar: "url", BareField: "url", ValueLess: false, Compound: false, FreeForm: false, Doc: "Waits for a specific network request to be made.", Fields: []FieldSpec{

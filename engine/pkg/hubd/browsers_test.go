@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -96,5 +97,36 @@ func TestHubBrowserProbeLifecycle(t *testing.T) {
 	}
 	if st := pool.State(); st.Probe.Fingerprint != "fp-stored" {
 		t.Fatalf("a cancelled probe replaced the stored one: %+v", st.Probe)
+	}
+}
+
+// 7.harness-review.4: the hub's start lists its browsers once and marks
+// them published; Ready adds none again.
+func TestHubStartListsBrowsersOnce(t *testing.T) {
+	t.Setenv(browsers.EnvStartProbe, "off")
+	env := newBrowserEnv(t, `{"generic": 1, "gpu": 2}`, macProbeJSON())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := env.s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	listed := func() ([]string, bool) {
+		env.s.browserLocal.mu.Lock()
+		defer env.s.browserLocal.mu.Unlock()
+		return slices.Clone(env.s.browserLocal.listed), env.s.browserLocal.published
+	}
+	want := []string{"browser-generic-1", "browser-gpu-1", "browser-gpu-2"}
+	if got, published := listed(); !slices.Equal(got, want) || !published {
+		t.Fatalf("after start: listed %v published %v", got, published)
+	}
+	env.s.Ready()
+	if got, _ := listed(); !slices.Equal(got, want) {
+		t.Fatalf("after Ready: listed %v", got)
+	}
+	if !env.s.browserAnnounced("browser-gpu-2") {
+		t.Fatal("the start did not announce its browsers")
+	}
+	if err := env.s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

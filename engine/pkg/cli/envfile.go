@@ -102,14 +102,7 @@ func isValidEnvKey(k string) bool {
 // Values that reach a driver before any flow executes have to be expanded here,
 // because nothing downstream will do it for them.
 func expandRunnerVars(value string, env map[string]string) string {
-	if value == "" || !strings.Contains(value, "${") {
-		return value
-	}
-	script := executor.NewScriptEngine()
-	defer script.Close()
-	script.ImportSystemEnv()
-	script.SetVariables(env)
-	return script.ExpandVariables(value)
+	return executor.ExpandHostVars(value, env, true, nil)
 }
 
 // varRefPattern matches a `${NAME}` reference.

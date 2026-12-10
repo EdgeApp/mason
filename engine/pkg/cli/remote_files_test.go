@@ -286,6 +286,61 @@ func TestHubFiles_OutputsAndScreenshotReferences(t *testing.T) {
 	}
 }
 
+// 6.harness-review.1: a one-shot waitForDownload's files come back. The
+// hub lists each file under the output directory saveTo became
+// (outputs/<hash8>/<base>/...), and with no saveTo under outputs/downloads;
+// each is written below the caller's directory at the same relative path.
+// The mock driver saves no download, so a takeScreenshot sent as-is writes
+// the file the hub would list there.
+func TestHubFiles_OneShotWaitForDownloadFetchesIntoSaveTo(t *testing.T) {
+	env := newHubEnv(t)
+	ctx := context.Background()
+	if _, err := env.c.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock", Driver: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	saved := func(h *hubFiles, dir string) {
+		t.Helper()
+		res, err := env.c.Command(ctx, "mock-1", "takeScreenshot", dir+"/sub/report.png", true)
+		if err != nil || len(res.Outputs) != 1 {
+			t.Fatalf("save under %s: %v %+v", dir, err, res)
+		}
+		if err := h.fetchOutputs(append(res.Outputs, "outputs/"+dir+"/../escape.png")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := env.files(ctx, true)
+	v, err := h.rewrite(daemon.CommandSpecs["waitForDownload"], map[string]any{"saveTo": "./dl", "timeout": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved(h, v.(map[string]any)["saveTo"].(string))
+	if _, err := os.Stat(filepath.Join(env.cwd, "dl", "sub", "report.png")); err != nil {
+		t.Fatal("not fetched into saveTo")
+	}
+	for _, value := range []any{nil, "", map[string]any{"timeout": 1}} {
+		h = env.files(ctx, true)
+		if _, err := h.rewrite(daemon.CommandSpecs["waitForDownload"], value); err != nil {
+			t.Fatal(err)
+		}
+		os.RemoveAll(filepath.Join(env.cwd, "downloads"))
+		saved(h, "downloads")
+		if _, err := os.Stat(filepath.Join(env.cwd, "downloads", "sub", "report.png")); err != nil {
+			t.Fatalf("%#v: the default download not fetched into ./downloads", value)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(env.cwd, "escape.png")); err == nil {
+		t.Fatal("fetched a path outside the directory")
+	}
+	// A takeScreenshot names no default directory.
+	h = env.files(ctx, true)
+	if _, err := h.rewrite(daemon.CommandSpecs["takeScreenshot"], "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.dirTarget("outputs/downloads/a.png"); ok {
+		t.Fatal("a takeScreenshot took a download")
+	}
+}
+
 // U26: a one-shot's local assertWithAI reference is uploaded and sent as a
 // blob ref; the hub resolves it and runs the check with Jev skipped as
 // unsupported (the test daemon has no keys, so the Claude stages are

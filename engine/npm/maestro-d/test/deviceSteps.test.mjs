@@ -137,6 +137,20 @@ describe('attach ai keys', () => {
     await dev.release()
     md.close()
   })
+
+  test('a features selector with no platform is a web one', async () => {
+    const md = await connect()
+    const before = requests.length
+    const dev = await md.lease({ select: { features: ['gpu'] }, attach: false })
+    const lease = requests.slice(before).find((r) => r.url === '/v1/leases' && r.method === 'POST')
+    assert.deepEqual(lease.body.select, { features: ['gpu'], platform: 'web' })
+    await dev.release()
+    const named = await md.lease({ select: { features: ['gpu'], platform: 'android' }, attach: false })
+    const second = requests.slice(before).filter((r) => r.url === '/v1/leases' && r.method === 'POST')[1]
+    assert.deepEqual(second.body.select, { features: ['gpu'], platform: 'android' })
+    await named.release()
+    md.close()
+  })
 })
 
 describe('capabilities', () => {

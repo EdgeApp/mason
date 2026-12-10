@@ -14,6 +14,8 @@ package masonengine
 //	                deleted. The engine boots, creates and installs system
 //	                images for nothing: its devices are the listed ones,
 //	                started outside it. The catalog (read-only) stays.
+//	                The browsers config.json asks for are listed and
+//	                attached as in every mode but mock.
 //	(unset, other)  full discovery
 //
 // A cloud provider's devices (Device Farm) are not local discovery, and no
@@ -96,14 +98,19 @@ func refuseChanges(d *daemon.Deps, refuse func(what string) error) {
 
 // gateDevices refuses opening a driver on, installing on, uninstalling
 // from and running a shell query on a device that listed does not accept:
-// DEVICE_NOT_FOUND.
-func gateDevices(d *daemon.Deps, listed func(id string) bool) {
+// DEVICE_NOT_FOUND. opens, when set, is the gate for opening a driver
+// alone (a browser id passes it, not the others).
+func gateDevices(d *daemon.Deps, listed func(id string) bool, opens ...func(id string) bool) {
+	openable := listed
+	if len(opens) > 0 {
+		openable = opens[0]
+	}
 	refuse := func(id string) error {
 		return daemon.Errorf(daemon.CodeDeviceNotFound, "device %s not found (%s)", id, EnvDiscovery)
 	}
 	if open := d.NewDriver; open != nil {
 		d.NewDriver = func(ctx context.Context, id string, cfg daemon.AttachConfig) (core.Driver, daemon.DriverInfo, func(), error) {
-			if !listed(id) {
+			if !openable(id) {
 				return nil, daemon.DriverInfo{}, nil, refuse(id)
 			}
 			return open(ctx, id, cfg)
@@ -145,7 +152,12 @@ func onlyListed(d daemon.Deps, ids []string) daemon.Deps {
 			allowed[id] = true
 		}
 	}
+	// A browser id passes the driver gate to the hub's browser pool, which
+	// wraps it (hubd.UseBrowsers) and refuses one it does not list:
+	// browsers are configured by count, not discovered. Installs,
+	// uninstalls and shell queries take listed devices only.
 	listed := func(id string) bool { return allowed[id] }
+	opens := func(id string) bool { return allowed[id] || daemon.IsBrowserID(id) }
 	if list := d.ListDevices; list != nil {
 		d.ListDevices = func(platform string) []daemon.DeviceInfo {
 			var out []daemon.DeviceInfo
@@ -164,7 +176,7 @@ func onlyListed(d daemon.Deps, ids []string) daemon.Deps {
 		}
 		return tv(id)
 	}
-	gateDevices(&d, listed)
+	gateDevices(&d, listed, opens)
 	refuse := func(what string) error {
 		return daemon.Errorf(daemon.CodeUsage, "%s: %s=only: uses only the listed devices, started outside the engine", what, EnvDiscovery)
 	}

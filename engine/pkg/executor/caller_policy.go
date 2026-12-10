@@ -25,6 +25,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,7 +62,8 @@ type CallerPolicy struct {
 	// restored afterwards.
 	FlowDir string
 	// OutputsDir receives the files a remote call's output fields write
-	// (takeScreenshot.path, saveAuthState.path, assertScreenshot.captureOut).
+	// (takeScreenshot.path, saveAuthState.path, assertScreenshot.captureOut,
+	// and the directory waitForDownload.saveTo).
 	OutputsDir string
 	// ClientOutputs marks a local caller that names its outputs itself (a
 	// client targeting this daemon over loopback TCP): its relative output
@@ -143,6 +145,7 @@ var policyFieldTable = map[string]map[string]fieldKind{
 	"retry":            {"file": fieldFlow},
 	"takeScreenshot":   {"path": fieldOutput},
 	"saveAuthState":    {"path": fieldOutput},
+	"waitForDownload":  {"saveTo": fieldOutput},
 }
 
 // PolicyFields returns the path-bearing fields the policy walks, as YAML
@@ -519,8 +522,9 @@ func (p *CallerPolicy) clientOutput(path, flowDir string) string {
 }
 
 // outputRec is one recorded output path and the state of the files it may
-// name (the path, and with ".png" added when it has no extension) before
-// the call wrote them.
+// name before the call wrote them: the path, with ".png" added when it has
+// no extension, and, when it is a directory (waitForDownload's saveTo), the
+// regular files under it.
 type outputRec struct {
 	path   string
 	before map[string]fileState
@@ -541,7 +545,18 @@ func statFile(path string) (fileState, bool) {
 
 // outputCandidates are the files an output path may become: executeTake
 // Screenshot and executeAssertScreenshot add ".png" to a path with none.
+// A directory's are the regular files under it; symlinks are not followed.
 func outputCandidates(path string) []string {
+	if fi, err := os.Lstat(path); err == nil && fi.IsDir() {
+		var files []string
+		_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				files = append(files, p)
+			}
+			return nil
+		})
+		return files
+	}
 	if filepath.Ext(path) == "" {
 		return []string{path, path + ".png"}
 	}
@@ -565,7 +580,8 @@ func (p *CallerPolicy) recordOutput(path string) {
 }
 
 // takeOutputs returns the recorded output files the call wrote (created or
-// changed), relative to reportDir (outputs/<path>), and forgets them.
+// changed), relative to reportDir (outputs/<path>), and forgets them. A
+// recorded directory gives the files under it that the call wrote.
 func (p *CallerPolicy) takeOutputs(reportDir string) []string {
 	if p == nil || len(p.outputs) == 0 {
 		return nil
@@ -770,6 +786,10 @@ func (p *CallerPolicy) shellDenied(step flow.Step) bool {
 	return true
 }
 
+// DownloadsOutput is the directory, under a remote call's outputs, that
+// waitForDownload saves into when the step names none.
+const DownloadsOutput = "downloads"
+
 // policyStep is hook 1, called at the end of ScriptEngine.ExpandStep. It
 // walks the step's input, flow-file and output fields (the typed switch
 // pkg/executor needs, since it cannot import pkg/daemon's CommandSpecs).
@@ -831,6 +851,14 @@ func (se *ScriptEngine) policyStep(step flow.Step) {
 		out("takeScreenshot", "path", &s.Path)
 	case *flow.SaveAuthStateStep:
 		out("saveAuthState", "path", &s.Path)
+	case *flow.WaitForDownloadStep:
+		// A directory the browser saves into: a remote caller's lies under
+		// its outputs, and with none named it is outputs/downloads, never
+		// the host's shared temporary directory.
+		if s.SaveTo == "" && p.Remote {
+			s.SaveTo = DownloadsOutput
+		}
+		out("waitForDownload", "saveTo", &s.SaveTo)
 	case *flow.RunShellStep:
 		p.shellDenied(s)
 	}

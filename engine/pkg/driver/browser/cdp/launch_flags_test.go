@@ -1,9 +1,11 @@
 package cdp
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
 
@@ -86,5 +88,63 @@ func TestGPUModeAndBackends(t *testing.T) {
 	}
 	if b := gpuBackends("windows"); len(b) != 1 || b[0] != nil {
 		t.Errorf("windows backends %v", b)
+	}
+}
+
+// A web-only browser keeps Chrome's site isolation: go-rod's
+// --disable-site-isolation-trials goes, and site-per-process leaves
+// --disable-features while its other values stay. A browser that is not
+// web-only launches with go-rod's defaults, as before.
+func TestBrowserLauncherWebOnlySiteIsolation(t *testing.T) {
+	web := browserLauncher(Config{Headless: true, WebOnly: true}, "/bin/chrome")
+	if web.Has("disable-site-isolation-trials") {
+		t.Errorf("web-only launch keeps --disable-site-isolation-trials: %v", web.FormatArgs())
+	}
+	disabled, _ := web.GetFlags("disable-features")
+	if got := strings.Join(disabled, ","); got != "TranslateUI" {
+		t.Errorf("web-only --disable-features = %q, want TranslateUI", got)
+	}
+	for _, arg := range web.FormatArgs() {
+		if strings.Contains(arg, "site-per-process") || strings.Contains(arg, "site-isolation") {
+			t.Errorf("web-only launch argument %q", arg)
+		}
+	}
+	local := browserLauncher(Config{Headless: true}, "/bin/chrome")
+	if !local.Has("disable-site-isolation-trials") {
+		t.Errorf("a local launch lost go-rod's defaults: %v", local.FormatArgs())
+	}
+	// Only site-per-process goes, from any spelling of the list.
+	l := withSiteIsolation(baseLauncher(true).Set("disable-features", "site-per-process,TranslateUI", "Other"))
+	if got, _ := l.GetFlags("disable-features"); strings.Join(got, ",") != "TranslateUI,Other" {
+		t.Errorf("--disable-features = %v", got)
+	}
+	if l := withSiteIsolation(baseLauncher(true).Set("disable-features", "site-per-process")); l.Has("disable-features") {
+		t.Errorf("an empty --disable-features stays: %v", l.FormatArgs())
+	}
+}
+
+// sec-injection.1: a web-only browser's launcher has go-rod's leakless
+// guard off; it starts through the CDP pipe, never through that guard.
+func TestWebOnlyLaunchesWithoutLeakless(t *testing.T) {
+	if l := browserLauncher(Config{Headless: true, WebOnly: true}, "/bin/chrome"); l.Has(flags.Leakless) {
+		t.Errorf("a web-only launcher runs leakless: %v", l.Flags)
+	}
+}
+
+// sec-secrets.1: a web-only browser, started through the CDP pipe, gets
+// the allowlisted environment the probe's gets; a local launch keeps
+// inheriting the engine's.
+func TestWebOnlyBrowserEnvIsAllowlisted(t *testing.T) {
+	setEnvSentinels(t)
+	bin, dump := envDumpingBrowser(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	l := browserLauncher(Config{Headless: true, WebOnly: true, UserDataDir: t.TempDir()}, bin)
+	if _, err := startPipeBrowser(ctx, l); err == nil {
+		t.Fatal("a browser that exited started")
+	}
+	wantAllowlistedEnv(t, "a web-only browser", dump)
+	if l := browserLauncher(Config{Headless: true}, bin); l.Has(flags.Env) {
+		t.Errorf("a local launch's environment is cut: %v", l.Flags)
 	}
 }

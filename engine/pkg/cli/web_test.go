@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
 
@@ -68,5 +69,43 @@ func TestBuildWebDriverConfig_StallTimeout(t *testing.T) {
 	}
 	if got := buildWebDriverConfig(&RunConfig{}).StallTimeout; got != 0 {
 		t.Errorf("unset StallTimeout = %s", got)
+	}
+}
+
+// 7.harness-review.1: a hub's attach (ImportEnv off) expands the start
+// URL with the caller's env and the --pass-env names only, never the
+// hub's own environment; a daemon that imports its environment, and
+// `test`, keep reading all of it.
+func TestBuildWebDriverConfig_HubAttachReadsNoHostEnv(t *testing.T) {
+	t.Setenv("MASON_TEST_HOST_ONLY", "host-only-value")
+	t.Setenv("MASON_TEST_PASSED", "passed-value")
+	const appID = "https://example.test/?t=${MASON_TEST_HOST_ONLY}&p=${MASON_TEST_PASSED}"
+	hub := daemon.AttachConfig{Platform: "web", Driver: "cdp", AppID: appID, PassEnv: []string{"MASON_TEST_PASSED"}}
+	if got := buildWebDriverConfig(attachToRunConfig("browser-gpu-1", hub)).URL; got != "https://example.test/?t=&p=passed-value" {
+		t.Fatalf("hub attach URL = %q", got)
+	}
+	// The caller's own env still expands: a portable ${BASE_URL}.
+	hub = daemon.AttachConfig{Platform: "web", AppID: "${BASE_URL}", Env: map[string]string{"BASE_URL": "https://example.test/app"}}
+	if got := buildWebDriverConfig(attachToRunConfig("browser-gpu-1", hub)).URL; got != "https://example.test/app" {
+		t.Fatalf("caller env URL = %q", got)
+	}
+	local := daemon.AttachConfig{Platform: "web", AppID: appID, ImportEnv: true}
+	if got := buildWebDriverConfig(attachToRunConfig("web-1", local)).URL; got != "https://example.test/?t=host-only-value&p=passed-value" {
+		t.Fatalf("local attach URL = %q", got)
+	}
+	if got := buildWebDriverConfig(&RunConfig{AppID: appID}).URL; got != "https://example.test/?t=host-only-value&p=passed-value" {
+		t.Fatalf("test run URL = %q", got)
+	}
+	// sec-data.1: a hub's StartURL, already expanded and checked, is
+	// opened as it is; the template in AppID is not expanded again.
+	checked := "https://example.test/checked"
+	hub = daemon.AttachConfig{Platform: "web", AppID: "${BASE_URL}", Env: map[string]string{"BASE_URL": "https://other.test/"}, StartURL: &checked}
+	if got := buildWebDriverConfig(attachToRunConfig("browser-gpu-1", hub)).URL; got != checked {
+		t.Fatalf("hub StartURL = %q", got)
+	}
+	empty := ""
+	hub = daemon.AttachConfig{Platform: "web", AppID: "${BASE_URL}", Env: map[string]string{"BASE_URL": "https://other.test/"}, StartURL: &empty}
+	if got := buildWebDriverConfig(attachToRunConfig("browser-gpu-1", hub)).URL; got != "" {
+		t.Fatalf("an empty hub StartURL = %q", got)
 	}
 }

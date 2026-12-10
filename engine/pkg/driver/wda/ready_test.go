@@ -976,3 +976,38 @@ func TestRunnerStop_EndsARunningRestart(t *testing.T) {
 		t.Error("Stop left an xcodebuild running")
 	}
 }
+
+// sec-browser.1: a simulator's WDA listens on 127.0.0.1 only (USE_IP), so
+// neither the network nor a page in a browser on the same Mac reaches it
+// at the Mac's own address; a physical device's WDA gets no USE_IP, since
+// usbmuxd, CoreDevice or its printed address reach it from outside.
+func TestInjectPort_SimulatorBindsLoopback(t *testing.T) {
+	if _, err := exec.LookPath("plutil"); err != nil {
+		t.Skip("plutil (macOS) edits the xctestrun")
+	}
+	dir := t.TempDir()
+	orig := filepath.Join(dir, "WebDriverAgentRunner.xctestrun")
+	xctestrun := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>TestConfigurations</key><array><dict><key>TestTargets</key><array><dict><key>EnvironmentVariables</key><dict/></dict></array></dict></array><key>__xctestrun_metadata__</key><dict><key>FormatVersion</key><integer>2</integer></dict></dict></plist>
+`
+	if err := os.WriteFile(orig, []byte(xctestrun), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, sim := range []bool{true, false} {
+		r := NewRunner("SIM-A", "", "")
+		r.isSimulatorCache = sim
+		dst := filepath.Join(dir, fmt.Sprintf("run-%v.xctestrun", sim))
+		if err := r.injectPort(orig, dst); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("plutil", "-convert", "json", "-o", "-", dst).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(out)
+		if has := strings.Contains(got, `"USE_IP":"127.0.0.1"`); has != sim || !strings.Contains(got, `"USE_PORT"`) {
+			t.Errorf("simulator %v: %s", sim, got)
+		}
+	}
+}

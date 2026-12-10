@@ -66,6 +66,12 @@ type SessionConfig struct {
 	// AI runs assertWithAI and assertNoDefectsWithAI with the keys the
 	// daemon chose for this session. Nil runs them with no keys: unsure.
 	AI *aicheck.Checker
+	// HostRestricted (maestro-d) makes the session's JavaScript http
+	// refuse the host's own, link-local and metadata addresses outside a
+	// call (ScriptEngine.SetHostRestricted): set for a session a remote
+	// caller without shell permission attached. Within a call its caller
+	// policy decides.
+	HostRestricted bool
 }
 
 // StepOutcome is the result of executing one step through a Session. It is
@@ -224,15 +230,9 @@ func NewSession(ctx context.Context, driver core.Driver, rc RunnerConfig, sc Ses
 
 	// Prelude — mirrors FlowRunner.Run() up to the first step.
 	driver.SetContext(ctx)
-	if sc.ImportEnv {
-		fr.script.ImportSystemEnv()
-	} else {
-		for _, name := range sc.PassEnv {
-			if v, ok := os.LookupEnv(name); ok {
-				fr.script.SetVariable(name, v)
-			}
-		}
-	}
+	// maestro-d: before any ${…} runs, http follows the attaching caller.
+	fr.script.SetHostRestricted(sc.HostRestricted)
+	fr.script.ImportHostEnv(sc.ImportEnv, sc.PassEnv)
 	fr.script.SetVariables(rc.Env)
 	fr.script.SetFlowDir(sc.FlowDir)
 	if info := driver.GetPlatformInfo(); info != nil {
@@ -357,13 +357,13 @@ func (s *Session) beginPolicy(ctx context.Context) (context.Context, *CallerPoli
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	call := p.beginCall(s.OutputDir(), cancel)
-	s.fr.script.policy = call
+	s.fr.script.setPolicy(call)
 	prevDir := s.fr.script.FlowDir()
 	if call.FlowDir != "" {
 		s.fr.script.SetFlowDir(call.FlowDir)
 	}
 	return ctx, call, func() {
-		s.fr.script.policy = nil
+		s.fr.script.setPolicy(nil)
 		s.fr.script.SetFlowDir(prevDir)
 		cancel()
 	}
@@ -526,7 +526,8 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 	script := NewScriptEngine()
 	defer script.Close()
 	script.SetVariables(parent.script.variables)
-	script.policy = parent.script.policy
+	script.hostRestricted = parent.script.hostRestricted
+	script.setPolicy(parent.script.policy)
 	cfg := parent.config
 	cfg.Env, cfg.StepDelay, cfg.Artifacts = opts.Env, opts.StepDelay, opts.Artifacts
 	if opts.ConditionTimeout != nil {
@@ -691,11 +692,19 @@ func (s *Session) SetVar(name, value string) {
 // exported result. Assignments to `output.*` become variables, as they do
 // for evalScript.
 func (s *Session) Eval(js string) (any, error) {
+	return s.EvalAs(context.Background(), js)
+}
+
+// EvalAs is Eval for a call whose caller policy ctx carries (the daemon's
+// /eval): a remote caller without AllowShell gets a host-restricted http
+// (ScriptEngine.setPolicy); with no policy the session's own setting holds.
+func (s *Session) EvalAs(ctx context.Context, js string) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended() {
 		return nil, errSessionClosed
 	}
+	defer s.fr.script.restrictFor(CallerPolicyFrom(ctx))()
 	v, err := s.fr.script.js.Eval(js)
 	s.fr.script.SyncOutputToVariables()
 	return v, err

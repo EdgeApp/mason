@@ -138,6 +138,11 @@ describe('reserve()', () => {
     const r2 = requests.filter((x) => x.url === '/v1/reservations')[1]
     assert.equal(r2.body.startAt, '2099-02-02T00:00:00Z')
     assert.deepEqual(r2.body.select, { platform: 'ios' })
+    // Features with no platform go as platform web, so a hub that
+    // predates features answers not found rather than reserve a phone.
+    await md.reserve({ select: { features: ['gpu'] }, startAt: '2099-02-02T00:00:00Z' })
+    const r3 = requests.filter((x) => x.url === '/v1/reservations')[2]
+    assert.deepEqual(r3.body.select, { features: ['gpu'], platform: 'web' })
     await md.close()
   })
 

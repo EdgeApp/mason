@@ -1769,7 +1769,9 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release(a)
 	start := time.Now()
-	v, err := a.session.Eval(req.Script)
+	// The caller's policy decides whether the script's http reaches the
+	// host (executor.Session.EvalAs).
+	v, err := a.session.EvalAs(executor.WithCallerPolicy(r.Context(), s.callerPolicy(r.Context(), a)), req.Script)
 	if err != nil {
 		e := Errorf(CodeCommandFailed, "%v", err)
 		e.Step = "eval"

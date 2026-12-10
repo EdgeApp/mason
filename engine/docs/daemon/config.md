@@ -221,3 +221,17 @@ decides which sets this computer supports.
   then; Re-check and a lease's new browser version or GPU driver still
   probe. The engine's Go tests run with it (`internal/testhome`), so no
   hub a test starts launches Chrome. Nothing in Mason sets it.
+- `MAESTRO_D_BROWSER_ALLOW_HOST_PORTS` in the hub's environment is a
+  test switch, for an end-to-end test that serves its page from the hub's
+  own machine: a comma-separated list of `host:port` or `:port` entries,
+  `host` an address literal (`:61561`, `192.0.2.10:61561`). A remote
+  caller's browser device and session JavaScript `http` may then reach
+  loopback and the host's own interface addresses at exactly those ports
+  (and, for a `host:port` entry, only that address); every other port of
+  the host stays refused. It never exempts an unspecified, link-local,
+  cloud metadata or host service address (Tailscale's), nor a listed
+  device's address, whatever it lists. The hub reads it once, from its
+  own process environment, at the first check; no caller sets it (not
+  attach `env`, `--pass-env` or `config.json`), and a malformed entry is
+  logged and ignored. The hub logs that it is set. Operators do not set
+  it in production; nothing in Mason sets it.

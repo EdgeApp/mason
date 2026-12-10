@@ -112,6 +112,9 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 	}
 	cfg.ReportDir = reportDir
 	cfg.ConfiguredWDA = nil
+	// The driver's start URL reads the daemon's environment as the
+	// session does: a hub's, never beyond --pass-env.
+	cfg.ImportEnv, cfg.PassEnv = s.importsEnv(), s.cfg.PassEnv
 	if s.cfg.WDAFromConfig != nil {
 		if team, bundle, ok := s.cfg.WDAFromConfig(); ok {
 			cfg.ConfiguredWDA = &ConfiguredWDA{TeamID: team, BundleID: bundle}
@@ -215,6 +218,9 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		PassEnv:        s.cfg.PassEnv,
 		TrafficShaper:  shaper,
 		AI:             s.aiChecker(attachAI),
+		// A remote caller without shell permission: the session's
+		// JavaScript http reaches none of the host's own addresses.
+		HostRestricted: hostRestricted(CallerFrom(ctx)),
 	}
 	session, err := executor.NewSession(base, driver, rc, sc)
 	if err != nil {
