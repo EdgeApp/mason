@@ -33,6 +33,106 @@ export const TEST_DEVICES_SETTINGS_PATH = '/api/v2/settings/testDevices'
 /** `/api/v2/settings/testSecrets`, the secrets nodes cache. */
 export const TEST_SECRETS_SETTINGS_PATH = '/api/v2/settings/testSecrets'
 
+/** `GET`, `PUT /api/v2/nodes/:fingerprint/browsers`: a node's browser counts and its probe. */
+export const nodeBrowsersPath = (fingerprint: string): string =>
+  `/api/v2/nodes/${encodeURIComponent(fingerprint)}/browsers`
+
+/** `POST /api/v2/nodes/:fingerprint/browsers/check`: the node probes its browser again (Re-check). */
+export const nodeBrowsersCheckPath = (fingerprint: string): string =>
+  `${nodeBrowsersPath(fingerprint)}/check`
+
+/** The browser capability sets, least capable first. */
+export const BROWSER_SETS = ['generic', 'gpu', 'videoDecode', 'hevc'] as const
+
+/** A browser capability set: the features each of its browsers has. */
+export type BrowserSet = (typeof BROWSER_SETS)[number]
+
+/** A capability a node's browser probe detects. */
+export type BrowserFeature = 'gpu' | 'videoDecode' | 'hevc'
+
+/** Each set's features, as the engine gives its browsers. */
+export const BROWSER_SET_FEATURES: Record<BrowserSet, BrowserFeature[]> = {
+  generic: [],
+  gpu: ['gpu'],
+  videoDecode: ['gpu', 'videoDecode'],
+  hevc: ['gpu', 'videoDecode', 'hevc'],
+}
+
+/** Each set's name, as the page shows it. */
+export const BROWSER_SET_LABELS: Record<BrowserSet, string> = {
+  generic: 'Generic',
+  gpu: 'GPU',
+  videoDecode: 'GPU + video decode',
+  hevc: 'GPU + video decode + HEVC',
+}
+
+/** Each feature's name in a sentence ("HEVC is no longer detected"). */
+export const BROWSER_FEATURE_NAMES: Record<BrowserFeature, string> = {
+  gpu: 'GPU',
+  videoDecode: 'video decode',
+  hevc: 'HEVC',
+}
+
+/** The most browsers of one set a node offers. */
+export const BROWSER_COUNT_MAX = 16
+
+/** Each set's browser count, a whole number from 0 to 16; 0 is off. */
+export type BrowserCounts = Record<BrowserSet, number>
+
+/** `PUT /api/v2/nodes/:fingerprint/browsers`: sets' counts; a missing set keeps its stored count. */
+export interface NodeBrowsersInput {
+  sets: Partial<BrowserCounts>
+}
+
+/**
+ * A node's last browser probe, as its engine reported it: `checking`
+ * while a probe runs (beside the last result's capabilities), `ok`,
+ * `noBrowser` (none installed, none downloaded) or `failed`.
+ */
+export interface BrowserProbe {
+  state: 'ok' | 'noBrowser' | 'failed' | 'checking'
+  /** `chrome` (the installed Chrome) or `chromium` (the download). */
+  source?: string
+  /** The browser's product and version, `Chrome/131.0.6778.86`. */
+  browser?: string
+  /** WebGL's renderer. */
+  renderer?: string
+  gpu: boolean
+  videoDecode: boolean
+  hevc: boolean
+  /** When the probe ended, ISO 8601. */
+  checkedAt?: string
+  error?: string
+}
+
+/** A set the node no longer offers because its probe stopped detecting a feature; its count is kept. */
+export interface WithdrawnBrowsers {
+  set: BrowserSet
+  count: number
+  missing: BrowserFeature[]
+}
+
+/** `GET /api/v2/nodes/:fingerprint/browsers`. */
+export interface NodeBrowsersView {
+  node: NodeDevicesView['node']
+  /** The node's last probe; null before its first report of one. */
+  probe: BrowserProbe | null
+  /** Each set's count, 0 to 16 (0 is off); a withdrawn set's is kept. */
+  sets: BrowserCounts
+  /** The sets the probe supports, least capable first. */
+  supported: BrowserSet[]
+  /** The sets with a count above 0 that the probe does not support. */
+  withdrawn: WithdrawnBrowsers[]
+  /** The browsers the node offers: the supported sets' counts. */
+  total: number
+  applied: NodeDevicesApplied | null
+  pending: boolean
+  notice?: string
+}
+
+/** The counts a push gives the engine's `browsers` block. */
+export type PushedBrowsers = BrowserCounts
+
 /** The computer device's local id: the node's own screen. */
 export const COMPUTER_DEVICE = 'mac'
 
@@ -389,6 +489,8 @@ export interface TestDevicesConfig {
   engine: PushedEngine
   adbPath?: string
   secrets?: PushedSecrets
+  /** The browsers the engine lists, per set; absent when every count is 0. */
+  browsers?: PushedBrowsers
 }
 
 /** A device a node shared through its maestro-d hub before the upgrade. */
@@ -552,15 +654,26 @@ export const asCapturePermissionView = asObject<CapturePermissionView>({
   checkError: asOptional(asString),
 })
 
-export const asNodeDevicesView = asObject<NodeDevicesView>({
-  node: asObject({
-    fingerprint: asString,
-    name: asString,
-    meshName: asOptional(asString),
-    role: asValue('master', 'worker', 'host'),
-    connected: asBoolean,
-    version: asOptional(asString),
+const asNodeOfView = asObject<NodeDevicesView['node']>({
+  fingerprint: asString,
+  name: asString,
+  meshName: asOptional(asString),
+  role: asValue('master', 'worker', 'host'),
+  connected: asBoolean,
+  version: asOptional(asString),
+})
+
+const asApplied = asEither(
+  asNull,
+  asObject<NodeDevicesApplied>({
+    revision: asNumber,
+    at: asNumber,
+    error: asOptional(asString),
   }),
+)
+
+export const asNodeDevicesView = asObject<NodeDevicesView>({
+  node: asNodeOfView,
   shared: asArray(asNodeDevice),
   discovered: asArray(
     asObject<DiscoveredDeviceView>({
@@ -569,19 +682,51 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
     }),
   ),
   engine: asObject({ adbPath: asOptional(asString) }),
-  applied: asEither(
-    asNull,
-    asObject<NodeDevicesApplied>({
-      revision: asNumber,
-      at: asNumber,
-      error: asOptional(asString),
-    }),
-  ),
+  applied: asApplied,
   pending: asBoolean,
   notice: asOptional(asString),
   deviceNotices: asOptional(asRecordOf(asString)),
   wda: asOptional(asWdaStatus),
   capture: asOptional(asCapturePermissionView),
+})
+
+/** A probe as the engine answers it: the fields the master keeps, and nothing else (no binary path). */
+export const asBrowserProbe = asObject<BrowserProbe>({
+  state: asValue('ok', 'noBrowser', 'failed', 'checking'),
+  source: asOptional(asString),
+  browser: asOptional(asString),
+  renderer: asOptional(asString),
+  gpu: asOptional(asBoolean, false),
+  videoDecode: asOptional(asBoolean, false),
+  hevc: asOptional(asBoolean, false),
+  checkedAt: asOptional(asString),
+  error: asOptional(asString),
+})
+
+const asBrowserSet = asValue(...BROWSER_SETS)
+const asBrowserFeature = asValue('gpu', 'videoDecode', 'hevc')
+
+export const asNodeBrowsersView = asObject<NodeBrowsersView>({
+  node: asNodeOfView,
+  probe: asEither(asNull, asBrowserProbe),
+  sets: asObject({
+    generic: asNumber,
+    gpu: asNumber,
+    videoDecode: asNumber,
+    hevc: asNumber,
+  }),
+  supported: asArray(asBrowserSet),
+  withdrawn: asArray(
+    asObject<WithdrawnBrowsers>({
+      set: asBrowserSet,
+      count: asNumber,
+      missing: asArray(asBrowserFeature),
+    }),
+  ),
+  total: asNumber,
+  applied: asApplied,
+  pending: asBoolean,
+  notice: asOptional(asString),
 })
 
 export const asTestDevicesSetting = asObject<TestDevicesSetting>({
@@ -671,6 +816,8 @@ export interface EngineDevice {
   prep?: DevicePrep
   /** A prepared phone's own Wi-Fi address. */
   address?: DeviceAddress
+  /** A browser's capabilities: `gpu`, `videoDecode`, `hevc`. */
+  features?: string[]
 }
 
 /** A lease as `GET`/`POST /api/v2/test-devices/leases` answers it: its id is `X-Maestro-Lease`. */
@@ -714,6 +861,7 @@ export const asEngineDevice = asObject<EngineDevice>({
   maxSec: asOptional(asNumber),
   prep: asDevicePrep,
   address: asDeviceAddress,
+  features: asOptional(asArray(asString)),
 })
 
 export const asEngineLease = asObject<EngineLease>({

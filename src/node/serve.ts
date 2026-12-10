@@ -91,6 +91,7 @@ import { ConditionerRelay } from './conditionerRelay.js'
 import { recordSeed } from './testDevicesSeed.js'
 import {
   CONDITIONER_SHAPING_FEATURE,
+  type BrowserProbe,
   type CapturePermissionView,
   type DiscoveredDevice,
   type PushedConditioner,
@@ -544,6 +545,7 @@ export async function startNode(
     let reportTo: (
       devices: DiscoveredDevice[],
       capture: CapturePermissionView | undefined,
+      browsers?: BrowserProbe,
     ) => boolean = (): boolean => false
     // Where a WebDriverAgent build's end goes, the same way.
     let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
@@ -577,7 +579,8 @@ export async function startNode(
     const testDevicesNode: TestDevicesNode = new TestDevicesNode({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
-      report: (devices, capture): boolean => reportTo(devices, capture),
+      report: (devices, capture, browsers): boolean =>
+        reportTo(devices, capture, browsers),
       built: (event): boolean => builtTo(event),
       relay: (): RelayEndpoint | undefined => relay?.endpoint,
       shapedOn: (): number[] => relay?.shapedOn() ?? [],
@@ -1086,11 +1089,11 @@ export async function startNode(
       cleanup.push(() => nodeLinks.close())
       workerLink = (): Link | undefined => nodeLinks.current()
       hostLink = workerLink
-      reportTo = (devices, capture): boolean => {
+      reportTo = (devices, capture, browsers): boolean => {
         const current = nodeLinks.current()
         if (current == null || current.closed) return false
         current.event('testDevices.discovered', {
-          ...discoveredReport(devices, capture),
+          ...discoveredReport(devices, capture, browsers),
           features: [CONDITIONER_SHAPING_FEATURE],
           shapedOn: relay?.shapedOn() ?? [],
         })
@@ -1165,9 +1168,9 @@ export async function startNode(
       master.start(options.pollMs)
       // The master's own engine is configured under its fingerprint, in process.
       if (engine != null) {
-        reportTo = (devices, capture): boolean => {
+        reportTo = (devices, capture, browsers): boolean => {
           running.nodeDevices.discovered(identity.fingerprint, {
-            ...discoveredReport(devices, capture),
+            ...discoveredReport(devices, capture, browsers),
             shapedOn: relay?.shapedOn() ?? [],
           })
           return true
@@ -1184,6 +1187,7 @@ export async function startNode(
               await testDevicesNode.endLeases(devices),
             wdaBuild: async (request) =>
               await testDevicesNode.wdaBuild(request),
+            browserCheck: async () => await testDevicesNode.browserCheck(),
           })
           .catch((error: unknown) =>
             log(
