@@ -73,6 +73,13 @@ export const BROWSER_FEATURE_NAMES: Record<BrowserFeature, string> = {
   hevc: 'HEVC',
 }
 
+/** Each feature's name on a chip or a badge ("Video decode"). */
+export const BROWSER_FEATURE_LABELS: Record<BrowserFeature, string> = {
+  gpu: 'GPU',
+  videoDecode: 'Video decode',
+  hevc: 'HEVC',
+}
+
 /** The most browsers of one set a node offers. */
 export const BROWSER_COUNT_MAX = 16
 
