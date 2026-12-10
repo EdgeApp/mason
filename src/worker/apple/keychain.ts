@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { appleAuthorities } from './intermediates.js'
 
@@ -10,6 +10,11 @@ export type Command = (
   args: string[],
   options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ) => Promise<string>
+/**
+ * A command past its time limit is killed and fails with `timedOut` set.
+ * Only the tool and its subcommand are named: the arguments can hold a
+ * password.
+ */
 export const runCommand: Command = async (file, args, options = {}) =>
   await new Promise((resolve, reject) => {
     execFile(
@@ -19,19 +24,38 @@ export const runCommand: Command = async (file, args, options = {}) =>
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...options.env },
-        ...(options.timeoutMs == null ? {} : { timeout: options.timeoutMs }),
+        ...(options.timeoutMs == null
+          ? {}
+          : { timeout: options.timeoutMs, killSignal: 'SIGKILL' as const }),
       },
       (error, stdout, stderr) => {
-        if (error != null)
-          reject(
-            new Error(
-              `${path.basename(file)} ${args[0]} failed: ${stderr.trim().split('\n').pop() ?? error.message}`,
-            ),
-          )
-        else resolve(stdout)
+        if (error == null) {
+          resolve(stdout)
+          return
+        }
+        // Killed at its limit, not for too much output.
+        const timedOut =
+          options.timeoutMs != null &&
+          error.killed === true &&
+          (error as { code?: unknown }).code !==
+            'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+        // Never execFile's own message: it holds the command line, and so
+        // any password in it.
+        const reason = timedOut
+          ? `no answer in ${seconds(options.timeoutMs!)}`
+          : stderr.trim().split('\n').pop() ||
+            `exit ${String((error as { code?: unknown }).code ?? error.signal)}`
+        reject(
+          Object.assign(
+            new Error(`${path.basename(file)} ${args[0]} failed: ${reason}`),
+            timedOut ? { timedOut: true } : {},
+          ),
+        )
       },
     )
   })
+
+const seconds = (ms: number): string => `${Math.round(ms / 100) / 10} s`
 
 const SECURITY = '/usr/bin/security'
 /**
@@ -40,6 +64,64 @@ const SECURITY = '/usr/bin/security'
  * no one answers on an unattended Mac.
  */
 export const SHARED_KEYCHAIN_TIMEOUT_MS = 15_000
+/**
+ * How long each `security` call on a stage keychain may take. A keychain
+ * that locked itself on the search list makes every search ask SecurityAgent
+ * for its password, and on an unattended Mac no one answers: without a limit
+ * the call, and the stage or build behind it, waits forever. `slowMs` is for
+ * `create-keychain` and `import`, which take longer on a busy Mac. Tests
+ * shorten them.
+ */
+export const stageKeychainLimits = { callMs: 30_000, slowMs: 60_000 }
+
+/** A `security` (or `openssl`) call on a stage keychain that did not answer within its limit. */
+export class KeychainWaitError extends Error {
+  /** `command` is the tool and its subcommand, such as `security import`. */
+  constructor(command: string, ms: number) {
+    super(
+      `${command} did not answer in ${seconds(ms)}: the keychain is waiting for a GUI prompt (SecurityAgent); a locked keychain is on the search list`,
+    )
+    this.name = 'KeychainWaitError'
+  }
+}
+
+/**
+ * Runs `security` (or `openssl`) on the stage-keychain path within its
+ * limit. The limit is passed to `run`, which kills the process, and also
+ * held here, so a `run` that ignores it cannot wait longer.
+ */
+async function limited(
+  run: Command,
+  file: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; slow?: boolean } = {},
+): Promise<string> {
+  const ms = options.slow
+    ? stageKeychainLimits.slowMs
+    : stageKeychainLimits.callMs
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new KeychainWaitError(`${path.basename(file)} ${args[0]!}`, ms))
+    }, ms)
+  })
+  try {
+    return await Promise.race([
+      run(file, args, {
+        ...(options.env == null ? {} : { env: options.env }),
+        timeoutMs: ms,
+      }).catch((error: unknown) => {
+        if ((error as { timedOut?: boolean })?.timedOut === true)
+          throw new KeychainWaitError(`${path.basename(file)} ${args[0]!}`, ms)
+        throw error
+      }),
+      late,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** How long after a failed attempt the account's keychain is tried again. */
 export const SHARED_KEYCHAIN_RETRY_MS = 10 * 60_000
 /**
@@ -92,10 +174,10 @@ export async function addToSearchList(
 ): Promise<void> {
   await locked(async () => {
     const current = parseKeychains(
-      await run(SECURITY, ['list-keychains', '-d', 'user']),
+      await limited(run, SECURITY, ['list-keychains', '-d', 'user']),
     )
     if (current.includes(keychain)) return
-    await run(SECURITY, [
+    await limited(run, SECURITY, [
       'list-keychains',
       '-d',
       'user',
@@ -113,10 +195,10 @@ export async function removeFromSearchList(
 ): Promise<void> {
   await locked(async () => {
     const current = parseKeychains(
-      await run(SECURITY, ['list-keychains', '-d', 'user']),
+      await limited(run, SECURITY, ['list-keychains', '-d', 'user']),
     )
     if (!current.includes(keychain)) return
-    await run(SECURITY, [
+    await limited(run, SECURITY, [
       'list-keychains',
       '-d',
       'user',
@@ -139,6 +221,90 @@ export function stageKeychainPath(dir: string, key: string): string {
   )
 }
 
+/** A stage keychain's file name, as `stageKeychainPath` makes it. */
+const STAGE_KEYCHAIN = /^mason-stage-[A-Za-z0-9-]*\.keychain-db$/
+
+/**
+ * The stage keychains this process made and has not removed: a stage's or a
+ * WebDriverAgent build's, live until `removeStageKeychain`. The sweep leaves
+ * these alone. One process holds a data directory (its lock), so a Mason
+ * keychain under it that is not here belongs to no one.
+ */
+const live = new Set<string>()
+
+/** A keychain path as written and with its directory's real path, so `/var` and `/private/var` agree. */
+function spellings(keychain: string): string[] {
+  const out = [path.resolve(keychain)]
+  try {
+    out.push(
+      path.join(realpathSync(path.dirname(keychain)), path.basename(keychain)),
+    )
+  } catch {
+    // The directory is gone; the path as written is all there is.
+  }
+  return out
+}
+
+const isLive = (keychain: string): boolean =>
+  spellings(keychain).some((spelling) => live.has(spelling))
+
+/** Whether `keychain` lies under `root` (as written or by its real path). */
+function under(root: string, keychain: string): boolean {
+  const roots = [path.resolve(root)]
+  try {
+    roots.push(realpathSync(root))
+  } catch {
+    // No such root: only the path as written.
+  }
+  return spellings(keychain).some((spelling) =>
+    roots.some((dir) => spelling.startsWith(dir + path.sep)),
+  )
+}
+
+/**
+ * Takes off the user's search list every Mason stage keychain under `root`
+ * (the node's data directory) that no stage or build of this process owns,
+ * and deletes it: one left by a worker that stopped mid-build, by an older
+ * Mason without recovery, or by a removal that failed. Left on the list, it
+ * locks itself after six hours, and from then on every keychain search on
+ * the Mac waits for a password prompt no one answers. Entries outside
+ * `root`, and any not named like a stage keychain (the login keychain,
+ * another program's), stay. Returns the keychains it removed.
+ */
+export async function sweepStageKeychains(
+  root: string,
+  run: Command = runCommand,
+): Promise<string[]> {
+  const orphans = await locked(async () => {
+    const current = parseKeychains(
+      await limited(run, SECURITY, ['list-keychains', '-d', 'user']),
+    )
+    const found = current.filter(
+      (entry) =>
+        STAGE_KEYCHAIN.test(path.basename(entry)) &&
+        under(root, entry) &&
+        !isLive(entry),
+    )
+    if (found.length > 0)
+      await limited(run, SECURITY, [
+        'list-keychains',
+        '-d',
+        'user',
+        '-s',
+        ...current.filter((entry) => !found.includes(entry)),
+      ])
+    return found
+  })
+  for (const keychain of orphans) {
+    if (existsSync(keychain))
+      await limited(run, SECURITY, ['delete-keychain', keychain]).catch(
+        () => undefined,
+      )
+    rmSync(keychain, { force: true })
+  }
+  return orphans
+}
+
 /**
  * A temporary keychain for one stage: a random password, the signing
  * identity imported for `codesign` and the packaging tools with Apple's
@@ -155,6 +321,10 @@ export function stageKeychainPath(dir: string, key: string): string {
  * alone and grant no trust; one already there stays as it is. The first
  * refusal (locked, read-only) or call past its time limit ends the attempt,
  * and a stage `SHARED_KEYCHAIN_RETRY_MS` later tries again.
+ *
+ * Every other call has its limit in `stageKeychainLimits` and fails past it
+ * with a `KeychainWaitError`. A failure at any step, the first included,
+ * removes the keychain again.
  */
 export async function createStageKeychain(
   keychain: string,
@@ -168,17 +338,29 @@ export async function createStageKeychain(
     MASON_KEYCHAIN_PASSWORD: password,
     MASON_P12_PASSWORD: password,
   }
-  await run(SECURITY, ['create-keychain', '-p', password, keychain], { env })
+  for (const spelling of spellings(keychain)) live.add(spelling)
   try {
-    await run(SECURITY, ['set-keychain-settings', '-lut', '21600', keychain])
-    await run(SECURITY, ['unlock-keychain', '-p', password, keychain])
+    await limited(
+      run,
+      SECURITY,
+      ['create-keychain', '-p', password, keychain],
+      { env, slow: true },
+    )
+    await limited(run, SECURITY, [
+      'set-keychain-settings',
+      '-lut',
+      '21600',
+      keychain,
+    ])
+    await limited(run, SECURITY, ['unlock-keychain', '-p', password, keychain])
     const pem = `${keychain}.identity.pem`
     const p12 = `${keychain}.identity.p12`
     try {
       writeFileSync(pem, identity.privateKey + '\n' + identity.certificate, {
         mode: 0o600,
       })
-      await run(
+      await limited(
+        run,
         OPENSSL,
         [
           'pkcs12',
@@ -192,24 +374,29 @@ export async function createStageKeychain(
         ],
         { env },
       )
-      await run(SECURITY, [
-        'import',
-        p12,
-        '-k',
-        keychain,
-        '-f',
-        'pkcs12',
-        '-P',
-        password,
-        '-T',
-        '/usr/bin/codesign',
-        '-T',
-        '/usr/bin/productsign',
-        '-T',
-        '/usr/bin/productbuild',
-        '-T',
-        '/usr/bin/security',
-      ])
+      await limited(
+        run,
+        SECURITY,
+        [
+          'import',
+          p12,
+          '-k',
+          keychain,
+          '-f',
+          'pkcs12',
+          '-P',
+          password,
+          '-T',
+          '/usr/bin/codesign',
+          '-T',
+          '/usr/bin/productsign',
+          '-T',
+          '/usr/bin/productbuild',
+          '-T',
+          '/usr/bin/security',
+        ],
+        { slow: true },
+      )
     } finally {
       rmSync(pem, { force: true })
       rmSync(p12, { force: true })
@@ -225,7 +412,12 @@ export async function createStageKeychain(
       // One at a time: one the .p12 brought along is already in the keychain,
       // which `security` refuses as a whole otherwise.
       for (const file of authorities)
-        await run(SECURITY, ['add-certificates', '-k', keychain, file]).catch(
+        await limited(run, SECURITY, [
+          'add-certificates',
+          '-k',
+          keychain,
+          file,
+        ]).catch(
           (error: unknown) => {
             if (!/already in/.test((error as Error).message)) throw error
           },
@@ -272,7 +464,7 @@ export async function createStageKeychain(
     } finally {
       for (const file of authorities) rmSync(file, { force: true })
     }
-    await run(SECURITY, [
+    await limited(run, SECURITY, [
       'set-key-partition-list',
       '-S',
       'apple-tool:,apple:,codesign:',
@@ -281,7 +473,7 @@ export async function createStageKeychain(
       password,
       keychain,
     ])
-    const identities = await run(SECURITY, [
+    const identities = await limited(run, SECURITY, [
       'find-identity',
       '-p',
       'codesigning',
@@ -299,13 +491,19 @@ export async function createStageKeychain(
   }
 }
 
-/** Takes the stage keychain off the search list and deletes it. */
+/**
+ * Takes the stage keychain off the search list and deletes it. From here on
+ * no one owns it: when this fails, the next sweep removes it.
+ */
 export async function removeStageKeychain(
   keychain: string,
   run: Command = runCommand,
 ): Promise<void> {
+  for (const spelling of spellings(keychain)) live.delete(spelling)
   await removeFromSearchList(keychain, run)
   if (existsSync(keychain))
-    await run(SECURITY, ['delete-keychain', keychain]).catch(() => undefined)
+    await limited(run, SECURITY, ['delete-keychain', keychain]).catch(
+      () => undefined,
+    )
   rmSync(keychain, { force: true })
 }

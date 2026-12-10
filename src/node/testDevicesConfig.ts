@@ -50,6 +50,7 @@ import {
   removeStageKeychain,
   runCommand,
   stageKeychainPath,
+  sweepStageKeychains,
   type Command,
 } from '../worker/apple/keychain.js'
 import { installProfiles, removeProfiles } from '../worker/apple/profiles.js'
@@ -221,6 +222,10 @@ export class TestDevicesNode {
   private wdaRunning: Promise<void> | undefined
   /** The `buildId` of the WebDriverAgent build that runs, named in a refusal. */
   private wdaRunningId: string | undefined
+  /** Stops the running WebDriverAgent build, so its cleanup runs before the process ends. */
+  private wdaAbort: AbortController | undefined
+  /** What interrupted builds left being removed: no build starts before it ends. */
+  private wdaRecovery: Promise<void> | undefined
   constructor(
     private readonly options: {
       /** The node's data directory. */
@@ -301,7 +306,19 @@ export class TestDevicesNode {
     this.rewriteConfig()
   }
 
-  stop(): void {
+  /**
+   * Stops the node: a running WebDriverAgent build is stopped, and its
+   * cleanup (the keychain off the search list, the profile, the project
+   * copy) is awaited, as is a recovery under way.
+   */
+  async stop(): Promise<void> {
+    this.stopShort()
+    this.wdaAbort?.abort(new Error('The node is stopping'))
+    await this.wdaRecovery
+    await this.wdaRunning
+  }
+
+  private stopShort(): void {
     this.stopped = true
     clearInterval(this.poll)
     this.poll = undefined
@@ -635,9 +652,23 @@ export class TestDevicesNode {
         ),
         ...(this.wdaRunningId == null ? {} : { running: this.wdaRunningId }),
       }
+    if (this.stopped) return refuse(`${this.nodeLabel()} is stopping`)
     // The build's end can never reject into the void: its cleanups are
-    // guarded, and whatever else throws is logged here.
-    const run = this.buildWda(request, project, engine.home, [...versions])
+    // guarded, and whatever else throws is logged here. It starts once
+    // what interrupted builds left is gone.
+    const abort = new AbortController()
+    this.wdaAbort = abort
+    const run = this.recoverWda()
+      .then(
+        async () =>
+          await this.buildWda(
+            request,
+            project,
+            engine.home,
+            [...versions],
+            abort.signal,
+          ),
+      )
       .catch((error: unknown) => {
         this.options.log(
           `WebDriverAgent: the build ${request.buildId} ended with an error: ${(error as Error)?.message ?? String(error)}`,
@@ -646,6 +677,7 @@ export class TestDevicesNode {
       .finally(() => {
         this.wdaRunning = undefined
         this.wdaRunningId = undefined
+        if (this.wdaAbort === abort) this.wdaAbort = undefined
       })
     this.wdaRunning = run
     this.wdaRunningId = request.buildId
@@ -657,20 +689,91 @@ export class TestDevicesNode {
     await this.wdaRunning
   }
 
+  /** Whether a WebDriverAgent build is running: an update waits for it. */
+  wdaBusy(): boolean {
+    return this.wdaRunning != null
+  }
+
+  /**
+   * At the node's start, before any build: removes what WebDriverAgent
+   * builds cut off by a restart or a kill left behind. Each `<data>/tmp/wda-*`
+   * folder's keychain goes off the search list and is deleted, the profiles
+   * its record names are removed, and the folder goes. Then every other Mason
+   * stage keychain under the data directory on the search list that no build
+   * or stage of this process owns (one from an older Mason) is removed. Each
+   * is named in the log. Once per node; never rejects.
+   */
+  recoverWda(): Promise<void> {
+    this.wdaRecovery ??= this.recoverWdaNow()
+    return this.wdaRecovery
+  }
+
+  private async recoverWdaNow(): Promise<void> {
+    if ((this.options.wda?.platform ?? process.platform) !== 'darwin') return
+    const tools = this.options.wda ?? {}
+    const run = tools.run ?? runCommand
+    const remove = tools.remove ?? removeTree
+    const log = this.options.log
+    const message = (error: unknown): string =>
+      (error as Error)?.message ?? String(error)
+    const scratchRoot = path.join(this.options.dir, 'tmp')
+    let left: string[] = []
+    try {
+      left = readdirSync(scratchRoot).filter((name) => name.startsWith('wda-'))
+    } catch {
+      // No scratch folder: nothing was left.
+    }
+    for (const name of left) {
+      const scratch = path.join(scratchRoot, name)
+      const keychain = stageKeychainPath(scratch, 'wda')
+      const record = readWdaRecord(scratch)
+      const notes: string[] = []
+      try {
+        await removeStageKeychain(keychain, run)
+      } catch (error) {
+        notes.push(`the keychain: ${message(error)}`)
+      }
+      try {
+        removeProfiles(record.profiles)
+      } catch (error) {
+        notes.push(`the installed profile: ${message(error)}`)
+      }
+      try {
+        remove(scratch)
+      } catch (error) {
+        notes.push(`the project copy: ${message(error)}`)
+      }
+      log(
+        `WebDriverAgent: an interrupted build left ${scratch}; removed its keychain ${keychain}` +
+          (record.profiles.length === 0
+            ? ''
+            : ` and its profiles ${record.profiles.join(', ')}`) +
+          (notes.length === 0 ? '' : `; not removed: ${notes.join('; ')}`),
+      )
+    }
+    try {
+      for (const keychain of await sweepStageKeychains(this.options.dir, run))
+        log(
+          `WebDriverAgent: removed the orphaned keychain ${keychain} from the search list`,
+        )
+    } catch (error) {
+      log(
+        `WebDriverAgent: could not check the keychain search list: ${message(error)}`,
+      )
+    }
+  }
+
   private async buildWda(
     request: WdaBuildRequest,
     project: string,
     engineHome: string,
     versions: Array<[string, string]>,
+    signal: AbortSignal,
   ): Promise<void> {
     const tools = this.options.wda ?? {}
     const run = tools.run ?? runCommand
     const xcodebuild = tools.xcodebuild ?? runXcodebuild
-    const remove =
-      tools.remove ??
-      ((target: string): void => {
-        rmSync(target, { recursive: true, force: true })
-      })
+    const remove = tools.remove ?? removeTree
     const log = this.options.log
     const scratchRoot = path.join(this.options.dir, 'tmp')
     mkdirSync(scratchRoot, { recursive: true, mode: 0o700 })
@@ -679,6 +782,7 @@ export class TestDevicesNode {
     let profiles: string[] = []
     let event: WdaBuilt
     try {
+      signal.throwIfAborted()
       const copy = path.join(scratch, 'WebDriverAgent')
       if (!existsSync(path.join(project, 'WebDriverAgent.xcodeproj')))
         throw new Error(
@@ -699,6 +803,16 @@ export class TestDevicesNode {
         run,
       )
       const keychainPath = stageKeychainPath(scratch, 'wda')
+      // A keychain left by an earlier build would lock itself on the
+      // search list and stall every keychain search on the Mac.
+      for (const orphan of await sweepStageKeychains(this.options.dir, run))
+        log(
+          `WebDriverAgent: removed the orphaned keychain ${orphan} from the search list`,
+        )
+      signal.throwIfAborted()
+      // Recorded first, so a restart before the end still removes it all.
+      writeWdaRecord(scratch, [])
+      keychain = keychainPath
       await createStageKeychain(
         keychainPath,
         {
@@ -708,18 +822,19 @@ export class TestDevicesNode {
         },
         run,
       )
-      keychain = keychainPath
       // The key is in the keychain now; this process forgets it.
       request.privateKey = ''
       profiles = installProfiles(
         { profiles: [request.profile], platform: 'ios' },
         tools.userHome ?? homedir(),
       )
+      writeWdaRecord(scratch, profiles)
+      signal.throwIfAborted()
       log(
         `WebDriverAgent: building in the keychain ${keychainPath}, with the profile ${request.profile.name}`,
       )
       const xcodeMajor = parseXcodeMajor(
-        await xcodebuild(['-version']).catch(() => ''),
+        await xcodebuild(['-version'], undefined, signal).catch(() => ''),
       )
       const builds: Array<{ osVersion: string; digest: string }> = []
       for (const [osVersion, udid] of versions) {
@@ -740,7 +855,9 @@ export class TestDevicesNode {
             xcodeMajor,
           }),
           path.join(scratch, `build-ios${osVersion}.log`),
+          signal,
         )
+        signal.throwIfAborted()
         const xctestrun = findXctestrun(derivedData)
         if (xctestrun == null)
           throw new Error(
@@ -1198,8 +1315,15 @@ export interface WdaBuildTools {
   platform?: NodeJS.Platform
   /** `security`, `openssl` and `plutil`. */
   run?: Command
-  /** `xcodebuild`: its output to `log` (rejecting with the last lines), or answered for `-version`. */
-  xcodebuild?: (args: string[], log?: string) => Promise<string>
+  /**
+   * `xcodebuild`: its output to `log` (rejecting with the last lines), or
+   * answered for `-version`; stopped when `signal` aborts.
+   */
+  xcodebuild?: (
+    args: string[],
+    log?: string,
+    signal?: AbortSignal,
+  ) => Promise<string>
   /** The home whose profile folders Xcode reads: the node user's. */
   userHome?: string
   /** Removes the build's project copy (`rmSync`, recursive and forced, by default). */
@@ -1383,17 +1507,25 @@ function tail(file: string, lines: number): string {
   }
 }
 
-/** Runs `xcodebuild`: with a log, its output goes there and a failure carries its last lines. */
+/**
+ * Runs `xcodebuild`: with a log, its output goes there and a failure carries
+ * its last lines. An abort of `signal` stops it.
+ */
 export async function runXcodebuild(
   args: string[],
   log?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (log == null)
     return await new Promise((resolve, reject) => {
       execFile(
         'xcodebuild',
         args,
-        { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+        {
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+          ...(signal == null ? {} : { signal }),
+        },
         (error, stdout) => {
           if (error != null) reject(error)
           else resolve(stdout)
@@ -1406,13 +1538,26 @@ export async function runXcodebuild(
       const child = spawn('xcodebuild', args, {
         stdio: ['ignore', fd, fd],
       })
+      // A stop ends xcodebuild and waits for it to exit, so the build's
+      // cleanup never runs under a compile still using the keychain.
+      let kill: NodeJS.Timeout | undefined
+      const stop = (): void => {
+        child.kill('SIGTERM')
+        kill = setTimeout(() => child.kill('SIGKILL'), 10_000)
+      }
+      if (signal?.aborted === true) stop()
+      else signal?.addEventListener('abort', stop, { once: true })
       child.on('error', reject)
-      child.on('exit', (code, signal) => {
-        if (code === 0) resolve()
+      child.on('exit', (code, exitSignal) => {
+        clearTimeout(kill)
+        signal?.removeEventListener('abort', stop)
+        if (code === 0 && signal?.aborted !== true) resolve()
+        else if (signal?.aborted === true)
+          reject(signal.reason as Error)
         else
           reject(
             new Error(
-              `xcodebuild failed (${signal ?? `exit ${String(code)}`}):\n${tail(log, 20)}`,
+              `xcodebuild failed (${exitSignal ?? `exit ${String(code)}`}):\n${tail(log, 20)}`,
             ),
           )
       })
@@ -1421,4 +1566,38 @@ export async function runXcodebuild(
     closeSync(fd)
   }
   return ''
+}
+
+/** Removes a folder and everything in it. */
+function removeTree(target: string): void {
+  rmSync(target, { recursive: true, force: true })
+}
+
+/** A WebDriverAgent build's record of what it installed, in its scratch folder. */
+const WDA_RECORD = 'mason-wda.json'
+
+/**
+ * Records the profiles a WebDriverAgent build installed (its keychain is at
+ * `stageKeychainPath(scratch, 'wda')`), so a node restarted mid-build removes
+ * them.
+ */
+function writeWdaRecord(scratch: string, profiles: string[]): void {
+  writeAtomic(path.join(scratch, WDA_RECORD), JSON.stringify({ profiles }))
+}
+
+/** What an interrupted build recorded: no profiles when it recorded nothing. */
+function readWdaRecord(scratch: string): { profiles: string[] } {
+  const text = readText(path.join(scratch, WDA_RECORD))
+  if (text == null) return { profiles: [] }
+  try {
+    const record = asObject({ profiles: asArray(asString) })(JSON.parse(text))
+    // Only provisioning profiles, as `installProfiles` writes them.
+    return {
+      profiles: record.profiles.filter((file) =>
+        /\.(mobileprovision|provisionprofile)$/.test(file),
+      ),
+    }
+  } catch {
+    return { profiles: [] }
+  }
 }

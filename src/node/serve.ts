@@ -522,7 +522,10 @@ export async function startNode(
       built: (event): boolean => builtTo(event),
       log,
     })
-    cleanup.push(() => testDevicesNode.stop())
+    // A stop ends a running WebDriverAgent build and waits for its cleanup.
+    cleanup.push(async () => await testDevicesNode.stop())
+    // What builds cut off by the last stop left goes before any build starts.
+    void testDevicesNode.recoverWda()
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const tail = new LocalTail({
@@ -862,6 +865,9 @@ export async function startNode(
               })
         },
         ...(options.slots == null ? {} : { slots: options.slots }),
+        // An update waits for a WebDriverAgent build too.
+        wdaBusy: (): boolean => testDevicesNode.wdaBusy(),
+        log,
         ...options.workerOptions,
       })
       await worker.start()
