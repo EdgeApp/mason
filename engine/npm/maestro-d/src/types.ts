@@ -242,7 +242,7 @@ export interface DeviceInfo {
   localId?: string
   /** android | ios | web | mock | macos (the computer device, `mac`) */
   platform: string
-  /** device | emulator | simulator | tv | computer */
+  /** device | emulator | simulator | tv | computer | browser */
   kind?: string
   /** An Android phone's user-set name (else its model), an emulator's AVD name, an iOS device's or simulator's name. */
   name?: string
@@ -315,6 +315,11 @@ export interface DeviceInfo {
    * gives it no meaning; each installation defines its own convention.
    */
   capabilities?: unknown
+  /**
+   * A browser device's features (`gpu`, `videoDecode`, `hevc`): exactly its
+   * capability set's. Only browsers (kind `browser`, platform `web`) carry any.
+   */
+  features?: string[]
 }
 
 /** The device time a cloud session used. */
@@ -601,6 +606,11 @@ export interface LeaseSelector {
   /** A cloud lease's OS range, at max's own precision. */
   osVersionMin?: string
   osVersionMax?: string
+  /**
+   * A browser that offers every one of these. Only browsers carry features,
+   * so naming any picks a browser: the least capable match in the mesh.
+   */
+  features?: Array<'gpu' | 'videoDecode' | 'hevc'>
 }
 
 /** Options for opening a driver on a device (`maestro-d attach`). */

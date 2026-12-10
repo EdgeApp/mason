@@ -30,6 +30,11 @@ const EnvStartProbe = "MAESTRO_D_BROWSER_START_PROBE"
 // ProbeFile is the stored probe, in the engine's home.
 const ProbeFile = "browser-probe.json"
 
+// LastOKFile is the last probe that found a browser, in the engine's home
+// beside ProbeFile: a browser a durable lease holds attaches with it after
+// an engine restart, though the stored probe failed (8.harness-review.4).
+const LastOKFile = "browser-probe-ok.json"
+
 // Probe triggers, as the engine log names them.
 const (
 	TriggerStart       = "start"
@@ -111,10 +116,18 @@ type Pool struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	last    *cdp.ProbeResult // the last finished probe, stored or run
+	mu   sync.Mutex
+	last *cdp.ProbeResult // the last finished probe, stored or run
+	// lastOK is the last probe that found a browser: a browser a live
+	// lease or attach holds still attaches with its binary and backend
+	// after a later probe failed (Attach).
+	lastOK *cdp.ProbeResult
+	// lastGPU is the last ok probe that found the GPU: a held browser of
+	// a GPU set keeps its backend after a later probe did not find it.
+	lastGPU *cdp.ProbeResult
 	running bool
 	closed  bool
+	held    func(id string) bool // Bind's; nil until then
 }
 
 // New is a pool that has probed nothing yet: Start loads the stored probe.
@@ -133,26 +146,48 @@ func New(o Options) *Pool {
 // path is the stored probe's file.
 func (p *Pool) path() string { return filepath.Join(p.o.Home, ProbeFile) }
 
-// Start loads the stored probe and ties the pool's probes to ctx, the
-// hub's run context: when it ends, a running probe is cancelled. It
-// starts no probe: Ready does, once the hub serves.
-func (p *Pool) Start(ctx context.Context) {
-	context.AfterFunc(ctx, p.cancel)
-	data, err := os.ReadFile(p.path())
+// okPath is the stored last ok probe's file.
+func (p *Pool) okPath() string { return filepath.Join(p.o.Home, LastOKFile) }
+
+// load reads a stored probe: nil when the file is missing or unreadable
+// (logged).
+func (p *Pool) load(path string) *cdp.ProbeResult {
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
 	var r cdp.ProbeResult
 	if err == nil {
 		err = json.Unmarshal(data, &r)
 	}
 	if err != nil {
-		p.o.Logf("browser probe: ignoring %s: %v", p.path(), err)
-		return
+		p.o.Logf("browser probe: ignoring %s: %v", path, err)
+		return nil
+	}
+	return &r
+}
+
+// Start loads the stored probe and ties the pool's probes to ctx, the
+// hub's run context: when it ends, a running probe is cancelled. It
+// starts no probe: Ready does, once the hub serves. It loads the last ok
+// probe whatever the stored probe holds, even when that file is missing
+// (9.harness-review.5).
+func (p *Pool) Start(ctx context.Context) {
+	context.AfterFunc(ctx, p.cancel)
+	last := p.load(p.path())
+	ok := last
+	if last == nil || last.State != cdp.ProbeOK {
+		ok = p.load(p.okPath())
+		if ok != nil && ok.State != cdp.ProbeOK {
+			ok = nil
+		}
 	}
 	p.mu.Lock()
-	if p.last == nil {
-		p.last = &r
+	if p.last == nil && p.lastOK == nil {
+		p.last, p.lastOK = last, ok
+		if ok != nil && ok.GPU {
+			p.lastGPU = ok
+		}
 	}
 	p.mu.Unlock()
 }
@@ -170,10 +205,11 @@ func (p *Pool) Ready() {
 
 // Check starts a probe unless one runs (Re-check), and answers the state.
 func (p *Pool) Check() daemon.BrowsersState {
+	counts := p.o.Counts()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.startLocked(TriggerRecheck)
-	return p.stateLocked()
+	return p.stateLocked(counts)
 }
 
 // Observe starts a probe when fingerprint, which a lease's browser
@@ -211,13 +247,16 @@ func (p *Pool) ObserveVersion(version string) {
 // State answers at once: the last probe (checking while one runs), the
 // supported sets, the counts and the browsers offered.
 func (p *Pool) State() daemon.BrowsersState {
+	counts := p.o.Counts()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.stateLocked()
+	return p.stateLocked(counts)
 }
 
-func (p *Pool) stateLocked() daemon.BrowsersState {
-	counts := p.o.Counts()
+// stateLocked is the state with counts, which the caller read before it
+// locked: reading config.json can publish its change, which lists the
+// pool's devices.
+func (p *Pool) stateLocked(counts netshape.Browsers) daemon.BrowsersState {
 	st := daemon.BrowsersState{Supported: Supported(p.last), Counts: counts}
 	if p.last != nil {
 		probe := daemon.BrowserProbe(*p.last)
@@ -263,16 +302,26 @@ func (p *Pool) run(trigger string) {
 	}
 	before := Supported(p.last)
 	p.last = &r
-	err := p.save(r)
+	err := p.save(p.path(), r)
+	if r.State == cdp.ProbeOK {
+		p.lastOK = &r
+		if r.GPU {
+			p.lastGPU = &r
+		}
+		if okErr := p.save(p.okPath(), r); err == nil {
+			err = okErr
+		}
+	}
 	changed := !slices.Equal(before, Supported(p.last))
+	notify := p.o.Changed
 	p.mu.Unlock()
 	if err != nil {
-		p.o.Logf("browser probe: cannot store %s: %v", p.path(), err)
+		p.o.Logf("browser probe: cannot store: %v", err)
 	}
 	p.o.Logf("browser probe ended (trigger: %s): state %s, gpu %t, videoDecode %t, hevc %t%s",
 		trigger, r.State, r.GPU, r.VideoDecode, r.HEVC, errorNote(r.Error))
-	if changed && p.o.Changed != nil {
-		p.o.Changed()
+	if changed && notify != nil {
+		notify()
 	}
 }
 
@@ -283,8 +332,8 @@ func errorNote(e string) string {
 	return " (" + e + ")"
 }
 
-// save writes r to the probe file, mode 0600, replacing it at once.
-func (p *Pool) save(r cdp.ProbeResult) error {
+// save writes r to path, mode 0600, replacing it at once.
+func (p *Pool) save(path string, r cdp.ProbeResult) error {
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
@@ -306,7 +355,7 @@ func (p *Pool) save(r cdp.ProbeResult) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p.path())
+	return os.Rename(tmp.Name(), path)
 }
 
 // Close cancels a running probe and waits for it to return; after it,

@@ -248,10 +248,26 @@ export function hash8(s: string): string {
   return createHash('sha256').update(s).digest('hex').slice(0, 8)
 }
 
+/** Where the hub saves a remote caller's waitForDownload with no saveTo: outputs/downloads. */
+const DOWNLOADS_OUTPUT = 'downloads'
+
+/** Whether a waitForDownload value names no saveTo. */
+function savesToDefault(value: unknown): boolean {
+  if (value === null || value === undefined || value === '') return true
+  if (isObject(value)) return typeof value.saveTo !== 'string' || value.saveTo === ''
+  return false
+}
+
 /** The file fields of one command call sent to a hub. */
 export class HubFiles {
   /** outputs entry (`outputs/<name>`) → the caller's path it is written to. */
   readonly fetch = new Map<string, string>()
+  /**
+   * An output directory's prefix (`outputs/<name>/`) → the caller's
+   * directory: the files a command saved under it, such as
+   * waitForDownload's, are written there at the same relative paths.
+   */
+  readonly dirs = new Map<string, string>()
   /** The common directory of the bundle this call's flow fields were packed into. */
   bundleDir: string | undefined
 
@@ -298,6 +314,8 @@ export class HubFiles {
     const target = path.resolve(this.cwd, v)
     const name = `${hash8(target)}/${path.basename(target)}`
     this.fetch.set(`outputs/${name}`, target)
+    // An output field may name a directory (waitForDownload's saveTo).
+    this.dirs.set(`outputs/${name}/`, target)
     // takeScreenshot and an assertScreenshot baseline add .png.
     if (path.extname(name) === '') this.fetch.set(`outputs/${name}.png`, target + '.png')
     return name
@@ -329,11 +347,27 @@ export class HubFiles {
     return v
   }
 
+  /** The caller's path for a file listed under an output directory this call named. */
+  private dirTarget(entry: string): string | undefined {
+    for (const [prefix, dir] of this.dirs) {
+      if (!entry.startsWith(prefix)) continue
+      const rel = entry.slice(prefix.length)
+      if (isBundlePath(rel)) return path.join(dir, ...rel.split('/'))
+    }
+    return undefined
+  }
+
   /**
    * The command's value with its file fields rewritten. A bare value (a
    * scalar, or a sequence) fills the command's `bareField`.
    */
   async rewrite(command: string, value: unknown): Promise<unknown> {
+    if (command === 'waitForDownload' && savesToDefault(value)) {
+      // The hub saves a remote caller's download under outputs/downloads;
+      // it comes back to ./downloads, as a packed flow's comes back beside
+      // its bundle.
+      this.dirs.set(`outputs/${DOWNLOADS_OUTPUT}/`, path.resolve(this.cwd, DOWNLOADS_OUTPUT))
+    }
     const spec = COMMANDS[command as CommandName] as CommandSpec | undefined
     const files = spec?.files
     if (!spec || !files || value === null || value === undefined) return value
@@ -359,7 +393,7 @@ export class HubFiles {
   async fetchOutputs(outputs: string[] | undefined): Promise<void> {
     const rest: string[] = []
     for (const entry of outputs ?? []) {
-      const target = this.fetch.get(entry)
+      const target = this.fetch.get(entry) ?? this.dirTarget(entry)
       if (target === undefined) rest.push(entry)
       else await fetchTo(this.transport, this.deviceBase, entry, target, this.signal)
     }

@@ -57,6 +57,7 @@ func TestConfigCacheIdentity(t *testing.T) {
 	check("Two", 2)
 	now = now.Add(time.Second)
 	check("Two", 2)
+	c.waitPublished() // a read publishes its change on a goroutine of its own
 	if changes != 1 {
 		t.Fatal(changes)
 	}
@@ -304,5 +305,21 @@ func TestConfigured_Reload(t *testing.T) {
 	devs, _ = other.Devices(ctx, "")
 	if got := deviceNames(devs); got["mock-2"] != "Bench B" || len(got) != 1 {
 		t.Fatalf("after a broken edit %v", got)
+	}
+}
+
+// waitPublished waits until the callback of every change taken so far has
+// run: a read hands its change to a goroutine of its own.
+func (c *configCache) waitPublished() {
+	c.mu.Lock()
+	issued := c.issued
+	c.mu.Unlock()
+	c.publish.Lock()
+	defer c.publish.Unlock()
+	if c.turnCond == nil {
+		c.turnCond = sync.NewCond(&c.publish)
+	}
+	for c.turn < issued {
+		c.turnCond.Wait()
 	}
 }

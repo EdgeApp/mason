@@ -204,6 +204,18 @@ func TestCloud_LeaseRoutedToTheHubWithCredentials(t *testing.T) {
 	if b.count("POST /v1/leases") != 1 || a.count("POST /v1/leases") != before {
 		t.Fatalf("tries: a %d b %d", a.count("POST /v1/leases")-before, b.count("POST /v1/leases"))
 	}
+	// A features selector is a browser's: refused at the entry, never
+	// forwarded to the launching hub.
+	before = b.count("POST /v1/leases")
+	withFeatures := *sel
+	withFeatures.Features = []string{"gpu"}
+	if _, err := c.AcquireLease(ctx, daemon.LeaseRequest{Select: &withFeatures}); !asErr(err, &de) || de.Code != daemon.CodeUsage ||
+		!strings.Contains(de.Message, "select.features") {
+		t.Fatalf("features with cloud: %v", err)
+	}
+	if b.count("POST /v1/leases") != before {
+		t.Fatal("a cloud features selector was forwarded")
+	}
 	// Naming a sends it to a, which has no credentials.
 	named := *sel
 	named.Hub = "hub-a"

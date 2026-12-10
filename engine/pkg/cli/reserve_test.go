@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -359,7 +360,7 @@ func TestReserveAndClaimFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := daemon.LeaseSelector{Platform: "ios", Kind: "device", Name: "Lab", OSVersion: "26", OSVersionMin: "17", OSVersionMax: "26", Hub: "lab-a"}
-	if o.lease.sel != want || o.lease.startAt != "2h" || o.lease.ttl != 1800 || o.lease.holder != "nightly" {
+	if !reflect.DeepEqual(o.lease.sel, want) || o.lease.startAt != "2h" || o.lease.ttl != 1800 || o.lease.holder != "nightly" {
 		t.Fatalf("reserve flags: %+v", o.lease)
 	}
 	o, _, err = parseDaemonArgs([]string{"--lease", "l1@hub", "--no-attach", "--platform", "mock"}, claimFlags, nil)

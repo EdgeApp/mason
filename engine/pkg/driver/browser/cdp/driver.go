@@ -13,12 +13,15 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 	"github.com/go-rod/rod"
+	rodcdp "github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
@@ -82,6 +85,19 @@ type Config struct {
 	// flags GPUOn adds, as the probe confirmed them (probe.go).
 	GPU        GPUMode
 	GPUBackend []string
+	// maestro-d: WebOnly limits every navigation the driver makes (the
+	// initial URL, launchApp, openLink, openBrowser, openTab) to http,
+	// https and about:blank (weburl.go). A hub sets it for a browser
+	// device a remote caller attaches, so the host's files and Chrome's
+	// own pages stay out of its reach. Such a browser also gets fake
+	// camera and microphone devices, never the host's, and saves a
+	// download only where waitForDownload names (downloads.go). It speaks
+	// CDP over a pipe, with no DevTools port (pipe.go), and reaches
+	// nothing on its host's loopback (webguard.go).
+	WebOnly bool
+
+	// proxyServer is the web guard a web-only browser connects through.
+	proxyServer string
 }
 
 // Driver implements core.Driver for desktop browser testing using Rod + CDP.
@@ -95,6 +111,12 @@ type Driver struct {
 	// removes it; a caller's UserDataDir is never touched.
 	launcher    profileLauncher
 	ownsProfile bool
+	// maestro-d: guard is a web-only browser's loopback guard
+	// (webguard.go), closed after the browser.
+	guard *webGuard
+	// maestro-d: ownDownloads counts the downloads of a driver with no
+	// profile directory of its own (downloads.go).
+	ownDownloads *downloadBudget
 
 	findTimeoutMs int
 	clipboard     string
@@ -168,6 +190,13 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.ViewportH == 0 {
 		cfg.ViewportH = defaultViewportH
 	}
+	// maestro-d: a web-only browser refuses its initial URL before it
+	// launches, as it refuses any later navigation.
+	if cfg.WebOnly && cfg.URL != "" {
+		if err := WebOnlyURL(cfg.URL); err != nil {
+			return nil, err
+		}
+	}
 
 	// Cache downloaded browsers in ~/.maestro-d/browsers/
 	useBrowserDir()
@@ -190,25 +219,22 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	ownsProfile := cfg.UserDataDir == ""
-	l, controlURL, err := launchBrowser(func() *launcher.Launcher {
-		return browserLauncher(cfg, chromeBin)
-	}, ownsProfile)
+	browser, l, guard, err := startBrowser(cfg, chromeBin, ownsProfile)
 	if err != nil {
 		return nil, err
 	}
-
-	// Connect with NoDefaultDevice so we control the viewport
-	browser := rod.New().ControlURL(controlURL).NoDefaultDevice()
-	if err := browser.Connect(); err != nil {
-		removeProfile(l, ownsProfile)
-		return nil, fmt.Errorf("failed to connect to browser: %w", err)
+	abandon := func() {
+		abandonLaunch(l, ownsProfile)
+		if guard != nil {
+			guard.Close()
+		}
 	}
 
 	// Create a new page
 	page, err := browser.Page(proto.TargetCreateTarget{})
 	if err != nil {
 		_ = browser.Close()
-		removeProfile(l, ownsProfile)
+		abandon()
 		return nil, fmt.Errorf("failed to create page: %w", err)
 	}
 
@@ -219,7 +245,7 @@ func New(cfg Config) (*Driver, error) {
 	})
 	if err != nil {
 		_ = browser.Close()
-		removeProfile(l, ownsProfile)
+		abandon()
 		return nil, fmt.Errorf("failed to set viewport: %w", err)
 	}
 
@@ -227,7 +253,7 @@ func New(cfg Config) (*Driver, error) {
 	_, err = page.EvalOnNewDocument(jsHelperCode)
 	if err != nil {
 		_ = browser.Close()
-		removeProfile(l, ownsProfile)
+		abandon()
 		return nil, fmt.Errorf("failed to inject JS helper: %w", err)
 	}
 
@@ -237,6 +263,7 @@ func New(cfg Config) (*Driver, error) {
 		config:        cfg,
 		launcher:      l,
 		ownsProfile:   ownsProfile,
+		guard:         guard,
 		findTimeoutMs: defaultFindTimeoutMs,
 		viewportW:     cfg.ViewportW,
 		viewportH:     cfg.ViewportH,
@@ -247,6 +274,13 @@ func New(cfg Config) (*Driver, error) {
 
 	prepareStallCapture(cfg.Headless) // maestro-d: build the window helper ahead of a stall
 
+	// maestro-d: a web-only browser saves no download but waitForDownload's
+	// (downloads.go).
+	if err := d.denyDownloads(); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("deny the browser's downloads: %w", err)
+	}
+
 	// Start background handlers
 	d.watchDialogs(page)
 	d.startConsoleHandler()
@@ -255,11 +289,51 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.URL != "" {
 		if err := d.navigateAndWait(page, func() error { return page.Navigate(cfg.URL) }); err != nil {
 			_ = d.Close()
-			return nil, fmt.Errorf("failed to navigate to %s: %w", cfg.URL, err)
+			// maestro-d: the start URL may hold a password or a token.
+			return nil, fmt.Errorf("failed to navigate to %s: %w", RedactedURL(cfg.URL), err)
 		}
 	}
 
 	return d, nil
+}
+
+// startBrowser launches bin and connects to it. A web-only browser gets a
+// loopback guard (webguard.go) and speaks CDP over a pipe (pipe.go); any
+// other browser is go-rod's launch, with its DevTools port. maestro-d
+func startBrowser(cfg Config, bin string, ownsProfile bool) (*rod.Browser, profileLauncher, *webGuard, error) {
+	if !cfg.WebOnly {
+		l, controlURL, err := launchBrowser(func() *launcher.Launcher {
+			return browserLauncher(cfg, bin)
+		}, ownsProfile)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		browser := rod.New().ControlURL(controlURL).NoDefaultDevice()
+		if err := browser.Connect(); err != nil {
+			abandonLaunch(l, ownsProfile)
+			return nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
+		}
+		return browser, l, nil, nil
+	}
+	guard, err := startWebGuard()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("start the browser's loopback guard: %w", err)
+	}
+	cfg.proxyServer = guard.proxyServer()
+	p, err := launchPipeBrowser(func() *launcher.Launcher {
+		return browserLauncher(cfg, bin)
+	}, ownsProfile)
+	if err != nil {
+		guard.Close()
+		return nil, nil, nil, err
+	}
+	browser := rod.New().Client(rodcdp.New().Start(p)).NoDefaultDevice()
+	if err := browser.Connect(); err != nil {
+		abandonLaunch(p, ownsProfile)
+		guard.Close()
+		return nil, nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
+	}
+	return browser, p, guard, nil
 }
 
 // browserLauncher is the launcher for one attempt at starting bin. go-rod's
@@ -286,6 +360,28 @@ func browserLauncher(cfg Config, bin string) *launcher.Launcher {
 		l = l.Set("user-data-dir", cfg.UserDataDir)
 	}
 	l = applyGPU(l, cfg) // maestro-d
+	if cfg.WebOnly {
+		// maestro-d: a remote caller's page gets a synthetic camera and
+		// microphone, never the host's.
+		l = l.Set("use-fake-device-for-media-stream")
+		// Its browser starts through the CDP pipe, never through go-rod's
+		// leakless guard, a binary run from the shared temporary directory,
+		// and inherits only browserEnv's allowlist of the environment:
+		// never a hub's tokens or cloud keys, which a compromised renderer
+		// would otherwise read.
+		l = l.Leakless(false).Env(browserEnv()...)
+		// Site isolation stays on: go-rod turns it off by default, which
+		// would put a remote caller's cross-site frames in one renderer.
+		l = withSiteIsolation(l)
+		// Every connection goes through the loopback guard, loopback
+		// ones too (Chrome bypasses a proxy for them unless told not
+		// to), and WebRTC sends no UDP around it.
+		if cfg.proxyServer != "" {
+			l = l.Set("proxy-server", cfg.proxyServer).
+				Set("proxy-bypass-list", "<-loopback>").
+				Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
+		}
+	}
 	l = l.Bin(bin)
 
 	// Write Chrome preferences to disable password manager and breach detection
@@ -293,6 +389,29 @@ func browserLauncher(cfg Config, bin string) *launcher.Launcher {
 		writeChromePref(dataDir)
 	}
 	return l
+}
+
+// withSiteIsolation removes go-rod's two defaults that turn Chrome's site
+// isolation off (--disable-site-isolation-trials, and site-per-process in
+// --disable-features), keeping every other disabled feature. maestro-d
+func withSiteIsolation(l *launcher.Launcher) *launcher.Launcher {
+	l = l.Delete("disable-site-isolation-trials")
+	values, ok := l.GetFlags("disable-features")
+	if !ok {
+		return l
+	}
+	var keep []string
+	for _, v := range values {
+		for _, f := range strings.Split(v, ",") {
+			if f = strings.TrimSpace(f); f != "" && f != "site-per-process" {
+				keep = append(keep, f)
+			}
+		}
+	}
+	if len(keep) == 0 {
+		return l.Delete("disable-features")
+	}
+	return l.Set("disable-features", keep...)
 }
 
 // launchTimeout bounds how long one launch waits for the browser to print
@@ -573,9 +692,21 @@ func (d *Driver) Close() error {
 		case (stuck || timedOut) && d.launcher != nil:
 			d.launcher.Kill()
 		}
+		// maestro-d: Chrome writes to a caller's profile while it shuts
+		// down, so Close returns once it has exited: the caller may then
+		// remove the profile (a browser device's per-lease one).
+		// One that has not exited by then is killed, so the profile is
+		// never removed under a running browser.
+		if !d.ownsProfile && d.launcher != nil && !waitExited(d.launcher, cleanupWait) {
+			d.launcher.Kill()
+			waitExited(d.launcher, cleanupWait)
+		}
 		// The timeout's error says the browser was killed only when it was.
 		if timedOut && d.launcher != nil {
 			d.closeErr = fmt.Errorf("%w; it was killed", d.closeErr)
+		}
+		if d.guard != nil {
+			d.guard.Close()
 		}
 	})
 	return d.closeErr
@@ -603,6 +734,41 @@ type profileLauncher interface {
 	Kill()
 	Cleanup()
 	Get(name flags.Flag) string
+}
+
+// waitExited waits, up to wait, for the browser l started to exit, and
+// reports whether it has. A launcher that names no process (PID) has
+// nothing to wait for. maestro-d
+func waitExited(l profileLauncher, wait time.Duration) bool {
+	p, ok := l.(interface{ PID() int })
+	if !ok || p.PID() <= 0 {
+		return true
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		proc, err := os.FindProcess(p.PID())
+		if err != nil || proc.Signal(syscall.Signal(0)) != nil {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// abandonLaunch ends a launch New gives up on after the browser started:
+// it kills the browser whoever owns the profile (a caller's profile, a
+// browser device's per-lease one, would otherwise be left with a browser
+// running in it), and removes the profile only when go-rod made it.
+// maestro-d
+func abandonLaunch(l profileLauncher, owns bool) {
+	if owns {
+		removeProfile(l, true)
+		return
+	}
+	l.Kill()
+	waitExited(l, cleanupWait)
 }
 
 // cleanupWait bounds how long removeProfile waits for go-rod's Cleanup,
@@ -1240,6 +1406,36 @@ func (d *Driver) ClearConsoleLogReport() {
 	d.consoleLogs = nil
 }
 
+// maxConsoleEntries and maxConsoleMessage bound the console buffer: a page
+// (a lessee's, or any page its test opens) logs as much as it likes for as
+// long as a lease lasts, and the buffer lives in the engine's memory until
+// a flow or a clearConsoleLogs step empties it.
+const (
+	maxConsoleEntries = 10000
+	maxConsoleMessage = 8 << 10
+)
+
+// addConsoleEntry appends e, its message cut to maxConsoleMessage bytes,
+// dropping the oldest entry once the buffer holds maxConsoleEntries.
+func (d *Driver) addConsoleEntry(e ConsoleEntry) {
+	if len(e.Message) > maxConsoleMessage {
+		cut := maxConsoleMessage
+		for cut > 0 && !utf8.RuneStart(e.Message[cut]) {
+			cut--
+		}
+		e.Message = e.Message[:cut] + "…(truncated)"
+	}
+	d.consoleMu.Lock()
+	defer d.consoleMu.Unlock()
+	d.consoleLogs = append(d.consoleLogs, e)
+	if over := len(d.consoleLogs) - maxConsoleEntries; over > 0 {
+		// Clear the dropped entries so their messages are freed; the
+		// next append that outgrows the array copies only the kept ones.
+		clear(d.consoleLogs[:over])
+		d.consoleLogs = d.consoleLogs[over:]
+	}
+}
+
 // startConsoleHandler starts a background goroutine to capture console.log/error/warn
 // and uncaught JS exceptions via the CDP Runtime domain.
 func (d *Driver) startConsoleHandler() {
@@ -1252,9 +1448,7 @@ func (d *Driver) startConsoleHandler() {
 		level := string(e.Type)
 		msg := formatConsoleArgs(e.Args)
 
-		d.consoleMu.Lock()
-		d.consoleLogs = append(d.consoleLogs, ConsoleEntry{Level: level, Message: msg})
-		d.consoleMu.Unlock()
+		d.addConsoleEntry(ConsoleEntry{Level: level, Message: msg})
 
 		select {
 		case <-d.stopCh:
@@ -1270,9 +1464,7 @@ func (d *Driver) startConsoleHandler() {
 			}
 		}
 
-		d.consoleMu.Lock()
-		d.consoleLogs = append(d.consoleLogs, ConsoleEntry{Level: "exception", Message: msg})
-		d.consoleMu.Unlock()
+		d.addConsoleEntry(ConsoleEntry{Level: "exception", Message: msg})
 
 		select {
 		case <-d.stopCh:

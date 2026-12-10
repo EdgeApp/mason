@@ -340,7 +340,7 @@ export class MaestroD {
     const signal = this.sig(opts.signal)
     const body: Record<string, unknown> = { ttlSec: opts.ttlSec, holder: opts.holder ?? defaultHolder(), description: opts.description }
     if (opts.device !== undefined) body.device = await this.normalize(opts.device, signal)
-    else body.select = opts.select
+    else body.select = featuresAreWeb(opts.select)
     if (opts.cloud) body.cloud = opts.cloud
     const cfg = opts.attach === false ? undefined : savedAttach(opts.attach ?? {})
     // Files to upload need the lease first (a hub's blob routes do), so
@@ -390,7 +390,7 @@ export class MaestroD {
     const startAt = opts.startAt instanceof Date ? rfc3339(opts.startAt) : opts.startAt
     const body: Record<string, unknown> = { startAt, ttlSec: opts.ttlSec, holder: opts.holder ?? defaultHolder(), description: opts.description }
     if (opts.device !== undefined) body.device = await this.normalize(opts.device, signal)
-    else body.select = opts.select
+    else body.select = featuresAreWeb(opts.select)
     body.clientTime = rfc3339(new Date())
     let res: Envelope & { lease: Lease; device?: DeviceInfo }
     try {
@@ -998,6 +998,16 @@ function savedAttach(config: AttachOptions): AttachOptions {
 /** True when an attach would upload a file of this machine (a hub refuses host paths). */
 function hasLocalFiles(cfg: AttachOptions): boolean {
   return typeof cfg.appFile === 'string' && cfg.appFile !== '' && !cfg.appFile.startsWith('blob:')
+}
+
+/**
+ * A selector naming features but no platform asks for platform `web`: only
+ * browsers carry features, and a hub from before them, which drops
+ * `features`, then answers not found rather than lease a phone.
+ */
+export function featuresAreWeb<T extends { features?: unknown[]; platform?: string }>(sel: T | undefined): T | undefined {
+  if (sel === undefined || !Array.isArray(sel.features) || sel.features.length === 0 || (sel.platform ?? '') !== '') return sel
+  return { ...sel, platform: 'web' }
 }
 
 /** An RFC 3339 time to the second, in UTC. */

@@ -1,0 +1,396 @@
+// Browser devices end to end: two maestro-d hubs on this machine, linked as
+// a mesh, each offering headless Chrome browsers from its config.json
+// (`browsers`), driven through this repository's JavaScript client
+// (npm/maestro-d) over the hubs' REST listeners.
+//
+//   hub A  {"browsers": {"hevc": 1}}               browser-hevc-1
+//   hub B  {"browsers": {"generic": 2, "gpu": 1}}  browser-generic-1, -2, browser-gpu-1
+//
+// The script stands alone, as the other scripts here do: Node strips its
+// types (Node 22.18 or later runs a .ts file as is). Build the binaries and
+// the client first:
+//
+//   make engine-build && (cd engine/npm/maestro-d && npm install && npm run build)
+//   cd engine && MAESTRO_D_BIN=$PWD/../dist/engine/bin/maestro-d \
+//     MAESTRO_D_HUB_BIN=$PWD/../dist/engine/bin/maestro-d-hub \
+//     [MAESTRO_D_SCRATCH=<scratch directory, default $TMPDIR/maestro-d-browser-e2e>] \
+//     [MAESTRO_D_HUB_PORTS=<two free ports, default 7520,7521>] \
+//     node e2e/browserDevices.e2e.ts [--only B1,B3,…]
+//
+// The machine needs Google Chrome (or MAESTRO_D_BROWSER) with a GPU and
+// HEVC decoding, as a Mac has, and ffprobe on PATH. Every listing and
+// selector here is scoped to the web platform, and the hubs get a usbmuxd
+// address that does not exist, so nothing in the run reaches a phone
+// attached to the machine.
+//
+// Every action is printed as a `$ ` line followed by what it returned, so
+// the output is the scenario's log. The script exits 1 at the end when any
+// scenario failed.
+import assert from 'node:assert/strict'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
+import { networkInterfaces, tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+
+const run = promisify(execFile)
+const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+
+function required(key: string): string {
+  const v = process.env[key]
+  if (v == null || v === '') throw new Error(`${key} is required`)
+  return v
+}
+const bin = required('MAESTRO_D_BIN')
+const hubBin = process.env.MAESTRO_D_HUB_BIN ?? path.join(path.dirname(bin), 'maestro-d-hub')
+const clientRoot = process.env.MAESTRO_D_CLIENT_ROOT ?? path.join(repoRoot, 'npm', 'maestro-d')
+const scratch = process.env.MAESTRO_D_SCRATCH ?? path.join(tmpdir(), 'maestro-d-browser-e2e')
+const [portA, portB] = (process.env.MAESTRO_D_HUB_PORTS ?? '7520,7521').split(',').map(Number)
+const onlyArg = process.argv.indexOf('--only')
+const only = onlyArg > 0 ? new Set(process.argv[onlyArg + 1].split(',').map(s => s.trim())) : null
+
+const started = Date.now()
+// pageHost is this machine's LAN address, which the log never prints.
+let pageHost = ''
+function redact(line: string): string {
+  return pageHost === '' ? line : line.split(pageHost).join('<this machine>')
+}
+function say(line: string): void {
+  console.log(redact(`+${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s ${line}`))
+}
+function show(cmd: string): void {
+  console.log(redact(`$ ${cmd}`))
+}
+async function sleep(ms: number): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, ms))
+}
+
+// --- the client --------------------------------------------------------------
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+interface Client {
+  MaestroD: { connect: (opts: { hub: string; token: string; name?: string }) => Promise<any> }
+  isMaestroError: (err: unknown, code?: string) => boolean
+}
+let client: Client
+let md: any // hub A, as a client sees it
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+async function call<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  show(label)
+  const value = await fn()
+  if (value !== undefined) {
+    const text = Buffer.isBuffer(value) ? `<${value.length} bytes>` : JSON.stringify(value, null, 2)
+    console.log(redact(text.length > 2000 ? `${text.slice(0, 2000)}…` : text))
+  }
+  return value
+}
+
+async function callFails(label: string, fn: () => Promise<unknown>, code: string): Promise<void> {
+  show(label)
+  try {
+    await fn()
+  } catch (err) {
+    const e = err as { code?: string; message?: string }
+    console.log(redact(`  rejected ${e.code ?? '?'}: ${e.message ?? String(err)}`))
+    assert.ok(client.isMaestroError(err, code), `want ${code}, got ${e.code ?? String(err)}`)
+    return
+  }
+  assert.fail(`${label} succeeded; want ${code}`)
+}
+
+// --- the hubs ----------------------------------------------------------------
+
+const homeA = path.join(scratch, 'hub-a')
+const homeB = path.join(scratch, 'hub-b')
+const clientHome = path.join(scratch, 'client')
+const hubs: ChildProcess[] = []
+let token = ''
+
+async function startHub(name: string, home: string, port: number, browsers: Record<string, number>, peer?: number): Promise<void> {
+  await mkdir(home, { recursive: true, mode: 0o700 })
+  const config = path.join(home, 'config.json')
+  await writeFile(config, JSON.stringify({ browsers }), { mode: 0o600 })
+  show(`cat ${config}`)
+  console.log(JSON.stringify({ browsers }))
+  const args = ['start', '--foreground', '--name', name, '--listen', `127.0.0.1:${port}`, '--no-mdns',
+    '--token-file', path.join(scratch, 'token'), '--peer-token-file', path.join(scratch, 'peer'), '--config', config]
+  if (peer !== undefined) args.push('--peer', `127.0.0.1:${peer}`)
+  show(`MAESTRO_D_HOME=${home} USBMUXD_SOCKET_ADDRESS=<no such socket> ${path.basename(hubBin)} ${args.join(' ')} &`)
+  const log = path.join(scratch, `hub-${name}.log`)
+  const out = await import('node:fs').then(fs => fs.openSync(log, 'w'))
+  const child = spawn(hubBin, args, {
+    env: { ...process.env, MAESTRO_D_HOME: home, USBMUXD_SOCKET_ADDRESS: path.join(scratch, 'no-usbmuxd.sock') },
+    stdio: ['ignore', out, out]
+  })
+  hubs.push(child)
+  for (let i = 0; i < 60; i++) {
+    if (child.exitCode !== null) throw new Error(`hub ${name} exited ${child.exitCode}: ${await readFile(log, 'utf8')}`)
+    const ok = await fetch(`http://127.0.0.1:${port}/v1/devices?platform=web`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(r => r.ok).catch(() => false)
+    if (ok) {
+      say(`hub ${name} answers on 127.0.0.1:${port} (log ${log})`)
+      return
+    }
+    await sleep(500)
+  }
+  throw new Error(`hub ${name} did not answer on ${port}`)
+}
+
+async function stopHubs(): Promise<void> {
+  for (const child of hubs) {
+    if (child.exitCode !== null) continue
+    show(`kill -TERM ${child.pid ?? '?'}`)
+    child.kill('SIGTERM')
+    for (let i = 0; i < 40 && child.exitCode === null; i++) await sleep(250)
+    if (child.exitCode === null) child.kill('SIGKILL')
+  }
+}
+
+/** The profile root a hub's browsers use: os.TempDir()/mason-browsers-<hash of its home>. */
+function profileRoot(home: string): string {
+  return path.join(process.env.TMPDIR ?? tmpdir(), `mason-browsers-${createHash('sha256').update(home).digest('hex').slice(0, 12)}`)
+}
+
+async function entries(dir: string): Promise<string[]> {
+  show(`ls ${dir}`)
+  const names = await readdir(dir).catch(() => [] as string[])
+  console.log(names.length > 0 ? names.join('\n') : '  (empty)')
+  return names
+}
+
+// --- the page ----------------------------------------------------------------
+
+let page: Server
+let pageURL = ''
+
+async function servePage(): Promise<void> {
+  page = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end(`<!doctype html><html><head><title>Browser devices</title></head>
+<body style="margin:0;background:#1d4ed8;color:white;font:32px sans-serif">
+<h1 id="title">Browser devices e2e</h1>
+<canvas id="c" width="400" height="200"></canvas>
+<script>
+let t = 0
+setInterval(() => { const g = document.getElementById('c').getContext('2d'); g.fillStyle = 'hsl(' + (t++ * 7 % 360) + ',80%,50%)'; g.fillRect(0, 0, 400, 200) }, 50)
+</script></body></html>`)
+  })
+  // A browser device reaches nothing on its host's loopback, so the page
+  // is served on this machine's first non-loopback IPv4 address.
+  const host = Object.values(networkInterfaces()).flat().find(a => a != null && a.family === 'IPv4' && !a.internal)?.address
+  if (host == null) throw new Error('the page needs a non-loopback IPv4 address on this machine')
+  pageHost = host
+  await new Promise<void>(resolve => page.listen(0, host, resolve))
+  const addr = page.address()
+  pageURL = `http://${host}:${typeof addr === 'object' && addr ? addr.port : 0}/`
+  say(`page served at ${pageURL}`)
+}
+
+/**
+ * The WebGL renderer the page sees, or "no WebGL": a function body, as
+ * evalBrowserScript runs its script inside an async function.
+ */
+const rendererScript = `const gl = document.createElement('canvas').getContext('webgl')
+if (!gl) return 'no WebGL'
+const ext = gl.getExtension('WEBGL_debug_renderer_info')
+return String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER))`
+
+function softwareRenderer(r: string): boolean {
+  return r === 'no WebGL' || /swiftshader/i.test(r)
+}
+
+// --- scenarios ---------------------------------------------------------------
+
+const scenarios: Array<[string, () => Promise<void>]> = []
+function scenario(id: string, body: () => Promise<void>): void {
+  scenarios.push([id, body])
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const held: Record<string, any> = {}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+const want: Record<string, string[]> = {
+  'browser-hevc-1@a': ['gpu', 'videoDecode', 'hevc'],
+  'browser-generic-1@b': [],
+  'browser-generic-2@b': [],
+  'browser-gpu-1@b': ['gpu']
+}
+
+scenario('B1', async () => {
+  // Each hub probes its Chrome at start; its browsers are listed once
+  // the probe answers.
+  let list: Array<{ id: string; features?: string[]; kind?: string; model?: string; state?: string; ready?: boolean }> = []
+  for (let i = 0; i < 120; i++) {
+    list = await md.devices({ platform: 'web' })
+    if (Object.keys(want).every(id => list.some(d => d.id === id))) break
+    await sleep(1000)
+  }
+  await call(`devices({platform: 'web'})`, async () => list.map(d => ({ id: d.id, kind: d.kind, model: d.model, features: d.features ?? [], state: d.state, ready: d.ready })))
+  for (const [id, features] of Object.entries(want)) {
+    const d = list.find(x => x.id === id)
+    assert.ok(d, `${id} is not listed`)
+    assert.equal(d.kind, 'browser', `${id} kind`)
+    assert.deepEqual(d.features ?? [], features, `${id} features`)
+  }
+  assert.equal(list.filter(d => d.id.startsWith('browser-')).length, 4, 'want exactly four browsers')
+})
+
+scenario('B2', async () => {
+  show(`lease({select: {platform: 'web', features: ['gpu']}})`)
+  held.gpu = await md.lease({ select: { platform: 'web', features: ['gpu'] } })
+  console.log(`  got ${held.gpu.id}`)
+  assert.equal(held.gpu.id, 'browser-gpu-1@b', 'the least capable gpu browser')
+  show(`lease({select: {platform: 'web', features: ['gpu']}, attach: false})`)
+  held.hevc = await md.lease({ select: { platform: 'web', features: ['gpu'] }, attach: false })
+  console.log(`  got ${held.hevc.id}`)
+  assert.equal(held.hevc.id, 'browser-hevc-1@a', 'the second gpu lease')
+  await callFails(`lease({select: {platform: 'web', features: ['gpu']}, attach: false})`, async () =>
+    await md.lease({ select: { platform: 'web', features: ['gpu'] }, attach: false }), 'DEVICE_IN_USE')
+  show(`lease({select: {platform: 'web'}})`)
+  held.generic = await md.lease({ select: { platform: 'web' } })
+  console.log(`  got ${held.generic.id}`)
+  assert.match(held.generic.id, /^browser-generic-[12]@b$/, 'a plain web lease gets a Generic browser')
+})
+
+scenario('B3', async () => {
+  const m = held.gpu
+  assert.ok(m, 'B2 holds no gpu lease')
+  const flow = path.join(scratch, 'b3.yaml')
+  await writeFile(flow, `url: ${pageURL}
+---
+- openLink: ${pageURL}
+- assertVisible: Browser devices e2e
+- evalBrowserScript:
+    script: |
+${rendererScript.split('\n').map(l => `      ${l}`).join('\n')}
+    output: renderer
+- assertTrue: \${renderer != 'no WebGL' && !/swiftshader/i.test(renderer)}
+- takeScreenshot: b3-gpu
+`)
+  show(`cat ${flow}`)
+  console.log(redact(await readFile(flow, 'utf8')))
+  const res = await call(`${m.id}.flow({file: 'b3.yaml'})`, async () => {
+    const r = await m.flow({ file: flow })
+    return { step: r.step, durationMs: r.durationMs, message: r.message, outputs: r.outputs }
+  })
+  assert.ok(res, 'the flow returned nothing')
+  const renderer = await call(`${m.id}.evalBrowserScript(<WebGL renderer>)`, async () =>
+    (await m.evalBrowserScript({ script: rendererScript })).data as string)
+  assert.ok(typeof renderer === 'string' && !softwareRenderer(renderer), `the gpu browser renders in software: ${renderer}`)
+  const shot = await call(`${m.id}.screenshot()`, async () => await m.screenshot())
+  assert.equal(shot.subarray(1, 4).toString('latin1'), 'PNG')
+  await writeFile(path.join(scratch, 'b3-screenshot.png'), shot)
+  const rec = await call(`${m.id}.command('startRecording', 'b3')`, async () => (await m.command('startRecording', 'b3')).data)
+  await sleep(3000)
+  const stopped = await call(`${m.id}.command('stopRecording')`, async () => (await m.command('stopRecording')).data) as { path?: string } | string
+  const rel = typeof stopped === 'string' ? stopped : stopped?.path ?? String(rec)
+  const file = path.join(scratch, 'b3-recording.mp4')
+  await writeFile(file, await m.artifact(rel))
+  const args = ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', file]
+  show(`ffprobe ${args.join(' ')}`)
+  const probe = (await run('ffprobe', args)).stdout
+  console.log(probe.trim())
+  const stream = (JSON.parse(probe) as { streams: Array<{ codec_name: string }> }).streams[0]
+  assert.equal(stream?.codec_name, 'h264', 'the recording is not H.264')
+  const local = await entries(scratch)
+  console.log(`  takeScreenshot output fetched: ${local.some(n => n.startsWith('b3-gpu')) ? 'yes' : 'no'}`)
+})
+
+scenario('B4', async () => {
+  const m = held.gpu
+  assert.ok(m, 'B2 holds no gpu lease')
+  const root = profileRoot(homeB)
+  const before = await entries(root)
+  console.log(`  ${m.id} lease ${m.lease?.id ?? '?'}`)
+  const mine = before.filter(n => (m.lease?.id ?? '').includes(n) || n.includes(m.lease?.id ?? '\0'))
+  assert.equal(mine.length, 1, `no profile for lease ${m.lease?.id ?? '?'} under ${root}`)
+  const dir = path.join(root, mine[0])
+  show(`stat ${dir}`)
+  console.log(`  directory, mode ${((await stat(dir)).mode & 0o777).toString(8)}`)
+  await call(`${m.id}.release()`, async () => await m.release())
+  delete held.gpu
+  let gone = false
+  for (let i = 0; i < 20 && !gone; i++) {
+    gone = await stat(dir).then(() => false, () => true)
+    if (!gone) await sleep(250)
+  }
+  await entries(root)
+  assert.ok(gone, `${dir} is still there after release`)
+
+  const g = held.generic
+  assert.ok(g, 'B2 holds no Generic lease')
+  await call(`${g.id}.openLink('${pageURL}')`, async () => { await g.openLink(pageURL) })
+  const renderer = await call(`${g.id}.evalBrowserScript(<WebGL renderer>)`, async () =>
+    (await g.evalBrowserScript({ script: rendererScript })).data as string)
+  assert.ok(softwareRenderer(renderer), `the Generic browser has a GPU: ${renderer}`)
+  // Nothing on the host's loopback: not the hub's own listener, by
+  // openLink or from the page.
+  const hubURL = `http://127.0.0.1:${portA}/v1/viewer`
+  const opened = await call(`${g.id}.openLink('${hubURL}')`, async () =>
+    await g.openLink(hubURL).then(() => 'opened', (e: unknown) => `refused: ${String(e)}`))
+  assert.match(opened, /^refused/, 'a browser device opened a loopback address')
+  const fetched = await call(`${g.id}.evalBrowserScript(<fetch ${hubURL}>)`, async () =>
+    (await g.evalBrowserScript({ script: `try { await fetch('${hubURL}', {mode: 'no-cors'}); return 'reached' } catch (e) { return 'refused' }` })).data as string)
+  assert.equal(fetched, 'refused', 'a page in a browser device reached the hub on loopback')
+  await call(`${g.id}.release()`, async () => await g.release())
+  delete held.generic
+  let left: string[] = []
+  for (let i = 0; i < 20; i++) {
+    left = await readdir(root).catch(() => [] as string[])
+    if (left.length === 0) break
+    await sleep(250)
+  }
+  await entries(root)
+  assert.deepEqual(left, [], 'a profile is left after every lease on B ended')
+})
+
+// --- main --------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  await rm(scratch, { recursive: true, force: true })
+  await mkdir(scratch, { recursive: true, mode: 0o700 })
+  await mkdir(clientHome, { recursive: true, mode: 0o700 })
+  process.chdir(scratch)
+  process.env.MAESTRO_D_HOME = clientHome
+  token = randomBytes(24).toString('hex')
+  await writeFile(path.join(scratch, 'token'), `${token}\n`, { mode: 0o600 })
+  await writeFile(path.join(scratch, 'peer'), `${randomBytes(24).toString('hex')}\n`, { mode: 0o600 })
+  say(`scratch ${scratch}; hubs on ${portA} (a) and ${portB} (b)`)
+  client = (await import(pathToFileURL(path.join(clientRoot, 'dist', 'esm', 'index.js')).href)) as Client
+  await servePage()
+  let failures = 0
+  try {
+    await startHub('a', homeA, portA, { hevc: 1 })
+    await startHub('b', homeB, portB, { generic: 2, gpu: 1 }, portA)
+    md = await client.MaestroD.connect({ hub: `http://127.0.0.1:${portA}`, token })
+    for (const [id, body] of scenarios) {
+      if (only && !only.has(id)) continue
+      console.log(`\n=== ${id}`)
+      const t0 = Date.now()
+      try {
+        await body()
+        say(`PASS ${id} (${Date.now() - t0} ms)`)
+      } catch (error) {
+        failures++
+        say(`FAIL ${id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  } catch (error) {
+    failures++
+    say(`FAIL setup: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    for (const d of Object.values(held)) await d.release().catch(() => undefined)
+    await md?.close().catch(() => undefined)
+    await stopHubs()
+    page?.close()
+  }
+  say(failures === 0 ? 'all scenarios passed' : `${failures} scenario(s) failed`)
+  process.exit(failures === 0 ? 0 : 1)
+}
+
+await main()

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/internal/testhome"
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
 	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
@@ -406,5 +407,70 @@ func TestNewDefaults(t *testing.T) {
 	defer p.Close()
 	if p.o.Logf == nil || p.o.Counts() != (netshape.Browsers{}) {
 		t.Fatal("defaults not set")
+	}
+}
+
+// 8.harness-review.4: the last probe that found a browser is stored
+// beside the last probe, so after a probe fails and the engine restarts,
+// a browser a restored lease holds attaches with it, as it does within
+// one run; one nothing holds stays refused.
+func TestPool_LastOKSurvivesRestart(t *testing.T) {
+	home := t.TempDir()
+	var fail atomic.Bool
+	counts := netshape.Browsers{GPU: 1}
+	p, _ := newPool(t, home, counts, func(context.Context, cdp.ProbeOptions) cdp.ProbeResult {
+		if fail.Load() {
+			return cdp.ProbeResult{State: cdp.ProbeFailed, Error: "no DevTools URL", CheckedAt: time.Now()}
+		}
+		return macProbe("fp-ok")
+	})
+	p.Check()
+	waitIdle(t, p)
+	fail.Store(true)
+	p.Check()
+	waitIdle(t, p)
+	p.Close()
+	info, err := os.Stat(filepath.Join(home, LastOKFile))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("stored ok probe: %v %v", info, err)
+	}
+
+	again, _ := newPool(t, home, counts, nil)
+	if st := again.State(); st.Probe == nil || st.Probe.State != cdp.ProbeFailed {
+		t.Fatalf("reloaded state = %+v", st)
+	}
+	held := false
+	again.Bind(func(string) bool { return held }, nil)
+	if _, err := again.Attach("browser-gpu-1", "lease-1"); err == nil || err.Code != daemon.CodeDeviceNotFound {
+		t.Fatalf("an unheld browser attached: %v", err)
+	}
+	held = true
+	a, aerr := again.Attach("browser-gpu-1", "lease-1")
+	if aerr != nil || a.Binary != "/bin/chrome" || !slices.Equal(a.GPUBackend, []string{"--use-angle=metal"}) {
+		t.Fatalf("the held browser after a restart: %+v, %v", a, aerr)
+	}
+
+	// 9.harness-review.5: with the stored probe lost, the ok file still
+	// loads, and the held browser attaches with it.
+	if err := os.Remove(filepath.Join(home, ProbeFile)); err != nil {
+		t.Fatal(err)
+	}
+	lost, _ := newPool(t, home, counts, nil)
+	lost.Bind(func(string) bool { return true }, nil)
+	if a, err := lost.Attach("browser-gpu-1", "lease-1"); err != nil || a.Binary != "/bin/chrome" ||
+		!slices.Equal(a.GPUBackend, []string{"--use-angle=metal"}) {
+		t.Fatalf("the held browser with the stored probe lost: %+v, %v", a, err)
+	}
+
+	// A stored ok file that is not ok is not used.
+	bad := cdp.ProbeResult{State: cdp.ProbeFailed}
+	data, _ := json.Marshal(bad)
+	if err := os.WriteFile(filepath.Join(home, LastOKFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := newPool(t, home, counts, nil)
+	third.Bind(func(string) bool { return true }, nil)
+	if _, err := third.Attach("browser-gpu-1", "lease-2"); err == nil || err.Code != daemon.CodeDeviceNotFound {
+		t.Fatal("a failed probe in the ok file attached")
 	}
 }

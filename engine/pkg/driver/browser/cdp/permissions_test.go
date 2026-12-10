@@ -212,6 +212,24 @@ func TestGrantPermissionsErrors(t *testing.T) {
 			t.Fatalf("result = %+v", r)
 		}
 	})
+	t.Run("web-only refuses the host's location", func(t *testing.T) {
+		d, f := fakePermissionDriver(t, "https://page.example.test/")
+		d.config.WebOnly = true
+		for _, name := range []string{"location", "geolocation"} {
+			r := d.Execute(grantStep("", "notifications", name))
+			if r.Success || r.Error == nil || !strings.Contains(r.Error.Error(), "would reach the host") {
+				t.Fatalf("%s: result = %+v", name, r)
+			}
+		}
+		if len(f.grants) != 0 {
+			t.Errorf("a web-only browser granted geolocation: %+v", f.grants)
+		}
+		// A browser that is not web-only grants it, as before.
+		d.config.WebOnly = false
+		if r := d.Execute(grantStep("", "location")); !r.Success {
+			t.Fatalf("a local browser refused location: %v", r.Error)
+		}
+	})
 	t.Run("chrome refuses", func(t *testing.T) {
 		d, f := fakePermissionDriver(t, "https://page.example.test/")
 		f.grantErr = errors.New("Unknown permission type")

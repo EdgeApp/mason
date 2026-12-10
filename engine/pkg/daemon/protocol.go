@@ -597,6 +597,9 @@ type DeviceInfo struct {
 	// neither, except a mock given them by MAESTRO_D_MOCK_DEVICE_PROPS.
 	Prep    *DevicePrep    `json:"prep,omitempty"`
 	Address *DeviceAddress `json:"address,omitempty"`
+	// Features are a browser device's capabilities (browser.go): gpu,
+	// videoDecode, hevc. Only browsers carry any.
+	Features []string `json:"features,omitempty"`
 }
 
 // Preparation states (DevicePrep.State) and steps (DevicePrep.Step).
@@ -684,6 +687,19 @@ type AttachConfig struct {
 	// Maintenance marks the hub's own maintenance session (MaintenanceStatus):
 	// no screen capture starts. Never read from a request body.
 	Maintenance bool `json:"-"`
+	// ImportEnv and PassEnv are the session's (SessionConfig): whether the
+	// start URL's ${NAME} reads the daemon's whole environment, else only
+	// PassEnv's names. The daemon sets them before the driver is made;
+	// off, the zero value, a hub's. Never part of the wire format.
+	ImportEnv bool     `json:"-"`
+	PassEnv   []string `json:"-"`
+	// StartURL, when set, is the start URL the driver opens in place of
+	// AppID's own expansion: a remote caller's browser start URL, which
+	// the hub expanded and checked (hubd checkBrowserAttach). AppID and
+	// URL keep the caller's ${NAME} template, so the device record, its
+	// persisted copy, every listing and the log hold no expanded value.
+	// Never part of the wire format, never stored or listed.
+	StartURL *string `json:"-"`
 	// FlowDir is the base for relative paths in steps — the client's cwd.
 	FlowDir string `json:"flowDir,omitempty"`
 	// Extra holds driver-specific options the wiring may understand

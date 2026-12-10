@@ -278,3 +278,40 @@ func TestDiscovery_Unset(t *testing.T) {
 		}
 	}
 }
+
+// U20a: under only:, a browser id passes the gate to the hub's browser
+// pool, which wraps it and refuses one it does not list; an unlisted phone
+// is still refused, and the listing is unchanged. Under mock a browser id
+// is not found.
+func TestDiscovery_BrowserIDsPassTheOnlyGate(t *testing.T) {
+	full, plain := &fakeDeps{}, &fakeDeps{}
+	d := discoveryDeps("only:mock-2", full.deps, plain.deps)
+	ctx := context.Background()
+	if _, _, _, err := d.NewDriver(ctx, "browser-gpu-1", daemon.AttachConfig{Platform: "web"}); err != nil {
+		t.Fatalf("browser under only: %v", err)
+	}
+	if _, _, _, err := d.NewDriver(ctx, "mock-1", daemon.AttachConfig{}); code(err) != daemon.CodeDeviceNotFound {
+		t.Fatalf("unlisted phone under only: %v", err)
+	}
+	if !slices.Equal(full.opened, []string{"browser-gpu-1"}) {
+		t.Fatalf("opened %v", full.opened)
+	}
+	// Only opening a driver lets a browser id through: an install,
+	// uninstall or shell query on one never reaches full discovery.
+	if err := d.InstallApp(ctx, "browser-gpu-1", "web", "/tmp/app"); code(err) != daemon.CodeDeviceNotFound {
+		t.Fatalf("install on a browser under only: %v", err)
+	}
+	if err := d.UninstallApp(ctx, "browser-gpu-1", "web", "app"); code(err) != daemon.CodeDeviceNotFound {
+		t.Fatalf("uninstall on a browser under only: %v", err)
+	}
+	if _, err := d.DeviceShell(ctx, "browser-gpu-1", "web", "id"); code(err) != daemon.CodeDeviceNotFound {
+		t.Fatalf("shell on a browser under only: %v", err)
+	}
+	if got := ids(d.ListDevices("")); !slices.Equal(got, []string{"mock-2"}) {
+		t.Fatalf("list %v", got)
+	}
+	m := discoveryDeps("mock", full.deps, plain.deps)
+	if _, _, _, err := m.NewDriver(ctx, "browser-gpu-1", daemon.AttachConfig{Platform: "web"}); code(err) != daemon.CodeDeviceNotFound {
+		t.Fatalf("browser under mock: %v", err)
+	}
+}
