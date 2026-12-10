@@ -771,17 +771,21 @@ const screenshotSettleThreshold = 0.005
 // A variable so tests can exercise the give-up path without a real wait.
 var screenshotSettleTimeout = 2 * time.Second
 
-// captureSettledScreenshot re-captures until two consecutive frames agree,
-// which is what makes a screenshot comparison reproducible: capturing mid
-// animation produces a baseline nothing will ever match again, and the
-// resulting failure looks like a real visual regression.
+// captureSettled re-captures through capture until two consecutive frames
+// agree (or screenshotSettleTimeout passes) and returns the last frame,
+// which is what makes a screenshot comparison or an AI check reproducible:
+// capturing mid animation produces a baseline nothing will ever match
+// again, and an AI check judging a half-drawn screen reports a defect the
+// app does not have.
 //
-// The drivers already do this for waitForAnimationToEnd; assertScreenshot was
-// simply never wired to it. Doing it here covers every driver at once.
-func (fr *FlowRunner) captureSettledScreenshot(step *flow.AssertScreenshotStep) *core.CommandResult {
+// The drivers already do this for waitForAnimationToEnd; assertScreenshot
+// and the AI checks were simply never wired to it. Doing it here covers
+// every driver at once. A failed or empty first capture is returned as is;
+// a failed or empty re-capture returns the last good frame.
+func captureSettled(capture func() *core.CommandResult) *core.CommandResult {
 	deadline := time.Now().Add(screenshotSettleTimeout)
 
-	result := fr.driver.Execute(step)
+	result := capture()
 	if !result.Success {
 		return result
 	}
@@ -791,7 +795,7 @@ func (fr *FlowRunner) captureSettledScreenshot(step *flow.AssertScreenshotStep) 
 	}
 
 	for time.Now().Before(deadline) {
-		next := fr.driver.Execute(step)
+		next := capture()
 		if !next.Success {
 			return result // a failed re-capture is not worse than the frame we hold
 		}
@@ -806,6 +810,16 @@ func (fr *FlowRunner) captureSettledScreenshot(step *flow.AssertScreenshotStep) 
 		result = next
 	}
 	return result
+}
+
+// screenshotFrame is one driver Screenshot() as a capture result, the frame
+// source of the AI checks' settle loop.
+func (fr *FlowRunner) screenshotFrame() *core.CommandResult {
+	shot, err := fr.driver.Screenshot()
+	if err != nil {
+		return &core.CommandResult{Success: false, Error: err}
+	}
+	return &core.CommandResult{Success: true, Data: shot}
 }
 
 func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *core.CommandResult {
@@ -828,7 +842,7 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 		return failed
 	}
 
-	result := fr.captureSettledScreenshot(step)
+	result := captureSettled(func() *core.CommandResult { return fr.driver.Execute(step) })
 	if !result.Success {
 		if wantsOutcome {
 			failed := *result

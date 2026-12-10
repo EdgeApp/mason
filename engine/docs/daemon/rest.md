@@ -1121,7 +1121,15 @@ holds a pointer down between commands; the ios driver does not").
 
 `assertWithAI` (`{"assertion": "…"}`) and `assertNoDefectsWithAI` (whose
 assertion is built in) judge a screenshot the daemon that owns the device
-takes, with the keys described in [config.md](config.md#ai). Jev answers
+takes, with the keys described in [config.md](config.md#ai). The screenshot
+is a settled frame, captured as `assertScreenshot`'s is: the daemon
+re-captures until two frames in a row are within 0.5% of each other and
+judges the last one, so an animation, a push transition or a fading scroll
+indicator is not judged half drawn. A screen that never settles (a spinner,
+a video) is judged on the last frame after 2 s, so the settle adds up to
+2 s to the step; a still screen costs one extra capture. A failed first
+capture fails the step; a failed re-capture keeps the frame already held.
+Jev answers
 first; Claude Haiku, Sonnet and Opus follow while each answer is unsure or
 below its threshold. Every verdict is a successful step: `pass`, `fail` and
 `unsure` all answer `ok: true` with the verdict in `data`, and only a

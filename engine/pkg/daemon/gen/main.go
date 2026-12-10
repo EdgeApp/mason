@@ -72,10 +72,10 @@ var commandOverrides = map[string]func(*Command){
 	},
 	// maestro-d: the executor runs both AI checks for every driver (pkg/aicheck).
 	"assertWithAI": func(c *Command) {
-		c.Doc = "Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data."
+		c.Doc = "Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data."
 	},
 	"assertNoDefectsWithAI": func(c *Command) {
-		c.Doc = "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result."
+		c.Doc = "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result."
 	},
 	// maestro-d: the executor records on the device's host (executor/recording.go).
 	"startRecording": func(c *Command) {

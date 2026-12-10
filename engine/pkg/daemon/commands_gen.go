@@ -86,7 +86,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
-	"assertNoDefectsWithAI": {Name: "assertNoDefectsWithAI", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.", Fields: []FieldSpec{
+	"assertNoDefectsWithAI": {Name: "assertNoDefectsWithAI", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -209,7 +209,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: "Wait for UI settle (ms)"},
 		{Key: "count", Type: "string", Doc: "Count asserts that the selector matches exactly N visible elements (Maestro #1363). A string so flows can write `count: ${N}`; empty means the ordinary at-least-one assertion."},
 	}},
-	"assertWithAI": {Name: "assertWithAI", Scalar: "assertion", BareField: "assertion", ValueLess: false, Compound: false, FreeForm: false, Doc: "Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.", Fields: []FieldSpec{
+	"assertWithAI": {Name: "assertWithAI", Scalar: "assertion", BareField: "assertion", ValueLess: false, Compound: false, FreeForm: false, Doc: "Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},

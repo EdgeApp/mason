@@ -1,13 +1,18 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/aicheck"
 	"github.com/devicelab-dev/maestro-runner/pkg/aicheck/aichecktest"
@@ -23,20 +28,35 @@ const (
 )
 
 // shotDriver counts Screenshot calls and fails them on demand, and records
-// any AI step that reaches Execute (none should).
+// any AI step that reaches Execute (none should). With frames set it
+// answers them in turn, holding the last one, or with cycle set repeats
+// them forever; otherwise every call is the mock's same frame.
 type shotDriver struct {
 	*mock.Driver
 	shots    atomic.Int32
 	fail     bool
+	frames   [][]byte
+	cycle    bool
 	executed atomic.Int32
 }
 
 func (d *shotDriver) Screenshot() ([]byte, error) {
-	d.shots.Add(1)
+	n := int(d.shots.Add(1))
 	if d.fail {
 		return nil, errors.New("screen capture lost")
 	}
+	if len(d.frames) > 0 {
+		return d.frames[frameIndex(n, len(d.frames), d.cycle)], nil
+	}
 	return d.Driver.Screenshot()
+}
+
+// frameIndex is the frame the nth Screenshot() call (from 1) answers.
+func frameIndex(n, frames int, cycle bool) int {
+	if cycle {
+		return (n - 1) % frames
+	}
+	return min(n, frames) - 1
 }
 
 func (d *shotDriver) Execute(step flow.Step) *core.CommandResult {
@@ -87,7 +107,9 @@ func TestAICheck_EveryVerdictIsASuccessfulStep(t *testing.T) {
 		if !out.Success || !ok || res.Verdict != tc.verdict || !strings.Contains(out.Message, tc.verdict) {
 			t.Fatalf("noul %v: %+v", tc.noul, out)
 		}
-		if d.shots.Load() != 1 || d.executed.Load() != 0 {
+		// Two captures: the first frame and the matching re-capture that
+		// shows it settled.
+		if d.shots.Load() != 2 || d.executed.Load() != 0 {
 			t.Fatalf("shots %d executed %d", d.shots.Load(), d.executed.Load())
 		}
 	}
@@ -120,7 +142,7 @@ func TestAICheck_TopLevelAndNested(t *testing.T) {
 			}
 		}
 		reqs := fake.Requests()
-		if len(reqs) != 3 || d.shots.Load() != 3 || d.executed.Load() != 0 {
+		if len(reqs) != 3 || d.shots.Load() != 6 || d.executed.Load() != 0 {
 			t.Fatalf("%s: %d requests, %d shots, %d executed", platform, len(reqs), d.shots.Load(), d.executed.Load())
 		}
 		instr := func(i int) string {
@@ -207,5 +229,105 @@ func TestAICheck_FlowRunTopLevel(t *testing.T) {
 	}
 	if d.shots.Load() < 2 || d.executed.Load() != 0 {
 		t.Fatalf("shots %d executed %d", d.shots.Load(), d.executed.Load())
+	}
+}
+
+// sentGray decodes the screenshot a recorded request carried (Jev's asset or
+// Claude's image) and returns its top-left grey level: the solid frames
+// these tests send differ only there.
+func sentGray(t *testing.T, r aichecktest.Request) uint8 {
+	t.Helper()
+	var data string
+	if assets, ok := r.Body["assets"].(map[string]any); ok {
+		for _, a := range assets {
+			data, _ = a.(map[string]any)["data_base64"].(string)
+		}
+	} else {
+		content := r.Body["messages"].([]any)[0].(map[string]any)["content"].([]any)
+		for _, c := range content {
+			if m := c.(map[string]any); m["type"] == "image" {
+				data = m["source"].(map[string]any)["data"].(string)
+			}
+		}
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("%s request carries no image: %v", r.Model, err)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("%s image: %v", r.Model, err)
+	}
+	g, _, _, _ := img.At(0, 0).RGBA()
+	return uint8(g >> 8)
+}
+
+// U14: frames that change twice and then hold. Both AI checks judge the
+// held frame, at Jev and at Claude, not the first one captured mid change.
+func TestAICheck_JudgesTheSettledFrame(t *testing.T) {
+	grays := []uint8{0, 128, 255}
+	for _, y := range []string{"assertWithAI: A sign-in form", "assertNoDefectsWithAI"} {
+		fake := aichecktest.New(t, map[string]aichecktest.Answer{
+			aicheck.ModelJev:   {Noul: aichecktest.Noul(0.5)},
+			aicheck.ModelHaiku: {Verdict: aicheck.Pass, Confidence: 0.95},
+		})
+		d := newShotDriver("ios")
+		for _, g := range grays {
+			d.frames = append(d.frames, solidPNG(t, g))
+		}
+		s, _ := aiSession(t, fake, d, nil)
+		out := s.Execute(context.Background(), mustStep(t, y))
+		if !out.Success {
+			t.Fatalf("%s: %+v", y, out)
+		}
+		reqs := fake.Requests()
+		if len(reqs) != 2 {
+			t.Fatalf("%s: models %v", y, fake.Models())
+		}
+		for _, r := range reqs {
+			got := sentGray(t, r)
+			t.Logf("%s: %s got frame %d (grey %d) after %d Screenshot() calls", y, r.Model, slices.Index(grays, got), got, d.shots.Load())
+			if got != 255 {
+				t.Errorf("%s: %s judged grey %d, want the held frame (255)", y, r.Model, got)
+			}
+		}
+		// Frames 0, 1, 2 and the matching re-capture of 2.
+		if d.shots.Load() != 4 {
+			t.Errorf("%s: %d Screenshot() calls, want 4", y, d.shots.Load())
+		}
+	}
+}
+
+// U15: a screen that never settles. After the settle timeout the check
+// judges the last frame captured; it neither hangs nor fails.
+func TestAICheck_SendsTheLastFrameWhenNeverSettled(t *testing.T) {
+	prev := screenshotSettleTimeout
+	screenshotSettleTimeout = 80 * time.Millisecond
+	defer func() { screenshotSettleTimeout = prev }()
+
+	grays := []uint8{0, 255}
+	fake := aichecktest.New(t, map[string]aichecktest.Answer{aicheck.ModelJev: {Noul: aichecktest.Noul(0.95)}})
+	d := newShotDriver("android")
+	d.frames, d.cycle = [][]byte{solidPNG(t, grays[0]), solidPNG(t, grays[1])}, true
+	s, _ := aiSession(t, fake, d, nil)
+	start := time.Now()
+	out := s.Execute(context.Background(), mustStep(t, "assertNoDefectsWithAI"))
+	elapsed := time.Since(start)
+	if !out.Success {
+		t.Fatalf("%+v", out)
+	}
+	reqs := fake.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("models %v", fake.Models())
+	}
+	n := int(d.shots.Load())
+	last := frameIndex(n, 2, true)
+	got := sentGray(t, reqs[0])
+	t.Logf("never settled: %s got frame %d (grey %d) after %d Screenshot() calls in %v", reqs[0].Model, slices.Index(grays, got), got, n, elapsed.Round(time.Millisecond))
+	if n < 3 || got != grays[last] {
+		t.Errorf("after %d calls sent grey %d, want the last frame's %d", n, got, grays[last])
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("took %v: should give up at the settle timeout", elapsed)
 	}
 }

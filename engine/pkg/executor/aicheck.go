@@ -1,8 +1,8 @@
 package executor
 
 // maestro-d: assertWithAI and assertNoDefectsWithAI. The executor runs
-// them for every driver: the screenshot comes from the driver's own
-// Screenshot(), and the waterfall (pkg/aicheck) judges it with the keys
+// them for every driver: the screenshot is a settled frame of the driver's
+// own Screenshot(), and the waterfall (pkg/aicheck) judges it with the keys
 // the session was given.
 
 import (
@@ -34,7 +34,8 @@ func aiRequest(step flow.Step) (aicheck.Request, error) {
 	return req, nil
 }
 
-// executeAICheck runs one AI check. Every verdict, fail and unsure
+// executeAICheck runs one AI check on a settled frame (captureSettled over
+// the driver's Screenshot(), as assertScreenshot captures). Every verdict, fail and unsure
 // included, is a successful step whose data is the result: only a missing
 // screenshot or a malformed step fails it.
 func (fr *FlowRunner) executeAICheck(step flow.Step) *core.CommandResult {
@@ -42,10 +43,11 @@ func (fr *FlowRunner) executeAICheck(step flow.Step) *core.CommandResult {
 	if err != nil {
 		return errorResult(err)
 	}
-	shot, err := fr.driver.Screenshot()
-	if err != nil {
-		return errorResult(fmt.Errorf("%s: screenshot failed: %w", step.Type(), err))
+	frame := captureSettled(fr.screenshotFrame)
+	if !frame.Success {
+		return errorResult(fmt.Errorf("%s: screenshot failed: %w", step.Type(), frame.Error))
 	}
+	shot, _ := frame.Data.([]byte)
 	checker := fr.ai
 	if checker == nil {
 		checker = &aicheck.Checker{}

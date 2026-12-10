@@ -17,13 +17,13 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`assertCondition`](#assertcondition) | — | Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks). |
 | [`assertDarkMode`](#assertdarkmode) | _none_ | Asserts the system UI is currently in dark appearance. |
 | [`assertLightMode`](#assertlightmode) | _none_ | Asserts the system UI is currently in light appearance. |
-| [`assertNoDefectsWithAI`](#assertnodefectswithai) | — | assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result. |
+| [`assertNoDefectsWithAI`](#assertnodefectswithai) | — | assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result. |
 | [`assertNoJSErrors`](#assertnojserrors) | _none_ | Asserts that no console errors or uncaught exceptions occurred. |
 | [`assertNotVisible`](#assertnotvisible) | `text` | Asserts element is not visible. |
 | [`assertScreenshot`](#assertscreenshot) | `path` | Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions. |
 | [`assertTrue`](#asserttrue) | `condition` | Asserts a script condition is true (alias for assertCondition). |
 | [`assertVisible`](#assertvisible) | `text` | Asserts element is visible. |
-| [`assertWithAI`](#assertwithai) | `assertion` | Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. |
+| [`assertWithAI`](#assertwithai) | `assertion` | Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. |
 | [`back`](#back) | _none_ | Presses back. |
 | [`blockNetwork`](#blocknetwork) | — | Blocks network requests matching URL patterns. |
 | [`clearConsoleLogs`](#clearconsolelogs) | _none_ | Clears captured browser console logs. |
@@ -237,7 +237,7 @@ await m.assertLightMode()
 
 ## `assertNoDefectsWithAI`
 
-assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.
+assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result.
 
 ```sh
 maestro-d assertNoDefectsWithAI --key value […]
@@ -440,7 +440,7 @@ await m.assertVisible({ text: '<text>', … })
 
 ## `assertWithAI`
 
-Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
+Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
 
 ```sh
 maestro-d assertWithAI <assertion>

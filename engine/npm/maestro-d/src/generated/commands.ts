@@ -62,7 +62,7 @@ export interface AssertLightModeParams {
   platform?: string
 }
 
-/** assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result. */
+/** assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result. */
 export interface AssertNoDefectsWithAIParams {
   optional?: boolean
   label?: string
@@ -260,7 +260,7 @@ export interface AssertVisibleParams {
   count?: string
 }
 
-/** Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. */
+/** Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. */
 export interface AssertWithAIParams {
   optional?: boolean
   label?: string
@@ -1967,13 +1967,13 @@ export const COMMANDS = {
   assertCondition: { name: 'assertCondition', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks).' },
   assertDarkMode: { name: 'assertDarkMode', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Asserts the system UI is currently in dark appearance.' },
   assertLightMode: { name: 'assertLightMode', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Asserts the system UI is currently in light appearance.' },
-  assertNoDefectsWithAI: { name: 'assertNoDefectsWithAI', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.' },
+  assertNoDefectsWithAI: { name: 'assertNoDefectsWithAI', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI\'s is; the same options and result.' },
   assertNoJSErrors: { name: 'assertNoJSErrors', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Asserts that no console errors or uncaught exceptions occurred.' },
   assertNotVisible: { name: 'assertNotVisible', scalar: 'text', bareField: 'text', valueLess: false, compound: false, doc: 'Asserts element is not visible.' },
   assertScreenshot: { name: 'assertScreenshot', scalar: 'path', bareField: 'path', valueLess: false, compound: false, doc: 'Compares a screenshot with a reference image. regions (include and exclude boxes in the image\'s own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.', files: { path: { kind: 'path' }, captureOut: { kind: 'output' } } },
   assertTrue: { name: 'assertTrue', scalar: 'condition', bareField: 'condition', valueLess: false, compound: false, doc: 'Asserts a script condition is true (alias for assertCondition).' },
   assertVisible: { name: 'assertVisible', scalar: 'text', bareField: 'text', valueLess: false, compound: false, doc: 'Asserts element is visible.' },
-  assertWithAI: { name: 'assertWithAI', scalar: 'assertion', bareField: 'assertion', valueLess: false, compound: false, doc: 'Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.' },
+  assertWithAI: { name: 'assertWithAI', scalar: 'assertion', bareField: 'assertion', valueLess: false, compound: false, doc: 'Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.' },
   back: { name: 'back', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Presses back.' },
   blockNetwork: { name: 'blockNetwork', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Blocks network requests matching URL patterns.' },
   clearConsoleLogs: { name: 'clearConsoleLogs', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Clears captured browser console logs.' },
