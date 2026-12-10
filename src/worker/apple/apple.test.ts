@@ -42,13 +42,16 @@ import {
   addToSearchList,
   createStageKeychain,
   forgetSharedKeychains,
+  KeychainWaitError,
   parseKeychains,
   removeFromSearchList,
   removeStageKeychain,
   runCommand,
   SHARED_KEYCHAIN_RETRY_MS,
   SHARED_KEYCHAIN_TIMEOUT_MS,
+  stageKeychainLimits,
   stageKeychainPath,
+  sweepStageKeychains,
   type Command,
 } from './keychain.js'
 import {
@@ -474,8 +477,18 @@ describe('Apple signing on a worker', function () {
       ],
     )
     assert(added.every((call) => call.length === 5))
-    // Only the calls on the account's keychain are bounded in time, so a
-    // locked login keychain's prompt cannot hold the stage.
+    // Every call is bounded in time, so a locked keychain's prompt cannot
+    // hold the stage: the account's keychain with its own limit, the rest
+    // with the stage keychain's, `create-keychain` and `import` the longer one.
+    assert(
+      wrong.calls.every((call, index) =>
+        call[1] === 'create-keychain' || call[1] === 'import'
+          ? wrong.timeouts[index] === stageKeychainLimits.slowMs
+          : wrong.timeouts[index] === SHARED_KEYCHAIN_TIMEOUT_MS ||
+            wrong.timeouts[index] === stageKeychainLimits.callMs,
+      ),
+      JSON.stringify(wrong.timeouts),
+    )
     const bounded = wrong.calls.filter(
       (_call, index) => wrong.timeouts[index] === SHARED_KEYCHAIN_TIMEOUT_MS,
     )
@@ -504,21 +517,172 @@ describe('Apple signing on a worker', function () {
       /did not import/,
     )
     assert.equal(
-      again.timeouts.filter((limit) => limit != null).length,
+      again.timeouts.filter((limit) => limit === SHARED_KEYCHAIN_TIMEOUT_MS)
+        .length,
       0,
       JSON.stringify(again.calls),
     )
-    // A command past its time is stopped and fails.
+    // A command past its time is stopped and fails, marked as timed out.
     const started = Date.now()
     await assert.rejects(
       runCommand('/bin/sleep', ['5'], { timeoutMs: 200 }),
-      /sleep 5 failed/,
+      (error: Error & { timedOut?: boolean }) =>
+        /^sleep 5 failed: no answer in 0.2 s$/.test(error.message) &&
+        error.timedOut === true,
     )
     assert(Date.now() - started < 4000)
     // The authorities' files are gone with the keychain.
     assert(added.every((call) => !existsSync(call[4]!)))
     assert(!wrong.list.includes(keychain))
   })
+
+  it('the sweep removes every Mason stage keychain under the data directory that no stage or build owns, and nothing else', async () => {
+    forgetSharedKeychains()
+    const dir = root('sweep-')
+    const { identity } = signingFixture()
+    const fake = fakeSecurity(() => identity.sha1)
+    // A build of this process is running: its keychain is owned.
+    const owned = stageKeychainPath(path.join(dir, 'keychains'), 'job/live/1')
+    mkdirSync(path.dirname(owned), { recursive: true })
+    await createStageKeychain(owned, identity, fake.run)
+    // Left by builds and stages cut off by a restart, or by an older Mason.
+    const wda = path.join(dir, 'tmp', 'wda-AbC123', 'mason-stage-wda.keychain-db')
+    const stage = stageKeychainPath(path.join(dir, 'keychains'), 'job/old/2')
+    mkdirSync(path.dirname(wda), { recursive: true })
+    writeFileSync(wda, 'left behind')
+    writeFileSync(stage, 'left behind')
+    // A folder already gone: its entry still goes.
+    const gone = path.join(dir, 'tmp', 'wda-gone', 'mason-stage-wda.keychain-db')
+    const kept = [
+      // The login keychain, first on the fake's list.
+      fake.list[0]!,
+      // Another program's keychain inside the data directory.
+      path.join(dir, 'tmp', 'other.keychain-db'),
+      // A Mason keychain of another data directory.
+      path.join(`${dir}-other`, 'keychains', 'mason-stage-job-3.keychain-db'),
+    ]
+    fake.list.splice(1, 0, wda, kept[1]!, stage, gone, kept[2]!)
+    const removed = await sweepStageKeychains(dir, fake.run)
+    assert.deepEqual(removed.sort(), [gone, stage, wda].sort())
+    assert.deepEqual(fake.list, [kept[0], kept[1], kept[2], owned])
+    assert(!existsSync(wda))
+    assert(!existsSync(stage))
+    assert(existsSync(owned))
+    // Once removed, the build's keychain is no one's: the next sweep takes
+    // it when the removal left it on the list.
+    const failing: Command = async (file, args, options) => {
+      if (args[0] === 'list-keychains' && args.includes('-s'))
+        throw new Error('security list-keychains failed: refused')
+      return await fake.run(file, args, options)
+    }
+    await assert.rejects(removeStageKeychain(owned, failing), /refused/)
+    assert(fake.list.includes(owned))
+    assert.deepEqual(await sweepStageKeychains(dir, fake.run), [owned])
+    assert.deepEqual(fake.list, kept)
+    // Nothing to remove: the list is read and not written.
+    const writes = fake.calls.length
+    assert.deepEqual(await sweepStageKeychains(dir, fake.run), [])
+    assert.deepEqual(fake.calls.slice(writes), [
+      ['security', 'list-keychains', '-d', 'user'],
+    ])
+  })
+
+  it('a security call that never answers fails within its limit with the SecurityAgent error, and names no password', async () => {
+    forgetSharedKeychains()
+    const limits = { ...stageKeychainLimits }
+    stageKeychainLimits.callMs = 100
+    stageKeychainLimits.slowMs = 200
+    try {
+      const dir = root('keychain-wait-')
+      const calls: string[][] = []
+      // A wedged Mac: no `security` call answers, as SecurityAgent waits.
+      const wedged: Command = async (_file, args) => {
+        calls.push(args)
+        return await new Promise<string>(() => undefined)
+      }
+      const started = Date.now()
+      await assert.rejects(
+        createStageKeychain(
+          stageKeychainPath(dir, 'job/wait/1'),
+          signingFixture().identity,
+          wedged,
+        ),
+        (error: Error) => {
+          assert(error instanceof KeychainWaitError)
+          assert.equal(
+            error.message,
+            'security create-keychain did not answer in 0.2 s: the keychain is waiting for a GUI prompt (SecurityAgent); a locked keychain is on the search list',
+          )
+          return true
+        },
+      )
+      // The create, then its removal's list read, each within its limit.
+      assert(Date.now() - started < 2000)
+      assert.deepEqual(
+        calls.map((args) => args[0]),
+        ['create-keychain', 'list-keychains'],
+      )
+      await assert.rejects(
+        sweepStageKeychains(dir, wedged),
+        /security list-keychains did not answer in 0.1 s: the keychain is waiting/,
+      )
+      // A real command killed at its limit gives the same error.
+      const real: Command = async (_file, _args, options) =>
+        await runCommand('/bin/sleep', ['5'], options)
+      await assert.rejects(
+        sweepStageKeychains(dir, real),
+        /security list-keychains did not answer in 0.1 s/,
+      )
+    } finally {
+      Object.assign(stageKeychainLimits, limits)
+    }
+  })
+
+  ;(process.platform === 'darwin' ? it : it.skip)(
+    'the sweep with the real security tool: a leftover Mason keychain goes off the search list and is deleted, the rest of the list stays',
+    async () => {
+      const security = (args: string[]): string =>
+        execFileSync('/usr/bin/security', args, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      mkdirSync(path.join(homedir(), 'Library', 'Preferences'), {
+        recursive: true,
+      })
+      const before = parseKeychains(security(['list-keychains', '-d', 'user']))
+      const dir = root('sweep-real-')
+      const leftover = path.join(
+        dir,
+        'tmp',
+        'wda-Left01',
+        'mason-stage-wda.keychain-db',
+      )
+      mkdirSync(path.dirname(leftover), { recursive: true })
+      try {
+        security(['create-keychain', '-p', 'leftover', leftover])
+        security([
+          'list-keychains',
+          '-d',
+          'user',
+          '-s',
+          ...parseKeychains(security(['list-keychains', '-d', 'user'])).filter(
+            (entry) => path.basename(entry) !== path.basename(leftover),
+          ),
+          leftover,
+        ])
+        // Not locked here: a locked keychain on this Mac's list could make
+        // another program's keychain search ask for its password.
+        assert.deepEqual(await sweepStageKeychains(dir), [leftover])
+        assert(!existsSync(leftover))
+      } finally {
+        await removeStageKeychain(leftover).catch(() => undefined)
+      }
+      assert.deepEqual(
+        parseKeychains(security(['list-keychains', '-d', 'user'])),
+        before,
+      )
+    },
+  )
 
   it('U14.5 a stage keychain holds each intermediate with the self-signed root that issued it', () => {
     const roots = appleRoots.map((entry) => new X509Certificate(entry.pem))
@@ -1753,7 +1917,12 @@ export async function sign(ctx: Stage) {
             2,
         )
         assert.equal(signer.list.length, 1)
-        assert.equal(securities.get('plain')!.calls.length, 0)
+        // Its only `security` calls read the search list, for leftovers at start.
+        assert(
+          securities
+            .get('plain')!
+            .calls.every((call) => call.join(' ') === 'security list-keychains -d user'),
+        )
         for (const dirName of profileDirectories(homes.get('signer')!))
           assert.deepEqual(readdirSync(dirName), [])
         assert(!existsSync(profileDirectories(homes.get('plain')!)[0]!))
@@ -2115,6 +2284,15 @@ export async function sign(ctx: Stage) {
         journal.setSigning('crashed/sign/1', { keychain, profiles: [profile] })
         journal.db.close()
         securities.get('signer')!.list.push(keychain)
+        // An older Mason's, with no journal row, is on the list too; another
+        // program's keychain and a Mason keychain of another data directory stay.
+        const older = path.join(dir, 'keychains', 'mason-stage-older.keychain-db')
+        writeFileSync(older, 'left behind')
+        const others = [
+          '/k/someone-else.keychain-db',
+          '/elsewhere/keychains/mason-stage-theirs.keychain-db',
+        ]
+        securities.get('signer')!.list.push(older, ...others)
         await c.startWorker({
           name: 'signer',
           type: 'mac-xcode',
@@ -2130,6 +2308,10 @@ export async function sign(ctx: Stage) {
         await c.until(() => !existsSync(profile), 10_000, 'the profile removed')
         assert(!existsSync(keychain))
         assert(!securities.get('signer')!.list.includes(keychain))
+        assert(!securities.get('signer')!.list.includes(older))
+        assert(!existsSync(older))
+        for (const other of others)
+          assert(securities.get('signer')!.list.includes(other))
       },
     )
   })

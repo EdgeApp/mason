@@ -3893,6 +3893,14 @@ engine's cache, where the engine finds it. The keychain, the profile and
 the copy are removed afterwards, and the node keeps no identity. Its
 `testDevices.wdaBuilt` event ends the build.
 
+A build cut off by a restart or a kill is cleaned up at the node's next
+start, before it builds again: its keychain leaves the search list and is
+deleted, with the profile and the copy, and so is any other Mason keychain
+of the node's data directory still on the list. A stop ends a running build
+and waits for that cleanup, and an update waits until no build runs. Each
+keychain step has a time limit; one with no answer (a locked keychain waiting
+for a SecurityAgent prompt) fails the build with that error.
+
 The node's `wda` status in `GET /api/v2/nodes/:fingerprint/devices`:
 
 ```ts

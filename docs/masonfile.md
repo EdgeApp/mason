@@ -1496,6 +1496,14 @@ Before the stage function runs, the worker:
 - removes both when the stage ends — success, failure, cancel or crash
   recovery — so no signing material stays on the node.
 
+At its start, and before each new stage keychain, the worker also takes off
+the search list every Mason keychain under its data directory that no
+running stage owns (one an older Mason or a failed removal left), and
+deletes it: left there, a keychain locks itself after six hours, and every
+keychain search on the Mac then waits for a password prompt. Each keychain
+step has a time limit; one that gets no answer fails the stage with an error
+naming the SecurityAgent prompt instead of waiting.
+
 Any macOS node can sign without being prepared for it: no certificates,
 profiles, Apple ID or keychain setup on the node. A project can restrict
 signing to nodes with a label (for example to keep signing keys off cloud

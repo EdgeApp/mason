@@ -3154,7 +3154,10 @@ describe('Releases, install.sh and updates', function () {
         refused({ install: { kind: 'checkout', appRoot: repo } }),
         /source checkout/,
       )
-      assert.match(refused({ busy: () => true }), /stage is running/)
+      assert.match(
+        refused({ busy: () => true }),
+        /stage or a WebDriverAgent build is running/,
+      )
 
       // A system install goes to the helper, which checks the signature again.
       const user = {

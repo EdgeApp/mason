@@ -120,6 +120,7 @@ import {
   createStageKeychain,
   removeStageKeychain,
   stageKeychainPath,
+  sweepStageKeychains,
   type Command,
 } from './apple/keychain.js'
 import {
@@ -175,6 +176,10 @@ export interface WorkerOptions {
   appleExec?: Exec
   /** Runs `security` and `openssl` for stage keychains. */
   appleCommand?: Command
+  /** Whether the node's WebDriverAgent build is running, which an update also waits for. */
+  wdaBusy?: () => boolean
+  /** The worker's own log lines (the process log), apart from any stage's. */
+  log?: (line: string) => void
   /** The user's home, where Xcode reads provisioning profiles. */
   home?: string
   /** How the worker reaches Apple's upload URLs. */
@@ -318,6 +323,7 @@ export class WorkerRuntime {
     // Signing material a stage held when the worker stopped goes before anything runs.
     for (const held of this.journal.signing())
       await this.releaseSigning(held.key, held.keychain, held.profiles)
+    await this.sweepKeychains()
     for (const entry of this.journal.runs('running'))
       this.journal.finish(entry.key, {
         status: 'interrupted',
@@ -810,7 +816,8 @@ export class WorkerRuntime {
           await receiveUpdate(stream, params, {
             masterKey: () => this.options.masterKey?.(),
             version: this.options.version,
-            busy: () => this.executions.size > 0,
+            busy: () =>
+              this.executions.size > 0 || this.options.wdaBusy?.() === true,
             install,
             scratch: this.path('tmp', 'updates'),
             helperSocket: this.helperSocket,
@@ -1181,6 +1188,13 @@ export class WorkerRuntime {
       const dir = this.path('keychains')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const keychain = stageKeychainPath(dir, assignment.key)
+      // A keychain an earlier stage left would lock itself on the search
+      // list and stall every keychain search on the Mac.
+      for (const orphan of await sweepStageKeychains(
+        this.options.dir,
+        this.options.appleCommand,
+      ))
+        log(`Removed the orphaned keychain ${orphan} from the search list\n`)
       // Recorded first, so a crash before the stage ends still removes it.
       this.journal.setSigning(assignment.key, { keychain, profiles: [] })
       await createStageKeychain(
@@ -1205,6 +1219,30 @@ export class WorkerRuntime {
       }
       log(
         `Signing with ${signing.identity.name}; profiles ${signing.profiles.map((profile) => profile.name).join(', ')}\n`,
+      )
+    }
+  }
+
+  /**
+   * At start, after the journal's signing is released: Mason stage keychains
+   * under the worker's directory still on the search list (an older Mason's,
+   * or one whose removal failed) are removed, and named in the log. Only on
+   * a Mac, or with a `security` of the test's own.
+   */
+  private async sweepKeychains(): Promise<void> {
+    if (process.platform !== 'darwin' && this.options.appleCommand == null)
+      return
+    try {
+      for (const keychain of await sweepStageKeychains(
+        this.options.dir,
+        this.options.appleCommand,
+      ))
+        this.options.log?.(
+          `Removed the orphaned stage keychain ${keychain} from the search list`,
+        )
+    } catch (error) {
+      this.options.log?.(
+        `Could not check the keychain search list: ${(error as Error)?.message ?? String(error)}`,
       )
     }
   }
