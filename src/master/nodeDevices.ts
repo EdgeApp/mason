@@ -12,7 +12,10 @@ import {
   asString,
 } from 'cleaners'
 import {
+  asBrowserProbe,
   asCapturePermissionView,
+  type BrowserProbe,
+  type BrowserSet,
   type CapturePermissionView,
   asDiscoveredDevice,
   COMPUTER_DEVICE,
@@ -27,6 +30,7 @@ import {
   type NodeDevice,
   type NodeDeviceInput,
   type NodeDevicesApplied,
+  type NodeBrowsersView,
   type NodeDevicesView,
   type PushedDevice,
   type PushedSecrets,
@@ -39,6 +43,14 @@ import {
   type WdaStatus,
 } from '../shared/api/testDevices.js'
 import { version as masonVersion } from '../version.js'
+import {
+  browsersInput,
+  BrowsersRefusal,
+  defaultSettings,
+  effectiveCounts,
+  supportedSets,
+  withdrawnSets,
+} from './nodeBrowsers.js'
 import {
   apiErrors,
   authenticate,
@@ -81,6 +93,8 @@ export interface LocalTestDevices {
   endLeases(devices: string[]): Promise<unknown>
   /** Builds WebDriverAgent for the engine's shared iPhones (`testDevices.wdaBuild`). */
   wdaBuild?(request: WdaBuildRequest): Promise<unknown>
+  /** Probes the engine's browser again (`testDevices.browserCheck`). */
+  browserCheck?(): Promise<unknown>
 }
 
 /** A request a manager may correct: 400, or 404 / 409 by `status`. */
@@ -111,6 +125,8 @@ interface EngineSettings {
   adbPath?: string
   /** The master asked the node for its first-boot seed. */
   seedAsked?: boolean
+  /** The browsers the node offers: each capability set's count, 0 to 16. */
+  browsers?: Partial<Record<BrowserSet, number>>
 }
 
 const CONTROL = /[\u0000-\u001f\u007f]/
@@ -454,6 +470,10 @@ export class NodeDevices {
   private readonly reports = new Map<string, DiscoveredDevice[]>()
   /** Each node's host capture permission, from its last report that carried one. */
   private readonly captures = new Map<string, CapturePermissionView>()
+  /** Each node's browser probe, from its last report that carried one. */
+  private readonly browserProbes = new Map<string, BrowserProbe>()
+  /** Each node's last finished probe (not `checking`), which a node that goes away while checking falls back to. */
+  private readonly finishedProbes = new Map<string, BrowserProbe>()
   /**
    * Each node's physical iPhones and iPads as last reported, kept while one
    * is briefly away: `missingSince` is when a report first left it out, and
@@ -538,6 +558,14 @@ export class NodeDevices {
     registry.on('disconnected', (fingerprint: string) => {
       if (fingerprint !== this.options.fingerprint)
         this.ready.delete(fingerprint)
+      // A check cannot end while its node is away: its view goes back to
+      // the last finished probe rather than read `checking` until it
+      // reconnects.
+      if (this.browserProbes.get(fingerprint)?.state === 'checking') {
+        const finished = this.finishedProbes.get(fingerprint)
+        if (finished == null) this.browserProbes.delete(fingerprint)
+        else this.browserProbes.set(fingerprint, finished)
+      }
     })
     registry.on('removed', (fingerprint: string) => {
       if (fingerprint === this.options.fingerprint) return
@@ -574,6 +602,8 @@ export class NodeDevices {
     this.shapedOn.delete(fingerprint)
     clearTimeout(this.featuresWait.get(fingerprint))
     this.featuresWait.delete(fingerprint)
+    this.browserProbes.delete(fingerprint)
+    this.finishedProbes.delete(fingerprint)
     this.iphones.delete(fingerprint)
     clearTimeout(this.iphoneTimers.get(fingerprint))
     this.iphoneTimers.delete(fingerprint)
@@ -1025,6 +1055,7 @@ export class NodeDevices {
     })
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
+    const browsers = effectiveCounts(defaultSettings(engine.browsers))
     const stored = this.secrets()
     const secrets: PushedSecrets = {}
     const screen = stored.screens[fingerprint]
@@ -1075,6 +1106,8 @@ export class NodeDevices {
       },
       ...(engine.adbPath == null ? {} : { adbPath: engine.adbPath }),
       ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
+      // A node with no browser gets the push it got before browsers were added.
+      ...(Object.values(browsers).some((n) => n > 0) ? { browsers } : {}),
     }
   }
 
@@ -1235,6 +1268,18 @@ export class NodeDevices {
     )?.capture
     if (capture == null) this.captures.delete(fingerprint)
     else this.captures.set(fingerprint, capture)
+    // The same for the browser probe: an engine without one sends none.
+    const probe = asMaybe(asObject({ browsers: asBrowserProbe }))(
+      params,
+    )?.browsers
+    if (probe == null) {
+      this.browserProbes.delete(fingerprint)
+      this.finishedProbes.delete(fingerprint)
+    } else {
+      this.browserProbes.set(fingerprint, probe)
+      if (probe.state !== 'checking')
+        this.finishedProbes.set(fingerprint, probe)
+    }
     const seen =
       this.iphones.get(fingerprint) ??
       new Map<string, { device: DiscoveredDevice; missingSince?: number }>()
@@ -1386,16 +1431,7 @@ export class NodeDevices {
       })),
       engine: engine.adbPath == null ? {} : { adbPath: engine.adbPath },
       applied,
-      pending:
-        !node.connected ||
-        this.timers.has(fingerprint) ||
-        this.inFlight.has(fingerprint) ||
-        !this.ready.has(fingerprint) ||
-        // A node that cannot take the push (the older-node notice) is not
-        // waiting for it: the notice says what happens, and its next push
-        // once it is upgraded clears the notice.
-        (notice == null &&
-          (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0)),
+      pending: this.pending(fingerprint, node.connected),
       ...(shown == null ? {} : { notice: shown }),
       ...(Object.keys(shapingNotices.devices).length === 0
         ? {}
@@ -1403,6 +1439,128 @@ export class NodeDevices {
       ...(wda == null ? {} : { wda }),
       ...(capture == null ? {} : { capture }),
     }
+  }
+
+  /** Whether a change waits for the node: it is away, or its last push has no answer yet. */
+  private pending(fingerprint: string, connected: boolean): boolean {
+    const applied = this.applied.get(fingerprint)
+    return (
+      !connected ||
+      this.timers.has(fingerprint) ||
+      this.inFlight.has(fingerprint) ||
+      !this.ready.has(fingerprint) ||
+      // A node that cannot take the push (the older-node notice) is not
+      // waiting for it: the notice says what happens, and its next push
+      // once it is upgraded clears the notice.
+      (!this.notices.has(fingerprint) &&
+        (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0))
+    )
+  }
+
+  /** `GET /api/v2/nodes/:fingerprint/browsers`. */
+  browsersView(fingerprint: string): NodeBrowsersView {
+    const node = this.target(fingerprint)
+    const probe = this.browserProbes.get(fingerprint) ?? null
+    const sets = defaultSettings(this.engineSettings(fingerprint).browsers)
+    const supported = supportedSets(probe)
+    const notice = this.notices.get(fingerprint)
+    return {
+      node,
+      probe,
+      sets,
+      supported,
+      withdrawn: withdrawnSets(sets, supported, probe),
+      total: Object.values(effectiveCounts(sets, supported)).reduce(
+        (sum, n) => sum + n,
+        0,
+      ),
+      applied: this.applied.get(fingerprint) ?? null,
+      pending: this.pending(fingerprint, node.connected),
+      ...(notice == null ? {} : { notice }),
+    }
+  }
+
+  /**
+   * `PUT /api/v2/nodes/:fingerprint/browsers`: every set's setting, checked
+   * against the node's last probe, saved with one audit row, then pushed.
+   */
+  setBrowsers(
+    actor: Actor,
+    fingerprint: string,
+    body: unknown,
+  ): NodeBrowsersView {
+    const node = this.target(fingerprint)
+    const probe = this.browserProbes.get(fingerprint) ?? null
+    let sets: ReturnType<typeof browsersInput>
+    try {
+      sets = browsersInput(
+        body,
+        defaultSettings(this.engineSettings(fingerprint).browsers),
+        supportedSets(probe),
+        { name: node.name, probe },
+      )
+    } catch (error) {
+      if (error instanceof BrowsersRefusal)
+        throw new NodeDevicesRefusal(error.message)
+      throw error
+    }
+    this.options.master.transaction(() => {
+      this.saveEngine(fingerprint, {
+        ...this.engineSettings(fingerprint),
+        browsers: sets,
+      })
+      this.options.master.audit(
+        actor,
+        'testDevices.config',
+        `${fingerprint}/browsers`,
+      )
+    })
+    this.schedulePush(fingerprint)
+    return this.browsersView(fingerprint)
+  }
+
+  /**
+   * `POST /api/v2/nodes/:fingerprint/browsers/check`: the node's engine
+   * probes its browser again; the view shows `checking` until a report
+   * carries the result. A node that is away is a 409, and so is one on an
+   * older Mason, with the older-node notice.
+   */
+  async checkBrowsers(fingerprint: string): Promise<NodeBrowsersView> {
+    const node = this.target(fingerprint)
+    if (!node.connected)
+      throw new NodeDevicesRefusal(
+        `${node.name} is not connected, so its browser cannot be checked now`,
+        409,
+      )
+    const older = new NodeDevicesRefusal(
+      `This node runs Mason ${node.version ?? '?'}; its browser can be checked after it is upgraded`,
+      409,
+    )
+    const own = fingerprint === this.options.fingerprint
+    const link = own ? undefined : this.options.registry.link(fingerprint)
+    if (own ? this.local?.browserCheck == null : link == null)
+      throw own
+        ? older
+        : new NodeDevicesRefusal(
+            `${node.name} is not connected, so its browser cannot be checked now`,
+            409,
+          )
+    let answer: unknown
+    try {
+      answer = own
+        ? await this.local!.browserCheck!()
+        : await link!.request('testDevices.browserCheck', {})
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'not_allowed')
+        throw older
+      throw error
+    }
+    // The engine's own answer: `checking` while its probe runs, or the
+    // state it kept when it started none. The node's next report carries
+    // the result (it always sends one after a Re-check).
+    const answered = asMaybe(asObject({ probe: asBrowserProbe }))(answer)?.probe
+    if (answered != null) this.browserProbes.set(fingerprint, answered)
+    return this.browsersView(fingerprint)
   }
 
   /**
@@ -1824,6 +1982,33 @@ export class NodeDevices {
       ),
     )
     router.use([base, `${base}/:id`], apiErrors)
+    const browsers = '/api/v2/nodes/:fingerprint/browsers'
+    router.use(
+      [browsers, `${browsers}/check`],
+      express.json({ limit: '64kb' }),
+      authenticate(credentials),
+    )
+    router.get(
+      browsers,
+      refusals((req, res) => {
+        manager(res)
+        return this.browsersView(node(req))
+      }),
+    )
+    router.put(
+      browsers,
+      refusals((req, res) =>
+        this.setBrowsers(manager(res), node(req), req.body),
+      ),
+    )
+    router.post(
+      `${browsers}/check`,
+      refusals(async (req, res) => {
+        manager(res)
+        return await this.checkBrowsers(node(req))
+      }),
+    )
+    router.use([browsers, `${browsers}/check`], apiErrors)
     return router
   }
 }

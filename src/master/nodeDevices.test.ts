@@ -18,12 +18,19 @@ import type {
   TestDevicesConfig,
 } from '../shared/api/testDevices.js'
 import { controlRequest } from '../node/control.js'
-import { asNodeDevicesView } from '../shared/api/testDevices.js'
+import {
+  asNodeBrowsersView,
+  asNodeDevicesView,
+  nodeBrowsersCheckPath,
+  nodeBrowsersPath,
+} from '../shared/api/testDevices.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import {
+  fakeAdminRequests,
   fakeEngineBinary,
   fakeEngineStarts,
   setFakeAdminListing,
+  setFakeBrowsers,
 } from '../test/fakeEngine.js'
 import { MasterDatabase } from './database.js'
 import {
@@ -1624,6 +1631,386 @@ describe('Node device configuration on the master', function () {
       assert.equal(count(), before)
       u.devices.stop()
     })
+
+    describe('browsers', function () {
+      const MAC_PROBE = {
+        state: 'ok',
+        source: 'chrome',
+        browser: 'Chrome/131.0.6778.86',
+        binary: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        renderer: 'ANGLE Metal Renderer',
+        gpu: true,
+        videoDecode: true,
+        hevc: true,
+        checkedAt: '2026-12-10T12:00:00Z',
+      }
+      const ALL = { generic: 2, gpu: 1, videoDecode: 1, hevc: 1 }
+      const reporter =
+        (u: Unit, link: FakeLink) =>
+        (params: unknown): void => {
+          u.devices.methods().events['testDevices.discovered']!(
+            params,
+            link as unknown as Link,
+          )
+        }
+
+      it('U29: the push carries browsers only when a count is above 0; a node with none gets exactly the push it got before', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w')
+        const base = u.devices.configFor('mldsa65:w', 7)
+        assert.deepEqual(base, {
+          revision: 7,
+          devices: [],
+          engine: {
+            leaseMaxSeconds: 28800,
+            reservationLeadSeconds: 86400,
+            installAppHosts: [],
+          },
+        })
+        reporter(u, link)({ devices: [], browsers: MAC_PROBE })
+        // Every set at 0 (off): still the base push.
+        u.devices.setBrowsers(manager, 'mldsa65:w', { sets: { gpu: 0 } })
+        assert.deepEqual(u.devices.configFor('mldsa65:w', 7), base)
+        u.devices.setBrowsers(manager, 'mldsa65:w', { sets: ALL })
+        assert.deepEqual(u.devices.configFor('mldsa65:w', 7), {
+          ...base,
+          browsers: { generic: 2, gpu: 1, videoDecode: 1, hevc: 1 },
+        })
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.deepEqual(u.pushes(link).at(-1)!.browsers, {
+          generic: 2,
+          gpu: 1,
+          videoDecode: 1,
+          hevc: 1,
+        })
+        // A set the probe stopped detecting is still pushed as stored: the
+        // engine withdraws it by its own probe.
+        reporter(
+          u,
+          link,
+        )({
+          devices: [],
+          browsers: { ...MAC_PROBE, hevc: false },
+        })
+        assert.deepEqual(u.devices.configFor('mldsa65:w', 8).browsers, {
+          generic: 2,
+          gpu: 1,
+          videoDecode: 1,
+          hevc: 1,
+        })
+        u.devices.stop()
+      })
+
+      it('U30, U31: PUT stores the sets with one audit row and one push; the view shows the probe, support, total, withdrawn and pending', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w')
+        // Before any report: no probe, Generic only.
+        const first = u.devices.browsersView('mldsa65:w')
+        assert.equal(first.probe, null)
+        assert.deepEqual(first.supported, ['generic'])
+        assert.equal(first.total, 0)
+        assert.equal(first.sets.hevc, 0)
+        reporter(u, link)({ devices: [], browsers: MAC_PROBE })
+        const pushesBefore = u.pushes(link).length
+        const audits = (): number =>
+          (
+            u.database.db
+              .prepare(
+                "SELECT count(*) n FROM audit WHERE action='testDevices.config' AND target='mldsa65:w/browsers'",
+              )
+              .get() as { n: number }
+          ).n
+        const edits = u.edits.count
+        const saved = u.devices.setBrowsers(manager, 'mldsa65:w', {
+          sets: ALL,
+        })
+        assert.equal(audits(), 1)
+        assert.equal(u.edits.count, edits + 1)
+        assert.deepEqual(saved.sets, ALL)
+        assert.equal(saved.total, 5)
+        assert.equal(saved.pending, true)
+        assert.deepEqual(saved.withdrawn, [])
+        assert.deepEqual(saved.supported, [
+          'generic',
+          'gpu',
+          'videoDecode',
+          'hevc',
+        ])
+        // The probe as the master keeps it: no binary path.
+        assert.equal(
+          (saved.probe as unknown as Record<string, unknown>).binary,
+          undefined,
+        )
+        assert.equal(saved.probe?.browser, 'Chrome/131.0.6778.86')
+        const stored = JSON.parse(
+          (
+            u.database.db
+              .prepare(
+                "SELECT settings FROM node_engines WHERE node='mldsa65:w'",
+              )
+              .get() as { settings: string }
+          ).settings,
+        ) as { browsers: unknown; seedAsked: boolean }
+        assert.deepEqual(stored.browsers, ALL)
+        assert.equal(stored.seedAsked, true)
+        await sleep(PUSH_DEBOUNCE_MS + 150)
+        assert.equal(u.pushes(link).length, pushesBefore + 1, 'one push')
+        assert.equal(u.devices.browsersView('mldsa65:w').pending, false)
+        // The probe stops detecting HEVC: withdrawn, its count kept.
+        reporter(
+          u,
+          link,
+        )({
+          devices: [],
+          browsers: { ...MAC_PROBE, videoDecode: false, hevc: false },
+        })
+        const withdrawn = u.devices.browsersView('mldsa65:w')
+        assert.deepEqual(withdrawn.withdrawn, [
+          { set: 'videoDecode', count: 1, missing: ['videoDecode'] },
+          { set: 'hevc', count: 1, missing: ['videoDecode', 'hevc'] },
+        ])
+        assert.equal(withdrawn.total, 3)
+        assert.deepEqual(withdrawn.sets, ALL)
+        // Saving the withdrawn sets unchanged passes; raising one does not.
+        u.devices.setBrowsers(manager, 'mldsa65:w', {
+          sets: { ...ALL, gpu: 4 },
+        })
+        assert.throws(
+          () =>
+            u.devices.setBrowsers(manager, 'mldsa65:w', {
+              sets: { ...ALL, hevc: 2 },
+            }),
+          (error: NodeDevicesRefusal) =>
+            error.status === 400 &&
+            error.message ===
+              'w does not detect video decode and HEVC; Re-check if that has changed',
+        )
+        assert.throws(
+          () =>
+            u.devices.setBrowsers(manager, 'mldsa65:w', {
+              sets: { hevc: 17 },
+            }),
+          /sets\.hevc is a whole number from 0 to 16; 0 is off$/,
+        )
+        assert.equal(audits(), 2, 'a refused change writes nothing')
+        assert.throws(
+          () => u.devices.browsersView('mldsa65:none'),
+          (error: NodeDevicesRefusal) => error.status === 404,
+        )
+        u.devices.stop()
+      })
+
+      it('U32: Re-check asks a connected node and shows checking; away or older nodes get 409; the master asks its own engine in process', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w', (method, params) =>
+          method === 'testDevices.config'
+            ? {
+                revision: (params as TestDevicesConfig).revision,
+                appliedAt: 1,
+              }
+            : method === 'testDevices.seed'
+              ? { seed: null }
+              : method === 'testDevices.browserCheck'
+                ? {
+                    ok: true,
+                    probe: { ...MAC_PROBE, state: 'checking' },
+                    supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+                    counts: {},
+                    offered: 0,
+                  }
+                : {},
+        )
+        const checked = await u.devices.checkBrowsers('mldsa65:w')
+        assert.equal(checked.probe?.state, 'checking')
+        assert.equal(checked.probe?.gpu, true)
+        assert.deepEqual(
+          link.requests.filter((r) => r.method === 'testDevices.browserCheck'),
+          [{ method: 'testDevices.browserCheck', params: {} }],
+        )
+        // A node whose answer carries no probe keeps its last one as it
+        // was: no check is known to run, so the view never reads checking
+        // for a check that cannot end.
+        const bare = await u.connect('mldsa65:b', (method) =>
+          method === 'testDevices.seed' ? { seed: null } : {},
+        )
+        reporter(u, bare)({ devices: [], browsers: MAC_PROBE })
+        const kept = await u.devices.checkBrowsers('mldsa65:b')
+        assert.equal(kept.probe?.state, 'ok')
+        assert.equal(kept.probe?.hevc, true)
+        // The engine's answer is stored as it says: one that started no
+        // probe answers its last result, which stays.
+        const idle = await u.connect('mldsa65:i', (method) =>
+          method === 'testDevices.seed'
+            ? { seed: null }
+            : method === 'testDevices.browserCheck'
+              ? { ok: true, probe: { ...MAC_PROBE, state: 'noBrowser' } }
+              : {},
+        )
+        reporter(u, idle)({ devices: [], browsers: MAC_PROBE })
+        assert.equal(
+          (await u.devices.checkBrowsers('mldsa65:i')).probe?.state,
+          'noBrowser',
+        )
+        // Never probed: no probe yet, Generic configurable.
+        await u.connect('mldsa65:n', (method) =>
+          method === 'testDevices.seed' ? { seed: null } : {},
+        )
+        const fresh = await u.devices.checkBrowsers('mldsa65:n')
+        assert.equal(fresh.probe, null)
+        assert.deepEqual(fresh.supported, ['generic'])
+        // Away: 409.
+        u.registry.nodes.get('mldsa65:w')!.connected = false
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:w'),
+          (error: NodeDevicesRefusal) =>
+            error.status === 409 &&
+            error.message ===
+              'w is not connected, so its browser cannot be checked now',
+        )
+        u.registry.nodes.get('mldsa65:w')!.connected = true
+        u.registry.links.delete('mldsa65:w')
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:w'),
+          (error: NodeDevicesRefusal) => error.status === 409,
+        )
+        // An older node: 409 with the older-node notice.
+        await u.connect('mldsa65:old', (method) => {
+          if (method === 'testDevices.seed') return { seed: null }
+          throw new LinkError('no such method', 'not_allowed')
+        })
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:old'),
+          (error: NodeDevicesRefusal) =>
+            error.status === 409 &&
+            error.message ===
+              'This node runs Mason 2.0.0; its browser can be checked after it is upgraded',
+        )
+        // Any other failure is the node's error, passed on.
+        await u.connect('mldsa65:err', (method) => {
+          if (method === 'testDevices.seed') return { seed: null }
+          if (method === 'testDevices.browserCheck')
+            throw new LinkError('The engine did not check its browser')
+          return { revision: 1, appliedAt: 1 }
+        })
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:err'),
+          (error: Error) =>
+            error instanceof LinkError &&
+            error.message === 'The engine did not check its browser',
+        )
+        // The master's own engine: in process; one without the method is older.
+        assert.equal(
+          u.devices.browsersView('mldsa65:master').node.role,
+          'master',
+        )
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:master'),
+          (error: NodeDevicesRefusal) => error.status === 409,
+        )
+        const asked: string[] = []
+        await u.devices.attachLocal({
+          apply: async (config) =>
+            await Promise.resolve({ revision: config.revision, appliedAt: 1 }),
+          seed: async () => await Promise.resolve({ seed: null }),
+          endLeases: async () => await Promise.resolve({}),
+        })
+        await assert.rejects(
+          u.devices.checkBrowsers('mldsa65:master'),
+          (error: NodeDevicesRefusal) =>
+            error.status === 409 && /Mason .*upgraded/.test(error.message),
+        )
+        await u.devices.attachLocal({
+          apply: async (config) =>
+            await Promise.resolve({ revision: config.revision, appliedAt: 1 }),
+          seed: async () => await Promise.resolve({ seed: null }),
+          endLeases: async () => await Promise.resolve({}),
+          browserCheck: async () => {
+            asked.push('check')
+            return await Promise.resolve({
+              ok: true,
+              probe: { ...MAC_PROBE, state: 'checking' },
+            })
+          },
+        })
+        const own = await u.devices.checkBrowsers('mldsa65:master')
+        assert.deepEqual(asked, ['check'])
+        assert.equal(own.probe?.state, 'checking')
+        u.devices.stop()
+      })
+
+      it('a node that goes away while checking falls back to its last finished probe, or to none', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w', (method) =>
+          method === 'testDevices.seed'
+            ? { seed: null }
+            : method === 'testDevices.browserCheck'
+              ? { ok: true, probe: { ...MAC_PROBE, state: 'checking' } }
+              : {},
+        )
+        const report = reporter(u, link)
+        report({ devices: [], browsers: MAC_PROBE })
+        report({ devices: [], browsers: { ...MAC_PROBE, state: 'checking' } })
+        assert.equal(
+          (await u.devices.checkBrowsers('mldsa65:w')).probe?.state,
+          'checking',
+        )
+        u.registry.nodes.get('mldsa65:w')!.connected = false
+        u.registry.emit('disconnected', 'mldsa65:w')
+        const away = u.devices.browsersView('mldsa65:w')
+        assert.equal(away.probe?.state, 'ok')
+        assert.equal(away.probe?.hevc, true)
+        // A node whose first probe was still running when it went: none.
+        u.registry.nodes.get('mldsa65:w')!.connected = true
+        const fresh = await u.connect('mldsa65:f', (method) =>
+          method === 'testDevices.seed'
+            ? { seed: null }
+            : method === 'testDevices.browserCheck'
+              ? {
+                  ok: true,
+                  probe: {
+                    state: 'checking',
+                    gpu: false,
+                    videoDecode: false,
+                    hevc: false,
+                  },
+                }
+              : {},
+        )
+        void fresh
+        await u.devices.checkBrowsers('mldsa65:f')
+        u.registry.emit('disconnected', 'mldsa65:f')
+        assert.equal(u.devices.browsersView('mldsa65:f').probe, null)
+        // A finished probe is not touched by a disconnect.
+        report({ devices: [], browsers: MAC_PROBE })
+        u.registry.emit('disconnected', 'mldsa65:w')
+        assert.equal(u.devices.browsersView('mldsa65:w').probe?.state, 'ok')
+        u.devices.stop()
+      })
+
+      it('U33: a malformed probe in a report keeps the devices and drops the probe; removal forgets it', async () => {
+        const u = unit()
+        const link = await u.connect('mldsa65:w')
+        const report = reporter(u, link)
+        report({ devices: [{ id: 'a' }], browsers: MAC_PROBE })
+        assert.equal(u.devices.browsersView('mldsa65:w').probe?.state, 'ok')
+        report({ devices: [{ id: 'a' }], browsers: { state: 'sleeping' } })
+        assert.equal(u.devices.browsersView('mldsa65:w').probe, null)
+        assert.deepEqual(
+          u.devices.view('mldsa65:w').discovered.map((d) => d.id),
+          ['a'],
+        )
+        // An older node's report: none.
+        report({ devices: [], browsers: MAC_PROBE })
+        report({ devices: [] })
+        assert.equal(u.devices.browsersView('mldsa65:w').probe, null)
+        report({ devices: [], browsers: MAC_PROBE })
+        u.registry.emit('removed', 'mldsa65:w')
+        u.registry.nodes.delete('mldsa65:w')
+        u.registry.add('mldsa65:w')
+        assert.equal(u.devices.browsersView('mldsa65:w').probe, null)
+        u.devices.stop()
+      })
+    })
   })
 
   describe('on a cluster', function () {
@@ -2082,6 +2469,134 @@ describe('Node device configuration on the master', function () {
       assert.deepEqual(audit, [{ target: fp, via: `node:${fp}` }])
       await c.until(() => shared(name) === 2 || undefined, 5000, 'the push')
       await c.stopWorker(name)
+    })
+
+    it('U30, U37: browsers on a worker: the probe reaches the master, a PUT reaches config.json, Re-check reaches the engine; 403 and 404', async () => {
+      const fp = c.fingerprint('w1')
+      const path1 = nodeBrowsersPath(fp)
+      setFakeBrowsers(home('w1'), {
+        probe: {
+          state: 'ok',
+          source: 'chrome',
+          browser: 'Chrome/131.0.6778.86',
+          binary: '/opt/chrome',
+          gpu: true,
+          videoDecode: true,
+          hevc: false,
+          checkedAt: '2026-12-10T12:00:00Z',
+        },
+        supported: ['generic', 'gpu', 'videoDecode'],
+        counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+        offered: 0,
+      })
+      await c.until(
+        () => c.master.master!.nodeDevices.browsersView(fp).probe ?? undefined,
+        20_000,
+        'the probe in a report',
+      )
+      const got = await c.api('GET', path1, undefined, keys.manager)
+      assert.equal(got.status, 200, got.text)
+      const view = asNodeBrowsersView(got.json)
+      assert.deepEqual(view.supported, ['generic', 'gpu', 'videoDecode'])
+      assert.equal(view.probe?.browser, 'Chrome/131.0.6778.86')
+      assert.equal(got.json.probe.binary, undefined)
+      const put = await c.api(
+        'PUT',
+        path1,
+        {
+          sets: { generic: 2, videoDecode: 3 },
+        },
+        keys.manager,
+      )
+      assert.equal(put.status, 200, put.text)
+      assert.equal(asNodeBrowsersView(put.json).total, 5)
+      await c.until(
+        () =>
+          existsSync(path.join(home('w1'), 'config.json')) &&
+          config('w1').browsers != null
+            ? true
+            : undefined,
+        5000,
+        'the browsers push',
+      )
+      assert.deepEqual(config('w1').browsers, {
+        generic: 2,
+        gpu: 0,
+        videoDecode: 3,
+        hevc: 0,
+      })
+      const refused = await c.api(
+        'PUT',
+        path1,
+        { sets: { hevc: 1 } },
+        keys.manager,
+      )
+      assert.deepEqual(
+        [refused.status, refused.json],
+        [
+          400,
+          {
+            error: 'w1 does not detect HEVC; Re-check if that has changed',
+          },
+        ],
+      )
+      const check = await c.api(
+        'POST',
+        nodeBrowsersCheckPath(fp),
+        undefined,
+        keys.manager,
+      )
+      assert.equal(check.status, 200, check.text)
+      assert.equal(asNodeBrowsersView(check.json).probe?.state, 'checking')
+      assert.ok(
+        fakeAdminRequests(home('w1')).some(
+          (r) => r.method === 'POST' && r.url === '/v1/host/browsers/check',
+        ),
+        "Re-check reached the worker's engine",
+      )
+      const tester = await c.api('PUT', path1, { sets: {} }, keys.tester)
+      assert.equal(tester.status, 403)
+      const testerCheck = await c.api(
+        'POST',
+        nodeBrowsersCheckPath(fp),
+        undefined,
+        keys.tester,
+      )
+      assert.equal(testerCheck.status, 403)
+      const missing = await c.api(
+        'GET',
+        nodeBrowsersPath('mldsa65:none'),
+        undefined,
+        keys.manager,
+      )
+      assert.deepEqual(
+        [missing.status, missing.json],
+        [404, { error: 'No node has that fingerprint' }],
+      )
+      // `master` names the master's own engine.
+      const own = await c.api(
+        'GET',
+        nodeBrowsersPath('master'),
+        undefined,
+        keys.manager,
+      )
+      assert.equal(own.status, 200, own.text)
+      assert.equal(asNodeBrowsersView(own.json).node.role, 'master')
+      // Every count back to 0: the block goes from config.json. (A set
+      // left out would keep its count.)
+      const off = await c.api(
+        'PUT',
+        path1,
+        { sets: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 } },
+        keys.manager,
+      )
+      assert.equal(off.status, 200, off.text)
+      await c.until(
+        () => (config('w1').browsers == null ? true : undefined),
+        5000,
+        'the block removed',
+      )
+      setFakeBrowsers(home('w1'), undefined)
     })
   })
 })

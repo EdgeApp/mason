@@ -1699,6 +1699,9 @@ describe('Master sign-in, setup, people and permissions', function () {
       'PUT /api/v2/nodes/:fingerprint/devices': 'testDevices.manage',
       'PUT /api/v2/nodes/:fingerprint/devices/:id': 'testDevices.manage',
       'DELETE /api/v2/nodes/:fingerprint/devices/:id': 'testDevices.manage',
+      'GET /api/v2/nodes/:fingerprint/browsers': 'testDevices.manage',
+      'PUT /api/v2/nodes/:fingerprint/browsers': 'testDevices.manage',
+      'POST /api/v2/nodes/:fingerprint/browsers/check': 'testDevices.manage',
       // Build WebDriverAgent again (wda.test.ts).
       'POST /api/v2/nodes/:fingerprint/wda/build': 'testDevices.manage',
       // Lease holders' names (principals.test.ts).

@@ -14,6 +14,7 @@ import {
 import path from 'node:path'
 import { afterEach, describe, it } from 'mocha'
 import type {
+  BrowserProbe,
   CapturePermissionView,
   DiscoveredDevice,
   TestDevicesConfig,
@@ -28,6 +29,7 @@ import {
   fakeEngineStarts,
   setFakeAdminListing,
   setFakeAdminListingBody,
+  setFakeBrowsers,
   setFakeCapturePermission,
 } from '../test/fakeEngine.js'
 import { stageKeychainLimits } from '../worker/apple/keychain.js'
@@ -101,6 +103,8 @@ interface Harness {
   reports: DiscoveredDevice[][]
   /** Each report's capture permission, beside `reports`. */
   captures: Array<CapturePermissionView | undefined>
+  /** Each report's browser probe, beside `reports`. */
+  browsers: Array<BrowserProbe | undefined>
   lines: string[]
   /** Whether reports reach the master (the link is up). */
   linked: { up: boolean }
@@ -144,6 +148,7 @@ async function harness(
   const lines: string[] = []
   const reports: DiscoveredDevice[][] = []
   const captures: Array<CapturePermissionView | undefined> = []
+  const browsers: Array<BrowserProbe | undefined> = []
   const linked = { up: true }
   const holder: { node?: TestDevicesNode } = {}
   const engine = new EngineSupervisor(
@@ -160,10 +165,11 @@ async function harness(
   const node = new TestDevicesNode({
     dir,
     engine: (): EngineSupervisor => engine,
-    report: (devices, capture): boolean => {
+    report: (devices, capture, probe): boolean => {
       if (!linked.up) return false
       reports.push(devices)
       captures.push(capture)
+      browsers.push(probe)
       return true
     },
     log: (line): void => {
@@ -179,7 +185,17 @@ async function harness(
     ...(options.applied == null ? {} : { applied: options.applied }),
   })
   holder.node = node
-  const h = { dir, home, engine, node, reports, captures, lines, linked }
+  const h = {
+    dir,
+    home,
+    engine,
+    node,
+    reports,
+    captures,
+    browsers,
+    lines,
+    linked,
+  }
   running.push(h)
   if (options.start !== false) {
     node.start()
@@ -1372,6 +1388,295 @@ describe("A node's device configuration", function () {
     })
   })
 
+  it('U34: a push with browsers writes the block, none leaves config.json as before; state.json and a local edit keep it', async () => {
+    const h = await harness('browsers-apply')
+    const file = path.join(h.home, 'config.json')
+    const devices = [{ id: 'w-1', offered: true }]
+    await h.node.apply(config(1, { devices }))
+    const base = readFileSync(file, 'utf8')
+    assert.equal(json(file).browsers, undefined)
+    // All zeros: byte for byte the file without browsers.
+    await h.node.apply(
+      config(2, {
+        devices,
+        browsers: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+      }),
+    )
+    assert.equal(readFileSync(file, 'utf8'), base)
+    await h.node.apply(
+      config(3, {
+        devices,
+        browsers: { generic: 2, gpu: 0, videoDecode: 1, hevc: 1 },
+      }),
+    )
+    const good = readFileSync(file, 'utf8')
+    assert.deepEqual(json(file).browsers, {
+      generic: 2,
+      gpu: 0,
+      videoDecode: 1,
+      hevc: 1,
+    })
+    assert.deepEqual(
+      json(path.join(testDevicesDir(h.dir), 'state.json')).browsers,
+      { generic: 2, gpu: 0, videoDecode: 1, hevc: 1 },
+    )
+    // A missing key reads 0, as the engine reads it.
+    await h.node.apply(
+      config(4, {
+        devices,
+        browsers: { gpu: 1 } as unknown as TestDevicesConfig['browsers'],
+      }),
+    )
+    assert.deepEqual(json(file).browsers, {
+      generic: 0,
+      gpu: 1,
+      videoDecode: 0,
+      hevc: 0,
+    })
+    await h.node.apply(
+      config(5, {
+        devices,
+        browsers: { generic: 2, gpu: 0, videoDecode: 1, hevc: 1 },
+      }),
+    )
+    assert.equal(readFileSync(file, 'utf8'), good)
+    // A local edit of the block is undone at the next start, from state.json.
+    writeFileSync(
+      file,
+      JSON.stringify({ ...json(file), browsers: { hevc: 16 } }),
+      { mode: 0o600 },
+    )
+    await h.engine.stop()
+    const again = new TestDevicesNode({
+      dir: h.dir,
+      engine: (): EngineSupervisor => h.engine,
+      report: (): boolean => true,
+      log: (line): void => {
+        h.lines.push(line)
+      },
+    })
+    again.start()
+    assert.equal(readFileSync(file, 'utf8'), good)
+    // Back to none: the block goes.
+    await again.apply(config(6, { devices }))
+    assert.equal(readFileSync(file, 'utf8'), base)
+    await again.stop()
+  })
+
+  it('refuses a push whose browser count is not a whole number from 0 to 16, and keeps config.json', async () => {
+    const h = await harness('browsers-counts')
+    const file = path.join(h.home, 'config.json')
+    const devices = [{ id: 'w-1', offered: true }]
+    await h.node.apply(
+      config(1, {
+        devices,
+        browsers: { generic: 16, gpu: 0, videoDecode: 0, hevc: 1 },
+      }),
+    )
+    const good = readFileSync(file, 'utf8')
+    let revision = 2
+    for (const bad of [-1, 1.5, 17, 20, Number.NaN, '2']) {
+      await assert.rejects(
+        h.node.apply(
+          config(revision++, {
+            devices,
+            browsers: {
+              generic: 1,
+              gpu: bad,
+              videoDecode: 0,
+              hevc: 0,
+            } as unknown as TestDevicesConfig['browsers'],
+          }),
+        ),
+        /gpu/,
+        String(bad),
+      )
+      assert.equal(readFileSync(file, 'utf8'), good, String(bad))
+    }
+  })
+
+  it('U35: reports the engine’s probe beside its devices, a probe change alone reports, none from an engine without browsers; browser devices stay off the report', async () => {
+    const probe = {
+      state: 'ok',
+      source: 'chrome',
+      browser: 'Chrome/131.0.6778.86',
+      binary: '/opt/chrome',
+      fingerprint: 'Chrome/131|1|2|3',
+      gpu: true,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-10T12:00:00Z',
+    }
+    const h = await harness('browsers-report', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, {
+          devices: [
+            { id: 'w-1@${name}', platform: 'mock' },
+            {
+              id: 'browser-gpu-1@${name}',
+              platform: 'web',
+              kind: 'browser',
+              features: ['gpu'],
+            },
+          ],
+        })
+        setFakeBrowsers(home, {
+          probe,
+          supported: ['generic', 'gpu'],
+          counts: { generic: 0, gpu: 1, videoDecode: 0, hevc: 0 },
+          offered: 1,
+        })
+      },
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.deepEqual(h.reports[0], [{ id: 'w-1', platform: 'mock' }])
+    assert.deepEqual(JSON.parse(JSON.stringify(h.browsers[0])), {
+      state: 'ok',
+      source: 'chrome',
+      browser: 'Chrome/131.0.6778.86',
+      gpu: true,
+      videoDecode: false,
+      hevc: false,
+      checkedAt: '2026-12-10T12:00:00Z',
+    })
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          discoveredReport(h.reports[0]!, undefined, h.browsers[0]),
+        ),
+      ),
+      {
+        devices: [{ id: 'w-1', platform: 'mock' }],
+        browsers: JSON.parse(JSON.stringify(h.browsers[0])),
+      },
+    )
+    // The probe changes, the devices do not: a report.
+    setFakeBrowsers(h.home, { probe: { ...probe, state: 'checking' } })
+    await until(() => h.reports.length === 2, 5000, 'the probe’s report')
+    assert.equal(h.browsers[1]?.state, 'checking')
+    // An engine without browsers (UNSUPPORTED): no probe.
+    setFakeBrowsers(h.home, undefined)
+    await until(() => h.reports.length === 3, 5000, 'the report without one')
+    assert.equal(h.browsers[2], undefined)
+    // One that has not probed yet (probe null): none either.
+    setFakeBrowsers(h.home, { probe: null, supported: [] })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(h.reports.length, 3, 'nothing changed')
+  })
+
+  it('7.harness-review.3: a failed probe read reports the last probe again; only UNSUPPORTED clears it', async () => {
+    const probe = { state: 'ok', gpu: true, videoDecode: false, hevc: false }
+    const h = await harness('browsers-failed-read', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, {
+          devices: [{ id: 'w-1@${name}', platform: 'mock' }],
+        })
+        setFakeBrowsers(home, { probe, supported: ['generic', 'gpu'] })
+      },
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.equal(h.browsers[0]?.state, 'ok')
+    // The read fails while the devices change: the report keeps the probe.
+    setFakeBrowsers(h.home, { fail: 500 })
+    setFakeAdminListing(h.home, {
+      devices: [
+        { id: 'w-1@${name}', platform: 'mock' },
+        { id: 'w-2@${name}', platform: 'mock' },
+      ],
+    })
+    await until(() => h.reports.length === 2, 5000, 'the devices’ report')
+    assert.deepEqual(JSON.parse(JSON.stringify(h.browsers[1])), probe)
+    // An engine without browsers clears it.
+    setFakeBrowsers(h.home, undefined)
+    await until(() => h.reports.length === 3, 5000, 'the report without one')
+    assert.equal(h.browsers[2], undefined)
+  })
+
+  it('8.harness-review.5: a 200 whose probe does not clean keeps the last probe; one with no probe clears it', async () => {
+    const probe = { state: 'ok', gpu: true, videoDecode: false, hevc: false }
+    const h = await harness('browsers-unclean-probe', {
+      before: ({ home }) => {
+        setFakeAdminListing(home, {
+          devices: [{ id: 'w-1@${name}', platform: 'mock' }],
+        })
+        setFakeBrowsers(home, { probe, supported: ['generic', 'gpu'] })
+      },
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.equal(h.browsers[0]?.state, 'ok')
+    // A newer engine's probe that does not clean: the report keeps it.
+    setFakeBrowsers(h.home, {
+      probe: { state: 'warming', gpu: 'yes' },
+      supported: ['generic'],
+    })
+    setFakeAdminListing(h.home, {
+      devices: [
+        { id: 'w-1@${name}', platform: 'mock' },
+        { id: 'w-2@${name}', platform: 'mock' },
+      ],
+    })
+    await until(() => h.reports.length === 2, 5000, 'the devices’ report')
+    assert.deepEqual(JSON.parse(JSON.stringify(h.browsers[1])), probe)
+    // An engine that has not probed (probe: null) clears it.
+    setFakeBrowsers(h.home, { probe: null, supported: [] })
+    await until(() => h.reports.length === 3, 5000, 'the report without one')
+    assert.equal(h.browsers[2], undefined)
+  })
+
+  it('U36: Re-check POSTs the engine’s check on the admin socket and answers its body; an engine without browsers or none at all refuses', async () => {
+    const h = await harness('browsers-check', {
+      before: ({ home }) =>
+        setFakeBrowsers(home, {
+          probe: { state: 'ok', gpu: true, videoDecode: true, hevc: true },
+          supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+          counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+          offered: 0,
+        }),
+    })
+    const answer = (await h.node.browserCheck()) as {
+      ok: boolean
+      probe: { state: string }
+    }
+    assert.equal(answer.ok, true)
+    assert.equal(answer.probe.state, 'checking')
+    assert.deepEqual(
+      fakeAdminRequests(h.home)
+        .filter((r) => r.url === '/v1/host/browsers/check')
+        .map((r) => r.method),
+      ['POST'],
+    )
+    const methods = h.node.methods()
+    assert.equal(
+      (
+        (await methods.requests!['testDevices.browserCheck']!(
+          {},
+          undefined as never,
+        )) as {
+          probe: { state: string }
+        }
+      ).probe.state,
+      'checking',
+    )
+    // After a check the next report goes out even when it reads as the
+    // last one did, so the master never stays on checking.
+    await until(() => h.reports.length >= 1, 10_000, 'a report')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const before = h.reports.length
+    await h.node.browserCheck()
+    await until(
+      () => h.reports.length > before,
+      5000,
+      'the report after the check',
+    )
+    setFakeBrowsers(h.home, undefined)
+    await assert.rejects(
+      h.node.browserCheck(),
+      /^Error: The engine did not check its browser: this daemon has no browser devices/,
+    )
+    await h.engine.stop()
+    await assert.rejects(h.node.browserCheck(), /runs no device engine/)
+  })
+
   it('a node without an engine refuses a push', async () => {
     const dir = root('td-none-')
     const node = new TestDevicesNode({
@@ -1382,6 +1687,7 @@ describe("A node's device configuration", function () {
     })
     await assert.rejects(node.apply(config(1)), /runs no device engine/)
     await assert.rejects(node.endLeases(['x']), /runs no device engine/)
+    await assert.rejects(node.browserCheck(), /runs no device engine/)
     assert.equal(await node.ownDevices(), undefined)
     node.start()
     node.clear()
