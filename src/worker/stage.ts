@@ -290,12 +290,6 @@ export class WorkerRuntime {
   private flushing: Promise<void> | undefined
   private again = false
   private stopped = false
-  /**
-   * The start's sweep of leftover keychains, in the background: the start
-   * does not wait on `security`, each stage sweeps again before it makes a
-   * keychain, and a stop waits for it.
-   */
-  private sweeping: Promise<void> | undefined
   /** System software and settings, refreshed in the background. */
   private system: SystemInventory | undefined
   private refreshing: Promise<void> | undefined
@@ -329,7 +323,9 @@ export class WorkerRuntime {
     // Signing material a stage held when the worker stopped goes before anything runs.
     for (const held of this.journal.signing())
       await this.releaseSigning(held.key, held.keychain, held.profiles)
-    this.sweeping = this.sweepKeychains()
+    // In the background: the start does not wait on `security`, and each
+    // stage sweeps again before it makes a keychain.
+    void this.sweepKeychains()
     for (const entry of this.journal.runs('running'))
       this.journal.finish(entry.key, {
         status: 'interrupted',
@@ -372,7 +368,6 @@ export class WorkerRuntime {
     // Stopped runs finish writing their journal before the database closes.
     await Promise.allSettled([...this.executions])
     await this.flushing
-    await this.sweeping
     this.bridge.close()
   }
 
