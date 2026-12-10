@@ -14,6 +14,7 @@ import { cutMeshName, MESH_NAME_MAX, nodeName } from '../node/engine.js'
 import { migrateMaster } from './schema.js'
 import { SETUP_LABEL } from '../pipeline/graph.js'
 import { withoutScreen } from './testDevicesSettings.js'
+import { IN_PROCESS } from '../shared/api/nodes.js'
 
 export interface NodeRecord {
   id: number
@@ -64,7 +65,7 @@ const asRow = asObject({
 type Row = ReturnType<typeof asRow>
 
 /** Host recorded for the worker running inside the master's process. */
-export const IN_PROCESS = 'in-process'
+export { IN_PROCESS }
 
 /**
  * Whether a node row is a member of the cluster mesh: paired, not removed,

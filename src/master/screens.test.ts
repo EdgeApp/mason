@@ -1302,6 +1302,34 @@ describe('Every Mason screen at three widths', function () {
     assert.deepEqual(problems, [], problems.join('\n'))
   })
 
+  it('captures the node edit sheet an admin opens from Nodes', async function () {
+    if (only != null && !only.includes('node-editor')) return this.skip()
+    const [width, height] = WIDTHS[2]!
+    const b = await browser(`screens-node-editor-${width}`, width, height)
+    try {
+      await signIn(b, 'admin', c.master)
+      await b.open(origin(c.master) + prefix + '/nodes')
+      await b.script(settle)
+      const edit = 'article[data-node="mac-mini-1"] button[aria-haspopup]'
+      await until(b, `document.querySelector('${edit}') != null`, edit)
+      await b.tap(edit)
+      await until(
+        b,
+        "document.querySelector('.m-formsheet input') != null",
+        'the edit sheet',
+      )
+      // Let the sheet's entrance finish before the capture.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const file = `node-editor-${width}-${variant}.png`
+      writeFileSync(path.join(artifacts!, file), await b.shot())
+      manifest.push(`${file}\tadmin@master\t/nodes\t${edit} → .m-formsheet`)
+      if (variant !== 'before')
+        assert.deepEqual(JSON.parse(await b.script(SURFACE_CHECK)), [])
+    } finally {
+      await b.close()
+    }
+  })
+
   it('slides and drags the slider pills on a real master and host', async function () {
     if (only != null && !only.includes('sliders')) return this.skip()
     const log: string[] = []

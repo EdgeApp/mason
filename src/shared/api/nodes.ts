@@ -43,6 +43,9 @@ export const NODE_TYPES_PATH = '/api/v2/settings/nodeTypes'
 /** `GET /api/v2/settings/host`: the host's public origin, once set. */
 export const HOST_SETTINGS_PATH = '/api/v2/settings/host'
 
+/** The host a node row records for the worker inside the master's process. */
+export const IN_PROCESS = 'in-process'
+
 /** The label a node carries to run setup stages (`src/pipeline/graph.ts`). */
 export const SETUP_LABEL = 'setup'
 

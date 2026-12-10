@@ -1,6 +1,8 @@
-// The paired nodes (screen-09-nodes): a card per node with its status, what
-// it runs and reported, and its checklist; Edit as a form sheet (a host has
-// only its name); and Pair a node, the how-to and its fields in a sheet.
+// The paired nodes (screen-09-nodes): a card per node with its kind,
+// platform, type, slots and labels under its name, its status, what it runs
+// and reported, and its checklist; Edit as a form sheet, what it cannot
+// change above its fields (a host has only its name); and Pair a node, the
+// how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
@@ -11,6 +13,7 @@ import {
 } from '../../../../shared/api/conditioners.js'
 import {
   asNamed,
+  IN_PROCESS,
   nodePath,
   SETUP_LABEL,
   type NodeCard as Node,
@@ -50,11 +53,31 @@ const OS_NAMES: Record<string, string> = {
   windows: 'Windows',
 }
 
-/** `worker · macos-arm64 · 2 slots · setup, mac-signing`; `disabled` for no slots. */
+/** Its operating system as people write it: `macOS`, `Linux`, `plan9`. */
+const osName = (os: string): string => OS_NAMES[os] ?? os
+
+/** `macOS arm64`, `Linux x64`: the platform it reported; empty before it reports. */
+export const nodePlatform = (node: Node): string =>
+  [
+    node.inventory?.os == null ? '' : osName(node.inventory.os),
+    node.inventory?.arch ?? '',
+  ]
+    .filter((part) => part !== '')
+    .join(' ')
+
+/** A node's kind, the role it was installed as: `Worker` or `Host`. */
+export const nodeKind = (node: Node): string =>
+  node.role === 'host' ? 'Host' : 'Worker'
+
+/**
+ * `worker · macOS arm64 · type macos-arm64 · 2 slots · setup, mac-signing`:
+ * its kind, platform, type, slots (`disabled` for none) and labels.
+ */
 export const nodeSummary = (node: Node): string =>
   [
     node.role,
-    node.type,
+    nodePlatform(node),
+    node.type === '' ? '' : `type ${node.type}`,
     node.role !== 'worker'
       ? ''
       : node.slots === 0
@@ -65,24 +88,79 @@ export const nodeSummary = (node: Node): string =>
     .filter((part) => part !== '')
     .join(' · ')
 
-/** `Mason 0.6.0 · macOS 15.1 arm64 · 120.4 GB free`: what it runs and reported. */
-export const nodeFacts = (node: Node): string[] => {
+/** `macOS 15.1 arm64`: its system, version and architecture; empty with no system. */
+const nodeSystem = (node: Node): string => {
   const inventory = node.inventory
-  const os =
-    inventory?.os == null
-      ? ''
-      : [
-          OS_NAMES[inventory.os] ?? inventory.os,
-          inventory.osVersion ?? '',
-          inventory.arch ?? '',
-        ]
-          .filter((part) => part !== '')
-          .join(' ')
-  return [
+  return inventory?.os == null
+    ? ''
+    : [osName(inventory.os), inventory.osVersion ?? '', inventory.arch ?? '']
+        .filter((part) => part !== '')
+        .join(' ')
+}
+
+/** `Mason 0.6.0 · macOS 15.1 arm64 · 120.4 GB free`: what it runs and reported. */
+export const nodeFacts = (node: Node): string[] =>
+  [
     node.version === '' ? '' : `Mason ${node.version}`,
-    os,
-    inventory?.freeDisk == null ? '' : `${bytes(inventory.freeDisk)} free`,
+    nodeSystem(node),
+    node.inventory?.freeDisk == null
+      ? ''
+      : `${bytes(node.inventory.freeDisk)} free`,
   ].filter((part) => part !== '')
+
+/**
+ * Where the master reaches it: `192.168.1.20:9310`, `[fd00::1]:9310`, or a
+ * NoMac or test-machine node's `nomac:<session>:9310` / `machine:<id>:9310`
+ * as pairing takes it; the master's own in-process worker has no address.
+ */
+export const nodeAddress = (node: Node): string => {
+  if (node.host === IN_PROCESS) return 'This master (in process)'
+  // An IPv6 literal (two or more colons, hex digits, an optional zone), not
+  // a `nomac:` or `machine:` host, which has one colon and letters.
+  const ipv6 = /^[0-9a-f:.]+(%.+)?$/i.test(node.host) && /:.*:/.test(node.host)
+  return `${ipv6 ? `[${node.host}]` : node.host}:${node.port}`
+}
+
+/**
+ * What the edit sheet shows above its fields and cannot change: the kind
+ * (fixed by how the node was installed, and checked at every handshake),
+ * the platform, Mason, the address and the fingerprint; a host's type and
+ * labels too, which it does not take.
+ */
+function NodeAbout({ node }: { node: Node }): JSX.Element {
+  const system = nodeSystem(node)
+  const platform = system === '' ? nodePlatform(node) : system
+  const worker = node.role === 'worker'
+  return (
+    <dl className="m-kv m-kv--sm" aria-label={`About ${node.name}`}>
+      <dt>Kind</dt>
+      <dd>{nodeKind(node)}</dd>
+      <dt>Platform</dt>
+      <dd>{platform === '' ? 'Not reported yet' : platform}</dd>
+      {node.version !== '' && (
+        <>
+          <dt>Mason</dt>
+          <dd className="m-t-mono-sm">{node.version}</dd>
+        </>
+      )}
+      <dt>Address</dt>
+      <dd className="m-t-mono-sm">{nodeAddress(node)}</dd>
+      <dt>Fingerprint</dt>
+      <dd className="m-t-mono-sm">{node.fingerprint}</dd>
+      {!worker && node.type !== '' && (
+        <>
+          <dt>Type</dt>
+          <dd className="m-t-mono-sm">{node.type}</dd>
+        </>
+      )}
+      {!worker && node.labels.length > 0 && (
+        <>
+          <dt>Labels</dt>
+          <dd className="m-t-mono-sm">{node.labels.join(', ')}</dd>
+        </>
+      )}
+    </dl>
+  )
 }
 
 /** Up to six tools and their versions: `node 24.1 · java 21`. */
@@ -213,7 +291,7 @@ export function NodeCard({
   )
 }
 
-/** Edit a node: its name; a worker's type, labels and slots too; or remove it. */
+/** Edit a node: its name; a worker's type, labels and slots too; or remove it. Its kind, platform and address show above, read-only. */
 export function EditNodeSheet({
   node,
   onClose,
@@ -359,6 +437,7 @@ export function EditNodeSheet({
         className="m-stack"
         onSubmit={(e) => void save(e)}
       >
+        {node != null && <NodeAbout node={node} />}
         <TextInput
           label="Name"
           value={form.name}

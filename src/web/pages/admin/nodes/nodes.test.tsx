@@ -23,7 +23,10 @@ import {
 import { asPairAnswer } from '../../../../shared/api/conditioners.js'
 import {
   conditionerAddress,
+  nodeAddress,
   nodeFacts,
+  nodeKind,
+  nodePlatform,
   nodeSummary,
   nodeTools,
 } from './nodeCards.js'
@@ -52,7 +55,7 @@ describe('Nodes', () => {
     await screen.findByRole('article', { name: 'bern' })
     const bern = card('bern')
     within(bern).getByText(
-      'worker · macos-arm64 · 2 slots · setup, mac-signing',
+      'worker · macOS arm64 · type macos-arm64 · 2 slots · setup, mac-signing',
     )
     within(bern).getByText('Idle', { selector: '.m-status' })
     assert.equal(
@@ -67,6 +70,9 @@ describe('Nodes', () => {
     within(bern).getByRole('img', { name: 'To do' })
     within(bern).getByText('Accept the Android SDK licences')
     const android = card('mason-android-1771')
+    within(android).getByText(
+      'worker · Linux x64 · type linux-x64 · 1 slot · android',
+    )
     within(android).getByText('Busy', { selector: '.m-status' })
     const run = within(android).getByRole('link', {
       name: 'ec24b917 build-android',
@@ -104,6 +110,35 @@ describe('Nodes', () => {
     })
     assert.equal(bare.inventory, undefined)
     assert.deepEqual(nodeFacts(bare), [])
+    assert.equal(nodePlatform(node), 'plan9')
+    assert.equal(nodePlatform(bare), '')
+    assert.equal(
+      nodePlatform(
+        workerNode({ inventory: { arch: 'arm64', xcodes: [], tools: {} } }),
+      ),
+      'arm64',
+      'an architecture without a system',
+    )
+    assert.equal(nodeKind(hostNode()), 'Host')
+    assert.equal(nodeKind(workerNode()), 'Worker')
+    assert.equal(nodeAddress(workerNode()), '192.168.1.20:9310')
+    assert.equal(nodeAddress(workerNode({ host: 'fd00::1' })), '[fd00::1]:9310')
+    assert.equal(
+      nodeAddress(workerNode({ host: 'fe80::1%en0' })),
+      '[fe80::1%en0]:9310',
+    )
+    assert.equal(
+      nodeAddress(workerNode({ host: 'nomac:abc123' })),
+      'nomac:abc123:9310',
+    )
+    assert.equal(
+      nodeAddress(workerNode({ host: 'machine:bench-1' })),
+      'machine:bench-1:9310',
+    )
+    assert.equal(
+      nodeAddress(workerNode({ host: 'in-process', port: 0 })),
+      'This master (in process)',
+    )
     assert.equal(
       nodeSummary(hostNode()),
       'host',
@@ -111,11 +146,11 @@ describe('Nodes', () => {
     )
     assert.equal(
       nodeSummary(workerNode({ slots: 1, labels: [] })),
-      'worker · macos-arm64 · 1 slot',
+      'worker · macOS arm64 · type macos-arm64 · 1 slot',
     )
     assert.equal(
       nodeSummary(workerNode({ slots: 0, labels: ['setup'] })),
-      'worker · macos-arm64 · disabled · setup',
+      'worker · macOS arm64 · type macos-arm64 · disabled · setup',
       'a worker with no slots is disabled',
     )
     assert.equal(
@@ -560,7 +595,26 @@ describe('Edit a node', () => {
     await screen.findByRole('article', { name: 'bern' })
     fireEvent.click(screen.getByRole('button', { name: 'Edit bern' }))
     const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+    // What it cannot change comes first, above the name.
+    const about = sheet.querySelector('dl[aria-label="About bern"]')!
+    assert.deepEqual(
+      [...about.querySelectorAll('dt')].map((dt) => [
+        text(dt),
+        text(dt.nextElementSibling),
+      ]),
+      [
+        ['Kind', 'Worker'],
+        ['Platform', 'macOS 15.1 arm64'],
+        ['Mason', '0.6.0'],
+        ['Address', '192.168.1.20:9310'],
+        ['Fingerprint', 'mldsa65:bern'],
+      ],
+    )
     const name = within(sheet).getByLabelText('Name') as HTMLInputElement
+    assert.ok(
+      about.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'the facts come before the name',
+    )
     assert.equal(name.value, 'bern')
     assert.equal(
       (within(sheet).getByLabelText(/^Node type/) as HTMLInputElement).value,
@@ -687,6 +741,18 @@ describe('Edit a node', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit builds' }))
     const sheet = await screen.findByRole('dialog', { name: 'Edit builds' })
     assert.equal(within(sheet).queryByLabelText(/^Node type/), null)
+    assert.deepEqual(
+      [...sheet.querySelectorAll('dl[aria-label="About builds"] dt')].map(
+        (dt) => [text(dt), text(dt.nextElementSibling)],
+      ),
+      [
+        ['Kind', 'Host'],
+        ['Platform', 'Not reported yet'],
+        ['Mason', '0.6.0'],
+        ['Address', '192.168.1.20:9310'],
+        ['Fingerprint', 'mldsa65:host'],
+      ],
+    )
     assert.equal(
       within(sheet).queryByRole('button', { name: 'More slots' }),
       null,
@@ -713,6 +779,36 @@ describe('Edit a node', () => {
       'builds',
     )
     assert.equal(within(again).queryByText('name is too long'), null)
+  })
+
+  it('shows a host’s type and labels, which it does not take, among the facts', async () => {
+    openNodes({
+      [PATHS.nodes]: [
+        hostNode({
+          version: '',
+          type: 'edge',
+          labels: ['public'],
+          inventory: { arch: 'x64', xcodes: [], tools: {} },
+        }),
+      ],
+    })
+    await screen.findByRole('article', { name: 'builds' })
+    within(card('builds')).getByText('host · x64 · type edge · public')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit builds' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Edit builds' })
+    assert.deepEqual(
+      [...sheet.querySelectorAll('dl[aria-label="About builds"] dt')].map(
+        (dt) => [text(dt), text(dt.nextElementSibling)],
+      ),
+      [
+        ['Kind', 'Host'],
+        ['Platform', 'x64'],
+        ['Address', '192.168.1.20:9310'],
+        ['Fingerprint', 'mldsa65:host'],
+        ['Type', 'edge'],
+        ['Labels', 'public'],
+      ],
+    )
   })
 
   it('shows a developer the 403 and hides Pair and Edit from those who may not change nodes', async () => {
