@@ -30,6 +30,7 @@ import {
   setFakeAdminListingBody,
   setFakeCapturePermission,
 } from '../test/fakeEngine.js'
+import { stageKeychainLimits } from '../worker/apple/keychain.js'
 import { EngineSupervisor } from './engine.js'
 import {
   adbDirectory,
@@ -105,7 +106,7 @@ interface Harness {
 const running: Harness[] = []
 afterEach(async () => {
   for (const h of running.splice(0)) {
-    h.node.stop()
+    await h.node.stop()
     await h.engine.stop()
   }
 })
@@ -607,7 +608,7 @@ describe("A node's device configuration", function () {
       }),
     })
     // No discovery cycle runs beside the calls below.
-    h.node.stop()
+    await h.node.stop()
     await new Promise((resolve) => setTimeout(resolve, 300))
     const answers: Array<{ status: number; body: string }> = []
     const sent: string[] = []
@@ -687,7 +688,7 @@ describe("A node's device configuration", function () {
     const node = h.node as unknown as {
       capturePermission: () => Promise<CapturePermissionView | undefined>
     }
-    h.node.stop()
+    await h.node.stop()
     await new Promise((resolve) => setTimeout(resolve, 300))
     const answers: Array<{ status: number; body: string }> = []
     const sent: string[] = []
@@ -1079,6 +1080,8 @@ function fakeTools(
     platform?: NodeJS.Platform
     /** The project copy's removal fails with this message. */
     removeFails?: string
+    /** This `security` subcommand never answers, as on a Mac whose keychain waits for a prompt. */
+    hangOn?: string
   } = {},
 ): FakeTools {
   const calls: FakeTools['calls'] = []
@@ -1111,6 +1114,8 @@ function fakeTools(
       run: async (file, args): Promise<string> => {
         calls.push({ file, args: [...args] })
         if (path.basename(file) !== 'security') return ''
+        if (args[0] === options.hangOn)
+          return await new Promise<string>(() => undefined)
         switch (args[0]) {
           case 'list-keychains':
             if (args.includes('-s')) {
@@ -1130,7 +1135,7 @@ function fakeTools(
             return ''
         }
       },
-      xcodebuild: async (args): Promise<string> => {
+      xcodebuild: async (args, _log, signal): Promise<string> => {
         if (args[0] === '-version')
           return options.xcodeVersion ?? 'Xcode 26.6\nBuild version 17E100\n'
         builds.push(args)
@@ -1146,7 +1151,18 @@ function fakeTools(
               : [],
           ),
         })
-        await options.hold
+        // Held, until the build is stopped.
+        if (options.hold != null)
+          await new Promise<void>((resolve, reject) => {
+            void options.hold!.then(resolve)
+            signal?.addEventListener(
+              'abort',
+              () => {
+                reject(signal.reason as Error)
+              },
+              { once: true },
+            )
+          })
         if (options.fail != null) throw new Error(options.fail)
         const derivedData = args[args.indexOf('-derivedDataPath') + 1]!
         mkdirSync(path.join(derivedData, 'Build', 'Products'), {
@@ -1220,8 +1236,8 @@ async function wdaHarness(
       },
       run: async (file, args, o) =>
         await holder.fake!.tools.run!(file, args, o),
-      xcodebuild: async (args, log) =>
-        await holder.fake!.tools.xcodebuild!(args, log),
+      xcodebuild: async (args, log, signal) =>
+        await holder.fake!.tools.xcodebuild!(args, log, signal),
       remove: (target) => {
         holder.fake!.tools.remove!(target)
       },
@@ -1455,7 +1471,11 @@ describe("A node's WebDriverAgent build", function () {
       missing.events[0]!.error!,
       /The engine's WebDriverAgent project was not found at .*drivers\/ios\/WebDriverAgent/,
     )
-    assert.equal(missing.fake.calls.length, 0)
+    // The search list is read for leftovers, and nothing else is run.
+    assert.deepEqual(
+      missing.fake.calls.map((call) => call.args.join(' ')),
+      ['list-keychains -d user'],
+    )
     // The master away: the end is logged.
     const away = await wdaHarness('wdaaway')
     const node = new TestDevicesNode({
@@ -1470,7 +1490,7 @@ describe("A node's WebDriverAgent build", function () {
     })
     await node.wdaBuild(wdaRequest('b4'))
     await node.wdaIdle()
-    node.stop()
+    await node.stop()
     assert(away.h.lines.some((line) => /the master is away/.test(line)))
   })
 
@@ -1528,7 +1548,7 @@ describe("A node's WebDriverAgent build", function () {
         'the node builds again',
       )
       await node.wdaIdle()
-      node.stop()
+      await node.stop()
       assert(
         broken.h.lines.some(
           (line) =>
@@ -1541,6 +1561,172 @@ describe("A node's WebDriverAgent build", function () {
     } finally {
       process.off('unhandledRejection', onRejection)
     }
+  })
+
+  it('a restart in the middle of a build leaves nothing: the next node on the data directory removes its keychain, profile and project copy before any build', async () => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { h, fake } = await wdaHarness('wdarestart', { hold })
+    await h.node.wdaBuild(wdaRequest('cut'))
+    await until(() => fake.builds.length > 0, 10_000, 'the build running')
+    const keychain = fake.calls
+      .find((call) => call.args[0] === 'create-keychain')!
+      .args.at(-1)!
+    const scratch = path.dirname(keychain)
+    const profiles = fake.seen[0]!.profiles
+    assert.deepEqual(fake.list(), [LOGIN, keychain])
+    assert(profiles.length > 0 && profiles.every((file) => existsSync(file)))
+    // The process ends here, its cleanup never run. A new node starts on
+    // the same data directory.
+    const lines: string[] = []
+    const next = new TestDevicesNode({
+      dir: h.dir,
+      engine: (): EngineSupervisor => h.engine,
+      report: (): boolean => true,
+      log: (line): void => {
+        lines.push(line)
+      },
+      wda: fake.tools,
+    })
+    await next.recoverWda()
+    assert.deepEqual(fake.list(), [LOGIN])
+    assert(!existsSync(keychain))
+    assert(!existsSync(scratch))
+    for (const file of profiles) assert(!existsSync(file))
+    assert(
+      lines.some(
+        (line) =>
+          line.startsWith(
+            `WebDriverAgent: an interrupted build left ${scratch}; removed its keychain ${keychain} and its profiles `,
+          ) && profiles.every((file) => line.includes(file)),
+      ),
+      lines.join('\n'),
+    )
+    await next.stop()
+    // The first build's own end, which a real restart never reaches.
+    release()
+    await h.node.wdaIdle()
+    assert.deepEqual(fake.list(), [LOGIN])
+  })
+
+  it('an older Mason’s keychain on the search list is removed before the first build, which waits for it; the login keychain and another program’s stay', async () => {
+    const { h, fake } = await wdaHarness('wdaorphan')
+    // An older Mason's build folder, with no record, and a stage keychain
+    // whose folder is gone: both still on the list.
+    const older = path.join(
+      h.dir,
+      'tmp',
+      'wda-Old123',
+      'mason-stage-wda.keychain-db',
+    )
+    mkdirSync(path.dirname(older), { recursive: true })
+    writeFileSync(older, 'keychain')
+    const stage = path.join(h.dir, 'keychains', 'mason-stage-job-1.keychain-db')
+    const other = path.join(path.dirname(LOGIN), 'other.keychain-db')
+    await fake.tools.run!('/usr/bin/security', [
+      'list-keychains',
+      '-d',
+      'user',
+      '-s',
+      LOGIN,
+      older,
+      other,
+      stage,
+    ])
+    // The first build waits for the recovery: no keychain is made before
+    // the interrupted build's folder is gone.
+    await h.node.wdaBuild(wdaRequest('after'))
+    await h.node.wdaIdle()
+    const recovered = h.lines.findIndex((line) =>
+      line.includes('an interrupted build left'),
+    )
+    const building = h.lines.findIndex((line) =>
+      line.includes('WebDriverAgent: building in the keychain'),
+    )
+    assert(recovered >= 0 && building > recovered, h.lines.join('\n'))
+    assert.deepEqual(fake.list(), [LOGIN, other])
+    assert(!existsSync(path.dirname(older)))
+    assert(
+      h.lines.includes(
+        `WebDriverAgent: removed the orphaned keychain ${stage} from the search list`,
+      ),
+      h.lines.join('\n'),
+    )
+    assert(
+      h.lines.includes(
+        `WebDriverAgent: an interrupted build left ${path.dirname(older)}; removed its keychain ${older}`,
+      ),
+    )
+    // Once per node: the next build does not recover again.
+    await h.node.recoverWda()
+    await h.node.wdaBuild(wdaRequest('again'))
+    await h.node.wdaIdle()
+    assert.deepEqual(fake.list(), [LOGIN, other])
+    assert.equal(
+      h.lines.filter((line) => line.includes('an interrupted build left'))
+        .length,
+      1,
+    )
+  })
+
+  it('a security call that never answers fails the build within its limit, with the SecurityAgent error sent to the master', async () => {
+    const limits = { ...stageKeychainLimits }
+    stageKeychainLimits.callMs = 100
+    stageKeychainLimits.slowMs = 200
+    try {
+      const { h, fake, events } = await wdaHarness('wdawedged', {
+        hangOn: 'create-keychain',
+      })
+      const started = Date.now()
+      await h.node.wdaBuild(wdaRequest('wedged'))
+      await h.node.wdaIdle()
+      assert(Date.now() - started < 5000)
+      assert.equal(events.length, 1)
+      assert.equal(
+        events[0]!.error,
+        'security create-keychain did not answer in 0.2 s: the keychain is waiting for a GUI prompt (SecurityAgent); a locked keychain is on the search list',
+      )
+      assert.equal(fake.builds.length, 0)
+      assert.deepEqual(fake.list(), [LOGIN])
+      assert.deepEqual(
+        readdirSync(path.join(h.dir, 'tmp')).filter((entry) =>
+          entry.startsWith('wda-'),
+        ),
+        [],
+      )
+    } finally {
+      Object.assign(stageKeychainLimits, limits)
+    }
+  })
+
+  it('a stop ends a running build and waits for its cleanup, and a stopping node starts no build', async () => {
+    const never = new Promise<void>(() => undefined)
+    const { h, fake, events } = await wdaHarness('wdastop', { hold: never })
+    await h.node.wdaBuild(wdaRequest('stopped'))
+    await until(() => fake.builds.length > 0, 10_000, 'the build running')
+    assert.equal(h.node.wdaBusy(), true)
+    const keychain = fake.calls
+      .find((call) => call.args[0] === 'create-keychain')!
+      .args.at(-1)!
+    await h.node.stop()
+    assert.equal(h.node.wdaBusy(), false)
+    assert.deepEqual(fake.list(), [LOGIN])
+    assert(!existsSync(path.dirname(keychain)))
+    for (const file of fake.seen[0]!.profiles) assert(!existsSync(file))
+    assert.equal(events.length, 1)
+    assert.equal(events[0]!.error, 'The node is stopping')
+    assert(
+      h.lines.includes(
+        'WebDriverAgent: removed the build keychain, the installed profile and the project copy',
+      ),
+    )
+    assert.deepEqual(await h.node.wdaBuild(wdaRequest('late')), {
+      buildId: 'late',
+      started: false,
+      error: 'w is stopping',
+    })
   })
 
   it('answers started: false while a build runs, on a node that is not a Mac, with no engine or no shared iPhone', async () => {

@@ -19,7 +19,7 @@ export interface UpdateContext {
   /** The paired master's public key. */
   masterKey: () => KeyObject | undefined
   version: string
-  /** Whether a stage or setup run is in progress. */
+  /** Whether a stage, a setup run or a WebDriverAgent build is in progress. */
   busy: () => boolean
   install: RunningInstall
   scratch: string
@@ -59,7 +59,7 @@ export function checkOffer(
     )
   if (context.busy())
     throw new Error(
-      'A stage is running; the update waits until the worker is idle',
+      'A stage or a WebDriverAgent build is running; the update waits until the worker is idle',
     )
 }
 

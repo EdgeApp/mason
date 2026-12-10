@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { RequestListener, Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
+import type { Socket } from 'node:net'
 import { hostname, networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -390,6 +391,27 @@ async function listenLink(
   return server
 }
 
+/**
+ * How a listener is closed with its node: it takes no new connection, and
+ * every socket it accepted is ended, an upgraded one (a link, a WebSocket)
+ * too, which `closeAllConnections` leaves open. Otherwise a peer that
+ * reconnects while the node stops holds the close forever. Call it when the
+ * server starts listening, so it sees every connection.
+ */
+export function closerOf(server: Server): () => Promise<void> {
+  const sockets = new Set<Socket>()
+  server.on('connection', (socket: Socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
+  return async () =>
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+      for (const socket of sockets) socket.destroy()
+    })
+}
+
 function boundPort(server: Server): number {
   const address = server.address()
   if (address == null || typeof address === 'string')
@@ -522,7 +544,10 @@ export async function startNode(
       built: (event): boolean => builtTo(event),
       log,
     })
-    cleanup.push(() => testDevicesNode.stop())
+    // A stop ends a running WebDriverAgent build and waits for its cleanup.
+    cleanup.push(async () => await testDevicesNode.stop())
+    // What builds cut off by the last stop left goes before any build starts.
+    void testDevicesNode.recoverWda()
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const tail = new LocalTail({
@@ -599,13 +624,7 @@ export async function startNode(
       certificate: WebCertificate | undefined,
     ): Promise<Server> => {
       const server = await listenWeb(app, certificate, webOptions)
-      cleanup.push(
-        () =>
-          new Promise<void>((resolve) => {
-            server.closeAllConnections()
-            server.close(() => resolve())
-          }),
-      )
+      cleanup.push(closerOf(server))
       web = {
         server,
         url: webAddress(
@@ -786,13 +805,7 @@ export async function startNode(
         options.linkPort ?? defaultPorts.link,
         options.linkListen ?? options.listen,
       )
-      cleanup.push(
-        () =>
-          new Promise<void>((resolve) => {
-            server.closeAllConnections()
-            server.close(() => resolve())
-          }),
-      )
+      cleanup.push(closerOf(server))
       link = { server, port: boundPort(server) }
     }
     let pairing: Pairing | undefined
@@ -862,6 +875,9 @@ export async function startNode(
               })
         },
         ...(options.slots == null ? {} : { slots: options.slots }),
+        // An update waits for a WebDriverAgent build too.
+        wdaBusy: (): boolean => testDevicesNode.wdaBusy(),
+        log,
         ...options.workerOptions,
       })
       await worker.start()
