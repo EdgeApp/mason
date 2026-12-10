@@ -483,9 +483,71 @@ func TestLiveRecordVideo(t *testing.T) {
 	writeRecording(t, "video.rtp", recs)
 }
 
-// TestLiveSource records 10 s of the device's display stream through a
-// capture.Session and Recorder, while the screen changes, and checks the
-// file with ffprobe.
+// TestLiveRecordAudio records the device's audio stream into
+// testdata/audio.rtp and its start reply into start-audio.xpc. With
+// MASON_COREDEVICE_TONE_URL set, Safari on the device first opens that URL
+// (a tone the Mac serves), so the recording carries sound, not the frames
+// the device sends in silence. It reports every second, as the source does.
+func TestLiveRecordAudio(t *testing.T) {
+	udid := liveUDID(t)
+	if !*update {
+		t.Skip("records only with -update")
+	}
+	if url := os.Getenv("MASON_COREDEVICE_TONE_URL"); url != "" {
+		devicectl(t, udid, "process", "launch", "--terminate-existing", "--payload-url", url, "com.apple.mobilesafari")
+		time.Sleep(3 * time.Second)
+	}
+	svc := liveService(t, udid)
+	defer svc.Close()
+	rec := &recorder{xpcCaller: svc.ctrl}
+	ctl := &controller{c: rec, udid: udid}
+	udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: svc.Local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	const ssrc = 0x4D41534F
+	offer, _ := buildOffer("6F1C2E8A-3B4D-4E5F-8A9B-0C1D2E3F4A5C", ssrc, true)
+	a, err := ctl.start(startRequest{Audio: true, Offer: offer, ClientSessionID: uuid.MustParse("0b5e7c6a-1d2f-4a3b-9c8d-7e6f5a4b3c2e"),
+		ReceiverIP: svc.Local.String(), ReceiverPort: udp.LocalAddr().(*net.UDPAddr).Port, SenderIP: svc.Remote.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = ctl.stop(ssrc) }()
+	t.Logf("answer %+v", a)
+	writeFixture(t, "start-audio.xpc", rec.last.Flags, rec.last.ID, rec.last.Body, udid)
+
+	var recs []rtpRecord
+	stats := receiverStats{clock: audioClock}
+	t0 := time.Now()
+	nextReport := t0.Add(time.Second)
+	buf := make([]byte, 65536)
+	for time.Since(t0) < recordSeconds*time.Second {
+		if now := time.Now(); now.After(nextReport) {
+			nextReport = nextReport.Add(time.Second)
+			if _, err := udp.WriteToUDP(stats.report(ssrc, a.DeviceSSRC, now), a.Sender); err != nil {
+				t.Logf("report: %v", err)
+			}
+		}
+		_ = udp.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, _, err := udp.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		b := append([]byte(nil), buf[:n]...)
+		if !isRTCP(b) {
+			if p, err := parseRTP(b); err == nil {
+				stats.packet(p.Seq, p.TS, time.Now())
+			}
+		}
+		recs = append(recs, rtpRecord{At: time.Since(t0), Data: b})
+	}
+	writeRecording(t, "audio.rtp", recs)
+}
+
+// TestLiveSource records 10 s of the device's display stream and audio
+// through a capture.Session and Recorder, while the screen changes, and
+// checks the file with ffprobe.
 func TestLiveSource(t *testing.T) {
 	udid := liveUDID(t)
 	dev := Open(udid)
@@ -529,9 +591,11 @@ func TestLiveSource(t *testing.T) {
 	if v.Width != disp.width&^1 || v.Height != disp.height&^1 || v.FrameCount() < 100 || p.Duration() < 8 {
 		t.Fatalf("recording %+v %.2f s, want %dx%d", v, p.Duration(), disp.width&^1, disp.height&^1)
 	}
-	if _, ok := p.Find("aac"); ok {
-		t.Fatal("an audio track on the video-only route")
+	a, ok := p.Find("aac")
+	if !ok || a.SampleRate != "48000" || a.Channels != 2 || a.FrameCount() == 0 {
+		t.Fatalf("audio track %+v (%v)", a, ok)
 	}
+	t.Logf("audio: %s Hz, %d channels, %d frames", a.SampleRate, a.Channels, a.FrameCount())
 	// The recording keeps the turn it started with; ffprobe reads it
 	// counter-clockwise.
 	rot, has := v.Rotation()

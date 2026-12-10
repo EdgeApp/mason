@@ -16,7 +16,10 @@ const (
 // receiverStats is what a receiver report says about the device's stream
 // (RFC 3550 6.4.1 and A.3, A.8).
 type receiverStats struct {
-	seq      seqTracker
+	seq seqTracker
+	// clock is the stream's RTP clock rate, for the jitter; 0 is the
+	// video's.
+	clock    int64
 	started  bool
 	base     uint64 // first extended sequence
 	highest  uint64 // highest extended sequence
@@ -48,7 +51,11 @@ func (s *receiverStats) packet(seq uint16, ts uint32, at time.Time) {
 		s.highest = ext
 	}
 	s.received++
-	arrival := at.UnixNano() * videoClock / int64(time.Second)
+	clock := s.clock
+	if clock == 0 {
+		clock = videoClock
+	}
+	arrival := at.UnixNano() * clock / int64(time.Second)
 	transit := arrival - int64(ts)
 	if s.haveTransit {
 		d := transit - s.lastTransit

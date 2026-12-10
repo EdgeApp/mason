@@ -82,6 +82,57 @@ func (a Audio) validate() error {
 	return nil
 }
 
+// aacFrameSamples is the sample count of one frame of the AAC stream an
+// AudioSpecificConfig describes (ISO/IEC 14496-3 1.6.2.1): 480 or 512 for
+// the low-delay object types (23 LD, 39 ELD), 960 or 1024 for the others,
+// by the frameLengthFlag that follows the channel configuration. A config
+// too short to read is taken as AAC-LC's 1024.
+func aacFrameSamples(asc []byte) int {
+	br := bitReader{b: asc}
+	aot := br.read(5)
+	if aot == 31 {
+		aot = 32 + br.read(6)
+	}
+	if br.read(4) == 0xf { // explicit sampling frequency
+		br.read(24)
+	}
+	br.read(4) // channel configuration
+	short := br.read(1) == 1
+	switch {
+	case br.short:
+		return 1024
+	case aot == 23 || aot == 39:
+		if short {
+			return 480
+		}
+		return 512
+	case short:
+		return 960
+	}
+	return 1024
+}
+
+// bitReader reads big-endian bit fields; short is set once a read runs
+// past the end.
+type bitReader struct {
+	b     []byte
+	pos   int
+	short bool
+}
+
+func (r *bitReader) read(n int) int {
+	v := 0
+	for range n {
+		if r.pos >= len(r.b)*8 {
+			r.short = true
+			return 0
+		}
+		v = v<<1 | int(r.b[r.pos/8]>>(7-r.pos%8)&1)
+		r.pos++
+	}
+	return v
+}
+
 // timescale is the audio track's timescale: its sample rate.
 func (a Audio) timescale() uint32 { return uint32(a.SampleRate) }
 

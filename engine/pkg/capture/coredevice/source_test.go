@@ -33,6 +33,16 @@ type fakeDisplay struct {
 	statusFn func(ours uint32) (serverStatus, error)
 	started  chan startRequest
 	turn     *fakeTurn
+
+	// The audio stream: its starts, our SSRC from each, the SSRC the
+	// device sends with (the audio recording's), the mode it answers and
+	// a refusal.
+	audioStarts  []startRequest
+	audioSSRCs   []uint32
+	audioDevSSRC uint32
+	audioMode    int
+	audioErr     error
+	audioStarted chan startRequest
 }
 
 func newFakeDisplay(t *testing.T) *fakeDisplay {
@@ -44,9 +54,21 @@ func newFakeDisplay(t *testing.T) *fakeDisplay {
 	t.Cleanup(func() { _ = dev.Close() })
 	return &fakeDisplay{
 		t: t, dev: dev, devSSRC: recordingSSRC(t), rtcpTimeout: 20 * time.Second,
-		support: supportInfo{Description: mirroredCapability},
-		started: make(chan startRequest, 8),
+		support:      supportInfo{Description: mirroredCapability},
+		started:      make(chan startRequest, 8),
+		audioDevSSRC: audioRecordingSSRC(t), audioMode: eldStreamMode,
+		audioStarted: make(chan startRequest, 8),
 	}
+}
+
+func audioRecordingSSRC(t *testing.T) uint32 {
+	for _, r := range readRecording(t, "audio.rtp") {
+		if !isRTCP(r.Data) {
+			return binary.BigEndian.Uint32(r.Data[8:])
+		}
+	}
+	t.Fatal("no RTP in the audio recording")
+	return 0
 }
 
 func recordingSSRC(t *testing.T) uint32 {
@@ -64,6 +86,9 @@ func (f *fakeDisplay) supportInfo() (supportInfo, error) { return f.support, nil
 func (f *fakeDisplay) start(r startRequest) (answer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Audio {
+		return f.startAudio(r)
+	}
 	if f.startErr != nil {
 		return answer{}, f.startErr
 	}
@@ -80,6 +105,27 @@ func (f *fakeDisplay) start(r startRequest) (answer, error) {
 		SSRC:         f.ssrcs[len(f.ssrcs)-1],
 		Width:        1184, Height: 2560, FPS: 60,
 		RTCPTimeout: f.rtcpTimeout,
+	}, nil
+}
+
+// startAudio answers an audio start; the caller holds mu.
+func (f *fakeDisplay) startAudio(r startRequest) (answer, error) {
+	if f.audioErr != nil {
+		return answer{}, f.audioErr
+	}
+	_, blob := decodeOffer(f.t, r.Offer)
+	settings := readPB(f.t, readPB(f.t, blob)[3][0].([]byte))
+	f.audioStarts = append(f.audioStarts, r)
+	f.audioSSRCs = append(f.audioSSRCs, uint32(settings[1][0].(uint64)))
+	f.audioStarted <- r
+	return answer{
+		Sender:       f.dev.LocalAddr().(*net.UDPAddr),
+		ReceiverPort: r.ReceiverPort,
+		PayloadType:  payloadTypeAACELD,
+		DeviceSSRC:   f.audioDevSSRC,
+		SSRC:         f.audioSSRCs[len(f.audioSSRCs)-1],
+		RTCPTimeout:  f.rtcpTimeout,
+		AudioMode:    f.audioMode,
 	}, nil
 }
 
@@ -527,24 +573,6 @@ func TestSourceBadLocalAddress(t *testing.T) {
 	}
 }
 
-// Audio asked of the video-only route gets an AudioConfig with no format,
-// so subscribers stop waiting for it.
-func TestSourceAudioRequested(t *testing.T) {
-	f := newFakeDisplay(t)
-	var p packets
-	cancel, done := runSource(f.source(), capture.Options{Audio: true}, &p)
-	waitStart(t, f)
-	cancel()
-	_ = waitDone(t, done)
-	pk := p.all()
-	if len(pk) == 0 || pk[0].Kind != capture.AudioConfig || pk[0].Audio != nil {
-		t.Fatalf("packets %+v", pk)
-	}
-	if f.starts[0].Audio {
-		t.Fatal("an audio stream was started")
-	}
-}
-
 func TestSourceTakesWaitsLink(t *testing.T) {
 	f := newFakeDisplay(t)
 	dialed := false
@@ -565,7 +593,7 @@ func TestSourceTakesWaitsLink(t *testing.T) {
 
 func TestSourceModes(t *testing.T) {
 	s := &source{}
-	if s.Mode() != capture.OnDemand || s.FPSControl() || s.PlansAudio(capture.Options{Audio: true}) {
+	if s.Mode() != capture.OnDemand || s.FPSControl() || !s.PlansAudio(capture.Options{Audio: true}) || s.PlansAudio(capture.Options{}) {
 		t.Fatal("modes")
 	}
 	if randomSSRC() == 0 {

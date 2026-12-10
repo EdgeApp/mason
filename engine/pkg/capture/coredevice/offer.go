@@ -187,6 +187,9 @@ type answer struct {
 	RTCPTimeout time.Duration
 	// ClientSessionID is the session UUID the reply echoes.
 	ClientSessionID string
+	// AudioMode is an audio stream's AudioStreamMode: which audio format
+	// the device sends.
+	AudioMode int
 }
 
 // parseAnswer reads a start reply's output: the endpoints, SSRCs and
@@ -214,6 +217,7 @@ func parseAnswer(out map[string]any, audio bool) (answer, error) {
 		FPS:             int(asInt(cfg["Framerate"])),
 		RTCPTimeout:     time.Duration(asInt(cfg["RTCPTimeoutInterval"])) * time.Second,
 		ClientSessionID: clientSessionID(conn),
+		AudioMode:       int(asInt(cfg["AudioStreamMode"])),
 	}
 	ip, _ := cfg["SourceIP"].(string)
 	port := int(asInt(cfg["SourcePort"]))

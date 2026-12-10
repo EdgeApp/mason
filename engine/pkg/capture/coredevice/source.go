@@ -84,8 +84,9 @@ func (s *source) Mode() capture.Mode { return capture.OnDemand }
 // FPSControl is false: the device sends frames as its screen changes.
 func (s *source) FPSControl() bool { return false }
 
-// PlansAudio is false: the route carries video only for now.
-func (s *source) PlansAudio(capture.Options) bool { return false }
+// PlansAudio is true when the first subscriber asks for audio: the run
+// then starts the device's audio stream beside its display stream.
+func (s *source) PlansAudio(first capture.Options) bool { return first.Audio }
 
 // RequestKeyframe asks the running stream for an IDR: the device sends one
 // only when asked. A request while one is pending is dropped.
@@ -111,14 +112,11 @@ func (s *source) Run(ctx context.Context, opts capture.Options, emit func(captur
 			return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: err.Error()}
 		}
 	}
-	if opts.Audio {
-		emit(capture.Packet{Kind: capture.AudioConfig}) // video only: subscribers stop waiting
-	}
-	r := &run{s: s, l: l, held: held, now: time.Now}
+	r := &run{s: s, l: l, held: held, now: time.Now, wantAudio: opts.Audio}
 	defer func() { r.l.Close() }()
 	r.emit = func(p capture.Packet) {
 		if p.Kind == capture.Video {
-			r.lastFrame = r.now()
+			r.lastFrame, r.lastVideoPTS, r.videoSeen = r.now(), p.PTS, true
 			if p.Key {
 				r.needKey, r.plis = false, 0 // the IDR came
 			}
@@ -140,18 +138,23 @@ type run struct {
 	ssrc uint32
 	a    answer
 
+	wantAudio bool
+	au        *audioSession // nil without audio
+
 	order reorderer
 	asm   *assembler
 	stats receiverStats
 
-	lastHeard time.Time
-	lastFrame time.Time // when the latest video frame was emitted
-	needKey   bool
-	lastPLI   time.Time
-	plis      int
-	restarted time.Time
-	seenOurs  bool
-	missing   int
+	lastHeard    time.Time
+	lastFrame    time.Time // when the latest video frame was emitted
+	lastVideoPTS time.Duration
+	videoSeen    bool
+	needKey      bool
+	lastPLI      time.Time
+	plis         int
+	restarted    time.Time
+	seenOurs     bool
+	missing      int
 }
 
 func (r *run) loop(ctx context.Context) error {
@@ -173,28 +176,21 @@ func (r *run) loop(ctx context.Context) error {
 	if err := r.begin(ctx); err != nil {
 		return err
 	}
-	defer r.stop()
-
-	type datagram struct {
-		b  []byte
-		at time.Time
-	}
 	in := make(chan datagram, 256)
 	recvErr := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, err := udp.Read(buf)
-			if err != nil {
-				recvErr <- err
-				return
-			}
-			select {
-			case in <- datagram{append([]byte(nil), buf[:n]...), r.now()}:
-			case <-ctx.Done():
-				return
-			}
+	go receive(ctx, udp, r.now, in, recvErr)
+	audioIn := make(chan datagram, 256)
+	audioErr := make(chan error, 1)
+	if r.wantAudio {
+		r.startAudio(ctx, audioIn, audioErr)
+	}
+	defer func() {
+		if r.au == nil {
+			r.stop(r.ssrc)
+			return
 		}
+		r.stop(r.ssrc, r.au.ssrc)
+		_ = r.au.udp.Close()
 	}()
 	statusDone := make(chan statusResult, 1)
 	statusBusy := false
@@ -217,6 +213,10 @@ func (r *run) loop(ctx context.Context) error {
 			return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: "the stream's UDP socket failed: " + err.Error()}
 		case d := <-in:
 			r.datagram(d.b, d.at)
+		case d := <-audioIn:
+			r.audioDatagram(d.b, d.at)
+		case err := <-audioErr:
+			logger.Info("capture %s: the audio stream's UDP socket failed: %v; streaming video only", r.s.udid, err)
 		case <-wake.C:
 			r.release(r.order.ready(r.now()))
 		case <-r.s.keys():
@@ -227,6 +227,9 @@ func (r *run) loop(ctx context.Context) error {
 				return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: fmt.Sprintf("the device sent nothing for %v", silent.Round(time.Second))}
 			}
 			r.send(r.stats.report(r.ssrc, r.a.DeviceSSRC, now))
+			if r.au != nil {
+				r.au.send(r.s.udid, r.au.stats.report(r.au.ssrc, r.au.a.DeviceSSRC, now))
+			}
 			if err := r.recover(now); err != nil {
 				return err
 			}
@@ -338,12 +341,12 @@ func (r *run) start() error {
 	return nil
 }
 
-// stop ends our own session, and only ours.
-func (r *run) stop() {
+// stop ends our own sessions, and only ours.
+func (r *run) stop(ssrcs ...uint32) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := r.l.ctl.stop(r.ssrc); err != nil {
+		if _, err := r.l.ctl.stop(ssrcs...); err != nil {
 			logger.Info("capture %s: stopping the display stream: %v", r.s.udid, err)
 		}
 	}()
@@ -409,7 +412,7 @@ func (r *run) recover(now time.Time) error {
 	}
 	if r.plis >= restartAfterPLIs && now.Sub(r.restarted) >= restartCooldown {
 		logger.Info("capture %s: no IDR after %d PLIs; restarting the display stream", r.s.udid, r.plis)
-		r.stop()
+		r.stop(r.ssrc)
 		r.restarted = now
 		r.plis = 0
 		r.order = reorderer{}
@@ -450,6 +453,111 @@ func (r *run) checkStatus(res statusResult) error {
 		}
 	}
 	return nil
+}
+
+// datagram is one datagram from the device and when it arrived.
+type datagram struct {
+	b  []byte
+	at time.Time
+}
+
+// receive reads udp into in until it fails, which it reports on errc, or
+// ctx ends.
+func receive(ctx context.Context, udp *net.UDPConn, now func() time.Time, in chan<- datagram, errc chan<- error) {
+	buf := make([]byte, 65536)
+	for {
+		n, err := udp.Read(buf)
+		if err != nil {
+			errc <- err
+			return
+		}
+		select {
+		case in <- datagram{append([]byte(nil), buf[:n]...), now()}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// audioSession is a run's audio stream: a second media session, to a UDP
+// socket of its own.
+type audioSession struct {
+	udp   *net.UDPConn
+	ssrc  uint32
+	a     answer
+	stats receiverStats
+	dep   audioDepacketizer
+}
+
+func (au *audioSession) send(udid string, b []byte) {
+	if _, err := au.udp.WriteToUDP(b, au.a.Sender); err != nil {
+		logger.Info("capture %s: audio RTCP to %v: %v", udid, au.a.Sender, err)
+	}
+}
+
+// startAudio starts the device's audio stream and announces its format.
+// When it cannot, the run goes on with video only: it announces no audio,
+// so subscribers stop waiting for it.
+func (r *run) startAudio(ctx context.Context, in chan<- datagram, errc chan<- error) {
+	fail := func(err error) {
+		logger.Info("capture %s: %v; streaming video only", r.s.udid, err)
+		r.emit(capture.Packet{Kind: capture.AudioConfig})
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: r.l.Local})
+	if err != nil {
+		fail(fmt.Errorf("audio UDP socket on %v: %w", r.l.Local, err))
+		return
+	}
+	ssrc := randomSSRC()
+	offer, err := buildOffer(uuid.New().String(), ssrc, true)
+	if err != nil {
+		_ = udp.Close()
+		fail(err)
+		return
+	}
+	a, err := r.l.ctl.start(startRequest{
+		Audio:           true,
+		Offer:           offer,
+		ClientSessionID: uuid.New(),
+		ReceiverIP:      r.l.Local.String(),
+		ReceiverPort:    udp.LocalAddr().(*net.UDPAddr).Port,
+		SenderIP:        r.l.Remote.String(),
+	})
+	if err != nil {
+		_ = udp.Close()
+		fail(fmt.Errorf("the device refused the audio stream: %w", err))
+		return
+	}
+	format, err := audioFormat(a.AudioMode)
+	if err != nil {
+		r.stop(ssrc)
+		_ = udp.Close()
+		fail(err)
+		return
+	}
+	r.au = &audioSession{udp: udp, ssrc: ssrc, a: a, stats: receiverStats{clock: audioClock}, dep: audioDepacketizer{emit: r.emit}}
+	logger.Info("capture %s: CoreDevice audio stream started (AAC-ELD, ssrc %#x)", r.s.udid, ssrc)
+	r.emit(capture.Packet{Kind: capture.AudioConfig, Audio: format})
+	go receive(ctx, udp, r.now, in, errc)
+}
+
+// audioDatagram handles one datagram from the device's audio stream.
+func (r *run) audioDatagram(b []byte, at time.Time) {
+	au := r.au
+	if isRTCP(b) {
+		if ntp, ok := readRTCP(b, au.a.DeviceSSRC); ok {
+			au.stats.senderReport(ntp, at)
+		}
+		return
+	}
+	p, err := parseRTP(b)
+	if err != nil || p.PT != uint8(au.a.PayloadType) || p.SSRC != au.a.DeviceSSRC {
+		return
+	}
+	au.stats.packet(p.Seq, p.TS, at)
+	au.dep.push(p, func() (time.Duration, bool) {
+		return r.lastVideoPTS + at.Sub(r.lastFrame), r.videoSeen
+	})
 }
 
 // randomSSRC returns a nonzero random SSRC.

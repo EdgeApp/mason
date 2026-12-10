@@ -214,11 +214,10 @@ type assembler struct {
 	broken  bool   // the open unit lost a packet
 	needIDR bool   // drop units until the next IDR
 
-	tsStarted bool
-	tsHigh    uint64 // extended RTP timestamp of the latest unit
-	tsFirst   uint64 // extended RTP timestamp of PTS 0
-	lastPTS   time.Duration
-	units     int // Video packets emitted
+	tsExt   tsExtender
+	tsFirst uint64 // extended RTP timestamp of PTS 0
+	lastPTS time.Duration
+	units   int // Video packets emitted
 	// rebase, after newStream, puts the next unit emitted rebaseGap after
 	// the last one: a new media session's timestamps start anywhere.
 	rebase    bool
@@ -232,26 +231,31 @@ type assembler struct {
 // starts with one.
 func (a *assembler) newStream(gap time.Duration) {
 	a.started, a.nalus, a.fu, a.broken = false, nil, nil, false
-	a.tsStarted, a.needIDR = false, true
+	a.tsExt, a.needIDR = tsExtender{}, true
 	a.rebase, a.rebaseGap = a.units > 0, gap
 }
 
-// extendTS unwraps a 32-bit RTP timestamp near the latest one.
-func (a *assembler) extendTS(ts uint32) uint64 {
-	if !a.tsStarted {
-		a.tsStarted = true
-		a.tsHigh = uint64(ts) + 1<<32
-		return a.tsHigh
+// tsExtender unwraps 32-bit RTP timestamps near the latest one.
+type tsExtender struct {
+	started bool
+	high    uint64 // the latest extended timestamp
+}
+
+func (e *tsExtender) extend(ts uint32) uint64 {
+	if !e.started {
+		e.started = true
+		e.high = uint64(ts) + 1<<32
+		return e.high
 	}
-	ext := a.tsHigh&^0xffffffff | uint64(ts)
-	switch d := int64(ext) - int64(a.tsHigh); {
+	ext := e.high&^0xffffffff | uint64(ts)
+	switch d := int64(ext) - int64(e.high); {
 	case d < -(1 << 31):
 		ext += 1 << 32
 	case d > 1<<31:
 		ext -= 1 << 32
 	}
-	if ext > a.tsHigh {
-		a.tsHigh = ext
+	if ext > e.high {
+		e.high = ext
 	}
 	return ext
 }
@@ -484,7 +488,7 @@ func (a *assembler) finish() {
 	a.started = false
 	nalus, broken := a.nalus, a.broken || a.fu != nil
 	a.nalus, a.fu = nil, nil
-	ext := a.extendTS(a.ts)
+	ext := a.tsExt.extend(a.ts)
 	if broken {
 		a.lose()
 		return

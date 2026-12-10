@@ -109,7 +109,8 @@ https://hub-a.example:7433/v1/viewer#device=<id>@hub-b&token=<token>&lease=<leas
   1.5× until it is within 0.6 s; more than 3 s behind (after a reconnect,
   or a still screen's single long frame), it seeks.
   When the stream's audio cannot play in a browser (iOS sends LPCM, `ipcm`
-  or `fpcm`) it asks again without audio.
+  or `fpcm`, on the QuickTime route and AAC-ELD, `mp4a.40.39`, on the
+  CoreDevice route) it asks again without audio.
 - **Audio.** The video starts muted, with `autoplay` and `playsinline`,
   which Chrome allows without a click. When the stream has audio the
   browser can play, an **Unmute** button turns it on.
@@ -250,7 +251,7 @@ on-demand capture stopping because nobody watches is not published.
 | --- | --- |
 | `uiautomator2`, `devicelab` (Android devices and emulators) | [scrcpy-server](#android), on demand: H.264 at up to the requested `fps`, AAC audio on Android 11 and later |
 | `mock` | an embedded 640×360 H.264 clip with AAC audio, looped at the requested `fps` (`FPS` is a ceiling); used by the tests and the viewer's checks |
-| `wda`, a physical iPhone or iPad on iOS 27 or later on a macOS host, over USB or a network tunnel | The device's CoreDevice display stream ([below](#coredevice-display-stream-ios-27-and-later)): its own H.264 at the panel's size, about 50–60 fps while the screen changes and for about 7 s after, then nothing while it is still (`X-Maestro-Fps: device`; `fps` is advisory), video only. On demand: it runs while a stream or recording needs it, and 10 s after the last one |
+| `wda`, a physical iPhone or iPad on iOS 27 or later on a macOS host, over USB or a network tunnel | The device's CoreDevice display stream ([below](#coredevice-display-stream-ios-27-and-later)): its own H.264 at the panel's size, about 50–60 fps while the screen changes and for about 7 s after, then nothing while it is still (`X-Maestro-Fps: device`; `fps` is advisory), and its audio as stereo AAC-ELD at 48 kHz (`mp4a.40.39`). On demand: it runs while a stream or recording needs it, and 10 s after the last one |
 | `wda`, a physical iPhone or iPad below iOS 27 (or whose CoreDevice route is not ready) on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
 | `wda`, an iOS simulator | `CAPTURE_UNAVAILABLE` `simulator`; `--record` still records through `simctl io recordVideo`, and the recording steps stay unsupported |
 | `wda` on tvOS; `devicelab` (iOS simulators), `appium` | `CAPTURE_UNAVAILABLE` `unsupported-platform` |
@@ -399,8 +400,25 @@ from its first init segment, so the viewer opens the stream again at the
 new one; another Media Source Extensions player needs to do the same. A
 recording keeps the orientation it started in.
 
-**Audio.** None yet: a stream or recording that asks for audio gets
-video only.
+**Audio.** A stream or recording that asks for audio gets the device's
+own: stereo AAC-ELD at 48 kHz in 10 ms frames (`mp4a.40.39`), from a
+second media session the daemon starts beside the display stream. Its
+first frame is placed on the video's timeline as it arrives. In silence
+the device sends a frame only about every half second, and the track
+keeps those gaps. FFmpeg and QuickTime
+Player play it; Chrome's Media Source Extensions do not, so the viewer
+plays the video alone (see [Audio in browsers](#audio-in-browsers)). When
+the device refuses the audio session, the stream is video only
+(`X-Maestro-Audio: false`) and the daemon log says why.
+
+**Cost.** Measured on the same M1 Max MacBook Pro with an iPhone 15 on
+iOS 27.2.1, streaming at `fps=15` for 60 s while Settings scrolled
+(24 swipes): the daemon averaged 0.8% of one core (0.3% attached with no
+stream), with no helper process. On the device, `avconferenced`, which
+encodes the stream, took about 37% of one core, and Instruments' total
+load was 148% summed over the six cores, against 105% for the same
+swipes with no stream. The video ran at about 0.46 Mb/s, the audio (a
+1 kHz tone) at about 0.30 Mb/s.
 
 **Xcode's Device Hub.** The device serves its display stream to one
 client at a time. Opening the device's screen in Xcode's Device Hub takes
@@ -616,7 +634,9 @@ attaches deliver each channel's samples one after the other
 copying every sample bit for bit. It never converts a sample, so the
 format can differ from one attach to the next; the daemon log's
 `capture <udid>: audio lpcm …` line names the one an attach got. FFmpeg plays both, and VLC and QuickTime Player play `ipcm`;
-browsers play neither. The viewer therefore asks an iPhone's
+browsers play neither. On iOS 27 and later the audio is AAC-ELD
+(`mp4a.40.39`), which FFmpeg and QuickTime Player play and Chrome's Media
+Source Extensions refuse. The viewer therefore asks an iPhone's
 stream without audio, and the HTML report's `<video>` plays an iPhone
 recording's video and ignores its audio track.
 
