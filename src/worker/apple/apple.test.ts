@@ -546,13 +546,23 @@ describe('Apple signing on a worker', function () {
     mkdirSync(path.dirname(owned), { recursive: true })
     await createStageKeychain(owned, identity, fake.run)
     // Left by builds and stages cut off by a restart, or by an older Mason.
-    const wda = path.join(dir, 'tmp', 'wda-AbC123', 'mason-stage-wda.keychain-db')
+    const wda = path.join(
+      dir,
+      'tmp',
+      'wda-AbC123',
+      'mason-stage-wda.keychain-db',
+    )
     const stage = stageKeychainPath(path.join(dir, 'keychains'), 'job/old/2')
     mkdirSync(path.dirname(wda), { recursive: true })
     writeFileSync(wda, 'left behind')
     writeFileSync(stage, 'left behind')
     // A folder already gone: its entry still goes.
-    const gone = path.join(dir, 'tmp', 'wda-gone', 'mason-stage-wda.keychain-db')
+    const gone = path.join(
+      dir,
+      'tmp',
+      'wda-gone',
+      'mason-stage-wda.keychain-db',
+    )
     const kept = [
       // The login keychain, first on the fake's list.
       fake.list[0]!,
@@ -637,7 +647,6 @@ describe('Apple signing on a worker', function () {
       Object.assign(stageKeychainLimits, limits)
     }
   })
-
   ;(process.platform === 'darwin' ? it : it.skip)(
     'the sweep with the real security tool: a leftover Mason keychain goes off the search list and is deleted, the rest of the list stays',
     async () => {
@@ -1921,7 +1930,9 @@ export async function sign(ctx: Stage) {
         assert(
           securities
             .get('plain')!
-            .calls.every((call) => call.join(' ') === 'security list-keychains -d user'),
+            .calls.every(
+              (call) => call.join(' ') === 'security list-keychains -d user',
+            ),
         )
         for (const dirName of profileDirectories(homes.get('signer')!))
           assert.deepEqual(readdirSync(dirName), [])
@@ -2286,7 +2297,11 @@ export async function sign(ctx: Stage) {
         securities.get('signer')!.list.push(keychain)
         // An older Mason's, with no journal row, is on the list too; another
         // program's keychain and a Mason keychain of another data directory stay.
-        const older = path.join(dir, 'keychains', 'mason-stage-older.keychain-db')
+        const older = path.join(
+          dir,
+          'keychains',
+          'mason-stage-older.keychain-db',
+        )
         writeFileSync(older, 'left behind')
         const others = [
           '/k/someone-else.keychain-db',

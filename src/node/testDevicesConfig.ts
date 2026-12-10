@@ -1552,8 +1552,7 @@ export async function runXcodebuild(
         clearTimeout(kill)
         signal?.removeEventListener('abort', stop)
         if (code === 0 && signal?.aborted !== true) resolve()
-        else if (signal?.aborted === true)
-          reject(signal.reason as Error)
+        else if (signal?.aborted === true) reject(signal.reason as Error)
         else
           reject(
             new Error(

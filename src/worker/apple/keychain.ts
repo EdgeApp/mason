@@ -417,11 +417,9 @@ export async function createStageKeychain(
           '-k',
           keychain,
           file,
-        ]).catch(
-          (error: unknown) => {
-            if (!/already in/.test((error as Error).message)) throw error
-          },
-        )
+        ]).catch((error: unknown) => {
+          if (!/already in/.test((error as Error).message)) throw error
+        })
       const key = shared ?? 'default'
       const entry = sharedKeychains.get(key) ?? {}
       sharedKeychains.set(key, entry)
