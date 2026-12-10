@@ -81,7 +81,8 @@ export async function buildCli(ctx: Stage): Promise<void> {
 /**
  * Uploads both archive families with `gh release create`, the same arguments
  * `releaseCreateArgs` uses: title and notes `Mason <version>`, tag
- * `v<version>`, and a prerelease is never latest.
+ * `v<version>`, and a prerelease is never latest. `GH_TOKEN` is the
+ * project's `GITHUB_TOKEN` secret, which this stage declares.
  */
 export async function publishGitHub(ctx: Stage): Promise<void> {
   await ctx.unstash('mason')
@@ -112,21 +113,25 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
   if (typeof pkg.masonReleases !== 'string')
     throw new Error('package.json names no masonReleases repository')
   const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
-  await ctx.exec('gh', [
-    'release',
-    'create',
-    `v${version}`,
-    '--repo',
-    pkg.masonReleases,
-    '--title',
-    `Mason ${version}`,
-    '--notes',
-    `Mason ${version}`,
-    ...(prerelease ? ['--prerelease', '--latest=false'] : []),
-    ...masonTarballs,
-    ...sums,
-    ...cliTarballs,
-  ])
+  await ctx.exec(
+    'gh',
+    [
+      'release',
+      'create',
+      `v${version}`,
+      '--repo',
+      pkg.masonReleases,
+      '--title',
+      `Mason ${version}`,
+      '--notes',
+      `Mason ${version}`,
+      ...(prerelease ? ['--prerelease', '--latest=false'] : []),
+      ...masonTarballs,
+      ...sums,
+      ...cliTarballs,
+    ],
+    { env: { GH_TOKEN: ctx.secret('GITHUB_TOKEN') } },
+  )
 }
 
 export function setup(m: Setup): void {
