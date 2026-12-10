@@ -76,6 +76,23 @@ type AudioFormat struct {
 	ASC           []byte // aac AudioSpecificConfig
 }
 
+// StartResult is how a device's capture start ended, as an iOS capture
+// device's Wait reports it.
+type StartResult struct {
+	// Found is true once the capture device was discovered (QuickTime:
+	// status device-found or capturing): the device has then re-enumerated
+	// on USB. A CoreDevice start leaves it false: nothing re-enumerates.
+	Found bool
+	// At is when the latest of those statuses arrived.
+	At time.Time
+	// Match is how the capture matched the device once capturing:
+	// QuickTime's "serial" or "name", or "coredevice".
+	Match string
+	// Err is nil when the device can capture, else the *Unavailable that
+	// says why it cannot.
+	Err error
+}
+
 // Mode says when a Session runs its Source.
 type Mode uint8
 

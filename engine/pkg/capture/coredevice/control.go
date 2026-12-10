@@ -116,28 +116,33 @@ type controller struct {
 func (c *controller) call(feature, action string, input map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	id, err := c.c.send(map[string]any{
+	req := map[string]any{
 		"CoreDevice.CoreDeviceDDIProtocolVersion": int64(2),
 		"CoreDevice.coreDeviceVersion":            coreDeviceVersion,
 		"CoreDevice.deviceIdentifier":             uuid.New().String(),
 		"CoreDevice.featureIdentifier":            feature,
 		"CoreDevice.action":                       map[string]any{},
-		"CoreDevice.actionIdentifier":             action,
 		"CoreDevice.input":                        input,
 		"CoreDevice.invocationIdentifier":         uuid.New().String(),
-	})
+	}
+	name := feature
+	if action != "" {
+		req["CoreDevice.actionIdentifier"] = action
+		name = action
+	}
+	id, err := c.c.send(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", action, err)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	deadline := time.Now().Add(callTimeout)
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return nil, fmt.Errorf("%s: no reply within %v", action, callTimeout)
+			return nil, fmt.Errorf("%s: no reply within %v", name, callTimeout)
 		}
 		m, err := c.c.readMessage(left)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", action, err)
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		if len(m.Body) == 0 || (m.ID != 0 && m.ID != id) {
 			continue

@@ -11,7 +11,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // displayService is the device service that streams its displays.
@@ -37,6 +40,10 @@ type dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
+// errNoTunnel is dialService's error when no candidate is the device's
+// service directory.
+var errNoTunnel = errors.New("no CoreDevice tunnel")
+
 // endpointFinder returns the addresses where a device's service
 // directory may listen, best first. Each connected device has its own.
 type endpointFinder func(ctx context.Context) []netip.AddrPort
@@ -47,74 +54,124 @@ type directory struct {
 	Services map[string]int
 }
 
-// service is a verified connection to the device's display service: the
-// service directory's connection, kept open while the service is used,
-// and the display service's own.
+// service is a verified connection to the device's display service, and
+// what opens the device's other services.
 type service struct {
-	rsd  *xpcConn
 	ctrl *xpcConn
 	// Local is the Mac's tunnel-side address; Remote the device's.
 	Local, Remote net.IP
+
+	d        dialer
+	host     string         // the device's tunnel address
+	services map[string]int // the directory's services and ports
 }
 
-// Close closes both connections.
-func (s *service) Close() {
-	if s == nil {
-		return
+// open connects to another of the device's services by name.
+func (s *service) open(ctx context.Context, name string) (*xpcConn, error) {
+	port, ok := s.services[name]
+	if !ok {
+		return nil, fmt.Errorf("the device does not offer %s", name)
 	}
-	if s.ctrl != nil {
+	addr := net.JoinHostPort(s.host, strconv.Itoa(port))
+	conn, err := dialConn(ctx, s.d, addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := newXPCConn(conn)
+	if err != nil {
+		return nil, fmt.Errorf("%s at %s: %w", name, addr, err)
+	}
+	return c, nil
+}
+
+// Close closes the display service connection.
+func (s *service) Close() {
+	if s != nil && s.ctrl != nil {
 		_ = s.ctrl.Close()
 	}
-	if s.rsd != nil {
-		_ = s.rsd.Close()
-	}
 }
 
-// dialService finds udid's service directory among the endpoints find
-// returns, skipping the other devices', and connects to the display
-// service.
+// directories holds each device's service directory, as its handshake gave
+// it, for the connections a process makes through one dialer. A process
+// does the handshake once per device and tunnel: a handshake while one of
+// its service connections to the device is open makes CoreDeviceService
+// lose the device until it restarts (every devicectl call then takes 20 s
+// and fails with "Failed to allocate RSD device"). Opening more service
+// connections through a known directory is harmless.
+var directories = struct {
+	sync.Mutex
+	m map[directoryKey]knownDirectory
+}{m: map[directoryKey]knownDirectory{}}
+
+type directoryKey struct {
+	d    dialer
+	udid string
+}
+
+type knownDirectory struct {
+	at       netip.AddrPort // where the directory answered: the tunnel
+	services map[string]int
+}
+
+// dialService connects to udid's display service. It reuses the directory
+// it knows while the tunnel it came through is still among the endpoints
+// find returns; otherwise it reads the directories there, skipping the
+// other devices', and closes the directory's connection once it has read
+// it. Dials are serialized, so no handshake overlaps another dial.
 func dialService(ctx context.Context, d dialer, find endpointFinder, udid string) (*service, error) {
+	directories.Lock()
+	defer directories.Unlock()
+	key := directoryKey{d, strings.ToUpper(udid)}
+	eps := find(ctx)
+	if known, ok := directories.m[key]; ok {
+		if slices.Contains(eps, known.at) {
+			svc, err := connectDisplay(ctx, d, known)
+			if err == nil {
+				return svc, nil
+			}
+			logger.Info("capture %s: the known service directory failed (%v); reading it again", udid, err)
+		}
+		delete(directories.m, key)
+	}
 	var errs []error
-	for _, ep := range find(ctx) {
+	for _, ep := range eps {
 		addr := ep.String()
 		rsd, dir, err := readDirectory(ctx, d, addr)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		_ = rsd.Close()
 		if !strings.EqualFold(dir.UDID, udid) {
-			_ = rsd.Close()
 			errs = append(errs, fmt.Errorf("the service directory at %s is device %s, not %s", addr, dir.UDID, udid))
 			continue // another device's tunnel
 		}
-		svcPort, ok := dir.Services[displayService]
-		if !ok {
-			_ = rsd.Close()
+		if _, ok := dir.Services[displayService]; !ok {
 			return nil, fmt.Errorf("%s does not offer %s (it needs iOS 27 or later and its developer disk image)", udid, displayService)
 		}
-		tunnelIP := ep.Addr().String()
-		svcAddr := net.JoinHostPort(tunnelIP, strconv.Itoa(svcPort))
-		conn, err := dialConn(ctx, d, svcAddr)
+		known := knownDirectory{at: ep, services: dir.Services}
+		svc, err := connectDisplay(ctx, d, known)
 		if err != nil {
-			_ = rsd.Close()
 			return nil, err
 		}
-		ctrl, err := newXPCConn(conn)
-		if err != nil {
-			_ = rsd.Close()
-			return nil, fmt.Errorf("%s at %s: %w", displayService, svcAddr, err)
-		}
-		return &service{
-			rsd:    rsd,
-			ctrl:   ctrl,
-			Local:  addrIP(conn.LocalAddr()),
-			Remote: net.IP(ep.Addr().AsSlice()),
-		}, nil
+		directories.m[key] = known
+		return svc, nil
 	}
 	if len(errs) == 0 {
-		return nil, fmt.Errorf("no CoreDevice tunnel to %s: remoted holds no tunnel connection", udid)
+		return nil, fmt.Errorf("%w to %s: remoted holds no tunnel connection", errNoTunnel, udid)
 	}
-	return nil, fmt.Errorf("no CoreDevice tunnel to %s: %w", udid, errors.Join(errs...))
+	return nil, fmt.Errorf("%w to %s: %w", errNoTunnel, udid, errors.Join(errs...))
+}
+
+// connectDisplay opens the display service through a known directory.
+func connectDisplay(ctx context.Context, d dialer, known knownDirectory) (*service, error) {
+	svc := &service{Remote: net.IP(known.at.Addr().AsSlice()), d: d, host: known.at.Addr().String(), services: known.services}
+	ctrl, err := svc.open(ctx, displayService)
+	if err != nil {
+		return nil, err
+	}
+	svc.ctrl, svc.Local = ctrl, addrIP(ctrl.conn.LocalAddr())
+	return svc, nil
 }
 
 func dialConn(ctx context.Context, d dialer, addr string) (net.Conn, error) {

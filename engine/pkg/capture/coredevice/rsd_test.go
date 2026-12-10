@@ -287,3 +287,81 @@ func TestRemotedEndpointsRuns(t *testing.T) {
 		}
 	}
 }
+
+// dialsTo counts the dials to addr.
+func (f *fakeDialer) dialsTo(addr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, a := range f.dials {
+		if a == addr {
+			n++
+		}
+	}
+	return n
+}
+
+// A second connection reuses the directory: no handshake while the first
+// is open, which would make CoreDeviceService lose the device.
+func TestDialServiceReusesDirectory(t *testing.T) {
+	d := &fakeDialer{t: t}
+	dir := "[" + tunnelA + "]:54527"
+	serveDirectory(t, d, dir, handshakeFor(t, fakeUDID, "49282"))
+	d.on("["+tunnelA+"]:49282", func(c net.Conn) { serveFake(t, c, nil, nil) })
+	first, err := dialService(context.Background(), d, endpoints(dir), fakeUDID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := dialService(context.Background(), d, endpoints(dir), strings.ToLower(fakeUDID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if n := d.dialsTo(dir); n != 1 {
+		t.Fatalf("%d handshakes", n)
+	}
+	if n := d.dialsTo("[" + tunnelA + "]:49282"); n != 2 {
+		t.Fatalf("%d display connections", n)
+	}
+	// Another dialer knows nothing yet.
+	other := &fakeDialer{t: t}
+	serveDirectory(t, other, dir, handshakeFor(t, fakeUDID, "49282"))
+	other.on("["+tunnelA+"]:49282", func(c net.Conn) { serveFake(t, c, nil, nil) })
+	if svc, err := dialService(context.Background(), other, endpoints(dir), fakeUDID); err != nil || other.dialsTo(dir) != 1 {
+		t.Fatalf("other dialer: %v", err)
+	} else {
+		svc.Close()
+	}
+}
+
+// A new tunnel, or a known port that no longer answers, means reading the
+// directory again.
+func TestDialServiceReadsAgain(t *testing.T) {
+	d := &fakeDialer{t: t}
+	dirA, dirB := "["+tunnelA+"]:54527", "["+tunnelB+"]:54600"
+	serveDirectory(t, d, dirA, handshakeFor(t, fakeUDID, "49282"))
+	serveDirectory(t, d, dirB, handshakeFor(t, fakeUDID, "49300"))
+	d.on("["+tunnelA+"]:49282", func(c net.Conn) { serveFake(t, c, nil, nil) })
+	d.on("["+tunnelB+"]:49300", func(c net.Conn) { serveFake(t, c, nil, nil) })
+	svc, err := dialService(context.Background(), d, endpoints(dirA), fakeUDID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Close()
+	// The tunnel moved (CoreDeviceService restarted).
+	svc, err = dialService(context.Background(), d, endpoints(dirB), fakeUDID)
+	if err != nil || !svc.Remote.Equal(net.ParseIP(tunnelB)) || d.dialsTo(dirB) != 1 {
+		t.Fatalf("new tunnel: %v", err)
+	}
+	svc.Close()
+	// The display service moved to another port on the same tunnel.
+	serveDirectory(t, d, dirB, handshakeFor(t, fakeUDID, "49301"))
+	d.on("["+tunnelB+"]:49300", nil)
+	d.on("["+tunnelB+"]:49301", func(c net.Conn) { serveFake(t, c, nil, nil) })
+	svc, err = dialService(context.Background(), d, endpoints(dirB), fakeUDID)
+	if err != nil || d.dialsTo(dirB) != 2 {
+		t.Fatalf("moved port: %v, %d handshakes", err, d.dialsTo(dirB))
+	}
+	svc.Close()
+}
