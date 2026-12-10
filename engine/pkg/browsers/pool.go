@@ -1,0 +1,320 @@
+// Package browsers is a hub's browser pool: the browser devices Mason's
+// engine offers, by capability set, on what a real Chrome on this computer
+// can do. The pool keeps the last probe (the cdp driver's Probe) in
+// <home>/browser-probe.json and probes again only at the hub's start, on a
+// Re-check, and when a lease sees another browser version or GPU driver
+// than the probe did. It never probes on a timer.
+package browsers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
+	"github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
+)
+
+// EnvStartProbe set to off holds off the probe at the hub's start: the
+// start loads the stored result and probes nothing, while Re-check and the
+// fingerprint rule still probe. It is a test switch; nothing in Mason sets
+// it.
+const EnvStartProbe = "MAESTRO_D_BROWSER_START_PROBE"
+
+// ProbeFile is the stored probe, in the engine's home.
+const ProbeFile = "browser-probe.json"
+
+// Probe triggers, as the engine log names them.
+const (
+	TriggerStart       = "start"
+	TriggerRecheck     = "recheck"
+	TriggerFingerprint = "fingerprint"
+)
+
+// Set is a capability set: its name, the prefix of its devices' ids, and
+// the features each of its browsers offers.
+type Set struct {
+	Name     string
+	Prefix   string
+	Label    string
+	Features []string
+}
+
+// Sets are the four capability sets, least capable first.
+var Sets = []Set{
+	{Name: "generic", Prefix: "browser-generic-", Label: "Generic"},
+	{Name: "gpu", Prefix: "browser-gpu-", Label: "GPU", Features: []string{"gpu"}},
+	{Name: "videoDecode", Prefix: "browser-video-", Label: "GPU + video decode", Features: []string{"gpu", "videoDecode"}},
+	{Name: "hevc", Prefix: "browser-hevc-", Label: "GPU + video decode + HEVC", Features: []string{"gpu", "videoDecode", "hevc"}},
+}
+
+// Count is set's count in b.
+func (s Set) Count(b netshape.Browsers) int {
+	switch s.Name {
+	case "generic":
+		return b.Generic
+	case "gpu":
+		return b.GPU
+	case "videoDecode":
+		return b.VideoDecode
+	case "hevc":
+		return b.HEVC
+	}
+	return 0
+}
+
+// Supported are the sets r supports: generic when it found a browser, then
+// each set whose features it all detected. A failed probe, and none, offer
+// nothing.
+func Supported(r *cdp.ProbeResult) []string {
+	if r == nil || r.State != cdp.ProbeOK {
+		return []string{}
+	}
+	detected := map[string]bool{"gpu": r.GPU, "videoDecode": r.VideoDecode, "hevc": r.HEVC}
+	out := []string{}
+	for _, s := range Sets {
+		if !slices.ContainsFunc(s.Features, func(f string) bool { return !detected[f] }) {
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}
+
+// Options are a pool's dependencies.
+type Options struct {
+	// Home is the engine's home, where the probe is stored.
+	Home string
+	// Counts reads config.json's browsers block, live; nil is all zeros.
+	Counts func() netshape.Browsers
+	// Probe is cdp.Probe, or a fake in tests.
+	Probe func(context.Context, cdp.ProbeOptions) cdp.ProbeResult
+	// Changed, when set, is called after a probe that changed the
+	// supported sets, so the hub publishes its devices again.
+	Changed func()
+	// Logf is the engine log (logger.Info when nil).
+	Logf func(format string, args ...any)
+}
+
+// Pool is a hub's browser pool. Every probe belongs to the pool's
+// lifetime: it runs on the hub's run context, never a request's, and Close
+// cancels it and waits for it.
+type Pool struct {
+	o Options
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu      sync.Mutex
+	last    *cdp.ProbeResult // the last finished probe, stored or run
+	running bool
+	closed  bool
+}
+
+// New is a pool that has probed nothing yet: Start loads the stored probe.
+func New(o Options) *Pool {
+	if o.Logf == nil {
+		o.Logf = logger.Info
+	}
+	if o.Counts == nil {
+		o.Counts = func() netshape.Browsers { return netshape.Browsers{} }
+	}
+	p := &Pool{o: o}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	return p
+}
+
+// path is the stored probe's file.
+func (p *Pool) path() string { return filepath.Join(p.o.Home, ProbeFile) }
+
+// Start loads the stored probe and ties the pool's probes to ctx, the
+// hub's run context: when it ends, a running probe is cancelled. It
+// starts no probe: Ready does, once the hub serves.
+func (p *Pool) Start(ctx context.Context) {
+	context.AfterFunc(ctx, p.cancel)
+	data, err := os.ReadFile(p.path())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var r cdp.ProbeResult
+	if err == nil {
+		err = json.Unmarshal(data, &r)
+	}
+	if err != nil {
+		p.o.Logf("browser probe: ignoring %s: %v", p.path(), err)
+		return
+	}
+	p.mu.Lock()
+	if p.last == nil {
+		p.last = &r
+	}
+	p.mu.Unlock()
+}
+
+// Ready starts the probe of the hub's start, unless EnvStartProbe is off.
+func (p *Pool) Ready() {
+	if os.Getenv(EnvStartProbe) == "off" {
+		p.o.Logf("browser probe at start held off (%s=off)", EnvStartProbe)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startLocked(TriggerStart)
+}
+
+// Check starts a probe unless one runs (Re-check), and answers the state.
+func (p *Pool) Check() daemon.BrowsersState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startLocked(TriggerRecheck)
+	return p.stateLocked()
+}
+
+// Observe starts a probe when fingerprint, which a lease's browser
+// reported, differs from the last probe's. An empty one, or the same one,
+// starts nothing; so does any while a probe runs.
+func (p *Pool) Observe(fingerprint string) {
+	if fingerprint == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.last != nil && p.last.Fingerprint == fingerprint {
+		return
+	}
+	p.startLocked(TriggerFingerprint)
+}
+
+// ObserveVersion starts a probe when version, which a GPU-off lease's
+// browser reported, differs from the last probe's browser version. Such a
+// browser's GPU drivers are never the probe's, so they are not compared.
+// An empty one, or the same one, starts nothing; so does any while a probe
+// runs.
+func (p *Pool) ObserveVersion(version string) {
+	if version == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.last != nil && cdp.FingerprintVersion(p.last.Fingerprint) == version {
+		return
+	}
+	p.startLocked(TriggerFingerprint)
+}
+
+// State answers at once: the last probe (checking while one runs), the
+// supported sets, the counts and the browsers offered.
+func (p *Pool) State() daemon.BrowsersState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stateLocked()
+}
+
+func (p *Pool) stateLocked() daemon.BrowsersState {
+	counts := p.o.Counts()
+	st := daemon.BrowsersState{Supported: Supported(p.last), Counts: counts}
+	if p.last != nil {
+		probe := daemon.BrowserProbe(*p.last)
+		probe.GPUBackend = slices.Clone(probe.GPUBackend)
+		st.Probe = &probe
+	}
+	if p.running {
+		if st.Probe == nil {
+			st.Probe = &daemon.BrowserProbe{}
+		}
+		st.Probe.State = cdp.ProbeChecking
+	}
+	for _, s := range Sets {
+		if slices.Contains(st.Supported, s.Name) {
+			st.Offered += s.Count(counts)
+		}
+	}
+	return st
+}
+
+// startLocked starts a probe for trigger unless one runs or the pool is
+// closed.
+func (p *Pool) startLocked(trigger string) {
+	if p.running || p.closed || p.ctx.Err() != nil {
+		return
+	}
+	p.running = true
+	p.wg.Add(1)
+	go p.run(trigger)
+}
+
+// run is one probe. A cancelled probe is dropped: nothing is stored.
+func (p *Pool) run(trigger string) {
+	defer p.wg.Done()
+	p.o.Logf("browser probe started (trigger: %s)", trigger)
+	r := p.o.Probe(p.ctx, cdp.ProbeOptions{})
+	p.mu.Lock()
+	p.running = false
+	if p.ctx.Err() != nil {
+		p.mu.Unlock()
+		p.o.Logf("browser probe cancelled (trigger: %s)", trigger)
+		return
+	}
+	before := Supported(p.last)
+	p.last = &r
+	err := p.save(r)
+	changed := !slices.Equal(before, Supported(p.last))
+	p.mu.Unlock()
+	if err != nil {
+		p.o.Logf("browser probe: cannot store %s: %v", p.path(), err)
+	}
+	p.o.Logf("browser probe ended (trigger: %s): state %s, gpu %t, videoDecode %t, hevc %t%s",
+		trigger, r.State, r.GPU, r.VideoDecode, r.HEVC, errorNote(r.Error))
+	if changed && p.o.Changed != nil {
+		p.o.Changed()
+	}
+}
+
+func errorNote(e string) string {
+	if e == "" {
+		return ""
+	}
+	return " (" + e + ")"
+}
+
+// save writes r to the probe file, mode 0600, replacing it at once.
+func (p *Pool) save(r cdp.ProbeResult) error {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(p.o.Home, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(p.o.Home, ".browser-probe-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(append(data, '\n'))
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), p.path())
+}
+
+// Close cancels a running probe and waits for it to return; after it,
+// nothing starts a probe.
+func (p *Pool) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.cancel()
+	p.wg.Wait()
+}

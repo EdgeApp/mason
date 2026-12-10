@@ -49,6 +49,9 @@ var goVars = []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"}
 // MASON_PIN, …).
 var unsetPrefixes = []string{"MAESTRO_", "MASON_", "MASOND_"}
 
+// browserStartProbe is pkg/browsers' EnvStartProbe, which Setup sets off.
+const browserStartProbe = "MAESTRO_D_BROWSER_START_PROBE"
+
 // keep lists the variables under those prefixes that tests read on purpose:
 // opt-in switches, the e2e coverage directory, and the switches the
 // caller's machine needs for a test to run at all (MAESTRO_NO_SANDBOX).
@@ -214,6 +217,10 @@ func Setup(opts ...Option) (restore func(), err error) {
 	for _, h := range homeVars {
 		set(h.name, filepath.Join(root, h.sub))
 	}
+	// No hub a test starts launches Chrome to probe it at start (the
+	// browser pool's test switch, pkg/browsers); a test of that probe
+	// clears it.
+	set(browserStartProbe, "off")
 	// Every t.TempDir, every child's temp file and every daemon socket that
 	// falls back to the temp directory stays in this process's root.
 	set("TMPDIR", root)

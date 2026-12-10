@@ -78,6 +78,10 @@ type Config struct {
 	// it is answered as a stall, with the screen and window captured
 	// (stall.go). Zero means 60 s.
 	StallTimeout time.Duration
+	// maestro-d: GPU is the GPU mode (gpu.go), and GPUBackend the backend
+	// flags GPUOn adds, as the probe confirmed them (probe.go).
+	GPU        GPUMode
+	GPUBackend []string
 }
 
 // Driver implements core.Driver for desktop browser testing using Rod + CDP.
@@ -166,10 +170,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	// Cache downloaded browsers in ~/.maestro-d/browsers/
-	homeDir, _ := os.UserHomeDir()
-	if homeDir != "" {
-		launcher.DefaultBrowserDir = filepath.Join(homeDir, ".maestro-d", "browsers")
-	}
+	useBrowserDir()
 
 	// Resolve which browser binary to use.
 	// Priority: ChromeBin (direct path) > Browser flag > default (chromium/download)
@@ -284,6 +285,7 @@ func browserLauncher(cfg Config, bin string) *launcher.Launcher {
 		// across runs. Caller is responsible for the directory's lifecycle.
 		l = l.Set("user-data-dir", cfg.UserDataDir)
 	}
+	l = applyGPU(l, cfg) // maestro-d
 	l = l.Bin(bin)
 
 	// Write Chrome preferences to disable password manager and breach detection
@@ -425,11 +427,7 @@ func EnsureBrowser(cfg Config) error {
 		return nil // using a local binary, no download needed
 	}
 
-	homeDir, _ := os.UserHomeDir()
-	if homeDir != "" {
-		launcher.DefaultBrowserDir = filepath.Join(homeDir, ".maestro-d", "browsers")
-	}
-
+	useBrowserDir()
 	b := chromiumDownload()
 
 	if needsDownload(b.RootDir) {
@@ -440,13 +438,40 @@ func EnsureBrowser(cfg Config) error {
 	return err
 }
 
+// browserDirOnce sets go-rod's download directory once: the browser probe
+// and attaches run concurrently, and go-rod keeps it in a global.
+var browserDirOnce sync.Once
+
+// useBrowserDir points go-rod's launcher.DefaultBrowserDir at
+// ~/.maestro-d/browsers, once per process, before anything reads it.
+func useBrowserDir() {
+	browserDirOnce.Do(func() {
+		if home, _ := os.UserHomeDir(); home != "" {
+			launcher.DefaultBrowserDir = filepath.Join(home, ".maestro-d", "browsers")
+		}
+	})
+}
+
 // chromiumDownload is go-rod's Chromium download, in launcher.DefaultBrowserDir,
-// at chromiumRevision's revision for this machine.
+// at chromiumRevision's revision for this machine, from chromiumHosts only.
 func chromiumDownload() *launcher.Browser {
 	b := launcher.NewBrowser()
 	b.RootDir = launcher.DefaultBrowserDir
 	b.Revision = chromiumRevision(runtime.GOOS, runtime.GOARCH)
+	b.Hosts = chromiumHosts(runtime.GOOS, runtime.GOARCH)
 	return b
+}
+
+// chromiumHosts is where the Chromium download comes from: Google's own
+// snapshot bucket, never go-rod's third-party npm mirror, whose archive
+// would run unchecked as the engine's user. Linux arm64 has no Google
+// snapshot, so it takes Playwright's build from Microsoft's CDN, as
+// go-rod does there.
+func chromiumHosts(goos, goarch string) []launcher.Host {
+	if goos == "linux" && goarch == "arm64" {
+		return []launcher.Host{launcher.HostPlaywright}
+	}
+	return []launcher.Host{launcher.HostGoogle}
 }
 
 // chromiumBin returns b's Chromium, downloading it first when it is

@@ -49,14 +49,15 @@ type editableDevice struct {
 }
 
 // editableConfig is config.json as an edit rewrites it: the device list,
-// and the ai, installApp and engine blocks and secretsFile carried over
-// verbatim.
+// and the ai, installApp, engine and browsers blocks and secretsFile
+// carried over verbatim.
 type editableConfig struct {
 	Devices     []editableDevice `json:"hubDevices"`
 	AI          json.RawMessage  `json:"ai,omitempty"`
 	InstallApp  json.RawMessage  `json:"installApp,omitempty"`
 	Engine      json.RawMessage  `json:"engine,omitempty"`
 	SecretsFile json.RawMessage  `json:"secretsFile,omitempty"`
+	Browsers    json.RawMessage  `json:"browsers,omitempty"`
 }
 
 // ErrInvalidDeviceID matches, with errors.Is, an edit refused for its device
@@ -174,7 +175,7 @@ func formatConfig(file editableConfig) []byte {
 	for _, block := range []struct {
 		name string
 		raw  json.RawMessage
-	}{{"ai", file.AI}, {"installApp", file.InstallApp}, {"engine", file.Engine}, {"secretsFile", file.SecretsFile}} {
+	}{{"ai", file.AI}, {"installApp", file.InstallApp}, {"engine", file.Engine}, {"secretsFile", file.SecretsFile}, {"browsers", file.Browsers}} {
 		if len(block.raw) > 0 {
 			fmt.Fprintf(&b, ",\n  %q: ", block.name)
 			b.Write(block.raw)

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/browsers"
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
@@ -32,6 +33,9 @@ type Server struct {
 	// prep, with Config.PrepareDevices (Mason's engine), prepares the
 	// shared phones and reads their addresses (prepare.go); nil otherwise.
 	prep *preparer
+
+	// browsers is the hub's browser pool (browsers.go); nil without one.
+	browsers *browsers.Pool
 }
 
 func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) {
@@ -50,6 +54,10 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 func (s *Server) Start(ctx context.Context) error {
 	if _, err := s.config.snapshot(time.Now(), true); err != nil {
 		return err
+	}
+	if s.browsers != nil {
+		// The stored probe is back; its probes end with the hub.
+		s.browsers.Start(ctx)
 	}
 	if err := s.loadLeases(); err != nil {
 		return err
@@ -119,11 +127,15 @@ func (s *Server) PrepareStop(endLeases bool) error {
 	return s.flushLeases()
 }
 
-// Shutdown drains already-ending grants and suspends grants kept across restart.
+// Shutdown drains already-ending grants and suspends grants kept across
+// restart, after a running browser probe has been cancelled and has ended.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.prep != nil {
 		// A read in flight is cancelled, its hold ended unread.
 		s.prep.shutdown(leaseShutdownWait)
+	}
+	if s.browsers != nil {
+		s.browsers.Close()
 	}
 	return s.stopLeases(false)
 }

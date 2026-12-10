@@ -503,6 +503,10 @@ func (s *Server) Run(ctx context.Context) error {
 	// a launchd restart) are released once it serves, so a spawning client
 	// never waits on it.
 	go s.selfRelease()
+	// A hub's work once it serves: Mason's engine starts its browser probe.
+	if ready, ok := s.cfg.Hub.(HubReady); ok {
+		ready.Ready()
+	}
 
 	var serveErr error
 	select {
@@ -692,6 +696,7 @@ func (s *Server) routes(kind listenerKind) http.Handler {
 	mux.HandleFunc("GET /v1/devices/{id}/artifacts/{path...}", leased(s.handleGetArtifact))
 	s.auditRoutes(mux, kind)
 	s.hostCaptureRoutes(mux, kind)
+	s.hostBrowsersRoutes(mux, kind)
 	if kind == listenUnix {
 		if s.cfg.HubCluster != nil {
 			mux.Handle("PUT /v1/hub/cluster", s.cfg.HubCluster)
