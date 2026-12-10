@@ -150,7 +150,7 @@ COMMANDS:
      waitForRequest          Waits for a specific network request to be made.
      clearNetworkMocks       Clears all network mocks and blocks.
      takeScreenshot          Takes a screenshot. When CropOn is set, the screenshot is cropped to the bounds of the matched element instead of capturing the whole screen. Mirrors Maestro's takeScreenshot.cropOn (see https://docs.maestro.dev/reference/commands-available/takescreenshot).
-     assertScreenshot        Compares a screenshot with a reference image.
+     assertScreenshot        Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.
      startRecording          Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.
      stopRecording           Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}.
      addMedia                Adds media files: images and video to the photo library, and on Android audio (mp3, m4a, aac, wav, ogg, flac) to the music library.

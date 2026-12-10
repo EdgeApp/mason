@@ -45,15 +45,16 @@ func differingPixels(t *testing.T, d *Driver, a, b []byte, mask ...flow.Selector
 	if err != nil {
 		t.Fatal(err)
 	}
+	var keep []bool
 	if len(bounds) > 0 {
-		if a, err = core.MaskImage(a, bounds, width, height); err != nil {
+		if a, keep, _, err = core.MaskRegions(a, flow.Regions{}, bounds, width, height); err != nil {
 			t.Fatal(err)
 		}
-		if b, err = core.MaskImage(b, bounds, width, height); err != nil {
+		if b, _, _, err = core.MaskRegions(b, flow.Regions{}, bounds, width, height); err != nil {
 			t.Fatal(err)
 		}
 	}
-	stats, err := core.CompareImages(a, b)
+	stats, err := core.CompareImages(a, b, keep)
 	if err != nil {
 		t.Fatal(err)
 	}

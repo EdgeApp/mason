@@ -66,6 +66,10 @@ var commandOverrides = map[string]func(*Command){
 	"pressKey": func(c *Command) {
 		c.Doc = "Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field."
 	},
+	// maestro-d: the executor masks regions and element masks in memory (executor/flow_runner.go).
+	"assertScreenshot": func(c *Command) {
+		c.Doc = "Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions."
+	},
 	// maestro-d: the executor runs both AI checks for every driver (pkg/aicheck).
 	"assertWithAI": func(c *Command) {
 		c.Doc = "Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data."
@@ -667,6 +671,8 @@ func tsType(goType string) string {
 		return "Condition"
 	case "AIThresholds", "*AIThresholds": // maestro-d
 		return "AIThresholds"
+	case "Regions", "*Regions": // maestro-d
+		return "ScreenshotRegions"
 	case "map[string]string":
 		return "Record<string, string>"
 	case "[]string":
@@ -777,7 +783,7 @@ func renderGoSource(cmds []Command) []byte {
 func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	fmt.Fprintf(&b, "import type { AIThresholds, Condition, Selector, Step } from '%s'\n\n", types)
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, ScreenshotRegions, Selector, Step } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {

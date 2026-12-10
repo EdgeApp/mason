@@ -33,6 +33,19 @@ step-running calls carry request ids and are retried with the same id
 after a dropped connection; see
 [request ids](rest.md#request-ids-and-retries).
 
+`assertScreenshot`'s `regions` (`ScreenshotRegions`, boxes in the screenshot's own
+pixels) limits the comparison, here to everything below the status bar
+([screenshot comparison](rest.md#screenshot-comparison)):
+
+```js
+const outcome = await device.assertScreenshot({
+  path: 'home.png',
+  thresholdPercentage: 99.9,
+  captureOut: 'home-now.png', // the data is the outcome, with appliedRegions
+  regions: { exclude: [{ x: 0, y: 0, width: 1170, height: 140 }] },
+})
+```
+
 On a hub, files travel with the calls, as they do for the CLI: a command's
 input files (`addMedia`, a `runScript` ending in `.js`, an
 `assertScreenshot` reference, …) and `attach({appFile})`

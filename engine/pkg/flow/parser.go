@@ -1207,6 +1207,9 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 		if _, isStr := s.ThresholdRaw.(string); !isStr && s.ThresholdPercentage == 0 {
 			s.ThresholdPercentage = 95.0
 		}
+		if err := s.ValidateRegions(); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
 		s.StepType = stepType
 		return &s, nil
 

@@ -144,7 +144,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "delay", Type: "int", Doc: "Delay between repeats (ms)"},
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: "Wait for UI settle (ms)"},
 	}},
-	"assertScreenshot": {Name: "assertScreenshot", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Compares a screenshot with a reference image.", Fields: []FieldSpec{
+	"assertScreenshot": {Name: "assertScreenshot", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -155,6 +155,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "mask", Type: "[]Selector", Doc: "Mask lists elements whose bounds are left out of the comparison on both images. It cannot be combined with cropOn."},
 		{Key: "requireBaseline", Type: "bool", Doc: "RequireBaseline fails with BASELINE_MISSING when the reference does not exist, instead of creating it from this capture. With --update-screenshots the missing reference is written."},
 		{Key: "captureOut", Type: "string", Doc: "CaptureOut is where the settled frame is always written, whether the comparison passes, fails or has no baseline. It may not name the reference or its diff.", Output: true},
+		{Key: "regions", Type: "*Regions", Doc: "Regions are include and exclude boxes in the image's own pixels (the screenshot as captured, before any scaling). Only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Each list takes at most 64 boxes. It cannot be combined with cropOn."},
 	}},
 	"assertTrue": {Name: "assertTrue", Scalar: "condition", BareField: "condition", ValueLess: false, Compound: false, FreeForm: false, Doc: "Asserts a script condition is true (alias for assertCondition).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

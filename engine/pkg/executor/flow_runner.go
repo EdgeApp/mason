@@ -856,9 +856,26 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 		}
 		outcome.CapturePath = capturePath
 	}
-	if len(step.Mask) > 0 && step.CropOn != nil {
-		err := fmt.Errorf("assertScreenshot cannot combine mask with cropOn")
-		return fail(err, err.Error())
+	// A step built in Go never went through the parser's check.
+	if err := step.ValidateRegions(); err != nil {
+		usage := &UsageError{Err: err}
+		return fail(usage, usage.Error())
+	}
+	masking := len(step.Mask) > 0 || step.Regions.HasBoxes()
+	if masking && step.CropOn != nil {
+		usage := &UsageError{Err: fmt.Errorf("assertScreenshot cannot combine mask or regions with cropOn")}
+		return fail(usage, usage.Error())
+	}
+	if step.Regions.HasBoxes() {
+		// A box outside the capture, or boxes that keep none of it, fail
+		// before a baseline is written from it.
+		size, err := core.ImageSize(capturedData)
+		if err != nil {
+			return fail(err, err.Error())
+		}
+		if _, err := core.ClipRegions(*step.Regions, size); err != nil {
+			return fail(err, err.Error())
+		}
 	}
 
 	// Reject a reference path that escapes both the flow directory and the
@@ -905,19 +922,34 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 	}
 
 	comparedReference, comparedCapture := referenceData, capturedData
-	if len(step.Mask) > 0 {
-		var maskErr error
-		comparedReference, comparedCapture, maskErr = fr.applyScreenshotMasks(step, referenceData, capturedData)
-		if maskErr != nil {
-			return fail(maskErr, maskErr.Error())
-		}
-	}
-
 	// A reference and capture of different sizes never match. A caller reading
 	// the outcome still gets a diff of the screen that grew, and its numbers,
 	// from both padded to a common canvas, but the step fails whatever the
 	// padded percentage says.
 	referenceSize, capturedSize, sizeMismatch := screenshotSizes(comparedReference, comparedCapture)
+	var keep []bool
+	if masking {
+		// Masks are in one image's pixels: they mean nothing on a padded
+		// canvas, so a masked comparison of two sizes runs no comparison.
+		if sizeMismatch {
+			outcome.Code = core.SizeMismatchCode
+			fr.removeStaleDiff(referencePath)
+			err := fmt.Errorf(
+				"screenshot size mismatch: expected %dx%d, actual %dx%d; regions and mask need images of one size",
+				referenceSize.X, referenceSize.Y, capturedSize.X, capturedSize.Y,
+			)
+			return fail(err, err.Error())
+		}
+		var applied flow.Regions
+		var maskErr error
+		comparedReference, comparedCapture, keep, applied, maskErr = fr.maskScreenshots(step, referenceData, capturedData)
+		if maskErr != nil {
+			fr.removeStaleDiff(referencePath)
+			return fail(maskErr, maskErr.Error()) // a *core.UsageError answers USAGE
+		}
+		outcome.AppliedRegions = &applied
+	}
+
 	if wantsOutcome && sizeMismatch {
 		outcome.Code = core.SizeMismatchCode
 		if step.CropOn == nil {
@@ -928,18 +960,9 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 		}
 	}
 
-	stats, err := core.CompareImages(comparedReference, comparedCapture)
+	stats, err := core.CompareImages(comparedReference, comparedCapture, keep)
 	if err != nil {
-		// A comparison that never ran writes no diff image, so any _diff.png
-		// left by an earlier run stays on disk — and it shows the *previous*
-		// failure, or none at all. Users following the "check the diff image"
-		// hint then see a picture that looks identical to the capture and
-		// conclude the runner is lying (#138). Clear it so the artifact can't
-		// contradict the error beside it.
-		diffPath := fr.script.DiffPath(referencePath) // maestro-d: caller policy outputs
-		if rmErr := os.Remove(diffPath); rmErr != nil && !os.IsNotExist(rmErr) {
-			logger.Warn("Failed to remove stale screenshot diff %s: %v", diffPath, rmErr)
-		}
+		fr.removeStaleDiff(referencePath)
 		err = fmt.Errorf("compare screenshot with %q: %w", referencePath, err)
 		msg := err.Error()
 		if step.CropOn != nil {
@@ -960,7 +983,7 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 	if sizeMismatch || matchPercentage < step.ThresholdPercentage {
 		diffPath := fr.script.DiffPath(referencePath) // maestro-d: caller policy outputs
 		diffHint := ""
-		if writeErr := core.WriteScreenshotDiff(comparedReference, comparedCapture, diffPath); writeErr != nil {
+		if writeErr := core.WriteScreenshotDiff(comparedReference, comparedCapture, keep, diffPath); writeErr != nil {
 			logger.Warn("Failed to write screenshot diff: %v", writeErr)
 		} else {
 			diffHint = fmt.Sprintf(". Check the diff image at %s", diffPath)
@@ -1006,6 +1029,19 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep) *
 			step.ThresholdPercentage,
 		),
 		Data: data(),
+	}
+}
+
+// removeStaleDiff clears the diff of an earlier run when a comparison never
+// ran. Such a comparison writes no diff image, so any _diff.png left by an
+// earlier run stays on disk — and it shows the *previous* failure, or none at
+// all. Users following the "check the diff image" hint then see a picture that
+// looks identical to the capture and conclude the runner is lying (#138).
+// Clearing it means the artifact can't contradict the error beside it.
+func (fr *FlowRunner) removeStaleDiff(referencePath string) {
+	diffPath := fr.script.DiffPath(referencePath) // maestro-d: caller policy outputs
+	if rmErr := os.Remove(diffPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		logger.Warn("Failed to remove stale screenshot diff %s: %v", diffPath, rmErr)
 	}
 }
 
@@ -1110,38 +1146,48 @@ func (fr *FlowRunner) locateMask(sel flow.Selector) (*core.ElementInfo, error) {
 	return found.Element, nil
 }
 
-// applyScreenshotMasks resolves each mask to its element and masks both images
-// alike. A mask that matches nothing fails, rather than comparing unmasked.
-func (fr *FlowRunner) applyScreenshotMasks(
+// maskScreenshots resolves each element mask to its bounds and masks both
+// images alike with the step's regions and those bounds, in memory: nothing
+// masked is written to disk. A mask that matches nothing fails, rather than
+// comparing unmasked. The images are the same size, so their keep masks are
+// identical and the reference's is returned.
+func (fr *FlowRunner) maskScreenshots(
 	step *flow.AssertScreenshotStep,
 	reference, capture []byte,
-) ([]byte, []byte, error) {
+) ([]byte, []byte, []bool, flow.Regions, error) {
 	bounds := make([]core.Bounds, 0, len(step.Mask))
 	for i := range step.Mask {
 		element, err := fr.locateMask(step.Mask[i])
 		if err != nil {
-			return nil, nil, fmt.Errorf("mask %d: element not found: %w", i, err)
+			return nil, nil, nil, flow.Regions{}, fmt.Errorf("mask %d: element not found: %w", i, err)
 		}
 		// Empty bounds would mask nothing and let the comparison pass or fail
 		// for the wrong reason, so they are an error and never a quiet no-op.
 		if element.Bounds.Width <= 0 || element.Bounds.Height <= 0 {
-			return nil, nil, fmt.Errorf("mask %d: element has empty bounds", i)
+			return nil, nil, nil, flow.Regions{}, fmt.Errorf("mask %d: element has empty bounds", i)
 		}
 		bounds = append(bounds, element.Bounds)
 	}
-	width, height, err := core.ScreenshotSpace(fr.driver)
-	if err != nil {
-		return nil, nil, fmt.Errorf("mask: screenshot size: %w", err)
+	var width, height int
+	if len(bounds) > 0 {
+		var err error
+		if width, height, err = core.ScreenshotSpace(fr.driver); err != nil {
+			return nil, nil, nil, flow.Regions{}, fmt.Errorf("mask: screenshot size: %w", err)
+		}
 	}
-	maskedReference, err := core.MaskImage(reference, bounds, width, height)
-	if err != nil {
-		return nil, nil, err
+	var regions flow.Regions
+	if step.Regions != nil {
+		regions = *step.Regions
 	}
-	maskedCapture, err := core.MaskImage(capture, bounds, width, height)
+	maskedReference, keep, applied, err := core.MaskRegions(reference, regions, bounds, width, height)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, flow.Regions{}, err
 	}
-	return maskedReference, maskedCapture, nil
+	maskedCapture, _, _, err := core.MaskRegions(capture, regions, bounds, width, height)
+	if err != nil {
+		return nil, nil, nil, flow.Regions{}, err
+	}
+	return maskedReference, maskedCapture, keep, applied, nil
 }
 
 // validateArtifactPath rejects a screenshot baseline/diff path that escapes

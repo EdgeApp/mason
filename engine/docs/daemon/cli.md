@@ -202,6 +202,15 @@ the step and field.
 maestro-d run e2e/testdata/hub/main.yaml --target-hub=192.168.64.1 --device "$UDID"
 ```
 
+A JSON or YAML value sets a nested field. `assertScreenshot`'s `regions` takes
+include and exclude boxes in the screenshot's own pixels, here leaving the status
+bar out of the comparison ([screenshot comparison](rest.md#screenshot-comparison)):
+
+```sh
+maestro-d assertScreenshot --path home.png --thresholdPercentage 99.9 \
+  --regions '{"exclude":[{"x":0,"y":0,"width":1170,"height":140}]}' --captureOut home-now.png
+```
+
 **Files travel with the command.** A one-shot's input files — `addMedia`
 files, a `runScript` ending in `.js`, an `assertScreenshot` reference,
 `runWebViewScript`/`runBrowserScript`, `uploadFile`, `loadAuthState`, and

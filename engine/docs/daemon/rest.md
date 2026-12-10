@@ -1634,6 +1634,32 @@ Paths must sit inside the device's `flowDir`; a call's `cwd` does not apply to t
 call's outputs directory and a client targeting a hub fetches it back. It may not name
 the step's reference or its diff, which it would overwrite before the comparison.
 
+`regions` limits the comparison to parts of the image, in the image's own pixels (the
+screenshot as captured, before any scaling):
+
+```json
+{"path": "home.png", "thresholdPercentage": 99.9,
+ "regions": {"include": [{"x": 0, "y": 140, "width": 1170, "height": 2300}],
+             "exclude": [{"x": 0, "y": 0, "width": 1170, "height": 140}]}}
+```
+
+With no `include` box every pixel is kept, otherwise only those inside the union of the
+include boxes; then every `exclude` box is dropped, inside or outside them, whatever the
+order of the lists. Each list takes at most 64 boxes. A box reaching past the image is
+clipped to it; a list of more than 64 boxes, a box wholly outside the image, a box whose width or height is not positive or whose far edge overflows an
+integer, `regions` or `mask` with `cropOn`, and masks that keep no pixel answer `USAGE`.
+Boxes that keep no pixel by themselves fail before any baseline is written. `regions` and `mask` are applied
+in memory to both images for the comparison only: the reference, a `BASELINE_CREATED` or
+`BASELINE_UPDATED` baseline and `captureOut` are stored raw, and only the diff image shows
+the masked parts painted black. The match counts kept pixels only, so `totalPixels` is
+the kept count and `matchPercentage` is over it; this holds for `mask` too, whose masked
+pixels counted toward `totalPixels` before (EdgeApp/mason#45). With `regions` or `mask`, a
+reference and capture of different sizes fail with code `SIZE_MISMATCH` and no diff,
+since the boxes are in one image's pixels. The outcome's `appliedRegions` lists the boxes
+applied, clipped to the image: `include`, then `exclude` with the element masks' boxes
+(scaled to pixels) after the caller's. Like `totalPixels`, it is returned only when
+`captureOut` or `requireBaseline` is set; otherwise the result's data is the raw PNG.
+
 ### `GET /v1/devices/{id}/hierarchy`
 
 `{"ok": true, "data": {…}}` where `data` is the normalized tree

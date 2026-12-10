@@ -8,8 +8,11 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
 
 func TestForegroundPackageFromDumpsys(t *testing.T) {
@@ -160,16 +163,16 @@ func TestSetForeground(t *testing.T) {
 	}
 }
 
-func TestMaskImage(t *testing.T) {
-	if _, err := MaskImage(nil, nil, 0, 0); err == nil {
-		t.Error("a mask with no screen size must fail")
+func TestMaskRegionsErrors(t *testing.T) {
+	if _, _, _, err := MaskRegions(nil, flow.Regions{}, []Bounds{{Width: 1, Height: 1}}, 0, 0); err == nil {
+		t.Error("an element mask with no screen size must fail")
 	}
-	if _, err := MaskImage([]byte("not an image"), nil, 10, 10); err == nil {
+	if _, _, _, err := MaskRegions([]byte("not an image"), flow.Regions{}, nil, 10, 10); err == nil {
 		t.Error("bad image data must fail")
 	}
 }
 
-func TestMaskImagePaintsScaledBounds(t *testing.T) {
+func TestMaskRegionsPaintsScaledBounds(t *testing.T) {
 	source := image.NewRGBA(image.Rect(0, 0, 20, 20))
 	for y := 0; y < 20; y++ {
 		for x := 0; x < 20; x++ {
@@ -181,7 +184,7 @@ func TestMaskImagePaintsScaledBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A 10x10 point screen on a 20x20 image: a 2x2 mask at (1,1) covers (2,2) to (6,6).
-	masked, err := MaskImage(buf.Bytes(), []Bounds{{X: 1, Y: 1, Width: 2, Height: 2}, {X: 8, Y: 8, Width: 50, Height: 50}}, 10, 10)
+	masked, _, _, err := MaskRegions(buf.Bytes(), flow.Regions{}, []Bounds{{X: 1, Y: 1, Width: 2, Height: 2}, {X: 8, Y: 8, Width: 50, Height: 50}}, 10, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +223,7 @@ func TestPadToCommonSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats, err := CompareImages(a, b)
+	stats, err := CompareImages(a, b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,10 +245,10 @@ func solidPNG(t *testing.T, width, height int) []byte {
 
 // A driver caches its portrait screen size at setup; after a rotation the
 // capture is landscape and the element bounds are in landscape points.
-func TestMaskImageFollowsARotatedCapture(t *testing.T) {
+func TestMaskRegionsFollowsARotatedCapture(t *testing.T) {
 	// A 20x10 landscape capture, a cached 5x10 portrait screen (10x5 once
 	// turned): a 5x5 point mask at the origin covers the image's left half.
-	masked, err := MaskImage(solidPNG(t, 20, 10), []Bounds{{X: 0, Y: 0, Width: 5, Height: 5}}, 5, 10)
+	masked, _, applied, err := MaskRegions(solidPNG(t, 20, 10), flow.Regions{}, []Bounds{{X: 0, Y: 0, Width: 5, Height: 5}}, 5, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +265,9 @@ func TestMaskImageFollowsARotatedCapture(t *testing.T) {
 	}
 	if black(15, 2) || black(10, 0) {
 		t.Error("the mask must not stretch across the top of the landscape image")
+	}
+	if want := []flow.Box{{X: 0, Y: 0, Width: 10, Height: 10}}; !reflect.DeepEqual(applied.Exclude, want) {
+		t.Errorf("applied.Exclude = %+v, want %+v", applied.Exclude, want)
 	}
 }
 

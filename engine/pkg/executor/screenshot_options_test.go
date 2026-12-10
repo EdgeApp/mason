@@ -146,11 +146,19 @@ func TestAssertScreenshotMaskFailures(t *testing.T) {
 	}
 	fr := screenshotRunner(dir, tenByTen(t))
 
+	// The comparison never runs, so a diff from an earlier run is removed.
+	staleDiff := filepath.Join(dir, "reference_diff.png")
+	if err := os.WriteFile(staleDiff, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	missing := fr.executeAssertScreenshot(&flow.AssertScreenshotStep{
 		Path: "reference", ThresholdPercentage: 100, Mask: []flow.Selector{{ID: "absent"}},
 	})
 	if missing.Success || !strings.Contains(missing.Message, "element not found") {
 		t.Errorf("a mask matching nothing must fail: %+v", missing)
+	}
+	if _, err := os.Stat(staleDiff); !os.IsNotExist(err) {
+		t.Errorf("a failed mask must remove the stale diff: %v", err)
 	}
 
 	both := fr.executeAssertScreenshot(&flow.AssertScreenshotStep{

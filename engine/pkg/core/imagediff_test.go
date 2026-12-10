@@ -141,7 +141,7 @@ func TestCompareImages_ReportsPixelCounts(t *testing.T) {
 		t.Fatalf("encode: %v", err)
 	}
 
-	stats, err := CompareImages(expected, buf.Bytes())
+	stats, err := CompareImages(expected, buf.Bytes(), nil)
 	if err != nil {
 		t.Fatalf("CompareImages() error = %v", err)
 	}
@@ -158,7 +158,7 @@ func TestCompareImages_ReportsPixelCounts(t *testing.T) {
 
 func TestCompareImages_IdenticalIsExactly100(t *testing.T) {
 	a := encodePNG(t, 10, 10, color.RGBA{R: 1, G: 2, B: 3, A: 255})
-	stats, err := CompareImages(a, a)
+	stats, err := CompareImages(a, a, nil)
 	if err != nil {
 		t.Fatalf("CompareImages() error = %v", err)
 	}
@@ -225,7 +225,7 @@ func TestWriteScreenshotDiff_DrawsRectangleOverlay(t *testing.T) {
 	}
 
 	diffPath := filepath.Join(t.TempDir(), "screen_diff.png")
-	if err := WriteScreenshotDiff(expected, actualBuf.Bytes(), diffPath); err != nil {
+	if err := WriteScreenshotDiff(expected, actualBuf.Bytes(), nil, diffPath); err != nil {
 		t.Fatalf("WriteScreenshotDiff() error = %v", err)
 	}
 

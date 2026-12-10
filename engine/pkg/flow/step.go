@@ -1016,6 +1016,70 @@ type AssertScreenshotStep struct {
 	// comparison passes, fails or has no baseline. It may not name the
 	// reference or its diff.
 	CaptureOut string `yaml:"captureOut,omitempty"`
+	// Regions are include and exclude boxes in the image's own pixels (the
+	// screenshot as captured, before any scaling). Only pixels inside an
+	// include box (every pixel when there is none) and outside every exclude
+	// box are compared. Each list takes at most 64 boxes. It cannot be
+	// combined with cropOn.
+	Regions *Regions `yaml:"regions,omitempty"`
+}
+
+// Box is a rectangle in an image's own pixels.
+type Box struct {
+	X      int `yaml:"x" json:"x"`
+	Y      int `yaml:"y" json:"y"`
+	Width  int `yaml:"width" json:"width"`
+	Height int `yaml:"height" json:"height"`
+}
+
+// Regions picks the pixels a screenshot comparison looks at: those inside the
+// union of Include (the whole image when it is empty) and outside every
+// Exclude box, whatever the order of the lists.
+type Regions struct {
+	Include []Box `yaml:"include,omitempty" json:"include"`
+	Exclude []Box `yaml:"exclude,omitempty" json:"exclude"`
+}
+
+// HasBoxes reports whether r masks anything: a nil Regions or one with no box
+// in either list counts as no regions.
+func (r *Regions) HasBoxes() bool {
+	return r != nil && (len(r.Include) > 0 || len(r.Exclude) > 0)
+}
+
+// MaxRegionBoxes is the most boxes regions.include or regions.exclude may
+// hold. Clipping and masking cost grows faster than the box count, so an
+// unbounded list from a REST or hub caller could hold the step for minutes.
+const MaxRegionBoxes = 64
+
+// ValidateRegions refuses a list of more than MaxRegionBoxes boxes, a box
+// whose width or height is not positive, and regions combined with cropOn.
+func (s *AssertScreenshotStep) ValidateRegions() error {
+	if !s.Regions.HasBoxes() {
+		return nil
+	}
+	if s.CropOn != nil {
+		return fmt.Errorf("assertScreenshot cannot combine regions with cropOn")
+	}
+	for _, list := range []struct {
+		name  string
+		boxes []Box
+	}{{"include", s.Regions.Include}, {"exclude", s.Regions.Exclude}} {
+		if len(list.boxes) > MaxRegionBoxes {
+			return fmt.Errorf(
+				"assertScreenshot: regions.%s has %d boxes, at most %d allowed",
+				list.name, len(list.boxes), MaxRegionBoxes,
+			)
+		}
+		for i, b := range list.boxes {
+			if b.Width <= 0 || b.Height <= 0 {
+				return fmt.Errorf(
+					"assertScreenshot: regions.%s[%d]: width and height must be positive, got %dx%d",
+					list.name, i, b.Width, b.Height,
+				)
+			}
+		}
+	}
+	return nil
 }
 
 // StartRecordingStep starts recording.

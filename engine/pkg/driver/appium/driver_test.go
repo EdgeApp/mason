@@ -3035,7 +3035,7 @@ func TestAppiumScreenshotSpaceIsTheRealDisplayOnAndroid(t *testing.T) {
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
-	masked, err := core.MaskImage(buf.Bytes(), []core.Bounds{{X: 0, Y: 2200, Width: 1080, Height: 100}}, width, height)
+	masked, _, _, err := core.MaskRegions(buf.Bytes(), flow.Regions{}, []core.Bounds{{X: 0, Y: 2200, Width: 1080, Height: 100}}, width, height)
 	if err != nil {
 		t.Fatal(err)
 	}

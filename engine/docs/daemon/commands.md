@@ -20,7 +20,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`assertNoDefectsWithAI`](#assertnodefectswithai) | — | assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result. |
 | [`assertNoJSErrors`](#assertnojserrors) | _none_ | Asserts that no console errors or uncaught exceptions occurred. |
 | [`assertNotVisible`](#assertnotvisible) | `text` | Asserts element is not visible. |
-| [`assertScreenshot`](#assertscreenshot) | `path` | Compares a screenshot with a reference image. |
+| [`assertScreenshot`](#assertscreenshot) | `path` | Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions. |
 | [`assertTrue`](#asserttrue) | `condition` | Asserts a script condition is true (alias for assertCondition). |
 | [`assertVisible`](#assertvisible) | `text` | Asserts element is visible. |
 | [`assertWithAI`](#assertwithai) | `assertion` | Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. |
@@ -333,7 +333,7 @@ await m.assertNotVisible({ text: '<text>', … })
 
 ## `assertScreenshot`
 
-Compares a screenshot with a reference image.
+Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.
 
 ```sh
 maestro-d assertScreenshot <path>
@@ -356,6 +356,7 @@ await m.assertScreenshot({ path: '<path>', … })
 | `mask` | `Selector[]` | Mask lists elements whose bounds are left out of the comparison on both images. It cannot be combined with cropOn. |
 | `requireBaseline` | `boolean` | RequireBaseline fails with BASELINE_MISSING when the reference does not exist, instead of creating it from this capture. With --update-screenshots the missing reference is written. |
 | `captureOut` | `string` | CaptureOut is where the settled frame is always written, whether the comparison passes, fails or has no baseline. It may not name the reference or its diff. Written on the device's host: fetched back from a hub. |
+| `regions` | `ScreenshotRegions` | Regions are include and exclude boxes in the image's own pixels (the screenshot as captured, before any scaling). Only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Each list takes at most 64 boxes. It cannot be combined with cropOn. |
 
 ## `assertTrue`
 
