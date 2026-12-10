@@ -2323,7 +2323,12 @@ export async function sign(ctx: Stage) {
         await c.until(() => !existsSync(profile), 10_000, 'the profile removed')
         assert(!existsSync(keychain))
         assert(!securities.get('signer')!.list.includes(keychain))
-        assert(!securities.get('signer')!.list.includes(older))
+        // The older one goes in the background, after the start.
+        await c.until(
+          () => !securities.get('signer')!.list.includes(older),
+          10_000,
+          'the older keychain removed',
+        )
         assert(!existsSync(older))
         for (const other of others)
           assert(securities.get('signer')!.list.includes(other))

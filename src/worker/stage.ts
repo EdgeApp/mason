@@ -290,6 +290,12 @@ export class WorkerRuntime {
   private flushing: Promise<void> | undefined
   private again = false
   private stopped = false
+  /**
+   * The start's sweep of leftover keychains, in the background: the start
+   * does not wait on `security`, each stage sweeps again before it makes a
+   * keychain, and a stop waits for it.
+   */
+  private sweeping: Promise<void> | undefined
   /** System software and settings, refreshed in the background. */
   private system: SystemInventory | undefined
   private refreshing: Promise<void> | undefined
@@ -323,7 +329,7 @@ export class WorkerRuntime {
     // Signing material a stage held when the worker stopped goes before anything runs.
     for (const held of this.journal.signing())
       await this.releaseSigning(held.key, held.keychain, held.profiles)
-    await this.sweepKeychains()
+    this.sweeping = this.sweepKeychains()
     for (const entry of this.journal.runs('running'))
       this.journal.finish(entry.key, {
         status: 'interrupted',
@@ -366,6 +372,7 @@ export class WorkerRuntime {
     // Stopped runs finish writing their journal before the database closes.
     await Promise.allSettled([...this.executions])
     await this.flushing
+    await this.sweeping
     this.bridge.close()
   }
 
@@ -1224,10 +1231,11 @@ export class WorkerRuntime {
   }
 
   /**
-   * At start, after the journal's signing is released: Mason stage keychains
-   * under the worker's directory still on the search list (an older Mason's,
-   * or one whose removal failed) are removed, and named in the log. Only on
-   * a Mac, or with a `security` of the test's own.
+   * At start, after the journal's signing is released, in the background:
+   * Mason stage keychains under the worker's directory still on the search
+   * list (an older Mason's, or one whose removal failed) are removed, and
+   * named in the log. Only on a Mac, or with a `security` of the test's own.
+   * Never rejects.
    */
   private async sweepKeychains(): Promise<void> {
     if (process.platform !== 'darwin' && this.options.appleCommand == null)
