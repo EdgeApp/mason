@@ -452,6 +452,11 @@ capability set as its `config.json`'s `browsers` block asks for
 - A launch whose browser version or GPU driver differs from the probe's
   starts a new probe. A Generic browser runs with the GPU off, so only its
   browser version is compared.
+- **Driving it.** A leased browser takes flows, steps, screenshots and
+  recordings like any web attach, and streams live through `GET
+  /v1/devices/{id}/stream` from any hub of the mesh: the page's screencast
+  encoded to H.264 by FFmpeg on the browser's hub
+  ([streaming.md](streaming.md#the-browsers-stream)).
 
 ## Routing
 

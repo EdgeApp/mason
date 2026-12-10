@@ -5,7 +5,9 @@ package cdp
 // starts the page's CDP screencast (Page.startScreencast) at the viewport's
 // size and writes each JPEG frame to a temporary directory with the time it
 // was drawn; stopRecording stops it and has FFmpeg encode the frames into
-// an MP4, each shown for as long as it was on screen. The executor runs the
+// an MP4, each shown for as long as it was on screen. The frames come from
+// the driver's shared screencast (screencast.go), so a live stream
+// (capture.go) may run beside the recording. The executor runs the
 // steps (pkg/executor/recording.go) and names the file. See
 // docs/daemon/streaming.md#recording-the-browser.
 
@@ -22,6 +24,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 )
@@ -151,12 +154,56 @@ func findFFmpeg() (string, error) {
 	return "", errNoFFmpeg
 }
 
-// frameSource returns the source a recording takes its frames from.
+// frameSource returns the source a new screencast starts on: the current
+// page's, or the fake a test set. A viewer's stream asks it from its own
+// goroutine, so it reads the page under viewMu.
 func (d *Driver) frameSource() frameSource {
 	if d.frames != nil {
 		return d.frames
 	}
-	return pageScreencast{page: d.page}
+	page, _, _ := d.pageView()
+	return pageScreencast{page: page}
+}
+
+// setPage makes page the current one (openTab, switchTab, closeTab),
+// under viewMu, and moves a running screencast (a recording's, a
+// viewer's) to it.
+func (d *Driver) setPage(page *rod.Page) {
+	d.viewMu.Lock()
+	d.page = page
+	d.viewMu.Unlock()
+	if err := d.screencast().follow(); err != nil {
+		logger.Info("browser screencast: cannot move to the current tab: %v", err)
+	}
+}
+
+// resizeScreencast restarts a running screencast (a recording's, a
+// viewer's) at the viewport's new size after setOrientation.
+func (d *Driver) resizeScreencast(w, h int) {
+	if err := d.screencast().resize(w, h); err != nil {
+		logger.Info("browser screencast: cannot restart at %dx%d: %v", w, h, err)
+	}
+}
+
+// pageView is a snapshot of the current page and the viewport, for a
+// reader on another goroutine than the flow's.
+func (d *Driver) pageView() (page *rod.Page, w, h int) {
+	d.viewMu.RLock()
+	defer d.viewMu.RUnlock()
+	return d.page, d.viewportW, d.viewportH
+}
+
+// screencast returns the driver's one shared screencast (screencast.go),
+// which the recording and the stream (capture.go) both take frames from.
+func (d *Driver) screencast() *sharedScreencast {
+	d.castOnce.Do(func() {
+		d.cast.source = d.frameSource
+		d.cast.size = func() (int, int) {
+			_, w, h := d.pageView()
+			return w, h
+		}
+	})
+	return &d.cast
 }
 
 // StartFrameRecording implements core.FrameRecorder: it starts the page's
@@ -182,7 +229,7 @@ func (d *Driver) StartFrameRecording() error {
 		return err
 	}
 	r := &webRecording{dir: dir, w: max(2, d.viewportW&^1), h: max(2, d.viewportH&^1)}
-	stop, err := d.frameSource().start(d.viewportW, d.viewportH, r.add)
+	stop, err := d.screencast().start(d.viewportW, d.viewportH, r.add)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("start the browser's screencast: %w", err)
