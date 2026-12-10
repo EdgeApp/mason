@@ -522,3 +522,52 @@ func TestRecording_FrameRecorderFailures(t *testing.T) {
 		t.Fatal("a failed stop left the recording running")
 	}
 }
+
+// capturingFrameDriver is a FrameRecorder that is also a Capturer, as the
+// browser is: its capture session is its live stream.
+type capturingFrameDriver struct {
+	*frameDriver
+	captures int
+}
+
+func (d *capturingFrameDriver) Capture() (*capture.Session, error) {
+	d.captures++
+	return capture.NewSession(fake.New()), nil
+}
+
+// U23b: a driver that is both a FrameRecorder and a Capturer records
+// through the FrameRecorder, with its {path, durationMs, frames} data, and
+// its capture session is never asked; a Capturer that is no FrameRecorder
+// still records through its session.
+func TestRecording_FrameRecorderBeforeCapturer(t *testing.T) {
+	d := &capturingFrameDriver{frameDriver: &frameDriver{Driver: mock.New(mock.Config{})}}
+	dir := t.TempDir()
+	s, err := NewSession(context.Background(), d, RunnerConfig{OutputDir: dir}, SessionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if out := s.Execute(ctx, mustStep(t, "startRecording: web")); !out.Success || out.Data != "recordings/web.mp4" {
+		t.Fatalf("start: %+v %v", out.Error, out.Data)
+	}
+	out := s.Execute(ctx, mustStep(t, "stopRecording"))
+	want := FrameRecordingData{Path: "recordings/web.mp4", DurationMs: 5012, Frames: 150}
+	if !out.Success || out.Data != any(want) {
+		t.Fatalf("stop: %+v %#v", out.Error, out.Data)
+	}
+	s.Close()
+	if d.starts != 1 || d.stops != 1 || d.captures != 0 || len(d.got) != 0 {
+		t.Fatalf("starts %d, stops %d, captures %d, steps on the driver %v", d.starts, d.stops, d.captures, d.got)
+	}
+
+	// The mock is a Capturer and no FrameRecorder: its session records.
+	s2, dir2 := newTestSession(t, SessionConfig{}, mock.Config{})
+	if out := s2.Execute(ctx, mustStep(t, "startRecording: session")); !out.Success {
+		t.Fatalf("mock start: %+v", out.Error)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if out := s2.Execute(ctx, mustStep(t, "stopRecording")); !out.Success || out.Data != "recordings/session.mp4" {
+		t.Fatalf("mock stop: %+v %v", out.Error, out.Data)
+	}
+	checkMP4(t, filepath.Join(dir2, "recordings", "session.mp4"))
+}

@@ -1359,22 +1359,35 @@ func (d *Driver) setClipboard(step *flow.SetClipboardStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Set clipboard: %s", step.Text), nil)
 }
 
-// setOrientation changes viewport dimensions to simulate orientation.
-func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
-	switch strings.ToUpper(step.Orientation) {
+// orient swaps the viewport's sides for orientation when they do not fit
+// it, and returns them. maestro-d: both sides change at once, under
+// viewMu, for a stream's reader (capture.go), and a running screencast
+// restarts at the new size (screencast.go).
+func (d *Driver) orient(orientation string) (w, h int) {
+	w, h = d.viewportW, d.viewportH
+	switch strings.ToUpper(orientation) {
 	case "LANDSCAPE", "LANDSCAPE_LEFT", "LANDSCAPE_RIGHT":
-		if d.viewportW < d.viewportH {
-			d.viewportW, d.viewportH = d.viewportH, d.viewportW
+		if w < h {
+			w, h = h, w
 		}
 	default: // PORTRAIT
-		if d.viewportW > d.viewportH {
-			d.viewportW, d.viewportH = d.viewportH, d.viewportW
+		if w > h {
+			w, h = h, w
 		}
 	}
+	d.viewMu.Lock()
+	d.viewportW, d.viewportH = w, h
+	d.viewMu.Unlock()
+	d.resizeScreencast(w, h)
+	return w, h
+}
 
+// setOrientation changes viewport dimensions to simulate orientation.
+func (d *Driver) setOrientation(step *flow.SetOrientationStep) *core.CommandResult {
+	w, h := d.orient(step.Orientation)
 	err := d.page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
-		Width:  d.viewportW,
-		Height: d.viewportH,
+		Width:  w,
+		Height: h,
 	})
 	if err != nil {
 		return errorResult(err, "Failed to set orientation")
@@ -2313,7 +2326,7 @@ func (d *Driver) openTab(step *flow.OpenTabStep) *core.CommandResult {
 		d.tabLabels[step.TabLabel] = page
 	}
 
-	d.page = page
+	d.setPage(page)
 	return successResult(fmt.Sprintf("Opened new tab%s", labelSuffix(step.TabLabel)), nil)
 }
 
@@ -2325,7 +2338,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if !ok {
 			return errorResult(fmt.Errorf("switchTab: no tab with label %q", step.TabLabel), "")
 		}
-		d.page = page
+		d.setPage(page)
 		d.watchDialogs(d.page)
 		return successResult(fmt.Sprintf("Switched to tab %q", step.TabLabel), nil)
 	}
@@ -2341,7 +2354,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 		if step.Index < 0 || step.Index >= len(pages) {
 			return errorResult(fmt.Errorf("switchTab: index %d out of range (have %d tabs)", step.Index, len(pages)), "")
 		}
-		d.page = pages[step.Index]
+		d.setPage(pages[step.Index])
 		d.watchDialogs(d.page)
 		return successResult(fmt.Sprintf("Switched to tab index %d", step.Index), nil)
 	}
@@ -2353,7 +2366,7 @@ func (d *Driver) switchTab(step *flow.SwitchTabStep) *core.CommandResult {
 			continue
 		}
 		if matchURLPattern(info.URL, step.URL) {
-			d.page = p
+			d.setPage(p)
 			d.watchDialogs(d.page)
 			return successResult(fmt.Sprintf("Switched to tab matching %q", step.URL), nil)
 		}
@@ -2385,7 +2398,7 @@ func (d *Driver) closeTab() *core.CommandResult {
 	// Find another page to switch to
 	for _, p := range pages {
 		if p != current {
-			d.page = p
+			d.setPage(p)
 			d.watchDialogs(p)
 			break
 		}

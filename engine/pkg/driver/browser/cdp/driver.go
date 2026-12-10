@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/capture" // maestro-d: the stream (capture.go)
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
@@ -122,6 +123,12 @@ type Driver struct {
 	clipboard     string
 	viewportW     int
 	viewportH     int
+	// maestro-d: viewMu guards page, viewportW and viewportH against a
+	// reader on another goroutine (a viewer's stream, capture.go): the
+	// steps that change them (setOrientation, openTab, switchTab,
+	// closeTab) write them under it, and that reader takes a snapshot
+	// (pageView). The flow's own goroutine reads them as before.
+	viewMu sync.RWMutex
 
 	// Dialog handling (maestro-d: jsdialog.go)
 	dialogs dialogTracker
@@ -153,6 +160,13 @@ type Driver struct {
 	recMu  sync.Mutex
 	rec    *webRecording
 	frames frameSource
+	// maestro-d: the screencast the recording and the stream share
+	// (screencast.go), and the stream's capture session (capture.go).
+	cast     sharedScreencast
+	castOnce sync.Once
+	capMu    sync.Mutex
+	capSess  *capture.Session
+	capDone  bool // Close ran: no new session
 
 	// maestro-d: the pointer and keys held between steps (pointerhold.go)
 	hold holdState
@@ -674,6 +688,7 @@ func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.stopCh)
 		stuck := d.stuckName() != ""
+		d.closeCapture()           // maestro-d
 		d.discardRecording(!stuck) // maestro-d
 		// maestro-d: let go of a pointer or key a step left held, so the
 		// page sees the release before the browser goes (pointerhold.go).
