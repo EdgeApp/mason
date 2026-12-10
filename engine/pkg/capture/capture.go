@@ -52,11 +52,15 @@ type Packet struct {
 	Audio *AudioFormat
 }
 
-// VideoFormat is an H.264 stream's size and parameter sets (NAL units
-// without start codes or lengths).
+// VideoFormat is an H.264 stream's coded size and parameter sets (NAL
+// units without start codes or lengths). Rotation turns the frames
+// clockwise for display, 0, 90, 180 or 270 degrees: a source whose frames
+// do not arrive upright sets it, and a VideoConfig that changes it gets a
+// new init segment from a Mux.
 type VideoFormat struct {
 	Width, Height int
 	SPS, PPS      [][]byte
+	Rotation      int
 }
 
 // Audio codecs.

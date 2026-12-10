@@ -22,11 +22,14 @@ const (
 	CodecLPCM = "lpcm"
 )
 
-// Video describes the H.264 track. Width and Height go in tkhd and the
-// sample entry; the first SPS and PPS go in avcC.
+// Video describes the H.264 track. Width and Height are the coded size, in
+// tkhd and the sample entry; the first SPS and PPS go in avcC. Rotation
+// turns the picture clockwise for display, 0, 90, 180 or 270 degrees,
+// through tkhd's matrix.
 type Video struct {
 	Width, Height int
 	SPS, PPS      [][]byte
+	Rotation      int
 }
 
 // Audio describes the audio track.
@@ -50,6 +53,9 @@ func (v Video) validate() error {
 	}
 	if v.Width <= 0 || v.Height <= 0 || v.Width > 0xffff || v.Height > 0xffff {
 		return fmt.Errorf("fmp4: bad video size %dx%d", v.Width, v.Height)
+	}
+	if v.Rotation%90 != 0 || v.Rotation < 0 || v.Rotation >= 360 {
+		return fmt.Errorf("fmp4: bad rotation %d", v.Rotation)
 	}
 	return nil
 }
@@ -112,12 +118,34 @@ func trex(track uint32) []byte {
 	return fullBox("trex", 0, 0, u32(track), u32(1), u32(0), u32(0), u32(0))
 }
 
-func tkhd(track uint32, volume uint16, width, height int) []byte {
+func tkhd(track uint32, volume uint16, width, height int, matrix []byte) []byte {
 	return fullBox("tkhd", 0, 3, // enabled, in movie
 		u32(0), u32(0), u32(track), u32(0), u32(0), // times, track_ID, reserved, duration
 		zeros(8), u16(0), u16(0), u16(volume), u16(0), // reserved, layer, alternate_group, volume, reserved
-		unityMatrix, u32(uint32(width)<<16), u32(uint32(height)<<16),
+		matrix, u32(uint32(width)<<16), u32(uint32(height)<<16),
 	)
+}
+
+// rotationMatrix is tkhd's matrix turning a width×height picture
+// clockwise by degrees, translated back into the positive quadrant
+// (ISO/IEC 14496-12 6.2.2: a, b, u, c, d, v, x, y, w; u, v and w are 2.30,
+// the rest 16.16).
+func rotationMatrix(degrees, width, height int) []byte {
+	m := func(a, b, c, d, x, y int32) []byte {
+		return join(u32(uint32(a<<16)), u32(uint32(b<<16)), u32(0),
+			u32(uint32(c<<16)), u32(uint32(d<<16)), u32(0),
+			u32(uint32(x<<16)), u32(uint32(y<<16)), u32(0x40000000))
+	}
+	w, h := int32(width), int32(height)
+	switch degrees {
+	case 90:
+		return m(0, 1, -1, 0, h, 0)
+	case 180:
+		return m(-1, 0, 0, -1, w, h)
+	case 270:
+		return m(0, -1, 1, 0, 0, w)
+	}
+	return unityMatrix
 }
 
 func mdia(timescale uint32, handler, name string, mhd, stsd []byte) []byte {
@@ -145,7 +173,7 @@ func videoTrak(v Video) []byte {
 		avcC(v.SPS, v.PPS),
 	)
 	stsd := fullBox("stsd", 0, 0, u32(1), entry)
-	return box("trak", tkhd(VideoTrackID, 0, v.Width, v.Height), mdia(VideoTimescale, "vide", "VideoHandler", vmhd, stsd))
+	return box("trak", tkhd(VideoTrackID, 0, v.Width, v.Height, rotationMatrix(v.Rotation, v.Width, v.Height)), mdia(VideoTimescale, "vide", "VideoHandler", vmhd, stsd))
 }
 
 // avcC is the AVCDecoderConfigurationRecord (ISO/IEC 14496-15 5.3.3.1).
@@ -190,7 +218,7 @@ func audioTrak(a Audio) []byte {
 		entry = box(typ, audioEntryFields(a, a.BitsPerSample), pcmC)
 	}
 	stsd := fullBox("stsd", 0, 0, u32(1), entry)
-	return box("trak", tkhd(AudioTrackID, 0x0100, 0, 0), mdia(a.timescale(), "soun", "SoundHandler", smhd, stsd))
+	return box("trak", tkhd(AudioTrackID, 0x0100, 0, 0, unityMatrix), mdia(a.timescale(), "soun", "SoundHandler", smhd, stsd))
 }
 
 // audioEntryFields are the AudioSampleEntry (version 0) fields before its

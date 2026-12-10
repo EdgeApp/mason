@@ -16,7 +16,9 @@ const (
 	muxPendingLimit = 256
 )
 
-// Chunk is a piece of a Mux's output: the init segment, or one fragment.
+// Chunk is a piece of a Mux's output: an init segment, or one fragment. A
+// stream starts with an init segment, and a turn of the display mid-stream
+// adds another.
 type Chunk struct {
 	Data []byte
 	Init bool
@@ -39,6 +41,7 @@ type Mux struct {
 	m       *fmp4.Muxer
 	pending []Packet
 	codecs  string
+	mehdAt  int // in the first init segment
 }
 
 // NewMux returns a Mux for a subscriber with opts (FPS 0 means the
@@ -60,8 +63,8 @@ func (x *Mux) HasAudio() bool { return x.m != nil && x.m.HasAudio() }
 // Started).
 func (x *Mux) Codecs() string { return x.codecs }
 
-// VideoFormat is the format the init segment was written with (after
-// Started).
+// VideoFormat is the format the latest init segment was written with
+// (after Started).
 func (x *Mux) VideoFormat() *VideoFormat {
 	if x.m == nil {
 		return nil
@@ -69,13 +72,8 @@ func (x *Mux) VideoFormat() *VideoFormat {
 	return x.video
 }
 
-// MehdOffset is the offset of mehd's duration in the init segment.
-func (x *Mux) MehdOffset() int {
-	if x.m == nil {
-		return 0
-	}
-	return x.m.MehdOffset()
-}
+// MehdOffset is the offset of mehd's duration in the first init segment.
+func (x *Mux) MehdOffset() int { return x.mehdAt }
 
 // Duration is the stream's length so far in fmp4.MovieTimescale units.
 func (x *Mux) Duration() uint64 {
@@ -174,7 +172,7 @@ func (x *Mux) start() ([]Chunk, error) {
 		x.pending, x.video = nil, nil
 		return nil, err
 	}
-	x.m, x.codecs = m, codecs
+	x.m, x.codecs, x.mehdAt = m, codecs, m.MehdOffset()
 	out := []Chunk{{Data: m.Init(), Init: true}}
 	for _, p := range x.pending {
 		c, ok, err := x.write(p)
@@ -196,7 +194,6 @@ func (x *Mux) newMuxer(audio *AudioFormat) (*fmp4.Muxer, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	v := fmp4.Video{Width: x.video.Width, Height: x.video.Height, SPS: x.video.SPS, PPS: x.video.PPS}
 	var a *fmp4.Audio
 	if audio != nil {
 		a = &fmp4.Audio{
@@ -205,22 +202,36 @@ func (x *Mux) newMuxer(audio *AudioFormat) (*fmp4.Muxer, string, error) {
 			ASC: audio.ASC,
 		}
 	}
-	m, err := fmp4.NewMuxer(v, a, x.fps)
+	m, err := fmp4.NewMuxer(fmp4Video(x.video), a, x.fps)
 	if err != nil {
 		return nil, "", err
 	}
 	return m, codecs, nil
 }
 
-// write muxes one packet after the start.
+func fmp4Video(v *VideoFormat) fmp4.Video {
+	return fmp4.Video{Width: v.Width, Height: v.Height, SPS: v.SPS, PPS: v.PPS, Rotation: v.Rotation}
+}
+
+// write muxes one packet after the start. A VideoConfig with a new
+// rotation returns a new init segment; any other one only changes the
+// parameter sets written in band.
 func (x *Mux) write(p Packet) (Chunk, bool, error) {
 	var f fmp4.Fragment
 	var err error
 	switch p.Kind {
 	case VideoConfig:
-		if p.Video != nil {
-			x.m.SetParameterSets(p.Video.SPS, p.Video.PPS)
+		if p.Video == nil {
+			return Chunk{}, false, nil
 		}
+		if p.Video.Rotation != x.video.Rotation {
+			if err := x.m.Reinit(fmp4Video(p.Video)); err != nil {
+				return Chunk{}, false, err
+			}
+			x.video = p.Video
+			return Chunk{Data: x.m.Init(), Init: true}, true, nil
+		}
+		x.m.SetParameterSets(p.Video.SPS, p.Video.PPS)
 		return Chunk{}, false, nil
 	case Video:
 		f, err = x.m.Video(p.PTS, p.Key, p.Data)

@@ -99,6 +99,19 @@ func (m *Muxer) SetParameterSets(sps, pps [][]byte) {
 	}
 }
 
+// Reinit replaces the video format and rebuilds the init segment: a
+// format change (a turn of the display) that needs a new init segment
+// mid-stream. Fragments go on with their sequence numbers and times. The
+// audio track is unchanged.
+func (m *Muxer) Reinit(video Video) error {
+	if err := video.validate(); err != nil {
+		return err
+	}
+	m.video = video
+	m.init, m.mehdAt = initSegment(video, m.audio)
+	return nil
+}
+
 // Duration is the stream's length so far in MovieTimescale units: the end
 // of the latest sample of either track.
 func (m *Muxer) Duration() uint64 {

@@ -3,6 +3,7 @@ package coredevice
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -466,6 +467,7 @@ func TestSameFormat(t *testing.T) {
 		{Width: 9, Height: 2, SPS: [][]byte{{1}}, PPS: [][]byte{{2}}},
 		{Width: 1, Height: 2, SPS: [][]byte{{3}}, PPS: [][]byte{{2}}},
 		{Width: 1, Height: 2, SPS: [][]byte{{1}}, PPS: [][]byte{{4}}},
+		{Width: 1, Height: 2, SPS: [][]byte{{1}}, PPS: [][]byte{{2}}, Rotation: 90},
 	} {
 		if sameFormat(a, b) {
 			t.Errorf("%+v same as %+v", b, a)
@@ -473,5 +475,87 @@ func TestSameFormat(t *testing.T) {
 	}
 	if !sameFormat(a, &capture.VideoFormat{Width: 1, Height: 2, SPS: [][]byte{{1}}, PPS: [][]byte{{2}}}) {
 		t.Error("equal formats differ")
+	}
+}
+
+// The display's turn: set before the first config, the first VideoConfig
+// carries it; set mid-stream, the VideoConfig with it waits for the next
+// IDR, and the P frames before that keep the old turn.
+func TestAssembleRotation(t *testing.T) {
+	sps, pps, _ := fixtureParams(t)
+	var c collector
+	a := c.asm()
+	a.setRotation(270)
+	seq := uint16(0)
+	unit := func(ts uint32, payloads ...[]byte) {
+		for i, pl := range payloads {
+			seq++
+			a.push(pkt(t, seq, ts, i == len(payloads)-1, pl))
+		}
+	}
+	unit(0, configPayload(sps, pps), nal(5, 1))
+	unit(400, nal(1, 2))
+	a.setRotation(0)
+	unit(800, nal(1, 3))                           // a P frame: still turned
+	unit(1200, nal(5, 4))                          // the IDR: upright from here
+	unit(1600, configPayload(sps, pps), nal(5, 5)) // the same config again: nothing new
+	a.finish()
+	var kinds []string
+	var rots []int
+	for _, p := range c.pk {
+		switch p.Kind {
+		case capture.VideoConfig:
+			kinds = append(kinds, "config")
+			rots = append(rots, p.Video.Rotation)
+		case capture.Video:
+			if p.Key {
+				kinds = append(kinds, "I")
+			} else {
+				kinds = append(kinds, "P")
+			}
+		}
+	}
+	if got := strings.Join(kinds, " "); got != "config I P P config I I" {
+		t.Fatalf("packets %s", got)
+	}
+	if rots[0] != 270 || rots[1] != 0 {
+		t.Fatalf("rotations %v", rots)
+	}
+}
+
+// The device pads its frames to whole macroblocks without saying so: the
+// SPS of every VideoConfig, and any SPS inside a unit, is cropped to the
+// panel. Without a panel size the device's own SPS passes; a panel learned
+// mid-stream reaches the format at the next IDR.
+func TestAssemblePanelCrop(t *testing.T) {
+	sps, pps, _ := fixtureParams(t)
+	var c collector
+	a := c.asm()
+	seq := uint16(0)
+	unit := func(ts uint32, payloads ...[]byte) {
+		for i, pl := range payloads {
+			seq++
+			a.push(pkt(t, seq, ts, i == len(payloads)-1, pl))
+		}
+	}
+	unit(0, configPayload(sps, pps), nal(5, 1))
+	a.setPanel(1179, 2556)
+	unit(400, nal(1, 2))                              // a P frame: still the device's size
+	unit(800, append([]byte(nil), sps...), nal(5, 3)) // an IDR with its SPS in band
+	a.finish()
+	var sizes []string
+	for _, p := range c.pk {
+		if p.Kind == capture.VideoConfig {
+			sizes = append(sizes, fmt.Sprintf("%dx%d", p.Video.Width, p.Video.Height))
+		}
+	}
+	if got := strings.Join(sizes, " "); got != "1184x2576 1178x2556" {
+		t.Fatalf("configs %s", got)
+	}
+	cropped, _ := h264.CropSPS(sps, 1179, 2556)
+	last := c.pk[len(c.pk)-1]
+	nalus, err := h264.SplitAVCC(last.Data)
+	if err != nil || len(nalus) != 2 || !bytes.Equal(nalus[0], cropped) {
+		t.Fatalf("in-band SPS %x, %v", nalus, err)
 	}
 }

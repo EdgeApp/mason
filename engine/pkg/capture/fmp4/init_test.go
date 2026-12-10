@@ -3,6 +3,7 @@ package fmp4_test
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/fake"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/fmp4"
@@ -244,9 +245,115 @@ func TestNewMuxer_Rejects(t *testing.T) {
 		"lpcm 12 bits": {video, &fmp4.Audio{Codec: fmp4.CodecLPCM, SampleRate: 48000, Channels: 2, BitsPerSample: 12}, 15},
 		"fpcm 16 bits": {video, &fmp4.Audio{Codec: fmp4.CodecLPCM, SampleRate: 48000, Channels: 2, BitsPerSample: 16, Float: true}, 15},
 		"no channels":  {video, &fmp4.Audio{Codec: fmp4.CodecLPCM, SampleRate: 48000, BitsPerSample: 16}, 15},
+		"rotation 45":  {bad(func(v *fmp4.Video) { v.Rotation = 45 }), nil, 15},
+		"rotation 360": {bad(func(v *fmp4.Video) { v.Rotation = 360 }), nil, 15},
+		"rotation -90": {bad(func(v *fmp4.Video) { v.Rotation = -90 }), nil, 15},
 	} {
 		if _, err := fmp4.NewMuxer(tc.video, tc.audio, tc.fps); err == nil {
 			t.Errorf("%s: NewMuxer succeeded", name)
 		}
+	}
+}
+
+// tkhdOf returns the video track's tkhd matrix (nine 32-bit values) and
+// size in an init segment.
+func tkhdOf(t *testing.T, init []byte) (matrix [9]int32, width, height uint32) {
+	t.Helper()
+	tkhd := find(t, parse(t, init, 0), "moov/trak/tkhd", 0).payload
+	m := tkhd[len(tkhd)-44 : len(tkhd)-8]
+	for i := range matrix {
+		matrix[i] = int32(be32(m, 4*i))
+	}
+	return matrix, be32(tkhd, len(tkhd)-8) >> 16, be32(tkhd, len(tkhd)-4) >> 16
+}
+
+// A turn is tkhd's matrix; the size stays the coded size, in tkhd and in
+// the sample entry.
+func TestInit_RotationMatrix(t *testing.T) {
+	const one, w = 1 << 16, 1 << 30
+	video := fixtureVideo(t) // 640x360
+	unity := tkhdMatrixBytes(t, video)
+	for _, tc := range []struct {
+		rotation int
+		matrix   [9]int32
+	}{
+		{0, [9]int32{one, 0, 0, 0, one, 0, 0, 0, w}},
+		{90, [9]int32{0, one, 0, -one, 0, 0, 360 * one, 0, w}},
+		{180, [9]int32{-one, 0, 0, 0, -one, 0, 640 * one, 360 * one, w}},
+		{270, [9]int32{0, -one, 0, one, 0, 0, 0, 640 * one, w}},
+	} {
+		v := video
+		v.Rotation = tc.rotation
+		m, err := fmp4.NewMuxer(v, aacAudio, 15)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matrix, width, height := tkhdOf(t, m.Init())
+		if matrix != tc.matrix || width != 640 || height != 360 {
+			t.Errorf("%d: matrix %v size %dx%d", tc.rotation, matrix, width, height)
+		}
+		avc3 := find(t, parse(t, m.Init(), 0), "moov/trak/mdia/minf/stbl/stsd/avc3", 0)
+		if w, h := int(avc3.payload[24])<<8|int(avc3.payload[25]), int(avc3.payload[26])<<8|int(avc3.payload[27]); w != 640 || h != 360 {
+			t.Errorf("%d: avc3 size %dx%d", tc.rotation, w, h)
+		}
+		// The audio track is never turned.
+		at := find(t, parse(t, m.Init(), 0), "moov/trak", 1)
+		tkhd := find(t, at.children, "tkhd", 0).payload
+		if !bytes.Equal(tkhd[len(tkhd)-44:len(tkhd)-8], unity) {
+			t.Errorf("%d: audio tkhd matrix turned", tc.rotation)
+		}
+	}
+}
+
+// tkhdMatrixBytes is video's raw tkhd matrix.
+func tkhdMatrixBytes(t *testing.T, video fmp4.Video) []byte {
+	t.Helper()
+	m, err := fmp4.NewMuxer(video, nil, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkhd := find(t, parse(t, m.Init(), 0), "moov/trak/tkhd", 0).payload
+	return tkhd[len(tkhd)-44 : len(tkhd)-8]
+}
+
+// Reinit rebuilds the init segment with the new format; the fragments go on
+// with their sequence and times.
+func TestMuxer_Reinit(t *testing.T) {
+	video, frames := clip(t, fake.Clip())
+	m, err := fmp4.NewMuxer(video, aacAudio, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := append([]byte(nil), m.Init()...)
+	f1, err := m.Video(0, true, frames[0].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turned := video
+	turned.Rotation = 270
+	if err := m.Reinit(turned); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(first, m.Init()) || len(first) != len(m.Init()) || !m.HasAudio() {
+		t.Fatal("init segment not rebuilt, or its layout changed")
+	}
+	if matrix, _, _ := tkhdOf(t, m.Init()); matrix[1] != -1<<16 {
+		t.Fatalf("matrix %v", matrix)
+	}
+	f2, err := m.Video(time.Second/15, false, frames[1].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := func(f fmp4.Fragment) uint32 { return be32(find(t, parse(t, f.Bytes, 0), "moof/mfhd", 0).payload, 4) }
+	if seq(f2) != seq(f1)+1 || f2.Time <= f1.Time {
+		t.Fatalf("fragments %d@%d then %d@%d", seq(f1), f1.Time, seq(f2), f2.Time)
+	}
+	bad := turned
+	bad.Rotation = 45
+	if err := m.Reinit(bad); err == nil {
+		t.Fatal("Reinit took a 45 degree turn")
+	}
+	if matrix, _, _ := tkhdOf(t, m.Init()); matrix[1] != -1<<16 {
+		t.Fatal("a refused Reinit changed the init segment")
 	}
 }

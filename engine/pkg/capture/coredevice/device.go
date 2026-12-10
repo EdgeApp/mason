@@ -127,11 +127,19 @@ func dialLink(ctx context.Context, d dialer, find endpointFinder, udid string) (
 	if err != nil {
 		return nil, err
 	}
+	turn := &orientation{open: func() (xpcCaller, func(), error) {
+		c, err := svc.open(context.Background(), deviceInfoService)
+		if err != nil {
+			return nil, nil, err
+		}
+		return c, func() { _ = c.Close() }, nil
+	}}
 	return &link{
 		ctl:    &controller{c: svc.ctrl, udid: udid},
+		turn:   turn,
 		Local:  svc.Local,
 		Remote: svc.Remote,
-		close:  svc.Close,
+		close:  func() { turn.close(); svc.Close() },
 	}, nil
 }
 

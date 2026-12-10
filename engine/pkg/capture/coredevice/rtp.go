@@ -198,8 +198,14 @@ type assembler struct {
 	// waiting for an IDR.
 	onLoss func()
 
-	format   *capture.VideoFormat
-	announce bool // format changed: emit VideoConfig before the next unit
+	raw      *capture.VideoFormat // the format as the device describes it
+	format   *capture.VideoFormat // raw, cropped to the panel and turned
+	announce bool                 // format changed: emit VideoConfig before the next unit
+	rotation int                  // the display's turn; reaches format at the next IDR
+	// panelW and panelH are the panel's native size (0 when unknown). The
+	// device pads its frames to whole macroblocks without saying so; every
+	// SPS is cropped back to the panel, from the next IDR.
+	panelW, panelH int
 
 	ts      uint32
 	started bool // a unit is open at ts
@@ -327,14 +333,40 @@ func (a *assembler) config(b []byte) {
 		a.broken = true
 		return
 	}
-	if a.format != nil && sameFormat(a.format, f) {
+	a.raw = f
+	if f = a.build(); a.format != nil && sameFormat(a.format, f) {
 		return
 	}
 	a.format, a.announce = f, true
 }
 
+// build is the device's format cropped to the panel and turned.
+func (a *assembler) build() *capture.VideoFormat {
+	f := *a.raw
+	f.Rotation = a.rotation
+	if a.panelW > 0 && a.panelH > 0 {
+		f.SPS = make([][]byte, len(a.raw.SPS))
+		for i, sps := range a.raw.SPS {
+			f.SPS[i], _ = h264.CropSPS(sps, a.panelW, a.panelH)
+		}
+		if s, err := h264.ParseSPS(f.SPS[0]); err == nil {
+			f.Width, f.Height = s.Width, s.Height
+		}
+	}
+	return &f
+}
+
+// setRotation sets the display's turn in clockwise degrees. The
+// VideoConfig before the next IDR carries it: a player re-initializing on
+// the new turn drops frames until a keyframe.
+func (a *assembler) setRotation(degrees int) { a.rotation = degrees }
+
+// setPanel sets the panel's native size, which the SPS is cropped to from
+// the next IDR; 0x0 leaves it uncropped.
+func (a *assembler) setPanel(width, height int) { a.panelW, a.panelH = width, height }
+
 func sameFormat(x, y *capture.VideoFormat) bool {
-	if x.Width != y.Width || x.Height != y.Height || len(x.SPS) != len(y.SPS) || len(x.PPS) != len(y.PPS) {
+	if x.Width != y.Width || x.Height != y.Height || x.Rotation != y.Rotation || len(x.SPS) != len(y.SPS) || len(x.PPS) != len(y.PPS) {
 		return false
 	}
 	for i := range x.SPS {
@@ -446,9 +478,14 @@ func (a *assembler) finish() {
 		return
 	}
 	key := false
-	for _, n := range nalus {
-		if h264.NALType(n) == h264.NALIDR {
+	for i, n := range nalus {
+		switch h264.NALType(n) {
+		case h264.NALIDR:
 			key = true
+		case h264.NALSPS:
+			if a.panelW > 0 && a.panelH > 0 {
+				nalus[i], _ = h264.CropSPS(n, a.panelW, a.panelH)
+			}
 		}
 	}
 	if a.needIDR && !key {
@@ -461,6 +498,11 @@ func (a *assembler) finish() {
 	pts := time.Duration(int64(ext-a.tsFirst)) * time.Second / videoClock
 	if a.units > 0 && pts <= a.lastPTS {
 		pts = a.lastPTS + time.Microsecond
+	}
+	if key {
+		if f := a.build(); !sameFormat(a.format, f) {
+			a.format, a.announce = f, true
+		}
 	}
 	if a.announce {
 		a.announce = false

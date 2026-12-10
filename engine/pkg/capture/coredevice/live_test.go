@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"flag"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -97,7 +98,7 @@ func sensitiveKey(k string) bool {
 		return true
 	}
 	l := strings.ToLower(k)
-	for _, s := range []string{"serial", "ecid", "chipid", "macaddress", "wifiaddress", "bluetoothaddress", "ethernetaddress", "imei", "meid", "phonenumber", "devicename", "hostname"} {
+	for _, s := range []string{"framebuffermask", "serial", "ecid", "chipid", "macaddress", "wifiaddress", "bluetoothaddress", "ethernetaddress", "imei", "meid", "phonenumber", "devicename", "hostname"} {
 		if strings.Contains(l, s) {
 			return true
 		}
@@ -302,6 +303,32 @@ func TestLiveDisplayService(t *testing.T) {
 }
 
 // TestLiveTooOld records the refusal of a device below iOS 27.
+// TestLiveDisplayInfo reads the primary display's turn. With -update it
+// records the reply; turn the device's interface to landscape first (an
+// app that turns, held in landscape) so the fixture holds rot270.
+func TestLiveDisplayInfo(t *testing.T) {
+	udid := liveUDID(t)
+	svc := liveService(t, udid)
+	defer svc.Close()
+	c, err := svc.open(context.Background(), deviceInfoService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rec := &recorder{xpcCaller: c}
+	out, err := (&controller{c: rec, udid: udid}).call(featureDisplayInfo, "", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("display %d turned %d degrees", streamDisplayID, displayRotation(out, streamDisplayID))
+	if got := liveDisplay(t, udid).rotation; got != displayRotation(out, streamDisplayID) {
+		t.Fatalf("a second read gave %d", got)
+	}
+	if *update {
+		writeFixture(t, "display-info.xpc", rec.last.Flags, rec.last.ID, rec.last.Body, udid)
+	}
+}
+
 func TestLiveTooOld(t *testing.T) {
 	udid := os.Getenv("MASON_COREDEVICE_OLD_UDID")
 	if udid == "" {
@@ -469,6 +496,9 @@ func TestLiveSource(t *testing.T) {
 	if res.Err != nil || res.Found || res.Match != MatchCoreDevice {
 		t.Fatalf("Wait: %+v", res)
 	}
+	disp := liveDisplay(t, udid)
+	turned := disp.rotation
+	t.Logf("the display is turned %d degrees; its panel is %dx%d", turned, disp.width, disp.height)
 	rec, err := capture.NewRecorder(dev.Session(), t.TempDir(), capture.Options{FPS: 15, Audio: true})
 	if err != nil {
 		t.Fatal(err)
@@ -493,10 +523,39 @@ func TestLiveSource(t *testing.T) {
 		t.Fatalf("no H.264 track: %+v", p)
 	}
 	t.Logf("%s: %dx%d, %d frames, %.2f s", out, v.Width, v.Height, v.FrameCount(), p.Duration())
-	if v.Width != 1184 || v.FrameCount() < 100 || p.Duration() < 8 {
-		t.Fatalf("recording %+v %.2f s", v, p.Duration())
+	// The device's macroblock padding is cropped: the panel, to the even
+	// pixel (1178x2556 on an iPhone 15, whose 1179x2556 it codes as
+	// 1184x2576).
+	if v.Width != disp.width&^1 || v.Height != disp.height&^1 || v.FrameCount() < 100 || p.Duration() < 8 {
+		t.Fatalf("recording %+v %.2f s, want %dx%d", v, p.Duration(), disp.width&^1, disp.height&^1)
 	}
 	if _, ok := p.Find("aac"); ok {
 		t.Fatal("an audio track on the video-only route")
 	}
+	// The recording keeps the turn it started with; ffprobe reads it
+	// counter-clockwise.
+	rot, has := v.Rotation()
+	t.Logf("display matrix rotation %v (%v)", rot, has)
+	if has != (turned != 0) || math.Mod(rot+float64(turned)+720, 360) != 0 {
+		t.Fatalf("display matrix rotation %v (%v), want %d clockwise", rot, has, turned)
+	}
+}
+
+// liveDisplay reads the device's display turn and panel size on a
+// connection of its own.
+func liveDisplay(t *testing.T, udid string) displayState {
+	t.Helper()
+	svc := liveService(t, udid)
+	defer svc.Close()
+	c, err := svc.open(context.Background(), deviceInfoService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	out, err := (&controller{c: c, udid: udid}).call(featureDisplayInfo, "", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, h := displayPanel(out, streamDisplayID)
+	return displayState{rotation: displayRotation(out, streamDisplayID), width: w, height: h}
 }

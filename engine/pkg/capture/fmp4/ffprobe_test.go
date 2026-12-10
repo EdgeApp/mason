@@ -1,6 +1,7 @@
 package fmp4_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -184,5 +185,33 @@ func TestFFprobe_FormatChangeInBand(t *testing.T) {
 	v, ok := r.Find("h264")
 	if !ok || v.FrameCount() != 60 {
 		t.Fatalf("streams = %+v, want one h264 stream with 60 frames", r.Streams)
+	}
+}
+
+// A turned stream keeps its coded size, and ffprobe reads the turn from
+// tkhd's matrix (counter-clockwise, so 90 clockwise reads as -90).
+func TestFFprobe_Rotation(t *testing.T) {
+	probetest.Binary(t)
+	for _, tc := range []struct {
+		rotation int
+		want     float64
+		matrix   bool
+	}{{0, 0, false}, {90, -90, true}, {180, 180, true}, {270, 90, true}} {
+		video, frames := clip(t, fake.Clip())
+		video.Rotation = tc.rotation
+		m, err := fmp4.NewMuxer(video, nil, 15)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := append([][]byte{m.Init()}, muxClip(t, m, frames, 0, nil)...)
+		r := probetest.Probe(t, writeFile(t, "turned.mp4", parts...))
+		v, ok := r.Find("h264")
+		if !ok || v.Width != 640 || v.Height != 360 || v.FrameCount() != 45 {
+			t.Fatalf("%d: streams %+v", tc.rotation, r.Streams)
+		}
+		got, has := v.Rotation()
+		if has != tc.matrix || math.Mod(got-tc.want+720, 360) != 0 {
+			t.Errorf("%d: ffprobe rotation %v (matrix %v), want %v", tc.rotation, got, has, tc.want)
+		}
 	}
 }

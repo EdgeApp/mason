@@ -21,6 +21,20 @@ type Stream struct {
 	SampleRate string `json:"sample_rate"`
 	Channels   int    `json:"channels"`
 	Frames     string `json:"nb_read_frames"`
+	SideData   []struct {
+		Rotation *float64 `json:"rotation"`
+	} `json:"side_data_list"`
+}
+
+// Rotation is the display matrix's rotation as ffprobe reports it, in
+// degrees counter-clockwise, and whether the stream has a display matrix.
+func (s Stream) Rotation() (float64, bool) {
+	for _, d := range s.SideData {
+		if d.Rotation != nil {
+			return *d.Rotation, true
+		}
+	}
+	return 0, false
 }
 
 // FrameCount is nb_read_frames as a number.
@@ -68,7 +82,7 @@ func Binary(t testing.TB) string {
 }
 
 // Probe runs `ffprobe -v error -show_entries
-// stream=codec_name,codec_tag_string,width,height,sample_rate,channels,nb_read_frames:format=duration
+// stream=codec_name,codec_tag_string,width,height,sample_rate,channels,nb_read_frames:stream_side_data=rotation:format=duration
 // -count_frames -of json` on path, failing the test when ffprobe exits
 // non-zero or reports any error (decoding every frame included).
 func Probe(t testing.TB, path string) Result {
@@ -76,7 +90,7 @@ func Probe(t testing.TB, path string) Result {
 	bin := Binary(t)
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(bin, "-v", "error",
-		"-show_entries", "stream=codec_name,codec_tag_string,width,height,sample_rate,channels,nb_read_frames:format=duration",
+		"-show_entries", "stream=codec_name,codec_tag_string,width,height,sample_rate,channels,nb_read_frames:stream_side_data=rotation:format=duration",
 		"-count_frames", "-of", "json", path)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

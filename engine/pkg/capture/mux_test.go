@@ -2,6 +2,7 @@ package capture_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strings"
 	"testing"
 	"time"
@@ -263,5 +264,39 @@ func TestMux_RefusedAudioStartsVideoOnly(t *testing.T) {
 				t.Errorf("audio after the start = %+v", got)
 			}
 		})
+	}
+}
+
+// A VideoConfig with a new rotation after the start returns a new init
+// segment; the fragments after it keep their sequence and times.
+func TestMux_RotationReinit(t *testing.T) {
+	format, frames := fixture(t, fake.Clip())
+	x := capture.NewMux(capture.Options{FPS: 15})
+	first := push(t, x, capture.Packet{Kind: capture.VideoConfig, Video: format})
+	mehd := x.MehdOffset()
+	f1 := push(t, x, capture.Packet{Kind: capture.Video, PTS: 0, Key: true, Data: frames[0].Data})
+	turned := *format
+	turned.Rotation = 90
+	got := push(t, x, capture.Packet{Kind: capture.VideoConfig, Video: &turned})
+	if len(got) != 1 || !got[0].Init || !bytes.HasPrefix(got[0].Data[4:], []byte("ftyp")) || bytes.Equal(got[0].Data, first[0].Data) {
+		t.Fatalf("turn gave %+v", got)
+	}
+	if x.VideoFormat() != &turned || x.MehdOffset() != mehd {
+		t.Fatal("format or mehd offset")
+	}
+	// The same rotation again, with any SPS, needs no init segment.
+	again := turned
+	if got := push(t, x, capture.Packet{Kind: capture.VideoConfig, Video: &again}); len(got) != 0 {
+		t.Fatalf("same rotation gave %d chunks", len(got))
+	}
+	f2 := push(t, x, capture.Packet{Kind: capture.Video, PTS: time.Second / 15, Key: false, Data: frames[1].Data})
+	seq := func(c capture.Chunk) uint32 { return binary.BigEndian.Uint32(c.Data[20:]) } // moof/mfhd sequence_number
+	if len(f2) != 1 || seq(f2[0]) != seq(f1[0])+1 || f2[0].Time <= f1[0].Time {
+		t.Fatalf("fragments %+v then %+v", f1, f2)
+	}
+	bad := turned
+	bad.Rotation = 45
+	if got, err := x.Push(capture.Packet{Kind: capture.VideoConfig, Video: &bad}); err == nil || len(got) != 0 {
+		t.Fatalf("a 45 degree turn gave %d chunks, %v", len(got), err)
 	}
 }

@@ -1,6 +1,7 @@
 package capture_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -632,5 +633,60 @@ func TestRecorder_RealDurations(t *testing.T) {
 	}
 	if res := probetest.Probe(t, dest); res.Duration() < 9.5 {
 		t.Errorf("ffprobe duration %.3f s", res.Duration())
+	}
+}
+
+// turning emits the clip with its display turned 90 degrees halfway.
+type turning struct{ emitted chan struct{} }
+
+func (turning) Mode() capture.Mode { return capture.OnDemand }
+func (turning) FPSControl() bool   { return true }
+func (s turning) Run(ctx context.Context, _ capture.Options, emit func(capture.Packet)) error {
+	format, frames, err := fake.ParseClip(fake.Clip())
+	if err != nil {
+		return err
+	}
+	emit(capture.Packet{Kind: capture.VideoConfig, Video: format})
+	for k, f := range frames {
+		if k == 15 { // a keyframe
+			turned := *format
+			turned.Rotation = 90
+			emit(capture.Packet{Kind: capture.VideoConfig, Video: &turned})
+		}
+		emit(capture.Packet{Kind: capture.Video, PTS: time.Duration(k) * time.Second / 15, Key: f.Key, Data: f.Data})
+	}
+	close(s.emitted)
+	<-ctx.Done()
+	return nil
+}
+
+// A recording keeps the orientation it started in: one moov, every frame.
+func TestRecorder_KeepsFirstInit(t *testing.T) {
+	src := turning{emitted: make(chan struct{})}
+	s := capture.NewSession(src)
+	defer s.Close()
+	r, err := capture.NewRecorder(s, t.TempDir(), capture.Options{FPS: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, src.emitted)
+	dest := filepath.Join(t.TempDir(), "turned.mp4")
+	if err := r.Stop(dest); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(file, []byte("moov")); n != 1 {
+		t.Fatalf("%d moov boxes", n)
+	}
+	res := probetest.Probe(t, dest)
+	v, ok := res.Find("h264")
+	if !ok || v.FrameCount() != 45 {
+		t.Fatalf("video = %+v", res.Streams)
+	}
+	if rot, has := v.Rotation(); has {
+		t.Fatalf("recording turned %v", rot)
 	}
 }

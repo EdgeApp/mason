@@ -23,10 +23,17 @@ type displayControl interface {
 	stop(ssrcs ...uint32) ([]uint32, error)
 }
 
-// link is a connection to a device's display service: its controller and
-// the tunnel's two addresses.
+// displayReader reads how far the streamed display is turned and its
+// panel's size.
+type displayReader interface {
+	read() (displayState, error)
+}
+
+// link is a connection to a device's display service: its controller, the
+// tunnel's two addresses, and the display's turn (nil reads as upright).
 type link struct {
 	ctl           displayControl
+	turn          displayReader
 	Local, Remote net.IP
 	close         func()
 }
@@ -127,6 +134,14 @@ func (r *run) loop(ctx context.Context) error {
 	r.udp = udp
 	defer udp.Close()
 	r.asm = newAssembler(r.emit, func() { r.needKey = true })
+	// The first VideoConfig carries the display's turn and its crop to the
+	// panel.
+	if d, err := r.display(); err == nil {
+		r.asm.setRotation(d.rotation)
+		r.asm.setPanel(d.width, d.height)
+	} else {
+		logger.Info("capture %s: reading the display's orientation: %v", r.s.udid, err)
+	}
 	if err := r.begin(ctx); err != nil {
 		return err
 	}
@@ -189,8 +204,10 @@ func (r *run) loop(ctx context.Context) error {
 			if !statusBusy {
 				statusBusy = true
 				go func() {
-					st, err := r.l.ctl.status()
-					statusDone <- statusResult{st, err}
+					var res statusResult
+					res.st, res.err = r.l.ctl.status()
+					res.disp, res.dispErr = r.display()
+					statusDone <- res
 				}()
 			}
 		case res := <-statusDone:
@@ -198,13 +215,45 @@ func (r *run) loop(ctx context.Context) error {
 			if err := r.checkStatus(res); err != nil {
 				return err
 			}
+			r.checkRotation(res, r.now())
 		}
 	}
 }
 
+// statusResult is one status poll: the stream status and the display's
+// state.
 type statusResult struct {
-	st  serverStatus
-	err error
+	st      serverStatus
+	err     error
+	disp    displayState
+	dispErr error
+}
+
+// display reads the display's state; a link without a reader is upright,
+// of unknown size.
+func (r *run) display() (displayState, error) {
+	if r.l.turn == nil {
+		return displayState{}, nil
+	}
+	return r.l.turn.read()
+}
+
+// checkRotation follows a turn of the display: the assembler announces it
+// before the next IDR, and a PLI asks for that IDR now. A failed read keeps
+// the last turn. The panel's size, for the crop, is kept up to date too.
+func (r *run) checkRotation(res statusResult, now time.Time) {
+	if res.dispErr != nil {
+		logger.Info("capture %s: reading the display's orientation: %v", r.s.udid, res.dispErr)
+		return
+	}
+	r.asm.setPanel(res.disp.width, res.disp.height)
+	if res.disp.rotation == r.asm.rotation {
+		return
+	}
+	logger.Info("capture %s: the display turned to %d degrees", r.s.udid, res.disp.rotation)
+	r.asm.setRotation(res.disp.rotation)
+	r.send(pli(r.ssrc, r.a.DeviceSSRC))
+	r.lastPLI = now
 }
 
 // begin starts the run's first media stream. The connection Wait made at

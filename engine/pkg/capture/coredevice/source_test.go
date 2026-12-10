@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ type fakeDisplay struct {
 	support  supportInfo
 	statusFn func(ours uint32) (serverStatus, error)
 	started  chan startRequest
+	turn     *fakeTurn
 }
 
 func newFakeDisplay(t *testing.T) *fakeDisplay {
@@ -114,11 +116,10 @@ func (f *fakeDisplay) to(r startRequest) *net.UDPAddr {
 }
 
 // replay sends the recording's datagrams to r's socket, in order, without
-// its delays.
+// its delays. It stops when the test closes the device's socket.
 func (f *fakeDisplay) replay(r startRequest, recs []rtpRecord) {
 	for _, rec := range recs {
 		if _, err := f.dev.WriteToUDP(rec.Data, f.to(r)); err != nil {
-			f.t.Errorf("replay: %v", err)
 			return
 		}
 		time.Sleep(50 * time.Microsecond) // stay inside the socket buffer
@@ -134,7 +135,39 @@ func (f *fakeDisplay) readRTCPFrom(timeout time.Duration) ([]byte, error) {
 }
 
 func (f *fakeDisplay) link() *link {
-	return &link{ctl: f, Local: net.IPv4(127, 0, 0, 1), Remote: net.IPv4(127, 0, 0, 1)}
+	l := &link{ctl: f, Local: net.IPv4(127, 0, 0, 1), Remote: net.IPv4(127, 0, 0, 1)}
+	if f.turn != nil {
+		l.turn = f.turn
+	}
+	return l
+}
+
+// fakeTurn is a display whose turn the test sets.
+type fakeTurn struct {
+	mu    sync.Mutex
+	rot   int
+	w, h  int // the panel
+	err   error
+	reads int
+}
+
+func (f *fakeTurn) read() (displayState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	return displayState{rotation: f.rot, width: f.w, height: f.h}, f.err
+}
+
+func (f *fakeTurn) set(rot int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rot, f.err = rot, err
+}
+
+func (f *fakeTurn) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
 }
 
 func (f *fakeDisplay) source() *source {
@@ -521,6 +554,151 @@ func TestSourceModes(t *testing.T) {
 	}
 	if randomSSRC() == 0 {
 		t.Fatal("zero SSRC")
+	}
+}
+
+// sendUnits sends RTP units from the device: each is a timestamp and its
+// payloads, the last one marked.
+func (f *fakeDisplay) sendUnits(t *testing.T, req startRequest, seq *uint16, units ...rtpUnit) {
+	t.Helper()
+	for _, u := range units {
+		for i, pl := range u.payloads {
+			*seq++
+			b := rtpBytes(*seq, u.ts, i == len(u.payloads)-1, pl)
+			binary.BigEndian.PutUint32(b[8:], f.devSSRC)
+			if _, err := f.dev.WriteToUDP(b, f.to(req)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+type rtpUnit struct {
+	ts       uint32
+	payloads [][]byte
+}
+
+// configs returns the rotations of the VideoConfigs emitted.
+func (p *packets) configs() []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []int
+	for _, x := range p.pk {
+		if x.Kind == capture.VideoConfig {
+			out = append(out, x.Video.Rotation)
+		}
+	}
+	return out
+}
+
+// The first VideoConfig carries the turn read before the start, and the
+// SPS cropped to the panel read with it.
+func TestSourceRotationFirstConfig(t *testing.T) {
+	f := newFakeDisplay(t)
+	f.turn = &fakeTurn{rot: 270, w: 1179, h: 2556}
+	var p packets
+	cancel, done := runSource(f.source(), capture.Options{}, &p)
+	defer func() { cancel(); _ = waitDone(t, done) }()
+	req := waitStart(t, f)
+	go f.replay(req, readRecording(t, "video.rtp"))
+	waitFor(t, "the first frame", func() bool { return p.count(capture.Video) > 0 })
+	if got := p.configs(); len(got) == 0 || got[0] != 270 {
+		t.Fatalf("configs %v", got)
+	}
+	for _, x := range p.all() {
+		if x.Kind == capture.VideoConfig {
+			if x.Video.Width != 1178 || x.Video.Height != 2556 {
+				t.Fatalf("first config %dx%d", x.Video.Width, x.Video.Height)
+			}
+			break
+		}
+	}
+}
+
+// A turn seen at a poll sends a PLI, and the next IDR comes after a
+// VideoConfig with the new turn.
+func TestSourceRotationChange(t *testing.T) {
+	shorten(t, time.Hour, 10*time.Millisecond, time.Hour, 2, time.Hour)
+	f := newFakeDisplay(t)
+	f.turn = &fakeTurn{}
+	sps, pps, _ := fixtureParams(t)
+	var p packets
+	cancel, done := runSource(f.source(), capture.Options{}, &p)
+	defer func() { cancel(); _ = waitDone(t, done) }()
+	req := waitStart(t, f)
+	seq := uint16(0)
+	f.sendUnits(t, req, &seq, rtpUnit{0, [][]byte{configPayload(sps, pps), nal(5, 1)}})
+	waitFor(t, "the IDR", func() bool { return p.count(capture.Video) == 1 })
+	f.turn.set(90, nil)
+	for {
+		b, err := f.readRTCPFrom(time.Second)
+		if err != nil {
+			t.Fatal("no PLI after the turn: ", err)
+		}
+		if b[1] == rtcpPSFB {
+			break
+		}
+	}
+	f.sendUnits(t, req, &seq,
+		rtpUnit{400, [][]byte{nal(1, 2)}},
+		rtpUnit{800, [][]byte{configPayload(sps, pps), nal(5, 3)}},
+	)
+	waitFor(t, "the frames", func() bool { return p.count(capture.Video) == 3 })
+	pk := p.all()
+	var order []string
+	for _, x := range pk {
+		switch {
+		case x.Kind == capture.VideoConfig:
+			order = append(order, "config"+strconv.Itoa(x.Video.Rotation))
+		case x.Key:
+			order = append(order, "I")
+		default:
+			order = append(order, "P")
+		}
+	}
+	if got := strings.Join(order, " "); got != "config0 I P config90 I" {
+		t.Fatalf("packets %s", got)
+	}
+}
+
+// A failed read keeps the last turn and does not end the run.
+func TestSourceRotationReadFails(t *testing.T) {
+	shorten(t, time.Hour, 10*time.Millisecond, time.Hour, 2, time.Hour)
+	f := newFakeDisplay(t)
+	f.turn = &fakeTurn{rot: 90}
+	sps, pps, _ := fixtureParams(t)
+	var p packets
+	cancel, done := runSource(f.source(), capture.Options{}, &p)
+	defer func() { cancel(); _ = waitDone(t, done) }()
+	req := waitStart(t, f)
+	f.turn.set(0, errors.New("deviceinfo: no reply within 5s"))
+	reads := f.turn.count()
+	waitFor(t, "failed reads", func() bool { return f.turn.count() >= reads+3 })
+	seq := uint16(0)
+	f.sendUnits(t, req, &seq, rtpUnit{0, [][]byte{configPayload(sps, pps), nal(5, 1)}})
+	waitFor(t, "the IDR", func() bool { return p.count(capture.Video) == 1 })
+	if got := p.configs(); len(got) != 1 || got[0] != 90 {
+		t.Fatalf("configs %v", got)
+	}
+	select {
+	case r := <-done:
+		t.Fatalf("the run ended: %v", r.err)
+	default:
+	}
+}
+
+// A failed read before the start leaves the stream upright.
+func TestSourceRotationFirstReadFails(t *testing.T) {
+	f := newFakeDisplay(t)
+	f.turn = &fakeTurn{rot: 90, err: errors.New("the device does not offer " + deviceInfoService)}
+	var p packets
+	cancel, done := runSource(f.source(), capture.Options{}, &p)
+	defer func() { cancel(); _ = waitDone(t, done) }()
+	req := waitStart(t, f)
+	go f.replay(req, readRecording(t, "video.rtp"))
+	waitFor(t, "the first frame", func() bool { return p.count(capture.Video) > 0 })
+	if got := p.configs(); got[0] != 0 {
+		t.Fatalf("configs %v", got)
 	}
 }
 
