@@ -15,6 +15,7 @@
 //   MAESTRO_D_DEVICE=<device id> \
 //   MAESTRO_D_APP=<bundle id to drive, e.g. com.android.settings | com.apple.Preferences> \
 //   [MAESTRO_D_TEAM_ID=<WebDriverAgent signing team, for a physical iOS device>] \
+//   [MAESTRO_D_WDA_BUNDLE_ID=<WebDriverAgent bundle id, when the team's profile names one>] \
 //   [MAESTRO_D=<daemon name>] [MAESTRO_D_CLIENT_ROOT=<client package, default npm/maestro-d>] \
 //   [MAESTRO_D_ARTIFACT_DIR=<where the streams and the recording go, default a temp dir>] \
 //   [MAESTRO_D_FPS_LIST=3,15,60] \
@@ -35,7 +36,11 @@
 //      beside it). Where X-Maestro-Fps is a number it must be at most
 //      max(request * 1.35, request + 1). There is no lower bound on Android:
 //      max_fps is a ceiling and a static screen sends almost nothing. Where
-//      it is `device` (iOS), the rate must be between 40 and 66.
+//      it is `device` (iOS), the rate within the busiest stretch must be
+//      between 30 and 66, well above any rate asked for: QuickTime sends a
+//      constant 60, and iOS 27's CoreDevice stream about 40 over a run of
+//      swipes (50-60 while the screen moves, fewer as it refines the
+//      picture for about 7 s after, then nothing while it is still).
 //   4. Run startRecording: e2e and stopRecording around 3 swipes, fetch the
 //      recording from the report and check it the same way.
 //   5. Detach.
@@ -60,6 +65,7 @@ interface Client {
       device: string
       appId: string
       teamId?: string
+      wdaBundleId?: string
     }) => Promise<MaestroDevice>
   }
 }
@@ -80,6 +86,7 @@ function optional(key: string): string | undefined {
 const device = required('MAESTRO_D_DEVICE')
 const appId = required('MAESTRO_D_APP')
 const teamId = optional('MAESTRO_D_TEAM_ID')
+const wdaBundleId = optional('MAESTRO_D_WDA_BUNDLE_ID')
 const daemonName = optional('MAESTRO_D') ?? 'streaming-e2e'
 const clientRoot =
   optional('MAESTRO_D_CLIENT_ROOT') ?? path.join(repoRoot, 'npm', 'maestro-d')
@@ -259,7 +266,10 @@ async function streamAt(m: MaestroDevice, fps: number, artifacts: string): Promi
     checkVideo(p, swipesPerStream)
     if (stream.audio) assert(p.audio != null, 'the stream said it had audio; the file has none')
     if (stream.fps === 'device') {
-      assert(p.fps >= 40 && p.fps <= 66, `observed ${p.fps.toFixed(2)} fps, want 40 to 66 (device rate)`)
+      assert(
+        p.spanFps >= 30 && p.spanFps <= 66,
+        `observed ${p.spanFps.toFixed(2)} fps over the busiest stretch, want 30 to 66 (device rate)`
+      )
     } else {
       const bound = Math.max(fps * 1.35, fps + 1)
       assert(p.fps <= bound, `observed ${p.fps.toFixed(2)} fps, want at most ${bound.toFixed(2)} for ${fps} requested`)
@@ -282,7 +292,8 @@ async function main(): Promise<void> {
       name: daemonName,
       device,
       appId,
-      ...(teamId == null ? {} : { teamId })
+      ...(teamId == null ? {} : { teamId }),
+      ...(wdaBundleId == null ? {} : { wdaBundleId })
     })
   )
   let failed: unknown

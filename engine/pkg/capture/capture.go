@@ -128,3 +128,12 @@ type Source interface {
 type AudioPlanner interface {
 	PlansAudio(first Options) bool
 }
+
+// KeyframeRequester is a Source whose device sends a keyframe when asked.
+// When a subscriber joins a running source, a Session asks for one and the
+// joiner starts at it, after the latest configs, instead of at the cached
+// frames since the last keyframe: such a device sends keyframes only when
+// asked, so that run can be minutes long. RequestKeyframe must not block.
+type KeyframeRequester interface {
+	RequestKeyframe()
+}

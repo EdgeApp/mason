@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
@@ -73,6 +74,9 @@ type source struct {
 	// connection Wait already made to the first run through take.
 	dial func(ctx context.Context) (*link, error)
 	take func() *link
+
+	keyOnce sync.Once
+	keyReq  chan struct{} // a joiner's keyframe request, for the running run
 }
 
 func (s *source) Mode() capture.Mode { return capture.OnDemand }
@@ -82,6 +86,20 @@ func (s *source) FPSControl() bool { return false }
 
 // PlansAudio is false: the route carries video only for now.
 func (s *source) PlansAudio(capture.Options) bool { return false }
+
+// RequestKeyframe asks the running stream for an IDR: the device sends one
+// only when asked. A request while one is pending is dropped.
+func (s *source) RequestKeyframe() {
+	select {
+	case s.keys() <- struct{}{}:
+	default:
+	}
+}
+
+func (s *source) keys() chan struct{} {
+	s.keyOnce.Do(func() { s.keyReq = make(chan struct{}, 1) })
+	return s.keyReq
+}
 
 // Run streams the device's display until ctx ends or the stream is lost.
 func (s *source) Run(ctx context.Context, opts capture.Options, emit func(capture.Packet)) error {
@@ -96,8 +114,17 @@ func (s *source) Run(ctx context.Context, opts capture.Options, emit func(captur
 	if opts.Audio {
 		emit(capture.Packet{Kind: capture.AudioConfig}) // video only: subscribers stop waiting
 	}
-	r := &run{s: s, l: l, held: held, emit: emit, now: time.Now}
+	r := &run{s: s, l: l, held: held, now: time.Now}
 	defer func() { r.l.Close() }()
+	r.emit = func(p capture.Packet) {
+		if p.Kind == capture.Video {
+			r.lastFrame = r.now()
+			if p.Key {
+				r.needKey, r.plis = false, 0 // the IDR came
+			}
+		}
+		emit(p)
+	}
 	return r.loop(ctx)
 }
 
@@ -118,6 +145,7 @@ type run struct {
 	stats receiverStats
 
 	lastHeard time.Time
+	lastFrame time.Time // when the latest video frame was emitted
 	needKey   bool
 	lastPLI   time.Time
 	plis      int
@@ -191,6 +219,8 @@ func (r *run) loop(ctx context.Context) error {
 			r.datagram(d.b, d.at)
 		case <-wake.C:
 			r.release(r.order.ready(r.now()))
+		case <-r.s.keys():
+			r.askKey(r.now())
 		case <-report.C:
 			now := r.now()
 			if silent := now.Sub(r.lastHeard); silent > r.a.RTCPTimeout {
@@ -352,12 +382,20 @@ func (r *run) release(out []released) {
 		if x.gap {
 			r.asm.gap()
 		}
-		wasWaiting := r.asm.needIDR
 		r.asm.push(x.p)
-		if wasWaiting && !r.asm.needIDR {
-			r.needKey, r.plis = false, 0 // the IDR came
-		}
 	}
+}
+
+// askKey sends a PLI for a joiner, unless the stream already waits for an
+// IDR; recover follows it up like any other.
+func (r *run) askKey(now time.Time) {
+	if r.needKey || r.asm.needIDR {
+		return
+	}
+	r.needKey = true
+	r.send(pli(r.ssrc, r.a.DeviceSSRC))
+	r.lastPLI = now
+	r.plis = 1
 }
 
 // recover sends a PLI while the stream waits for an IDR, and restarts the
@@ -376,6 +414,7 @@ func (r *run) recover(now time.Time) error {
 		r.plis = 0
 		r.order = reorderer{}
 		r.stats = receiverStats{}
+		r.asm.newStream(now.Sub(r.lastFrame))
 		if err := r.start(); err != nil {
 			return refused(err)
 		}

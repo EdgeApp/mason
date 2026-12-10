@@ -66,6 +66,20 @@ func (d *fakeCaptureDevice) Wait(context.Context) quicktime.Result {
 }
 func (d *fakeCaptureDevice) Close() { d.log.add("capture-close") }
 
+// fakeCoreDevice is the CoreDevice route's capture.
+type fakeCoreDevice struct {
+	log  *captureLog
+	res  capture.StartResult
+	sess *capture.Session
+}
+
+func (d *fakeCoreDevice) Session() *capture.Session { return d.sess }
+func (d *fakeCoreDevice) Wait(context.Context) capture.StartResult {
+	d.log.add("cd-wait")
+	return d.res
+}
+func (d *fakeCoreDevice) Close() { d.log.add("cd-close") }
+
 // idleSource is an always-on source that runs until cancelled.
 type idleSource struct{}
 
@@ -110,6 +124,10 @@ type captureFixture struct {
 	entries    []goios.DeviceEntry
 	relisted   int // ListDevices calls (after the first) that omit the device
 	class      string
+	version    string // lockdown's ProductVersion
+	ctlInfo    wda.DevicectlDevice
+	ctlErr     error
+	cd         *fakeCoreDevice
 	listErr    error
 	valuesErr  error
 	devInfoErr error
@@ -121,7 +139,8 @@ const capturePhone = "00008110-FIXTURE0000PHONE"
 
 func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 	t.Helper()
-	f := &captureFixture{log: &captureLog{}, class: "iPhone"}
+	f := &captureFixture{log: &captureLog{}, class: "iPhone", version: "26.6.1",
+		ctlInfo: wda.DevicectlDevice{Model: "iPhone14,2", OSVersion: "26.6.1"}}
 	f.entries = []goios.DeviceEntry{
 		{Properties: goios.DeviceProperties{SerialNumber: capturePhone, ConnectionType: "Network"}},
 		{Properties: goios.DeviceProperties{SerialNumber: capturePhone, ConnectionType: "USB"}},
@@ -155,10 +174,23 @@ func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 
 	oldGOOS, oldList, oldValues, oldOpen := iosCaptureGOOS, iosListDevices, iosGetValues, iosCaptureOpen
 	oldNow, oldWait, oldRunner, oldInfo := iosCaptureNow, iosCaptureWait, newIOSWDARunner, devicectlDeviceInfo
+	oldCD, oldCtl := iosCoreDeviceOpen, iosDevicectlInfo
 	t.Cleanup(func() {
 		iosCaptureGOOS, iosListDevices, iosGetValues, iosCaptureOpen = oldGOOS, oldList, oldValues, oldOpen
 		iosCaptureNow, iosCaptureWait, newIOSWDARunner, devicectlDeviceInfo = oldNow, oldWait, oldRunner, oldInfo
+		iosCoreDeviceOpen, iosDevicectlInfo = oldCD, oldCtl
 	})
+	cdSess := capture.NewSession(idleSource{})
+	t.Cleanup(cdSess.Close)
+	f.cd = &fakeCoreDevice{log: f.log, sess: cdSess, res: capture.StartResult{At: time.Now(), Match: "coredevice"}}
+	iosCoreDeviceOpen = func(udid string) iosCaptureDevice {
+		f.log.add("cd-open")
+		return f.cd
+	}
+	iosDevicectlInfo = func(udid string) (wda.DevicectlDevice, error) {
+		f.log.add("ctl-info")
+		return f.ctlInfo, f.ctlErr
+	}
 	iosCaptureGOOS = "darwin"
 	clock := time.Now()
 	iosCaptureNow = func() time.Time { return clock }
@@ -189,7 +221,7 @@ func newCaptureFixture(t *testing.T, simulators ...string) *captureFixture {
 			t.Errorf("lockdown asked over %s", e.Properties.ConnectionType)
 		}
 		var v goios.GetAllValuesResponse
-		v.Value.DeviceClass, v.Value.DeviceName = f.class, "iPhone13Pro"
+		v.Value.DeviceClass, v.Value.DeviceName, v.Value.ProductVersion = f.class, "iPhone13Pro", f.version
 		return v, f.valuesErr
 	}
 	iosCaptureOpen = func(udid, name string) iosCaptureDevice {
@@ -337,9 +369,9 @@ func TestIOSCapture_Skipped(t *testing.T) {
 		{name: "not macOS", udid: capturePhone, setup: func(*captureFixture, *RunConfig) { iosCaptureGOOS = "linux" },
 			calls: "build start device-info", reason: capture.ReasonNotMacOS},
 		{name: "not listed", udid: capturePhone, setup: func(f *captureFixture, _ *RunConfig) { f.entries = nil },
-			calls: "list build start device-info", reason: capture.ReasonNoCaptureDevice},
+			calls: "list ctl-info build start device-info", reason: capture.ReasonNoCaptureDevice},
 		{name: "network only", udid: capturePhone, setup: func(f *captureFixture, _ *RunConfig) { f.entries = f.entries[:1] },
-			calls: "list build start device-info", reason: capture.ReasonNoCaptureDevice},
+			calls: "list ctl-info build start device-info", reason: capture.ReasonNoCaptureDevice},
 		{name: "usbmuxd down", udid: capturePhone, setup: func(f *captureFixture, _ *RunConfig) { f.listErr = errors.New("no usbmuxd") },
 			calls: "list build start device-info", reason: capture.ReasonNoCaptureDevice},
 		{name: "lockdown", udid: capturePhone, setup: func(f *captureFixture, _ *RunConfig) { f.valuesErr = errors.New("pairing") },
@@ -426,5 +458,213 @@ func TestFlowsRecord(t *testing.T) {
 	plain := parseTestFlow(t, head+"- tapOn: OK\n")
 	if !flowsRecord([]flow.Flow{plain, hook}) || !flowsRecord([]flow.Flow{done}) || flowsRecord([]flow.Flow{plain}) || flowsRecord(nil) {
 		t.Fatal("hooks")
+	}
+}
+
+// attachLogged attaches capturePhone with f's seams and a daemon log, and
+// returns the driver's capture answer, the calls and the log.
+func attachLogged(t *testing.T, f *captureFixture) (*capture.Session, error, string, string) {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	if err := logger.Init(logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	driver, cleanup, err := CreateIOSDriver(captureCfg(capturePhone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	sess, cerr := core.Unwrap(driver).(core.Capturer).Capture()
+	b, _ := os.ReadFile(logPath)
+	return sess, cerr, f.log.String(), string(b)
+}
+
+// iOS 27 or later on USB takes the CoreDevice display stream: QuickTime is
+// never opened and nothing waits for the device to be listed again.
+func TestIOSCapture_CoreDeviceOnUSB(t *testing.T) {
+	for _, v := range []string{"27.0", "27.3", "28.1.2"} {
+		f := newCaptureFixture(t)
+		f.version = v
+		sess, err, calls, log := attachLogged(t, f)
+		if err != nil || sess != f.cd.sess {
+			t.Fatalf("%s: Capture %v %v", v, sess, err)
+		}
+		if calls != "list values cd-open cd-wait build start device-info" {
+			t.Fatalf("%s: calls %s", v, calls)
+		}
+		if !strings.Contains(log, "capture "+capturePhone+": CoreDevice display stream (iOS "+v+")") {
+			t.Fatalf("%s: log\n%s", v, log)
+		}
+	}
+}
+
+// Below 27, QuickTime as before, with no devicectl call.
+func TestIOSCapture_QuickTimeBelow27(t *testing.T) {
+	for _, v := range []string{"26.6.1", "17.5"} {
+		f := newCaptureFixture(t)
+		f.version = v
+		sess, err, calls, _ := attachLogged(t, f)
+		if err != nil || sess != f.dev.sess || !strings.HasPrefix(calls, "list values open wait relist") || strings.Contains(calls, "cd-") || strings.Contains(calls, "ctl-info") {
+			t.Fatalf("%s: %v %v, calls %s", v, sess, err, calls)
+		}
+	}
+}
+
+// No version from lockdown: devicectl's decides; with none, QuickTime.
+func TestIOSCapture_VersionFromDevicectl(t *testing.T) {
+	for _, tc := range []struct {
+		lockdown string
+		ctl      string
+		ctlErr   error
+		cd       bool
+	}{
+		{"", "27.1", nil, true},
+		{"iOS", "27.0.1", nil, true},
+		{"", "26.4", nil, false},
+		{"", "", errors.New("devicectl timed out after 10s"), false},
+	} {
+		f := newCaptureFixture(t)
+		f.version, f.ctlInfo.OSVersion, f.ctlErr = tc.lockdown, tc.ctl, tc.ctlErr
+		_, err, calls, _ := attachLogged(t, f)
+		want := "list values ctl-info open wait"
+		if tc.cd {
+			want = "list values ctl-info cd-open cd-wait build"
+		}
+		if err != nil || !strings.HasPrefix(calls, want) {
+			t.Fatalf("%+v: %v, calls %s", tc, err, calls)
+		}
+	}
+}
+
+// A USB device whose CoreDevice route is not ready (no tunnel, a service
+// that refuses) falls back to QuickTime, and the log says why.
+func TestIOSCapture_CoreDeviceNotReadyOnUSB(t *testing.T) {
+	for _, reason := range []string{"CoreDevice: no CoreDevice tunnel to " + capturePhone + ": remoted holds no tunnel connection", "CoreDevice: the device does not offer the primary display's stream"} {
+		f := newCaptureFixture(t)
+		f.version = "27.0"
+		f.cd.res = capture.StartResult{At: time.Now(), Err: &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: reason}}
+		var sess *capture.Session
+		var err error
+		var calls, log string
+		out, _ := captureOutput(t, func() { sess, err, calls, log = attachLogged(t, f) })
+		if err != nil || sess != f.dev.sess {
+			t.Fatalf("Capture %v %v", sess, err)
+		}
+		if !strings.HasPrefix(calls, "list values cd-open cd-wait cd-close open wait relist") {
+			t.Fatalf("calls %s", calls)
+		}
+		if !strings.Contains(log, "CoreDevice route not ready ("+strings.TrimPrefix(reason, "CoreDevice: ")+"); using the QuickTime channel") {
+			t.Fatalf("log\n%s", log)
+		}
+		if n := strings.Count(out, "Starting screen capture"); n != 1 {
+			t.Fatalf("announced %d times:\n%s", n, out)
+		}
+	}
+}
+
+// A device on the network only: CoreDevice when ready; otherwise the
+// CoreDevice reason, never QuickTime. Below 27 it is not on USB, as before.
+func TestIOSCapture_NetworkOnly(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.entries = f.entries[:1]
+	f.ctlInfo = wda.DevicectlDevice{Model: "iPhone16,1", OSVersion: "27.0"}
+	sess, err, calls, _ := attachLogged(t, f)
+	if err != nil || sess != f.cd.sess || calls != "list ctl-info cd-open cd-wait build start device-info" {
+		t.Fatalf("ready: %v %v, calls %s", sess, err, calls)
+	}
+
+	g := newCaptureFixture(t)
+	g.entries = g.entries[:1]
+	g.ctlInfo = wda.DevicectlDevice{Model: "iPad14,3", OSVersion: "27.2"}
+	g.cd.res = capture.StartResult{At: time.Now(), Err: &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "CoreDevice: no answer from the device's display service within 10s"}}
+	_, err, calls, _ = attachLogged(t, g)
+	if capture.ReasonOf(err, "") != capture.ReasonNoCaptureDevice || !strings.Contains(err.Error(), "no answer from the device's display service") {
+		t.Fatalf("not ready: %v", err)
+	}
+	if calls != "list ctl-info cd-open cd-wait cd-close build start device-info" {
+		t.Fatalf("not ready: calls %s", calls)
+	}
+
+	h := newCaptureFixture(t)
+	h.entries = h.entries[:1]
+	_, err, calls, _ = attachLogged(t, h)
+	if capture.ReasonOf(err, "") != capture.ReasonNoCaptureDevice || !strings.Contains(err.Error(), "not connected over USB") || strings.Contains(calls, "cd-") {
+		t.Fatalf("iOS 26: %v, calls %s", err, calls)
+	}
+
+	// An Apple TV on the network is not an iPhone or iPad.
+	k := newCaptureFixture(t)
+	k.entries = k.entries[:1]
+	k.ctlInfo = wda.DevicectlDevice{Model: "AppleTV14,1", OSVersion: "27.0"}
+	if _, _, calls, _ := attachLogged(t, k); strings.Contains(calls, "cd-") {
+		t.Fatalf("Apple TV: calls %s", calls)
+	}
+}
+
+// An Apple TV on iOS 27 over USB stays unsupported.
+func TestIOSCapture_AppleTV27(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.class, f.version = "AppleTV", "27.0"
+	_, err, calls, _ := attachLogged(t, f)
+	if capture.ReasonOf(err, "") != capture.ReasonUnsupportedPlatform || strings.Contains(calls, "cd-") {
+		t.Fatalf("%v, calls %s", err, calls)
+	}
+}
+
+// A CoreDevice capture lost after the attach never turns to QuickTime:
+// that would re-enumerate the device under WebDriverAgent.
+func TestIOSCapture_CoreDeviceLostStaysCoreDevice(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.version = "27.0"
+	lost := capture.NewSession(lostSource{})
+	t.Cleanup(lost.Close)
+	f.cd.sess = lost
+	sess, err, _, _ := attachLogged(t, f)
+	if err != nil || sess != lost {
+		t.Fatalf("Capture %v %v", sess, err)
+	}
+	sub, err := sess.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range sub.Packets() {
+	}
+	if st, _ := sess.State(); st != capture.StateLost && st != capture.StateUnavailable {
+		t.Fatalf("state %v", st)
+	}
+	if f.log.count("open") != 0 {
+		t.Fatalf("QuickTime opened: %s", f.log.String())
+	}
+}
+
+// lostSource is an on-demand source whose run ends at once, lost.
+type lostSource struct{}
+
+func (lostSource) Mode() capture.Mode { return capture.OnDemand }
+func (lostSource) FPSControl() bool   { return false }
+func (lostSource) Run(context.Context, capture.Options, func(capture.Packet)) error {
+	return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: "the device sent nothing for 20s"}
+}
+
+func TestCoreDeviceReason(t *testing.T) {
+	if got := coreDeviceReason(&capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "CoreDevice: closed"}); got != "closed" {
+		t.Errorf("unavailable: %q", got)
+	}
+	if got := coreDeviceReason(errors.New("plain")); got != "plain" {
+		t.Errorf("plain: %q", got)
+	}
+}
+
+func TestIOSMajorAndModelClass(t *testing.T) {
+	for v, want := range map[string]int{"27.0": 27, " 27.3.1 ": 27, "9": 9, "": 0, "iOS": 0, "-1.0": 0} {
+		if got := iosMajor(v); got != want {
+			t.Errorf("iosMajor(%q) = %d", v, got)
+		}
+	}
+	for m, want := range map[string]string{"iPhone16,1": "iPhone", "iPad14,3": "iPad", "AppleTV14,1": "AppleTV14,1", "": ""} {
+		if got := modelClass(m); got != want {
+			t.Errorf("modelClass(%q) = %q", m, got)
+		}
 	}
 }

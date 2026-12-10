@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -520,6 +521,43 @@ func TestAssembleRotation(t *testing.T) {
 	}
 	if rots[0] != 270 || rots[1] != 0 {
 		t.Fatalf("rotations %v", rots)
+	}
+}
+
+// A new media session's timestamps start anywhere: its first IDR comes the
+// given gap after the last frame, later units keep their distance, and
+// units before that IDR are dropped. A new stream before any frame needs
+// no rebase.
+func TestAssembleNewStream(t *testing.T) {
+	sps, pps, _ := fixtureParams(t)
+	var c collector
+	a := c.asm()
+	a.newStream(time.Hour) // nothing emitted yet: the first IDR is PTS 0
+	seq := uint16(0)
+	unit := func(ts uint32, payloads ...[]byte) {
+		for i, pl := range payloads {
+			seq++
+			a.push(pkt(t, seq, ts, i == len(payloads)-1, pl))
+		}
+	}
+	unit(4_000_000_000, configPayload(sps, pps), nal(5, 1))
+	unit(4_000_000_000+2400, nal(1, 2)) // 100 ms
+	a.newStream(500 * time.Millisecond)
+	unit(7, nal(1, 3))      // before the new session's IDR: dropped
+	unit(9, nal(5, 4))      // 600 ms
+	unit(9+4800, nal(1, 5)) // 800 ms
+	a.newStream(0)          // at least a millisecond apart
+	unit(3_000_000_000, nal(5, 6))
+	a.finish()
+	var pts []time.Duration
+	for _, p := range c.pk {
+		if p.Kind == capture.Video {
+			pts = append(pts, p.PTS)
+		}
+	}
+	want := []time.Duration{0, 100 * time.Millisecond, 600 * time.Millisecond, 800 * time.Millisecond, 801 * time.Millisecond}
+	if !reflect.DeepEqual(pts, want) {
+		t.Fatalf("PTS %v, want %v", pts, want)
 	}
 }
 

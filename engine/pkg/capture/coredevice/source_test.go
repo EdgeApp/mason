@@ -351,6 +351,22 @@ func TestSourcePLIThenRestart(t *testing.T) {
 	if f.stops[0][0] != f.ssrcs[0] || f.ssrcs[1] == f.ssrcs[0] {
 		t.Fatalf("restart stopped %v; ssrcs %v", f.stops, f.ssrcs)
 	}
+	// The new session's timestamps start anywhere; its first IDR still
+	// follows the last frame, by about the time since it: two PLI periods
+	// at least, not the microsecond a clamped timestamp would get.
+	req = waitStart(t, f)
+	send(1, 3_000_000_000, false, configPayload(sps, pps))
+	send(2, 3_000_000_000, true, nal(5, 3))
+	waitFor(t, "the new session's IDR", func() bool { return p.count(capture.Video) == 2 })
+	var pts []time.Duration
+	for _, x := range p.all() {
+		if x.Kind == capture.Video {
+			pts = append(pts, x.PTS)
+		}
+	}
+	if gap := pts[1] - pts[0]; gap < 50*time.Millisecond || gap > 5*time.Second {
+		t.Fatalf("PTS across the restart %v", pts)
+	}
 }
 
 // An IDR answering the PLI ends the recovery: no restart.
@@ -699,6 +715,50 @@ func TestSourceRotationFirstReadFails(t *testing.T) {
 	waitFor(t, "the first frame", func() bool { return p.count(capture.Video) > 0 })
 	if got := p.configs(); got[0] != 0 {
 		t.Fatalf("configs %v", got)
+	}
+}
+
+// readPLI reads RTCP until a PLI, failing after timeout.
+func (f *fakeDisplay) readPLI(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	for {
+		b, err := f.readRTCPFrom(timeout)
+		if err != nil {
+			t.Fatal("no PLI: ", err)
+		}
+		if b[1] == rtcpPSFB {
+			return
+		}
+	}
+}
+
+// A joiner's keyframe request sends a PLI at once; the IDR that answers it
+// ends the wait with no restart. A request while one is pending is
+// dropped, and one before any run waits for it.
+func TestSourceRequestKeyframe(t *testing.T) {
+	shorten(t, 10*time.Millisecond, time.Hour, 20*time.Millisecond, 2, 0)
+	f := newFakeDisplay(t)
+	sps, pps, _ := fixtureParams(t)
+	src := f.source()
+	src.RequestKeyframe()
+	src.RequestKeyframe() // pending: dropped
+	var p packets
+	cancel, done := runSource(src, capture.Options{}, &p)
+	defer func() { cancel(); _ = waitDone(t, done) }()
+	req := waitStart(t, f)
+	seq := uint16(0)
+	f.sendUnits(t, req, &seq, rtpUnit{0, [][]byte{configPayload(sps, pps), nal(5, 1)}})
+	waitFor(t, "the IDR", func() bool { return p.count(capture.Video) == 1 })
+	f.sendUnits(t, req, &seq, rtpUnit{400, [][]byte{nal(1, 2)}})
+	waitFor(t, "the delta", func() bool { return p.count(capture.Video) == 2 })
+
+	src.RequestKeyframe()
+	f.readPLI(t, time.Second)
+	f.sendUnits(t, req, &seq, rtpUnit{800, [][]byte{configPayload(sps, pps), nal(5, 3)}})
+	waitFor(t, "the answering IDR", func() bool { return p.count(capture.Video) == 3 })
+	time.Sleep(100 * time.Millisecond) // five PLI gaps
+	if s, _ := f.counts(); s != 1 {
+		t.Fatalf("%d starts", s)
 	}
 }
 

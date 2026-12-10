@@ -29,9 +29,11 @@ import (
 // the device's capture was lost.
 const captureLostHint = "the iPhone re-enumerated when screen capture stopped; detach and attach again"
 
-// SetCapture gives the driver its device's always-on capture session, or
-// the *capture.Unavailable error saying why it has none. A lost capture
-// marks the driver captureLost.
+// SetCapture gives the driver its device's capture session, or the
+// *capture.Unavailable error saying why it has none. A lost always-on
+// (QuickTime) capture marks the driver captureLost: the device has
+// re-enumerated. An on-demand one (CoreDevice, iOS 27) re-enumerates
+// nothing.
 func (d *Driver) SetCapture(s *capture.Session, err error) {
 	d.capMu.Lock()
 	defer d.capMu.Unlock()
@@ -41,7 +43,7 @@ func (d *Driver) SetCapture(s *capture.Session, err error) {
 	}
 	d.capErr = err
 	d.screen.Set(s)
-	if s != nil {
+	if s != nil && s.Mode() == capture.AlwaysOn {
 		d.capStop = s.OnState(func(st capture.State, _ string) {
 			if st == capture.StateLost {
 				d.captureLost.Store(true)
@@ -51,8 +53,10 @@ func (d *Driver) SetCapture(s *capture.Session, err error) {
 }
 
 // Capture implements core.Capturer: a physical iPhone's or iPad's
-// always-on capture session. A simulator answers simulator (it records
-// through simctl instead), a TV unsupported-platform.
+// capture session. An always-on (QuickTime) one that ended stays ended;
+// an on-demand (CoreDevice) one starts again with its next subscriber,
+// so it is handed out whatever its state. A simulator answers simulator
+// (it records through simctl instead), a TV unsupported-platform.
 func (d *Driver) Capture() (*capture.Session, error) {
 	switch {
 	case d.isTV:
@@ -69,7 +73,7 @@ func (d *Driver) Capture() (*capture.Session, error) {
 	if err != nil {
 		return nil, &capture.Unavailable{Reason: capture.ReasonUnsupportedPlatform, Message: "screen capture is not enabled for this device"}
 	}
-	if st, reason := s.State(); st == capture.StateLost || st == capture.StateUnavailable {
+	if st, reason := s.State(); s.Mode() == capture.AlwaysOn && (st == capture.StateLost || st == capture.StateUnavailable) {
 		return nil, &capture.Unavailable{Reason: reason, Message: fmt.Sprintf("the capture of %s ended", d.udid)}
 	}
 	return s, nil

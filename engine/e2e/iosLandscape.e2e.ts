@@ -11,6 +11,7 @@
 //
 //   MAESTRO_D_DEVICE=<device id> MAESTRO_D_APP=<bundle id> \
 //   [MAESTRO_D_TEAM_ID=<WebDriverAgent signing team, for a physical device>] \
+//   [MAESTRO_D_WDA_BUNDLE_ID=<WebDriverAgent bundle id, when the team's profile names one>] \
 //   [MAESTRO_D=<daemon name>] [MAESTRO_D_BIN=<binary, else found on PATH>] \
 //   [MAESTRO_D_CLIENT_ROOT=<client package, default npm/maestro-d>] \
 //   [MAESTRO_D_ELEMENT_ID=<accessibility id of the landscape element>] \
@@ -29,12 +30,12 @@
 // EFFECT_TEXT=3x.
 //
 // Steps: attach; launchApp; setOrientation LANDSCAPE_LEFT; the window must
-// read landscape; assertVisible the element; tapOn it by selector, then by a
-// percentage point at its centre; swipe across the long axis; takeScreenshot
-// with cropOn the element, which must come back the element's size;
-// setOrientation LANDSCAPE_RIGHT and both taps again. The last RESET tap
-// leaves the app as it was. Each step is checked and the script exits 1 at
-// the first failure.
+// read landscape within 5 s; assertVisible the element; tapOn it by
+// selector, then by a percentage point at its centre; swipe across the long
+// axis; takeScreenshot with cropOn the element, which must come back the
+// element's size; setOrientation LANDSCAPE_RIGHT and both taps again. The
+// last RESET tap leaves the app as it was. Each step is checked and the
+// script exits 1 at the first failure.
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -55,6 +56,7 @@ interface Client {
       platform: 'ios'
       appId: string
       teamId?: string
+      wdaBundleId?: string
     }) => Promise<MaestroDevice>
   }
 }
@@ -74,6 +76,7 @@ function optional(key: string): string | undefined {
 const device = required('MAESTRO_D_DEVICE')
 const appId = required('MAESTRO_D_APP')
 const teamId = optional('MAESTRO_D_TEAM_ID')
+const wdaBundleId = optional('MAESTRO_D_WDA_BUNDLE_ID')
 const daemonName = optional('MAESTRO_D') ?? 'ios-landscape-e2e'
 const clientRoot =
   optional('MAESTRO_D_CLIENT_ROOT') ?? path.join(repoRoot, 'npm', 'maestro-d')
@@ -256,13 +259,17 @@ async function landscape(
   await step(`setOrientation ${orientation}`, async () => {
     await m.setOrientation({ orientation })
   })
+  // The app turns its window after setOrientation returns: wait up to 5 s.
   return await step('the window reads landscape', async () => {
-    const window = await windowSize(m)
-    assert(
-      window.width > window.height,
-      `the window is ${window.width}x${window.height}, not landscape`
-    )
-    return window
+    for (const until = Date.now() + 5000; ; ) {
+      const window = await windowSize(m)
+      if (window.width > window.height) return window
+      assert(
+        Date.now() <= until,
+        `the window is ${window.width}x${window.height}, not landscape`
+      )
+      await sleep(250)
+    }
   })
 }
 
@@ -308,7 +315,8 @@ async function main(): Promise<void> {
       device,
       platform: 'ios',
       appId,
-      ...(teamId == null ? {} : { teamId })
+      ...(teamId == null ? {} : { teamId }),
+      ...(wdaBundleId == null ? {} : { wdaBundleId })
     })
   )
   try {

@@ -310,3 +310,69 @@ func TestTrackWDALost_Variants(t *testing.T) {
 		t.Fatalf("app deaths: %q", d.crashAbortReason)
 	}
 }
+
+// onDemandSource is an on-demand source like the CoreDevice one: its first
+// run fails as lost, later runs emit a keyframe and wait.
+type onDemandSource struct{ runs int }
+
+func (*onDemandSource) Mode() capture.Mode { return capture.OnDemand }
+func (*onDemandSource) FPSControl() bool   { return false }
+func (s *onDemandSource) Run(ctx context.Context, _ capture.Options, emit func(capture.Packet)) error {
+	s.runs++
+	if s.runs == 1 {
+		return &capture.Unavailable{Reason: capture.ReasonCaptureLost, Message: "another client took the stream"}
+	}
+	format, frames, err := fake.ParseClip(fake.Clip())
+	if err != nil {
+		return err
+	}
+	emit(capture.Packet{Kind: capture.VideoConfig, Video: format})
+	emit(capture.Packet{Kind: capture.Video, Key: true, Data: frames[0].Data})
+	<-ctx.Done()
+	return nil
+}
+
+// An on-demand capture that ended is still handed out, and the next
+// subscriber starts it again; its loss marks nothing re-enumerated.
+func TestCapture_OnDemandComesBack(t *testing.T) {
+	d := NewDriver(nil, &core.PlatformInfo{Platform: "ios", DeviceID: "phone"}, "phone")
+	sess := capture.NewSession(&onDemandSource{})
+	t.Cleanup(sess.Close)
+	d.SetCapture(sess, nil)
+	sub, err := sess.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range sub.Packets() {
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if st, _ := sess.State(); st == capture.StateLost || st == capture.StateUnavailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first run did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s, err := d.Capture()
+	if err != nil || s != sess {
+		t.Fatalf("Capture after the loss: %v %v", s, err)
+	}
+	if d.captureLost.Load() {
+		t.Error("an on-demand loss marked the device re-enumerated")
+	}
+	again, err := s.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-again.Packets():
+		if p.Kind != capture.VideoConfig {
+			t.Fatalf("first packet %v", p.Kind)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capture did not start again")
+	}
+	again.Close()
+}

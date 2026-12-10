@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -802,5 +803,59 @@ func TestSession_EndSubscribersKeepsSource(t *testing.T) {
 	src.none(t)
 	if _, err := s.Subscribe(Options{FPS: DefaultFPS}); err != nil {
 		t.Fatalf("subscribe after: %v", err)
+	}
+}
+
+// keyedStub is a stubSource whose device sends a keyframe when asked.
+type keyedStub struct {
+	*stubSource
+	asks atomic.Int32
+}
+
+func (k *keyedStub) RequestKeyframe() { k.asks.Add(1) }
+
+// A joiner of a running KeyframeRequester whose cached keyframe is over a
+// second old gets the configs only, asks for a keyframe, and starts at the
+// next live one; with a fresher keyframe it gets the cached run as any
+// joiner does and asks for none. The first subscriber asks for none, since
+// the run starts with a keyframe.
+func TestSession_KeyframeRequester(t *testing.T) {
+	src := &keyedStub{stubSource: newStub(OnDemand)}
+	s := NewSession(src)
+	defer s.Close()
+	now := fixedClock(s)
+	first, _ := s.Subscribe(Options{Audio: true})
+	r := src.next(t)
+	if n := src.asks.Load(); n != 0 {
+		t.Fatalf("%d keyframe requests for the first subscriber", n)
+	}
+	r.emit(vcfg)
+	r.emit(acfg)
+	r.emit(key(0))
+	r.emit(delta(900 * time.Millisecond))
+	drain(first)
+
+	fresh, _ := s.Subscribe(Options{})
+	if got := kinds(drain(fresh)); !equalKinds(got, VideoConfig, Video, Video) || src.asks.Load() != 0 {
+		t.Fatalf("joiner of a fresh keyframe got %v, %d requests", got, src.asks.Load())
+	}
+
+	*now = now.Add(200 * time.Millisecond) // the keyframe is 1.1 s old
+	late, _ := s.Subscribe(Options{Audio: true})
+	if n := src.asks.Load(); n != 1 {
+		t.Fatalf("%d keyframe requests for a joiner", n)
+	}
+	if got := kinds(drain(late)); !equalKinds(got, VideoConfig, AudioConfig) {
+		t.Fatalf("joiner got %v before the keyframe", got)
+	}
+	r.emit(delta(1200 * time.Millisecond))
+	r.emit(audio(1200 * time.Millisecond))
+	if got := drain(late); len(got) != 0 {
+		t.Fatalf("joiner got %v before the keyframe", kinds(got))
+	}
+	r.emit(key(1300 * time.Millisecond))
+	r.emit(audio(1300 * time.Millisecond))
+	if got := drain(late); !equalKinds(kinds(got), Video, Audio) || !got[0].Key || got[0].PTS != 1300*time.Millisecond {
+		t.Fatalf("joiner after the keyframe got %v", kinds(got))
 	}
 }

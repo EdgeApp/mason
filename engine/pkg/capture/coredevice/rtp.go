@@ -216,9 +216,24 @@ type assembler struct {
 
 	tsStarted bool
 	tsHigh    uint64 // extended RTP timestamp of the latest unit
-	tsFirst   uint64 // extended RTP timestamp of the first unit emitted
+	tsFirst   uint64 // extended RTP timestamp of PTS 0
 	lastPTS   time.Duration
 	units     int // Video packets emitted
+	// rebase, after newStream, puts the next unit emitted rebaseGap after
+	// the last one: a new media session's timestamps start anywhere.
+	rebase    bool
+	rebaseGap time.Duration
+}
+
+// newStream starts over on a new media session of the same display: its
+// timestamps have nothing to do with the last session's, so the first
+// unit emitted from it comes gap after the last one, and every later one
+// at its own distance from that. It waits for an IDR, as the new session
+// starts with one.
+func (a *assembler) newStream(gap time.Duration) {
+	a.started, a.nalus, a.fu, a.broken = false, nil, nil, false
+	a.tsStarted, a.needIDR = false, true
+	a.rebase, a.rebaseGap = a.units > 0, gap
 }
 
 // extendTS unwraps a 32-bit RTP timestamp near the latest one.
@@ -492,9 +507,14 @@ func (a *assembler) finish() {
 		return
 	}
 	a.needIDR = false
-	if a.units == 0 {
+	switch {
+	case a.units == 0:
 		a.tsFirst = ext
+	case a.rebase:
+		// The subtraction may wrap; PTS takes the difference as signed.
+		a.tsFirst = ext - uint64((a.lastPTS+max(a.rebaseGap, time.Millisecond))*videoClock/time.Second)
 	}
+	a.rebase = false
 	pts := time.Duration(int64(ext-a.tsFirst)) * time.Second / videoClock
 	if a.units > 0 && pts <= a.lastPTS {
 		pts = a.lastPTS + time.Microsecond
