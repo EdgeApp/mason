@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 2.3.2 (2026-12-09)
+
+- fixed: A WebDriverAgent build cut off by a worker restart (every update) left its temporary keychain on the user's keychain search list. Six hours later it locked itself, and from then on every keychain search on the Mac waited for a SecurityAgent prompt no one answers, so iOS builds stalled and the next keychain creation hung. A node now removes what an interrupted build left (keychain, profile, project copy) at its next start, before any build. At the node's and worker's start, and before each new stage or build keychain, it removes any other Mason stage keychain of its data directory still on the search list that nothing running owns, including those older versions left. A stop ends a running build and waits for its cleanup, and an update waits until no build runs. Every keychain step now has a time limit and fails with an error naming the SecurityAgent prompt instead of hanging (EdgeApp/mason#43).
+
 ## 2.3.1 (2026-12-09)
 
 - fixed: `install.sh` installs a system release without `HOME`, as cloud-init runs a droplet's first boot. Since 2.0.0 it read `HOME` for every install and stopped with `HOME: unbound variable` before downloading anything, so a DigitalOcean pool machine, cloud host or cloud node started from a base image never installed Mason or paired (EdgeApp/mason#40).
