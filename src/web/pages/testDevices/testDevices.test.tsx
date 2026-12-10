@@ -20,6 +20,7 @@ import {
   prepChip,
   prepPollMs,
   prepTiming,
+  sameRow,
   startsAt,
   typeOf,
 } from './DevicesTab.js'
@@ -144,10 +145,17 @@ function stream(
   events: string[] = [],
   delay = 0,
 ): (url: string, init: RequestInit) => Response {
+  return paced([[delay, events]])
+}
+
+/** An event stream that sends each batch of events after its delay in ms. */
+function paced(
+  batches: Array<[number, string[]]>,
+): (url: string, init: RequestInit) => Response {
   return (_url, init) => {
     const body = new ReadableStream<Uint8Array>({
       start(controller): void {
-        const send = (): void => {
+        const send = (events: string[]): void => {
           try {
             for (const event of events)
               controller.enqueue(new TextEncoder().encode(event))
@@ -155,8 +163,10 @@ function stream(
             // Closed meanwhile.
           }
         }
-        if (delay === 0) send()
-        else setTimeout(send, delay)
+        for (const [delay, events] of batches) {
+          if (delay === 0) send(events)
+          else setTimeout(() => send(events), delay)
+        }
         init.signal?.addEventListener('abort', () => {
           try {
             controller.error(new DOMException('aborted', 'AbortError'))
@@ -399,6 +409,187 @@ describe('Test devices', () => {
   })
 
   describe('Devices tab', () => {
+    it('a row re-renders only when its device, lease, actions, or the names and times it shows change', () => {
+      const device = { id: 'browser-gpu-1@studio', platform: 'web' }
+      const acts = {
+        lease: true,
+        manage: false,
+        commands: false,
+        onLease: (): void => undefined,
+        onRelease: (): void => undefined,
+        onEnd: (): void => undefined,
+        onView: (): void => undefined,
+        onPrepare: (): void => undefined,
+      }
+      const names = {}
+      const at = new Date('2026-12-01T09:00:10Z')
+      const props = { row: { device, own: false }, names, now: at, acts }
+      // A refresh parses a new but equal device, a few seconds on.
+      const same = {
+        ...props,
+        row: { device: { ...device }, own: false },
+        now: new Date('2026-12-01T09:00:50Z'),
+      }
+      assert.equal(sameRow(props, same), true)
+      // A free row shows no holder and no time: a holder joining the
+      // names, or a new minute, leaves it alone.
+      assert.equal(
+        sameRow(props, { ...props, names: { 'account:1': 'Ada' } }),
+        true,
+      )
+      assert.equal(
+        sameRow(props, { ...props, now: new Date('2026-12-01T09:01:00Z') }),
+        true,
+      )
+      for (const changed of [
+        {
+          ...props,
+          row: {
+            device: {
+              ...device,
+              lease: { holder: 'account:1', expiresAt: '2026-12-01T10:00:00Z' },
+            },
+            own: false,
+          },
+        },
+        { ...props, row: { device, own: true } },
+        { ...props, acts: { ...acts } },
+      ])
+        assert.equal(sameRow(props, changed), false)
+
+      // A leased row: its holder's name, and its time left as shown. The
+      // lease ends at 12:00:30, off the minute: "2 m left" at 11:59:05
+      // and 11:59:20, "1 m left" at 11:59:45, though the clock minute is
+      // the same.
+      const leased = {
+        ...props,
+        row: {
+          device: {
+            ...device,
+            lease: { holder: 'account:1', expiresAt: '2026-12-01T12:00:30Z' },
+          },
+          own: false,
+        },
+        now: new Date('2026-12-01T11:59:05Z'),
+      }
+      assert.equal(
+        sameRow(leased, { ...leased, now: new Date('2026-12-01T11:59:20Z') }),
+        true,
+      )
+      assert.equal(
+        sameRow(leased, { ...leased, now: new Date('2026-12-01T11:59:45Z') }),
+        false,
+      )
+      assert.equal(
+        sameRow(leased, { ...leased, names: { 'account:1': 'Ada' } }),
+        false,
+      )
+      assert.equal(
+        sameRow(
+          { ...leased, names: { 'account:1': 'Ada' } },
+          { ...leased, names: { 'account:1': 'Ada', 'key:2': 'CI' } },
+        ),
+        true,
+      )
+      // A reservation's holder and start day count too.
+      const reserved = {
+        ...props,
+        row: {
+          device: {
+            ...device,
+            reservations: [
+              {
+                holder: 'key:2',
+                startsAt: '2026-12-02T09:00:00Z',
+                expiresAt: '2026-12-02T10:00:00Z',
+              },
+            ],
+          },
+          own: false,
+        },
+      }
+      assert.equal(
+        sameRow(reserved, { ...reserved, names: { 'key:2': 'CI' } }),
+        false,
+      )
+      assert.equal(
+        sameRow(reserved, {
+          ...reserved,
+          now: new Date('2026-12-02T08:00:00Z'),
+        }),
+        false,
+      )
+      // A prepared phone's address age, as its chip shows it.
+      const prepared = {
+        ...props,
+        row: {
+          device: {
+            ...device,
+            prep: { state: 'ready' },
+            address: {
+              ipv4: '192.0.2.10',
+              source: 'adb',
+              readAt: '2026-12-01T09:00:00Z',
+            },
+          },
+          own: false,
+        },
+      }
+      assert.equal(
+        sameRow(prepared, {
+          ...prepared,
+          now: new Date('2026-12-01T09:00:40Z'),
+        }),
+        true,
+      )
+      assert.equal(
+        sameRow(prepared, {
+          ...prepared,
+          now: new Date('2026-12-01T09:02:00Z'),
+        }),
+        false,
+      )
+    })
+
+    it('U45 shows a browser’s feature chips in one row after its model, and none on a phone', async () => {
+      const listed = devices() as { ok: boolean; devices: unknown[] }
+      open('tester', 'master', {
+        [`${API}/devices`]: {
+          ...listed,
+          devices: [
+            ...listed.devices,
+            {
+              id: 'browser-video-1@w1',
+              hub: 'w1',
+              localId: 'browser-video-1',
+              platform: 'web',
+              kind: 'browser',
+              name: 'browser-video-1',
+              model: 'Chrome 131',
+              ready: true,
+              available: true,
+              features: ['gpu', 'videoDecode'],
+            },
+          ],
+        },
+      })
+      await table()
+      const text = row('browser-video-1@w1').querySelector(
+        '.m-testdevices__text',
+      )!
+      const chips = text.querySelectorAll(':scope > span.m-row > .m-chip')
+      assert.deepEqual(
+        [...chips].map((chip) => chip.textContent),
+        ['GPU', 'Video decode'],
+      )
+      assert.equal(text.querySelectorAll(':scope > span.m-row').length, 1)
+      const model = [...text.children].findIndex(
+        (child) => child.textContent === 'Chrome 131',
+      )
+      assert.equal(text.children[model + 1]?.matches('span.m-row'), true)
+      assert.equal(row('a-1@w1').querySelector('.m-chip'), null)
+    })
+
     it('lists each device with its type, node, named holder, label and reservations', async () => {
       open('tester')
       await table()
@@ -479,6 +670,64 @@ describe('Test devices', () => {
           ).length >= 2,
         'a second read of the workers',
       )
+    })
+
+    it('reads the workers once per unlisted node, whatever its event rate, and never for a step', async () => {
+      const event = (type: string, device: string): string =>
+        `event: ${type}\ndata: ${JSON.stringify({ type, device })}\n\n`
+      const burst = [
+        ...Array.from({ length: 10 }, () => event('step', 'c-1@w9')),
+        ...Array.from({ length: 5 }, () => event('lease.granted', 'm-1@mini')),
+      ]
+      const harness = open('tester', 'master', {
+        [`${API}/events`]: paced([
+          [150, burst],
+          [500, burst],
+          [900, [event('device.shared', 'c-1@w9')]],
+        ]),
+      })
+      await table()
+      const reads = (): number =>
+        harness.node.requests.filter((r) => r === 'GET /api/v2/device-workers')
+          .length
+      await until(() => reads() >= 2, 'a read for the unlisted master node')
+      await new Promise((resolve) => setTimeout(resolve, 650))
+      assert.equal(reads(), 2, 'no more reads for the same node or for steps')
+      await until(() => reads() >= 3, 'a read for a new node')
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.equal(reads(), 3)
+    })
+
+    it('asks about an unlisted node again after 30 s, once per burst', async () => {
+      const event = (type: string, device: string): string =>
+        `event: ${type}\ndata: ${JSON.stringify({ type, device })}\n\n`
+      const burst = Array.from({ length: 10 }, () =>
+        event('lease.granted', 'c-1@w9'),
+      )
+      const harness = open('tester', 'master', {
+        [`${API}/events`]: paced([
+          [150, burst],
+          [500, burst],
+          [1000, burst],
+        ]),
+      })
+      const realNow = Date.now
+      try {
+        await table()
+        const reads = (): number =>
+          harness.node.requests.filter(
+            (r) => r === 'GET /api/v2/device-workers',
+          ).length
+        await until(() => reads() >= 2, 'a read for the unlisted node')
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        assert.equal(reads(), 2, 'no read again within 30 s')
+        Date.now = (): number => realNow() + 31_000
+        await until(() => reads() >= 3, 'a read again after 30 s')
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        assert.equal(reads(), 3, 'one read for the whole burst')
+      } finally {
+        Date.now = realNow
+      }
     })
 
     it('shows cards on a narrow screen', async () => {
