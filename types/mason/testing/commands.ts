@@ -260,7 +260,7 @@ export interface AssertVisibleParams {
   count?: string
 }
 
-/** Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. */
+/** Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported. */
 export interface AssertWithAIParams {
   optional?: boolean
   label?: string
@@ -272,6 +272,8 @@ export interface AssertWithAIParams {
   /** Stopping points: jevPass (default 0.7), jevFail (0.3), haiku, sonnet and opus (0.7 each); a value above 1 never stops there. */
   thresholds?: AIThresholds
   assertion?: string
+  /** Reference is an image file (PNG or JPEG, relative to the flow, or a blob ref) the Claude stages compare the screen with; the assertion then says what must match and what may differ. Jev takes one image, so it is skipped with reason unsupported. */
+  reference?: string
 }
 
 /** Presses back. */
@@ -1973,7 +1975,7 @@ export const COMMANDS = {
   assertScreenshot: { name: 'assertScreenshot', scalar: 'path', bareField: 'path', valueLess: false, compound: false, doc: 'Compares a screenshot with a reference image. regions (include and exclude boxes in the image\'s own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.', files: { path: { kind: 'path' }, captureOut: { kind: 'output' } } },
   assertTrue: { name: 'assertTrue', scalar: 'condition', bareField: 'condition', valueLess: false, compound: false, doc: 'Asserts a script condition is true (alias for assertCondition).' },
   assertVisible: { name: 'assertVisible', scalar: 'text', bareField: 'text', valueLess: false, compound: false, doc: 'Asserts element is visible.' },
-  assertWithAI: { name: 'assertWithAI', scalar: 'assertion', bareField: 'assertion', valueLess: false, compound: false, doc: 'Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.' },
+  assertWithAI: { name: 'assertWithAI', scalar: 'assertion', bareField: 'assertion', valueLess: false, compound: false, doc: 'Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported.', files: { reference: { kind: 'path' } } },
   back: { name: 'back', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Presses back.' },
   blockNetwork: { name: 'blockNetwork', scalar: null, bareField: null, valueLess: false, compound: false, doc: 'Blocks network requests matching URL patterns.' },
   clearConsoleLogs: { name: 'clearConsoleLogs', scalar: null, bareField: null, valueLess: true, compound: false, doc: 'Clears captured browser console logs.' },

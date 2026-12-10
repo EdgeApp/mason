@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"net/http"
 	"strings"
 	"time"
@@ -38,6 +39,9 @@ const (
 	ReasonBudget    = "budget"
 	ReasonError     = "error"
 	ReasonUncertain = "below-threshold"
+	// ReasonUnsupported is a stage that cannot take the request: Jev, for a
+	// check against a reference image.
+	ReasonUnsupported = "unsupported"
 )
 
 // NoDefectsAssertion is assertNoDefectsWithAI's built-in assertion.
@@ -85,6 +89,12 @@ type Request struct {
 	// BudgetUSD is the caller's cap on what the check spends (0 = none).
 	BudgetUSD  float64
 	Thresholds Thresholds
+	// Reference is an image (PNG or JPEG) the screen is compared with; nil
+	// judges the screen alone. Jev takes one image, so a check with a
+	// reference skips it (ReasonUnsupported) and starts at Haiku.
+	Reference []byte
+	// referenceImage is Reference decoded by SetReference.
+	referenceImage image.Image
 }
 
 // Escalation is one stage the waterfall reached: the model asked (or
@@ -123,6 +133,9 @@ type Checker struct {
 // ErrNoAssertion is a check with nothing to check.
 var ErrNoAssertion = errors.New("assertion is required")
 
+// ErrBadReference is a reference that is not a PNG or JPEG image.
+var ErrBadReference = errors.New("reference is not a PNG or JPEG image")
+
 // Budget is the budget a request runs under: the caller's, capped on the
 // daemon's own keys. 0 is no budget.
 func (k Keys) Budget(requested float64) float64 {
@@ -135,9 +148,9 @@ func (k Keys) Budget(requested float64) float64 {
 	return requested
 }
 
-// Check judges screenshot (PNG or JPEG) against req.Assertion. Only an
-// unusable request or screenshot is an error: every verdict, unsure
-// included, is a Result.
+// Check judges screenshot (PNG or JPEG) against req.Assertion, compared
+// with req.Reference when it is set. Only an unusable request, screenshot
+// or reference is an error: every verdict, unsure included, is a Result.
 func (c *Checker) Check(ctx context.Context, screenshot []byte, req Request) (*Result, error) {
 	assertion := strings.TrimSpace(req.Assertion)
 	if assertion == "" {
@@ -147,6 +160,17 @@ func (c *Checker) Check(ctx context.Context, screenshot []byte, req Request) (*R
 	if err != nil {
 		return nil, err
 	}
+	// The images the Claude stages see, in order: the reference first.
+	images := []image.Image{img}
+	if req.Reference != nil {
+		ref := req.referenceImage
+		if ref == nil {
+			if ref, err = decodeReference(req.Reference); err != nil {
+				return nil, err
+			}
+		}
+		images = []image.Image{ref, img}
+	}
 	var keys Keys
 	if c.Keys != nil {
 		if keys, err = c.Keys(); err != nil {
@@ -155,7 +179,10 @@ func (c *Checker) Check(ctx context.Context, screenshot []byte, req Request) (*R
 	}
 	r := &run{c: c, keys: keys, budget: keys.Budget(req.BudgetUSD), res: &Result{Verdict: Unsure, Escalations: []Escalation{}}}
 	t := req.Thresholds
-	if r.jev(ctx, img, assertion, pick(t.JevPass, DefaultJevPass), pick(t.JevFail, DefaultJevFail)) {
+	if req.Reference != nil {
+		// Jev judges one image; a comparison starts at Haiku.
+		r.res.Escalations = append(r.res.Escalations, Escalation{Model: ModelJev, Reason: ReasonUnsupported})
+	} else if r.jev(ctx, img, assertion, pick(t.JevPass, DefaultJevPass), pick(t.JevFail, DefaultJevFail)) {
 		return r.res, nil
 	}
 	for _, stage := range []struct {
@@ -166,7 +193,7 @@ func (c *Checker) Check(ctx context.Context, screenshot []byte, req Request) (*R
 		{ModelSonnet, pick(t.Sonnet, DefaultConfidence)},
 		{ModelOpus, pick(t.Opus, DefaultConfidence)},
 	} {
-		if r.claude(ctx, img, assertion, stage.model, stage.bar) {
+		if r.claude(ctx, images, assertion, stage.model, stage.bar) {
 			return r.res, nil
 		}
 	}

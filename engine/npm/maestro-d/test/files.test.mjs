@@ -225,6 +225,24 @@ describe('commands on a hub', () => {
     assert.ok(fs.existsSync(path.join(work, 'login_diff.png')), 'diff beside the reference')
   })
 
+  test('assertWithAI: a reference is uploaded once and compared, Jev skipped as unsupported', async () => {
+    file('ref.png', png(7, 7, 7, 255))
+    const res = await dev.assertWithAI({ assertion: 'the same screen', reference: 'ref.png' }, { cwd: work })
+    assert.equal(puts().length, 1, 'ref.png uploaded once')
+    const cmd = seen.find((r) => r.url.endsWith('/commands/assertWithAI'))
+    assert.ok(cmd, 'the command reached the hub')
+    const { escalations } = res.data
+    assert.deepEqual(escalations[0], { model: 'jev-1.14.0', reason: 'unsupported', costUsd: 0 })
+    assert.deepEqual(
+      escalations.slice(1).map((e) => e.reason),
+      ['no-key', 'no-key', 'no-key'],
+      'the test daemon has no keys',
+    )
+    seen = []
+    await dev.assertWithAI({ assertion: 'the same screen', reference: 'ref.png' }, { cwd: work })
+    assert.equal(puts().length, 0, 'ref.png is on the hub already')
+  })
+
   test('install, uninstall, artifacts', async () => {
     const apk = file('app.apk', 'PK\x03\x04 apk')
     assert.deepEqual(await dev.installApp(apk, { platform: 'mock', reinstall: true }), {})

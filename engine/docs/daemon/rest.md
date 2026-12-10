@@ -91,7 +91,7 @@ A remote caller drives devices but not the host. These are refused with
 - A path on the host in a step: `addMedia` files, `runScript` file (a value
   ending in `.js`; other values are inline JavaScript and run), `uploadFile`
   path(s), `runWebViewScript`/`runBrowserScript` file, `loadAuthState`,
-  and the `runFlow`/`retry` file — whether absolute, relative, or built
+  `assertWithAI` reference, and the `runFlow`/`retry` file — whether absolute, relative, or built
   from a `${VAR}`, and whether in a one-shot or inside a bundled flow (a
   `..` that leaves the bundle counts). Nothing on the host is read. Upload the file instead
   ([blobs](#blobs-uploaded-files)) and name it
@@ -1144,10 +1144,32 @@ missing screenshot or a bad step fails:
 
 `escalations` lists each model asked, with its answer, cost and, when it
 did not stop the waterfall, a `reason`: `below-threshold`, `error` (with the call's `error`),
-`no-key` (the daemon has no key for it) or `budget` (`budgetUsd` would be
-exceeded). `model` is empty when no stage answered. Options:
+`no-key` (the daemon has no key for it), `budget` (`budgetUsd` would be
+exceeded) or `unsupported` (Jev, skipped by a check with a `reference`).
+`model` is empty when no stage answered. Options:
 `budgetUsd` and `thresholds: {jevPass, jevFail, haiku, sonnet, opus}`
 (defaults 0.7, 0.3, 0.7, 0.7, 0.7).
+
+**Comparing with a reference.** `assertWithAI` takes `reference`, an image
+(PNG or JPEG) the screen is compared with: `{"assertion": "the same Settings
+rows in the same order and with the same toggle states", "reference":
+"settings.png"}`. The assertion then says what must match and what may
+differ. The Claude stages get both images, the reference first and then
+the settled capture, each scaled on its own to Claude's size and neither
+masked, under a prompt that compares them; `pass` means the statement holds
+between the two. Jev judges one image, so it is skipped: the first
+escalation is `{"model": "jev-1.14.0", "reason": "unsupported", "costUsd":
+0}` and the waterfall starts at Haiku. The budget estimate of each Claude
+stage counts both images. `reference` is a file field: a path relative to
+the flow (or the daemon's working directory for a one-shot), used as given
+with no extension added, or a `blob:` ref; the CLI and the JS clients
+upload a local file to a hub, `maestro-d pack --flow` packs it, and a
+[remote caller](#remote-callers) may name only a file it uploaded. A
+missing or unreadable reference, one that is not an image, and a path that
+escapes the flow's directory and the project root answer `USAGE`, before
+the screen is captured when the file is missing. `assertNoDefectsWithAI`
+has no `reference` (`USAGE` "assertNoDefectsWithAI has no field
+"reference"").
 
 Unknown `{name}`: `USAGE`. A value the parser rejects (unknown field, wrong
 type): `USAGE` with the parser's message. The step failing: `COMMAND_FAILED`

@@ -360,6 +360,8 @@ func (w *bundleWalk) steps(steps []flow.Step, file, dir string, env map[string]s
 			if err = w.screenshotRef(file, dir, s, env); err == nil {
 				err = w.output(file, s, "captureOut", s.CaptureOut, env)
 			}
+		case *flow.AssertWithAIStep:
+			err = w.input(file, dir, s, "reference", s.Reference, env)
 		case *flow.RunBrowserScriptStep:
 			err = w.input(file, dir, s, "file", s.File, env)
 		case *flow.RunWebViewScriptStep:

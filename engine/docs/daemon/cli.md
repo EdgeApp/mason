@@ -28,12 +28,15 @@ maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
 maestro-d assertWithAI "A sign-in form with an email field is on screen" --json | jq .data.verdict
 maestro-d assertWithAI --assertion "…" --thresholds.jevPass 1.0 --budgetUsd 0.25
+maestro-d assertWithAI --assertion "the same rows and toggle states" --reference settings.png   # Claude compares the screen with settings.png
 maestro-d assertNoDefectsWithAI --json
 ```
 
 `assertWithAI` and `assertNoDefectsWithAI` exit 0 for every verdict
 (`pass`, `fail` or `unsure`): read `data.verdict` from `--json`
-([the AI checks](rest.md#ai-checks)).
+([the AI checks](rest.md#ai-checks)). With `--reference` the Claude stages
+compare the screen with that image and Jev is skipped (`reason:
+unsupported`); with `--target-hub` the file is uploaded.
 
 **Holding a pointer or a key between commands** (the browser only). Every
 gesture above is one command from press to release; `pointerDown` presses
@@ -212,8 +215,8 @@ maestro-d assertScreenshot --path home.png --thresholdPercentage 99.9 \
 ```
 
 **Files travel with the command.** A one-shot's input files — `addMedia`
-files, a `runScript` ending in `.js`, an `assertScreenshot` reference,
-`runWebViewScript`/`runBrowserScript`, `uploadFile`, `loadAuthState`, and
+files, a `runScript` ending in `.js`, an `assertScreenshot` reference, an
+`assertWithAI` `--reference`, `runWebViewScript`/`runBrowserScript`, `uploadFile`, `loadAuthState`, and
 `attach`'s `--app-file` — are packed (`maestro-d pack`),
 uploaded only when the daemon lacks them (stderr says which), and sent as
 `blob:` refs. A bare value counts: `addMedia photo.png` is uploaded like

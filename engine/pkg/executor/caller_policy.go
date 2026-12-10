@@ -134,6 +134,7 @@ var policyFieldTable = map[string]map[string]fieldKind{
 	"addMedia":         {"files": fieldInput},
 	"runScript":        {"script": fieldInput, "file": fieldInput},
 	"assertScreenshot": {"path": fieldInput, "captureOut": fieldOutput},
+	"assertWithAI":     {"reference": fieldInput},
 	"runBrowserScript": {"file": fieldInput},
 	"runWebViewScript": {"file": fieldInput},
 	"uploadFile":       {"path": fieldInput, "paths": fieldInput},
@@ -808,6 +809,8 @@ func (se *ScriptEngine) policyStep(step flow.Step) {
 			se.screenshotRef(den("assertScreenshot", "path", s.Path), &s.Path)
 		}
 		out("assertScreenshot", "captureOut", &s.CaptureOut)
+	case *flow.AssertWithAIStep:
+		in("assertWithAI", "reference", &s.Reference)
 	case *flow.RunBrowserScriptStep:
 		in("runBrowserScript", "file", &s.File)
 	case *flow.RunWebViewScriptStep:

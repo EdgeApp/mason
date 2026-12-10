@@ -46,6 +46,7 @@ func TestPolicyFields_CoversEveryPathField(t *testing.T) {
 	want := map[string][]string{
 		"addMedia":         {"files"},
 		"assertScreenshot": {"captureOut", "path"},
+		"assertWithAI":     {"reference"},
 		"loadAuthState":    {"path"},
 		"retry":            {"file"},
 		"runBrowserScript": {"file"},

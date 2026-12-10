@@ -46,9 +46,22 @@ const outcome = await device.assertScreenshot({
 })
 ```
 
+`assertWithAI`'s `reference` is an image the Claude stages compare the
+screen with ([comparing with a reference](rest.md#ai-checks)); Jev is
+skipped, so `escalations[0]` is `{model: 'jev-1.14.0', reason:
+'unsupported', costUsd: 0}`:
+
+```js
+const { data } = await device.assertWithAI({
+  assertion: 'the same Settings rows in the same order and with the same toggle states',
+  reference: 'settings.png', // uploaded to a hub like any input file
+  budgetUsd: 0.25,
+})
+```
+
 On a hub, files travel with the calls, as they do for the CLI: a command's
 input files (`addMedia`, a `runScript` ending in `.js`, an
-`assertScreenshot` reference, …) and `attach({appFile})`
+`assertScreenshot` reference, an `assertWithAI` reference, …) and `attach({appFile})`
 are packed by the bundled binary (`maestro-d pack`, so both clients pack
 identically; `$MAESTRO_D_BIN` names it when no platform package is
 installed), uploaded when the hub lacks them, and sent as `blob:` refs. A

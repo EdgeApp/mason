@@ -547,6 +547,15 @@ type AssertWithAIStep struct {
 	BaseStep  `yaml:",inline"`
 	AIOptions `yaml:",inline"`
 	Assertion string `yaml:"assertion"`
+	// Reference is an image file (PNG or JPEG, relative to the flow, or a
+	// blob ref) the Claude stages compare the screen with; the assertion then
+	// says what must match and what may differ. Jev takes one image, so it is
+	// skipped with reason unsupported.
+	Reference string `yaml:"reference,omitempty"`
+	// ReferenceSource is Reference as the flow wrote it, kept by variable
+	// expansion when the expanded value is empty, so the step can fail
+	// USAGE instead of silently running as a one-image check.
+	ReferenceSource string `yaml:"-" json:"-"`
 }
 
 // ExtractTextWithAIStep uses AI to extract text from screen.

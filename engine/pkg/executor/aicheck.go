@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/aicheck"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
@@ -43,6 +45,22 @@ func (fr *FlowRunner) executeAICheck(step flow.Step) *core.CommandResult {
 	if err != nil {
 		return errorResult(err)
 	}
+	// The reference is read and decoded before the screen is captured, so a
+	// missing or bad one fails at once, without the settling captures. A
+	// reference the flow named that expands to nothing is USAGE too: run
+	// without it, a comparison assertion would be judged on the screen alone.
+	if s, ok := step.(*flow.AssertWithAIStep); ok && s.ReferenceSource != "" && strings.TrimSpace(s.Reference) == "" {
+		return errorResult(&UsageError{Err: fmt.Errorf("%s: reference %q is empty after variable expansion", step.Type(), s.ReferenceSource)})
+	}
+	if s, ok := step.(*flow.AssertWithAIStep); ok && s.Reference != "" {
+		data, err := fr.readAIReference(s.Reference)
+		if err != nil {
+			return errorResult(err)
+		}
+		if err := req.SetReference(data); err != nil {
+			return errorResult(&UsageError{Err: fmt.Errorf("%s: reference %q: %w", step.Type(), s.Reference, err)})
+		}
+	}
 	frame := captureSettled(fr.screenshotFrame)
 	if !frame.Success {
 		return errorResult(fmt.Errorf("%s: screenshot failed: %w", step.Type(), frame.Error))
@@ -57,7 +75,7 @@ func (fr *FlowRunner) executeAICheck(step flow.Step) *core.CommandResult {
 		ctx = context.Background()
 	}
 	res, err := checker.Check(ctx, shot, req)
-	if errors.Is(err, aicheck.ErrNoAssertion) {
+	if errors.Is(err, aicheck.ErrNoAssertion) || errors.Is(err, aicheck.ErrBadReference) {
 		return errorResult(&UsageError{Err: fmt.Errorf("%s: %w", step.Type(), err)})
 	}
 	if err != nil {
@@ -68,4 +86,25 @@ func (fr *FlowRunner) executeAICheck(step flow.Step) *core.CommandResult {
 		msg += fmt.Sprintf(" (%s, confidence %.2f)", res.Model, res.Confidence)
 	}
 	return &core.CommandResult{Success: true, Message: msg, Data: res}
+}
+
+// readAIReference reads assertWithAI's reference image: resolved like
+// assertScreenshot's path (relative to the flow; a blob ref through the
+// caller policy), used as given (no extension is added), and refused when
+// it escapes the flow directory and the project root unless the caller
+// policy allows it. A reference that cannot be read is a usage error.
+func (fr *FlowRunner) readAIReference(ref string) ([]byte, error) {
+	path := fr.script.ResolvePath(ref)
+	if err := validateArtifactPath(path, fr.script.FlowDir()); err != nil && !fr.script.PolicyAllows(path) {
+		// validateArtifactPath names a screenshot path; this is a reference.
+		return nil, &UsageError{Err: fmt.Errorf("assertWithAI: reference %q escapes the workspace (path traversal not allowed)", ref)}
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, &UsageError{Err: fmt.Errorf("assertWithAI: reference %q: no such file", ref)}
+	}
+	if err != nil {
+		return nil, &UsageError{Err: fmt.Errorf("assertWithAI: reference %q: %w", ref, err)}
+	}
+	return data, nil
 }

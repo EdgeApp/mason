@@ -151,3 +151,26 @@ func TestValidate_AssertScreenshotRegions(t *testing.T) {
 		t.Fatalf("65 exclude boxes: %v", err)
 	}
 }
+
+// U23: assertWithAI takes reference; assertNoDefectsWithAI has no such
+// field, so a REST call with one answers USAGE naming it.
+func TestValidate_AIReferenceField(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	env := newTestEnv(t, 0)
+	ctx := context.Background()
+	env.attach("mock-1")
+
+	_, err := env.c.CommandCwd(ctx, "mock-1", "assertNoDefectsWithAI", map[string]any{"reference": "ref.png"}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), `assertNoDefectsWithAI has no field "reference"`) {
+		t.Fatalf("assertNoDefectsWithAI with reference: %v", err)
+	}
+	if err := validateStepValue("assertWithAI", map[string]any{"assertion": "x", "reference": "ref.png"}); err != nil {
+		t.Fatalf("assertWithAI reference rejected: %v", err)
+	}
+	// A missing reference file is the step's own usage error.
+	_, err = env.c.CommandCwd(ctx, "mock-1", "assertWithAI", map[string]any{"assertion": "x", "reference": "ref.png"}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), `reference "ref.png": no such file`) {
+		t.Fatalf("missing reference: %v", err)
+	}
+}

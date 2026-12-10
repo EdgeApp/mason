@@ -1,6 +1,8 @@
 // Image validation end to end: assertScreenshot's regions compared across two
-// physical phones of one model and OS version, through this repository's
-// JavaScript client (npm/maestro-d) and a local daemon on the phones' host.
+// physical phones of one model and OS version, and assertWithAI comparing a
+// phone's screen with a reference image, through this repository's
+// JavaScript client (npm/maestro-d) and a local daemon on the phones' host
+// (a hub strips AI keys from an attach it forwards).
 //
 // The script stands alone, as the other scripts here do: Node strips its
 // types (Node 22.18 or later runs a .ts file as is). Build the binary into
@@ -15,8 +17,11 @@
 //   [MAESTRO_D_APP=<app id, default com.apple.Preferences on iOS, com.android.settings on Android>] \
 //   [MAESTRO_D_SCREEN=<text to tap from the app's first screen, default General on iOS, Accessibility on Android>] \
 //   [MAESTRO_D_STATUS_BAR_HEIGHT=<status bar height in image pixels, default 7% of the image height>] \
+//   [MAESTRO_D_TOGGLE_PATH=<comma-separated texts to tap from the screen to reach a toggle, default Keyboards on iOS, Color & motion on Android>] \
+//   [MAESTRO_D_TOGGLE=<toggle label, default Auto-Capitalization on iOS, Dark theme on Android>] \
+//   [MAESTRO_D_AI_KEYS_FILE=<mode 0600 {anthropicKey, jevKey?}, required for A1-A3>] \
 //   [MAESTRO_D_ARTIFACT_DIR=<where images go, default a temp dir>] \
-//     node e2e/imageValidation.e2e.ts [--only R1,R2]
+//     node e2e/imageValidation.e2e.ts [--only R1,R2,A1,A2,A3]
 //
 // The platform comes from the devices; the app and screen defaults follow it.
 // The screen must look the same on both phones below the status bar: Android's
@@ -38,6 +43,15 @@
 // pass, totalPixels must be W×H less the box and appliedRegions.exclude the
 // box. R2 runs the same comparison on B with no regions at 99.9%: it must fail
 // with more than 0.1% of the pixels differing and a diff written.
+//
+// A1, on A, stores the toggle's screen's settled frame as
+// settings-reference.png (the same baseline step), then runs assertWithAI
+// with that reference and a $0.25 budget: the verdict must be pass, the first
+// escalation Jev skipped as unsupported at no cost, and costUsd above 0. A2
+// flips the toggle and runs the same step: the verdict must be fail or unsure,
+// never pass; the toggle is flipped back. A3 runs assertNoDefectsWithAI with a
+// $0.25 budget: it must succeed with Jev asked first (a reason other than
+// unsupported). The keys go to A's attach only, from MAESTRO_D_AI_KEYS_FILE.
 //
 // Every action is printed as a `$ ` line followed by what it returned, so the
 // output is the scenario's log. The script exits 1 when any scenario failed.
@@ -93,6 +107,8 @@ interface Client {
   }
 }
 interface Box { x: number; y: number; width: number; height: number }
+interface AIEscalation { model: string; verdict?: string; reason?: string; costUsd: number }
+interface AIResult { verdict: string; model: string; escalations: AIEscalation[]; observed: string; costUsd: number }
 interface Outcome {
   code?: string
   matchPercentage: number
@@ -161,6 +177,13 @@ function appId(): string {
 }
 function screenText(): string {
   return optional('MAESTRO_D_SCREEN') ?? (platform === 'ios' ? 'General' : 'Accessibility')
+}
+function togglePath(): string[] {
+  const v = optional('MAESTRO_D_TOGGLE_PATH') ?? (platform === 'ios' ? 'Keyboards' : 'Color & motion')
+  return v.split(',').map(t => t.trim()).filter(t => t !== '')
+}
+function toggleLabel(): string {
+  return optional('MAESTRO_D_TOGGLE') ?? (platform === 'ios' ? 'Auto-Capitalization' : 'Dark theme')
 }
 
 /** Opens the app's screen on a phone, from its first screen. */
@@ -272,6 +295,78 @@ scenario('R2', async () => {
   say(`diff ${outcome.diffPath} (${diff.size} bytes)`)
 })
 
+const settingsReference = 'settings-reference.png'
+const sameScreen = 'the same Settings rows in the same order and with the same toggle states'
+let toggleScreenReady = false
+let toggleFlipped = false
+
+/** Taps the toggle on A (on iOS its switch, whose name is the label). */
+async function flipToggle(): Promise<void> {
+  const label = toggleLabel()
+  if (platform === 'ios') {
+    await call(`${a.id}: tapOn({id: '${label}'})`, async () => await a.tapOn({ id: label }))
+  } else {
+    await call(`${a.id}: tapOn('${label}')`, async () => await a.tapOn(label))
+  }
+  await call(`${a.id}: waitForAnimationToEnd()`, async () => await a.waitForAnimationToEnd())
+  toggleFlipped = !toggleFlipped
+}
+
+/** The reference comparison A1 and A2 run on A. */
+async function compareWithReference(): Promise<AIResult> {
+  const result = await call(
+    `${a.id}: assertWithAI({assertion: '${sameScreen}', reference: '${settingsReference}', budgetUsd: 0.25})`,
+    async () => await a.assertWithAI({ assertion: sameScreen, reference: settingsReference, budgetUsd: 0.25 })
+  )
+  const res = result.data as AIResult
+  say(`verdict ${res.verdict} by ${res.model || 'none'}, costUsd ${res.costUsd}; escalations ${res.escalations.map(e => `${e.model}:${e.verdict ?? '-'}/${e.reason ?? '-'}`).join(', ')}`)
+  say(`observed: ${res.observed}`)
+  assert.deepEqual(res.escalations[0], { model: 'jev-1.14.0', reason: 'unsupported', costUsd: 0 }, 'Jev was not skipped as unsupported')
+  assert.ok(res.costUsd > 0, 'no Claude stage was paid for')
+  return res
+}
+
+scenario('A1', async () => {
+  assert.ok(aiKeys, 'A1 needs MAESTRO_D_AI_KEYS_FILE')
+  await openScreen(a)
+  for (const text of togglePath()) {
+    await call(`${a.id}: scrollUntilVisible({element: {text: '${text}'}})`, async () =>
+      await a.scrollUntilVisible({ element: { text } }))
+    await call(`${a.id}: tapOn('${text}')`, async () => await a.tapOn(text))
+    await call(`${a.id}: waitForAnimationToEnd()`, async () => await a.waitForAnimationToEnd())
+  }
+  const label = toggleLabel()
+  await call(`${a.id}: assertVisible('${label}')`, async () => await a.assertVisible(label))
+  toggleScreenReady = true
+  await settledReference(a, settingsReference)
+  const res = await compareWithReference()
+  assert.equal(res.verdict, 'pass', 'the same screen did not pass')
+})
+
+scenario('A2', async () => {
+  assert.ok(toggleScreenReady, 'A2 needs A1\'s reference and screen')
+  await flipToggle()
+  try {
+    const res = await compareWithReference()
+    assert.notEqual(res.verdict, 'pass', 'a flipped toggle passed')
+  } finally {
+    await flipToggle()
+  }
+})
+
+scenario('A3', async () => {
+  assert.ok(aiKeys, 'A3 needs MAESTRO_D_AI_KEYS_FILE')
+  const result = await call(`${a.id}: assertNoDefectsWithAI({budgetUsd: 0.25})`, async () =>
+    await a.assertNoDefectsWithAI({ budgetUsd: 0.25 }))
+  const res = result.data as AIResult
+  say(`verdict ${res.verdict} by ${res.model || 'none'}, costUsd ${res.costUsd}; escalations ${res.escalations.map(e => `${e.model}:${e.verdict ?? '-'}/${e.reason ?? '-'}`).join(', ')}`)
+  assert.equal(res.escalations[0].model, 'jev-1.14.0', 'Jev was not asked first')
+  assert.notEqual(res.escalations[0].reason, 'unsupported', 'Jev was skipped without a reference')
+})
+
+/** The AI keys A's attach carries (never printed). */
+let aiKeys: { anthropicKey?: string; jevKey?: string } | undefined
+
 async function main(): Promise<void> {
   const artifacts = optional('MAESTRO_D_ARTIFACT_DIR') ?? (await mkdtemp(path.join(tmpdir(), 'image-validation-')))
   await mkdir(artifacts, { recursive: true })
@@ -297,10 +392,20 @@ async function main(): Promise<void> {
   assert.equal(infoA.platform, infoB.platform, 'the phones are of different platforms')
   say(`A ${deviceA}: ${infoA.model ?? '?'} ${infoA.osVersion ?? '?'}; B ${deviceB}: ${infoB.model ?? '?'} ${infoB.osVersion ?? '?'}`)
   platform = infoA.platform
-  const attach = async (device: string): Promise<Device> =>
-    await call(`attach({device: '${device}', platform: '${platform}'${teamId == null ? '' : ', teamId'}})`, async () =>
-      await maestro.attach({ device, platform, ...(teamId == null ? {} : { teamId }) }))
-  a = await attach(deviceA)
+  const keysFile = optional('MAESTRO_D_AI_KEYS_FILE')
+  if (keysFile != null) {
+    aiKeys = JSON.parse(await readFile(keysFile, 'utf8')) as { anthropicKey?: string; jevKey?: string }
+    say(`AI keys for A from ${keysFile}: ${Object.keys(aiKeys).filter(k => (aiKeys as Record<string, string>)[k] !== '').join(', ')}`)
+  }
+  // Only the attached device's info is printed: the attach config carries
+  // the AI keys.
+  const attach = async (device: string, ai?: object): Promise<Device> => {
+    show(`attach({device: '${device}', platform: '${platform}'${teamId == null ? '' : ', teamId'}${ai == null ? '' : ', ai'}})`)
+    const d = await maestro.attach({ device, platform, ...(teamId == null ? {} : { teamId }), ...(ai == null ? {} : { ai }) }) as Device
+    printResult(d.info)
+    return d
+  }
+  a = await attach(deviceA, aiKeys)
   b = await attach(deviceB)
 
   let failures = 0
@@ -318,6 +423,11 @@ async function main(): Promise<void> {
       }
     }
   } finally {
+    if (toggleFlipped) {
+      await flipToggle().catch((error: unknown) => {
+        say(`flipping the toggle back failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
     if (platform === 'android' && demoAllowed != null) {
       await adbB(['shell', 'am', 'broadcast', '-a', 'com.android.systemui.demo', '-e', 'command', 'exit'])
       await adbB(demoAllowed === 'null'

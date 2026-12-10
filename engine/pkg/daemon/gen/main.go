@@ -72,7 +72,7 @@ var commandOverrides = map[string]func(*Command){
 	},
 	// maestro-d: the executor runs both AI checks for every driver (pkg/aicheck).
 	"assertWithAI": func(c *Command) {
-		c.Doc = "Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data."
+		c.Doc = "Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported."
 	},
 	"assertNoDefectsWithAI": func(c *Command) {
 		c.Doc = "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result."
@@ -141,6 +141,7 @@ var fileFields = map[string]map[string]fileMark{
 	"addMedia":         {"files": {Path: true}},
 	"runScript":        {"script": {Path: true, Suffix: ".js"}, "file": {Path: true, Suffix: ".js"}},
 	"assertScreenshot": {"path": {Path: true}, "captureOut": {Output: true}},
+	"assertWithAI":     {"reference": {Path: true}},
 	"runBrowserScript": {"file": {Path: true}},
 	"runWebViewScript": {"file": {Path: true}},
 	"uploadFile":       {"path": {Path: true}, "paths": {Path: true}},

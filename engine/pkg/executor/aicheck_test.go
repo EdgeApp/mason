@@ -69,6 +69,13 @@ func (d *shotDriver) Execute(step flow.Step) *core.CommandResult {
 
 func aiSession(t *testing.T, fake *aichecktest.Server, d *shotDriver, env map[string]string) (*Session, string) {
 	t.Helper()
+	return aiSessionWith(t, fake, d, SessionConfig{Env: env})
+}
+
+// aiSessionWith is aiSession with the rest of the session's config (its
+// flow directory, a caller policy).
+func aiSessionWith(t *testing.T, fake *aichecktest.Server, d *shotDriver, sc SessionConfig) (*Session, string) {
+	t.Helper()
 	dir := reportDir(t)
 	checker := &aicheck.Checker{
 		Keys: func() (aicheck.Keys, error) {
@@ -77,7 +84,8 @@ func aiSession(t *testing.T, fake *aichecktest.Server, d *shotDriver, env map[st
 		JevURL:       fake.JevURL(),
 		AnthropicURL: fake.AnthropicURL(),
 	}
-	s, err := NewSession(context.Background(), d, RunnerConfig{OutputDir: dir}, SessionConfig{AI: checker, Env: env})
+	sc.AI = checker
+	s, err := NewSession(context.Background(), d, RunnerConfig{OutputDir: dir}, sc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,10 +271,24 @@ func sentGray(t *testing.T, r aichecktest.Request) uint8 {
 }
 
 // U14: frames that change twice and then hold. Both AI checks judge the
-// held frame, at Jev and at Claude, not the first one captured mid change.
+// held frame, at Jev and at Claude, not the first one captured mid change;
+// assertWithAI with a reference (Jev skipped) sends the held frame as the
+// current screen.
 func TestAICheck_JudgesTheSettledFrame(t *testing.T) {
 	grays := []uint8{0, 128, 255}
-	for _, y := range []string{"assertWithAI: A sign-in form", "assertNoDefectsWithAI"} {
+	flowDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(flowDir, "ref.png"), solidPNG(t, 60), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, y string
+		asked   int
+	}{
+		{"assertWithAI", "assertWithAI: A sign-in form", 2},
+		{"assertWithAI with reference", "assertWithAI:\n  assertion: The same sign-in form\n  reference: ref.png", 1},
+		{"assertNoDefectsWithAI", "assertNoDefectsWithAI", 2},
+	} {
+		y := tc.y
 		fake := aichecktest.New(t, map[string]aichecktest.Answer{
 			aicheck.ModelJev:   {Noul: aichecktest.Noul(0.5)},
 			aicheck.ModelHaiku: {Verdict: aicheck.Pass, Confidence: 0.95},
@@ -275,18 +297,18 @@ func TestAICheck_JudgesTheSettledFrame(t *testing.T) {
 		for _, g := range grays {
 			d.frames = append(d.frames, solidPNG(t, g))
 		}
-		s, _ := aiSession(t, fake, d, nil)
+		s, _ := aiSessionWith(t, fake, d, SessionConfig{FlowDir: flowDir})
 		out := s.Execute(context.Background(), mustStep(t, y))
 		if !out.Success {
 			t.Fatalf("%s: %+v", y, out)
 		}
 		reqs := fake.Requests()
-		if len(reqs) != 2 {
+		if len(reqs) != tc.asked {
 			t.Fatalf("%s: models %v", y, fake.Models())
 		}
 		for _, r := range reqs {
 			got := sentGray(t, r)
-			t.Logf("%s: %s got frame %d (grey %d) after %d Screenshot() calls", y, r.Model, slices.Index(grays, got), got, d.shots.Load())
+			t.Logf("%s: %s got frame %d (grey %d) after %d Screenshot() calls", tc.name, r.Model, slices.Index(grays, got), got, d.shots.Load())
 			if got != 255 {
 				t.Errorf("%s: %s judged grey %d, want the held frame (255)", y, r.Model, got)
 			}

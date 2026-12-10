@@ -100,7 +100,7 @@ COMMANDS:
      assertTrue              Asserts a script condition is true (alias for assertCondition).
      assertCondition         Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks).
      assertNoDefectsWithAI   assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result.
-     assertWithAI            Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
+     assertWithAI            Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported.
      extractTextWithAI       Uses AI to extract text from screen.
      extendedWaitUntil       Waits for a condition.
      launchApp               Launches an app.

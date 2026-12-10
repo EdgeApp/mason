@@ -286,6 +286,44 @@ func TestHubFiles_OutputsAndScreenshotReferences(t *testing.T) {
 	}
 }
 
+// U26: a one-shot's local assertWithAI reference is uploaded and sent as a
+// blob ref; the hub resolves it and runs the check with Jev skipped as
+// unsupported (the test daemon has no keys, so the Claude stages are
+// no-key).
+func TestHubFiles_AIReferenceUploaded(t *testing.T) {
+	env := newHubEnv(t)
+	ctx := context.Background()
+	if _, err := env.c.Attach(ctx, "mock-1", daemon.AttachConfig{Platform: "mock", Driver: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(env.cwd, "refs", "settings.png"), redImage(t))
+	v, err := env.files(ctx, true).rewrite(daemon.CommandSpecs["assertWithAI"], map[string]any{"assertion": "the same rows", "reference": "refs/settings.png"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := v.(map[string]any)["reference"].(string)
+	if !strings.HasPrefix(ref, "blob:sha256:") || !strings.HasSuffix(ref, "/settings.png") {
+		t.Fatalf("reference sent as %q", ref)
+	}
+	res, err := env.c.Command(ctx, "mock-1", "assertWithAI", v, true)
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v", err, res)
+	}
+	data, _ := res.Data.(map[string]any)
+	esc, _ := data["escalations"].([]any)
+	if len(esc) != 4 {
+		t.Fatalf("data %v", data)
+	}
+	first := esc[0].(map[string]any)
+	if first["model"] != "jev-1.14.0" || first["reason"] != "unsupported" || esc[1].(map[string]any)["reason"] != "no-key" {
+		t.Fatalf("escalations %v", esc)
+	}
+	// A missing reference stops the one-shot before it is sent.
+	if _, err := env.files(ctx, true).rewrite(daemon.CommandSpecs["assertWithAI"], map[string]any{"assertion": "x", "reference": "nope.png"}); err == nil {
+		t.Fatal("missing reference sent")
+	}
+}
+
 func redImage(t *testing.T) []byte {
 	t.Helper()
 	// A 1x1 red PNG: the mock's 1x1 capture is transparent.

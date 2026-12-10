@@ -658,7 +658,11 @@ export interface AIEscalation {
   /** Jev's noul, or the model's confidence. */
   confidence?: number
   costUsd: number
-  /** Why the stage did not answer or did not stop: `no-key`, `budget`, `error`, … */
+  /**
+   * Why the stage did not answer or did not stop: `no-key`, `budget`,
+   * `error`, `below-threshold`, or `unsupported` (Jev, skipped by an
+   * `assertWithAI` with a `reference`: it judges one image).
+   */
   reason?: string
   /** The stage's error, when it failed (never a key). */
   error?: string
