@@ -249,6 +249,25 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 52 indexes pool machines by node, so a lookup by fingerprint does not scan the table', () => {
+    const db = new DatabaseSync(path.join(root, 'fingerprint.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP INDEX cloud_machines_fingerprint;
+      UPDATE meta SET value='51' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 52)
+    const plan = db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+      )
+      .all('fp') as Array<{ detail: string }>
+    assert.ok(
+      plan.some((step) => step.detail.includes('cloud_machines_fingerprint')),
+      JSON.stringify(plan),
+    )
+    db.close()
+  })
+
   it('migration 39 adds test_storage, with its index and state checks, to a schema 38 database', () => {
     const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
     migrateMaster(db)
