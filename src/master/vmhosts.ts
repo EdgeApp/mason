@@ -1,0 +1,187 @@
+import type { Duplex } from 'node:stream'
+import { LinkError, streamDuplex, type Link } from '../link/link.js'
+import type {
+  TartInstallResult,
+  VmHostFacts,
+  VmHostView,
+} from '../shared/api/vmHosts.js'
+import type { ProvisionResult, VmCreate, VmState } from '../vmhost/host.js'
+
+/** A node that hosts VMs is offline, or reports no VM host. */
+export class VmHostUnavailable extends Error {}
+/** A VM host refused a VM that does not fit what it has free. */
+export class VmHostCapacity extends Error {}
+
+/** The registry, as the VM hosts read it. */
+export interface VmHostNodes {
+  list: () => Array<{ fingerprint: string; name: string; role: string }>
+  link: (fingerprint: string) => Link | undefined
+}
+
+export interface VmHostsOptions {
+  nodes: VmHostNodes
+  /** A node's last stored inventory. */
+  inventory: (fingerprint: string) => { vmHost?: VmHostFacts } | undefined
+  /** How long a listing waits for an online node's fresh facts. */
+  factsTimeoutMs?: number
+}
+
+const MINUTE = 60_000
+
+/**
+ * One node's VM host, over its link. Every call fails with
+ * `VmHostUnavailable` while the node is offline; a create that does not fit
+ * fails with `VmHostCapacity`.
+ */
+export class RemoteVmHost {
+  constructor(
+    readonly fingerprint: string,
+    private readonly link: () => Link | undefined,
+  ) {}
+
+  private async request<T>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<T> {
+    const link = this.link()
+    if (link == null)
+      throw new VmHostUnavailable(`VM host ${this.fingerprint} is offline`)
+    return (await link.request(method, params, timeoutMs)) as T
+  }
+
+  async facts(): Promise<VmHostFacts> {
+    return await this.request('vmhost.facts', {}, MINUTE)
+  }
+  /** Pulls an image; a macOS image is tens of GB. */
+  async pull(image: string): Promise<VmHostFacts> {
+    return await this.request('vmhost.pull', { image }, 6 * 60 * MINUTE)
+  }
+  /** Includes a pull of an image not pulled yet. */
+  async create(spec: VmCreate): Promise<VmState> {
+    try {
+      return await this.request('vmhost.create', { ...spec }, 6 * 60 * MINUTE)
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'refused')
+        throw new VmHostCapacity(error.message)
+      throw error
+    }
+  }
+  async provision(
+    name: string,
+    script: string,
+    options: { asRoot?: boolean } = {},
+  ): Promise<ProvisionResult> {
+    return await this.request(
+      'vmhost.provision',
+      { name, script, asRoot: options.asRoot === true },
+      60 * MINUTE,
+    )
+  }
+  async get(name: string): Promise<VmState> {
+    return await this.request('vmhost.get', { name }, MINUTE)
+  }
+  async list(prefix: string): Promise<VmState[]> {
+    return await this.request('vmhost.list', { prefix }, MINUTE)
+  }
+  async stop(name: string): Promise<void> {
+    await this.request('vmhost.stop', { name }, 5 * MINUTE)
+  }
+  async destroy(name: string): Promise<void> {
+    await this.request('vmhost.destroy', { name }, 15 * MINUTE)
+  }
+  async snapshot(
+    name: string,
+    snapshot: string,
+  ): Promise<{ name: string; diskGb: number }> {
+    return await this.request(
+      'vmhost.snapshot',
+      { name, snapshot },
+      60 * MINUTE,
+    )
+  }
+  async deleteSnapshot(snapshot: string): Promise<void> {
+    await this.request('vmhost.deleteSnapshot', { snapshot }, 15 * MINUTE)
+  }
+  async hasSnapshot(snapshot: string): Promise<boolean> {
+    return await this.request('vmhost.hasSnapshot', { snapshot }, MINUTE)
+  }
+  async vnc(name: string): Promise<{ port: number; password: string }> {
+    return await this.request('vmhost.vnc', { name }, MINUTE)
+  }
+  /** Command Line Tools, Homebrew and Tart can take most of an hour. */
+  async installTart(): Promise<TartInstallResult> {
+    return await this.request('vmhost.installTart', {}, 60 * MINUTE)
+  }
+
+  /** A byte stream to a port of a VM, or to its VNC server. */
+  tunnel(name: string, port: number, vnc = false): Duplex {
+    const link = this.link()
+    if (link == null)
+      throw new VmHostUnavailable(`VM host ${this.fingerprint} is offline`)
+    return streamDuplex(link.openStream('vmhost.tunnel', { name, port, vnc }))
+  }
+}
+
+/**
+ * The nodes that host VMs: every worker whose inventory reports a VM host,
+ * online or not. An offline one keeps the facts it last reported.
+ */
+export class VmHosts {
+  constructor(private readonly options: VmHostsOptions) {}
+
+  private hosting(): Array<{
+    fingerprint: string
+    name: string
+    facts: VmHostFacts
+  }> {
+    const out = []
+    for (const node of this.options.nodes.list()) {
+      if (node.role !== 'worker') continue
+      const facts = this.options.inventory(node.fingerprint)?.vmHost
+      if (facts != null)
+        out.push({ fingerprint: node.fingerprint, name: node.name, facts })
+    }
+    return out
+  }
+
+  /** A node's VM host, when the node reports one. */
+  get(fingerprint: string): RemoteVmHost | undefined {
+    if (!this.hosting().some((node) => node.fingerprint === fingerprint))
+      return undefined
+    return new RemoteVmHost(fingerprint, () =>
+      this.options.nodes.link(fingerprint),
+    )
+  }
+
+  /** A node's last reported facts. */
+  facts(fingerprint: string): VmHostFacts | undefined {
+    return this.hosting().find((node) => node.fingerprint === fingerprint)
+      ?.facts
+  }
+
+  /** Every VM host, each online one's facts asked afresh. */
+  async list(): Promise<VmHostView[]> {
+    return await Promise.all(
+      this.hosting().map(async (node): Promise<VmHostView> => {
+        const link = this.options.nodes.link(node.fingerprint)
+        let facts = node.facts
+        if (link != null)
+          facts =
+            ((await link
+              .request(
+                'vmhost.facts',
+                {},
+                this.options.factsTimeoutMs ?? 10_000,
+              )
+              .catch(() => undefined)) as VmHostFacts | undefined) ?? facts
+        return {
+          fingerprint: node.fingerprint,
+          name: node.name,
+          online: link != null,
+          facts,
+        }
+      }),
+    )
+  }
+}

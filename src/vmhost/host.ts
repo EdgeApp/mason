@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import {
   copyFileSync,
   existsSync,
@@ -122,6 +123,27 @@ export function localResources(dir = tartHome()): HostResources {
     memoryMb: Math.floor(os.totalmem() / 1024 ** 2),
     diskGb: (disk.blocks * disk.bsize) / 1e9,
     freeDiskGb: (disk.bavail * disk.bsize) / 1e9,
+  }
+}
+
+/**
+ * Whether this computer can host Tart VMs: a Mac with Apple silicon that is
+ * not itself a VM (Virtualization.framework does not nest).
+ */
+export function canHostVms(
+  platform: string = process.platform,
+  arch: string = process.arch,
+  inVm: () => boolean = (): boolean =>
+    execFileSync('sysctl', ['-n', 'kern.hv_vmm_present'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    }).trim() === '1',
+): boolean {
+  if (platform !== 'darwin' || arch !== 'arm64') return false
+  try {
+    return !inVm()
+  } catch {
+    return true
   }
 }
 
