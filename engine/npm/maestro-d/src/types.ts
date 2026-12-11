@@ -65,6 +65,24 @@ export interface AIThresholds {
   opus?: number
 }
 
+/** A rectangle in an image's own pixels (the screenshot as captured, before any scaling). */
+export interface ScreenshotBox {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * The pixels `assertScreenshot` compares, in the image's own pixels: those
+ * inside the union of `include` (the whole image when it is empty or absent)
+ * and outside every `exclude` box, whatever the order of the lists.
+ */
+export interface ScreenshotRegions {
+  include?: ScreenshotBox[]
+  exclude?: ScreenshotBox[]
+}
+
 /**
  * One step exactly as a flow file lists it: a bare command name
  * (`'back'`) or a single-key object (`{tapOn: 'Login'}`,
@@ -660,7 +678,11 @@ export interface AIEscalation {
   /** Jev's noul, or the model's confidence. */
   confidence?: number
   costUsd: number
-  /** Why the stage did not answer or did not stop: `no-key`, `budget`, `error`, … */
+  /**
+   * Why the stage did not answer or did not stop: `no-key`, `budget`,
+   * `error`, `below-threshold`, or `unsupported` (Jev, skipped by an
+   * `assertWithAI` with a `reference`: it judges one image).
+   */
   reason?: string
   /** The stage's error, when it failed (never a key). */
   error?: string

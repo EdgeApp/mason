@@ -17,13 +17,13 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`assertCondition`](#assertcondition) | — | Asserts a condition. Uses a custom UnmarshalYAML because both BaseStep and Condition have a "timeout" yaml tag — Condition.Timeout is the semantically correct one here (controls how long to wait for visible/notVisible condition checks). |
 | [`assertDarkMode`](#assertdarkmode) | _none_ | Asserts the system UI is currently in dark appearance. |
 | [`assertLightMode`](#assertlightmode) | _none_ | Asserts the system UI is currently in light appearance. |
-| [`assertNoDefectsWithAI`](#assertnodefectswithai) | — | assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result. |
+| [`assertNoDefectsWithAI`](#assertnodefectswithai) | — | assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result. |
 | [`assertNoJSErrors`](#assertnojserrors) | _none_ | Asserts that no console errors or uncaught exceptions occurred. |
 | [`assertNotVisible`](#assertnotvisible) | `text` | Asserts element is not visible. |
-| [`assertScreenshot`](#assertscreenshot) | `path` | Compares a screenshot with a reference image. |
+| [`assertScreenshot`](#assertscreenshot) | `path` | Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions. |
 | [`assertTrue`](#asserttrue) | `condition` | Asserts a script condition is true (alias for assertCondition). |
 | [`assertVisible`](#assertvisible) | `text` | Asserts element is visible. |
-| [`assertWithAI`](#assertwithai) | `assertion` | Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. |
+| [`assertWithAI`](#assertwithai) | `assertion` | Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported. |
 | [`back`](#back) | _none_ | Presses back. |
 | [`blockNetwork`](#blocknetwork) | — | Blocks network requests matching URL patterns. |
 | [`clearConsoleLogs`](#clearconsolelogs) | _none_ | Clears captured browser console logs. |
@@ -237,7 +237,7 @@ await m.assertLightMode()
 
 ## `assertNoDefectsWithAI`
 
-assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.
+assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result.
 
 ```sh
 maestro-d assertNoDefectsWithAI --key value […]
@@ -333,7 +333,7 @@ await m.assertNotVisible({ text: '<text>', … })
 
 ## `assertScreenshot`
 
-Compares a screenshot with a reference image.
+Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.
 
 ```sh
 maestro-d assertScreenshot <path>
@@ -356,6 +356,7 @@ await m.assertScreenshot({ path: '<path>', … })
 | `mask` | `Selector[]` | Mask lists elements whose bounds are left out of the comparison on both images. It cannot be combined with cropOn. |
 | `requireBaseline` | `boolean` | RequireBaseline fails with BASELINE_MISSING when the reference does not exist, instead of creating it from this capture. With --update-screenshots the missing reference is written. |
 | `captureOut` | `string` | CaptureOut is where the settled frame is always written, whether the comparison passes, fails or has no baseline. It may not name the reference or its diff. Written on the device's host: fetched back from a hub. |
+| `regions` | `ScreenshotRegions` | Regions are include and exclude boxes in the image's own pixels (the screenshot as captured, before any scaling). Only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Each list takes at most 64 boxes. It cannot be combined with cropOn. |
 
 ## `assertTrue`
 
@@ -439,7 +440,7 @@ await m.assertVisible({ text: '<text>', … })
 
 ## `assertWithAI`
 
-Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.
+Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported.
 
 ```sh
 maestro-d assertWithAI <assertion>
@@ -459,6 +460,7 @@ await m.assertWithAI({ assertion: '<assertion>', … })
 | `budgetUsd` | `number` | The most the check may spend, in US dollars: the waterfall stops before a call that would pass it and answers unsure (0 = no limit of the caller's own; a daemon spending its own keys caps it at its maxBudgetUsdPerCall). |
 | `thresholds` | `AIThresholds` | Stopping points: jevPass (default 0.7), jevFail (0.3), haiku, sonnet and opus (0.7 each); a value above 1 never stops there. |
 | `assertion` | `string` |  |
+| `reference` | `string` | Reference is an image file (PNG or JPEG, relative to the flow, or a blob ref) the Claude stages compare the screen with; the assertion then says what must match and what may differ. Jev takes one image, so it is skipped with reason unsupported. A file on the caller's machine: uploaded to a hub. |
 
 ## `back`
 

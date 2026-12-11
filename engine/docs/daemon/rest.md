@@ -91,7 +91,7 @@ A remote caller drives devices but not the host. These are refused with
 - A path on the host in a step: `addMedia` files, `runScript` file (a value
   ending in `.js`; other values are inline JavaScript and run), `uploadFile`
   path(s), `runWebViewScript`/`runBrowserScript` file, `loadAuthState`,
-  and the `runFlow`/`retry` file — whether absolute, relative, or built
+  `assertWithAI` reference, and the `runFlow`/`retry` file — whether absolute, relative, or built
   from a `${VAR}`, and whether in a one-shot or inside a bundled flow (a
   `..` that leaves the bundle counts). Nothing on the host is read. Upload the file instead
   ([blobs](#blobs-uploaded-files)) and name it
@@ -1121,7 +1121,15 @@ holds a pointer down between commands; the ios driver does not").
 
 `assertWithAI` (`{"assertion": "…"}`) and `assertNoDefectsWithAI` (whose
 assertion is built in) judge a screenshot the daemon that owns the device
-takes, with the keys described in [config.md](config.md#ai). Jev answers
+takes, with the keys described in [config.md](config.md#ai). The screenshot
+is a settled frame, captured as `assertScreenshot`'s is: the daemon
+re-captures until two frames in a row are within 0.5% of each other and
+judges the last one, so an animation, a push transition or a fading scroll
+indicator is not judged half drawn. A screen that never settles (a spinner,
+a video) is judged on the last frame after 2 s, so the settle adds up to
+2 s to the step; a still screen costs one extra capture. A failed first
+capture fails the step; a failed re-capture keeps the frame already held.
+Jev answers
 first; Claude Haiku, Sonnet and Opus follow while each answer is unsure or
 below its threshold. Every verdict is a successful step: `pass`, `fail` and
 `unsure` all answer `ok: true` with the verdict in `data`, and only a
@@ -1136,10 +1144,32 @@ missing screenshot or a bad step fails:
 
 `escalations` lists each model asked, with its answer, cost and, when it
 did not stop the waterfall, a `reason`: `below-threshold`, `error` (with the call's `error`),
-`no-key` (the daemon has no key for it) or `budget` (`budgetUsd` would be
-exceeded). `model` is empty when no stage answered. Options:
+`no-key` (the daemon has no key for it), `budget` (`budgetUsd` would be
+exceeded) or `unsupported` (Jev, skipped by a check with a `reference`).
+`model` is empty when no stage answered. Options:
 `budgetUsd` and `thresholds: {jevPass, jevFail, haiku, sonnet, opus}`
 (defaults 0.7, 0.3, 0.7, 0.7, 0.7).
+
+**Comparing with a reference.** `assertWithAI` takes `reference`, an image
+(PNG or JPEG) the screen is compared with: `{"assertion": "the same Settings
+rows in the same order and with the same toggle states", "reference":
+"settings.png"}`. The assertion then says what must match and what may
+differ. The Claude stages get both images, the reference first and then
+the settled capture, each scaled on its own to Claude's size and neither
+masked, under a prompt that compares them; `pass` means the statement holds
+between the two. Jev judges one image, so it is skipped: the first
+escalation is `{"model": "jev-1.14.0", "reason": "unsupported", "costUsd":
+0}` and the waterfall starts at Haiku. The budget estimate of each Claude
+stage counts both images. `reference` is a file field: a path relative to
+the flow (or the daemon's working directory for a one-shot), used as given
+with no extension added, or a `blob:` ref; the CLI and the JS clients
+upload a local file to a hub, `maestro-d pack --flow` packs it, and a
+[remote caller](#remote-callers) may name only a file it uploaded. A
+missing or unreadable reference, one that is not an image, and a path that
+escapes the flow's directory and the project root answer `USAGE`, before
+the screen is captured when the file is missing. `assertNoDefectsWithAI`
+has no `reference` (`USAGE` "assertNoDefectsWithAI has no field
+"reference"").
 
 Unknown `{name}`: `USAGE`. A value the parser rejects (unknown field, wrong
 type): `USAGE` with the parser's message. The step failing: `COMMAND_FAILED`
@@ -1633,6 +1663,32 @@ Paths must sit inside the device's `flowDir`; a call's `cwd` does not apply to t
 `captureOut` is an output, like `takeScreenshot`'s path: a remote caller's lands in the
 call's outputs directory and a client targeting a hub fetches it back. It may not name
 the step's reference or its diff, which it would overwrite before the comparison.
+
+`regions` limits the comparison to parts of the image, in the image's own pixels (the
+screenshot as captured, before any scaling):
+
+```json
+{"path": "home.png", "thresholdPercentage": 99.9,
+ "regions": {"include": [{"x": 0, "y": 140, "width": 1170, "height": 2300}],
+             "exclude": [{"x": 0, "y": 0, "width": 1170, "height": 140}]}}
+```
+
+With no `include` box every pixel is kept, otherwise only those inside the union of the
+include boxes; then every `exclude` box is dropped, inside or outside them, whatever the
+order of the lists. Each list takes at most 64 boxes. A box reaching past the image is
+clipped to it; a list of more than 64 boxes, a box wholly outside the image, a box whose width or height is not positive or whose far edge overflows an
+integer, `regions` or `mask` with `cropOn`, and masks that keep no pixel answer `USAGE`.
+Boxes that keep no pixel by themselves fail before any baseline is written. `regions` and `mask` are applied
+in memory to both images for the comparison only: the reference, a `BASELINE_CREATED` or
+`BASELINE_UPDATED` baseline and `captureOut` are stored raw, and only the diff image shows
+the masked parts painted black. The match counts kept pixels only, so `totalPixels` is
+the kept count and `matchPercentage` is over it; this holds for `mask` too, whose masked
+pixels counted toward `totalPixels` before (EdgeApp/mason#45). With `regions` or `mask`, a
+reference and capture of different sizes fail with code `SIZE_MISMATCH` and no diff,
+since the boxes are in one image's pixels. The outcome's `appliedRegions` lists the boxes
+applied, clipped to the image: `include`, then `exclude` with the element masks' boxes
+(scaled to pixels) after the caller's. Like `totalPixels`, it is returned only when
+`captureOut` or `requireBaseline` is set; otherwise the result's data is the raw PNG.
 
 ### `GET /v1/devices/{id}/hierarchy`
 

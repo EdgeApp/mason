@@ -36,10 +36,62 @@ func decodeImage(data []byte) (image.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("screenshot is not a PNG or JPEG: %w", err)
 	}
-	if b := img.Bounds(); b.Dx() <= 0 || b.Dy() <= 0 {
+	if isEmpty(img) {
 		return nil, fmt.Errorf("screenshot is empty")
 	}
 	return img, nil
+}
+
+// maxReferencePixels caps a reference's size, read from its header before
+// it is decoded: a few bytes can claim an image whose pixel buffer would
+// exhaust memory. Fifty megapixels is several times any device screen.
+const maxReferencePixels = 50_000_000
+
+// decodeReference reads a reference image. One that does not decode, one in
+// a format other than PNG or JPEG (another decoder registered in the binary
+// included), one with no pixels and one over maxReferencePixels are
+// ErrBadReference; the last three are refused from the header alone.
+func decodeReference(data []byte) (image.Image, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadReference, err)
+	}
+	if format != "png" && format != "jpeg" {
+		return nil, fmt.Errorf("%w: it is %s", ErrBadReference, format)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("%w: it is empty", ErrBadReference)
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxReferencePixels {
+		return nil, fmt.Errorf("%w: it is %dx%d, over %d pixels", ErrBadReference, cfg.Width, cfg.Height, maxReferencePixels)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadReference, err)
+	}
+	if isEmpty(img) {
+		return nil, fmt.Errorf("%w: it is empty", ErrBadReference)
+	}
+	return img, nil
+}
+
+// SetReference decodes data as the request's reference, so a caller can
+// refuse a bad one before capturing the screen, and keeps the decoded image
+// for Check, which then does not decode it again. A bad reference is
+// ErrBadReference and leaves the request unchanged.
+func (r *Request) SetReference(data []byte) error {
+	img, err := decodeReference(data)
+	if err != nil {
+		return err
+	}
+	r.Reference, r.referenceImage = data, img
+	return nil
+}
+
+// isEmpty reports whether img has no pixels.
+func isEmpty(img image.Image) bool {
+	b := img.Bounds()
+	return b.Dx() <= 0 || b.Dy() <= 0
 }
 
 // fitJev scales img so each side is within JevMinSide–JevMaxSide: down

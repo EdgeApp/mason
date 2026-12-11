@@ -90,3 +90,87 @@ func TestValidate_BaseOnlyCommandsAreChecked(t *testing.T) {
 		t.Fatal("expected USAGE for an unknown field on waitForAnimationToEnd")
 	}
 }
+
+// assertScreenshot's regions arrive as JSON and build the step the YAML form
+// does: the field is accepted and applied, and a box with no area or a list
+// over the box cap answers USAGE.
+func TestValidate_AssertScreenshotRegions(t *testing.T) {
+	// The device's flowDir is the daemon's working directory.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	env := newTestEnv(t, 0)
+	ctx := context.Background()
+	env.attach("mock-1")
+
+	// The mock's screenshot is one pixel: the include box clips to it.
+	value := map[string]any{
+		"path":       "home.png",
+		"captureOut": "capture.png",
+		"regions": map[string]any{
+			"include": []any{map[string]any{"x": 0, "y": 0, "width": 50, "height": 50}},
+		},
+	}
+	for i, want := range []string{"BASELINE_CREATED", ""} {
+		res, err := env.c.CommandCwd(ctx, "mock-1", "assertScreenshot", value, dir, true)
+		if err != nil || !res.OK {
+			t.Fatalf("run %d: regions must be accepted: %v (%+v)", i, err, res)
+		}
+		data, _ := res.Data.(map[string]any)
+		if code, _ := data["code"].(string); code != want {
+			t.Fatalf("run %d: data = %v, want code %q", i, data, want)
+		}
+		if want == "" {
+			applied, _ := data["appliedRegions"].(map[string]any)
+			include, _ := applied["include"].([]any)
+			if len(include) != 1 || data["totalPixels"] != float64(1) {
+				t.Fatalf("run %d: data = %v, want the clipped include box and one pixel", i, data)
+			}
+		}
+	}
+
+	_, err := env.c.CommandCwd(ctx, "mock-1", "assertScreenshot", map[string]any{
+		"path": "home.png",
+		"regions": map[string]any{
+			"exclude": []any{map[string]any{"x": 0, "y": 0, "width": 0, "height": 5}},
+		},
+	}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), "width and height must be positive") {
+		t.Fatalf("a zero-width box: %v", err)
+	}
+
+	// More boxes than the cap answer USAGE before any capture.
+	boxes := make([]any, 65)
+	for i := range boxes {
+		boxes[i] = map[string]any{"x": i, "y": 0, "width": 1, "height": 1}
+	}
+	_, err = env.c.CommandCwd(ctx, "mock-1", "assertScreenshot", map[string]any{
+		"path":    "home.png",
+		"regions": map[string]any{"exclude": boxes},
+	}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), "regions.exclude has 65 boxes, at most 64 allowed") {
+		t.Fatalf("65 exclude boxes: %v", err)
+	}
+}
+
+// U23: assertWithAI takes reference; assertNoDefectsWithAI has no such
+// field, so a REST call with one answers USAGE naming it.
+func TestValidate_AIReferenceField(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	env := newTestEnv(t, 0)
+	ctx := context.Background()
+	env.attach("mock-1")
+
+	_, err := env.c.CommandCwd(ctx, "mock-1", "assertNoDefectsWithAI", map[string]any{"reference": "ref.png"}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), `assertNoDefectsWithAI has no field "reference"`) {
+		t.Fatalf("assertNoDefectsWithAI with reference: %v", err)
+	}
+	if err := validateStepValue("assertWithAI", map[string]any{"assertion": "x", "reference": "ref.png"}); err != nil {
+		t.Fatalf("assertWithAI reference rejected: %v", err)
+	}
+	// A missing reference file is the step's own usage error.
+	_, err = env.c.CommandCwd(ctx, "mock-1", "assertWithAI", map[string]any{"assertion": "x", "reference": "ref.png"}, dir, true)
+	if err == nil || codeOf(t, err) != CodeUsage || !strings.Contains(err.Error(), `reference "ref.png": no such file`) {
+		t.Fatalf("missing reference: %v", err)
+	}
+}

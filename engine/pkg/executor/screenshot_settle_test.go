@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	imgcolor "image/color"
 	"image/png"
@@ -29,6 +30,12 @@ func solidPNG(t *testing.T, gray uint8) []byte {
 	return buf.Bytes()
 }
 
+// settleThrough runs captureSettled over d.Execute, as assertScreenshot does.
+func settleThrough(d core.Driver) *core.CommandResult {
+	step := &flow.AssertScreenshotStep{}
+	return captureSettled(func() *core.CommandResult { return d.Execute(step) })
+}
+
 // settleFake replays a scripted sequence of frames, repeating the last one.
 type settleFake struct {
 	core.Driver
@@ -45,12 +52,10 @@ func (f *settleFake) Execute(flow.Step) *core.CommandResult {
 	return &core.CommandResult{Success: true, Data: f.frames[i]}
 }
 
-func TestCaptureSettledScreenshot_WaitsForTwoMatchingFrames(t *testing.T) {
+func TestCaptureSettled_WaitsForTwoMatchingFrames(t *testing.T) {
 	moving, settled := solidPNG(t, 0), solidPNG(t, 255)
 	fake := &settleFake{frames: [][]byte{moving, solidPNG(t, 128), settled, settled}}
-	fr := &FlowRunner{driver: fake}
-
-	result := fr.captureSettledScreenshot(&flow.AssertScreenshotStep{})
+	result := settleThrough(fake)
 
 	if !result.Success {
 		t.Fatalf("expected success, got %v", result.Error)
@@ -63,12 +68,10 @@ func TestCaptureSettledScreenshot_WaitsForTwoMatchingFrames(t *testing.T) {
 	}
 }
 
-func TestCaptureSettledScreenshot_ReturnsImmediatelyWhenAlreadyStill(t *testing.T) {
+func TestCaptureSettled_ReturnsImmediatelyWhenAlreadyStill(t *testing.T) {
 	still := solidPNG(t, 200)
 	fake := &settleFake{frames: [][]byte{still, still}}
-	fr := &FlowRunner{driver: fake}
-
-	if !fr.captureSettledScreenshot(&flow.AssertScreenshotStep{}).Success {
+	if !settleThrough(fake).Success {
 		t.Fatal("expected success")
 	}
 	if fake.calls != 2 {
@@ -91,7 +94,7 @@ func (f *flickerFake) Execute(flow.Step) *core.CommandResult {
 	return &core.CommandResult{Success: true, Data: f.b}
 }
 
-func TestCaptureSettledScreenshot_GivesUpRatherThanHanging(t *testing.T) {
+func TestCaptureSettled_GivesUpRatherThanHanging(t *testing.T) {
 	// A screen that never settles (spinner, video, blinking caret) must still
 	// yield a frame; the assertion's own threshold then decides pass or fail.
 	prev := screenshotSettleTimeout
@@ -100,7 +103,7 @@ func TestCaptureSettledScreenshot_GivesUpRatherThanHanging(t *testing.T) {
 
 	fake := &flickerFake{a: solidPNG(t, 0), b: solidPNG(t, 255)}
 	start := time.Now()
-	result := (&FlowRunner{driver: fake}).captureSettledScreenshot(&flow.AssertScreenshotStep{})
+	result := settleThrough(fake)
 	elapsed := time.Since(start)
 
 	if !result.Success {
@@ -117,16 +120,66 @@ func TestCaptureSettledScreenshot_GivesUpRatherThanHanging(t *testing.T) {
 	}
 }
 
-func TestCaptureSettledScreenshot_HandsBackAnEmptyCapture(t *testing.T) {
+func TestCaptureSettled_HandsBackAnEmptyCapture(t *testing.T) {
 	// An empty first frame is the caller's error to report, so the loop must
 	// pass it through untouched rather than spinning on it.
 	empty := &settleFake{frames: [][]byte{nil}}
-	result := (&FlowRunner{driver: empty}).captureSettledScreenshot(&flow.AssertScreenshotStep{})
+	result := settleThrough(empty)
 
 	if got, _ := result.Data.([]byte); len(got) != 0 {
 		t.Errorf("expected the empty capture handed back, got %d bytes", len(got))
 	}
 	if empty.calls != 1 {
 		t.Errorf("made %d captures, want 1 — an empty frame must not be retried", empty.calls)
+	}
+}
+
+// failAfterFake answers its first frame, then fails every re-capture.
+type failAfterFake struct {
+	core.Driver
+	first []byte
+	calls int
+}
+
+func (f *failAfterFake) Execute(flow.Step) *core.CommandResult {
+	f.calls++
+	if f.calls == 1 {
+		return &core.CommandResult{Success: true, Data: f.first}
+	}
+	return &core.CommandResult{Success: false, Error: errors.New("capture lost")}
+}
+
+func TestCaptureSettled_KeepsTheLastGoodFrameOnAFailedRecapture(t *testing.T) {
+	first := solidPNG(t, 90)
+	fake := &failAfterFake{first: first}
+	result := settleThrough(fake)
+
+	if !result.Success {
+		t.Fatalf("a failed re-capture must keep the frame held, got %v", result.Error)
+	}
+	if got, _ := result.Data.([]byte); !bytes.Equal(got, first) {
+		t.Error("should return the last good frame")
+	}
+	if fake.calls != 2 {
+		t.Errorf("made %d captures, want 2", fake.calls)
+	}
+}
+
+func TestCaptureSettled_KeepsTheLastGoodFrameOnAnEmptyRecapture(t *testing.T) {
+	first := solidPNG(t, 90)
+	fake := &settleFake{frames: [][]byte{first, nil}}
+	result := settleThrough(fake)
+
+	if got, _ := result.Data.([]byte); !result.Success || !bytes.Equal(got, first) {
+		t.Errorf("an empty re-capture must keep the frame held: %+v", result)
+	}
+}
+
+func TestCaptureSettled_ReturnsAFailedFirstCapture(t *testing.T) {
+	fake := &failAfterFake{}
+	fake.calls = 1 // every capture fails
+	result := settleThrough(fake)
+	if result.Success || fake.calls != 2 {
+		t.Errorf("a failed first capture is returned as is: %+v after %d calls", result, fake.calls)
 	}
 }

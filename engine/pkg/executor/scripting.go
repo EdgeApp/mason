@@ -709,6 +709,13 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 		s.AppID = se.ExpandVariables(s.AppID)
 	case *flow.AssertWithAIStep: // maestro-d
 		s.Assertion = se.ExpandVariables(s.Assertion)
+		if s.Reference != "" {
+			raw := s.Reference
+			s.Reference = se.ExpandVariables(raw)
+			if strings.TrimSpace(s.Reference) == "" {
+				s.ReferenceSource = raw
+			}
+		}
 	case *flow.InputTextStep:
 		s.Text = se.ExpandVariables(s.Text)
 		s.Selector = *se.expandSelector(&s.Selector)

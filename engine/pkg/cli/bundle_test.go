@@ -196,6 +196,27 @@ func TestPackFlow_CaptureOutIsAnOutput(t *testing.T) {
 	}
 }
 
+// U25: assertWithAI's reference is an input: the pack takes it (used as
+// given, no extension added) and refuses a missing one, naming the step and
+// the field.
+func TestPackFlow_AIReferenceIsAnInput(t *testing.T) {
+	dir := tree(t, t.TempDir(), map[string]string{
+		"refs/settings.png": "png",
+		"flow.yaml":         "- assertWithAI:\n    assertion: the same rows\n    reference: ${REF}\n- assertWithAI: no reference\n",
+		"missing.yaml":      "- assertWithAI:\n    assertion: the same rows\n    reference: refs/nope.png\n",
+	})
+	p := func(n string) string { return filepath.Join(dir, n) }
+	b, err := packFlow([]string{p("flow.yaml")}, packFlowOpts{Env: map[string]string{"REF": "refs/settings.png"}})
+	if err != nil || keys(b.Manifest.Files) != "flow.yaml,refs/settings.png" {
+		t.Fatalf("reference packed: %v %v", err, b)
+	}
+	_, err = packFlow([]string{p("missing.yaml")}, packFlowOpts{})
+	wantUsage(t, err, "assertWithAI", "nope.png: no such file")
+	if de := err.(*daemon.Error); de.Details["field"] != "reference" {
+		t.Fatalf("details %v", de.Details)
+	}
+}
+
 func TestPackFlow_Base(t *testing.T) {
 	cwd := tree(t, t.TempDir(), map[string]string{
 		"photo.png":     "png",

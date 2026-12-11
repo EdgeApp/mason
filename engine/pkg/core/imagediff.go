@@ -11,8 +11,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
 
 const maestroPixelTolerance = 0.1
@@ -114,7 +117,11 @@ type ImageMatchStats struct {
 // within Maestro's per-pixel tolerance, along with the pixel counts. This
 // mirrors Maestro's assertScreenshot comparison rather than requiring exact
 // RGB equality.
-func CompareImages(expectedData, actualData []byte) (ImageMatchStats, error) {
+//
+// keep, when not nil, holds one entry per pixel, row-major: only kept pixels
+// are counted, so TotalPixels is the kept count and a masked pixel never
+// differs. A nil keep counts every pixel.
+func CompareImages(expectedData, actualData []byte, keep []bool) (ImageMatchStats, error) {
 	expected, _, err := image.Decode(bytes.NewReader(expectedData))
 	if err != nil {
 		return ImageMatchStats{}, fmt.Errorf("decode expected image: %w", err)
@@ -137,15 +144,26 @@ func CompareImages(expectedData, actualData []byte) (ImageMatchStats, error) {
 	}
 
 	total := expectedBounds.Dx() * expectedBounds.Dy()
+	if err := checkKeepMask(keep, total); err != nil {
+		return ImageMatchStats{}, err
+	}
+	if keep != nil {
+		total = 0
+		for _, k := range keep {
+			if k {
+				total++
+			}
+		}
+	}
 	if total == 0 {
 		return ImageMatchStats{MatchPercentage: 100}, nil
 	}
 
 	differing := 0
-	for _, differs := range differingPixelMask(
+	for i, differs := range differingPixelMask(
 		expected, actual, expectedBounds, actualBounds, expectedBounds.Dx(), expectedBounds.Dy(),
 	) {
-		if differs {
+		if differs && (keep == nil || keep[i]) {
 			differing++
 		}
 	}
@@ -158,7 +176,7 @@ func CompareImages(expectedData, actualData []byte) (ImageMatchStats, error) {
 
 // CheckImageMatchPercentage returns just the match percentage of CompareImages.
 func CheckImageMatchPercentage(expectedData, actualData []byte) (float64, error) {
-	stats, err := CompareImages(expectedData, actualData)
+	stats, err := CompareImages(expectedData, actualData, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -208,7 +226,9 @@ type diffRect struct {
 // red rectangles around regions that differ from the expected image (beyond
 // Maestro's per-pixel color tolerance). Mirrors Maestro's assertScreenshot
 // _diff.png artifact style (rectangle overlay rather than per-pixel paint).
-func WriteScreenshotDiff(expectedData, actualData []byte, diffPath string) error {
+// keep, as for CompareImages, limits the rectangles to kept pixels; nil keeps
+// every pixel.
+func WriteScreenshotDiff(expectedData, actualData []byte, keep []bool, diffPath string) error {
 	expected, _, err := image.Decode(bytes.NewReader(expectedData))
 	if err != nil {
 		return fmt.Errorf("decode expected image: %w", err)
@@ -231,7 +251,15 @@ func WriteScreenshotDiff(expectedData, actualData []byte, diffPath string) error
 		)
 	}
 
+	if err := checkKeepMask(keep, width*height); err != nil {
+		return err
+	}
 	mask := differingPixelMask(expected, actual, expectedBounds, actualBounds, width, height)
+	if keep != nil {
+		for i := range mask {
+			mask[i] = mask[i] && keep[i]
+		}
+	}
 	rects := mergeDiffRects(diffBoundingRects(mask, width, height), diffMergePad)
 	for i := range rects {
 		rects[i] = expandDiffRect(rects[i], width, height, diffMinimalRectSize)
@@ -258,6 +286,14 @@ func WriteScreenshotDiff(expectedData, actualData []byte, diffPath string) error
 	// can hide a final flush failure.
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close diff file: %w", err)
+	}
+	return nil
+}
+
+// checkKeepMask refuses a keep mask that does not hold one entry per pixel.
+func checkKeepMask(keep []bool, pixels int) error {
+	if keep != nil && len(keep) != pixels {
+		return fmt.Errorf("keep mask has %d entries for %d pixels", len(keep), pixels)
 	}
 	return nil
 }
@@ -450,43 +486,199 @@ func blendRGBA(dst, src color.RGBA) color.RGBA {
 	}
 }
 
-// MaskImage paints the given screen-space bounds black, scaling them from the
-// screen's size to the image's, and returns the image as a PNG. Both images in a
-// comparison are masked alike, so a masked region can never differ.
-func MaskImage(data []byte, masks []Bounds, screenW, screenH int) ([]byte, error) {
-	if screenW <= 0 || screenH <= 0 {
-		return nil, fmt.Errorf("mask requires screen dimensions")
+// MaskRegions masks an image for a comparison. With no include box every
+// pixel is kept, otherwise only those inside the union of the include boxes;
+// then every exclude box, and after them each element's bounds, are dropped
+// from the kept set, whatever the order of the lists. Regions are in the
+// image's own pixels; element bounds are in screen points and are scaled to
+// the image as screenW×screenH, which only element bounds need.
+//
+// It returns the image as a PNG with every masked pixel painted opaque black,
+// the keep mask (one entry per pixel, row-major) for CompareImages and
+// WriteScreenshotDiff, and the boxes it applied, clipped to the image: the
+// include boxes (none when the whole image is kept), then the exclude boxes
+// followed by the scaled element boxes. A box wholly outside the image, or
+// masks that keep no pixel, are a *UsageError. An element whose scaled box
+// lies wholly outside the image is skipped.
+func MaskRegions(
+	data []byte,
+	regions flow.Regions,
+	elementBounds []Bounds,
+	screenW, screenH int,
+) ([]byte, []bool, flow.Regions, error) {
+	if len(elementBounds) > 0 && (screenW <= 0 || screenH <= 0) {
+		return nil, nil, flow.Regions{}, fmt.Errorf("mask requires screen dimensions")
 	}
 	decoded, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("decode image to mask: %w", err)
+		return nil, nil, flow.Regions{}, fmt.Errorf("decode image to mask: %w", err)
 	}
 	b := decoded.Bounds()
-	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(out, out.Bounds(), decoded, b.Min, draw.Src)
-	// A driver caches its screen size at setup, in the orientation it had then.
-	// An image whose shape is that size turned on its side was captured after a
-	// rotation, so the bounds are in the rotated screen's points.
-	if (b.Dx() > b.Dy()) != (screenW > screenH) && b.Dx() != b.Dy() && screenW != screenH {
-		screenW, screenH = screenH, screenW
+	width, height := b.Dx(), b.Dy()
+	applied, err := ClipRegions(regions, image.Pt(width, height))
+	if err != nil {
+		return nil, nil, flow.Regions{}, err
 	}
-	scaleX := float64(b.Dx()) / float64(screenW)
-	scaleY := float64(b.Dy()) / float64(screenH)
-	black := image.NewUniform(color.RGBA{A: 255})
-	for _, m := range masks {
-		rect := image.Rect(
-			int(math.Floor(float64(m.X)*scaleX)),
-			int(math.Floor(float64(m.Y)*scaleY)),
-			int(math.Ceil(float64(m.X+m.Width)*scaleX)),
-			int(math.Ceil(float64(m.Y+m.Height)*scaleY)),
-		).Intersect(out.Bounds())
-		draw.Draw(out, rect, black, image.Point{}, draw.Src)
+	imageRect := image.Rect(0, 0, width, height)
+	for _, m := range elementBounds {
+		rect := scaleElementBounds(m, width, height, screenW, screenH).Intersect(imageRect)
+		if rect.Empty() {
+			continue
+		}
+		applied.Exclude = append(applied.Exclude, boxOf(rect))
+	}
+
+	keep := keepSet(applied, width, height)
+
+	out := image.NewRGBA(imageRect)
+	draw.Draw(out, out.Bounds(), decoded, b.Min, draw.Src)
+	kept := 0
+	black := color.RGBA{A: 255}
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			if keep[y*width+x] {
+				kept++
+				continue
+			}
+			out.SetRGBA(x, y, black)
+		}
+	}
+	if kept == 0 {
+		return nil, nil, flow.Regions{}, &UsageError{Msg: "regions and mask leave no pixel to compare"}
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, out); err != nil {
-		return nil, fmt.Errorf("encode masked image: %w", err)
+		return nil, nil, flow.Regions{}, fmt.Errorf("encode masked image: %w", err)
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), keep, applied, nil
+}
+
+// keepSet marks the pixels of a width x height image that clipped regions
+// keep: inside an include box (every pixel when there is none) and outside
+// every exclude box.
+func keepSet(applied flow.Regions, width, height int) []bool {
+	keep := make([]bool, width*height)
+	if len(applied.Include) == 0 {
+		for i := range keep {
+			keep[i] = true
+		}
+	}
+	setBox := func(box flow.Box, value bool) {
+		for y := box.Y; y < box.Y+box.Height; y++ {
+			row := keep[y*width : (y+1)*width]
+			for x := box.X; x < box.X+box.Width; x++ {
+				row[x] = value
+			}
+		}
+	}
+	for _, box := range applied.Include {
+		setBox(box, true)
+	}
+	for _, box := range applied.Exclude {
+		setBox(box, false)
+	}
+	return keep
+}
+
+// keepsAnyPixel reports whether clipped regions keep any pixel of an image
+// of the given size, from the boxes alone: the boxes' edges cut the image
+// into cells that each box covers wholly or not at all, so one pixel per
+// cell answers for the cell.
+func keepsAnyPixel(applied flow.Regions, size image.Point) bool {
+	xs, ys := []int{0, size.X}, []int{0, size.Y}
+	for _, boxes := range [][]flow.Box{applied.Include, applied.Exclude} {
+		for _, box := range boxes {
+			xs = append(xs, box.X, box.X+box.Width)
+			ys = append(ys, box.Y, box.Y+box.Height)
+		}
+	}
+	slices.Sort(xs)
+	slices.Sort(ys)
+	xs, ys = slices.Compact(xs), slices.Compact(ys)
+	in := func(boxes []flow.Box, p image.Point) bool {
+		for _, box := range boxes {
+			if p.In(image.Rect(box.X, box.Y, box.X+box.Width, box.Y+box.Height)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, x := range xs[:len(xs)-1] {
+		for _, y := range ys[:len(ys)-1] {
+			p := image.Pt(x, y)
+			if (len(applied.Include) == 0 || in(applied.Include, p)) && !in(applied.Exclude, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ClipRegions clips each box to an image of the given size. A box that clips
+// to nothing, wholly outside the image, or whose far edge overflows an int,
+// is a *UsageError naming it and the image size, and so are boxes that
+// together keep no pixel. The result's lists are never nil, so JSON shows []
+// for an empty one.
+func ClipRegions(regions flow.Regions, size image.Point) (flow.Regions, error) {
+	imageRect := image.Rect(0, 0, size.X, size.Y)
+	clip := func(name string, boxes []flow.Box) ([]flow.Box, error) {
+		clipped := make([]flow.Box, 0, len(boxes))
+		for i, box := range boxes {
+			if box.Width > 0 && box.Height > 0 && (box.X > math.MaxInt-box.Width || box.Y > math.MaxInt-box.Height) {
+				return nil, &UsageError{Msg: fmt.Sprintf(
+					"assertScreenshot: regions.%s[%d] {x: %d, y: %d, width: %d, height: %d} reaches past the largest coordinate",
+					name, i, box.X, box.Y, box.Width, box.Height,
+				)}
+			}
+			rect := image.Rect(box.X, box.Y, box.X+box.Width, box.Y+box.Height).Intersect(imageRect)
+			if box.Width <= 0 || box.Height <= 0 || rect.Empty() {
+				return nil, &UsageError{Msg: fmt.Sprintf(
+					"assertScreenshot: regions.%s[%d] {x: %d, y: %d, width: %d, height: %d} is outside the %dx%d image",
+					name, i, box.X, box.Y, box.Width, box.Height, size.X, size.Y,
+				)}
+			}
+			clipped = append(clipped, boxOf(rect))
+		}
+		return clipped, nil
+	}
+	include, err := clip("include", regions.Include)
+	if err != nil {
+		return flow.Regions{}, err
+	}
+	exclude, err := clip("exclude", regions.Exclude)
+	if err != nil {
+		return flow.Regions{}, err
+	}
+	clipped := flow.Regions{Include: include, Exclude: exclude}
+	if !keepsAnyPixel(clipped, size) {
+		return flow.Regions{}, &UsageError{Msg: fmt.Sprintf(
+			"assertScreenshot: regions leave no pixel of the %dx%d image to compare", size.X, size.Y,
+		)}
+	}
+	return clipped, nil
+}
+
+// scaleElementBounds scales screen-space bounds to an image's pixels: the
+// origin rounded down and the far edge up, so the box covers the element.
+func scaleElementBounds(m Bounds, width, height, screenW, screenH int) image.Rectangle {
+	// A driver caches its screen size at setup, in the orientation it had then.
+	// An image whose shape is that size turned on its side was captured after a
+	// rotation, so the bounds are in the rotated screen's points.
+	if (width > height) != (screenW > screenH) && width != height && screenW != screenH {
+		screenW, screenH = screenH, screenW
+	}
+	scaleX := float64(width) / float64(screenW)
+	scaleY := float64(height) / float64(screenH)
+	return image.Rect(
+		int(math.Floor(float64(m.X)*scaleX)),
+		int(math.Floor(float64(m.Y)*scaleY)),
+		int(math.Ceil(float64(m.X+m.Width)*scaleX)),
+		int(math.Ceil(float64(m.Y+m.Height)*scaleY)),
+	)
+}
+
+func boxOf(r image.Rectangle) flow.Box {
+	return flow.Box{X: r.Min.X, Y: r.Min.Y, Width: r.Dx(), Height: r.Dy()}
 }
 
 // PadToCommonSize makes two images the same size by extending each with opaque
@@ -536,6 +728,10 @@ type ScreenshotOutcome struct {
 	TotalPixels     int     `json:"totalPixels"`
 	DiffPath        string  `json:"diffPath,omitempty"`
 	CapturePath     string  `json:"capturePath,omitempty"`
+	// AppliedRegions are the boxes a masked comparison applied, clipped to the
+	// image: the include boxes, then the exclude boxes followed by the element
+	// mask boxes, all in image pixels. Unset when nothing was masked.
+	AppliedRegions *flow.Regions `json:"appliedRegions,omitempty"`
 }
 
 // BaselineMissingCode names a comparison that had no reference to compare with.

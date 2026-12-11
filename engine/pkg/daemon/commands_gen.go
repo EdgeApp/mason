@@ -86,7 +86,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
-	"assertNoDefectsWithAI": {Name: "assertNoDefectsWithAI", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error); the same options and result.", Fields: []FieldSpec{
+	"assertNoDefectsWithAI": {Name: "assertNoDefectsWithAI", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "assertWithAI with the built-in assertion that the screen shows no visual defect (nothing blank, clipped, overlapping, garbled or showing an error), judged on a settled screenshot as assertWithAI's is; the same options and result.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -144,7 +144,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "delay", Type: "int", Doc: "Delay between repeats (ms)"},
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: "Wait for UI settle (ms)"},
 	}},
-	"assertScreenshot": {Name: "assertScreenshot", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Compares a screenshot with a reference image.", Fields: []FieldSpec{
+	"assertScreenshot": {Name: "assertScreenshot", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Compares a screenshot with a reference image. regions (include and exclude boxes in the image's own pixels) and mask are masked in memory for the comparison only, and only kept pixels count; with captureOut or requireBaseline the data is the outcome, with appliedRegions.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -155,6 +155,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "mask", Type: "[]Selector", Doc: "Mask lists elements whose bounds are left out of the comparison on both images. It cannot be combined with cropOn."},
 		{Key: "requireBaseline", Type: "bool", Doc: "RequireBaseline fails with BASELINE_MISSING when the reference does not exist, instead of creating it from this capture. With --update-screenshots the missing reference is written."},
 		{Key: "captureOut", Type: "string", Doc: "CaptureOut is where the settled frame is always written, whether the comparison passes, fails or has no baseline. It may not name the reference or its diff.", Output: true},
+		{Key: "regions", Type: "*Regions", Doc: "Regions are include and exclude boxes in the image's own pixels (the screenshot as captured, before any scaling). Only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Each list takes at most 64 boxes. It cannot be combined with cropOn."},
 	}},
 	"assertTrue": {Name: "assertTrue", Scalar: "condition", BareField: "condition", ValueLess: false, Compound: false, FreeForm: false, Doc: "Asserts a script condition is true (alias for assertCondition).", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
@@ -208,7 +209,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "waitToSettleTimeoutMs", Type: "int", Doc: "Wait for UI settle (ms)"},
 		{Key: "count", Type: "string", Doc: "Count asserts that the selector matches exactly N visible elements (Maestro #1363). A string so flows can write `count: ${N}`; empty means the ordinary at-least-one assertion."},
 	}},
-	"assertWithAI": {Name: "assertWithAI", Scalar: "assertion", BareField: "assertion", ValueLess: false, Compound: false, FreeForm: false, Doc: "Judges the screenshot against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data.", Fields: []FieldSpec{
+	"assertWithAI": {Name: "assertWithAI", Scalar: "assertion", BareField: "assertion", ValueLess: false, Compound: false, FreeForm: false, Doc: "Judges a settled screenshot (re-captured until two frames in a row agree, or for up to 2 s, as assertScreenshot captures) against a plain-words assertion: Jev, then Claude Haiku, Sonnet and Opus, until one answers with confidence. pass, fail and unsure are all a successful step, with {verdict, confidence, model, escalations, observed, costUsd} as its data. With reference (an image file or blob ref) the Claude stages compare the screen with that image and the assertion says what must match; Jev, which takes one image, is skipped with reason unsupported.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -216,6 +217,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "budgetUsd", Type: "float64", Doc: "The most the check may spend, in US dollars: the waterfall stops before a call that would pass it and answers unsure (0 = no limit of the caller's own; a daemon spending its own keys caps it at its maxBudgetUsdPerCall)."},
 		{Key: "thresholds", Type: "*AIThresholds", Doc: "Stopping points: jevPass (default 0.7), jevFail (0.3), haiku, sonnet and opus (0.7 each); a value above 1 never stops there."},
 		{Key: "assertion", Type: "string", Doc: ""},
+		{Key: "reference", Type: "string", Doc: "Reference is an image file (PNG or JPEG, relative to the flow, or a blob ref) the Claude stages compare the screen with; the assertion then says what must match and what may differ. Jev takes one image, so it is skipped with reason unsupported.", Path: true},
 	}},
 	"back": {Name: "back", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Presses back.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

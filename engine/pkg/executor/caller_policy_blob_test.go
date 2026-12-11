@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/aicheck"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -391,4 +392,32 @@ func TestPolicy_RemoteCaptureOutIsAnOutput(t *testing.T) {
 	// No outputs directory: refused, as takeScreenshot is.
 	wantForbidden(t, s.Execute(remoteCtx(CallerPolicy{Remote: true, BundleDir: bundle, FlowDir: bundle}),
 		&flow.AssertScreenshotStep{Path: "ref.png", CaptureOut: "x.png"}), "captureOut")
+}
+
+// U24: a remote call's assertWithAI reference blob ref resolves to the
+// stored copy and the check runs (Jev skipped as unsupported); a host path,
+// a bad ref and a relative path outside the call's roots are FORBIDDEN, as
+// assertScreenshot's path is.
+func TestPolicy_RemoteAssertWithAIReference(t *testing.T) {
+	s, dir := newTestSession(t, SessionConfig{FlowDir: t.TempDir()}, mock.Config{})
+	b := newStoreBlobs(t)
+	ctx := remoteBlobCtx(b, dir)
+
+	ref := b.add(mockPNG(t), "settings.png")
+	out := s.Execute(ctx, &flow.AssertWithAIStep{Assertion: "the same rows", Reference: ref})
+	res, _ := out.Data.(*aicheck.Result)
+	if !out.Success || res == nil || res.Escalations[0].Reason != aicheck.ReasonUnsupported {
+		t.Fatalf("blob reference: %+v", out)
+	}
+	for _, e := range res.Escalations[1:] {
+		if e.Reason != aicheck.ReasonNoKey {
+			t.Fatalf("claude stage %+v", e)
+		}
+	}
+
+	host := filepath.Join(t.TempDir(), "host.png")
+	_ = os.WriteFile(host, mockPNG(t), 0o644)
+	for _, p := range []string{host, "blob:sha256:../../x/ref.png", "../x.png"} {
+		wantForbidden(t, s.Execute(ctx, &flow.AssertWithAIStep{Assertion: "x", Reference: p}), "reference")
+	}
 }

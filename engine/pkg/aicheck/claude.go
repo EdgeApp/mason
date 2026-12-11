@@ -39,6 +39,12 @@ const claudeSystem = `You judge whether a statement is true of a screenshot of a
 Look only at what the screenshot shows. Answer with JSON only: {"verdict": "pass" | "fail" | "unsure", "confidence": 0 to 1, "observed": "one or two sentences on what the screen shows that decides it"}.
 "pass" means the statement is true of the screen, "fail" that it is false, "unsure" that the screenshot cannot settle it. confidence is how sure you are of the verdict.`
 
+// claudeCompareSystem is the system prompt of a check against a reference
+// image: the user content holds the reference, then the current screen.
+const claudeCompareSystem = `You compare a screenshot of a phone, tablet, TV or browser screen with a reference image.
+The statement says what must match between the two and what may differ. Look only at what the two images show. Answer with JSON only: {"verdict": "pass" | "fail" | "unsure", "confidence": 0 to 1, "observed": "one or two sentences naming the differences found that decide it"}.
+"pass" means the statement holds between the reference and the current screen, "fail" that it does not, "unsure" that the images cannot settle it. confidence is how sure you are of the verdict.`
+
 var claudeSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
@@ -50,17 +56,24 @@ var claudeSchema = map[string]any{
 	"additionalProperties": false,
 }
 
-// claude asks one Claude model and reports whether its answer ends the
+// claude asks one Claude model about imgs (the screen alone, or the
+// reference then the screen) and reports whether its answer ends the
 // waterfall.
-func (r *run) claude(ctx context.Context, img image.Image, assertion, model string, bar float64) bool {
+func (r *run) claude(ctx context.Context, imgs []image.Image, assertion, model string, bar float64) bool {
 	if r.keys.Anthropic == "" {
 		r.res.Escalations = append(r.res.Escalations, Escalation{Model: model, Reason: ReasonNoKey})
 		return false
 	}
-	fitted := fitClaude(img)
-	b := fitted.Bounds()
+	// Each image is fitted on its own and counted in the estimate.
+	fitted := make([]image.Image, len(imgs))
+	tokens := 800
+	for i, img := range imgs {
+		fitted[i] = fitClaude(img)
+		b := fitted[i].Bounds()
+		tokens += b.Dx() * b.Dy() / 750
+	}
 	price := Prices[model]
-	if !r.affordable(model, price.cost(b.Dx()*b.Dy()/750+800, claudeMaxTokens)) {
+	if !r.affordable(model, price.cost(tokens, claudeMaxTokens)) {
 		return false
 	}
 	ans, cost, err := r.askClaude(ctx, fitted, assertion, model)
@@ -99,23 +112,41 @@ type claudeResponse struct {
 	} `json:"usage"`
 }
 
-func (r *run) askClaude(ctx context.Context, img image.Image, assertion, model string) (claudeAnswer, float64, error) {
+// claudeImage is one image block of a request.
+func claudeImage(img image.Image) map[string]any {
+	return map[string]any{"type": "image", "source": map[string]any{
+		"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString(encodePNG(img)),
+	}}
+}
+
+// askClaude sends imgs: one is the screen alone (claudeSystem); two are a
+// reference and the current screen (claudeCompareSystem), each labelled.
+func (r *run) askClaude(ctx context.Context, imgs []image.Image, assertion, model string) (claudeAnswer, float64, error) {
+	system := claudeSystem
+	var content []any
+	if len(imgs) == 2 {
+		system = claudeCompareSystem
+		content = []any{
+			map[string]any{"type": "text", "text": "Reference image:"},
+			claudeImage(imgs[0]),
+			map[string]any{"type": "text", "text": "Current screen:"},
+			claudeImage(imgs[1]),
+		}
+	} else {
+		content = []any{claudeImage(imgs[0])}
+	}
+	content = append(content, map[string]any{"type": "text", "text": "Statement: " + assertion})
 	body := map[string]any{
 		"model":      model,
 		"max_tokens": claudeMaxTokens,
-		"system":     claudeSystem,
+		"system":     system,
 		"output_config": map[string]any{
 			"effort": "low",
 			"format": map[string]any{"type": "json_schema", "schema": claudeSchema},
 		},
 		"messages": []any{map[string]any{
-			"role": "user",
-			"content": []any{
-				map[string]any{"type": "image", "source": map[string]any{
-					"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString(encodePNG(img)),
-				}},
-				map[string]any{"type": "text", "text": "Statement: " + assertion},
-			},
+			"role":    "user",
+			"content": content,
 		}},
 	}
 	data, _ := json.Marshal(body)
