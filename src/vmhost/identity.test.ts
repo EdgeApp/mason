@@ -15,6 +15,7 @@ import { WorkerRuntime } from '../worker/stage.js'
 import {
   cloneIdentity,
   LINUX_IDENTITY_RESET,
+  MACOS_BEFORE_COPY,
   MACOS_UPDATE_PROMPTS_OFF,
 } from './identity.js'
 
@@ -197,6 +198,14 @@ describe('Clone identity', () => {
       /^defaults delete com\.apple\.loginwindow MiniBuddyLaunch 2>\/dev\/null \|\| true$/m,
     )
     assert.doesNotMatch(MACOS_UPDATE_PROMPTS_OFF, /pkill|killall/)
+    // Just before the copy, Setup Assistant is quit and loginwindow's list
+    // of apps to reopen at login goes, so no clone reopens it.
+    assert.ok(MACOS_BEFORE_COPY.startsWith(MACOS_UPDATE_PROMPTS_OFF))
+    assert.match(MACOS_BEFORE_COPY, /^if pkill -x 'Setup Assistant' /m)
+    assert.match(
+      MACOS_BEFORE_COPY,
+      /^rm -f "\$HOME\/Library\/Group Containers\/group\.com\.apple\.loginwindow\.persistent-apps\/persistantApps"$/m,
+    )
     const linux = cloneIdentity('linux', 'bad name')
     assert.match(linux, /machine-id/)
     assert.doesNotMatch(linux, /hostname/)

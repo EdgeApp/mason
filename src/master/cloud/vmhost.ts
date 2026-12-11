@@ -2,6 +2,7 @@ import {
   cloneIdentity,
   LINUX_IDENTITY_RESET,
   LINUX_MACHINE_ID_RESET,
+  MACOS_BEFORE_COPY,
   MACOS_UPDATE_PROMPTS_OFF,
 } from '../../vmhost/identity.js'
 import {
@@ -204,13 +205,13 @@ export class VmHostProvider implements CloudProvider {
   }
 
   /**
-   * Keeps Setup Assistant's update pane off a running macOS VM's next
-   * logins, before it is copied. A VM that cannot be reached is copied as
+   * Keeps Setup Assistant off a running macOS VM's next logins, just before
+   * it is powered off and copied. A VM that cannot be reached is copied as
    * it is: the pane is in the way of screen sharing, not of stages.
    */
   private async quietMac(id: string): Promise<void> {
     await this.host
-      .provision(id, MACOS_UPDATE_PROMPTS_OFF, { asRoot: false })
+      .provision(id, MACOS_BEFORE_COPY, { asRoot: false })
       .catch(() => undefined)
   }
 

@@ -94,17 +94,29 @@ ${naming}`
 }
 
 /**
- * Keeps Setup Assistant's update pane off a macOS VM's screen, run as the
- * image's admin (with `sudo` for the system setting). Once Software Update
- * has found an update, macOS sets the admin's `MiniBuddyLaunch`, and every
- * login then opens Setup Assistant's full-screen update pane over the
- * desktop screen sharing shows. This clears that setting and stops updates
- * downloading on their own. It runs at first boot and again before the VM
- * is copied, so each clone of its snapshot logs in to its desktop. A pane
- * already open stays until Continue: quitting Setup Assistant while it runs
- * as part of the login logs the user out. Each step may fail without
- * failing the script.
+ * Keeps Setup Assistant's update pane off a macOS VM's screen at first boot,
+ * run as the image's admin (with `sudo` for the system setting). Once
+ * Software Update has found an update, macOS sets the admin's
+ * `MiniBuddyLaunch`, and every login then opens Setup Assistant's
+ * full-screen update pane over the desktop screen sharing shows. This clears
+ * that setting and stops updates downloading on their own. A pane already
+ * open stays until Continue: quitting Setup Assistant while it runs as part
+ * of the login logs the user out. Each step may fail without failing the
+ * script.
  */
 export const MACOS_UPDATE_PROMPTS_OFF = `sudo -n defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false || true
 defaults delete com.apple.loginwindow MiniBuddyLaunch 2>/dev/null || true
+`
+
+/**
+ * Runs on a macOS VM just before it is powered off and copied, so each clone
+ * logs in to its desktop. Besides {@link MACOS_UPDATE_PROMPTS_OFF}, it quits
+ * an open Setup Assistant, which loginwindow would otherwise reopen at every
+ * clone's login from its list of the apps running at shutdown, and removes
+ * that list. A logout this causes does not matter: the VM is stopping.
+ */
+export const MACOS_BEFORE_COPY = `${MACOS_UPDATE_PROMPTS_OFF}if pkill -x 'Setup Assistant' 2>/dev/null; then
+  for i in 1 2 3 4 5; do pgrep -x 'Setup Assistant' >/dev/null || break; sleep 1; done
+fi
+rm -f "$HOME/Library/Group Containers/group.com.apple.loginwindow.persistent-apps/persistantApps"
 `
