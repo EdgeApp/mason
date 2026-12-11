@@ -7,7 +7,12 @@ import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { VmHost } from '../vmhost/host.js'
 import type { HostResources } from '../vmhost/capacity.js'
-import { VM_HOSTS_PATH, vmHostTartPath } from '../shared/api/vmHosts.js'
+import {
+  VM_HOSTS_PATH,
+  vmHostProxmoxPath,
+  vmHostTartPath,
+  vmHostTemplatesPath,
+} from '../shared/api/vmHosts.js'
 
 describe('/api/v2/cloud/vm-hosts', function () {
   this.timeout(60_000)
@@ -125,6 +130,37 @@ describe('/api/v2/cloud/vm-hosts', function () {
       (await c.api('GET', VM_HOSTS_PATH, undefined, manager)).json[0].facts
         .tartVersion,
       '2.43.0',
+    )
+    // A Mac is no Proxmox node: neither setup nor a template.
+    const setup = await c.api(
+      'POST',
+      vmHostProxmoxPath(fp),
+      { storage: 'local-zfs', bridge: 'vmbr0' },
+      manager,
+    )
+    assert.equal(setup.status, 409)
+    assert.match(setup.json.error, /not a Proxmox node/)
+    assert.equal(
+      (
+        await c.api(
+          'POST',
+          vmHostTemplatesPath(fp),
+          { distro: 'ubuntu-24.04' },
+          developer,
+        )
+      ).status,
+      403,
+    )
+    assert.equal(
+      (
+        await c.api(
+          'POST',
+          vmHostTemplatesPath(fp),
+          { distro: 'ubuntu-24.04' },
+          manager,
+        )
+      ).status,
+      409,
     )
   })
 

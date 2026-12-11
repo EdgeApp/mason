@@ -20,7 +20,7 @@ import { VmHost } from '../../vmhost/host.js'
 import type { HostResources } from '../../vmhost/capacity.js'
 import { cloneIdentity, LINUX_IDENTITY_RESET } from '../../vmhost/identity.js'
 import { version } from '../../version.js'
-import type { VmHostFacts } from '../../shared/api/vmHosts.js'
+import type { TartFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
@@ -43,7 +43,7 @@ const idOf = (fingerprint: string): string =>
   createHash('sha256').update(fingerprint).digest('hex').slice(0, 10)
 
 /** A Mac's facts as kefir's: 10 cores, 58 GB to give, Tart installed. */
-const facts = (extra: Partial<VmHostFacts> = {}): VmHostFacts => ({
+const facts = (extra: Partial<TartFacts> = {}): TartFacts => ({
   backend: 'tart',
   tartVersion: '2.43.0',
   brew: true,
