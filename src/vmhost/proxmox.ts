@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -94,10 +95,12 @@ export interface ProxmoxNodeInfo {
     active: boolean
   }>
   bridges: string[]
-  /** Mason's user, pool and snippets storage exist. */
+  /** Mason's user and pool exist, and its snippets storage is on this node. */
   user: boolean
   pool: boolean
   snippets: boolean
+  /** The public-key pin of the certificate the node's API serves now. */
+  pin?: string
 }
 
 /** A failed API call or task; `capacity` when the node has no room. */
@@ -372,7 +375,27 @@ export class ProxmoxHost {
 
   /** The node's VMs, storages and bridges, read by the helper as root. */
   async nodeInfo(): Promise<ProxmoxNodeInfo> {
-    return (await this.options.helper('proxmox.ledger', {})) as ProxmoxNodeInfo
+    const info = (await this.options.helper(
+      'proxmox.ledger',
+      {},
+    )) as ProxmoxNodeInfo
+    this.repin(info.pin)
+    return info
+  }
+
+  /**
+   * Keeps the token file's pin on the certificate the API serves, as root
+   * read it: a renewed or uploaded certificate is trusted from the next
+   * ledger read on, without Set up Proxmox again.
+   */
+  private repin(pin: string | undefined): void {
+    const config = this.config()
+    if (pin == null || config == null || config.pin === pin) return
+    const temporary = `${this.tokenFile}.new`
+    writeFileSync(temporary, JSON.stringify({ ...config, pin }), {
+      mode: 0o600,
+    })
+    renameSync(temporary, this.tokenFile)
   }
 
   private ledgerOf(info: ProxmoxNodeInfo): LedgerVm[] {

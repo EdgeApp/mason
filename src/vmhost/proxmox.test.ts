@@ -1044,6 +1044,20 @@ describe('Proxmox VM host', () => {
     await assert.rejects(api.get('/nodes/espresso2/qemu/101/config'), /403/)
   })
 
+  it('U5.29 takes the pin of a renewed certificate from the ledger, so the API is trusted again', async () => {
+    const stale = publicKeyPin(createCertificate(['127.0.0.1']).cert)
+    const vmhost = host()
+    setUp({ pin: stale })
+    await assert.rejects(vmhost.list('mason-'), /does not match the pin/)
+    // Root reads the certificate the API serves now.
+    info = { pin: fake.config().pin }
+    await vmhost.facts()
+    assert.equal(vmhost.config()!.pin, fake.config().pin)
+    assert.deepEqual(await vmhost.list('mason-'), [])
+    const file = path.join(dir, 'vmhost', 'proxmox-token')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+  })
+
   it('U5.18 waits for a task, and gives up on one that does not end', async () => {
     let now = 0
     const api = new ProxmoxApi(fake.config(), {

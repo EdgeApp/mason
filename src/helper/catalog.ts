@@ -47,6 +47,8 @@ export interface HelperContext {
     iso?: string
     /** Proxmox's API certificate: /etc/pve/local/pve-ssl.pem. */
     pveCert?: string
+    /** An uploaded or ACME API certificate: /etc/pve/local/pveproxy-ssl.pem. */
+    pveProxyCert?: string
     /** The `mason-snippets` storage's directory: /var/lib/mason/snippets. */
     snippets?: string
   }

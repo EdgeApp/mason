@@ -38,6 +38,20 @@ export class ProxmoxRefused extends Error {}
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const CERT = '/etc/pve/local/pve-ssl.pem'
+/** An uploaded or ACME certificate, which pveproxy serves instead of pve-ssl.pem. */
+const PROXY_CERT = '/etc/pve/local/pveproxy-ssl.pem'
+
+/** The public-key pin of the certificate pveproxy serves. */
+function apiCertPin(context: HelperContext): string {
+  const proxy = context.paths.pveProxyCert ?? PROXY_CERT
+  return publicKeyPin(
+    readFileSync(existsSync(proxy) ? proxy : (context.paths.pveCert ?? CERT)),
+  )
+}
+
+/** Whether a storage's `nodes` list (none means every node) has this node. */
+const onNode = (nodes: string | undefined, node: string): boolean =>
+  nodes == null || nodes.trim() === '' || nodes.split(',').includes(node)
 
 async function pvesh<T>(context: HelperContext, args: string[]): Promise<T> {
   const { stdout } = await context.run('pvesh', [
@@ -137,10 +151,13 @@ export async function proxmoxLedger(
       ...(members.has(Number(vm.vmid)) ? { pool: PROXMOX_POOL } : {}),
     }))
     .sort((a, b) => a.vmid - b.vmid)
-  const configured = await pvesh<Array<{ storage: string }>>(context, [
-    'get',
-    '/storage',
-  ])
+  const configured = await pvesh<Array<{ storage: string; nodes?: string }>>(
+    context,
+    ['get', '/storage'],
+  )
+  const snippets = configured.find(
+    (entry) => entry.storage === SNIPPETS_STORAGE,
+  )
   return {
     pveVersion: /pve-manager\/([0-9.]+)/.exec(version)?.[1] ?? version.trim(),
     node,
@@ -157,7 +174,9 @@ export async function proxmoxLedger(
     bridges: bridges.map((entry) => entry.iface).sort(),
     user: users.some((entry) => entry.userid === PROXMOX_USER),
     pool: hasPool,
-    snippets: configured.some((entry) => entry.storage === SNIPPETS_STORAGE),
+    // Cluster-wide, so on another node it may exist without this one.
+    snippets: snippets != null && onNode(snippets.nodes, node),
+    pin: apiCertPin(context),
   }
 }
 
@@ -232,18 +251,39 @@ export async function proxmoxSetup(
   for (const dirPath of [snippetsDir, snippetFiles])
     chownSync(dirPath, context.user.uid, context.user.gid)
   if (!info.snippets) {
-    await context.run('pvesm', [
-      'add',
-      'dir',
-      SNIPPETS_STORAGE,
-      '--path',
-      snippetsDir,
-      '--content',
-      'snippets',
-      '--nodes',
-      node,
-    ])
-    steps.push(`Added the storage ${SNIPPETS_STORAGE} at ${snippetsDir}`)
+    // Storage is cluster-wide: a second node adds itself to the list.
+    const existing = (
+      await pvesh<Array<{ storage: string; nodes?: string }>>(context, [
+        'get',
+        '/storage',
+      ])
+    ).find((entry) => entry.storage === SNIPPETS_STORAGE)
+    if (existing == null) {
+      await context.run('pvesm', [
+        'add',
+        'dir',
+        SNIPPETS_STORAGE,
+        '--path',
+        snippetsDir,
+        '--content',
+        'snippets',
+        '--nodes',
+        node,
+      ])
+      steps.push(`Added the storage ${SNIPPETS_STORAGE} at ${snippetsDir}`)
+    } else {
+      const nodes = [
+        ...(existing.nodes ?? '').split(',').filter((entry) => entry !== ''),
+        node,
+      ]
+      await context.run('pvesm', [
+        'set',
+        SNIPPETS_STORAGE,
+        '--nodes',
+        nodes.join(','),
+      ])
+      steps.push(`Enabled the storage ${SNIPPETS_STORAGE} on ${node}`)
+    }
   }
   const tokenFile = path.join(dir, 'proxmox-token')
   const tokenId = `${PROXMOX_USER}!${node}`
@@ -313,7 +353,7 @@ export async function proxmoxSetup(
     node,
     tokenId,
     secret,
-    pin: publicKeyPin(readFileSync(context.paths.pveCert ?? CERT)),
+    pin: info.pin ?? apiCertPin(context),
     storage,
     bridge,
   }

@@ -33,7 +33,11 @@ class PveNode {
   cluster: string | null = null
   users = new Set(['root@pam'])
   pools = new Set<string>()
-  configured = new Set(['local', 'local-zfs'])
+  /** Cluster-wide storages, each with the nodes it is limited to. */
+  configured = new Map<string, string | undefined>([
+    ['local', undefined],
+    ['local-zfs', undefined],
+  ])
   tokens = new Map<string, string>()
   acls: Array<{ path: string; roleid: string; ugid: string; type: string }> = []
   vms: Array<Record<string, unknown>> = [
@@ -163,7 +167,12 @@ class PveNode {
           if (route === '/pools')
             return json([...this.pools].map((poolid) => ({ poolid })))
           if (route === '/storage')
-            return json([...this.configured].map((storage) => ({ storage })))
+            return json(
+              [...this.configured].map(([storage, nodes]) => ({
+                storage,
+                ...(nodes == null ? {} : { nodes }),
+              })),
+            )
           if (route === '/access/users/mason@pve/token')
             return json([...this.tokens.keys()].map((tokenid) => ({ tokenid })))
           if (route === '/access/acl') return json(this.acls)
@@ -200,7 +209,9 @@ class PveNode {
           return ok
         }
         if (command === 'pvesm') {
-          this.configured.add(args[2]!)
+          const nodes = args[args.indexOf('--nodes') + 1]
+          if (args[0] === 'add') this.configured.set(args[2]!, nodes)
+          else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
           return ok
         }
         if (command === 'qm') {
@@ -370,6 +381,60 @@ describe('Proxmox helper operations', () => {
     const file = path.join(node.dir, 'proxmox-token')
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.equal(existsSync(`${file}.new`), false)
+  })
+
+  it('H5.12 on a second node of a cluster, adds the node to the snippets storage the first made', async () => {
+    const node = new PveNode()
+    node.cluster = 'espresso'
+    node.users.add('mason@pve')
+    node.pools.add('mason')
+    node.configured.set('mason-snippets', 'espresso1')
+    const info = (await perform('proxmox.ledger', {}, node.context())) as {
+      snippets: boolean
+    }
+    assert.equal(info.snippets, false)
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    assert.equal(result.steps[0], 'Enabled the storage mason-snippets on espresso2')
+    assert.ok(
+      node.calls.includes('pvesm set mason-snippets --nodes espresso1,espresso2'),
+    )
+    assert.equal(node.configured.get('mason-snippets'), 'espresso1,espresso2')
+    assert.equal(
+      (
+        (await perform('proxmox.ledger', {}, node.context())) as {
+          snippets: boolean
+        }
+      ).snippets,
+      true,
+    )
+    // A storage on every node is left alone.
+    node.configured.set('mason-snippets', undefined)
+    node.calls.length = 0
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    assert.equal(
+      node.calls.some((call) => call.startsWith('pvesm')),
+      false,
+    )
+  })
+
+  it('H5.13 pins the uploaded or ACME certificate pveproxy serves when there is one, and the ledger reports the pin', async () => {
+    const node = new PveNode()
+    const acme = createCertificate(['127.0.0.1']).cert
+    const context = node.context()
+    context.paths.pveProxyCert = path.join(node.root, 'pveproxy-ssl.pem')
+    await perform('proxmox.setup', setUpArgs(node), context)
+    assert.equal(node.tokenFile().pin, publicKeyPin(node.cert))
+    writeFileSync(context.paths.pveProxyCert, acme)
+    assert.equal(
+      ((await perform('proxmox.ledger', {}, context)) as { pin: string }).pin,
+      publicKeyPin(acme),
+    )
+    await perform('proxmox.setup', setUpArgs(node), context)
+    assert.equal(node.tokenFile().pin, publicKeyPin(acme))
   })
 
   it('H5.4 changes nothing the second time', async () => {
