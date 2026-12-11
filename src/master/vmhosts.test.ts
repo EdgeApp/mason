@@ -135,7 +135,9 @@ describe('VM hosts on the master', () => {
           name: string
           role: string
         }> => records,
-        get: (fingerprint) =>
+        get: (
+          fingerprint,
+        ): { fingerprint: string; name: string; role: string } | undefined =>
           records.find((record) => record.fingerprint === fingerprint),
         link: (fingerprint): Link | undefined =>
           fingerprint === 'fp-kefir' ? online.master : undefined,
@@ -176,7 +178,13 @@ describe('VM hosts on the master', () => {
           name: string
           role: string
         }> => [{ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }],
-        get: () => ({ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }),
+        get: ():
+          | { fingerprint: string; name: string; role: string }
+          | undefined => ({
+          fingerprint: 'fp-kefir',
+          name: 'kefir',
+          role: 'worker',
+        }),
         link: (): Link => node({ hosts: false }).master,
       },
       vmHost: (fingerprint): VmHostFacts | undefined =>
