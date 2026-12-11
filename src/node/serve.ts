@@ -17,6 +17,7 @@ import { masterLive, masterLiveSource, serveLive } from '../master/live.js'
 import { meshRelayOpen } from '../master/meshRelay.js'
 import { serveSsh } from '../master/relay/websocket.js'
 import { liveOthers, serveReach } from '../master/relay/outbound.js'
+import { serveVnc } from '../master/cloud/vnc.js'
 import {
   applyPendingRestore,
   PENDING_RESTORE,
@@ -214,6 +215,7 @@ export interface NodeOptions {
     | 'home'
     | 'reconnectGraceMs'
     | 'vmHost'
+    | 'identityReset'
   >
 }
 
@@ -836,6 +838,11 @@ export async function startNode(
               ...(hostRuntime == null ? {} : { host: hostRuntime }),
             })
       cleanup.push(() => ssh.close())
+      // A pool VM's VNC console, through its host's link.
+      if (master != null) {
+        const vnc = serveVnc(server, { keys: master.keys, pools: master.pools })
+        cleanup.push(() => vnc.close())
+      }
       // An outbound machine's agent opens its link on the master's listener.
       if (master != null) {
         const reach = serveReach(server, {
