@@ -1,0 +1,627 @@
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer, type AddressInfo, type Server } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { after, describe, it } from 'mocha'
+import ssh2 from 'ssh2'
+import { FakeTart } from '../test/fakeTart.js'
+import { CapacityError } from './capacity.js'
+import { localResources, tartHome, VmHost, type VmHostOptions } from './host.js'
+
+const root = (): string =>
+  mkdtempSync(path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhost-'))
+
+const resources = {
+  cores: 10,
+  memoryMb: 64 * 1024,
+  diskGb: 994,
+  freeDiskGb: 290,
+}
+
+function host(
+  tart = new FakeTart(),
+  extra: Partial<VmHostOptions> = {},
+): { tart: FakeTart; host: VmHost; dir: string } {
+  const dir = root()
+  return {
+    tart,
+    dir,
+    host: new VmHost({
+      dir,
+      tart: tart.cli(),
+      resources: () => resources,
+      brew: () => true,
+      sleep: async () => undefined,
+      now: () => 1_000,
+      ...extra,
+    }),
+  }
+}
+
+/**
+ * An in-memory SSH server standing in for a VM's sshd: `admin`/`admin`
+ * until password login is turned off, then only the key installed.
+ */
+class FakeSshd {
+  readonly commands: string[] = []
+  readonly scripts: string[] = []
+  passwordOn = true
+  authorized: ssh2.ParsedKey | undefined
+  /** Exit code for the next script. */
+  scriptCode = 0
+  /** A command whose connection is dropped as it starts, as by a VM that dies. */
+  dropOn: string | undefined
+  private server: ssh2.Server
+  port = 0
+
+  constructor() {
+    const hostKey = ssh2.utils.generateKeyPairSync('ed25519').private
+    this.server = new ssh2.Server({ hostKeys: [hostKey] }, (client) => {
+      client.on('authentication', (ctx) => {
+        if (ctx.username !== 'admin') return ctx.reject()
+        if (
+          ctx.method === 'password' &&
+          this.passwordOn &&
+          ctx.password === 'admin'
+        )
+          return ctx.accept()
+        if (ctx.method === 'publickey' && this.authorized != null) {
+          const allowed = this.authorized
+          if (
+            ctx.key.algo === allowed.type &&
+            ctx.key.data.equals(allowed.getPublicSSH())
+          ) {
+            if (ctx.signature == null) return ctx.accept()
+            if (allowed.verify(ctx.blob!, ctx.signature, ctx.hashAlgo) === true)
+              return ctx.accept()
+          }
+        }
+        return ctx.reject(
+          this.passwordOn ? ['password', 'publickey'] : ['publickey'],
+        )
+      })
+      client.on('ready', () => {
+        client.on('session', (accept) => {
+          const session = accept()
+          session.on('exec', (acceptExec, _reject, info) => {
+            const stream = acceptExec()
+            this.commands.push(info.command)
+            if (info.command === this.dropOn) {
+              client.end()
+              return
+            }
+            let input = ''
+            stream.on('data', (chunk: Buffer) => {
+              input += chunk.toString()
+            })
+            stream.on('end', () => {
+              let code = 0
+              const key = /'(ssh-ed25519 [^']+)'/.exec(info.command)?.[1]
+              if (key != null) {
+                const parsed = ssh2.utils.parseKey(key)
+                this.authorized =
+                  parsed instanceof Error
+                    ? undefined
+                    : (parsed as ssh2.ParsedKey)
+              } else if (info.command.includes('00-mason.conf'))
+                this.passwordOn = false
+              else if (info.command.endsWith('bash -s')) {
+                this.scripts.push(input)
+                stream.write(
+                  `ran ${info.command.startsWith('sudo') ? 'as root' : 'as admin'}\n`,
+                )
+                code = this.scriptCode
+              }
+              stream.exit(code)
+              stream.end()
+            })
+          })
+        })
+      })
+      client.on('error', () => undefined)
+    })
+  }
+
+  async listen(): Promise<void> {
+    await new Promise<void>((resolve) =>
+      this.server.listen(0, '127.0.0.1', resolve),
+    )
+    this.port = (this.server.address() as AddressInfo).port
+  }
+  close(): void {
+    this.server.close()
+  }
+}
+
+describe('a Mac as a VM host', () => {
+  const servers: Array<{ close: () => void }> = []
+  after(() => {
+    for (const server of servers) server.close()
+  })
+
+  it('U2.11 reports its facts with and without Tart and Homebrew', async () => {
+    const { tart, host: vmhost } = host()
+    tart.foreign('dev', { os: 'darwin', cpus: 4, memoryMb: 8192 })
+    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:latest')
+    const facts = await vmhost.facts()
+    assert.equal(facts.backend, 'tart')
+    assert.equal(facts.tartVersion, '2.43.0')
+    assert.equal(facts.brew, true)
+    assert.deepEqual(
+      [facts.cores, facts.freeCores, facts.memoryGb, facts.subscribableGb],
+      [10, 6, 64, 58],
+    )
+    // 64 − 5 − 0.5 − 8 = 50.5 → 50 free, 14 kept.
+    assert.deepEqual([facts.freeMemoryGb, facts.keptGb], [50, 14])
+    assert.deepEqual([facts.diskGb, facts.freeDiskGb], [994, 290])
+    assert.deepEqual([facts.macosGuests, facts.maxMacosGuests], [1, 2])
+    assert.deepEqual(facts.vms, [
+      {
+        name: 'dev',
+        os: 'darwin',
+        cpus: 4,
+        memoryMb: 8192,
+        running: true,
+        mason: false,
+      },
+    ])
+    assert.equal(
+      facts.images.find((image) => image.id === 'ubuntu')?.pulled,
+      true,
+    )
+
+    const bare = new FakeTart()
+    bare.installed = false
+    const none = await host(bare, { brew: () => false }).host.facts()
+    assert.deepEqual(
+      [
+        none.tartVersion,
+        none.brew,
+        none.vms,
+        none.freeCores,
+        none.subscribableGb,
+      ],
+      [null, false, [], 10, 58],
+    )
+    assert(none.images.every((image) => !image.pulled))
+    // A host given no brew check reports none.
+    const plain = new VmHost({
+      dir: root(),
+      tart: bare.cli(),
+      resources: (): typeof resources => resources,
+    })
+    assert.equal((await plain.facts()).brew, false)
+  })
+
+  it('U2.12 creates a VM from an image, pulling it first, with a new MAC address, and reads its VNC server', async () => {
+    const { tart, host: vmhost, dir } = host()
+    const made = await vmhost.create({
+      name: 'mason-pool-m1-linux-1',
+      image: 'ubuntu',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 30,
+    })
+    assert.deepEqual(made, {
+      name: 'mason-pool-m1-linux-1',
+      state: 'running',
+      os: 'linux',
+      ip: '192.168.64.2',
+    })
+    assert.deepEqual(
+      tart
+        .lines()
+        .filter((line) => !line.startsWith('list') && !line.startsWith('get')),
+      [
+        'pull ghcr.io/cirruslabs/ubuntu:latest',
+        'clone ghcr.io/cirruslabs/ubuntu:latest mason-pool-m1-linux-1',
+        'set mason-pool-m1-linux-1 --cpu 2 --memory 2048 --disk-size 30 --random-mac',
+        'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental',
+        'ip mason-pool-m1-linux-1 --wait 180',
+      ],
+    )
+    const vm = tart.vms.get('mason-pool-m1-linux-1')!
+    assert.deepEqual(
+      [vm.cpus, vm.memoryMb, vm.diskGb, vm.mac],
+      [2, 2048, 30, 'm1'],
+    )
+    assert.deepEqual(vmhost.vnc('mason-pool-m1-linux-1'), {
+      port: 5900,
+      password: 'pw-mason-pool-m1-linux-1',
+    })
+    assert.equal(
+      statSync(path.join(dir, 'mason-pool-m1-linux-1.json')).mode & 0o777,
+      0o600,
+    )
+    // A pulled image is not pulled again; a disk at the image's size is not resized.
+    tart.calls.length = 0
+    await vmhost.create({
+      name: 'mason-b',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    assert(!tart.lines().some((line) => line.startsWith('pull')))
+    assert(
+      tart.lines().includes('set mason-b --cpu 1 --memory 1024 --random-mac'),
+    )
+    assert.deepEqual(await vmhost.get('mason-b'), {
+      name: 'mason-b',
+      state: 'running',
+      os: 'linux',
+      ip: '192.168.64.3',
+    })
+    assert.deepEqual(
+      (await vmhost.list('mason-pool-m1-')).map((entry) => entry.name),
+      ['mason-pool-m1-linux-1'],
+    )
+  })
+
+  it('U2.13 snapshots a VM, replacing an earlier snapshot of that name, and starts the next from it with its key', async () => {
+    const { tart, host: vmhost, dir } = host()
+    await vmhost.create({
+      name: 'mason-a-1',
+      image: 'macos-tahoe-base',
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 50,
+    })
+    assert(
+      tart
+        .lines()
+        .some(
+          (line) =>
+            line ===
+            'set mason-a-1 --cpu 2 --memory 4096 --random-mac --random-serial',
+        ),
+    )
+    writeFileSync(path.join(dir, 'mason-a-1.key'), 'KEY-A', { mode: 0o600 })
+    assert.deepEqual(await vmhost.snapshot('mason-a-1', 'mason-a-snap'), {
+      name: 'mason-a-snap',
+      diskGb: 50,
+    })
+    assert.equal(tart.vms.get('mason-a-1')!.state, 'stopped')
+    assert.equal(await vmhost.hasSnapshot('mason-a-snap'), true)
+    await vmhost.destroy('mason-a-1')
+    assert(!tart.vms.has('mason-a-1'))
+    assert(!existsSync(path.join(dir, 'mason-a-1.key')))
+    const next = await vmhost.create({
+      name: 'mason-a-2',
+      from: 'mason-a-snap',
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 50,
+    })
+    assert.equal(next.os, 'darwin')
+    const clone = tart.vms.get('mason-a-2')!
+    assert.equal(clone.source, 'mason-a-snap')
+    assert.notEqual(clone.mac, tart.vms.get('mason-a-snap')!.mac)
+    assert.notEqual(clone.serial, tart.vms.get('mason-a-snap')!.serial)
+    assert.equal(readFileSync(path.join(dir, 'mason-a-2.key'), 'utf8'), 'KEY-A')
+    // A second snapshot of the same name replaces the first.
+    writeFileSync(path.join(dir, 'mason-a-2.key'), 'KEY-B', { mode: 0o600 })
+    await vmhost.snapshot('mason-a-2', 'mason-a-snap')
+    assert.equal(tart.vms.get('mason-a-snap')!.source, 'mason-a-2')
+    assert.equal(
+      readFileSync(path.join(dir, 'mason-a-snap.key'), 'utf8'),
+      'KEY-B',
+    )
+    await vmhost.deleteSnapshot('mason-a-snap')
+    assert.equal(await vmhost.hasSnapshot('mason-a-snap'), false)
+    assert.equal(await vmhost.hasSnapshot('dev'), false)
+  })
+
+  it('U2.14 refuses what does not fit, and of two creates racing for the last cores one wins', async () => {
+    const { tart, host: vmhost } = host()
+    tart.foreign('dev', { os: 'darwin', cpus: 6, memoryMb: 8192 })
+    const make = (name: string, cpus: number): Promise<unknown> =>
+      vmhost.create({ name, image: 'ubuntu', cpus, memoryGb: 1, diskGb: 20 })
+    const results = await Promise.allSettled([
+      make('mason-r1', 3),
+      make('mason-r2', 3),
+    ])
+    assert.deepEqual(results.map((result) => result.status).sort(), [
+      'fulfilled',
+      'rejected',
+    ])
+    const refused = results.find(
+      (result) => result.status === 'rejected',
+    ) as PromiseRejectedResult
+    assert(refused.reason instanceof CapacityError)
+    assert.match(
+      refused.reason.message,
+      /3 vCPUs do not fit: 1 of 10 cores are free/,
+    )
+    await assert.rejects(
+      make('mason-r3', 1).then(() => make('mason-r4', 1)),
+      CapacityError,
+    )
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-m',
+        image: 'macos-tahoe-base',
+        cpus: 0,
+        memoryGb: 60,
+        diskGb: 50,
+      }),
+      /memory does not fit/,
+    )
+    // The refused VM was never cloned.
+    assert.equal(
+      ['mason-r1', 'mason-r2'].filter((name) => tart.vms.has(name)).length,
+      1,
+    )
+  })
+
+  it('U2.15 refuses names and sources that are not Mason’s, and cleans up a VM that never started', async () => {
+    const { tart, host: vmhost, dir } = host(undefined, { vncWaitMs: 0 })
+    tart.foreign('dev', { os: 'linux' })
+    await assert.rejects(
+      vmhost.create({
+        name: 'dev2',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /not a Mason VM name/,
+    )
+    await assert.rejects(
+      vmhost.create({ name: 'mason-x', cpus: 1, memoryGb: 1, diskGb: 20 }),
+      /an image or a snapshot/,
+    )
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-x',
+        image: 'windows',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /not a Tart image/,
+    )
+    await assert.rejects(vmhost.pull('windows'), /not a Tart image/)
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-x',
+        from: 'dev',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /not a Mason VM/,
+    )
+    await assert.rejects(vmhost.destroy('dev'), /not a Mason VM/)
+    await assert.rejects(vmhost.get('mason-unknown'), /did not make/)
+    await assert.rejects(vmhost.snapshot('dev', 'mason-s'), /not a Mason VM/)
+    tart.printsVnc = false
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-x',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /mason-x did not start/,
+    )
+    assert(!tart.vms.has('mason-x'))
+    assert(!existsSync(path.join(dir, 'mason-x.json')))
+    tart.printsVnc = true
+    await vmhost.create({
+      name: 'mason-x',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-x',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /already exists/,
+    )
+    await assert.rejects(
+      vmhost.snapshot('mason-x', 'bad name'),
+      /not a Mason snapshot name/,
+    )
+    // A VM stopped outside Mason reads as stopped; one deleted, as missing.
+    tart.vms.get('mason-x')!.state = 'stopped'
+    assert.equal((await vmhost.get('mason-x')).state, 'stopped')
+    await vmhost.stop('mason-x')
+    assert.throws(() => vmhost.vnc('mason-x'), /no VNC server/)
+    tart.vms.delete('mason-x')
+    assert.equal((await vmhost.get('mason-x')).state, 'missing')
+    await vmhost.destroy('mason-x')
+  })
+
+  it('U2.16 tunnels to its own VMs’ ports and VNC servers, and to nothing else', async () => {
+    const { tart, host: vmhost } = host()
+    const echo: Server = createServer((socket) => socket.pipe(socket))
+    servers.push(echo)
+    await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', resolve))
+    const port = (echo.address() as AddressInfo).port
+    tart.vncPort = port
+    await vmhost.create({
+      name: 'mason-t',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    tart.vms.get('mason-t')!.ip = '127.0.0.1'
+    for (const vnc of [false, true]) {
+      const stream = await vmhost.tunnel('mason-t', port, vnc)
+      const answer = new Promise<string>((resolve) =>
+        stream.once('data', (chunk: Buffer) => resolve(chunk.toString())),
+      )
+      stream.write('hello')
+      assert.equal(await answer, 'hello')
+      stream.destroy()
+    }
+    tart.foreign('dev', { os: 'linux', ip: '127.0.0.1' })
+    await assert.rejects(vmhost.tunnel('dev', port), /not a Mason VM/)
+    await assert.rejects(vmhost.tunnel('mason-t', 70000), /Invalid port/)
+    await assert.rejects(vmhost.tunnel('mason-t', 1), /ECONNREFUSED/)
+  })
+
+  it('U2.17 provisions over SSH: the image password once to install a key and turn password login off, then the key, with and without sudo', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost, dir } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 3 },
+    })
+    await vmhost.create({
+      name: 'mason-p',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    const result = await vmhost.provision('mason-p', 'echo hello\n', {
+      asRoot: true,
+    })
+    assert.deepEqual(result, { code: 0, output: 'ran as root\n' })
+    assert.equal(sshd.passwordOn, false)
+    assert.match(
+      sshd.commands[0]!,
+      /^mkdir -p ~\/\.ssh .*>> ~\/\.ssh\/authorized_keys/,
+    )
+    assert.match(
+      sshd.commands[1]!,
+      /^sudo -n sh -c 'printf "PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n" > \/etc\/ssh\/sshd_config\.d\/00-mason\.conf && \(systemctl reload ssh/,
+    )
+    assert.equal(sshd.commands[2], 'sudo -n bash -s')
+    assert.deepEqual(sshd.scripts, ['echo hello\n'])
+    assert.equal(statSync(path.join(dir, 'mason-p.key')).mode & 0o777, 0o600)
+    // Later: the key, since the password is refused now.
+    sshd.scriptCode = 3
+    assert.deepEqual(await vmhost.provision('mason-p', 'exit 3\n'), {
+      code: 3,
+      output: 'ran as admin\n',
+    })
+    assert.equal(sshd.commands.at(-1), 'bash -s')
+    assert.equal(sshd.commands.length, 4)
+  })
+
+  it('U2.18 restarts sshd the macOS way, and gives up on a login that is refused or never answers', async () => {
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 2 },
+    })
+    await vmhost.create({
+      name: 'mason-mac',
+      image: 'macos-tahoe-base',
+      cpus: 2,
+      memoryGb: 4,
+      diskGb: 50,
+    })
+    await vmhost.provision('mason-mac', 'true\n')
+    assert.match(
+      sshd.commands[1]!,
+      /&& launchctl kickstart -k system\/com\.openssh\.sshd'$/,
+    )
+    // Its key gone, the VM refuses the password: no retrying a refusal.
+    const locked = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 5 },
+    })
+    await locked.host.create({
+      name: 'mason-l',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(
+      locked.host.provision('mason-l', 'true\n'),
+      /Could not log in to 127\.0\.0\.1: .*authentication/i,
+    )
+    const closed = host(undefined, {
+      ssh: { port: 1, host: () => '127.0.0.1', attempts: 2 },
+    })
+    await closed.host.create({
+      name: 'mason-c',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(
+      closed.host.provision('mason-c', 'true\n'),
+      /Could not log in to 127\.0\.0\.1: .*ECONNREFUSED/,
+    )
+  })
+
+  it('U2.21 survives an sshd that takes the connection but never answers, and one that drops mid-script', async () => {
+    // A booting macOS guest: the port is open, the banner never comes. The
+    // handshake times out, then ssh2 reports the lost connection as well.
+    const silent = createServer(() => undefined)
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+    const silentPort = (silent.address() as AddressInfo).port
+    try {
+      const mute = host(undefined, {
+        ssh: {
+          port: silentPort,
+          host: () => '127.0.0.1',
+          attempts: 2,
+          connectTimeoutMs: 100,
+        },
+      })
+      await mute.host.create({
+        name: 'mason-s',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      })
+      await assert.rejects(
+        mute.host.provision('mason-s', 'true\n'),
+        /Could not log in to 127\.0\.0\.1: Timed out while waiting for handshake/,
+      )
+      // Let the second error land: nothing may be left to throw it.
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    } finally {
+      silent.close()
+    }
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 2 },
+    })
+    await vmhost.create({
+      name: 'mason-d',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    sshd.dropOn = 'bash -s'
+    await assert.rejects(
+      vmhost.provision('mason-d', 'sleep 60\n'),
+      /The SSH connection closed before the script ended/,
+    )
+  })
+
+  it('U2.19 reads this computer’s cores, memory and disk under Tart’s home', () => {
+    const local = localResources(path.join(root(), 'not', 'yet'))
+    assert.equal(local.cores, os.availableParallelism())
+    assert(local.memoryMb > 1024 && local.diskGb > 0 && local.freeDiskGb > 0)
+    assert.match(tartHome(), /\.tart$|TART/)
+  })
+})
