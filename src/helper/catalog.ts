@@ -18,6 +18,12 @@ import {
   verifyRelease,
   type ReleaseManifest,
 } from '../release/install.js'
+import {
+  ProxmoxRefused,
+  proxmoxLedger,
+  proxmoxSetup,
+  proxmoxTemplate,
+} from './proxmox.js'
 
 /** What the helper needs from the computer; tests replace the commands. */
 export interface HelperContext {
@@ -37,7 +43,15 @@ export interface HelperContext {
     work: string
     /** Homebrew's prefix on Apple silicon: /opt/homebrew. */
     homebrew?: string
+    /** Proxmox's image directory: /var/lib/vz/template/iso. */
+    iso?: string
+    /** Proxmox's API certificate: /etc/pve/local/pve-ssl.pem. */
+    pveCert?: string
+    /** The `mason-snippets` storage's directory: /var/lib/mason/snippets. */
+    snippets?: string
   }
+  /** Downloads; tests answer them. */
+  fetch?: (url: string) => Promise<Response>
   /** Runs a command as root, or as the service's user with `asUser`. */
   run(
     command: string,
@@ -59,6 +73,16 @@ export interface HelperContext {
 }
 
 export class Refused extends Error {}
+
+/** A Proxmox op's refusal is the helper's. */
+async function refusing<T>(task: () => Promise<T>): Promise<T> {
+  try {
+    return await task()
+  } catch (error) {
+    if (error instanceof ProxmoxRefused) throw new Refused(error.message)
+    throw error
+  }
+}
 
 const asObject = (value: unknown): Record<string, unknown> => {
   if (value == null || typeof value !== 'object' || Array.isArray(value))
@@ -589,6 +613,15 @@ export const operations: Record<string, Operation> = {
       steps,
     }
   },
+  /** A Proxmox node's VMs, storages and bridges, which Mason's token cannot read. */
+  'proxmox.ledger': async (_args, context) =>
+    await refusing(async () => await proxmoxLedger(context)),
+  /** Set up Proxmox: Mason's user, pool, token, grants and snippets storage. */
+  'proxmox.setup': async (args, context) =>
+    await refusing(async () => await proxmoxSetup(args, context)),
+  /** Add template: a distribution's cloud image as Mason's template. */
+  'proxmox.template': async (args, context) =>
+    await refusing(async () => await proxmoxTemplate(args, context)),
   'apt.install': async (args, context) => {
     const packages = names(args.packages, 'packages')
     const env = { DEBIAN_FRONTEND: 'noninteractive' }
