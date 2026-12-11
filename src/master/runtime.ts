@@ -80,6 +80,8 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
+import { VmHosts } from './vmhosts.js'
+import type { VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
   fixtureProviderFrom,
@@ -378,6 +380,8 @@ export class Master {
   readonly forwarder = new Forwarder()
   readonly settings: Settings
   readonly registry: NodeRegistry
+  /** The workers that host VMs: Macs with Tart. */
+  readonly vmHosts: VmHosts
   /** The UDM conditioners this master paired. */
   readonly conditioners: ConditionerRegistry
   readonly projects: Projects
@@ -534,6 +538,17 @@ export class Master {
         : { redialBaseMs: options.redialBaseMs }),
       log: (line): void =>
         (this.options.linkLog ?? this.options.log ?? console.log)(line),
+    })
+    this.vmHosts = new VmHosts({
+      nodes: this.registry,
+      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined => {
+        const row = db
+          .prepare('SELECT inventory FROM worker_inventory WHERE fingerprint=?')
+          .get(fingerprint) as { inventory: string } | undefined
+        return row == null
+          ? undefined
+          : (JSON.parse(row.inventory) as { vmHost?: VmHostFacts })
+      },
     })
     this.logs = new LogService(
       options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),

@@ -1,16 +1,8 @@
+import type { VmImageOffer } from '../shared/api/vmHosts.js'
 import type { TartListEntry } from './tart.js'
 
 /** A base image a local pool or test machine can start from. */
-export interface ImageOffer {
-  id: string
-  label: string
-  os: 'linux' | 'darwin'
-  /** The registry reference `tart pull` takes. */
-  ref: string
-  /** The smallest disk a VM of it may have: the image's own disk once pulled. */
-  minDiskGb: number
-  pulled: boolean
-}
+export type ImageOffer = VmImageOffer
 
 interface CatalogEntry {
   id: string
