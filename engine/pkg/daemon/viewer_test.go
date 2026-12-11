@@ -309,7 +309,7 @@ func TestViewer_PlayCancelsItsResponse(t *testing.T) {
 	}
 	page := string(viewerHTML)
 	var script strings.Builder
-	for _, block := range []string{"live", "retimer", "play"} {
+	for _, block := range []string{"live", "retimer", "turn", "play"} {
 		begin, end := strings.Index(page, "// "+block+":begin"), strings.Index(page, "// "+block+":end")
 		if begin < 0 || end < begin {
 			t.Fatalf("the page has no %s:begin/end block", block)
@@ -329,7 +329,8 @@ func TestViewer_PlayCancelsItsResponse(t *testing.T) {
 		`{"name":"append-error","rejected":"bad data","aborted":true,"appended":8},` +
 		`{"name":"decode-error","rejected":"playback failed: decode failed","aborted":true,"appended":8},` +
 		`{"name":"source-ended","rejected":"playback failed: the media source is ended","aborted":true,"appended":8},` +
-		`{"name":"closed-silently","rejected":"playback failed: the media source is closed","aborted":true,"appended":8}]`
+		`{"name":"closed-silently","rejected":"playback failed: the media source is closed","aborted":true,"appended":8},` +
+		`{"name":"turned","rejected":"returned turned","aborted":true,"appended":16}]`
 	if string(out) != want {
 		t.Errorf("play:\n got %s\nwant %s", out, want)
 	}
@@ -404,11 +405,12 @@ function stream(chunks) {
 }
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
 const ftyp = () => new Uint8Array([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70])
+const moov = () => new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x76])
 async function scenario(name, act) {
   video.error = null
   appendError = null
   const st = stream([ftyp()])
-  const p = play(st.s).then(() => null, (err) => String((err && err.message) || err))
+  const p = play(st.s).then((v) => (v === undefined ? null : 'returned ' + v), (err) => String((err && err.message) || err))
   await tick()
   await act(st)
   const rejected = await Promise.race([p, tick(2000).then(() => 'still playing')])
@@ -432,6 +434,13 @@ async function scenario(name, act) {
   }))
   out.push(await scenario('closed-silently', () => {
     lastMS.readyState = 'closed'
+  }))
+  // A later init segment (the display turned): play returns 'turned' and
+  // cancels the response, having appended only what came before it.
+  out.push(await scenario('turned', async (st) => {
+    st.push(moov())
+    await tick()
+    st.push(moov())
   }))
   process.stdout.write(JSON.stringify(out))
 })()

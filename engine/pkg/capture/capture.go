@@ -52,11 +52,15 @@ type Packet struct {
 	Audio *AudioFormat
 }
 
-// VideoFormat is an H.264 stream's size and parameter sets (NAL units
-// without start codes or lengths).
+// VideoFormat is an H.264 stream's coded size and parameter sets (NAL
+// units without start codes or lengths). Rotation turns the frames
+// clockwise for display, 0, 90, 180 or 270 degrees: a source whose frames
+// do not arrive upright sets it, and a VideoConfig that changes it gets a
+// new init segment from a Mux.
 type VideoFormat struct {
 	Width, Height int
 	SPS, PPS      [][]byte
+	Rotation      int
 }
 
 // Audio codecs.
@@ -74,6 +78,23 @@ type AudioFormat struct {
 	LittleEndian  bool   // lpcm
 	Float         bool   // lpcm: IEEE 754 samples (32 or 64 bits), not integers
 	ASC           []byte // aac AudioSpecificConfig
+}
+
+// StartResult is how a device's capture start ended, as an iOS capture
+// device's Wait reports it.
+type StartResult struct {
+	// Found is true once the capture device was discovered (QuickTime:
+	// status device-found or capturing): the device has then re-enumerated
+	// on USB. A CoreDevice start leaves it false: nothing re-enumerates.
+	Found bool
+	// At is when the latest of those statuses arrived.
+	At time.Time
+	// Match is how the capture matched the device once capturing:
+	// QuickTime's "serial" or "name", or "coredevice".
+	Match string
+	// Err is nil when the device can capture, else the *Unavailable that
+	// says why it cannot.
+	Err error
 }
 
 // Mode says when a Session runs its Source.
@@ -106,4 +127,13 @@ type Source interface {
 // carry audio whenever a subscriber asks for it.
 type AudioPlanner interface {
 	PlansAudio(first Options) bool
+}
+
+// KeyframeRequester is a Source whose device sends a keyframe when asked.
+// When a subscriber joins a running source, a Session asks for one and the
+// joiner starts at it, after the latest configs, instead of at the cached
+// frames since the last keyframe: such a device sends keyframes only when
+// asked, so that run can be minutes long. RequestKeyframe must not block.
+type KeyframeRequester interface {
+	RequestKeyframe()
 }

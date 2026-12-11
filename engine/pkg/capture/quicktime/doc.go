@@ -19,20 +19,8 @@
 // On anything but darwin, Open answers capture.Unavailable{not-macos}.
 package quicktime
 
-import "time"
+import "github.com/devicelab-dev/maestro-runner/pkg/capture"
 
-// Result is how a device's capture start ended, as Device.Wait reports it.
-type Result struct {
-	// Found is true once the helper discovered the device's capture
-	// device (status device-found or capturing): the device has then
-	// re-enumerated on USB.
-	Found bool
-	// At is when the latest of those statuses arrived.
-	At time.Time
-	// Match is how the helper matched the device once capturing: "serial"
-	// (the capture device's unique ID is the UDID) or "name".
-	Match string
-	// Err is nil when the device is capturing, else the
-	// *capture.Unavailable that says why it is not.
-	Err error
-}
+// Result is how a device's capture start ended, as Device.Wait reports it:
+// capture.StartResult, shared with the CoreDevice route.
+type Result = capture.StartResult

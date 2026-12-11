@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 2.6.0 (2026-12-11)
+
+- added: iPhones and iPads on iOS 27 or later stream and record through the device's own CoreDevice display stream, the one Xcode's Device Hub shows, over USB or a network tunnel: no capture helper, no Camera approval, and no USB re-enumeration of the Mac's other iOS devices. The device's H.264 at its panel's size, about 50–60 fps while the screen changes and none while it is still (`X-Maestro-Fps: device`), on demand, with its audio as stereo AAC-ELD at 48 kHz (`mp4a.40.39`). A turned display streams upright through the MP4's track matrix. Below iOS 27 the QuickTime channel captures as before. Xcode's Device Hub taking the stream ends it with `capture-lost`; the next request streams again.
+- changed: In every MP4 the engine writes, an AAC frame lasts its frame length (1024 samples for AAC-LC) rather than the time to the next frame, so a skipped frame is a gap in the audio track, not a stretched frame.
+
 ## 2.5.0 (2026-12-11)
 
 - added: Mason's UDM conditioner shapes test phones' Wi-Fi traffic on a UniFi Dream Machine. `install.sh udm-conditioner --ifaces <bridge[:label],…>`, run on the gateway, installs it from the release's `mason-udm-conditioner-<version>-any.tar.gz` (checked against `SHA256SUMS.udm`; standard-library Python that the gateway's `python3` runs, no native code) under `/persistent/mason-udm-conditioner`, migrates a 1.x `udm-conditioner`, and prints a `masonudm1:` pairing key. Running it again upgrades in place, keeping the pairing and the active shapes. The service survives a UniFi OS update; where unifi-common's on-boot runner is installed, a `/data/on_boot.d` hook also restores it at boot. `… | bash -s -- uninstall udm-conditioner` removes it and keeps `/persistent` (EdgeApp/mason#51).

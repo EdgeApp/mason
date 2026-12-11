@@ -20,8 +20,6 @@ const (
 const (
 	minSampleDuration = time.Millisecond
 	maxSampleDuration = time.Second
-	// aacFrameSamples is the sample count of one AAC-LC frame.
-	aacFrameSamples = 1024
 )
 
 // Fragment is one moof+mdat, with what an index of it needs.
@@ -48,6 +46,9 @@ type Muxer struct {
 	base     time.Duration
 	haveBase bool
 	tracks   [2]trackState
+	// aacFrames is the sample count of one AAC frame, from the
+	// AudioSpecificConfig.
+	aacFrames int
 }
 
 type trackState struct {
@@ -77,6 +78,7 @@ func NewMuxer(video Video, audio *Audio, fps int) (*Muxer, error) {
 	m.tracks[0].timescale = VideoTimescale
 	if audio != nil {
 		m.tracks[1].timescale = audio.timescale()
+		m.aacFrames = aacFrameSamples(audio.ASC)
 	}
 	return m, nil
 }
@@ -97,6 +99,19 @@ func (m *Muxer) SetParameterSets(sps, pps [][]byte) {
 	if len(sps) > 0 && len(pps) > 0 {
 		m.video.SPS, m.video.PPS = sps, pps
 	}
+}
+
+// Reinit replaces the video format and rebuilds the init segment: a
+// format change (a turn of the display) that needs a new init segment
+// mid-stream. Fragments go on with their sequence numbers and times. The
+// audio track is unchanged.
+func (m *Muxer) Reinit(video Video) error {
+	if err := video.validate(); err != nil {
+		return err
+	}
+	m.video = video
+	m.init, m.mehdAt = initSegment(video, m.audio)
+	return nil
 }
 
 // Duration is the stream's length so far in MovieTimescale units: the end
@@ -130,20 +145,24 @@ func (m *Muxer) Video(pts time.Duration, key bool, sample []byte) (Fragment, err
 	if key {
 		flags = FlagsSync
 	}
-	return m.fragment(0, VideoTrackID, pts, first, key, flags, sample), nil
+	return m.fragment(0, VideoTrackID, pts, first, false, key, flags, sample), nil
 }
 
-// Audio writes one audio sample: an AAC frame, or interleaved PCM.
+// Audio writes one audio sample: an AAC frame, or interleaved PCM. An AAC
+// frame lasts its frame length, so a gap before the next one (a lost frame,
+// or a device that sends nothing in silence) stays a gap in the track's
+// timeline; a PCM sample lasts until the next one.
 func (m *Muxer) Audio(pts time.Duration, data []byte) (Fragment, error) {
 	if m.audio == nil {
 		return Fragment{}, errors.New("fmp4: stream has no audio track")
 	}
-	frames := aacFrameSamples
 	if m.audio.Codec == CodecLPCM {
-		frames = len(data) / (m.audio.Channels * m.audio.BitsPerSample / 8)
+		frames := len(data) / (m.audio.Channels * m.audio.BitsPerSample / 8)
+		first := time.Duration(frames) * time.Second / time.Duration(m.audio.SampleRate)
+		return m.fragment(1, AudioTrackID, pts, first, false, true, FlagsSync, data), nil
 	}
-	first := time.Duration(frames) * time.Second / time.Duration(m.audio.SampleRate)
-	return m.fragment(1, AudioTrackID, pts, first, true, FlagsSync, data), nil
+	d := time.Duration(m.aacFrames) * time.Second / time.Duration(m.audio.SampleRate)
+	return m.fragment(1, AudioTrackID, pts, d, true, true, FlagsSync, data), nil
 }
 
 func hasSPS(nalus [][]byte) bool {
@@ -155,14 +174,16 @@ func hasSPS(nalus [][]byte) bool {
 	return false
 }
 
-// fragment rebases pts, estimates the duration and builds moof+mdat.
-func (m *Muxer) fragment(idx int, track uint32, pts, first time.Duration, key bool, flags uint32, data []byte) Fragment {
+// fragment rebases pts, estimates the duration and builds moof+mdat. The
+// duration is first for the track's first sample, and for every sample
+// when fixed; otherwise the time since the track's last sample.
+func (m *Muxer) fragment(idx int, track uint32, pts, first time.Duration, fixed, key bool, flags uint32, data []byte) Fragment {
 	if !m.haveBase {
 		m.base, m.haveBase = pts, true
 	}
 	t := &m.tracks[idx]
 	dur := first
-	if t.started {
+	if t.started && !fixed {
 		dur = pts - t.lastPTS
 	}
 	dur = min(max(dur, minSampleDuration), maxSampleDuration)
@@ -170,6 +191,9 @@ func (m *Muxer) fragment(idx int, track uint32, pts, first time.Duration, key bo
 	tfdt := toTimescale(rel, t.timescale)
 	if t.started && tfdt <= t.lastTime {
 		tfdt = t.lastTime + 1
+	}
+	if fixed && t.started && tfdt < t.end {
+		tfdt = t.end // fixed-length samples never overlap
 	}
 	ticks := uint32(toTimescale(dur, t.timescale))
 	if ticks == 0 {

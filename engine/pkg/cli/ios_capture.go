@@ -1,8 +1,11 @@
 package cli
 
 // maestro-d addition. This file is not part of upstream maestro-runner.
-// Step 0 of CreateIOSDriver: a physical iPhone's or iPad's screen capture
-// through the QuickTime channel (pkg/capture/quicktime) starts before
+// Step 0 of CreateIOSDriver: a physical iPhone's or iPad's screen capture.
+// On iOS 27 or later it is the device's CoreDevice display stream
+// (pkg/capture/coredevice), which touches nothing on USB. Below 27, with
+// no version, or when the CoreDevice route is not ready on a USB device,
+// it is the QuickTime channel (pkg/capture/quicktime), which starts before
 // anything else touches the device, because starting it re-enumerates the
 // device on USB and drops every usbmux connection (WebDriverAgent's
 // included). Capture runs only when RunConfig.ScreenCapture asks for it:
@@ -22,12 +25,16 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture"
+	"github.com/devicelab-dev/maestro-runner/pkg/capture/coredevice"
 	"github.com/devicelab-dev/maestro-runner/pkg/capture/quicktime"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
@@ -35,13 +42,18 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
-// iosCaptureDevice is a device's capture on the process's helper
-// (*quicktime.Device).
+// iosCaptureDevice is a device's capture: on the process's QuickTime
+// helper (*quicktime.Device) or the device's CoreDevice display stream
+// (*coredevice.Device).
 type iosCaptureDevice interface {
 	Session() *capture.Session
-	Wait(ctx context.Context) quicktime.Result
+	Wait(ctx context.Context) capture.StartResult
 	Close()
 }
+
+// iosCoreDeviceMajor is the first iOS major version whose display stream
+// Mason captures.
+const iosCoreDeviceMajor = 27
 
 // Seams the tests replace.
 var (
@@ -51,6 +63,11 @@ var (
 	iosCaptureOpen = func(udid, name string) iosCaptureDevice { return quicktime.Open(udid, name) }
 	iosCaptureNow  = time.Now
 	iosCaptureWait = time.Sleep
+	// iosCoreDeviceOpen opens a device's CoreDevice display stream.
+	iosCoreDeviceOpen = func(udid string) iosCaptureDevice { return coredevice.Open(udid) }
+	// iosDevicectlInfo reads a device's OS version and model when lockdown
+	// cannot: the device is not on USB, or lockdown gave no version.
+	iosDevicectlInfo = wdadriver.DevicectlDeviceInfo
 )
 
 // The re-listing wait after a capture start re-enumerated the device.
@@ -109,7 +126,11 @@ func (k *keptCaptures) put(udid string, dev iosCaptureDevice) bool {
 			go k.end(udid, kc)
 		}
 	})
-	logger.Info("capture %s: kept running for the next attach (stopping it would re-enumerate the Mac's USB iOS devices)", udid)
+	if sess.Mode() == capture.AlwaysOn {
+		logger.Info("capture %s: kept running for the next attach (stopping it would re-enumerate the Mac's USB iOS devices)", udid)
+	} else {
+		logger.Info("capture %s: kept for the next attach while its stream runs", udid)
+	}
 	return true
 }
 
@@ -165,22 +186,59 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 		printSetupSuccess("Screen capture already running (kept since the last detach)")
 		return c
 	}
-	entry, ok, err := usbEntry(udid)
-	switch {
-	case err != nil:
+	entry, onUSB, err := usbEntry(udid)
+	if err != nil {
 		c.err = &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "usbmuxd: " + err.Error()}
 		return c
-	case !ok:
+	}
+	var values goios.GetAllValuesResponse
+	var class, version string
+	if onUSB {
+		if values, err = iosGetValues(entry); err != nil {
+			c.err = &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "lockdown: " + err.Error()}
+			return c
+		}
+		class, version = values.Value.DeviceClass, values.Value.ProductVersion
+	}
+	if !onUSB || iosMajor(version) == 0 {
+		if info, err := iosDevicectlInfo(udid); err != nil {
+			logger.Info("capture %s: devicectl: %v", udid, err)
+		} else {
+			if iosMajor(version) == 0 {
+				version = info.OSVersion
+			}
+			if class == "" {
+				class = modelClass(info.Model)
+			}
+		}
+	}
+	announced := false
+	if iosMajor(version) >= iosCoreDeviceMajor && (class == "iPhone" || class == "iPad") {
+		printSetupStep("Starting screen capture...")
+		announced = true
+		dev := iosCoreDeviceOpen(udid)
+		res := dev.Wait(context.Background())
+		if res.Err == nil {
+			c.dev = dev
+			logger.Info("capture %s: CoreDevice display stream (iOS %s)", udid, version)
+			printSetupSuccess("Screen capture started (match: " + res.Match + ")")
+			return c
+		}
+		dev.Close()
+		if !onUSB {
+			c.err = res.Err
+			logger.Warn("capture %s: %v; the device attaches without screen capture", udid, res.Err)
+			printSetupWarning("Screen capture unavailable: " + res.Err.Error())
+			return c
+		}
+		logger.Info("capture %s: CoreDevice route not ready (%s); using the QuickTime channel", udid, coreDeviceReason(res.Err))
+	}
+	if !onUSB {
 		c.err = &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "not connected over USB"}
 		logger.Info("capture %s: skipped, not connected over USB", udid)
 		return c
 	}
-	values, err := iosGetValues(entry)
-	if err != nil {
-		c.err = &capture.Unavailable{Reason: capture.ReasonNoCaptureDevice, Message: "lockdown: " + err.Error()}
-		return c
-	}
-	switch class := values.Value.DeviceClass; class {
+	switch class {
 	case "iPhone", "iPad":
 	default:
 		c.err = &capture.Unavailable{Reason: capture.ReasonUnsupportedPlatform, Message: "screen capture supports iPhones and iPads, not " + class}
@@ -188,7 +246,9 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 		return c
 	}
 
-	printSetupStep("Starting screen capture...")
+	if !announced {
+		printSetupStep("Starting screen capture...")
+	}
 	c.dev = iosCaptureOpen(udid, values.Value.DeviceName)
 	res := c.dev.Wait(context.Background())
 	if res.Err != nil {
@@ -204,6 +264,37 @@ func startIOSCapture(cfg *RunConfig, udid string, isSimulator bool) *iosCapture 
 		waitForRelisting(udid, res.At)
 	}
 	return c
+}
+
+// coreDeviceReason is why the CoreDevice route is not ready, without the
+// Unavailable's prefixes.
+func coreDeviceReason(err error) string {
+	var u *capture.Unavailable
+	if errors.As(err, &u) {
+		return strings.TrimPrefix(u.Message, "CoreDevice: ")
+	}
+	return err.Error()
+}
+
+// iosMajor is an iOS version's major number, or 0 when it has none.
+func iosMajor(version string) int {
+	major, _, _ := strings.Cut(strings.TrimSpace(version), ".")
+	n, err := strconv.Atoi(major)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// modelClass is a product type's device class: "iPhone16,1" is an
+// iPhone, "iPad14,3" an iPad.
+func modelClass(model string) string {
+	for _, class := range []string{"iPhone", "iPad"} {
+		if strings.HasPrefix(model, class) {
+			return class
+		}
+	}
+	return model
 }
 
 // usbEntry finds the device's usbmux entry over USB.

@@ -217,3 +217,41 @@ func TestSetSampleDuration(t *testing.T) {
 		}
 	}
 }
+
+// An AAC sample lasts its frame length from the AudioSpecificConfig, every
+// time: 480 for ELD with frameLengthFlag set (a gap after it stays a gap,
+// and a sample due inside the last one starts at its end), 960 for LC with
+// it set, 512 for ELD without it, and 1024 when the config is too short to
+// read.
+func TestFragment_AACFrameLength(t *testing.T) {
+	video, _ := clip(t, fixtureClip)
+	frame := func(rate int) time.Duration { return time.Duration(rate) * time.Second / 48000 }
+	for _, tc := range []struct {
+		name string
+		asc  []byte
+		want uint32
+	}{
+		{"eld480", []byte{0xF8, 0xE6, 0x50, 0x00}, 480},
+		{"eld512", []byte{0xF8, 0xE6, 0x40, 0x00}, 512},
+		{"lc960", []byte{0x11, 0x94}, 960},
+		{"short", []byte{0xF8, 0xE6}, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := fmp4.NewMuxer(video, &fmp4.Audio{Codec: fmp4.CodecAAC, SampleRate: 48000, Channels: 2, ASC: tc.asc}, 15)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := time.Duration(tc.want)
+			a1, _ := m.Audio(0, []byte{1})
+			a2, _ := m.Audio(frame(int(n))*10, []byte{2}) // nine frames missing
+			a3, _ := m.Audio(frame(int(n))*10+frame(int(n))/2, []byte{3})
+			i1, i2, i3 := readFragment(t, a1.Bytes), readFragment(t, a2.Bytes), readFragment(t, a3.Bytes)
+			if i1.duration != tc.want || i2.duration != tc.want || i3.duration != tc.want {
+				t.Errorf("durations %d %d %d, want %d", i1.duration, i2.duration, i3.duration, tc.want)
+			}
+			if i2.tfdt != uint64(tc.want)*10 || i3.tfdt != uint64(tc.want)*11 {
+				t.Errorf("tfdt %d %d, want %d %d", i2.tfdt, i3.tfdt, tc.want*10, tc.want*11)
+			}
+		})
+	}
+}

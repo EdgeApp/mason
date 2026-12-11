@@ -109,7 +109,8 @@ https://hub-a.example:7433/v1/viewer#device=<id>@hub-b&token=<token>&lease=<leas
   1.5× until it is within 0.6 s; more than 3 s behind (after a reconnect,
   or a still screen's single long frame), it seeks.
   When the stream's audio cannot play in a browser (iOS sends LPCM, `ipcm`
-  or `fpcm`) it asks again without audio.
+  or `fpcm`, on the QuickTime route and AAC-ELD, `mp4a.40.39`, on the
+  CoreDevice route) it asks again without audio.
 - **Audio.** The video starts muted, with `autoplay` and `playsinline`,
   which Chrome allows without a click. When the stream has audio the
   browser can play, an **Unmute** button turns it on.
@@ -250,7 +251,8 @@ on-demand capture stopping because nobody watches is not published.
 | --- | --- |
 | `uiautomator2`, `devicelab` (Android devices and emulators) | [scrcpy-server](#android), on demand: H.264 at up to the requested `fps`, AAC audio on Android 11 and later |
 | `mock` | an embedded 640×360 H.264 clip with AAC audio, looped at the requested `fps` (`FPS` is a ceiling); used by the tests and the viewer's checks |
-| `wda`, a physical iPhone or iPad on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
+| `wda`, a physical iPhone or iPad on iOS 27 or later on a macOS host, over USB or a network tunnel | The device's CoreDevice display stream ([below](#coredevice-display-stream-ios-27-and-later)): its own H.264 at the panel's size, about 50–60 fps while the screen changes and for about 7 s after, then nothing while it is still (`X-Maestro-Fps: device`; `fps` is advisory), and its audio as stereo AAC-ELD at 48 kHz (`mp4a.40.39`). On demand: it runs while a stream or recording needs it, and 10 s after the last one |
+| `wda`, a physical iPhone or iPad below iOS 27 (or whose CoreDevice route is not ready) on a macOS host, over USB | Apple's QuickTime screen-capture channel through the capture helper ([below](#iphones-and-ipads)): the device's own H.264 at about 60 fps (`X-Maestro-Fps: device`; `fps` is advisory) and LPCM audio as the device delivers it (48 kHz, 2 channels, 16-bit integer as `ipcm` or 32-bit float as `fpcm`). Always on while the device is attached |
 | `wda`, an iOS simulator | `CAPTURE_UNAVAILABLE` `simulator`; `--record` still records through `simctl io recordVideo`, and the recording steps stay unsupported |
 | `wda` on tvOS; `devicelab` (iOS simulators), `appium` | `CAPTURE_UNAVAILABLE` `unsupported-platform` |
 | `cdp` (web) | `CAPTURE_UNAVAILABLE` `unsupported-platform`; the recording steps record its screencast through FFmpeg ([Recording the browser](#recording-the-browser)) |
@@ -328,11 +330,110 @@ beyond that jar:
 
 ## iPhones and iPads
 
-On a macOS host, attaching a physical iPhone or iPad over USB starts its
-screen capture before anything else touches the device, and keeps it
-running until the device is detached. Frames nobody watches are dropped.
+On a macOS host, each attach picks one of two routes for a physical
+iPhone or iPad:
+
+- **iOS 27 or later: the CoreDevice display stream.** The version comes
+  from lockdown when the device is on USB, and from `devicectl` when it is
+  not (or lockdown gives none). The attach checks that the device's
+  display service answers and offers its primary display, and the daemon
+  log says `capture <udid>: CoreDevice display stream (iOS 27.0)`. Nothing
+  touches USB, the capture helper never starts, and the stream runs only
+  while a stream or a recording needs it.
+- **Below iOS 27, or with no version: the QuickTime channel**, as below.
+  A USB device on iOS 27 whose CoreDevice route is not ready (no tunnel,
+  no display service) takes it too, and the log says
+  `capture <udid>: CoreDevice route not ready (…); using the QuickTime
+  channel`. A device that is not on USB has no QuickTime route: when its
+  CoreDevice route is not ready, the attach answers `no-capture-device`
+  with the reason.
+
+A CoreDevice capture that is lost after the attach never turns into a
+QuickTime one, which would re-enumerate the device under WebDriverAgent;
+the next stream or recording starts the display stream again.
+
+On the QuickTime route, attaching over USB starts the device's screen
+capture before anything else touches the device, and keeps it running
+until the device is detached. Frames nobody watches are dropped.
 Streams, the viewer, `--record` and the recording steps all read that
 one capture.
+
+### CoreDevice display stream (iOS 27 and later)
+
+iOS 27 serves its displays to the Mac as an RTP stream, the one Xcode's
+Device Hub shows, over the CoreDevice tunnel macOS keeps to each paired
+device (over USB or Wi-Fi). The daemon talks to the device's display
+service itself (`com.apple.coredevice.displayservice`), receives the
+device's own H.264 on a UDP socket at the Mac's end of the tunnel, and
+sends the device the receiver reports it needs.
+
+**Prerequisites.** A Mac with Xcode 27, the device paired and trusted,
+in Developer Mode, with its developer disk image mounted (Xcode mounts
+it the first time it sees the device; installing WebDriverAgent does
+too). No Camera approval, no capture helper, and no USB configuration
+switch: the [Camera approval](#camera-approval),
+[USB re-enumeration](#usb-re-enumeration-and-the-attach-order) and
+[one process per Mac](#one-capture-enabled-process-per-mac) sections
+below are the QuickTime route's alone.
+
+**Frames.** The stream is the panel's native size, to the even pixel
+(1178×2556 on an iPhone 15, whose panel is 1179×2556). The device codes
+whole macroblocks (1184×2576) and leaves the padding black without saying
+so; the daemon reads the panel's size from the device
+(`com.apple.coredevice.deviceinfo`) and writes the crop into the stream's
+SPS. About 50–60 fps while the screen changes and for about 7 s
+after, as the device refines the picture, then no frames while it is
+still. The device sends a keyframe only when asked, so a new viewer or
+recording asks for one when the last is over a second old, and gets it
+within about 40 ms; a fresher one is replayed as on the other routes.
+After a lost packet the daemon asks again every 0.5 s, and restarts the
+stream when two asks go unanswered (at most once every 15 s); the stream's
+timeline carries on across the restart.
+
+**Orientation.** The stream always carries the panel's portrait frame,
+however the interface is turned. The daemon reads the turn from the
+device (`com.apple.coredevice.deviceinfo`) before the stream starts and
+every 2 s, and the MP4's track matrix carries it, so the viewer, FFmpeg
+and QuickTime Player show the screen upright. A turn mid-stream sends a
+new init segment before the next keyframe. Browsers keep a video's size
+from its first init segment, so the viewer opens the stream again at the
+new one; another Media Source Extensions player needs to do the same. A
+recording keeps the orientation it started in.
+
+**Audio.** A stream or recording that asks for audio gets the device's
+own: stereo AAC-ELD at 48 kHz in 10 ms frames (`mp4a.40.39`), from a
+second media session the daemon starts beside the display stream. Its
+first frame is placed on the video's timeline as it arrives. In silence
+the device sends a frame only about every half second, and the track
+keeps those gaps. FFmpeg and QuickTime
+Player play it; Chrome's Media Source Extensions do not, so the viewer
+plays the video alone (see [Audio in browsers](#audio-in-browsers)). When
+the device refuses the audio session, the stream is video only
+(`X-Maestro-Audio: false`) and the daemon log says why.
+
+**Cost.** Measured on the same M1 Max MacBook Pro with an iPhone 15 on
+iOS 27.2.1, streaming at `fps=15` for 60 s while Settings scrolled
+(24 swipes): the daemon averaged 0.8% of one core (0.3% attached with no
+stream), with no helper process. On the device, `avconferenced`, which
+encodes the stream, took about 37% of one core, and Instruments' total
+load was 148% summed over the six cores, against 105% for the same
+swipes with no stream. The video ran at about 0.46 Mb/s, the audio (a
+1 kHz tone) at about 0.30 Mb/s.
+
+**Xcode's Device Hub.** The device serves its display stream to one
+client at a time. Opening the device's screen in Xcode's Device Hub takes
+it: the daemon's stream ends with `capture-lost` "another client (Xcode
+Device Hub) took the device's screen stream". Close the Device Hub's
+screen view, then open the stream again.
+
+**One service-directory handshake per device.** The daemon reads the
+device's service list once per tunnel and opens every later connection
+through the ports it read. A second handshake while a connection to the
+device is open makes macOS's CoreDeviceService lose the device until it
+restarts: every `devicectl` call then takes 20 s or more and fails with
+"Failed to allocate RSD device", and Xcode loses the device too. So
+capture each iOS 27 device from one Mason process. If it happens,
+`pkill -x CoreDeviceService` (it starts again on demand) brings it back.
 
 ### The capture helper
 
@@ -373,6 +474,8 @@ Xcode) keeps the approval; an ad-hoc signed helper asks again after every
 rebuild.
 
 ### Camera approval
+
+This and the next two sections apply to the QuickTime route only.
 
 macOS treats screen capture of a USB iPhone as a camera, so the helper
 needs Camera access. The first time a Mac's helper starts, macOS shows
@@ -531,7 +634,9 @@ attaches deliver each channel's samples one after the other
 copying every sample bit for bit. It never converts a sample, so the
 format can differ from one attach to the next; the daemon log's
 `capture <udid>: audio lpcm …` line names the one an attach got. FFmpeg plays both, and VLC and QuickTime Player play `ipcm`;
-browsers play neither. The viewer therefore asks an iPhone's
+browsers play neither. On iOS 27 and later the audio is AAC-ELD
+(`mp4a.40.39`), which FFmpeg and QuickTime Player play and Chrome's Media
+Source Extensions refuse. The viewer therefore asks an iPhone's
 stream without audio, and the HTML report's `<video>` plays an iPhone
 recording's video and ignores its audio track.
 
@@ -547,7 +652,13 @@ statuses.
 | `helper-failed` "build the capture helper" | `swiftc:` or `codesign:` errors | install Xcode's command-line tools; unlock the login keychain that holds the signing identity, or set `MAESTRO_D_CAPTURE_SIGN_IDENTITY=-` |
 | `helper-failed` "did not connect" | "capture helper relaunched within 10 s" | another helper is being torn down; attach again after a few seconds |
 | `helper-failed` "did not start capturing within 15 s" | `capture <udid>: device found` without `capturing` | unlock the device and wake its screen; the capture sends nothing while the display is off |
-| `no-capture-device` "not connected over USB" | — | connect the device with a cable; Wi-Fi and CoreDevice network links cannot capture |
+| `no-capture-device` "not connected over USB" | — | below iOS 27, connect the device with a cable: the QuickTime route needs USB |
+| `no-capture-device` "CoreDevice: no CoreDevice tunnel to …" | `xcrun devicectl list devices` does not show it `connected` | unlock the device and keep it near the Mac; on USB the attach uses the QuickTime route instead |
+| `no-capture-device` "CoreDevice: … does not offer com.apple.coredevice.displayservice" | — | mount the developer disk image: open Xcode's Devices window with the device connected, or attach once with WebDriverAgent installing |
+| `no-capture-device` "CoreDevice: no answer from the device's display service within 10s" | `devicectl` calls slow | `pkill -x CoreDeviceService`, then attach again ([one handshake per device](#coredevice-display-stream-ios-27-and-later)) |
+| `capture-lost` "another client (Xcode Device Hub) took the device's screen stream" | — | close the Device Hub's screen view for the device, then open the stream again |
+| `capture-lost` "the device sent nothing for 20s" | — | the tunnel dropped: unlock the device, check `xcrun devicectl list devices`; the next stream starts again |
+| `helper-failed` "the device refused the display stream: … (9022)" | — | the device's camera or microphone is in use by another app or client; close it |
 | `no-capture-device` "did not appear within 10 s" | — | unlock the device, trust the Mac, reconnect the cable |
 | `ambiguous-device-name` | — | give each device a unique name (Settings → General → About → Name) |
 | `capture-lost` | "capture helper pid … exited" | detach and attach again; another process starting or stopping capture on the Mac also causes it ([one per Mac](#one-capture-enabled-process-per-mac)) |

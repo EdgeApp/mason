@@ -43,6 +43,7 @@ type Recorder struct {
 	offset   int64
 	index    map[uint32][]fmp4.IndexEntry
 	held     map[uint32]Chunk // each track's newest fragment, not yet written
+	inited   bool             // the first init segment is written
 	writeErr error
 
 	stopMu  sync.Mutex
@@ -121,7 +122,9 @@ func (r *Recorder) loop() {
 	}
 }
 
-// write retimes chunks and appends them to the file. The muxer can only
+// write retimes chunks and appends them to the file. Only the first init
+// segment is written: a recording keeps the orientation it started in,
+// since a player reads one moov. The muxer can only
 // estimate a sample's duration from the gap before it (clamped to a
 // second), so a sample after a still screen overlapped the next one or
 // left a hole; holding each track's newest fragment until the next one
@@ -129,7 +132,10 @@ func (r *Recorder) loop() {
 func (r *Recorder) write(chunks []Chunk) {
 	for _, c := range chunks {
 		if c.Init {
-			r.put(c)
+			if !r.inited {
+				r.inited = true
+				r.put(c)
+			}
 			continue
 		}
 		prev, ok := r.held[c.Track]

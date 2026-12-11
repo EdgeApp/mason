@@ -225,7 +225,9 @@ func (s *Session) Start(opts Options) error {
 // edge (of the video: the newest video packet's time plus the time since),
 // so playback starts at the join instead of replaying the seconds
 // since that keyframe; no audio is cached (audio starts with the first
-// live packet).
+// live packet). A joiner of a running KeyframeRequester whose cached
+// keyframe is older than keyframeReplayMax (or gone) gets the configs
+// only, asks the source for a keyframe, and starts at it.
 func (s *Session) Subscribe(opts Options) (*Subscriber, error) {
 	return s.subscribe(opts, subscriberBuffer)
 }
@@ -241,6 +243,7 @@ func (s *Session) subscribe(opts Options, buffer int) (*Subscriber, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
+	joining := s.running
 	if !s.running {
 		if s.src.Mode() == AlwaysOn {
 			if s.failed {
@@ -252,7 +255,14 @@ func (s *Session) subscribe(opts Options, buffer int) (*Subscriber, error) {
 	}
 	s.stopLingerLocked()
 	audio := opts.Audio && s.runAudio
-	cached := s.cache.packets(audio, s.liveEdgeLocked())
+	edge := s.liveEdgeLocked()
+	cached := s.cache.packets(audio, edge)
+	if kr, ok := s.src.(KeyframeRequester); ok && joining {
+		if at, ok := s.cache.keyAt(); !ok || edge-at > keyframeReplayMax {
+			cached = s.cache.configs(audio)
+			kr.RequestKeyframe()
+		}
+	}
 	sub := &Subscriber{
 		s:    s,
 		ch:   make(chan Packet, buffer+len(cached)),
@@ -596,6 +606,21 @@ func (c *gopCache) add(p Packet) {
 	}
 }
 
+// keyframeReplayMax is the oldest cached keyframe a joiner of a
+// KeyframeRequester starts at; past it, the joiner asks for a new one. A
+// fresh one is kept: the device may not answer a request so soon after
+// its last keyframe (an iPhone just turned has sent one), and replaying
+// under a second of frames is harmless.
+const keyframeReplayMax = time.Second
+
+// keyAt is the cached keyframe's PTS, if there is one.
+func (c *gopCache) keyAt() (time.Duration, bool) {
+	if len(c.media) == 0 {
+		return 0, false
+	}
+	return c.media[0].PTS, true
+}
+
 // joinFrameStep is the spacing of a late joiner's cached video frames.
 const joinFrameStep = time.Millisecond
 
@@ -607,13 +632,7 @@ const joinFrameStep = time.Millisecond
 // and live packets go on at real time from edge. No audio is cached: it
 // needs no keyframe, so audio starts with the first live packet.
 func (c *gopCache) packets(audio bool, edge time.Duration) []Packet {
-	out := make([]Packet, 0, len(c.media)+2)
-	if c.video != nil {
-		out = append(out, *c.video)
-	}
-	if audio && c.audio != nil {
-		out = append(out, *c.audio)
-	}
+	out := append(make([]Packet, 0, len(c.media)+2), c.configs(audio)...)
 	video := c.media
 	if n := len(video); n > 0 {
 		// Never before the newest cached frame's own time, so live frames
@@ -623,6 +642,18 @@ func (c *gopCache) packets(audio bool, edge time.Duration) []Packet {
 			p.PTS = edge - time.Duration(n-1-i)*joinFrameStep
 			out = append(out, p)
 		}
+	}
+	return out
+}
+
+// configs returns the latest configs, the audio one only when asked for.
+func (c *gopCache) configs(audio bool) []Packet {
+	var out []Packet
+	if c.video != nil {
+		out = append(out, *c.video)
+	}
+	if audio && c.audio != nil {
+		out = append(out, *c.audio)
 	}
 	return out
 }

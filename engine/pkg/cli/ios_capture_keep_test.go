@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // fakeUSB is a Mac's USB iOS devices as usbmuxd and CoreMediaIO show
@@ -311,5 +314,100 @@ func TestIOSCapture_NoKeepCloses(t *testing.T) {
 	iosKept.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("kept %d captures", n)
+	}
+}
+
+// onDemandSource is a CoreDevice-like source: on demand, running until
+// cancelled.
+type onDemandSource struct{}
+
+func (onDemandSource) Mode() capture.Mode { return capture.OnDemand }
+func (onDemandSource) FPSControl() bool   { return false }
+func (onDemandSource) Run(ctx context.Context, _ capture.Options, _ func(capture.Packet)) error {
+	<-ctx.Done()
+	return nil
+}
+
+// An idle CoreDevice session (no stream or recording) is closed at detach,
+// and the next attach opens a new one: opening it touches nothing on USB.
+func TestIOSCapture_CoreDeviceIdleClosedAtDetach(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.version = "27.0"
+	f.cd.sess = capture.NewSession(onDemandSource{})
+	t.Cleanup(f.cd.sess.Close)
+	_, cleanup := attachPhone(t, capturePhone, true)
+	cleanup()
+	if f.log.count("cd-close") != 1 {
+		t.Fatalf("calls %s", f.log)
+	}
+	if iosKept.take(capturePhone) != nil {
+		t.Fatal("an idle session was kept")
+	}
+	_, cleanup = attachPhone(t, capturePhone, true)
+	cleanup()
+	if f.log.count("cd-open") != 2 || f.log.count("open") != 0 {
+		t.Fatalf("calls %s", f.log)
+	}
+}
+
+// A CoreDevice session streaming at detach ends its subscribers and is
+// kept; the next attach reuses it without opening anything.
+func TestIOSCapture_CoreDeviceStreamingKept(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.version = "27.0"
+	f.cd.sess = capture.NewSession(onDemandSource{})
+	t.Cleanup(f.cd.sess.Close)
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	if err := logger.Init(logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	driver, cleanup := attachPhone(t, capturePhone, true)
+	sess, err := core.Unwrap(driver).(core.Capturer).Capture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := sess.Subscribe(capture.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, sess, capture.StateCapturing)
+	cleanup()
+	if _, open := <-sub.Packets(); open {
+		t.Fatal("the subscriber was not ended")
+	}
+	if f.log.count("cd-close") != 0 {
+		t.Fatalf("closed: %s", f.log)
+	}
+	// The QuickTime reason (re-enumeration) is not this route's.
+	if b, _ := os.ReadFile(logPath); !strings.Contains(string(b), "kept for the next attach while its stream runs") ||
+		strings.Contains(string(b), "re-enumerate") {
+		t.Fatalf("log:\n%s", b)
+	}
+	driver, cleanup = attachPhone(t, capturePhone, true)
+	defer func() {
+		cleanup()
+		if kept := iosKept.take(capturePhone); kept != nil {
+			kept.Close()
+		}
+	}()
+	again, err := core.Unwrap(driver).(core.Capturer).Capture()
+	if err != nil || again != sess || f.log.count("cd-open") != 1 {
+		t.Fatalf("reuse: %v %v, calls %s", again == sess, err, f.log)
+	}
+}
+
+func waitState(t *testing.T, s *capture.Session, want capture.State) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if st, _ := s.State(); st == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			st, _ := s.State()
+			t.Fatalf("state %v, want %v", st, want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

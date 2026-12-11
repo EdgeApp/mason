@@ -1,6 +1,7 @@
 package probetest_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,5 +25,20 @@ func TestProbe(t *testing.T) {
 	}
 	if r.Duration() != 0 { // a raw H.264 stream has no container duration
 		t.Errorf("duration %q", r.Format.Duration)
+	}
+	if rot, ok := s.Rotation(); ok || rot != 0 {
+		t.Errorf("a raw stream has a display matrix: %v", rot)
+	}
+}
+
+// Rotation is the first side data that carries one, as ffprobe's JSON has
+// it.
+func TestStreamRotation(t *testing.T) {
+	var r probetest.Result
+	if err := json.Unmarshal([]byte(`{"streams":[{"codec_name":"h264","side_data_list":[{"side_data_type":"Other"},{"rotation":-90}]}]}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if rot, ok := r.Streams[0].Rotation(); !ok || rot != -90 {
+		t.Fatalf("rotation %v %v", rot, ok)
 	}
 }

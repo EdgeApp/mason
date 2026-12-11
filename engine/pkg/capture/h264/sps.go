@@ -33,13 +33,33 @@ func HighProfile(p byte) bool {
 
 // ParseSPS reads an SPS NAL unit.
 func ParseSPS(nalu []byte) (SPS, error) {
+	s, _, err := parseSPS(nalu)
+	return s, err
+}
+
+// spsLayout is where an SPS keeps its frame cropping, for CropSPS: the
+// bit offset of frame_cropping_flag in the RBSP after the 4 header bytes,
+// the flag, the coded size, and the crop units (H.264 7-19 to 7-22).
+type spsLayout struct {
+	rbsp                    []byte
+	cropFlagPos             int
+	cropped                 bool
+	codedWidth, codedHeight int
+	cropX, cropY            int
+	mbHeight                int // a macroblock's height in frame lines: 16, or 32 for fields
+	afterCrop               int // the bit after the crop fields
+}
+
+func parseSPS(nalu []byte) (SPS, spsLayout, error) {
 	var s SPS
+	var l spsLayout
 	if len(nalu) < 4 || NALType(nalu) != NALSPS {
-		return s, fmt.Errorf("h264: not an SPS (%d bytes)", len(nalu))
+		return s, l, fmt.Errorf("h264: not an SPS (%d bytes)", len(nalu))
 	}
 	s.Profile, s.Compat, s.Level = nalu[1], nalu[2], nalu[3]
 	s.ChromaFormat, s.BitDepthLuma, s.BitDepthChroma = 1, 8, 8
-	r := &bitReader{b: unescape(nalu[4:])}
+	l.rbsp = unescape(nalu[4:])
+	r := &bitReader{b: l.rbsp}
 	r.ue() // seq_parameter_set_id
 	separateColourPlane := false
 	if HighProfile(s.Profile) {
@@ -89,11 +109,14 @@ func ParseSPS(nalu []byte) (SPS, error) {
 	}
 	r.bit() // direct_8x8_inference_flag
 	var cropL, cropR, cropT, cropB int
+	l.cropFlagPos = r.pos
 	if r.bit() == 1 {
+		l.cropped = true
 		cropL, cropR, cropT, cropB = int(r.ue()), int(r.ue()), int(r.ue()), int(r.ue())
 	}
+	l.afterCrop = r.pos
 	if r.err != nil {
-		return s, r.err
+		return s, l, r.err
 	}
 	// Crop units (H.264 7-19 to 7-22).
 	cropX, cropY := 1, 2-frameMBsOnly
@@ -107,9 +130,11 @@ func ParseSPS(nalu []byte) (SPS, error) {
 		}
 		cropX, cropY = subW, subH*(2-frameMBsOnly)
 	}
-	s.Width = widthMBs*16 - cropX*(cropL+cropR)
-	s.Height = (2-frameMBsOnly)*heightMapUnits*16 - cropY*(cropT+cropB)
-	return s, nil
+	l.codedWidth, l.codedHeight = widthMBs*16, (2-frameMBsOnly)*heightMapUnits*16
+	l.cropX, l.cropY, l.mbHeight = cropX, cropY, 16*(2-frameMBsOnly)
+	s.Width = l.codedWidth - cropX*(cropL+cropR)
+	s.Height = l.codedHeight - cropY*(cropT+cropB)
+	return s, l, nil
 }
 
 // unescape removes emulation-prevention bytes (00 00 03 → 00 00).

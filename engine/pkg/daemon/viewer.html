@@ -238,13 +238,28 @@ function makeRetimer(emit) {
 }
 // retimer:end
 
+// turn:begin
+// makeInitWatch returns a check that is true for a stream's second and
+// later init segment (moov). The daemon sends one when the device's
+// display turns, carrying the new rotation; a browser keeps the video's
+// size from the first one, so the turned picture would be squeezed into
+// the old box. The viewer opens the stream again instead, which starts at
+// the new init segment and a fresh keyframe.
+function makeInitWatch() {
+  let inits = 0
+  return (box) => box.length >= 8 && String.fromCharCode(box[4], box[5], box[6], box[7]) === 'moov' && ++inits > 1
+}
+// turn:end
+
 // play:begin
 // play appends the response's chunks to a SourceBuffer until it ends, and
 // always cancels the response before it returns, so a reconnect never
 // leaves the old request open (the daemon would keep writing into it, and
 // a browser allows only six connections to one host). It stops with an
 // error when playback fails: an append the buffer refuses, a decode error
-// (video.error) or a MediaSource that is no longer open.
+// (video.error) or a MediaSource that is no longer open. It returns
+// 'turned' at a later init segment (makeInitWatch), for run to open the
+// stream again at once.
 async function play(s) {
   const ms = new MediaSource()
   let failed = ''
@@ -298,7 +313,10 @@ async function play(s) {
         }
       }
     }
+    const laterInit = makeInitWatch()
+    let turned = false
     const retimer = makeRetimer((b) => {
+      if (turned || (turned = laterInit(b))) return
       queue.push(b)
     })
     // seekLive keeps playback at the live edge of the newest buffered range
@@ -347,6 +365,7 @@ async function play(s) {
       if (failed) throw new Error(failed)
       if (r.done) break
       retimer.push(r.value)
+      if (turned) return 'turned'
       pump()
       if (!started) {
         started = true
@@ -376,7 +395,7 @@ async function run() {
       if (s.error) {
         setError(s.error)
       } else {
-        await play(s)
+        if ((await play(s)) === 'turned') continue
       }
     } catch (err) {
       setError(String((err && err.message) || err))

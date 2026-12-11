@@ -65,6 +65,8 @@ testdata/
 !/pkg/hub/testdata/
 # maestro-d: the Android keyboard dumps ParseAndroidIME is tested on
 !/pkg/core/testdata/
+# Mason's engine: the CoreDevice display-service exchanges, recorded from a device
+!/pkg/capture/coredevice/testdata/
 docs_local/
 research/
 examples/
