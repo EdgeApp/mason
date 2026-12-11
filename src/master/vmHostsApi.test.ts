@@ -6,6 +6,7 @@ import { localOperator } from './roles.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { VmHost } from '../vmhost/host.js'
+import type { HostResources } from '../vmhost/capacity.js'
 import { VM_HOSTS_PATH, vmHostTartPath } from '../shared/api/vmHosts.js'
 
 describe('/api/v2/cloud/vm-hosts', function () {
@@ -28,7 +29,7 @@ describe('/api/v2/cloud/vm-hosts', function () {
           name: 'kefir',
           workerOptions: {
             helperSocket: socket,
-            helper: async (op) => {
+            helper: async (op): Promise<unknown> => {
               if (op !== 'tart.install') return null
               tart.installed = true
               return {
@@ -40,14 +41,14 @@ describe('/api/v2/cloud/vm-hosts', function () {
             vmHost: new VmHost({
               dir: path.join(dir, 'vmhost'),
               tart: tart.cli(),
-              resources: () => ({
+              resources: (): HostResources => ({
                 cores: 10,
                 memoryMb: 65536,
                 diskGb: 994,
                 freeDiskGb: 290,
               }),
-              brew: () => true,
-              sleep: async () => undefined,
+              brew: (): boolean => true,
+              sleep: async (): Promise<void> => undefined,
             }),
           },
         },

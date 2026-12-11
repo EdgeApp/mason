@@ -48,17 +48,18 @@ function worker(
       },
     },
   })
-  let link: Link | undefined
+  // The worker's link to its master, once made.
+  const held: { link?: Link } = {}
   const runtime: WorkerRuntime = new WorkerRuntime({
     dir,
     db: new DatabaseSync(path.join(dir, 'worker.sqlite')),
     version: '2.5.0',
-    link: () => link,
+    link: () => held.link,
     assignment: () => undefined,
     helperSocket: socket,
     helperWatchMs: 60_000,
     systemRun: async () => ({ code: 1, stdout: '', stderr: 'not here' }),
-    helper: async (op) => {
+    helper: async (op): Promise<unknown> => {
       helperOps.push(op)
       if (op !== 'tart.install') return null
       if (options.installFails != null) throw new Error(options.installFails)
@@ -86,7 +87,7 @@ function worker(
           }),
         }),
   })
-  link = new Link(b, {
+  held.link = new Link(b, {
     localRole: 'worker',
     peerRole: 'master',
     dialer: false,

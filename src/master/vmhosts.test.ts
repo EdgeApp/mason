@@ -6,7 +6,7 @@ import path from 'node:path'
 import { after, describe, it } from 'mocha'
 import { Link, type MethodTable } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
-import type { TartFacts } from '../shared/api/vmHosts.js'
+import type { TartFacts, VmHostFacts } from '../shared/api/vmHosts.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { VmHost } from '../vmhost/host.js'
 import { vmHostMethods } from '../worker/vmhost.js'
@@ -57,9 +57,9 @@ function node(options: { hosts?: boolean } = {}): {
       path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhosts-'),
     ),
     tart: tart.cli(),
-    resources: () => resources,
-    brew: () => true,
-    sleep: async () => undefined,
+    resources: (): typeof resources => resources,
+    brew: (): boolean => true,
+    sleep: async (): Promise<void> => undefined,
   })
   const changes: number[] = []
   const installs: number[] = []
@@ -118,17 +118,22 @@ describe('VM hosts on the master', () => {
     ])
     const hosts = new VmHosts({
       nodes: {
-        list: () => [
+        list: (): Array<{
+          fingerprint: string
+          name: string
+          role: string
+        }> => [
           { fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' },
           { fingerprint: 'fp-away', name: 'away', role: 'worker' },
           { fingerprint: 'fp-linux', name: 'linux', role: 'worker' },
           { fingerprint: 'fp-new', name: 'new', role: 'worker' },
           { fingerprint: 'fp-host', name: 'host', role: 'host' },
         ],
-        link: (fingerprint) =>
+        link: (fingerprint): Link | undefined =>
           fingerprint === 'fp-kefir' ? online.master : undefined,
       },
-      inventory: (fingerprint) => stored.get(fingerprint),
+      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
+        stored.get(fingerprint),
     })
     const views = await hosts.list()
     assert.deepEqual(
@@ -155,12 +160,15 @@ describe('VM hosts on the master', () => {
     // A host that does not answer in time is listed with what it reported.
     const silent = new VmHosts({
       nodes: {
-        list: () => [
-          { fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' },
-        ],
-        link: () => node({ hosts: false }).master,
+        list: (): Array<{
+          fingerprint: string
+          name: string
+          role: string
+        }> => [{ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }],
+        link: (): Link => node({ hosts: false }).master,
       },
-      inventory: (fingerprint) => stored.get(fingerprint),
+      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
+        stored.get(fingerprint),
       factsTimeoutMs: 1000,
     })
     assert.equal((await silent.list())[0]!.facts.freeCores, 9)

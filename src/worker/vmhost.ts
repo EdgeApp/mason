@@ -59,15 +59,15 @@ export function vmHostMethods(
   return {
     requests: {
       'vmhost.facts': async () => await host().facts(),
-      'vmhost.installTart': async () => {
+      'vmhost.installTart': async (): Promise<unknown> => {
         host()
         return await service.installTart()
       },
-      'vmhost.pull': async (params) => {
+      'vmhost.pull': async (params): Promise<unknown> => {
         await host().pull(text(params, 'image'))
         return await service.changed()
       },
-      'vmhost.create': async (params) => {
+      'vmhost.create': async (params): Promise<unknown> => {
         const image = field(params, 'image')
         const from = field(params, 'from')
         try {
@@ -96,17 +96,17 @@ export function vmHostMethods(
       'vmhost.get': async (params) => await host().get(text(params, 'name')),
       'vmhost.list': async (params) =>
         await host().list(text(params, 'prefix')),
-      'vmhost.stop': async (params) => {
+      'vmhost.stop': async (params): Promise<null> => {
         await host().stop(text(params, 'name'))
         changed()
         return null
       },
-      'vmhost.destroy': async (params) => {
+      'vmhost.destroy': async (params): Promise<null> => {
         await host().destroy(text(params, 'name'))
         changed()
         return null
       },
-      'vmhost.snapshot': async (params) => {
+      'vmhost.snapshot': async (params): Promise<unknown> => {
         const made = await host().snapshot(
           text(params, 'name'),
           text(params, 'snapshot'),
@@ -114,7 +114,7 @@ export function vmHostMethods(
         changed()
         return made
       },
-      'vmhost.deleteSnapshot': async (params) => {
+      'vmhost.deleteSnapshot': async (params): Promise<null> => {
         await host().deleteSnapshot(text(params, 'snapshot'))
         return null
       },
