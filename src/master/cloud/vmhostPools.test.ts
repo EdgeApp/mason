@@ -12,6 +12,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import { LinkError } from '../../link/link.js'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeTart } from '../../test/fakeTart.js'
@@ -658,6 +659,42 @@ export async function work(ctx: Stage) {
         20_000,
         'the setup failure',
       )
+      // That machine was a clone of the pool's snapshot: it is kept until
+      // three clones in a row fail their first boot.
+      const snapshot = (pools().view().snapshots as Json[])[0]
+        .provider_id as string
+      assert.equal(fake.created.at(-1)!.from, snapshot)
+      const clones = (): number =>
+        fake.created.filter((spec) => spec.from === snapshot).length
+      const before = clones() - 1
+      for (const failures of [2, 3]) {
+        assert(fake.vms.has(snapshot), `kept after ${failures - 1}`)
+        offset += 10 * MINUTE + 1000
+        assert.equal(pools().demand('linux-local')?.serving, true)
+        await c.until(
+          () =>
+            clones() - before === failures &&
+            /failed its setup/.test(
+              pools().demand('linux-local')?.reason ?? '',
+            )
+              ? true
+              : undefined,
+          20_000,
+          `setup failure ${failures}`,
+        )
+      }
+      await c.until(
+        () => (!fake.vms.has(snapshot) ? true : undefined),
+        10_000,
+        'the snapshot is dropped',
+      )
+      assert(
+        logs.some((line) =>
+          line.includes(
+            `The linux-local snapshot failed its first boot 3 times in a row; the next machine starts from the base image`,
+          ),
+        ),
+      )
       fake.failSetup = undefined
       assert.equal(
         [...fake.vms.values()].filter((vm) => vm.snapshot !== true).length,
@@ -694,6 +731,50 @@ export async function work(ctx: Stage) {
         pools().tunnel('vm:mason-nothing', 9310),
         /No VM host machine for vm:mason-nothing/,
       )
+    })
+
+    it('U4.21 a create whose link drops leaves no VM once the host answers, and a long pull still has its time to pair', async () => {
+      offset += 10 * MINUTE + 1000
+      // The link drops while the host makes the VM: the host goes on, and
+      // is offline when the pool first tries to remove what it made.
+      let stray: string | undefined
+      fake.afterCreate = (spec): void => {
+        fake.afterCreate = undefined
+        stray = spec.name
+        fake.online = false
+        throw new LinkError('The link closed', 'closed')
+      }
+      assert.equal(pools().demand('linux-local')?.serving, true)
+      await c.until(() => stray, 10_000, 'the dropped create')
+      await c.until(
+        () =>
+          /Could not create a linux-local machine: The link closed/.test(
+            pools().demand('linux-local')?.reason ?? '',
+          )
+            ? true
+            : undefined,
+        10_000,
+        'the failure',
+      )
+      assert(fake.vms.has(stray!))
+      fake.online = true
+      await c.until(
+        () => (!fake.vms.has(stray!) ? true : undefined),
+        10_000,
+        'the stray VM is removed',
+      )
+      // A create that pulls its image for two hours, past the 90 minutes a
+      // VM has to pair, is timed from when it returned.
+      offset += 2 * MINUTE
+      fake.afterCreate = (): void => {
+        fake.afterCreate = undefined
+        offset += 120 * MINUTE
+      }
+      const id = await run()
+      assert.equal((await finish(id)).status, 'succeeded')
+      assert(!logs.some((line) => /did not pair in time/.test(line)))
+      offset += 2 * MINUTE
+      await c.until(() => machines().length === 0, 20_000, 'it retires')
     })
 
     it('U4.9 a macOS pool makes Macs, and its first boot installs Mason for the user and the worker with sudo', async () => {

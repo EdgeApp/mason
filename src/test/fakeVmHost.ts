@@ -62,6 +62,11 @@ export class FakeVmHost {
   failIdentity: string | undefined
   /** The workers it boots clear their own machine ID on `node.scrub` with `clone`. */
   workerResets = false
+  /**
+   * Runs once a VM is made, before create answers: it can stand for a long
+   * image pull, or throw as a link that dropped mid-create.
+   */
+  afterCreate: ((spec: VmCreate) => void) | undefined
   readonly fingerprint = 'fake-vm-host'
   /** What `facts()` answers. */
   reported: VmHostFacts | undefined
@@ -144,6 +149,7 @@ export class FakeVmHost {
       machineId,
     }
     this.vms.set(spec.name, vm)
+    this.afterCreate?.(spec)
     return { name: vm.name, state: 'running', os, ip: vm.ip }
   }
 

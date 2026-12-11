@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { LinkError } from '../../link/link.js'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import type { MasterDatabase } from '../database.js'
 import type { NodeRegistry } from '../nodes.js'
@@ -315,6 +316,9 @@ function asPool(
   }
 }
 
+/** How many first boots in a row a pool's snapshot may fail before it is dropped. */
+const SNAPSHOT_SETUP_FAILURES = 3
+
 /** A pool, or a machine in it, that is not there. */
 export class PoolMachineMissing extends Error {}
 
@@ -586,11 +590,22 @@ export class Pools {
   private timer: NodeJS.Timeout | undefined
   private ticking: Promise<void> | undefined
   private stopped = false
-  /** Pairing material of machines still booting, by machine ID; never stored. */
+  /**
+   * Pairing material of machines still booting, by machine ID, and when the
+   * provider's create returned (after any image pull); never stored.
+   */
   private readonly pending = new Map<
     number,
-    { certificateHash: string; secret: string }
+    { certificateHash: string; secret: string; since?: number }
   >()
+  /**
+   * VMs whose create failed after the host may have made them (the link
+   * dropped mid-create), by name with their account: removed on the next
+   * passes, while the host is offline too.
+   */
+  private readonly strays = new Map<string, string>()
+  /** Consecutive failed first boots of machines made from a snapshot, by snapshot. */
+  private readonly snapshotFailures = new Map<number, number>()
   /** Pools waiting after a provider failure, until a time, with the reason. */
   private readonly backoff = new Map<
     string,
@@ -1262,6 +1277,9 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           "UPDATE cloud_machines SET provider_id=?,state='pairing',from_snapshot=? WHERE id=?",
         )
         .run(machine.id, snapshot?.id ?? null, id)
+      // Pairing is timed from here: a VM host's create can pull an image for hours.
+      const material = this.pending.get(id)
+      if (material != null) material.since = this.now()
       this.log(
         `Created ${name} from ${snapshot == null ? pool.image : `snapshot ${snapshot.provider_id}`}`,
       )
@@ -1272,6 +1290,15 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
           "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
         )
         .run(this.now(), (error as Error).message, id)
+      // A VM host goes on with a create whose link dropped; a refusal for
+      // room made nothing.
+      if (
+        onVmHost(pool) &&
+        !(error instanceof ProviderError && error.kind === 'capacity')
+      ) {
+        this.strays.set(name, pool.account)
+        await this.sweepStrays()
+      }
       const reason =
         error instanceof ProviderError
           ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
@@ -1282,6 +1309,52 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       })
       this.log(reason)
     }
+  }
+
+  /** Removes the VMs failed creates may have left, each once its host answers. */
+  private async sweepStrays(): Promise<void> {
+    for (const [name, account] of this.strays) {
+      const provider = this.providerOf(account)
+      if (provider == null) {
+        this.strays.delete(name)
+        continue
+      }
+      try {
+        await provider.destroy(name)
+        this.strays.delete(name)
+      } catch (error) {
+        // An offline host, or a link that dropped, is tried on the next
+        // pass; any other answer is final.
+        const transient =
+          (error instanceof ProviderError && error.kind === 'unavailable') ||
+          (error instanceof LinkError &&
+            (error.code === 'closed' || error.code === 'timeout'))
+        if (!transient) this.strays.delete(name)
+      }
+    }
+  }
+
+  /**
+   * Drops the snapshot a machine was made from, so the pool's next machine
+   * starts from the base image.
+   */
+  private async dropSnapshot(
+    row: MachineRow,
+    provider: CloudProvider,
+    why: string,
+  ): Promise<void> {
+    if (row.from_snapshot == null) return
+    this.snapshotFailures.delete(row.from_snapshot)
+    this.db
+      .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
+      .run(this.now(), row.from_snapshot)
+    const stored = this.db
+      .prepare('SELECT provider_id FROM cloud_snapshots WHERE id=?')
+      .get(row.from_snapshot) as { provider_id: string }
+    await provider.deleteSnapshot(stored.provider_id).catch(() => undefined)
+    this.log(
+      `The ${row.pool} snapshot ${why}; the next machine starts from the base image`,
+    )
   }
 
   /** Pairs a machine once it has an address; gives up after the boot timeout and drops a bad snapshot. */
@@ -1297,21 +1370,10 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       return
     }
     if (
-      this.now() - row.created_at >
+      this.now() - (material.since ?? row.created_at) >
       (this.options.pairTimeoutMs ?? provider.pairTimeoutMs ?? 15 * 60_000)
     ) {
-      if (row.from_snapshot != null) {
-        this.db
-          .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
-          .run(this.now(), row.from_snapshot)
-        const stored = this.db
-          .prepare('SELECT provider_id FROM cloud_snapshots WHERE id=?')
-          .get(row.from_snapshot) as { provider_id: string }
-        await provider.deleteSnapshot(stored.provider_id).catch(() => undefined)
-        this.log(
-          `The ${row.pool} snapshot did not boot or pair; the next machine starts from the base image`,
-        )
-      }
+      await this.dropSnapshot(row, provider, 'did not boot or pair')
       await this.discard(row, provider, 'It did not pair in time')
       return
     }
@@ -1331,6 +1393,18 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         return
       }
       if (error.kind !== 'setup') throw error
+      // A snapshot whose clones fail their first boot again and again keeps
+      // what breaks them: the third failure in a row drops it.
+      if (row.from_snapshot != null) {
+        const failures = (this.snapshotFailures.get(row.from_snapshot) ?? 0) + 1
+        this.snapshotFailures.set(row.from_snapshot, failures)
+        if (failures >= SNAPSHOT_SETUP_FAILURES)
+          await this.dropSnapshot(
+            row,
+            provider,
+            `failed its first boot ${failures} times in a row`,
+          )
+      }
       // The same setup would fail again on a new machine: wait before the next.
       await this.discard(row, provider, error.message)
       this.backoff.set(row.pool, {
@@ -1352,6 +1426,8 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         material.secret,
       )
       this.pending.delete(row.id)
+      if (row.from_snapshot != null)
+        this.snapshotFailures.delete(row.from_snapshot)
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
         type: pool.type,
@@ -1554,6 +1630,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       return
     }
     await this.measure()
+    await this.sweepStrays()
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
     const overBudget = this.spendFailure == null && this.budgetReason() != null
