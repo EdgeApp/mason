@@ -64,7 +64,11 @@ class BrewMac {
         work: path.join(this.root, 'work'),
         homebrew: this.prefix,
       },
-      run: async (command, args, options = {}) => {
+      run: async (
+        command,
+        args,
+        options = {},
+      ): ReturnType<HelperContext['run']> => {
         this.calls.push({
           command: command.startsWith(this.prefix)
             ? `$PREFIX${command.slice(this.prefix.length)}`
@@ -250,7 +254,11 @@ describe('Homebrew through the helper', () => {
     mac.clt = true
     const context = mac.context()
     const run = context.run
-    context.run = async (command, args, options) => {
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
       if (command === 'git' && args[0] === 'clone') {
         writeFileSync(path.join(mac.prefix, 'partial'), '')
         throw Object.assign(new Error('Command failed'), {
@@ -269,7 +277,11 @@ describe('Homebrew through the helper', () => {
     stale.clt = true
     const staleContext = stale.context()
     const staleRun = staleContext.run
-    staleContext.run = async (command, args, options) => {
+    staleContext.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
       if (command.endsWith('/brew') && args[0] === 'update')
         throw new Error(
           'Command failed\nError: Failed to download portable Ruby',
@@ -326,7 +338,11 @@ describe('Homebrew through the helper', () => {
     const context = endless.context()
     const run = context.run
     let n = 0
-    context.run = async (command, args, options) => {
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
       if (args[0] === 'install') endless.untrusted.add(`openai/tools/dep${n++}`)
       return await run(command, args, options)
     }
@@ -356,7 +372,7 @@ describe('Homebrew through the helper', () => {
       )
     const broken = new BrewMac()
     const context = broken.context()
-    context.run = async () => {
+    context.run = async (): ReturnType<HelperContext['run']> => {
       throw new Error('Error: No available formula with the name "nope"')
     }
     await assert.rejects(
