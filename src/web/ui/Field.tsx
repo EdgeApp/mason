@@ -348,11 +348,30 @@ export function FileInput({
   )
 }
 
+/** A select's choice: a value and its words, or a plain value shown as itself. */
+export type SelectOption = string | { value: string; label: string }
+
+/** Choices under a heading: Linux ARM64, macOS. */
+export interface SelectGroup {
+  group: string
+  options: readonly SelectOption[]
+}
+
+function optionOf(option: SelectOption): JSX.Element {
+  const entry =
+    typeof option === 'string' ? { value: option, label: option } : option
+  return (
+    <option key={entry.value} value={entry.value}>
+      {entry.label}
+    </option>
+  )
+}
+
 export interface SelectInputProps extends Frame {
   value: string
   onChange: (value: string) => void
-  /** The choices: a value and its words, or a plain value shown as itself. */
-  options: ReadonlyArray<string | { value: string; label: string }>
+  /** The choices: a value and its words, or a plain value shown as itself; a group heads its own. */
+  options: ReadonlyArray<SelectOption | SelectGroup>
   id?: string
   name?: string
   mono?: boolean
@@ -395,17 +414,15 @@ export function SelectInput({
           aria-invalid={described.invalid || undefined}
           aria-describedby={described.describedBy}
         >
-          {options.map((option) => {
-            const entry =
-              typeof option === 'string'
-                ? { value: option, label: option }
-                : option
-            return (
-              <option key={entry.value} value={entry.value}>
-                {entry.label}
-              </option>
-            )
-          })}
+          {options.map((option) =>
+            typeof option === 'object' && 'group' in option ? (
+              <optgroup key={`group:${option.group}`} label={option.group}>
+                {option.options.map(optionOf)}
+              </optgroup>
+            ) : (
+              optionOf(option)
+            ),
+          )}
         </select>
       )}
     </FieldFrame>
@@ -517,6 +534,8 @@ export interface StepperInputProps extends Frame {
   max: number
   /** What one step is of, for the buttons' names: "slots" → "Fewer slots". */
   unit: string
+  /** What − and + add or take; a typed value rounds to a multiple of it. 1 by default. */
+  step?: number
   id?: string
   name?: string
 }
@@ -532,11 +551,13 @@ export function StepperInput({
   min,
   max,
   unit,
+  step = 1,
   id,
   name,
 }: StepperInputProps): JSX.Element {
   const [text, setText] = useState<string | undefined>(undefined)
   const clamp = (n: number): number => Math.min(max, Math.max(min, n))
+  const round = (n: number): number => clamp(Math.round(n / step) * step)
   return (
     <FieldFrame
       label={label}
@@ -551,7 +572,7 @@ export function StepperInput({
             type="button"
             aria-label={`Fewer ${unit}`}
             disabled={value <= min}
-            onClick={() => onChange(clamp(value - 1))}
+            onClick={() => onChange(clamp(value - step))}
           >
             −
           </button>
@@ -565,7 +586,7 @@ export function StepperInput({
             onChange={(event) => {
               const typed = event.currentTarget.value
               setText(typed)
-              if (/^\d+$/.test(typed)) onChange(clamp(Number(typed)))
+              if (/^\d+$/.test(typed)) onChange(round(Number(typed)))
             }}
             onBlur={() => setText(undefined)}
           />
@@ -573,7 +594,7 @@ export function StepperInput({
             type="button"
             aria-label={`More ${unit}`}
             disabled={value >= max}
-            onClick={() => onChange(clamp(value + 1))}
+            onClick={() => onChange(clamp(value + step))}
           >
             +
           </button>

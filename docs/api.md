@@ -1612,10 +1612,12 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | ------------------------- | --------------------------------------------------------------------- |
 | `name`                    | required: a slug of lowercase letters, digits and dashes, up to 40    |
 | `type`                    | required: the node type its machines serve, a slug                    |
-| `account`                 | required: a cloud account ID                                          |
+| `account`                 | required: a cloud account ID, or `host:<fingerprint>` for a VM host (below) |
 | `region`, `size`, `image` | required for DigitalOcean; NoMac uses `nomac`, `standard` and `macos` |
+| `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
+| `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
 | `labels`                  | labels its machines carry, slugs (default `["setup"]`)                |
-| `maxNodes`                | 1–50 (default 1); NoMac 1–2                                           |
+| `maxNodes`                | 1–50 (default 1); NoMac 1–2; a macOS image on a Mac 1–2               |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a machine goes, 1–1440 (default 60)               |
 | `maxHoursPerNode`         | 1–720 (default 24); NoMac 1–8 (default 8)                             |
@@ -1623,6 +1625,72 @@ Pools live in the `cloud` settings area beside the monthly budget.
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
 answers `null`.
+
+A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
+`size` `<cpus>c-<memory>g-<disk>d` and its `cpus`, `memoryGb` and `diskGb`;
+its machines' `name` is the VM's name on the host, and their `address` is
+`vm:<name>`, the master's way to the VM through its host, which no client
+uses.
+
+### VM hosts
+
+A worker on an Apple silicon Mac (Tart) or on a Proxmox VE node is a VM
+host: it reports what it has free in its inventory, and pools and test
+machines (section 20) make VMs on it through its link. A VM host's machines
+cost $0 and count toward no budget. A request to a host's routes is 404 `No
+VM host <fingerprint>` for a node that reports none, and 409 `<fingerprint>
+is offline` or `… is not a Mac` / `… is not a Proxmox node` otherwise.
+
+| Method and path                                  | What it does                                                                                     | Permission     |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------ | -------------- |
+| `GET /api/v2/cloud/vm-hosts`                     | `VmHostView[]`: each host's `fingerprint`, `name`, `online` and `facts`, fresh from an online host, else its last report. | `nodes.read`   |
+| `POST /api/v2/cloud/vm-hosts/:fingerprint/tart`  | Installs Tart on a Mac, Homebrew first when missing. Answers `{ok, error?, log, facts?}`.         | `nodes.change` |
+| `POST /api/v2/cloud/vm-hosts/:fingerprint/proxmox` | Set up Proxmox: `{storage, bridge}`. Answers `{ok, error?, steps, facts?}`.                    | `nodes.change` |
+| `POST /api/v2/cloud/vm-hosts/:fingerprint/templates` | Add template: `{distro}` (`ubuntu-24.04` or `debian-13`). Answers `{ok, error?, steps, facts?}`. | `nodes.change` |
+
+A step that fails answers 200 with `ok: false`, the `error`, and what was
+done (`log` or `steps`), since some of it may have been. `storage`,
+`bridge` and `distro` are Proxmox names; any other is 400.
+
+`facts` is a Mac's or a Proxmox node's:
+
+- **Both**: `backend` (`tart` or `proxmox`), `cores`, `freeCores`,
+  `memoryGb`, `subscribableGb` (the most one VM may have while none of
+  Mason's runs), `freeMemoryGb` (the most a VM may have now), `keptGb`
+  (kept for the host, Mason and the VMs running), `diskGb`, `freeDiskGb`,
+  `vms` (every VM, Mason's or not: `name`, `os`, `cpus`, `memoryMb`,
+  `running`, `mason`) and `images` (`id`, `label`, `os`, `ref`,
+  `minDiskGb`, `pulled`).
+- **A Mac**: `tartVersion` (null until Tart is installed), `brew`,
+  `macosGuests` and `maxMacosGuests` (2). Its `images` are Mason's catalog
+  of Tart images; one not `pulled` is pulled when a machine first needs it.
+- **A Proxmox node**: `pveVersion`, `node`, `cluster` (null alone), `arch`,
+  `setUp`, `storage` and `bridge` (null before setup), `storages` (`id`,
+  `type`, `images`, `totalGb`, `freeGb`), `bridges`, `maxCpus` (the cores
+  its other VMs leave), `zfsCacheGb`, and `distros` (`distro`, `label`,
+  `made`). Its `images` are Mason's templates; `freeDiskGb` is the VM
+  storage's.
+
+A pool on a host is checked when it is saved: a Mac needs Tart (`<host>
+has no Tart yet: install it from Add a pool on <host>, on the Nodes page,
+first`) and a Proxmox node setup (`<host> is not set up for Mason yet: run
+Set up Proxmox in Add a pool on <host>, on the Nodes page, first`). `cpus`
+is 1 to the Mac's `cores` or the node's `maxCpus`, `memoryGb` 1 to
+`subscribableGb`, and `diskGb` from the image's `minDiskGb` (rounded up to
+10) to the Mac's `diskGb` or the node's `freeDiskGb`. A VM that does not fit
+when it is made (the other VMs running) waits, its stage queued.
+
+#### Screen sharing
+
+`GET /api/v2/vnc/:pool/:machine` answers a VM host pool machine's
+`{pool, machine, name, password}`, where `machine` is its ID or its VM's
+name; a WebSocket upgrade on the same path then carries binary frames to the
+VM's VNC server (Tart's, or Proxmox's `vncproxy`) through the host's link.
+Both need a manager's API key (`nodes.change`) in `Authorization: Bearer`;
+a browser session is not enough, and the upgrade without one is 401. An
+unknown pool or machine is 404, a machine without a console 409. `mason
+pools vnc <pool> <machine> [--port <n>]` does both: it listens on
+127.0.0.1 and prints the `vnc://` address that opens Screen Sharing.
 
 ### Cloud hosts
 
@@ -4689,8 +4757,19 @@ export const answer: TestMachinePlatforms = {
   502, 503 or 504, fails its first creates in the master's process in turn
   as DigitalOcean's answer would, 429 `rate` and a 5xx `unavailable`), then
   each DigitalOcean cloud account the `testMachines` setting names (by
-  default every DigitalOcean account, in stored order). An account with no
-  key is left out; a NoMac account is never a test-machine provider.
+  default every DigitalOcean account, in stored order), then each VM host
+  (section 9) the setting names as `host:<fingerprint>` (by default every
+  one, in node order). An account with no key is left out; a NoMac account
+  is never a test-machine provider. A Mac offers `ubuntu@24.04` on `arm64`
+  and, below its two macOS VMs, `macos@26` (Tahoe) and `macos@15`
+  (Sequoia); a Proxmox node offers each of its templates' distributions on
+  its own architecture once set up (`ubuntu@24.04`, `debian@13`). A host's
+  region is `local-<host name>`; its sizes double the vCPUs and memory up
+  to what it has free, with disks in steps of 10 GB, all of class
+  `regular` at $0. A host offers `snapshot` but neither `publicIp` nor
+  `addressPair`. Its machines are reached through the host's link (the
+  machine's view shows no address), and a macOS machine is reached as root
+  with an SSH key.
 - **A provider that fails** is left out of that request and listed in
   `failed` as `{provider, account?, kind, reason}`: `kind` is the provider
   error's (`auth`, `unavailable`, `rate`, …, else `other`), and `reason`
@@ -4796,7 +4875,9 @@ export const request: TestMachineRequest = {
   spent`; while a part of it cannot be read, 503 `The monthly cloud
   budget cannot be checked: <why>`. The first check comes before any
   provider is asked; the first hour is reserved for two minutes once the
-  request is resolved (section 12, "Cloud budget").
+  request is resolved (section 12, "Cloud budget"). With the budget spent,
+  only VM hosts are asked, and a machine on one is made at $0 with no
+  reservation.
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
 
@@ -4957,8 +5038,9 @@ master's notices whether or not it has a pool.
 
 `PUT /api/v2/settings/testMachines` (`settings.change` and
 `testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?,
-snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts test
-machines use, in order (an unknown or NoMac account is refused); `regions`,
+snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts and VM
+hosts (`host:<fingerprint>`) test machines use, in order (an unknown or
+NoMac account, or `no VM host host:<fingerprint>`, is refused); `regions`,
 the regions that win a price tie, first first; `maxTtlMinutes`, the longest
 TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
 `snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
@@ -5797,6 +5879,15 @@ export const request: TestSnapshotRequest = {
   which is asked again every 5 seconds for up to an hour, and is dropped
   if the shutdown completes meanwhile. The snapshot's own state depends
   on its action alone.
+- **A machine on a VM host** (section 9) is copied stopped: `live` is 422
+  `Test machine <id> is a VM, which is copied stopped: ask for mode stop`.
+  `stop` empties a Linux VM's `/etc/machine-id` (a failure refuses the
+  snapshot), shuts the VM down, copies it on its host (a Tart clone, or a
+  Proxmox full clone made a template) and starts it again. A restore or a
+  machine made from the snapshot boots with a machine ID of its own. Its
+  snapshots cost nothing, skip the budget check and count toward no spend.
+  An action cut off by a master restart is lost: waiting on it fails with
+  `… cut off by a master restart`.
 - **Consistency.** A `live` snapshot is crash-consistent: it holds what had
   reached the disk when DigitalOcean took it, as after a power cut;
   `sync` first narrows what is lost, but anything written after it, and
