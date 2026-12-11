@@ -1,0 +1,664 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'mocha'
+import { createCertificate, publicKeyPin } from '../node/certificate.js'
+import { distroById } from '../vmhost/proxmoxCatalog.js'
+import { perform, Refused, type HelperContext } from './catalog.js'
+
+const fail = (stderr: string): never => {
+  throw Object.assign(new Error('Command failed'), { stdout: '', stderr })
+}
+
+/** A Proxmox node as root sees it through pvesh, pveum, pvesm and qm. */
+class PveNode {
+  readonly root = mkdtempSync(
+    path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'pve-'),
+  )
+  readonly dir = path.join(this.root, 'data', 'vmhost')
+  readonly cert = createCertificate(['127.0.0.1']).cert
+  readonly calls: string[] = []
+  readonly fetched: string[] = []
+  node = 'espresso2'
+  cluster: string | null = null
+  users = new Set(['root@pam'])
+  pools = new Set<string>()
+  /** Cluster-wide storages, each with the nodes it is limited to. */
+  configured = new Map<string, string | undefined>([
+    ['local', undefined],
+    ['local-zfs', undefined],
+  ])
+  tokens = new Map<string, string>()
+  acls: Array<{ path: string; roleid: string; ugid: string; type: string }> = []
+  vms: Array<Record<string, unknown>> = [
+    { vmid: 101, name: 'refmanager', node: 'espresso2', status: 'running' },
+    { vmid: 301, name: 'jack3', node: 'espresso1', status: 'running' },
+  ]
+  nextid = 400
+  failTemplate = false
+  files: Record<string, string | null> = {}
+  served = new Map<string, Buffer>()
+  private made = 0
+
+  constructor(readonly platform: 'darwin' | 'linux' = 'linux') {
+    mkdirSync(this.dir, { recursive: true })
+    writeFileSync(path.join(this.root, 'pve-ssl.pem'), this.cert)
+  }
+
+  writes(): string[] {
+    return this.calls.filter(
+      (call) => !call.startsWith('pvesh get') && !call.startsWith('pveversion'),
+    )
+  }
+
+  tokenFile(): Record<string, string> {
+    return JSON.parse(
+      readFileSync(path.join(this.dir, 'proxmox-token'), 'utf8'),
+    ) as Record<string, string>
+  }
+
+  /** Serves an image and the sums file that lists it. */
+  serve(distro: string, image: Buffer, sum?: string): string {
+    const entry = distroById(distro)!
+    const file = entry.files[process.arch === 'arm64' ? 'arm64' : 'x64']
+    const hash = sum ?? createHash(entry.sums.hash).update(image).digest('hex')
+    this.served.set(`${entry.base}${file}`, image)
+    this.served.set(
+      `${entry.base}${entry.sums.file}`,
+      Buffer.from(`${'0'.repeat(hash.length)}  other.img\n${hash} *${file}\n`),
+    )
+    return file
+  }
+
+  context(): HelperContext {
+    return {
+      platform: this.platform,
+      user: {
+        name: 'mason',
+        uid: process.getuid!(),
+        gid: process.getgid!(),
+        home: this.root,
+      },
+      paths: {
+        keyFile: path.join(this.root, 'master.pub'),
+        prefix: path.join(this.root, 'opt'),
+        bindir: path.join(this.root, 'bin'),
+        applications: path.join(this.root, 'Applications'),
+        work: path.join(this.root, 'work'),
+        iso: path.join(this.root, 'iso'),
+        pveCert: path.join(this.root, 'pve-ssl.pem'),
+        snippets: path.join(this.root, 'snippets'),
+      },
+      fetch: async (url: string): Promise<Response> => {
+        this.fetched.push(url)
+        const body = this.served.get(url)
+        return body == null
+          ? new Response('not found', { status: 404 })
+          : new Response(new Uint8Array(body))
+      },
+      restartService: async () => undefined,
+      restartHelper: async () => undefined,
+      run: async (command, args): ReturnType<HelperContext['run']> => {
+        this.calls.push([command, ...args].join(' '))
+        const json = (value: unknown): { stdout: string; stderr: string } => ({
+          stdout: JSON.stringify(value),
+          stderr: '',
+        })
+        const ok = { stdout: '', stderr: '' }
+        if (command === 'pveversion')
+          return {
+            stdout:
+              'pve-manager/8.4.0/ec58e45e1bcdf2ac (running kernel: 6.8)\n',
+            stderr: '',
+          }
+        if (command === 'pvesh' && args[0] === 'get') {
+          const route = args[1]!
+          if (route === '/cluster/status')
+            return json([
+              ...(this.cluster == null
+                ? []
+                : [{ type: 'cluster', name: this.cluster }]),
+              { type: 'node', name: 'espresso1', local: 0 },
+              { type: 'node', name: this.node, local: 1 },
+            ])
+          if (route === `/nodes/${this.node}/qemu`)
+            return json(this.vms.filter((vm) => vm.node === this.node))
+          if (route === '/pools/mason')
+            return json({
+              poolid: 'mason',
+              members: this.vms
+                .filter((vm) => vm.pool === 'mason')
+                .map((vm) => ({ vmid: vm.vmid })),
+            })
+          if (route === `/nodes/${this.node}/storage`)
+            return json([
+              {
+                storage: 'local',
+                type: 'dir',
+                content: 'iso,vztmpl,backup',
+                total: 100 * 2 ** 30,
+                avail: 50 * 2 ** 30,
+                active: 1,
+              },
+              {
+                storage: 'local-zfs',
+                type: 'zfspool',
+                content: 'images,rootdir',
+                total: 800 * 2 ** 30,
+                avail: 600 * 2 ** 30,
+                active: 1,
+              },
+              { storage: 'nfs', type: 'nfs', active: 0 },
+            ])
+          if (route === `/nodes/${this.node}/network`)
+            return json([{ iface: 'vmbr1' }, { iface: 'vmbr0' }])
+          if (route === '/access/users')
+            return json([...this.users].map((userid) => ({ userid })))
+          if (route === '/pools')
+            return json([...this.pools].map((poolid) => ({ poolid })))
+          if (route === '/storage')
+            return json(
+              [...this.configured].map(([storage, nodes]) => ({
+                storage,
+                ...(nodes == null ? {} : { nodes }),
+              })),
+            )
+          if (route === '/access/users/mason@pve/token')
+            return json([...this.tokens.keys()].map((tokenid) => ({ tokenid })))
+          if (route === '/access/acl') return json(this.acls)
+          if (route === '/cluster/nextid') return json(String(this.nextid))
+          return fail(`no such route ${route}`)
+        }
+        if (command === 'pvesh' && args[0] === 'create') {
+          const name = args[1]!.split('/').pop()!
+          if (this.tokens.has(name)) fail('Token already exists')
+          const value = `secret-${++this.made}`
+          this.tokens.set(name, value)
+          return json({ 'full-tokenid': `mason@pve!${name}`, value })
+        }
+        if (command === 'pveum') {
+          const [what, verb] = args
+          if (what === 'user' && verb === 'add') this.users.add(args[2]!)
+          else if (what === 'pool' && verb === 'add') this.pools.add(args[2]!)
+          else if (what === 'user' && verb === 'token')
+            this.tokens.delete(args[4]!)
+          else if (what === 'acl') {
+            const at = args[2]!
+            const role = args[args.indexOf('--roles') + 1]!
+            for (const [flag, type] of [
+              ['--users', 'user'],
+              ['--tokens', 'token'],
+            ] as const)
+              this.acls.push({
+                path: at,
+                roleid: role,
+                ugid: args[args.indexOf(flag) + 1]!,
+                type,
+              })
+          }
+          return ok
+        }
+        if (command === 'pvesm') {
+          const nodes = args[args.indexOf('--nodes') + 1]
+          if (args[0] === 'add') this.configured.set(args[2]!, nodes)
+          else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
+          return ok
+        }
+        if (command === 'qm') {
+          if (args[0] === 'template' && this.failTemplate)
+            fail('unable to create template')
+          return ok
+        }
+        return fail(`unexpected ${command}`)
+      },
+    }
+  }
+}
+
+const setUpArgs = (
+  node: PveNode,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  dir: node.dir,
+  storage: 'local-zfs',
+  bridge: 'vmbr0',
+  ...extra,
+})
+
+describe('Proxmox helper operations', () => {
+  it('H5.1 reads the node: its name, version, own VMs, storages, bridges and what Mason has', async () => {
+    const node = new PveNode()
+    node.cluster = 'espresso'
+    node.vms.push({
+      vmid: 109,
+      name: 'mason-ubuntu-2404',
+      node: 'espresso2',
+      status: 'stopped',
+      template: 1,
+      cpus: 1,
+      maxmem: 512 * 2 ** 20,
+      maxdisk: 3584 * 2 ** 20,
+      tags: 'mason',
+      pool: 'mason',
+    })
+    node.pools.add('mason')
+    const info = (await perform('proxmox.ledger', {}, node.context())) as {
+      [key: string]: unknown
+      vms: Array<{ vmid: number }>
+    }
+    assert.equal(info.pveVersion, '8.4.0')
+    assert.equal(info.node, 'espresso2')
+    assert.equal(info.cluster, 'espresso')
+    assert.deepEqual(
+      info.vms.map((vm) => vm.vmid),
+      [101, 109],
+    )
+    // Mason's template is in its pool: the node's list does not say so.
+    assert.deepEqual(info.vms[1], {
+      vmid: 109,
+      name: 'mason-ubuntu-2404',
+      status: 'stopped',
+      template: true,
+      cpus: 1,
+      maxmem: 512 * 2 ** 20,
+      maxdisk: 3584 * 2 ** 20,
+      tags: 'mason',
+      pool: 'mason',
+    })
+    assert.deepEqual(info.vms[0], {
+      vmid: 101,
+      name: 'refmanager',
+      status: 'running',
+      template: false,
+      cpus: 0,
+      maxmem: 0,
+      maxdisk: 0,
+      tags: '',
+    })
+    assert.deepEqual(info.bridges, ['vmbr0', 'vmbr1'])
+    assert.deepEqual(info.storages, [
+      {
+        storage: 'local',
+        type: 'dir',
+        content: 'iso,vztmpl,backup',
+        total: 100 * 2 ** 30,
+        avail: 50 * 2 ** 30,
+        active: true,
+      },
+      {
+        storage: 'local-zfs',
+        type: 'zfspool',
+        content: 'images,rootdir',
+        total: 800 * 2 ** 30,
+        avail: 600 * 2 ** 30,
+        active: true,
+      },
+      {
+        storage: 'nfs',
+        type: 'nfs',
+        content: '',
+        total: 0,
+        avail: 0,
+        active: false,
+      },
+    ])
+    assert.equal(info.user, false)
+    assert.equal(info.pool, true)
+    assert.equal(info.snippets, false)
+    assert.deepEqual(node.writes(), [])
+  })
+
+  it('H5.2 refuses on a Mac, and on a node that does not say which it is', async () => {
+    await assert.rejects(
+      perform('proxmox.ledger', {}, new PveNode('darwin').context()),
+      (error: Error) =>
+        error instanceof Refused && /not a Proxmox node/.test(error.message),
+    )
+    const lost = new PveNode()
+    lost.node = 'elsewhere'
+    const context = lost.context()
+    const run = context.run
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> =>
+      args[1] === '/cluster/status'
+        ? { stdout: '[]', stderr: '' }
+        : await run(command, args, options)
+    await assert.rejects(
+      perform('proxmox.ledger', {}, context),
+      /did not say which node/,
+    )
+  })
+
+  it('H5.3 sets up a fresh node: user, pool, snippets, token, grants for user and token, and the token file', async () => {
+    const node = new PveNode()
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(result.steps, [
+      'Added the user mason@pve',
+      'Added the pool mason',
+      `Added the storage mason-snippets at ${path.join(node.root, 'snippets')}`,
+      'Made the token mason@pve!espresso2',
+      'Granted PVEVMAdmin on /pool/mason',
+      'Granted PVEDatastoreUser on /storage/local-zfs',
+      'Granted PVEDatastoreUser on /storage/mason-snippets',
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+    ])
+    assert.deepEqual(node.writes(), [
+      'pveum user add mason@pve --comment Mason',
+      'pveum pool add mason --comment Mason pool and test-machine VMs',
+      `pvesm add dir mason-snippets --path ${path.join(node.root, 'snippets')} --content snippets --nodes espresso2`,
+      'pvesh create /access/users/mason@pve/token/espresso2 --privsep 1 --comment Mason worker --output-format json',
+      'pveum acl modify /pool/mason --roles PVEVMAdmin --users mason@pve --tokens mason@pve!espresso2',
+      'pveum acl modify /storage/local-zfs --roles PVEDatastoreUser --users mason@pve --tokens mason@pve!espresso2',
+      'pveum acl modify /storage/mason-snippets --roles PVEDatastoreUser --users mason@pve --tokens mason@pve!espresso2',
+      'pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --users mason@pve --tokens mason@pve!espresso2',
+    ])
+    assert.ok(existsSync(path.join(node.root, 'snippets', 'snippets')))
+    assert.deepEqual(node.tokenFile(), {
+      node: 'espresso2',
+      tokenId: 'mason@pve!espresso2',
+      secret: 'secret-1',
+      pin: publicKeyPin(node.cert),
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+    })
+    const file = path.join(node.dir, 'proxmox-token')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.equal(existsSync(`${file}.new`), false)
+  })
+
+  it('H5.12 on a second node of a cluster, adds the node to the snippets storage the first made', async () => {
+    const node = new PveNode()
+    node.cluster = 'espresso'
+    node.users.add('mason@pve')
+    node.pools.add('mason')
+    node.configured.set('mason-snippets', 'espresso1')
+    const info = (await perform('proxmox.ledger', {}, node.context())) as {
+      snippets: boolean
+    }
+    assert.equal(info.snippets, false)
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    assert.equal(result.steps[0], 'Enabled the storage mason-snippets on espresso2')
+    assert.ok(
+      node.calls.includes('pvesm set mason-snippets --nodes espresso1,espresso2'),
+    )
+    assert.equal(node.configured.get('mason-snippets'), 'espresso1,espresso2')
+    assert.equal(
+      (
+        (await perform('proxmox.ledger', {}, node.context())) as {
+          snippets: boolean
+        }
+      ).snippets,
+      true,
+    )
+    // A storage on every node is left alone.
+    node.configured.set('mason-snippets', undefined)
+    node.calls.length = 0
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    assert.equal(
+      node.calls.some((call) => call.startsWith('pvesm')),
+      false,
+    )
+  })
+
+  it('H5.13 pins the uploaded or ACME certificate pveproxy serves when there is one, and the ledger reports the pin', async () => {
+    const node = new PveNode()
+    const acme = createCertificate(['127.0.0.1']).cert
+    const context = node.context()
+    context.paths.pveProxyCert = path.join(node.root, 'pveproxy-ssl.pem')
+    await perform('proxmox.setup', setUpArgs(node), context)
+    assert.equal(node.tokenFile().pin, publicKeyPin(node.cert))
+    writeFileSync(context.paths.pveProxyCert, acme)
+    assert.equal(
+      ((await perform('proxmox.ledger', {}, context)) as { pin: string }).pin,
+      publicKeyPin(acme),
+    )
+    await perform('proxmox.setup', setUpArgs(node), context)
+    assert.equal(node.tokenFile().pin, publicKeyPin(acme))
+  })
+
+  it('H5.4 changes nothing the second time', async () => {
+    const node = new PveNode()
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    const file = path.join(node.dir, 'proxmox-token')
+    const before = statSync(file).mtimeMs
+    const writes = node.writes().length
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(result.steps, [])
+    assert.equal(node.writes().length, writes)
+    assert.equal(statSync(file).mtimeMs, before)
+    assert.equal(node.tokenFile().secret, 'secret-1')
+  })
+
+  it("H5.5 replaces a token whose secret is lost, and leaves another node's token", async () => {
+    const node = new PveNode()
+    node.tokens.set('espresso3', 'other-node')
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    writeFileSync(path.join(node.dir, 'proxmox-token'), 'not json')
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(result.steps, ['Made the token mason@pve!espresso2'])
+    assert.ok(
+      node.calls.includes('pveum user token remove mason@pve espresso2'),
+    )
+    assert.equal(node.tokenFile().secret, 'secret-2')
+    assert.equal(node.tokens.get('espresso3'), 'other-node')
+    assert.equal(
+      node.calls.some((call) => call.includes('remove mason@pve espresso3')),
+      false,
+    )
+  })
+
+  it('H5.6 grants a newly chosen storage and bridge, and notes the change', async () => {
+    const node = new PveNode()
+    await perform('proxmox.setup', setUpArgs(node), node.context())
+    node.calls.length = 0
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmbr1' }),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(result.steps, [
+      'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr1',
+      'Chose the storage local-zfs and the bridge vmbr1',
+    ])
+    assert.equal(node.tokenFile().bridge, 'vmbr1')
+  })
+
+  it('H5.7 refuses a bad directory, storage, bridge or name before changing anything', async () => {
+    const node = new PveNode()
+    const link = path.join(node.root, 'link')
+    symlinkSync(node.dir, link)
+    const refused = async (
+      args: Record<string, unknown>,
+      message: RegExp,
+    ): Promise<void> => {
+      await assert.rejects(
+        perform('proxmox.setup', setUpArgs(node, args), node.context()),
+        (error: Error) =>
+          error instanceof Refused && message.test(error.message),
+      )
+    }
+    await refused({ dir: 'relative' }, /absolute path/)
+    await refused({ dir: link }, /is not a directory/)
+    await refused(
+      { dir: path.join(node.root, 'missing') },
+      /is not a directory/,
+    )
+    await refused({ dir: '/' }, /is not mason's/)
+    await refused({ storage: 'local' }, /local is not a storage for VM disks/)
+    await refused({ storage: 'gone' }, /gone is not a storage for VM disks/)
+    await refused({ bridge: 'vmbr9' }, /vmbr9 is not a bridge/)
+    await refused({ bridge: '../x' }, /bridge must be a Proxmox name/)
+    await refused({ storage: 7 }, /storage must be a Proxmox name/)
+    assert.deepEqual(node.writes(), [])
+  })
+
+  it('H5.8 makes a template: downloads and checks the image, then qm create and template', async () => {
+    const node = new PveNode()
+    const file = node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    const result = (await perform(
+      'proxmox.template',
+      { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+      node.context(),
+    )) as { steps: string[]; vmid: number }
+    const image = path.join(node.root, 'iso', file)
+    assert.equal(result.vmid, 400)
+    assert.deepEqual(result.steps, [
+      `Downloaded ${file} and checked it against SHA256SUMS`,
+      'Made the template mason-ubuntu-2404 (400) on local-zfs',
+    ])
+    assert.equal(readFileSync(image, 'utf8'), 'ubuntu image')
+    assert.equal(existsSync(`${image}.part`), false)
+    assert.deepEqual(node.writes(), [
+      `qm create 400 --name mason-ubuntu-2404 --pool mason --tags mason --ostype l26 --scsihw virtio-scsi-pci --scsi0 local-zfs:0,import-from=${image} --ide2 local-zfs:cloudinit --agent enabled=1 --vga std --net0 virtio,bridge=vmbr0 --boot order=scsi0`,
+      'qm template 400',
+    ])
+  })
+
+  it('H5.9 keeps an image that matches its sums, and a template the node has', async () => {
+    const node = new PveNode()
+    const file = node.serve('debian-13', Buffer.from('debian image'))
+    mkdirSync(path.join(node.root, 'iso'))
+    writeFileSync(path.join(node.root, 'iso', file), 'debian image')
+    const result = (await perform(
+      'proxmox.template',
+      { distro: 'debian-13', storage: 'local-zfs', bridge: 'vmbr0' },
+      node.context(),
+    )) as { steps: string[] }
+    assert.equal(
+      result.steps[0],
+      `${file} is already in ${path.join(node.root, 'iso')} and matches SHA512SUMS`,
+    )
+    assert.deepEqual(node.fetched, [
+      'https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS',
+    ])
+    node.vms.push({
+      vmid: 400,
+      name: 'mason-debian-13',
+      node: 'espresso2',
+      status: 'stopped',
+      template: 1,
+    })
+    node.calls.length = 0
+    node.fetched.length = 0
+    assert.deepEqual(
+      await perform(
+        'proxmox.template',
+        { distro: 'debian-13', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      { steps: ['mason-debian-13 is already on espresso2'], vmid: 400 },
+    )
+    assert.deepEqual(node.fetched, [])
+    assert.deepEqual(node.writes(), [])
+  })
+
+  it('H5.10 refuses an image that does not match its sums, and keeps nothing of it', async () => {
+    const node = new PveNode()
+    const file = node.serve(
+      'ubuntu-24.04',
+      Buffer.from('tampered'),
+      'a'.repeat(64),
+    )
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      (error: Error) =>
+        error instanceof Refused &&
+        error.message.includes(`${file} does not match SHA256SUMS`) &&
+        error.message.includes(`expected ${'a'.repeat(64)}`),
+    )
+    assert.equal(existsSync(path.join(node.root, 'iso', file)), false)
+    assert.equal(existsSync(path.join(node.root, 'iso', `${file}.part`)), false)
+    assert.deepEqual(node.writes(), [])
+  })
+
+  it('H5.11 fails on missing sums or image, and removes a VM that did not become a template', async () => {
+    const node = new PveNode()
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      /SHA256SUMS answered 404/,
+    )
+    const file = node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    const entry = distroById('ubuntu-24.04')!
+    node.served.delete(`${entry.base}${file}`)
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      new RegExp(`${file} answered 404`),
+    )
+    node.served.set(
+      `${entry.base}${entry.sums.file}`,
+      Buffer.from(`${'b'.repeat(64)}  other.img\n`),
+    )
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      new RegExp(`SHA256SUMS lists no ${file}`),
+    )
+    node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    node.failTemplate = true
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      /Command failed/,
+    )
+    assert.deepEqual(node.writes().slice(-2), [
+      'qm template 400',
+      'qm destroy 400 --purge 1',
+    ])
+    await assert.rejects(
+      perform(
+        'proxmox.template',
+        { distro: 'windows', storage: 'local-zfs', bridge: 'vmbr0' },
+        node.context(),
+      ),
+      (error: Error) =>
+        error instanceof Refused && /distro must be one/.test(error.message),
+    )
+  })
+})
