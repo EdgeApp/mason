@@ -444,7 +444,11 @@ describe('Homebrew through the helper', () => {
     const context0 = mac.context()
     const run0 = context0.run
     let untapped = true
-    context0.run = async (command, args, options) => {
+    context0.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
       if (untapped && args[0] === 'trust') {
         untapped = false
         throw Object.assign(new Error('Command failed'), {
@@ -477,7 +481,11 @@ describe('Homebrew through the helper', () => {
     writeFileSync(path.join(broken.prefix, 'bin', 'brew'), '')
     const context = broken.context()
     const run = context.run
-    context.run = async (command, args, options) => {
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
       if (path.basename(command) === 'brew' && args[0] === 'trust')
         throw Object.assign(new Error('Command failed'), {
           stdout: '',
