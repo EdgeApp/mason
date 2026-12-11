@@ -237,6 +237,7 @@ export class FakeMac {
         bindir: path.join(this.work, 'bin'),
         applications: this.applications,
         work: path.join(this.work, 'expand'),
+        homebrew: path.join(this.work, 'homebrew'),
       },
       run: async (
         command,

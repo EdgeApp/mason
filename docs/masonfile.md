@@ -1012,8 +1012,12 @@ phases `ctx.apple.archive`, `testflight` and `notarize` run in Xcode.
   Line Tools and Rosetta are installed by the node's privileged helper
   (`sudo mason worker --install`). A NoMac Mac has no helper: it installs the
   tools in the table except Xcode, and uses the Xcodes NoMac provides.
-  Mason never installs Homebrew itself; an administrator installs it on each
-  macOS node that needs `brew` packages. CocoaPods needs no root, on macOS.
+  When a macOS node's type lists `brew` packages and the node has no
+  Homebrew, the helper installs it first in its default prefix,
+  `/opt/homebrew`, owned by the worker's user, with no password asked (see
+  the README). A formula may name its tap (`owner/tap/formula`); its
+  dependencies from that same tap are trusted one formula at a time, never
+  the whole tap. CocoaPods needs no root, on macOS.
 
 Stages share installed tools; an administrator can keep versions installed
 per node type (Node, Java, Rust, Python, Go, Ruby, Xcode), and unused Xcodes
