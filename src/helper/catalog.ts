@@ -28,6 +28,8 @@ import {
 /** What the helper needs from the computer; tests replace the commands. */
 export interface HelperContext {
   platform: 'darwin' | 'linux'
+  /** The computer's architecture; the helper's own when absent. */
+  arch?: string
   /** The Mason service's user: the only account that can reach the socket. */
   user: { name: string; uid: number; gid: number; home: string }
   paths: {
@@ -236,6 +238,11 @@ export async function bootstrapHomebrew(
 ): Promise<{ installed: boolean; version: string }> {
   if (context.platform !== 'darwin')
     throw new Refused('Homebrew is installed by Mason on macOS only')
+  // Homebrew's prefix on Intel is /usr/local, which Mason does not lay out.
+  if ((context.arch ?? process.arch) !== 'arm64')
+    throw new Refused(
+      'Mason installs Homebrew on Apple silicon only: on this Intel Mac, install it from brew.sh by hand',
+    )
   const prefix = homebrewPrefix(context)
   const brew = path.join(prefix, 'bin', 'brew')
   const user = asServiceUser(context)

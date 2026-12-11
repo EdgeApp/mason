@@ -16,6 +16,7 @@ import {
   tapOf,
   type HelperContext,
 } from './catalog.js'
+import { systemContext } from './server.js'
 
 /** A Mac without Homebrew: every command is recorded, git and brew simulated. */
 class BrewMac {
@@ -52,9 +53,12 @@ class BrewMac {
     return this.calls.map((_, index) => this.line(index))
   }
 
+  arch = 'arm64'
+
   context(): HelperContext {
     return {
       platform: this.platform,
+      arch: this.arch,
       user: { name: 'mason', uid: 501, gid: 20, home: this.home },
       paths: {
         keyFile: path.join(this.root, 'master.pub'),
@@ -247,6 +251,52 @@ describe('Homebrew through the helper', () => {
       perform('brew.bootstrap', {}, busy.context()),
       /holds files but no Homebrew/,
     )
+    // An Intel Mac's Homebrew lives in /usr/local: installed by hand.
+    const intel = new BrewMac()
+    intel.arch = 'x64'
+    await assert.rejects(
+      perform('brew.bootstrap', {}, intel.context()),
+      (error: Error) =>
+        error instanceof Refused &&
+        /on this Intel Mac, install it from brew.sh by hand/.test(
+          error.message,
+        ),
+    )
+    assert.deepEqual(intel.calls, [])
+  })
+
+  it('U1.12 brew runs as the user with Homebrew’s analytics off, through sudo’s reset environment', async () => {
+    const ran: Array<{ file: string; args: string[] }> = []
+    const context = systemContext(
+      'darwin',
+      { name: 'mason', uid: 502, gid: 20, home: '/Users/mason' },
+      {},
+      async (file, args) => {
+        ran.push({ file, args })
+        return { stdout: '', stderr: '' }
+      },
+    )
+    await context.run('brew', ['update'], {
+      asUser: true,
+      env: { HOMEBREW_NO_ANALYTICS: '1' },
+    })
+    await context.run('git', ['--version'], { asUser: true })
+    assert.deepEqual(ran, [
+      {
+        file: 'sudo',
+        args: [
+          '-u',
+          'mason',
+          '-H',
+          '--',
+          'env',
+          'HOMEBREW_NO_ANALYTICS=1',
+          'brew',
+          'update',
+        ],
+      },
+      { file: 'sudo', args: ['-u', 'mason', '-H', '--', 'git', '--version'] },
+    ])
   })
 
   it('U1.4 a clone that fails leaves the prefix empty for the next try; a failed update is refused', async () => {
