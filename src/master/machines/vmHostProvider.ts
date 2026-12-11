@@ -45,23 +45,35 @@ function doubling(max: number): number[] {
   return out
 }
 
+/** Disk sizes up to which a request's disk is its own, rounded up to 10 GB. */
+const FINE_DISK_GB = 200
+
+/**
+ * Disk sizes from the image's own up to the free disk: 10 GB steps up to
+ * 200 GB, then doubling, and the whole free disk (in tens) last. A large
+ * disk adds a few sizes, not one per 10 GB of it.
+ */
+function diskSteps(minDiskGb: number, freeDiskGb: number): number[] {
+  const most = Math.floor(freeDiskGb / 10) * 10
+  const out: number[] = []
+  let gb = Math.max(10, Math.ceil(minDiskGb / 10) * 10)
+  for (; gb <= Math.min(most, FINE_DISK_GB); gb += 10) out.push(gb)
+  for (gb = Math.max(gb, FINE_DISK_GB * 2); gb < most; gb *= 2) out.push(gb)
+  if (out.length > 0 && out.at(-1)! < most) out.push(most)
+  return out
+}
+
 /**
  * A host's sizes for one image, smallest first, so a request gets the
  * smallest that meets it: vCPUs and memory doubling up to what the host can
- * give a new VM now, and disk in 10 GB steps from the image's own size up
- * to the free disk (a request's `minDiskGb`, rounded up to 10). All at $0.
+ * give a new VM now, and disk from the image's own size up to the free disk
+ * (a request's `minDiskGb`, rounded up to 10 up to 200 GB). All at $0.
  */
 export function hostSizes(
   free: { cores: number; memoryGb: number; diskGb: number },
   minDiskGb: number,
 ): SizeOffer[] {
-  const disks: number[] = []
-  for (
-    let gb = Math.max(10, Math.ceil(minDiskGb / 10) * 10);
-    gb <= free.diskGb;
-    gb += 10
-  )
-    disks.push(gb)
+  const disks = diskSteps(minDiskGb, free.diskGb)
   const sizes: SizeOffer[] = []
   for (const cores of doubling(Math.floor(free.cores)))
     for (const memoryGb of doubling(Math.floor(free.memoryGb)))

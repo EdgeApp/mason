@@ -168,7 +168,7 @@ const vmHost = (fake: FakeVmHost): RemoteVmHost =>
   fake as unknown as RemoteVmHost
 
 describe('Test machines on VM hosts', () => {
-  it('U6.1 names a host’s region, and grids its sizes smallest first at $0, disk in 10 GB steps from the image', () => {
+  it('U6.1 names a host’s region, and grids its sizes smallest first at $0, disk in 10 GB steps from the image to 200 GB, then doubling', () => {
     assert.equal(hostRegion('kefir'), 'local-kefir')
     assert.equal(hostRegion('Paul’s MacBook Pro'), 'local-paul-s-macbook-pro')
     assert.equal(hostRegion('—'), 'local-host')
@@ -194,6 +194,31 @@ describe('Test machines on VM hosts', () => {
     assert.deepEqual(
       [...new Set(sizes.map((size) => size.diskGb))],
       [20, 30, 40],
+    )
+    // 10 GB steps up to 200 GB, then doubling to the free disk: a 2 TB
+    // Mac adds a handful of sizes, not one per 10 GB.
+    assert.deepEqual(
+      [
+        ...new Set(
+          hostSizes({ cores: 1, memoryGb: 1, diskGb: 2047 }, 50).map(
+            (size) => size.diskGb,
+          ),
+        ),
+      ],
+      [
+        50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190,
+        200, 400, 800, 1600, 2040,
+      ],
+    )
+    assert.deepEqual(
+      hostSizes({ cores: 1, memoryGb: 1, diskGb: 400 }, 190).map(
+        (size) => size.diskGb,
+      ),
+      [190, 200, 400],
+    )
+    assert.equal(
+      hostSizes({ cores: 32, memoryGb: 256, diskGb: 8000 }, 20).length,
+      6 * 9 * (19 + 5 + 1),
     )
     // No room for the image's disk, or no core free: no size.
     assert.deepEqual(hostSizes({ cores: 4, memoryGb: 8, diskGb: 15 }, 20), [])
