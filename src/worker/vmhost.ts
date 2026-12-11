@@ -1,15 +1,27 @@
 import type { Duplex } from 'node:stream'
 import { LinkError, streamDuplex, type MethodTable } from '../link/link.js'
-import type { TartInstallResult, VmHostFacts } from '../shared/api/vmHosts.js'
+import type {
+  ProxmoxStepResult,
+  TartInstallResult,
+  VmHostFacts,
+} from '../shared/api/vmHosts.js'
 import { CapacityError } from '../vmhost/capacity.js'
 import type { VmHost } from '../vmhost/host.js'
+import { ProxmoxHost } from '../vmhost/proxmox.js'
+
+/** A node's VMs: Tart on a Mac, or a Proxmox VE node's. */
+export type AnyVmHost = VmHost | ProxmoxHost
 
 /** What a worker gives its VM host's requests. */
 export interface VmHostService {
   /** This node's VM host; none on a node that cannot host VMs. */
-  host: () => VmHost | undefined
+  host: () => AnyVmHost | undefined
   /** Installs Tart (Homebrew first) through the helper, one install at a time. */
   installTart: () => Promise<TartInstallResult>
+  /** Sets Proxmox up for Mason through the helper (Set up Proxmox). */
+  proxmoxSetup: (storage: string, bridge: string) => Promise<ProxmoxStepResult>
+  /** Makes Mason's template of a distribution through the helper (Add template). */
+  proxmoxTemplate: (distro: string) => Promise<ProxmoxStepResult>
   /** After a VM came or went: the node reads its facts again and tells the master. */
   changed: () => Promise<VmHostFacts | undefined>
 }
@@ -46,11 +58,15 @@ function whole(params: unknown, key: string, min: number, max: number): number {
 export function vmHostMethods(
   service: VmHostService,
 ): Required<Pick<MethodTable, 'requests' | 'streams'>> {
-  const host = (): VmHost => {
+  const host = (): AnyVmHost => {
     const found = service.host()
     if (found == null)
       throw new LinkError('This node does not host VMs', 'refused')
     return found
+  }
+  const proxmox = (): void => {
+    if (!(host() instanceof ProxmoxHost))
+      throw new LinkError('This node is not a Proxmox node', 'refused')
   }
   /** Tells the master of a VM that came or went, without holding up the answer. */
   const changed = (): void => {
@@ -60,8 +76,20 @@ export function vmHostMethods(
     requests: {
       'vmhost.facts': async () => await host().facts(),
       'vmhost.installTart': async (): Promise<unknown> => {
-        host()
+        if (host() instanceof ProxmoxHost)
+          throw new LinkError('A Proxmox node runs no Tart', 'refused')
         return await service.installTart()
+      },
+      'vmhost.proxmoxSetup': async (params): Promise<unknown> => {
+        proxmox()
+        return await service.proxmoxSetup(
+          text(params, 'storage', 100),
+          text(params, 'bridge', 100),
+        )
+      },
+      'vmhost.proxmoxTemplate': async (params): Promise<unknown> => {
+        proxmox()
+        return await service.proxmoxTemplate(text(params, 'distro', 100))
       },
       'vmhost.pull': async (params): Promise<unknown> => {
         await host().pull(text(params, 'image'))
@@ -70,11 +98,15 @@ export function vmHostMethods(
       'vmhost.create': async (params): Promise<unknown> => {
         const image = field(params, 'image')
         const from = field(params, 'from')
+        const userData = field(params, 'userData')
         try {
           const made = await host().create({
             name: text(params, 'name'),
             ...(image == null ? {} : { image: text(params, 'image') }),
             ...(from == null ? {} : { from: text(params, 'from') }),
+            ...(userData == null
+              ? {}
+              : { userData: text(params, 'userData', MAX_SCRIPT) }),
             cpus: whole(params, 'cpus', 1, 1024),
             memoryGb: whole(params, 'memoryGb', 1, 4096),
             diskGb: whole(params, 'diskGb', 1, 100_000),
@@ -122,7 +154,7 @@ export function vmHostMethods(
         await host().hasSnapshot(text(params, 'snapshot')),
       'vmhost.snapshots': async (params) =>
         await host().snapshots(text(params, 'prefix')),
-      'vmhost.vnc': (params) => host().vnc(text(params, 'name')),
+      'vmhost.vnc': async (params) => await host().vnc(text(params, 'name')),
     },
     streams: {
       /** Bytes to a port of one of this node's VMs, or to its VNC server (`vnc: true`). */

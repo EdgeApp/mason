@@ -66,6 +66,11 @@ export class FakeVmHost {
 
   constructor(private readonly root: string) {}
 
+  /** A Mac's Tart, as RemoteVmHost reports it from the node's facts. */
+  backend(): 'tart' {
+    return 'tart'
+  }
+
   private check(): void {
     if (!this.online) throw new VmHostUnavailable('The fake VM host is offline')
   }
