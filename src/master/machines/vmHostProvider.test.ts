@@ -331,7 +331,7 @@ describe('Test machines on VM hosts', () => {
       asked++
       return await facts()
     }
-    const cloud = new VmHostProvider(vmHost(fake), { now: () => clock })
+    const cloud = new VmHostProvider(vmHost(fake), { now: (): number => clock })
     const provider = vmHostMachineProvider(cloud, 'kefir', 'm0')
     try {
       assert.deepEqual(
