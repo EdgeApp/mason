@@ -695,13 +695,42 @@ describe('Node software', () => {
       inUse: [],
     })
     const withBrew = type({ software: { brew: { formulae: ['jq'] } } })
+    // Mason installs Homebrew itself: no line while it has not failed.
     assert.deepEqual(
       checklist(withBrew, state(), false).map((item) => [item.id, item.blocks]),
       [
         ['helper', ['system']],
         ['xcode-launch:27.0', ['xcode:27.0']],
+      ],
+    )
+    const failed = checklist(
+      withBrew,
+      { ...state(), brewError: 'Could not clone Homebrew 7.0.20: early EOF' },
+      true,
+    )
+    assert.deepEqual(
+      failed.map((item) => [item.id, item.blocks]),
+      [
+        ['xcode-launch:27.0', ['xcode:27.0']],
         ['brew', ['brew']],
       ],
+    )
+    assert.match(
+      failed[1]!.title,
+      /^Mason could not install Homebrew: Could not clone Homebrew 7\.0\.20: early EOF\./,
+    )
+    // Without the helper the helper line says what to do; once Homebrew is there, nothing.
+    assert(
+      !checklist(withBrew, { ...state(), brewError: 'x' }, false).some(
+        (item) => item.id === 'brew',
+      ),
+    )
+    assert(
+      !checklist(
+        withBrew,
+        { ...state({ brew: { formulae: [], casks: [] } }), brewError: 'x' },
+        true,
+      ).some((item) => item.id === 'brew'),
     )
     assert.match(
       checklist(withBrew, state(), true)[0]!.title,
@@ -715,6 +744,139 @@ describe('Node software', () => {
       ).map((item) => item.id),
       ['xcode-launch:27.0'],
     )
+  })
+
+  it('U1.8 installs Homebrew before the formulae when a node has none, and holds them back when it fails', async () => {
+    const t = type({
+      software: {
+        brew: { formulae: ['jq', 'openai/tools/tart'], casks: ['temurin'] },
+        commandLineTools: true,
+      },
+    })
+    const base = {
+      commandLineTools: false,
+      rosetta: false,
+      settings: {
+        noSleep: false,
+        devToolsSecurity: false,
+        automationMode: false,
+      },
+      runtimes: [],
+      launches: {},
+    }
+    const plan = reconcilePlan(t, {
+      inventory: { ...inventory(), system: base },
+      inUse: [],
+    })
+    assert.deepEqual(
+      plan.map((item) => item.id),
+      [
+        'commandLineTools',
+        'brew-bootstrap',
+        'brew:jq',
+        'brew:openai/tools/tart',
+        'brew-cask:temurin',
+      ],
+    )
+    // A tap formula is listed by Homebrew under its short name.
+    assert.deepEqual(
+      reconcilePlan(t, {
+        inventory: {
+          ...inventory(),
+          system: {
+            ...base,
+            commandLineTools: true,
+            brew: { formulae: ['jq', 'tart'], casks: ['temurin'] },
+          },
+        },
+        inUse: [],
+      }),
+      [],
+    )
+    // Before the system is read, nothing is bootstrapped.
+    assert(
+      !reconcilePlan(t, { inventory: inventory(), inUse: [] }).some(
+        (item) => item.kind === 'brewBootstrap',
+      ),
+    )
+    // No formula, no Homebrew.
+    assert.deepEqual(
+      reconcilePlan(type({}), {
+        inventory: { ...inventory(), system: base },
+        inUse: [],
+      }),
+      [],
+    )
+
+    const calls: string[] = []
+    const log: string[] = []
+    const context = (fail: boolean): ItemContext => ({
+      log: (text) => log.push(text),
+      helper: async (op): Promise<unknown> => {
+        calls.push(op)
+        if (op === 'brew.bootstrap' && fail)
+          throw new Error('Could not clone Homebrew 7.0.20: early EOF')
+        return op === 'brew.bootstrap'
+          ? { installed: true, version: '7.0.20' }
+          : null
+      },
+      authorize: async () => ({ url: '', cookie: '' }),
+      installTool: async () => undefined,
+      fetchRuntime: async () => false,
+      storeRuntime: async () => undefined,
+      run: async () => ({ code: 0, stdout: '', stderr: '' }),
+      scratch: root(),
+      xcodes: () => [],
+      launches: async () => true,
+    })
+    const brewPlan = plan.slice(1)
+    const done = await reconcile(brewPlan, {
+      ...context(false),
+      helperReady: true,
+      progress: () => undefined,
+    })
+    assert.deepEqual(
+      done.map((entry) => entry.state),
+      ['done', 'done', 'done', 'done'],
+    )
+    assert.deepEqual(calls, [
+      'brew.bootstrap',
+      'brew.install',
+      'brew.install',
+      'brew.install',
+    ])
+    assert(log.includes('Installed Homebrew 7.0.20\n'))
+
+    calls.length = 0
+    const failed = await reconcile(brewPlan, {
+      ...context(true),
+      helperReady: true,
+      progress: () => undefined,
+    })
+    assert.deepEqual(
+      failed.map((entry) => [entry.item, entry.state]),
+      [
+        ['brew-bootstrap', 'failed'],
+        ['brew:jq', 'blocked'],
+        ['brew:openai/tools/tart', 'blocked'],
+        ['brew-cask:temurin', 'blocked'],
+      ],
+    )
+    assert.match(
+      failed[1]!.error!,
+      /^Homebrew is not installed: Could not clone/,
+    )
+    assert.deepEqual(calls, ['brew.bootstrap'])
+    // A Homebrew that was already there logs nothing.
+    log.length = 0
+    await performItem(
+      { id: 'brew-bootstrap', kind: 'brewBootstrap' },
+      {
+        ...context(false),
+        helper: async () => ({ installed: false, version: '7.0.20' }),
+      },
+    )
+    assert.deepEqual(log, [])
   })
 
   it('U7.28 a stage listing node selectors asks one pool for one machine, and signs on each with the label', () => {

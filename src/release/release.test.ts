@@ -2062,6 +2062,7 @@ describe('Releases, install.sh and updates', function () {
           bindir: path.join(dir, 'bin'),
           applications: path.join(dir, 'Applications'),
           work: path.join(dir, 'work'),
+          homebrew: path.join(dir, 'homebrew'),
         },
         ran: [] as string[][],
         restarted: 0,
