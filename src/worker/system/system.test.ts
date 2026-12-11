@@ -812,7 +812,7 @@ describe('Node software', () => {
     const log: string[] = []
     const context = (fail: boolean): ItemContext => ({
       log: (text) => log.push(text),
-      helper: async (op) => {
+      helper: async (op): Promise<unknown> => {
         calls.push(op)
         if (op === 'brew.bootstrap' && fail)
           throw new Error('Could not clone Homebrew 7.0.20: early EOF')
