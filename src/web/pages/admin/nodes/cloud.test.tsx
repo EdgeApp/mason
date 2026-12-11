@@ -1179,7 +1179,10 @@ describe('Pools on VM hosts', () => {
     within(sheet).getByText(
       'Set up Proxmox above to choose this pool’s template and size.',
     )
-    const storage = within(sheet).getByRole('combobox', {
+    // Its fields are a section of the sheet's grid, like Machine's.
+    const setup = within(sheet).getByRole('group', { name: 'Proxmox setup' })
+    assert(setup.querySelector('.m-formsection__grid') != null)
+    const storage = within(setup).getByRole('combobox', {
       name: 'VM storage',
     }) as HTMLSelectElement
     // Only storages that hold VM disks.

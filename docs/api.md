@@ -5051,11 +5051,13 @@ a field left out is absent, and its default applies.
 ### mason machine
 
 `mason machine platforms [<os>@<range>] [--region r] [--cpu-class c]
-[--min-cores n] [--min-memory gb] [--min-disk gb] [--lts] [--public-ip]
-[--address-pair] [--snapshot] [--json]` prints the platform table, or with
-`<os>@<range>` the resolution, its size followed by its class; `--region`
-sends `region` and `--cpu-class` sends `cpuClass`, each of which narrows
-either. It names each
+[--arch a] [--min-cores n] [--min-memory gb] [--min-disk gb] [--lts]
+[--public-ip] [--address-pair] [--snapshot] [--json]` prints the platform
+table, or with `<os>@<range>` the resolution, its size followed by its
+class; `--region` sends `region` and `--cpu-class` sends `cpuClass`, each of
+which narrows either. `--arch` (it needs `<os>@<range>`) sends `arch`, so a
+Mac's `arm64` offers resolve as `create --arch arm64` would; without it the
+request resolves for `x64`. It names each
 provider that did not answer on stderr as `mason: provider <provider> did
 not answer: <reason>`. It exits 0 with a listing or a resolution and 1 on
 the 422 or the 502. It runs over HTTPS only (`--target`, else

@@ -29,6 +29,7 @@ import {
   type SelectGroup,
   type SelectOption,
 } from '../../../ui/Field.js'
+import { FormSection } from '../../../ui/LargeSheet.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { useToast } from '../../../ui/Toast.js'
 import { SubmitError, useSubmit } from './parts.js'
@@ -464,7 +465,7 @@ export function ProxmoxSetup({
         {canSetUp ? '' : ' A manager who can change nodes sets it up.'}
       </Banner>
       {canSetUp && (
-        <>
+        <FormSection legend="Proxmox setup">
           <SelectInput
             label="VM storage"
             value={storage}
@@ -481,7 +482,7 @@ export function ProxmoxSetup({
             mono
             help="The bridge pool VMs join; they take an address by DHCP."
           />
-        </>
+        </FormSection>
       )}
       <StepList steps={steps} label="What setup did" />
       <SubmitError submit={submit} />
@@ -550,8 +551,10 @@ function AddTemplate({
       })
     })
   }
+  // The select takes one column of the Machine section's grid, like Base
+  // image; its progress, steps and error take the section's width.
   return (
-    <div className="m-stack m-nodes__wide">
+    <>
       {left.length > 0 && (
         <div className="m-stack m-nodes__tight">
           <SelectInput
@@ -580,18 +583,22 @@ function AddTemplate({
           </div>
         </div>
       )}
-      {submit.busy && (
-        <Banner
-          tone="info"
-          icon="download"
-          compact
-          announce
-          title={`Making the ${label} template on ${host.name}: downloading its cloud image can take a few minutes.`}
-        />
+      {(submit.busy || steps.length > 0 || submit.failed != null) && (
+        <div className="m-stack m-nodes__wide">
+          {submit.busy && (
+            <Banner
+              tone="info"
+              icon="download"
+              compact
+              announce
+              title={`Making the ${label} template on ${host.name}: downloading its cloud image can take a few minutes.`}
+            />
+          )}
+          <StepList steps={steps} label="What Add template did" />
+          <SubmitError submit={submit} />
+        </div>
       )}
-      <StepList steps={steps} label="What Add template did" />
-      <SubmitError submit={submit} />
-    </div>
+    </>
   )
 }
 
