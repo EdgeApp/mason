@@ -59,6 +59,65 @@ const VM_PAIR_TIMEOUT_MS = 90 * 60_000
 const lastLine = (output: string): string =>
   output.trim().split('\n').at(-1)?.trim() ?? ''
 
+/** Where a Proxmox VM's first boot leaves its log and how it ended. */
+const FIRST_BOOT_DIR = '/var/lib/mason-first-boot'
+
+/**
+ * A Proxmox VM's cloud-init script: an identity of its own (as a Tart VM
+ * gets over SSH), then the pool's first-boot script, both logged to
+ * `<name>.log`. How it ended goes to `<name>.exit` as `<step> <code>`,
+ * which the master reads through the guest agent; a clone of a snapshot
+ * has its own name, so an earlier VM's files are never read as its own.
+ */
+export function proxmoxFirstBoot(name: string, userData: string): string {
+  if (!/^[a-z0-9-]+$/.test(name))
+    throw new Error(`${name} is not a Mason VM name`)
+  const body = userData.endsWith('\n') ? userData : `${userData}\n`
+  return `#!/bin/bash
+# ${name}'s first boot: an identity of its own, then the pool's script.
+dir=${FIRST_BOOT_DIR}
+mkdir -p "$dir"
+cat > "$dir/identity.sh" <<'MASON_IDENTITY'
+${cloneIdentity('linux', name)}MASON_IDENTITY
+cat > "$dir/first-boot.sh" <<'MASON_FIRST_BOOT'
+${body}MASON_FIRST_BOOT
+step=identity
+bash "$dir/identity.sh" 2>&1 | tee "$dir/${name}.log"
+code=\${PIPESTATUS[0]}
+if [ "$code" -eq 0 ]; then
+  step=first-boot
+  bash "$dir/first-boot.sh" 2>&1 | tee -a "$dir/${name}.log"
+  code=\${PIPESTATUS[0]}
+fi
+echo "$step $code" > "$dir/${name}.exit"
+`
+}
+
+/** Reads how a Proxmox VM's first boot ended: `running` until it has. */
+export const firstBootStatus = (name: string): string =>
+  `f=${FIRST_BOOT_DIR}/${name}
+if [ -f "$f.exit" ]; then cat "$f.exit"; tail -n 5 "$f.log" 2>/dev/null || true; else echo running; fi
+`
+
+/**
+ * The setup error a first boot's status reports: undefined while it runs
+ * or once it succeeded (`done`), else what to tell the pool.
+ */
+export function firstBootError(output: string): string | 'done' | undefined {
+  const [first = '', ...rest] = output.trim().split('\n')
+  const match = /^(identity|first-boot) (\d+)$/.exec(first.trim())
+  if (match == null) return undefined
+  const code = Number(match[2])
+  const last =
+    rest
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .at(-1) ?? ''
+  if (match[1] === 'identity')
+    return `Its identity could not be set (${code}): ${last}`
+  return code === 0 ? 'done' : `Its first-boot script exited ${code}: ${last}`
+}
+
 /** A host error as the pools read it: no room is `capacity`, an offline host `unavailable`. */
 function providerError(error: unknown): unknown {
   if (error instanceof VmHostCapacity)
@@ -87,9 +146,11 @@ const unknownVm = (error: unknown): boolean =>
 /**
  * A VM host as a pool's cloud provider. A machine is a VM made from the
  * pool's image or its snapshot, then its first-boot script run over SSH
- * (as root for Linux); it is `active` once that script finished. Its
- * address is `vm:<name>`, reached through the host's link. Machines cost
- * nothing, and there is no firewall: only the host reaches its VMs.
+ * (as root for Linux) on a Mac, or by cloud-init on a Proxmox node; it is
+ * `active` once that script finished, which a Proxmox VM's guest agent
+ * reports. Its address is `vm:<name>`, reached through the host's link.
+ * Machines cost nothing, and there is no firewall: only the host reaches
+ * its VMs.
  */
 export class VmHostProvider implements CloudProvider {
   readonly supportsSnapshots = true
@@ -99,7 +160,12 @@ export class VmHostProvider implements CloudProvider {
 
   constructor(
     readonly host: RemoteVmHost,
-    private readonly options: { linkPort?: number; now?: () => number } = {},
+    private readonly options: {
+      linkPort?: number
+      now?: () => number
+      /** How often a Proxmox VM's first boot is checked; 15 s. */
+      firstBootPollMs?: number
+    } = {},
   ) {}
 
   private now(): number {
@@ -114,13 +180,28 @@ export class VmHostProvider implements CloudProvider {
     const source = spec.image.startsWith('mason-')
       ? { from: spec.image }
       : { image: spec.image }
+    // A Proxmox VM runs its identity and first-boot script through
+    // cloud-init, and says through its guest agent how they ended; a Tart
+    // VM gets them over SSH once it is up.
+    const proxmox = this.host.backend() === 'proxmox'
     const made = await this.host
-      .create({ name: spec.name, ...source, ...size })
+      .create({
+        name: spec.name,
+        ...source,
+        ...size,
+        ...(proxmox
+          ? { userData: proxmoxFirstBoot(spec.name, spec.userData) }
+          : {}),
+      })
       .catch((error: unknown) => {
         throw providerError(error)
       })
     const setup: { error?: string } = {}
     this.setups.set(spec.name, setup)
+    if (proxmox) {
+      void this.watchFirstBoot(spec.name, setup)
+      return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
+    }
     // An identity of its own first (and, on a Mac, no update prompts on
     // its screen), then its first-boot script.
     const os = made.os ?? 'linux'
@@ -144,6 +225,52 @@ export class VmHostProvider implements CloudProvider {
       setup.error = `Its first-boot script did not run: ${(error as Error).message}`
     })
     return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
+  }
+
+  /**
+   * Follows a Proxmox VM's first boot through its guest agent, which the
+   * boot installs first: the VM is `active` once it succeeded, and its
+   * pool hears at once why it failed, or that no agent answered.
+   */
+  private async watchFirstBoot(
+    name: string,
+    setup: { error?: string },
+  ): Promise<void> {
+    for (;;) {
+      let output: string
+      try {
+        output = (
+          await this.host.provision(name, firstBootStatus(name), {
+            asRoot: true,
+          })
+        ).output
+      } catch (error) {
+        if (this.setups.get(name) !== setup) return
+        if (unknownVm(error)) {
+          this.setups.delete(name)
+          return
+        }
+        if (!(error instanceof VmHostUnavailable)) {
+          setup.error = `Its first-boot script did not report: ${(error as Error).message}`
+          return
+        }
+        output = 'running'
+      }
+      if (this.setups.get(name) !== setup) return
+      const ended = firstBootError(output)
+      if (ended === 'done') {
+        this.setups.delete(name)
+        return
+      }
+      if (ended != null) {
+        setup.error = ended
+        return
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, this.options.firstBootPollMs ?? 15_000).unref(),
+      )
+      if (this.setups.get(name) !== setup) return
+    }
   }
 
   async get(id: string): Promise<ProviderMachine | undefined> {

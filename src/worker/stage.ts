@@ -98,10 +98,14 @@ import {
   simulatorSet,
 } from './system/xcode.js'
 import { xcodeLaunches } from './system/index.js'
-import type { TartInstallResult, VmHostFacts } from '../shared/api/vmHosts.js'
-import type { VmHost } from '../vmhost/host.js'
+import type {
+  ProxmoxStepResult,
+  TartInstallResult,
+  VmHostFacts,
+} from '../shared/api/vmHosts.js'
+import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { LINUX_IDENTITY_RESET } from '../vmhost/identity.js'
-import { vmHostMethods } from './vmhost.js'
+import { vmHostMethods, type AnyVmHost } from './vmhost.js'
 import { checkout } from './checkout.js'
 import { localImports } from '../pipeline/localImports.js'
 import { duration } from '../shared/format.js'
@@ -200,8 +204,13 @@ export interface WorkerOptions {
    * the link to come back after it dropped; then the stage fails. Two minutes.
    */
   reconnectGraceMs?: number
-  /** This node's VM host: a Mac's Tart; none by default. */
-  vmHost?: VmHost | null
+  /** This node's VM host: a Mac's Tart or a Proxmox node's; none by default. */
+  vmHost?: AnyVmHost | null
+  /**
+   * `--vm-host`: the node hosts VMs and runs no stages. The scheduler
+   * skips it, and reconcile installs nothing for its node type.
+   */
+  vmHostOnly?: boolean
   /**
    * Clears a Linux guest's machine identity before its snapshot is cloned
    * (`node.scrub` with `clone`): `LINUX_IDENTITY_RESET` on Linux, and
@@ -338,6 +347,8 @@ export class WorkerRuntime {
   private refreshing: Promise<void> | undefined
   /** The VM host's facts, as last read. */
   private vmFacts: VmHostFacts | undefined
+  private vmFactsRead = 0
+  private vmFactsKept = 0
   /** The node type's definition the master last sent. */
   private nodeType: NodeType | undefined
   private reconciling: Promise<void> | undefined
@@ -472,7 +483,13 @@ export class WorkerRuntime {
   private async readVmHost(): Promise<VmHostFacts | undefined> {
     const host = this.options.vmHost
     if (host == null) return undefined
-    this.vmFacts = (await host.facts().catch(() => undefined)) ?? this.vmFacts
+    // Reads overlap: a slower one begun earlier must not undo a newer one.
+    const read = ++this.vmFactsRead
+    const facts = await host.facts().catch(() => undefined)
+    if (facts != null && read > this.vmFactsKept) {
+      this.vmFactsKept = read
+      this.vmFacts = facts
+    }
     return this.vmFacts
   }
 
@@ -553,6 +570,7 @@ export class WorkerRuntime {
     return {
       ...state.inventory,
       ...(this.vmFacts == null ? {} : { vmHost: this.vmFacts }),
+      ...(this.options.vmHostOnly === true ? { stages: false as const } : {}),
       checklist: checklist(this.nodeType, state, full.helper === 'ready'),
     }
   }
@@ -628,7 +646,9 @@ export class WorkerRuntime {
       do {
         this.reconcileAgain = false
         const current = this.nodeType
-        if (current == null || this.stopped) return
+        // A `--vm-host` node runs no stages, so it needs none of its type's software.
+        if (current == null || this.stopped || this.options.vmHostOnly === true)
+          return
         await this.refreshSystem()
         const plan = reconcilePlan(current, {
           inventory: this.inventory(),
@@ -946,11 +966,55 @@ export class WorkerRuntime {
     }).catch(() => undefined)
   }
 
+  /** A Proxmox step through the helper, answered with the facts after it. */
+  private async proxmoxStep(
+    op: 'proxmox.setup' | 'proxmox.template',
+    args: (host: ProxmoxHost) => Record<string, unknown>,
+  ): Promise<ProxmoxStepResult> {
+    const host = this.options.vmHost
+    try {
+      if (!(host instanceof ProxmoxHost))
+        throw new Error('This node is not a Proxmox node')
+      if (!this.helperReady())
+        throw new Error(
+          'The helper is not installed: run sudo mason worker --install',
+        )
+      const result = (await this.helper(op, args(host))) as { steps?: string[] }
+      const facts = await this.vmHostChanged()
+      return {
+        ok: true,
+        steps: result?.steps ?? [],
+        ...(facts == null ? {} : { facts }),
+      }
+    } catch (error) {
+      const facts = await this.readVmHost()
+      return {
+        ok: false,
+        error: (error as Error).message,
+        steps: [],
+        ...(facts == null ? {} : { facts }),
+      }
+    }
+  }
+
   methods(): MethodTable {
     const install = this.options.install ?? runningInstall()
     const vmHost = vmHostMethods({
       host: () => this.options.vmHost ?? undefined,
       installTart: async () => await this.installTart(),
+      proxmoxSetup: async (storage, bridge) =>
+        await this.proxmoxStep('proxmox.setup', (host) => ({
+          storage,
+          bridge,
+          dir: host.dir,
+        })),
+      proxmoxTemplate: async (distro) =>
+        await this.proxmoxStep('proxmox.template', (host) => {
+          const config = host.config()
+          if (config == null)
+            throw new Error('Set up Proxmox first: Mason has no token yet')
+          return { distro, storage: config.storage, bridge: config.bridge }
+        }),
       changed: async () => await this.vmHostChanged(),
     })
     return {

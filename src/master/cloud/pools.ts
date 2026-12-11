@@ -9,7 +9,7 @@ import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
 import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
 import type { RemoteVmHost } from '../vmhosts.js'
-import type { VmHostFacts } from '../../shared/api/vmHosts.js'
+import type { ProxmoxFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import { imageById } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
@@ -41,7 +41,7 @@ export interface PoolSetting {
   type: string
   /** The cloud account its machines are made in, or `host:<fingerprint>` for a VM host's. */
   account: string
-  provider: 'digitalocean' | 'nomac' | 'tart'
+  provider: 'digitalocean' | 'nomac' | 'tart' | 'proxmox'
   region: string
   size: string
   /** The base image a machine starts from when the pool has no snapshot. */
@@ -75,10 +75,105 @@ export interface CloudSetting {
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
 
+/**
+ * A pool on a Proxmox node: a template of Mason's, with cores and memory
+ * no more than the node's other VMs leave and disk no more than its VM
+ * storage has free. Proxmox VMs are Linux, never macOS.
+ */
+function proxmoxPool(
+  hostName: string,
+  facts: ProxmoxFacts,
+  fingerprint: string,
+  labels: string[],
+  text: (field: string, pattern?: RegExp) => string,
+  count: (field: string, fallback: number, min: number, max: number) => number,
+): PoolSetting {
+  if (!facts.setUp)
+    throw new Error(
+      `${hostName} is not set up for Mason yet: run Set up Proxmox on the Cloud page first`,
+    )
+  const image = text('image', /^\d{1,9}$/)
+  const offer = facts.images.find((entry) => entry.id === image)
+  if (offer == null)
+    throw new Error(`pool.image: ${hostName} has no Mason template ${image}`)
+  const minDisk = Math.max(10, Math.ceil(offer.minDiskGb / 10) * 10)
+  const maxDisk = Math.floor(facts.freeDiskGb / 10) * 10
+  const size = {
+    cpus: count('cpus', Math.min(2, facts.maxCpus), 1, facts.maxCpus),
+    memoryGb: count(
+      'memoryGb',
+      Math.min(2, facts.subscribableGb),
+      1,
+      facts.subscribableGb,
+    ),
+    diskGb: count('diskGb', minDisk, minDisk, maxDisk),
+  }
+  if (size.diskGb % 10 !== 0)
+    throw new Error(
+      `pool.diskGb is a multiple of 10 from ${minDisk} to ${maxDisk}`,
+    )
+  return {
+    name: text('name', slug),
+    type: text('type', slug),
+    account: `${HOST_ACCOUNT}${fingerprint}`,
+    provider: 'proxmox',
+    region: 'local',
+    size: localSize(size),
+    image,
+    labels,
+    maxNodes: count('maxNodes', 1, 1, MAX_LOCAL_LINUX),
+    slots: count('slots', 1, 1, 64),
+    ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+    maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
+    ...size,
+  }
+}
+
+/**
+ * A host pool whose host and machine shape are as stored: it keeps its
+ * shape, whatever its host now has free or reports, and only the fields
+ * that do not touch the host are checked again. A pool valid when saved
+ * stays saveable after its host fills up, loses Tart or is removed.
+ */
+function keptHostPool(
+  input: Record<string, unknown>,
+  stored: PoolSetting | undefined,
+  labels: string[],
+  text: (field: string, pattern?: RegExp) => string,
+  count: (field: string, fallback: number, min: number, max: number) => number,
+): PoolSetting | undefined {
+  if (
+    stored == null ||
+    !onVmHost(stored) ||
+    input.account !== stored.account ||
+    input.image !== stored.image
+  )
+    return undefined
+  for (const field of ['cpus', 'memoryGb', 'diskGb'] as const)
+    if ((input[field] ?? stored[field]) !== stored[field]) return undefined
+  const macos = poolMakesMacs(stored)
+  return {
+    ...stored,
+    name: text('name', slug),
+    type: text('type', slug),
+    labels,
+    maxNodes: count(
+      'maxNodes',
+      1,
+      1,
+      Math.max(stored.maxNodes, macos ? 2 : MAX_LOCAL_LINUX),
+    ),
+    slots: count('slots', 1, 1, 64),
+    ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+    maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
+  }
+}
+
 function asPool(
   value: unknown,
   accounts: CloudAccount[],
   hosts?: VmHostLookup,
+  stored?: PoolSetting,
 ): PoolSetting {
   const input = (value ?? {}) as Record<string, unknown>
   const text = (
@@ -117,9 +212,20 @@ function asPool(
     typeof input.account === 'string' ? input.account : undefined,
   )
   if (fingerprint != null) {
+    const kept = keptHostPool(input, stored, labels as string[], text, count)
+    if (kept != null) return kept
     const host = hosts?.(fingerprint)
     if (host == null) throw new Error(`pool.account: no VM host ${fingerprint}`)
     const facts = host.facts
+    if (facts.backend === 'proxmox')
+      return proxmoxPool(
+        host.name,
+        facts,
+        fingerprint,
+        labels as string[],
+        text,
+        count,
+      )
     if (facts.tartVersion == null)
       throw new Error(
         `${host.name} has no Tart yet: install it on the Cloud page first`,
@@ -130,6 +236,8 @@ function asPool(
       throw new Error(`pool.image: ${host.name} offers no image ${image}`)
     const macos = offer.os === 'darwin'
     const minDisk = Math.ceil(offer.minDiskGb / 10) * 10
+    // A VM's whole disk must fit what the Mac has free when it is made.
+    const maxDisk = Math.floor(facts.freeDiskGb / 10) * 10
     const size = {
       cpus: count('cpus', Math.min(2, facts.cores), 1, facts.cores),
       memoryGb: count(
@@ -138,11 +246,11 @@ function asPool(
         1,
         facts.subscribableGb,
       ),
-      diskGb: count('diskGb', minDisk, minDisk, facts.diskGb),
+      diskGb: count('diskGb', minDisk, minDisk, maxDisk),
     }
     if (size.diskGb % 10 !== 0)
       throw new Error(
-        `pool.diskGb is a multiple of 10 from ${minDisk} to ${facts.diskGb}`,
+        `pool.diskGb is a multiple of 10 from ${minDisk} to ${maxDisk}`,
       )
     return {
       name: text('name', slug),
@@ -238,6 +346,7 @@ const PROVIDER_PREFIXES: Record<string, string> = {
   digitalocean: 'DO',
   nomac: 'NoMac',
   tart: 'Tart',
+  proxmox: 'Proxmox',
 }
 
 /** A node's name with its cloud provider's, as `NoMac: <session>`; unchanged for any other node. */
@@ -263,9 +372,24 @@ export function cloudArea(
       if (value.pools != null && !Array.isArray(value.pools))
         throw new Error('pools is a list')
       const known = accounts()
-      const pools = ((value.pools ?? []) as unknown[]).map((pool) =>
-        asPool(pool, known, hosts),
-      )
+      const stored = (previous as { pools?: PoolSetting[] } | undefined)?.pools
+      const pools = ((value.pools ?? []) as unknown[]).map((pool) => {
+        const name = (pool as { name?: unknown } | null)?.name
+        try {
+          return asPool(
+            pool,
+            known,
+            hosts,
+            stored?.find((entry) => entry.name === name),
+          )
+        } catch (error) {
+          // Name the pool: a save carries every pool, not just the one changed.
+          const message = error instanceof Error ? error.message : String(error)
+          if (typeof name !== 'string' || message.includes(`pool ${name}`))
+            throw error
+          throw new Error(`Pool ${name}: ${message}`)
+        }
+      })
       const names = new Set<string>()
       for (const pool of pools) {
         if (names.has(pool.name))
@@ -337,6 +461,8 @@ export interface PoolsOptions {
   provider?: (token: string) => CloudProvider
   /** A worker's VM host, for `host:<fingerprint>` pools. */
   vmHost?: (fingerprint: string) => RemoteVmHost | undefined
+  /** Tart or Proxmox: the backend a VM host last reported. */
+  vmHostBackend?: (fingerprint: string) => string | undefined
   /** Whether a worker is running or preparing a stage. */
   busy: (fingerprint: string) => boolean
   /** The master's own release on GitHub, which new machines install. */
@@ -433,7 +559,7 @@ const machinePlatform = 'linux-x64'
 
 /** Whether a pool's machines are VMs on one of the master's VM hosts. */
 export const onVmHost = (pool: Pick<PoolSetting, 'provider'>): boolean =>
-  pool.provider === 'tart'
+  pool.provider === 'tart' || pool.provider === 'proxmox'
 
 /** Whether a pool's machines are Macs: NoMac's, or macOS VMs on a Mac. */
 export const poolMakesMacs = (
@@ -444,7 +570,8 @@ export const poolMakesMacs = (
 
 /**
  * The release tarball a pool's machines install: a NoMac Mac and a macOS
- * VM are Apple silicon, a Linux VM on a Mac ARM64, a droplet x86-64.
+ * VM are Apple silicon, a Linux VM on a Mac ARM64, a droplet and a VM on a
+ * Proxmox node x86-64.
  */
 export function poolPlatform(
   pool: Pick<PoolSetting, 'provider' | 'image'>,
@@ -607,7 +734,14 @@ export class Pools {
       .get(fingerprint) as MachineRow | undefined
     if (row == null) return undefined
     const account = this.accountOf(row)
-    if (hostOf(account) != null) return 'tart'
+    const host = hostOf(account)
+    if (host != null)
+      // The host's own backend, even after the pool is deleted.
+      return (
+        this.options.vmHostBackend?.(host) ??
+        this.pool(row.pool)?.provider ??
+        'tart'
+      )
     return (
       (account == null ? undefined : this.options.accountProvider?.(account)) ??
       this.pool(row.pool)?.provider

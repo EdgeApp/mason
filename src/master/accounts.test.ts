@@ -1540,6 +1540,8 @@ describe('Master sign-in, setup, people and permissions', function () {
       'POST /api/v2/cloud/hosts/:name/space': 'settings.change',
       'GET /api/v2/cloud/vm-hosts': 'nodes.read',
       'POST /api/v2/cloud/vm-hosts/:fingerprint/tart': 'nodes.change',
+      'POST /api/v2/cloud/vm-hosts/:fingerprint/proxmox': 'nodes.change',
+      'POST /api/v2/cloud/vm-hosts/:fingerprint/templates': 'nodes.change',
       'GET /api/v2/vnc/:pool/:machine': 'nodes.change',
       'GET /api/v2/cloud/nodes': 'settings.read',
       'POST /api/v2/cloud/nodes': 'settings.change',

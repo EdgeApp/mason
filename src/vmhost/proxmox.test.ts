@@ -1,0 +1,1008 @@
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { connect } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import type { Duplex } from 'node:stream'
+import { afterEach, beforeEach, describe, it } from 'mocha'
+import { createCertificate, publicKeyPin } from '../node/certificate.js'
+import { FakeProxmox } from '../test/fakeProxmox.js'
+import { CapacityError } from './capacity.js'
+import {
+  isProxmoxNode,
+  linkedParent,
+  ProxmoxApi,
+  ProxmoxError,
+  ProxmoxHost,
+  withGuestAgent,
+  zfsCacheLimitMb,
+} from './proxmox.js'
+import { sumFor } from './proxmoxCatalog.js'
+import { vncResponse } from './rfb.js'
+
+const GIB = 1024 ** 3
+
+/** Reads exactly `n` bytes from a stream. */
+async function readN(stream: Duplex, n: number): Promise<Buffer> {
+  let buffer = Buffer.alloc(0)
+  return await new Promise<Buffer>((resolve, reject) => {
+    const onData = (chunk: Buffer): void => {
+      buffer = Buffer.concat([buffer, chunk])
+      if (buffer.length >= n) {
+        stream.removeListener('data', onData)
+        stream.pause()
+        const rest = buffer.subarray(n)
+        if (rest.length > 0) stream.unshift(rest)
+        resolve(buffer.subarray(0, n))
+      }
+    }
+    stream.on('data', onData)
+    stream.once('error', reject)
+    stream.resume()
+  })
+}
+
+describe('Proxmox VM host', () => {
+  let fake: FakeProxmox
+  let dir: string
+  let helperCalls: string[]
+  let info: Parameters<FakeProxmox['nodeInfo']>[0]
+
+  const host = (
+    extra: Partial<ConstructorParameters<typeof ProxmoxHost>[0]> = {},
+  ): ProxmoxHost =>
+    new ProxmoxHost({
+      dir: path.join(dir, 'vmhost'),
+      helper: async (op): Promise<unknown> => {
+        helperCalls.push(op)
+        return fake.nodeInfo(info)
+      },
+      api: (config) =>
+        new ProxmoxApi(config, {
+          base: fake.base,
+          sleep: async () => undefined,
+        }),
+      resources: () => ({ cores: 12, memoryMb: 62 * 1024 }),
+      zfsCacheMb: () => 6 * 1024,
+      snippetsDir: path.join(dir, 'snippets'),
+      arch: 'x64',
+      sleep: async () => undefined,
+      ...extra,
+    })
+
+  /** Writes the token file Set up Proxmox leaves. */
+  const setUp = (extra = {}): void => {
+    writeFileSync(
+      path.join(dir, 'vmhost', 'proxmox-token'),
+      JSON.stringify(fake.config(extra)),
+      { mode: 0o600 },
+    )
+  }
+
+  beforeEach(async () => {
+    fake = new FakeProxmox()
+    await fake.start()
+    dir = mkdtempSync(path.join(os.tmpdir(), 'proxmox-'))
+    helperCalls = []
+    info = {}
+    // espresso2's four VMs: 7 vCPUs and 20 GB, none of them Mason's.
+    fake.add({
+      vmid: 101,
+      name: 'refmanager',
+      status: 'running',
+      cores: 2,
+      memory: 8192,
+      disk: 32 * GIB,
+    })
+    fake.add({
+      vmid: 102,
+      name: 'autobot',
+      status: 'running',
+      cores: 1,
+      memory: 4096,
+      disk: 32 * GIB,
+    })
+    fake.add({
+      vmid: 103,
+      name: 'relay',
+      status: 'running',
+      cores: 2,
+      memory: 4096,
+      disk: 32 * GIB,
+    })
+    fake.add({
+      vmid: 107,
+      name: 'edge-internal-tools',
+      status: 'running',
+      cores: 2,
+      memory: 4096,
+      disk: 40 * GIB,
+    })
+    fake.add({
+      vmid: 9000,
+      name: 'mason-ubuntu-2404',
+      template: true,
+      tags: 'mason',
+      pool: 'mason',
+      disk: 3.5 * GIB,
+    })
+  })
+
+  afterEach(async () => {
+    await fake.stop()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('U5.1 detects a node by pveversion and /etc/pve, not plain Debian', () => {
+    assert.equal(
+      isProxmoxNode((file) =>
+        ['/usr/bin/pveversion', '/etc/pve'].includes(file),
+      ),
+      true,
+    )
+    assert.equal(
+      isProxmoxNode((file) => file === '/etc/pve'),
+      false,
+    )
+    assert.equal(
+      isProxmoxNode(() => false),
+      false,
+    )
+  })
+
+  it('U5.2 reads the ZFS cache limit from arcstats, 0 without ZFS', () => {
+    assert.equal(
+      zfsCacheLimitMb(() => 'name type data\nc 4 1\nc_max 4 6726615040\n'),
+      6415,
+    )
+    assert.equal(
+      zfsCacheLimitMb(() => {
+        throw new Error('ENOENT')
+      }),
+      0,
+    )
+    assert.equal(
+      zfsCacheLimitMb(() => 'c_min 4 1\n'),
+      0,
+    )
+  })
+
+  it('U5.3 reports facts: cores, memory less Proxmox, the ZFS cache and the other VMs, storages, bridges and templates', async () => {
+    host() // makes the directory
+    const before = await host().facts()
+    assert.equal(before.backend, 'proxmox')
+    assert.equal(before.setUp, false)
+    assert.equal(before.storage, null)
+    setUp()
+    const facts = await host().facts()
+    assert.equal(facts.setUp, true)
+    assert.equal(facts.node, 'espresso2')
+    assert.equal(facts.pveVersion, '8.4.0')
+    assert.equal(facts.arch, 'x64')
+    assert.equal(facts.cores, 12)
+    assert.equal(facts.freeCores, 5)
+    assert.equal(facts.maxCpus, 5)
+    assert.equal(facts.zfsCacheGb, 6)
+    // 62 − 4 (Proxmox) − 6 (ZFS cache) − 1 (Mason) − 0.25 × 5 (overhead) − 20 (the VMs) = 29.75
+    assert.equal(facts.subscribableGb, 29)
+    assert.equal(facts.freeMemoryGb, 29)
+    assert.equal(facts.keptGb, 62 - 29)
+    assert.equal(facts.storage, 'local-zfs')
+    assert.equal(facts.freeDiskGb, 650)
+    assert.deepEqual(facts.bridges, ['vmbr0'])
+    assert.deepEqual(
+      facts.storages.map((entry) => [entry.id, entry.images]),
+      [
+        ['local', false],
+        ['local-zfs', true],
+      ],
+    )
+    assert.deepEqual(facts.images, [
+      {
+        id: '9000',
+        label: 'Ubuntu 24.04',
+        os: 'linux',
+        ref: 'mason-ubuntu-2404',
+        minDiskGb: 4,
+        pulled: true,
+      },
+    ])
+    assert.deepEqual(facts.distros, [
+      { distro: 'ubuntu-24.04', label: 'Ubuntu 24.04', made: true },
+      { distro: 'debian-13', label: 'Debian 13', made: false },
+    ])
+    assert.equal(facts.vms.filter((vm) => !vm.mason).length, 4)
+    assert.ok(helperCalls.every((op) => op === 'proxmox.ledger'))
+    info = { user: false }
+    assert.equal((await host().facts()).setUp, false)
+  })
+
+  it('U5.4 picks the roomiest storage for disks before setup', async () => {
+    info = {
+      storages: [
+        {
+          storage: 'small',
+          type: 'zfspool',
+          content: 'images',
+          total: 100 * GIB,
+          avail: 10 * GIB,
+          active: true,
+        },
+        {
+          storage: 'big',
+          type: 'lvmthin',
+          content: 'images,rootdir',
+          total: 900 * GIB,
+          avail: 800 * GIB,
+          active: true,
+        },
+        {
+          storage: 'off',
+          type: 'dir',
+          content: 'images',
+          total: 900 * GIB,
+          avail: 900 * GIB,
+          active: false,
+        },
+      ],
+    }
+    const facts = await host().facts()
+    assert.equal(facts.freeDiskGb, 800)
+    assert.deepEqual(
+      facts.storages.map((entry) => entry.id),
+      ['small', 'big'],
+    )
+  })
+
+  it('U5.5 creates a VM: clone, snippet, config, resize, start, with task polling and form encoding', async () => {
+    host()
+    setUp()
+    const made = await host().create({
+      name: 'mason-pool-abc-linux-1',
+      image: '9000',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 20,
+      userData: '#!/bin/bash\necho pair\n',
+    })
+    assert.deepEqual(made, {
+      name: 'mason-pool-abc-linux-1',
+      state: 'running',
+      os: 'linux',
+    })
+    const steps = fake.calls.filter((call) => !call.startsWith('GET'))
+    assert.deepEqual(
+      steps.map((call) => call.split(' ').slice(0, 2).join(' ')),
+      [
+        'POST /nodes/espresso2/qemu/9000/clone',
+        'PUT /nodes/espresso2/qemu/200/config',
+        'PUT /nodes/espresso2/qemu/200/resize',
+        'POST /nodes/espresso2/qemu/200/status/start',
+      ],
+    )
+    assert.ok(
+      fake.calls.some((call) =>
+        call.startsWith('GET /nodes/espresso2/tasks/UPID'),
+      ),
+    )
+    const body = (route: string): string =>
+      fake.bodies.find((entry) => entry.path.endsWith(route))!.body
+    assert.equal(
+      body('/clone'),
+      'newid=200&name=mason-pool-abc-linux-1&pool=mason&full=0',
+    )
+    assert.equal(
+      body('/config'),
+      'cores=2&sockets=1&memory=2048&ipconfig0=ip%3Ddhcp&cicustom=user%3Dmason-snippets%3Asnippets%2Fmason-pool-abc-linux-1.yaml&tags=mason',
+    )
+    assert.equal(body('/resize'), 'disk=scsi0&size=20G')
+    const vm = fake.vms.get(200)!
+    assert.equal(vm.status, 'running')
+    assert.equal(vm.pool, 'mason')
+    assert.equal(vm.parent, 9000)
+    assert.equal(
+      vm.config.cicustom,
+      'user=mason-snippets:snippets/mason-pool-abc-linux-1.yaml',
+    )
+    const snippet = readFileSync(
+      path.join(dir, 'snippets', 'snippets', 'mason-pool-abc-linux-1.yaml'),
+      'utf8',
+    )
+    assert.ok(snippet.startsWith('#!/bin/bash\n'))
+    assert.ok(
+      snippet.indexOf('qemu-guest-agent') < snippet.indexOf('echo pair'),
+    )
+    assert.equal(snippet.match(/^#!/gm)?.length, 1)
+  })
+
+  it('U5.6 keeps a template disk bigger than asked, and refuses what does not fit', async () => {
+    host()
+    setUp()
+    fake.vms.get(9000)!.disk = 30 * GIB
+    await host().create({
+      name: 'mason-a',
+      image: '9000',
+      cpus: 5,
+      memoryGb: 2,
+      diskGb: 20,
+      userData: 'x',
+    })
+    assert.ok(!fake.calls.some((call) => call.includes('/resize')))
+    // The five free cores are taken: one more is refused before anything is cloned.
+    info = undefined
+    const calls = fake.calls.length
+    await assert.rejects(
+      host().create({
+        name: 'mason-b',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 30,
+        userData: 'x',
+      }),
+      (error: unknown) =>
+        error instanceof CapacityError &&
+        /1 vCPUs do not fit: 0 of 12 cores are free/.test(error.message),
+    )
+    assert.equal(
+      fake.calls.slice(calls).filter((call) => call.includes('/clone')).length,
+      0,
+    )
+  })
+
+  it('U5.7 counts memory with the ZFS cache and the other VMs: exactly full is accepted, one GB over refused', async () => {
+    host()
+    setUp()
+    await assert.rejects(
+      host().create({
+        name: 'mason-big',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 30,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /30 GB of memory does not fit: 29 GB is free/,
+    )
+    await host().create({
+      name: 'mason-big',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 29,
+      diskGb: 10,
+      userData: 'x',
+    })
+    assert.equal(fake.vms.get(200)?.memory, 29 * 1024)
+  })
+
+  it('U5.8 maps a failed start: no memory or a hookscript refusal is capacity, and the clone and snippet go', async () => {
+    host()
+    setUp()
+    fake.failNext.set('qmstart', 'start failed: not enough memory')
+    await assert.rejects(
+      host().create({
+        name: 'mason-c',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      (error: unknown) => error instanceof CapacityError,
+    )
+    assert.equal(fake.vms.get(200), undefined)
+    assert.equal(
+      existsSync(path.join(dir, 'snippets', 'snippets', 'mason-c.yaml')),
+      false,
+    )
+    fake.failNext.set(
+      'qmstart',
+      'hookscript error for 201 on pre-start: refused',
+    )
+    await assert.rejects(
+      host().create({
+        name: 'mason-c',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      (error: unknown) => error instanceof CapacityError,
+    )
+    fake.failNext.set('qmclone', 'clone failed: storage full')
+    await assert.rejects(
+      host().create({
+        name: 'mason-c',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      (error: unknown) =>
+        error instanceof ProxmoxError &&
+        !(error instanceof CapacityError) &&
+        /storage full/.test(error.message),
+    )
+    fake.failNext.set('qmstart', 'start failed: QEMU exited with code 1')
+    await assert.rejects(
+      host().create({
+        name: 'mason-c',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      (error: unknown) =>
+        error instanceof ProxmoxError && /QEMU exited/.test(error.message),
+    )
+  })
+
+  it('U5.9 refuses a create without setup, user data, a known source, or with a taken name', async () => {
+    host()
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /not set up for Mason yet/,
+    )
+    setUp()
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+      }),
+      /user data/,
+    )
+    await assert.rejects(
+      host().create({
+        name: 'Bad',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /not a Mason VM name/,
+    )
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /template or a snapshot/,
+    )
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        image: '101',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /not one of Mason's templates/,
+    )
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        from: 'mason-nope',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /not a snapshot/,
+    )
+    await assert.rejects(host().pull('101'), /not one of Mason's templates/)
+    await host().pull('9000')
+    info = {
+      vms: [
+        ...fake.nodeInfo().vms,
+        {
+          vmid: 300,
+          name: 'mason-d',
+          status: 'stopped',
+          template: false,
+          cpus: 1,
+          maxmem: 0,
+          maxdisk: 0,
+          tags: '',
+        },
+      ],
+    }
+    await assert.rejects(
+      host().create({
+        name: 'mason-d',
+        image: '9000',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      }),
+      /already exists/,
+    )
+  })
+
+  it('U5.10 gets, lists and stops VMs, with the address from the guest agent', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-pool-x-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    assert.deepEqual(await host().get('mason-pool-x-1'), {
+      name: 'mason-pool-x-1',
+      state: 'running',
+      os: 'linux',
+    })
+    fake.vms.get(200)!.agent = true
+    assert.deepEqual(await host().get('mason-pool-x-1'), {
+      name: 'mason-pool-x-1',
+      state: 'running',
+      os: 'linux',
+      ip: '10.10.8.200',
+    })
+    assert.deepEqual(await host().get('mason-pool-x-9'), {
+      name: 'mason-pool-x-9',
+      state: 'missing',
+      os: 'linux',
+    })
+    assert.deepEqual(await host().list('mason-pool-x-'), [
+      { name: 'mason-pool-x-1', state: 'running', os: 'linux' },
+    ])
+    assert.deepEqual(await host().list('mason-ubuntu'), [])
+    await host().stop('mason-pool-x-1')
+    await host().stop('mason-pool-x-1')
+    assert.deepEqual(await host().get('mason-pool-x-1'), {
+      name: 'mason-pool-x-1',
+      state: 'stopped',
+      os: 'linux',
+    })
+    await assert.rejects(host().stop('mason-other'), /did not make/)
+    await assert.rejects(host().get('refmanager'), /not a Mason VM/)
+  })
+
+  it('U5.11 snapshots: shutdown → template, the next VM a linked clone; a superseded one waits for its clones', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-pool-x-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    const snap = await host().snapshot(
+      'mason-pool-x-1',
+      'mason-pool-x-2026-12-11t11-18-19-764z',
+    )
+    assert.deepEqual(snap, {
+      name: 'mason-pool-x-2026-12-11t11-18-19-764z',
+      diskGb: 10,
+    })
+    const template = fake.vms.get(200)!
+    assert.equal(template.template, true)
+    assert.equal(template.tags, 'mason;mason-snapshot')
+    assert.equal(template.config.cicustom, undefined)
+    assert.equal(
+      existsSync(path.join(dir, 'snippets', 'snippets', 'mason-pool-x-1.yaml')),
+      false,
+    )
+    assert.ok(
+      fake.calls.some((call) =>
+        call.startsWith(
+          'POST /nodes/espresso2/qemu/200/status/shutdown timeout=120 forceStop=1',
+        ),
+      ),
+    )
+    assert.equal(
+      await host().hasSnapshot('mason-pool-x-2026-12-11t11-18-19-764z'),
+      true,
+    )
+    assert.equal(await host().hasSnapshot('Not a name'), false)
+    assert.deepEqual(await host().snapshots('mason-pool-x-'), [
+      {
+        name: 'mason-pool-x-2026-12-11t11-18-19-764z',
+        os: 'linux',
+        diskGb: 10,
+        createdAt: (1_797_000_000 + 200) * 1000,
+      },
+    ])
+    assert.deepEqual(await host().list('mason-pool-x-'), [])
+    // The next machine is a linked clone of the snapshot.
+    await host().create({
+      name: 'mason-pool-x-3',
+      from: 'mason-pool-x-2026-12-11t11-18-19-764z',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    assert.equal(fake.vms.get(201)!.parent, 200)
+    assert.equal(fake.vms.get(201)!.tags, 'mason')
+    // Deleting it while the clone runs marks it superseded instead.
+    await host().deleteSnapshot('mason-pool-x-2026-12-11t11-18-19-764z')
+    assert.equal(
+      fake.vms.get(200)!.tags,
+      'mason;mason-snapshot;mason-superseded',
+    )
+    assert.equal(fake.vms.get(200)!.name, 'mason-superseded-200')
+    assert.equal(
+      await host().hasSnapshot('mason-pool-x-2026-12-11t11-18-19-764z'),
+      false,
+    )
+    assert.deepEqual(await host().snapshots('mason-'), [])
+    // Once the clone is gone, the sweep in destroy deletes it.
+    await host().destroy('mason-pool-x-3')
+    assert.equal(fake.vms.get(201), undefined)
+    assert.equal(fake.vms.get(200), undefined)
+    await assert.rejects(
+      host().deleteSnapshot('mason-pool-x-2026-12-11t11-18-19-764z'),
+      /not a snapshot/,
+    )
+    await assert.rejects(
+      host().snapshot('mason-pool-x-3', 'Bad'),
+      /not a Mason snapshot name/,
+    )
+  })
+
+  it('U5.26 copies a clone of a snapshot whole when it retires, so the snapshot before it can go at once', async () => {
+    host()
+    setUp()
+    const make = async (name: string, from?: string): Promise<void> => {
+      await host().create({
+        name,
+        ...(from == null ? { image: '9000' } : { from }),
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      })
+    }
+    assert.equal(
+      linkedParent({
+        ide2: 'local:cloudinit',
+        scsi0:
+          'local:109/base-109-disk-0.qcow2/110/vm-110-disk-0.qcow2,size=20G',
+      }),
+      109,
+    )
+    assert.equal(
+      linkedParent({ scsi0: 'local-zfs:vm-110-disk-0,size=20G', name: 'x' }),
+      undefined,
+    )
+    // From the distribution's template: turned into the snapshot in place.
+    await make('mason-c-1')
+    await host().snapshot('mason-c-1', 'mason-c-snap-a')
+    assert.equal(fake.vms.get(200)!.name, 'mason-c-snap-a')
+    assert.equal(fake.vms.get(200)!.parent, 9000)
+    // From that snapshot: copied whole into a new template, the clone gone.
+    await make('mason-c-2', 'mason-c-snap-a')
+    assert.equal(fake.vms.get(201)!.parent, 200)
+    await host().snapshot('mason-c-2', 'mason-c-snap-b')
+    assert.equal(fake.vms.get(201), undefined)
+    const copy = fake.vms.get(202)!
+    assert.deepEqual(
+      [copy.name, copy.template, copy.tags, copy.parent, copy.pool],
+      ['mason-c-snap-b', true, 'mason;mason-snapshot', undefined, 'mason'],
+    )
+    assert.ok(
+      fake.calls.some((call) =>
+        call.startsWith(
+          'POST /nodes/espresso2/qemu/201/clone newid=202 name=mason-c-snap-b pool=mason full=1 storage=local-zfs',
+        ),
+      ),
+    )
+    assert.equal(
+      existsSync(path.join(dir, 'snippets', 'snippets', 'mason-c-2.yaml')),
+      false,
+    )
+    // No clone holds the first snapshot any more: deleting it deletes it.
+    await host().deleteSnapshot('mason-c-snap-a')
+    assert.equal(fake.vms.get(200), undefined)
+    // A failed copy leaves no half-made template, and the VM to retire again.
+    await make('mason-c-3', 'mason-c-snap-b')
+    fake.failNext.set('qmclone', 'clone failed: out of space')
+    await assert.rejects(
+      host().snapshot('mason-c-3', 'mason-c-snap-c'),
+      /out of space/,
+    )
+    assert.equal(fake.vms.get(204), undefined)
+    assert.equal(fake.vms.get(203)!.name, 'mason-c-3')
+    assert.equal(await host().hasSnapshot('mason-c-snap-c'), false)
+  })
+
+  it('U5.12 replaces a snapshot of the same name, and a failed delete other than a clone throws', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-p-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    await host().snapshot('mason-p-1', 'mason-p-snap')
+    await host().create({
+      name: 'mason-p-2',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    await host().snapshot('mason-p-2', 'mason-p-snap')
+    assert.equal(fake.vms.get(200), undefined)
+    assert.equal(fake.vms.get(201)!.name, 'mason-p-snap')
+    fake.failNext.set('qmdestroy', 'storage is locked')
+    await assert.rejects(
+      host().deleteSnapshot('mason-p-snap'),
+      /storage is locked/,
+    )
+  })
+
+  it('U5.13 destroys a VM, its disks and its snippet; an unknown one is gone already', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-e-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    const snippet = path.join(dir, 'snippets', 'snippets', 'mason-e-1.yaml')
+    assert.equal(existsSync(snippet), true)
+    await host().destroy('mason-e-1')
+    assert.equal(fake.vms.get(200), undefined)
+    assert.equal(existsSync(snippet), false)
+    assert.ok(
+      fake.bodies.some(
+        (entry) =>
+          entry.method === 'DELETE' &&
+          entry.body === '?purge=1&destroy-unreferenced-disks=1',
+      ),
+    )
+    await host().destroy('mason-e-1')
+  })
+
+  it('U5.14 tunnels to a VM port at its agent address, and refuses foreign VMs', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-t-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    const dialled: string[] = []
+    const h = host({
+      dial: async (address, port): Promise<Duplex> => {
+        dialled.push(`${address}:${port}`)
+        return await new Promise<Duplex>((resolve, reject) => {
+          const socket = connect({ host: '127.0.0.1', port: fake.port })
+          socket.once('connect', () => resolve(socket))
+          socket.once('error', reject)
+        })
+      },
+    })
+    await assert.rejects(h.tunnel('mason-t-1', 9310), /no address yet/)
+    fake.vms.get(200)!.agent = true
+    const socket = await h.tunnel('mason-t-1', 9310)
+    socket.destroy()
+    assert.deepEqual(dialled, ['10.10.8.200:9310'])
+    await assert.rejects(h.tunnel('mason-t-1', 0), /Invalid port/)
+    await assert.rejects(h.tunnel('refmanager', 22), /not a Mason VM/)
+    await assert.rejects(h.tunnel('mason-other', 22), /did not make/)
+  })
+
+  it("U5.15 screen sharing: a password of Mason's for the VM, and each connection a new vncproxy answered for the client", async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-v-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    const { port, password } = await host().vnc('mason-v-1')
+    assert.equal(port, 0)
+    assert.match(password, /^[A-Za-z0-9]{8}$/)
+    assert.equal((await host().vnc('mason-v-1')).password, password)
+    assert.equal(
+      statSync(path.join(dir, 'vmhost', 'mason-v-1.vnc')).mode & 0o777,
+      0o600,
+    )
+    for (const round of [1, 2]) {
+      const stream = await host().tunnel('mason-v-1', 0, true)
+      assert.equal((await readN(stream, 12)).toString(), 'RFB 003.008\n')
+      stream.write('RFB 003.008\n')
+      assert.deepEqual([...(await readN(stream, 2))], [1, 2])
+      stream.write(Buffer.from([2]))
+      const challenge = await readN(stream, 16)
+      stream.write(vncResponse(challenge, password))
+      assert.deepEqual([...(await readN(stream, 4))], [0, 0, 0, 0])
+      stream.write(Buffer.from([1]))
+      const init = await readN(stream, 24 + 'VM console'.length)
+      assert.equal(init.subarray(24).toString(), 'VM console')
+      stream.write('ping')
+      assert.equal((await readN(stream, 4)).toString(), 'ping')
+      stream.destroy()
+      assert.equal(fake.vncConnections, round)
+    }
+    // The client's password is Mason's: a wrong one is refused before any vncproxy.
+    const calls = fake.calls.filter((call) => call.includes('/vncproxy')).length
+    const stream = await host().tunnel('mason-v-1', 0, true)
+    await readN(stream, 12)
+    stream.write('RFB 003.008\n')
+    await readN(stream, 2)
+    stream.write(Buffer.from([2]))
+    const challenge = await readN(stream, 16)
+    stream.write(vncResponse(challenge, 'wrong!!!'))
+    assert.deepEqual([...(await readN(stream, 4))], [0, 0, 0, 1])
+    assert.equal(
+      fake.calls.filter((call) => call.includes('/vncproxy')).length,
+      calls,
+    )
+    // Retiring the VM forgets its password.
+    await host().snapshot('mason-v-1', 'mason-v-snap')
+    assert.equal(existsSync(path.join(dir, 'vmhost', 'mason-v-1.vnc')), false)
+  })
+
+  it('U5.16 runs a script as root through the guest agent, waiting for it to start', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-g-1',
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    fake.agentDown = 2
+    const result = await host().provision('mason-g-1', 'echo hi\n', {
+      asRoot: true,
+    })
+    assert.deepEqual(result, { code: 0, output: 'done\n' })
+    assert.deepEqual(fake.scripts, ['echo hi\n'])
+    assert.ok(
+      fake.bodies.some(
+        (entry) =>
+          entry.path.endsWith('/agent/exec') &&
+          entry.body === 'command=bash&command=-s&input-data=echo+hi%0A',
+      ),
+    )
+    fake.execResult = { exitcode: 3, out: 'a\n', err: 'b\n' }
+    assert.deepEqual(await host().provision('mason-g-1', 'false'), {
+      code: 3,
+      output: 'a\nb\n',
+    })
+    let now = 0
+    fake.agentDown = 100
+    const slow = host({ now: () => (now += 60_000), agentWaitMs: 120_000 })
+    await assert.rejects(
+      slow.provision('mason-g-1', 'true'),
+      /guest agent did not answer/,
+    )
+  })
+
+  it('U5.17 trusts the API by its certificate pin, and refuses another certificate or token', async () => {
+    const api = new ProxmoxApi(fake.config(), { base: fake.base })
+    assert.equal(await api.get('/cluster/nextid'), '200')
+    const other = publicKeyPin(createCertificate(['127.0.0.1']).cert)
+    await assert.rejects(
+      new ProxmoxApi(fake.config({ pin: other }), { base: fake.base }).get(
+        '/cluster/nextid',
+      ),
+      /does not match the pin/,
+    )
+    await assert.rejects(
+      new ProxmoxApi(fake.config({ secret: 'nope' }), { base: fake.base }).get(
+        '/cluster/nextid',
+      ),
+      (error: unknown) =>
+        error instanceof ProxmoxError &&
+        error.status === 401 &&
+        /invalid token/.test(error.message),
+    )
+    await assert.rejects(api.get('/nodes/espresso2/qemu/101/config'), /403/)
+  })
+
+  it('U5.29 takes the pin of a renewed certificate from the ledger, so the API is trusted again', async () => {
+    const stale = publicKeyPin(createCertificate(['127.0.0.1']).cert)
+    const vmhost = host()
+    setUp({ pin: stale })
+    await assert.rejects(vmhost.list('mason-'), /does not match the pin/)
+    // Root reads the certificate the API serves now.
+    info = { pin: fake.config().pin }
+    await vmhost.facts()
+    assert.equal(vmhost.config()!.pin, fake.config().pin)
+    assert.deepEqual(await vmhost.list('mason-'), [])
+    const file = path.join(dir, 'vmhost', 'proxmox-token')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+  })
+
+  it('U5.18 waits for a task, and gives up on one that does not end', async () => {
+    let now = 0
+    const api = new ProxmoxApi(fake.config(), {
+      base: fake.base,
+      sleep: async (): Promise<void> => undefined,
+      now: (): number => (now += 1000),
+      fetch: (async (url: string) =>
+        url.includes('/tasks/')
+          ? new Response(JSON.stringify({ data: { status: 'running' } }), {
+              status: 200,
+            })
+          : new Response(
+              JSON.stringify({ data: 'UPID:espresso2:1:qmstart:x:' }),
+              { status: 200 },
+            )) as never,
+    })
+    await assert.rejects(api.run('POST', '/x', {}, 5000), /did not end in time/)
+    const plain = new ProxmoxApi(fake.config(), {
+      fetch: (async () =>
+        new Response('<html>bad gateway</html>', {
+          status: 502,
+          statusText: 'Bad Gateway',
+        })) as never,
+    })
+    await assert.rejects(plain.get('/x'), /502 Bad Gateway$/)
+  })
+
+  it('U5.19 writes the guest agent first in the user data, without a second #! line', () => {
+    const script = withGuestAgent('#!/bin/sh\necho a\n')
+    assert.ok(script.startsWith('#!/bin/bash\n'))
+    assert.equal(
+      script.split('\n').filter((line) => line.startsWith('#!')).length,
+      1,
+    )
+    assert.ok(script.endsWith('echo a\n'))
+    assert.ok(withGuestAgent('echo b').endsWith('echo b'))
+  })
+
+  it('U5.20 reads a sums file in both its forms', () => {
+    const sums = `${'a'.repeat(64)}  noble-server-cloudimg-amd64.img\n${'b'.repeat(128)} *debian-13-genericcloud-amd64.qcow2\n`
+    assert.equal(
+      sumFor(sums, 'noble-server-cloudimg-amd64.img'),
+      'a'.repeat(64),
+    )
+    assert.equal(
+      sumFor(sums, 'debian-13-genericcloud-amd64.qcow2'),
+      'b'.repeat(128),
+    )
+    assert.equal(sumFor(sums, 'other.img'), undefined)
+  })
+})
