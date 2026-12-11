@@ -150,6 +150,13 @@ export interface Catalog {
 export interface CloudProvider {
   /** False for a provider that keeps no snapshots; machines are then simply destroyed. */
   readonly supportsSnapshots?: boolean
+  /** How long a machine may take to boot and pair, when longer than usual. */
+  readonly pairTimeoutMs?: number
+  /**
+   * Clears a machine's guest identity before its snapshot, when its own
+   * scrub did not: a VM host's clones are the same disk again.
+   */
+  resetIdentity?(id: string): Promise<void>
   /** Regions, sizes and base images a pool may use. */
   catalog?(): Promise<Catalog>
   create(spec: MachineSpec): Promise<ProviderMachine>

@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream'
 import { createWebSocketStream } from 'ws'
 import type { MachineRow, TestMachines } from '../machines/machines.js'
 import { OnwardError } from './onward.js'
+import { isVncPath } from '../cloud/vnc.js'
 import {
   isSshPath,
   refuseUpgrade,
@@ -20,12 +21,14 @@ export const isReachPath = (pathname: string): boolean =>
 
 /**
  * The upgrade paths `/live` leaves to their own handlers: on the master the
- * SSH path and the outbound reach, on a host the SSH path only (a host has
- * no reach, so its path is refused with 404 like any other).
+ * SSH path, the outbound reach and screen sharing, on a host the SSH path
+ * only (a host has neither of the others, so their paths are refused with
+ * 404 like any other).
  */
 export const liveOthers = (master: boolean): ((pathname: string) => boolean) =>
   master
-    ? (pathname): boolean => isSshPath(pathname) || isReachPath(pathname)
+    ? (pathname): boolean =>
+        isSshPath(pathname) || isReachPath(pathname) || isVncPath(pathname)
     : isSshPath
 
 /** The sentence a client meets while a machine's agent is away. */
