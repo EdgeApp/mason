@@ -74,9 +74,12 @@ export class FakeVmHost {
 
   constructor(private readonly root: string) {}
 
-  /** A Mac's Tart, as RemoteVmHost reports it from the node's facts. */
-  backend(): 'tart' {
-    return 'tart'
+  /** A Mac's Tart, as RemoteVmHost reports it from the node's facts, or a Proxmox node. */
+  kind: 'tart' | 'proxmox' = 'tart'
+  /** What a Proxmox VM's first boot reports through its guest agent. */
+  firstBoot = 'running\n'
+  backend(): 'tart' | 'proxmox' {
+    return this.kind
   }
 
   async facts(): Promise<VmHostFacts> {
@@ -152,6 +155,9 @@ export class FakeVmHost {
     this.check()
     const vm = this.own(name)
     this.scripts.push({ name, script, asRoot: options.asRoot === true })
+    // How a Proxmox VM's first boot ended, read through its guest agent.
+    if (script.includes('/var/lib/mason-first-boot/'))
+      return { code: 0, output: this.firstBoot }
     if (script === LINUX_MACHINE_ID_RESET) {
       if (this.failReset) return { code: 1, output: 'read-only file system\n' }
       vm.machineId = ''

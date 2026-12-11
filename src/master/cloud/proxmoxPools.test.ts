@@ -344,7 +344,7 @@ export async function work(ctx: Stage) {
       assert.equal(stage.workerName, 'linux', JSON.stringify(stage))
   })
 
-  it('U5.24 makes a pool machine as a linked clone whose first boot is its cloud-init user data', async () => {
+  it('U5.24 makes a pool machine as a linked clone whose identity and first boot are its cloud-init user data, checked through its guest agent', async () => {
     const id = await run('pvepool')
     const vm = await c.until(
       () =>
@@ -367,8 +367,19 @@ export async function work(ctx: Stage) {
       new RegExp(`mason-install\\.sh --version ${version}\\n`),
     )
     assert.match(snippet, /qemu-guest-agent/)
-    // Nothing runs through the guest agent: cloud-init has it.
-    assert.deepEqual(fake.scripts, [])
+    // Its own host name first, then the pool's script.
+    const named = snippet.indexOf(
+      `printf '%s\\n' '${vm.name}' > "$R/etc/hostname"`,
+    )
+    assert.ok(named > 0 && named < snippet.indexOf('mason-install.sh'), snippet)
+    // Only the check of how its first boot went runs through the guest agent.
+    await c.until(
+      () => fake.scripts.length > 0 || undefined,
+      30_000,
+      'the first boot is checked',
+    )
+    for (const script of fake.scripts)
+      assert.match(script, /\/var\/lib\/mason-first-boot\/mason-pool-/)
     await c.api('POST', `/api/v2/runs/${id}/cancel`, {})
   })
 })
