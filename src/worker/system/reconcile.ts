@@ -32,6 +32,7 @@ export type ReconcileItem =
   | { id: string; kind: 'commandLineTools' }
   | { id: string; kind: 'rosetta' }
   | { id: string; kind: 'brewBootstrap' }
+  | { id: string; kind: 'tart' }
   | { id: string; kind: 'brew'; formula?: string; cask?: string }
   | { id: string; kind: 'apt' | 'dnf'; package: string }
   | { id: string; kind: 'docker' }
@@ -69,6 +70,9 @@ export const BREW_BOOTSTRAP: ReconcileItem = {
   id: 'brew-bootstrap',
   kind: 'brewBootstrap',
 }
+
+/** The item that installs Tart, Homebrew first, for a Mac to host VMs. */
+export const TART_ITEM: ReconcileItem = { id: 'tart', kind: 'tart' }
 
 /** A Mason-installed Xcode: `Xcode-<version>.app`; `/Applications/Xcode.app` is the owner's. */
 const masonVersion = (install: XcodeInstall): string | undefined =>
@@ -389,6 +393,19 @@ export async function performItem(
       } | null
       if (result?.installed === true)
         context.log(`Installed Homebrew ${result.version ?? ''}\n`)
+      return
+    }
+    case 'tart': {
+      const result = (await context.helper('tart.install', {})) as {
+        tartVersion?: string
+        homebrew?: string
+        homebrewInstalled?: boolean
+        steps?: string[]
+      } | null
+      if (result?.homebrewInstalled === true)
+        context.log(`Installed Homebrew ${result.homebrew ?? ''}\n`)
+      for (const step of result?.steps ?? []) context.log(`${step}\n`)
+      context.log(`Installed Tart ${result?.tartVersion ?? ''}\n`)
       return
     }
     case 'brew':

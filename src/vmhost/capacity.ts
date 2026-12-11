@@ -1,3 +1,5 @@
+import type { VmLedgerEntry } from '../shared/api/vmHosts.js'
+
 /**
  * What a VM host keeps for itself, applied to every VM it runs
  * (measured on an M1 Max Mac with 64 GB):
@@ -12,15 +14,7 @@ export const TART_VM_OVERHEAD_MB = 256
 export const MAX_MACOS_GUESTS = 2
 
 /** One VM in a host's ledger, Mason's or not. */
-export interface LedgerVm {
-  name: string
-  os: 'linux' | 'darwin'
-  cpus: number
-  memoryMb: number
-  running: boolean
-  /** Whether Mason made it. */
-  mason: boolean
-}
+export type LedgerVm = VmLedgerEntry
 
 export interface HostResources {
   cores: number

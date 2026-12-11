@@ -338,16 +338,30 @@ async function importCommand(argv: string[], io: MainIO): Promise<number> {
 
 /** `mason helper --user <name>`: the privileged helper, run as root by its service. */
 async function helperCommand(argv: string[], io: MainIO): Promise<number> {
-  const args = parseArgs(argv, ['--user'], [])
+  const args = parseArgs(
+    argv,
+    ['--user', '--socket', '--key-file', '--work'],
+    [],
+  )
   const name = single(args, '--user')
   const system = io.system()
   if (system.euid !== 0)
     throw new Error('The helper runs as root, from its service')
   const user = name == null ? undefined : system.user(name)
   if (user == null) throw new Error('Usage: mason helper --user <name>')
+  // A helper beside another Mason's keeps its own socket, key and work.
+  const keyFile = single(args, '--key-file')
+  const work = single(args, '--work')
   const server = await serveHelper(
-    helperPaths(system.platform).socket,
-    systemContext(system.platform, { name: name!, ...user }),
+    single(args, '--socket') ?? helperPaths(system.platform).socket,
+    systemContext(
+      system.platform,
+      { name: name!, ...user },
+      {
+        ...(keyFile == null ? {} : { keyFile }),
+        ...(work == null ? {} : { work }),
+      },
+    ),
   )
   io.out(`Mason helper serving ${name!}`)
   await io.stopped()

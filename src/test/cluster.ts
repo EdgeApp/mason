@@ -211,7 +211,10 @@ export async function cluster(
     redialBaseMs: 50,
     pollMs: 3600000,
     ...(options.coWorker
-      ? { coWorker: true, workerOptions: { systemRun: quietMac() } }
+      ? {
+          coWorker: true,
+          workerOptions: { systemRun: quietMac(), vmHost: null },
+        }
       : {}),
     ...engineFor('master'),
     ...options.master,
@@ -276,6 +279,8 @@ export async function cluster(
         workerOptions: {
           flushMs: 50,
           systemRun: quietMac(),
+          // Tests host no VMs on the computer running them.
+          vmHost: null,
           ...spec.workerOptions,
         },
       },
