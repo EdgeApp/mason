@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   copyFileSync,
@@ -100,6 +100,7 @@ import {
 import { xcodeLaunches } from './system/index.js'
 import type { TartInstallResult, VmHostFacts } from '../shared/api/vmHosts.js'
 import type { VmHost } from '../vmhost/host.js'
+import { LINUX_IDENTITY_RESET } from '../vmhost/identity.js'
 import { vmHostMethods } from './vmhost.js'
 import { checkout } from './checkout.js'
 import { localImports } from '../pipeline/localImports.js'
@@ -201,6 +202,30 @@ export interface WorkerOptions {
   reconnectGraceMs?: number
   /** This node's VM host: a Mac's Tart; none by default. */
   vmHost?: VmHost | null
+  /**
+   * Clears a Linux guest's machine identity before its snapshot is cloned
+   * (`node.scrub` with `clone`): `LINUX_IDENTITY_RESET` on Linux, and
+   * nothing (undefined) on macOS, whose clones get a new serial number.
+   */
+  identityReset?: () => { ok: boolean; output: string } | undefined
+}
+
+/** Runs `LINUX_IDENTITY_RESET` as this process's user (a pool machine's worker is root). */
+function linuxIdentityReset(): { ok: boolean; output: string } | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    return {
+      ok: true,
+      output: execFileSync('bash', ['-c', LINUX_IDENTITY_RESET], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      }),
+    }
+  } catch (error) {
+    const failed = error as { stderr?: string; message: string }
+    return { ok: false, output: failed.stderr ?? failed.message }
+  }
 }
 
 /** How long a stage's transfer from the master waits for a dropped link to come back. */
@@ -837,7 +862,10 @@ export class WorkerRuntime {
    * stage directories and Mason keychains, keeps its tools and caches, takes
    * no further stage, and reports anything that would not go.
    */
-  scrub(): { removed: string[]; remaining: string[] } {
+  scrub(options: { clone?: boolean } = {}): {
+    removed: string[]
+    remaining: string[]
+  } {
     this.stopped = true
     for (const controller of this.controllers.values())
       controller.abort(new Error('The machine is retiring'))
@@ -871,12 +899,17 @@ export class WorkerRuntime {
       rmSync(target, { recursive: true, force: true })
       removed.push(path.basename(target))
     }
-    return {
-      removed,
-      remaining: targets
-        .filter((target) => existsSync(target))
-        .map((target) => path.basename(target)),
-    }
+    const remaining = targets
+      .filter((target) => existsSync(target))
+      .map((target) => path.basename(target))
+    // A clone of a Linux guest needs a machine ID of its own.
+    const reset =
+      options.clone === true
+        ? (this.options.identityReset ?? linuxIdentityReset)()
+        : undefined
+    if (reset?.ok === true) removed.push('machine-id')
+    else if (reset != null) remaining.push('machine-id')
+    return { removed, remaining }
   }
 
   /** Clears the quarantine after an operator checked the node (`mason recover`). */
@@ -941,8 +974,10 @@ export class WorkerRuntime {
         'setup.run': (params) => this.accept(params as SetupAssignment),
         'stage.run': (params) => this.accept(params as StageAssignment),
         'tools.install': async (params) => await this.installTool(params),
-        'node.scrub': (): { removed: string[]; remaining: string[] } =>
-          this.scrub(),
+        'node.scrub': (params): { removed: string[]; remaining: string[] } =>
+          this.scrub({
+            clone: (params as { clone?: unknown } | null)?.clone === true,
+          }),
         'node.reconcile': (params): { started: true } => {
           const type = (params as { type?: NodeType }).type
           void this.reconcileType(type)

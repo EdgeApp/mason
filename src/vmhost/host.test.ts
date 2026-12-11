@@ -296,6 +296,30 @@ describe('a Mac as a VM host', () => {
     })
     assert.equal(tart.vms.get('mason-a-1')!.state, 'stopped')
     assert.equal(await vmhost.hasSnapshot('mason-a-snap'), true)
+    // A snapshot is listed as one, never as a VM; a VM is not a snapshot.
+    assert.deepEqual(await vmhost.snapshots('mason-a-'), [
+      { name: 'mason-a-snap', os: 'darwin', diskGb: 50, createdAt: 1_000 },
+    ])
+    assert.deepEqual(await vmhost.snapshots('mason-b-'), [])
+    assert.deepEqual(
+      (await vmhost.list('mason-a-')).map((entry) => entry.name),
+      ['mason-a-1'],
+    )
+    assert.equal(await vmhost.hasSnapshot('mason-a-1'), false)
+    await assert.rejects(
+      vmhost.deleteSnapshot('mason-a-1'),
+      /mason-a-1 is not a snapshot/,
+    )
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-a-9',
+        from: 'mason-a-1',
+        cpus: 2,
+        memoryGb: 4,
+        diskGb: 50,
+      }),
+      /mason-a-1 is not a snapshot/,
+    )
     await vmhost.destroy('mason-a-1')
     assert(!tart.vms.has('mason-a-1'))
     assert(!existsSync(path.join(dir, 'mason-a-1.key')))
