@@ -113,10 +113,12 @@ defaults delete com.apple.loginwindow MiniBuddyLaunch 2>/dev/null || true
  * logs in to its desktop. Besides {@link MACOS_UPDATE_PROMPTS_OFF}, it quits
  * an open Setup Assistant, which loginwindow would otherwise reopen at every
  * clone's login from its list of the apps running at shutdown, and removes
- * that list. A logout this causes does not matter: the VM is stopping.
+ * that list. A logout this causes does not matter: the VM is stopping. It
+ * syncs, since the VM is stopped right after.
  */
 export const MACOS_BEFORE_COPY = `${MACOS_UPDATE_PROMPTS_OFF}if pkill -x 'Setup Assistant' 2>/dev/null; then
   for i in 1 2 3 4 5; do pgrep -x 'Setup Assistant' >/dev/null || break; sleep 1; done
 fi
 rm -f "$HOME/Library/Group Containers/group.com.apple.loginwindow.persistent-apps/persistantApps"
+sync
 `

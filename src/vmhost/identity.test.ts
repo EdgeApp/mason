@@ -206,6 +206,8 @@ describe('Clone identity', () => {
       MACOS_BEFORE_COPY,
       /^rm -f "\$HOME\/Library\/Group Containers\/group\.com\.apple\.loginwindow\.persistent-apps\/persistantApps"$/m,
     )
+    // The VM is stopped right after, so the changes are on its disk first.
+    assert.match(MACOS_BEFORE_COPY, /\nsync\n$/)
     const linux = cloneIdentity('linux', 'bad name')
     assert.match(linux, /machine-id/)
     assert.doesNotMatch(linux, /hostname/)
