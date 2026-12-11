@@ -120,6 +120,8 @@ export function vmHostMethods(
       },
       'vmhost.hasSnapshot': async (params) =>
         await host().hasSnapshot(text(params, 'snapshot')),
+      'vmhost.snapshots': async (params) =>
+        await host().snapshots(text(params, 'prefix')),
       'vmhost.vnc': (params) => host().vnc(text(params, 'name')),
     },
     streams: {

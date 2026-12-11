@@ -245,6 +245,10 @@ describe('VM hosts on the master', () => {
       diskGb: 20,
     })
     assert.equal(await remote.hasSnapshot('mason-a-snap'), true)
+    assert.deepEqual(
+      (await remote.snapshots('mason-a-')).map((entry) => entry.name),
+      ['mason-a-snap'],
+    )
     await remote.stop('mason-a-1')
     await remote.destroy('mason-a-1')
     const next = await remote.create({
