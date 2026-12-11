@@ -82,6 +82,7 @@ import {
 } from './system/index.js'
 import {
   BREW_BOOTSTRAP,
+  TART_ITEM,
   checklist,
   freeBytes,
   performItem,
@@ -97,6 +98,9 @@ import {
   simulatorSet,
 } from './system/xcode.js'
 import { xcodeLaunches } from './system/index.js'
+import type { TartInstallResult, VmHostFacts } from '../shared/api/vmHosts.js'
+import type { VmHost } from '../vmhost/host.js'
+import { vmHostMethods } from './vmhost.js'
 import { checkout } from './checkout.js'
 import { localImports } from '../pipeline/localImports.js'
 import { duration } from '../shared/format.js'
@@ -195,6 +199,8 @@ export interface WorkerOptions {
    * the link to come back after it dropped; then the stage fails. Two minutes.
    */
   reconnectGraceMs?: number
+  /** This node's VM host: a Mac's Tart; none by default. */
+  vmHost?: VmHost | null
 }
 
 /** How long a stage's transfer from the master waits for a dropped link to come back. */
@@ -297,6 +303,8 @@ export class WorkerRuntime {
   /** Why the last Homebrew bootstrap failed; cleared once Homebrew is there. */
   private brewError: string | undefined
   private refreshing: Promise<void> | undefined
+  /** The VM host's facts, as last read. */
+  private vmFacts: VmHostFacts | undefined
   /** The node type's definition the master last sent. */
   private nodeType: NodeType | undefined
   private reconciling: Promise<void> | undefined
@@ -337,6 +345,8 @@ export class WorkerRuntime {
       } satisfies RunReport)
     this.journal.prune()
     this.trustMaster()
+    // The VM host's facts on their own: a slow system scan does not hold them.
+    void this.vmHostChanged()
     void this.refreshSystem()
     await this.bridge.listen()
     this.timer = setInterval(() => {
@@ -399,6 +409,7 @@ export class WorkerRuntime {
     if (this.refreshing != null) return await this.refreshing
     this.refreshing = (async (): Promise<void> => {
       if (this.stopped) return
+      await this.readVmHost()
       const base = this.inventory()
       const system = await systemInventory({
         os: base.os,
@@ -422,6 +433,66 @@ export class WorkerRuntime {
         this.refreshing = undefined
       })
     return await this.refreshing
+  }
+
+  /** Reads the VM host's facts; a host that cannot answer keeps its last ones. */
+  private async readVmHost(): Promise<VmHostFacts | undefined> {
+    const host = this.options.vmHost
+    if (host == null) return undefined
+    this.vmFacts = (await host.facts().catch(() => undefined)) ?? this.vmFacts
+    return this.vmFacts
+  }
+
+  /** After a VM came or went: reads the facts again and tells the master. */
+  private async vmHostChanged(): Promise<VmHostFacts | undefined> {
+    const facts = await this.readVmHost()
+    const link = this.options.link()
+    if (link != null && !link.closed && !this.stopped)
+      try {
+        link.event('node.inventory', { inventory: this.inventory() })
+      } catch {
+        // The next connection sends it.
+      }
+    return facts
+  }
+
+  /**
+   * Installs Tart, Homebrew first, through the helper: the reconcile `tart`
+   * item, one install at a time like any other.
+   */
+  private async installTart(): Promise<TartInstallResult> {
+    let log = ''
+    const previous = this.installing
+    let done!: () => void
+    this.installing = new Promise<void>((resolve) => {
+      done = resolve
+    })
+    await previous
+    try {
+      if (!this.helperReady())
+        throw new Error(
+          'The helper is not installed: run sudo mason worker --install',
+        )
+      await performItem(
+        TART_ITEM,
+        this.itemContext((text) => {
+          log += text
+        }),
+      )
+      await this.refreshSystem()
+      const facts = await this.vmHostChanged()
+      return { ok: true, log, ...(facts == null ? {} : { facts }) }
+    } catch (error) {
+      const facts = await this.readVmHost()
+      return {
+        ok: false,
+        error: (error as Error).message,
+        log,
+        ...(facts == null ? {} : { facts }),
+      }
+    } finally {
+      done()
+    }
   }
 
   inventory(): FullInventory {
@@ -448,6 +519,7 @@ export class WorkerRuntime {
     }
     return {
       ...state.inventory,
+      ...(this.vmFacts == null ? {} : { vmHost: this.vmFacts }),
       checklist: checklist(this.nodeType, state, full.helper === 'ready'),
     }
   }
@@ -835,8 +907,14 @@ export class WorkerRuntime {
 
   methods(): MethodTable {
     const install = this.options.install ?? runningInstall()
+    const vmHost = vmHostMethods({
+      host: () => this.options.vmHost ?? undefined,
+      installTart: async () => await this.installTart(),
+      changed: async () => await this.vmHostChanged(),
+    })
     return {
       streams: {
+        ...vmHost.streams,
         'update.install': async (stream, params): Promise<void> => {
           await receiveUpdate(stream, params, {
             masterKey: () => this.options.masterKey?.(),
@@ -853,6 +931,7 @@ export class WorkerRuntime {
         },
       },
       requests: {
+        ...vmHost.requests,
         'worker.state': () => ({
           inventory: this.inventory(),
           runs: this.journal

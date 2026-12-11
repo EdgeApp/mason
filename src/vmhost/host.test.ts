@@ -13,7 +13,13 @@ import { after, describe, it } from 'mocha'
 import ssh2 from 'ssh2'
 import { FakeTart } from '../test/fakeTart.js'
 import { CapacityError } from './capacity.js'
-import { localResources, tartHome, VmHost, type VmHostOptions } from './host.js'
+import {
+  canHostVms,
+  localResources,
+  tartHome,
+  VmHost,
+  type VmHostOptions,
+} from './host.js'
 
 const root = (): string =>
   mkdtempSync(path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhost-'))
@@ -623,5 +629,32 @@ describe('a Mac as a VM host', () => {
     assert.equal(local.cores, os.availableParallelism())
     assert(local.memoryMb > 1024 && local.diskGb > 0 && local.freeDiskGb > 0)
     assert.match(tartHome(), /\.tart$|TART/)
+  })
+
+  it('U3.10 hosts VMs only on a Mac with Apple silicon that is not itself a VM', () => {
+    assert.equal(
+      canHostVms('linux', 'arm64', () => false),
+      false,
+    )
+    assert.equal(
+      canHostVms('darwin', 'x64', () => false),
+      false,
+    )
+    assert.equal(
+      canHostVms('darwin', 'arm64', () => true),
+      false,
+    )
+    assert.equal(
+      canHostVms('darwin', 'arm64', () => false),
+      true,
+    )
+    // A sysctl that cannot answer does not stop a Mac hosting.
+    assert.equal(
+      canHostVms('darwin', 'arm64', () => {
+        throw new Error('sysctl: unknown oid')
+      }),
+      true,
+    )
+    assert.equal(typeof canHostVms(), 'boolean')
   })
 })
