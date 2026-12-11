@@ -346,6 +346,77 @@ describe('The reaper', () => {
     await machines.stop()
   })
 
+  it('reaps an account’s orphan while another account does not answer, and fails the listing only when none answers', async () => {
+    const clock = { now: Date.UTC(2026, 11, 2) }
+    const database = new MasterDatabase(
+      new DatabaseSync(':memory:'),
+      () => clock.now,
+    )
+    const destroyed: string[] = []
+    const answers = { value: true }
+    const cloud = (account: string): CloudProvider =>
+      ({
+        list: async () => {
+          await Promise.resolve()
+          if (account === 'host:away' || !answers.value)
+            throw new Error(`${account} is offline`)
+          return [
+            { id: '31', name: 'tm-orphancccc', status: 'active', tags: [] },
+          ]
+        },
+        destroy: async (id: string) => {
+          destroyed.push(`${account} ${id}`)
+          await Promise.resolve()
+        },
+      }) as unknown as CloudProvider
+    const machines = new TestMachines({
+      database,
+      providers: new MachineProviders({
+        accounts: (): CloudAccount[] =>
+          ['host:away', 'C'].map((id) => ({
+            id,
+            name: id,
+            provider: 'digitalocean',
+            key: 'k',
+          })) as unknown as CloudAccount[],
+        setting: (): undefined => undefined,
+        providerOf: (account): CloudProvider => cloud(account),
+      }),
+      setting: (): undefined => undefined,
+      budget: (): number => 200,
+      spend: new CloudSpend({ now: (): number => clock.now }),
+      onward: new OnwardConnections(),
+      masterId: 'm0',
+    })
+    for (const [id, account] of [
+      ['tm-liveaaaaaa', 'host:away'],
+      ['tm-liveccccc1', 'C'],
+    ] as const)
+      database.db
+        .prepare(
+          `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,provider_id,created_at,expires_at)
+           VALUES(?,'key:k1','p','[]','{}','ubuntu','24.04','x64','digitalocean',?,'nyc3','s',1,1,1,0,'{}','inbound','k','k','ready',?,?,?)`,
+        )
+        .run(id, account, `p-${id}`, clock.now, clock.now + 3_600_000)
+    const orphan = machines
+      .reapSources()
+      .find((source) => source.kind === 'testMachines orphan')!
+    const reaped = async (): Promise<string[]> => {
+      const due = await orphan.due(clock.now)
+      for (const item of due) await orphan.reap(item)
+      return due.map((item) => (item as { name: string }).name)
+    }
+    assert.deepEqual(await reaped(), [])
+    clock.now += 5 * 60_000
+    assert.deepEqual(await reaped(), ['tm-orphancccc'])
+    assert.deepEqual(destroyed, ['C 31'])
+    // With no account answering, the listing fails, for the reaper to log.
+    answers.value = false
+    clock.now += 5 * 60_000
+    await assert.rejects(async () => await orphan.due(clock.now), /offline/)
+    await machines.stop()
+  })
+
   it('skips a machine a restore holds past its TTL, and reaps it on the tick after the resume', async () => {
     const clock = { now: Date.UTC(2026, 11, 2) }
     const database = new MasterDatabase(

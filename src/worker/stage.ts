@@ -1031,7 +1031,9 @@ export class WorkerRuntime {
             masterKey: () => this.options.masterKey?.(),
             version: this.options.version,
             busy: () =>
-              this.executions.size > 0 || this.options.wdaBusy?.() === true,
+              this.executions.size > 0 ||
+              this.options.wdaBusy?.() === true ||
+              vmHost.busy(),
             install,
             scratch: this.path('tmp', 'updates'),
             helperSocket: this.helperSocket,

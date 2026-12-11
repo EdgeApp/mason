@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -36,7 +37,6 @@ import {
   PROXMOX_DISTROS,
   PROXMOX_POOL,
   SNAPSHOT_TAG,
-  SNIPPETS_DIR,
   SNIPPETS_STORAGE,
   SUPERSEDED_TAG,
 } from './proxmoxCatalog.js'
@@ -53,6 +53,14 @@ export const QEMU_VM_OVERHEAD_MB = 256
 
 const GIB = 1024 ** 3
 const MASON_NAME = /^mason-[a-z0-9][a-z0-9-]{0,99}$/
+
+/**
+ * Where a restore keeps a VM until its copy starts: outside every master's
+ * `mason-<id>-` and `mason-pool-` prefixes, so no list takes it for one of
+ * theirs.
+ */
+const asideName = (name: string): string =>
+  `mason-restoring-${name.slice('mason-'.length)}`
 
 /** What Set up Proxmox leaves for the worker in `<data>/vmhost/proxmox-token` (mode 0600). */
 export interface ProxmoxConfig {
@@ -191,10 +199,18 @@ export class ProxmoxApi {
     form?: Form,
     timeoutMs = 10 * 60_000,
   ): Promise<T> {
-    const data = await this.call(method, route, form)
-    if (typeof data === 'string' && data.startsWith('UPID:'))
-      await this.task(data, timeoutMs)
+    const data = await this.start(method, route, form)
+    if (isTask(data)) await this.task(data, timeoutMs)
     return data as T
+  }
+
+  /** A POST, PUT or DELETE whose task, if it starts one, is not waited for. */
+  async start(
+    method: 'POST' | 'PUT' | 'DELETE',
+    route: string,
+    form?: Form,
+  ): Promise<unknown> {
+    return await this.call(method, route, form)
   }
 
   /** Waits for a task to end; one that ends other than `OK` throws. */
@@ -223,19 +239,29 @@ export class ProxmoxApi {
   }
 }
 
+/** An API answer that is a task's ID. */
+const isTask = (data: unknown): data is string =>
+  typeof data === 'string' && data.startsWith('UPID:')
+
 /** The API calls the host makes, for tests to answer. */
-export type ProxmoxApiLike = Pick<ProxmoxApi, 'get' | 'run'>
+export type ProxmoxApiLike = Pick<ProxmoxApi, 'get' | 'run' | 'start' | 'task'>
 
 export interface ProxmoxHostOptions {
-  /** `<data>/vmhost`: the token file and each VM's VNC password. */
+  /**
+   * `<data>/vmhost`: the token file, and each VM's VNC password and own
+   * copy of its user data.
+   */
   dir: string
-  /** The root helper: `proxmox.ledger`, for what Mason's token cannot see. */
+  /**
+   * The root helper: `proxmox.ledger`, for what Mason's token cannot see,
+   * and `proxmox.snippet.write` and `.remove`, for the snippets Proxmox
+   * reads as root in root's own directory.
+   */
   helper: (op: string, args: Record<string, unknown>) => Promise<unknown>
   api?: (config: ProxmoxConfig) => ProxmoxApiLike
   resources?: () => { cores: number; memoryMb: number }
   /** The ZFS cache limit in MB; 0 without ZFS. */
   zfsCacheMb?: () => number
-  snippetsDir?: string
   arch?: 'x64' | 'arm64'
   /** Connects to a VM's port or a VNC proxy port on the node. */
   dial?: (host: string, port: number) => Promise<Duplex>
@@ -297,6 +323,12 @@ const tagsOf = (vm: { tags?: string }): string[] =>
  */
 export class ProxmoxHost {
   private readonly lock = new Lock()
+  /**
+   * VMs whose clone was started under the lock and that are not running
+   * yet, at their size: the next create's room check counts them while
+   * their copy and start run outside the lock.
+   */
+  private readonly starting = new Map<string, LedgerVm>()
 
   constructor(private readonly options: ProxmoxHostOptions) {
     mkdirSync(options.dir, { recursive: true, mode: 0o700 })
@@ -345,7 +377,10 @@ export class ProxmoxHost {
     return this.options.now?.() ?? Date.now()
   }
 
-  private resources(info: ProxmoxNodeInfo, storage?: string): HostResources {
+  private resources(
+    info: Pick<ProxmoxNodeInfo, 'storages'>,
+    storage?: string,
+  ): HostResources {
     const raw = (
       this.options.resources ??
       ((): { cores: number; memoryMb: number } => ({
@@ -384,6 +419,25 @@ export class ProxmoxHost {
   }
 
   /**
+   * Only the node's VMs and storages, read at once: what a fit is checked
+   * against while the host's lock is held, so creates on one node do not
+   * queue behind the whole ledger.
+   */
+  private async capacityInfo(
+    node: string,
+  ): Promise<Pick<ProxmoxNodeInfo, 'vms' | 'storages'>> {
+    try {
+      return (await this.options.helper('proxmox.capacity', {
+        node,
+      })) as Pick<ProxmoxNodeInfo, 'vms' | 'storages'>
+    } catch (error) {
+      // A helper from before this operation still answers the full read.
+      if (!/is not a helper operation/.test(String(error))) throw error
+      return await this.nodeInfo()
+    }
+  }
+
+  /**
    * Keeps the token file's pin on the certificate the API serves, as root
    * read it: a renewed or uploaded certificate is trusted from the next
    * ledger read on, without Set up Proxmox again.
@@ -398,8 +452,8 @@ export class ProxmoxHost {
     renameSync(temporary, this.tokenFile)
   }
 
-  private ledgerOf(info: ProxmoxNodeInfo): LedgerVm[] {
-    return info.vms
+  private ledgerOf(info: Pick<ProxmoxNodeInfo, 'vms'>): LedgerVm[] {
+    const out: LedgerVm[] = info.vms
       .filter((vm) => !vm.template)
       .map((vm) => ({
         name: vm.name,
@@ -410,6 +464,13 @@ export class ProxmoxHost {
         running: vm.status === 'running',
         mason: tagsOf(vm).includes(MASON_TAG) && vm.pool === PROXMOX_POOL,
       }))
+    // A VM still being copied or started counts at its size, once.
+    for (const [name, vm] of this.starting) {
+      const listed = out.findIndex((entry) => entry.name === name)
+      if (listed < 0) out.push(vm)
+      else if (!out[listed]!.running) out[listed] = vm
+    }
+    return out
   }
 
   /** Every VM on the node, Mason's or not. */
@@ -541,12 +602,15 @@ export class ProxmoxHost {
     return vm
   }
 
-  private snippet(name: string): string {
-    return path.join(
-      this.options.snippetsDir ?? SNIPPETS_DIR,
-      'snippets',
-      `${name}.yaml`,
-    )
+  /** This worker's own copy of a VM's user data, which a restore reads. */
+  private userData(name: string): string {
+    return path.join(this.options.dir, `${name}.user-data`)
+  }
+
+  /** Removes a VM's snippet, through the helper, and this worker's copy. */
+  private async dropUserData(name: string): Promise<void> {
+    rmSync(this.userData(name), { force: true })
+    await this.options.helper('proxmox.snippet.remove', { name })
   }
 
   /**
@@ -555,7 +619,6 @@ export class ProxmoxHost {
    * the host's lock. Its address comes later, from its guest agent.
    */
   async create(spec: VmCreate): Promise<VmState> {
-    const { config, api } = this.setUp()
     if (!MASON_NAME.test(spec.name))
       throw new Error(`${spec.name} is not a Mason VM name`)
     if ((spec.image == null) === (spec.from == null))
@@ -584,30 +647,92 @@ export class ProxmoxHost {
           ? `${spec.image} is not one of Mason's templates on this node`
           : `${spec.from!} is not a snapshot on this node`,
       )
+    return await this.make(source, spec, withGuestAgent(spec.userData))
+  }
+
+  /**
+   * Clones, configures and starts a VM. The room check, a restore's removal
+   * and the clone's start hold the host's lock; the VM then counts as
+   * starting at its size while its copy, settings and start run outside
+   * it, so creates on one node overlap. With `replaces` (a restore), the
+   * VM of that name is stopped and set aside under the same hold once its
+   * copy fits without it, its disk not counted again, so no other create
+   * takes its room in between. It is deleted once its copy starts, and put
+   * back, stopped, with its user data, if its copy fails.
+   */
+  private async make(
+    source: ProxmoxVm,
+    spec: Omit<VmCreate, 'image' | 'from' | 'userData'>,
+    snippet: string,
+    options: { replaces?: ProxmoxVm } = {},
+  ): Promise<VmState> {
+    const { config, api } = this.setUp()
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
-    await this.lock.run(async () => {
-      const info = await this.nodeInfo()
-      if (info.vms.some((vm) => vm.name === name))
+    const replaces = options.replaces
+    const clone = await this.lock.run(async () => {
+      const info = await this.capacityInfo(config.node)
+      let ledger = this.ledgerOf(info)
+      // A restore leaves out its own VM, and one a restore it did not live
+      // through left aside: setAside removes that one.
+      if (replaces != null)
+        ledger = ledger.filter(
+          (vm) => vm.name !== name && vm.name !== asideName(name),
+        )
+      else if (
+        info.vms.some((vm) => vm.name === name) ||
+        this.starting.has(name)
+      )
         throw new Error(`${name} already exists`)
       checkFits(
-        { os: 'linux', cpus: spec.cpus, memoryMb, diskGb: spec.diskGb },
+        {
+          os: 'linux',
+          cpus: spec.cpus,
+          memoryMb,
+          diskGb: replaces != null ? 0 : spec.diskGb,
+        },
         this.resources(info, config.storage),
-        this.ledgerOf(info),
+        ledger,
         this.reserveMb(),
         this.overheadMb,
       )
-      const vmid = Number(await api.get<string | number>('/cluster/nextid'))
-      const vm = `/nodes/${config.node}/qemu/${vmid}`
+      // A restore's VM goes aside under the same hold, once its copy fits.
+      if (replaces != null) await this.setAside(replaces, name)
+      const started = await this.startClone(api, config, source.vmid, {
+        name,
+        pool: PROXMOX_POOL,
+        full: 0,
+      }).catch(async (error: unknown) => {
+        // The clone that did not start made nothing. A put-back that fails
+        // leaves the VM aside, where destroy still finds it; the caller
+        // needs the clone's failure.
+        if (replaces != null)
+          await this.putBack(replaces, name, snippet).catch(() => undefined)
+        throw error
+      })
+      this.starting.set(name, {
+        name,
+        os: 'linux',
+        cpus: spec.cpus,
+        memoryMb,
+        running: true,
+        mason: true,
+      })
+      return started
+    })
+    const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
+    try {
       try {
-        await api.run(
-          'POST',
-          `/nodes/${config.node}/qemu/${source.vmid}/clone`,
-          { newid: vmid, name, pool: PROXMOX_POOL, full: 0 },
-        )
-        const file = this.snippet(name)
-        mkdirSync(path.dirname(file), { recursive: true })
-        writeFileSync(file, withGuestAgent(spec.userData!), { mode: 0o644 })
+        if (clone.task != null) await api.task(clone.task, 10 * 60_000)
+        // It holds the VM's secrets: only this worker's user and root read
+        // it. Proxmox reads the snippet as root, so the helper writes it in
+        // root's own directory, where no link of this user's can stand.
+        writeFileSync(this.userData(name), snippet, { mode: 0o600 })
+        chmodSync(this.userData(name), 0o600)
+        await this.options.helper('proxmox.snippet.write', {
+          name,
+          data: snippet,
+        })
         await api.run('PUT', `${vm}/config`, {
           cores: spec.cpus,
           sockets: 1,
@@ -632,11 +757,109 @@ export class ProxmoxHost {
           throw error
         })
       } catch (error) {
-        await this.remove(vmid, name).catch(() => undefined)
+        // The VM goes back under its name only once its copy is gone: two
+        // VMs under one name would leave find and destroy to whichever the
+        // node lists first. A copy that stays keeps the name, and the VM
+        // stays aside, where destroy still finds it.
+        const gone = await this.removeOwn(clone.vmid, name).catch(() => false)
+        if (replaces != null && gone)
+          await this.putBack(replaces, name, snippet).catch(() => undefined)
         throw error
       }
-    })
+    } finally {
+      this.starting.delete(name)
+    }
+    if (replaces != null)
+      await this.remove(replaces.vmid, asideName(name), false).catch(
+        () => undefined,
+      )
     return { name, state: 'running', os: 'linux' }
+  }
+
+  /** A restore's VM, stopped and renamed out of the way. */
+  private async setAside(vm: ProxmoxVm, name: string): Promise<void> {
+    const { config, api } = this.setUp()
+    const aside = asideName(name)
+    // One left by a restore this worker did not live through.
+    const left = await this.find(aside)
+    if (left != null)
+      await this.remove(left.vmid, aside, left.status === 'running')
+    const route = `/nodes/${config.node}/qemu/${vm.vmid}`
+    if (vm.status === 'running') await api.run('POST', `${route}/status/stop`)
+    await api.run('PUT', `${route}/config`, { name: aside })
+    rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+  }
+
+  /**
+   * A restore's VM back under its own name, stopped, after its copy failed,
+   * with its user data written again: removing the copy took it.
+   */
+  private async putBack(
+    vm: ProxmoxVm,
+    name: string,
+    snippet: string,
+  ): Promise<void> {
+    const { config, api } = this.setUp()
+    await api.run('PUT', `/nodes/${config.node}/qemu/${vm.vmid}/config`, {
+      name,
+    })
+    writeFileSync(this.userData(name), snippet, { mode: 0o600 })
+    chmodSync(this.userData(name), 0o600)
+    await this.options.helper('proxmox.snippet.write', { name, data: snippet })
+  }
+
+  /**
+   * Takes a free VM ID and starts a clone to it. Proxmox gives the same next
+   * ID to callers that ask together (another node's Mason, Add template),
+   * so an ID taken meanwhile is asked for again; a clone that did not start
+   * made nothing, so nothing is removed for it. Called under the host's lock,
+   * so this worker's own clones never share an ID.
+   */
+  private async startClone(
+    api: ProxmoxApiLike,
+    config: ProxmoxConfig,
+    from: number,
+    form: Record<string, string | number | undefined>,
+  ): Promise<{ vmid: number; task?: string }> {
+    for (let attempt = 1; ; attempt++) {
+      const vmid = Number(await api.get<string | number>('/cluster/nextid'))
+      try {
+        const data = await api.start(
+          'POST',
+          `/nodes/${config.node}/qemu/${from}/clone`,
+          { newid: vmid, ...form },
+        )
+        return { vmid, ...(isTask(data) ? { task: data } : {}) }
+      } catch (error) {
+        if (attempt >= 3 || !/already exists/i.test(String(error))) throw error
+      }
+    }
+  }
+
+  /**
+   * Removes a VM this host's failed call made: only one at that ID under
+   * the name it was given, since a clone whose ID another caller took
+   * fails with that caller's VM there. Answers whether no VM of that name
+   * is left at the ID: a config that cannot be read counts as gone only
+   * when the node lists no VM at the ID, and a refused delete is not gone.
+   */
+  private async removeOwn(
+    vmid: number,
+    name: string,
+    running = true,
+  ): Promise<boolean> {
+    const { config, api } = this.setUp()
+    const settings = await api
+      .get<{ name?: string }>(`/nodes/${config.node}/qemu/${vmid}/config`)
+      .catch(() => undefined)
+    if (settings == null)
+      return await this.vms().then(
+        (vms) => !vms.some((vm) => vm.vmid === vmid),
+        () => false,
+      )
+    if (settings.name !== name) return true
+    await this.remove(vmid, name, running)
+    return true
   }
 
   /** A VM's IPv4 address from its guest agent; none until the agent runs. */
@@ -696,30 +919,86 @@ export class ProxmoxHost {
   }
 
   /** The pools' snapshots whose names start with `prefix`. */
+  /**
+   * The node's live snapshots, from its VM list alone: a template's time is
+   * in its config, one read each, and no caller asks for it.
+   */
   async snapshots(prefix: string): Promise<VmSnapshot[]> {
-    const { config, api } = this.setUp()
-    const out: VmSnapshot[] = []
-    for (const vm of await this.vms()) {
-      const tags = tagsOf(vm)
-      if (
-        !vm.template ||
-        !vm.name.startsWith(prefix) ||
-        !tags.includes(SNAPSHOT_TAG) ||
-        tags.includes(SUPERSEDED_TAG)
-      )
-        continue
-      const settings = await api
-        .get<{ meta?: string }>(`/nodes/${config.node}/qemu/${vm.vmid}/config`)
-        .catch(() => undefined)
-      const ctime = Number(/ctime=(\d+)/.exec(settings?.meta ?? '')?.[1])
-      out.push({
+    this.setUp()
+    return (await this.vms())
+      .filter((vm) => {
+        const tags = tagsOf(vm)
+        return (
+          vm.template &&
+          vm.name.startsWith(prefix) &&
+          tags.includes(SNAPSHOT_TAG) &&
+          !tags.includes(SUPERSEDED_TAG)
+        )
+      })
+      .map((vm) => ({
         name: vm.name,
         os: 'linux',
         diskGb: Math.ceil(vm.maxdisk / GIB),
-        createdAt: Number.isFinite(ctime) ? ctime * 1000 : 0,
-      })
+      }))
+  }
+
+  /**
+   * Starts a stopped VM again, under the host's lock, if it still fits:
+   * a stopped VM holds no CPUs or memory, so another may have taken them.
+   */
+  async start(name: string): Promise<VmState> {
+    const vm = await this.own(name)
+    if (vm.status === 'running') return { name, state: 'running', os: 'linux' }
+    const { config, api } = this.setUp()
+    await this.lock.run(async () => {
+      const info = await this.capacityInfo(config.node)
+      checkFits(
+        {
+          os: 'linux',
+          cpus: vm.cpus,
+          memoryMb: Math.round(vm.maxmem / 1024 / 1024),
+          diskGb: 0,
+        },
+        this.resources(info, config.storage),
+        this.ledgerOf(info),
+        this.reserveMb(),
+        this.overheadMb,
+      )
+      await api.run(
+        'POST',
+        `/nodes/${config.node}/qemu/${vm.vmid}/status/start`,
+      )
+    })
+    return { name, state: 'running', os: 'linux' }
+  }
+
+  /**
+   * Puts a VM back as one of its snapshots was: a linked clone of the
+   * snapshot is made under its name, with the VM's vCPUs, memory and disk
+   * and its own user data, and started, and the VM is deleted once the clone
+   * starts. Its user data installs the same keys, if cloud-init runs it
+   * again. One that fails leaves the VM as it was, stopped.
+   */
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    const vm = await this.own(name)
+    const source = (await this.vms()).find(
+      (entry) =>
+        entry.name === snapshot &&
+        entry.template &&
+        tagsOf(entry).includes(SNAPSHOT_TAG) &&
+        !tagsOf(entry).includes(SUPERSEDED_TAG),
+    )
+    if (source == null)
+      throw new Error(`${snapshot} is not a snapshot on this node`)
+    const snippet = readFileSync(this.userData(name), 'utf8')
+    const spec = {
+      name,
+      cpus: vm.cpus,
+      memoryGb: Math.max(1, Math.round(vm.maxmem / GIB)),
+      diskGb: Math.ceil(vm.maxdisk / GIB),
     }
-    return out
+    // Refused while the VM is still there: it must fit once it is gone.
+    return await this.make(source, spec, snippet, { replaces: vm })
   }
 
   async stop(name: string): Promise<void> {
@@ -729,15 +1008,28 @@ export class ProxmoxHost {
     await api.run('POST', `/nodes/${config.node}/qemu/${vm.vmid}/status/stop`)
   }
 
-  /** Stops and deletes a VM, its disks and its user data. */
+  /**
+   * Stops and deletes a VM, its disks and its user data, and the snapshot
+   * it was a linked clone of when that was superseded and this was its last
+   * clone.
+   */
   async destroy(name: string): Promise<void> {
     const vm = await this.find(name)
     if (vm != null) await this.remove(vm.vmid, name, vm.status === 'running')
-    rmSync(this.snippet(name), { force: true })
+    else await this.dropUserData(name).catch(() => undefined)
+    // One a restore it did not live through left aside goes with it.
+    const aside = name.startsWith('mason-')
+      ? await this.find(asideName(name))
+      : undefined
+    if (aside != null)
+      await this.remove(aside.vmid, asideName(name), aside.status === 'running')
     rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
-    await this.sweep()
   }
 
+  /**
+   * Deletes a VM; then, when it was a linked clone of a superseded
+   * snapshot, that snapshot too if no other clone still uses it.
+   */
   private async remove(
     vmid: number,
     name: string,
@@ -745,10 +1037,15 @@ export class ProxmoxHost {
   ): Promise<void> {
     const { config, api } = this.setUp()
     const vm = `/nodes/${config.node}/qemu/${vmid}`
+    const parent = await api
+      .get<Record<string, unknown>>(`${vm}/config`)
+      .then(linkedParent)
+      .catch(() => undefined)
     if (running)
       await api.run('POST', `${vm}/status/stop`).catch(() => undefined)
     await api.run('DELETE', vm, { purge: 1, 'destroy-unreferenced-disks': 1 })
-    rmSync(this.snippet(name), { force: true })
+    await this.dropUserData(name).catch(() => undefined)
+    if (parent != null) await this.sweep(parent).catch(() => undefined)
   }
 
   /**
@@ -756,18 +1053,21 @@ export class ProxmoxHost {
    * template, so the next machine is a linked clone of it. A VM cloned from
    * an earlier snapshot is copied whole into the new one first: a template
    * of a linked clone would keep the earlier snapshot alive as long as
-   * itself, and each retirement would lengthen the chain.
+   * itself, and each retirement would lengthen the chain. With `keep` (a
+   * test machine's snapshot) the VM stays as it was, and the snapshot is
+   * always a whole copy of it.
    */
   async snapshot(
     name: string,
     snapshot: string,
+    options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     if (!MASON_NAME.test(snapshot))
       throw new Error(`${snapshot} is not a Mason snapshot name`)
     const vm = await this.own(name)
     const { config, api } = this.setUp()
     const route = `/nodes/${config.node}/qemu/${vm.vmid}`
-    if (vm.status === 'running')
+    if (vm.status === 'running' && options.keep !== true)
       await api.run('POST', `${route}/status/shutdown`, {
         timeout: 120,
         forceStop: 1,
@@ -783,28 +1083,30 @@ export class ProxmoxHost {
         (entry) =>
           entry.vmid === parent && tagsOf(entry).includes(SNAPSHOT_TAG),
       )
-    rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+    const keep = options.keep === true
+    if (!keep)
+      rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
     let target = vm.vmid
-    if (fromSnapshot) {
-      target = Number(await api.get<string | number>('/cluster/nextid'))
-      try {
-        await api.run(
-          'POST',
-          `${route}/clone`,
-          {
-            newid: target,
+    if (fromSnapshot || keep) {
+      // The ID is taken and the copy started under the lock; the copy
+      // itself, which can take an hour, runs outside it.
+      const started = await this.lock.run(
+        async () =>
+          await this.startClone(api, config, vm.vmid, {
             name: snapshot,
             pool: PROXMOX_POOL,
             full: 1,
             storage: config.storage,
-          },
-          60 * 60_000,
-        )
+          }),
+      )
+      target = started.vmid
+      try {
+        if (started.task != null) await api.task(started.task, 60 * 60_000)
       } catch (error) {
-        await this.remove(target, snapshot, false).catch(() => undefined)
+        await this.removeOwn(target, snapshot, false).catch(() => undefined)
         throw error
       }
-      await this.remove(vm.vmid, name, false)
+      if (!keep) await this.remove(vm.vmid, name, false)
     }
     const made = `/nodes/${config.node}/qemu/${target}`
     await api.run('PUT', `${made}/config`, {
@@ -812,7 +1114,7 @@ export class ProxmoxHost {
       tags: `${MASON_TAG};${SNAPSHOT_TAG}`,
       delete: 'cicustom',
     })
-    rmSync(this.snippet(name), { force: true })
+    if (!keep) await this.dropUserData(name).catch(() => undefined)
     await api.run('POST', `${made}/template`)
     return { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
   }
@@ -841,11 +1143,19 @@ export class ProxmoxHost {
     }
   }
 
-  /** Deletes the superseded snapshots no clone uses any more. */
-  async sweep(): Promise<void> {
+  /**
+   * Deletes a superseded snapshot once no clone uses it any more; Proxmox
+   * refuses while one does. Only the given one is tried: each removal
+   * sweeps the parent of the VM it removed, not every superseded snapshot.
+   */
+  private async sweep(vmid: number): Promise<void> {
     const { config, api } = this.setUp()
     for (const vm of await this.vms())
-      if (vm.template && tagsOf(vm).includes(SUPERSEDED_TAG))
+      if (
+        vm.vmid === vmid &&
+        vm.template &&
+        tagsOf(vm).includes(SUPERSEDED_TAG)
+      )
         await api
           .run('DELETE', `/nodes/${config.node}/qemu/${vm.vmid}`, {
             purge: 1,

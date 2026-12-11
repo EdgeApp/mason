@@ -3,6 +3,8 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -155,7 +157,7 @@ describe('a Mac as a VM host', () => {
   it('U2.11 reports its facts with and without Tart and Homebrew', async () => {
     const { tart, host: vmhost } = host()
     tart.foreign('dev', { os: 'darwin', cpus: 4, memoryMb: 8192 })
-    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:latest')
+    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:24.04')
     const facts = await vmhost.facts()
     assert.equal(facts.backend, 'tart')
     assert.equal(facts.tartVersion, '2.43.0')
@@ -206,6 +208,44 @@ describe('a Mac as a VM host', () => {
     assert.equal((await plain.facts()).brew, false)
   })
 
+  it("U2.24 reports no Tart, and makes or starts no VM, until the helper's softnet is in place", async () => {
+    const { tart, host: vmhost } = host()
+    await vmhost.create({
+      name: 'mason-s1',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await vmhost.stop('mason-s1')
+    tart.softnet = false
+    const facts = await vmhost.facts()
+    // Its VMs are still listed, for the pools that hold them.
+    assert.deepEqual(
+      [facts.tartVersion, facts.vms.map((vm) => vm.name)],
+      [null, ['mason-s1']],
+    )
+    const runs = (): number =>
+      tart.lines().filter((line) => line.startsWith('run ')).length
+    await assert.rejects(
+      vmhost.create({
+        name: 'mason-s2',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /softnet is not installed: install Tart again/,
+    )
+    await assert.rejects(vmhost.start('mason-s1'), /softnet is not installed/)
+    assert.equal(runs(), 1)
+    assert(!tart.vms.has('mason-s2'))
+    tart.softnet = true
+    assert.equal((await vmhost.facts()).tartVersion, '2.43.0')
+    assert.equal((await vmhost.start('mason-s1')).state, 'running')
+    assert.equal(runs(), 2)
+  })
+
   it('U2.12 creates a VM from an image, pulling it first, with a new MAC address, and reads its VNC server', async () => {
     const { tart, host: vmhost, dir } = host()
     const made = await vmhost.create({
@@ -226,10 +266,10 @@ describe('a Mac as a VM host', () => {
         .lines()
         .filter((line) => !line.startsWith('list') && !line.startsWith('get')),
       [
-        'pull ghcr.io/cirruslabs/ubuntu:latest',
-        'clone ghcr.io/cirruslabs/ubuntu:latest mason-pool-m1-linux-1',
+        'pull ghcr.io/cirruslabs/ubuntu:24.04',
+        'clone ghcr.io/cirruslabs/ubuntu:24.04 mason-pool-m1-linux-1',
         'set mason-pool-m1-linux-1 --cpu 2 --memory 2048 --disk-size 30 --random-mac',
-        'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental',
+        'run mason-pool-m1-linux-1 --no-graphics --vnc-experimental --net-softnet',
         'ip mason-pool-m1-linux-1 --wait 180',
       ],
     )
@@ -347,6 +387,295 @@ describe('a Mac as a VM host', () => {
     await vmhost.deleteSnapshot('mason-a-snap')
     assert.equal(await vmhost.hasSnapshot('mason-a-snap'), false)
     assert.equal(await vmhost.hasSnapshot('dev'), false)
+  })
+
+  it('U2.22 a restore holds the lock from its fit check to its clone, so a create meanwhile cannot take the room', async () => {
+    const tart = new FakeTart()
+    const cli = tart.cli()
+    const rename = cli.rename.bind(cli)
+    let racing: Promise<unknown> | undefined
+    // A create asked for just as the restore sets the VM aside: it would fit
+    // in the room the stopped VM left, if it got the lock before the clone.
+    cli.rename = async (name: string, to: string): Promise<void> => {
+      await rename(name, to)
+      if (name === 'mason-m0-tm-a' && racing == null)
+        racing = vmhost
+          .create({
+            name: 'mason-m0-tm-b',
+            image: 'ubuntu',
+            cpus: 8,
+            memoryGb: 1,
+            diskGb: 20,
+          })
+          .then(
+            () => 'made',
+            (error: unknown) => error,
+          )
+      // Time for that create to ask for the lock before the restore goes on.
+      for (let turn = 0; turn < 20; turn++)
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    const { host: vmhost } = host(tart, { tart: cli })
+    await vmhost.create({
+      name: 'mason-m0-tm-a',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 3,
+      diskGb: 30,
+    })
+    await vmhost.snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    const restored = await vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.equal(restored.state, 'running')
+    assert.ok((await racing) instanceof CapacityError)
+    assert.equal(tart.vms.has('mason-m0-tm-b'), false)
+  })
+
+  it('U2.26 a restore that fails keeps the VM, stopped, under its own name with its key; one that runs deletes it', async () => {
+    const tart = new FakeTart()
+    const { host: vmhost, dir } = host(tart, { vncWaitMs: 0 })
+    await vmhost.create({
+      name: 'mason-m0-tm-a',
+      image: 'ubuntu',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 30,
+    })
+    writeFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'KEY-A', {
+      mode: 0o600,
+    })
+    await vmhost.snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    await vmhost.start('mason-m0-tm-a')
+    const kept = (): void => {
+      const vm = tart.vms.get('mason-m0-tm-a')!
+      assert.equal(vm.source, 'ghcr.io/cirruslabs/ubuntu:24.04')
+      assert.equal(vm.state, 'stopped')
+      assert.equal(
+        readFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'utf8'),
+        'KEY-A',
+      )
+      assert.ok(existsSync(path.join(dir, 'mason-m0-tm-a.json')))
+      assert.deepEqual(
+        [...tart.vms.keys()].filter((name) => name.includes('restoring')),
+        [],
+      )
+    }
+    // Its copy never shows a screen: it is deleted, and the VM put back.
+    tart.printsVnc = false
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      /did not start/,
+    )
+    kept()
+    tart.printsVnc = true
+    assert.equal((await vmhost.start('mason-m0-tm-a')).state, 'running')
+    // Its snapshot is gone from Tart: the clone fails under the lock.
+    const snapshot = tart.vms.get('mason-tm-m0-s1')!
+    tart.vms.delete('mason-tm-m0-s1')
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      /does not exist/,
+    )
+    kept()
+    assert.deepEqual(
+      (await vmhost.list('mason-m0-')).map((vm) => [vm.name, vm.state]),
+      [['mason-m0-tm-a', 'stopped']],
+    )
+    // A restore the host did not live through left one aside: the next clears it.
+    tart.vms.set('mason-tm-m0-s1', snapshot)
+    tart.vms.set('mason-restoring-m0-tm-a', { ...snapshot })
+    const restored = await vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.equal(restored.state, 'running')
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.source, 'mason-tm-m0-s1')
+    assert.deepEqual(
+      [...tart.vms.keys()].filter((name) => name.includes('restoring')),
+      [],
+    )
+    assert.equal(
+      readFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'utf8'),
+      'KEY-A',
+    )
+    assert.equal(
+      existsSync(path.join(dir, 'mason-restoring-m0-tm-a.json')),
+      false,
+    )
+    // Destroying the machine takes a VM left aside with it.
+    tart.vms.set('mason-restoring-m0-tm-a', { ...snapshot })
+    await vmhost.destroy('mason-m0-tm-a')
+    assert.deepEqual(
+      [...tart.vms.keys()].filter((name) => name.endsWith('m0-tm-a')),
+      [],
+    )
+  })
+
+  it('a restore whose failed copy cannot be deleted answers the copy’s failure and leaves the VM aside, which destroy still finds', async () => {
+    const tart = new FakeTart()
+    const { host: vmhost, dir } = host(tart, { vncWaitMs: 0 })
+    await vmhost.create({
+      name: 'mason-m0-tm-b',
+      image: 'ubuntu',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 30,
+    })
+    await vmhost.snapshot('mason-m0-tm-b', 'mason-tm-m0-s2', { keep: true })
+    tart.printsVnc = false
+    tart.deleteFails.add('mason-m0-tm-b')
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-b', 'mason-tm-m0-s2'),
+      /did not start/,
+    )
+    // The copy stays under the name; the VM stays aside with its record.
+    assert.equal(tart.vms.get('mason-m0-tm-b')!.source, 'mason-tm-m0-s2')
+    assert.ok(tart.vms.has('mason-restoring-m0-tm-b'))
+    assert.ok(existsSync(path.join(dir, 'mason-restoring-m0-tm-b.json')))
+    // A copy with no record of its own, as when the worker stopped before
+    // writing it: destroy still takes both.
+    rmSync(path.join(dir, 'mason-m0-tm-b.json'), { force: true })
+    tart.deleteFails.clear()
+    await vmhost.destroy('mason-m0-tm-b')
+    assert.deepEqual(
+      [...tart.vms.keys()].filter((name) => name.endsWith('m0-tm-b')),
+      [],
+    )
+    // With neither record, it is not this host's.
+    await assert.rejects(
+      vmhost.destroy('mason-m0-tm-b'),
+      /This host did not make mason-m0-tm-b/,
+    )
+  })
+
+  it('puts back a VM a restore set aside when the host stopped before the copy took its name', async () => {
+    const tart = new FakeTart()
+    const { host: vmhost, dir } = host(tart, { vncWaitMs: 0 })
+    await vmhost.create({
+      name: 'mason-m0-tm-c',
+      image: 'ubuntu',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 30,
+    })
+    await vmhost.snapshot('mason-m0-tm-c', 'mason-tm-m0-s3', { keep: true })
+    await vmhost.stop('mason-m0-tm-c')
+    // As a restore leaves it when the worker stops after the set-aside and
+    // the clone, before the copy's record: the VM aside, a copy unrecorded.
+    const vm = tart.vms.get('mason-m0-tm-c')!
+    tart.vms.delete('mason-m0-tm-c')
+    tart.vms.set('mason-restoring-m0-tm-c', vm)
+    renameSync(
+      path.join(dir, 'mason-m0-tm-c.json'),
+      path.join(dir, 'mason-restoring-m0-tm-c.json'),
+    )
+    tart.vms.set('mason-m0-tm-c', {
+      ...vm,
+      source: 'mason-tm-m0-s3',
+      mac: '7e:00:00:00:00:99',
+    })
+    assert.deepEqual(await vmhost.get('mason-m0-tm-c'), {
+      name: 'mason-m0-tm-c',
+      state: 'stopped',
+      os: 'linux',
+    })
+    assert.equal(tart.vms.get('mason-m0-tm-c')!.mac, vm.mac)
+    assert.equal(tart.vms.has('mason-restoring-m0-tm-c'), false)
+    assert.ok(existsSync(path.join(dir, 'mason-m0-tm-c.json')))
+    assert.equal(
+      existsSync(path.join(dir, 'mason-restoring-m0-tm-c.json')),
+      false,
+    )
+    // Without the copy, a restore finds the VM too.
+    tart.vms.delete('mason-m0-tm-c')
+    tart.vms.set('mason-restoring-m0-tm-c', vm)
+    renameSync(
+      path.join(dir, 'mason-m0-tm-c.json'),
+      path.join(dir, 'mason-restoring-m0-tm-c.json'),
+    )
+    const restored = await vmhost.restore('mason-m0-tm-c', 'mason-tm-m0-s3')
+    assert.equal(restored.state, 'running')
+    assert.equal(tart.vms.has('mason-restoring-m0-tm-c'), false)
+  })
+
+  it('U2.23 a VM that stopped itself starts with a new screen: one that never shows fails as not started', async () => {
+    const tart = new FakeTart()
+    const { host: vmhost } = host(tart, { vncWaitMs: 0 })
+    await vmhost.create({
+      name: 'mason-m0-tm-v',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    assert.ok(vmhost.vnc('mason-m0-tm-v').port > 0)
+    // Shut down from inside the guest: the host never stopped it.
+    tart.vms.get('mason-m0-tm-v')!.state = 'stopped'
+    tart.printsVnc = false
+    await assert.rejects(vmhost.start('mason-m0-tm-v'), /did not start/)
+  })
+
+  it('U2.20 starts a stopped VM again if it fits, and restores one from its snapshot under its own name, size and key', async () => {
+    const { tart, host: vmhost, dir } = host()
+    await vmhost.create({
+      name: 'mason-m0-tm-a',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 3,
+      diskGb: 30,
+    })
+    writeFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'KEY-A', {
+      mode: 0o600,
+    })
+    await vmhost.snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'stopped')
+    // While it is stopped another VM takes its cores: it cannot start.
+    await vmhost.create({
+      name: 'mason-m0-tm-b',
+      image: 'ubuntu',
+      cpus: 8,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(vmhost.start('mason-m0-tm-a'), CapacityError)
+    // Nor can it be restored, and it is left as it was.
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      CapacityError,
+    )
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'stopped')
+    await vmhost.destroy('mason-m0-tm-b')
+    const started = await vmhost.start('mason-m0-tm-a')
+    assert.equal(started.state, 'running')
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'running')
+    // A running VM is answered as it is.
+    assert.equal((await vmhost.start('mason-m0-tm-a')).state, 'running')
+    await assert.rejects(vmhost.start('mason-tm-m0-s1'), /is a snapshot/)
+    const mac = tart.vms.get('mason-m0-tm-a')!.mac
+    const restored = await vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.deepEqual(
+      [restored.name, restored.state, restored.os],
+      ['mason-m0-tm-a', 'running', 'linux'],
+    )
+    const vm = tart.vms.get('mason-m0-tm-a')!
+    assert.equal(vm.source, 'mason-tm-m0-s1')
+    assert.notEqual(vm.mac, mac)
+    assert.ok(
+      tart
+        .lines()
+        .includes('set mason-m0-tm-a --cpu 4 --memory 3072 --random-mac'),
+    )
+    assert.equal(
+      readFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'utf8'),
+      'KEY-A',
+    )
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-m0-tm-a'),
+      /mason-m0-tm-a is not a snapshot/,
+    )
+    await assert.rejects(
+      vmhost.restore('mason-tm-m0-s1', 'mason-tm-m0-s1'),
+      /is a snapshot/,
+    )
+    // Gone from Tart under it: it cannot start.
+    tart.vms.delete('mason-m0-tm-a')
+    await assert.rejects(vmhost.start('mason-m0-tm-a'), /is missing/)
   })
 
   it('U2.14 refuses what does not fit, and of two creates racing for the last cores one wins', async () => {

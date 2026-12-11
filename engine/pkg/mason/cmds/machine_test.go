@@ -203,6 +203,13 @@ func TestMachinePlatformsResolution(t *testing.T) {
 	if got := m.seen(); len(got) != 1 || got[0] != "GET "+rec.Resolution.Path {
 		t.Errorf("requests = %v", got)
 	}
+	// --arch resolves for that architecture, as create does, and names it.
+	path := "/api/v2/test-machines/platforms?arch=arm64&minCores=2&minMemoryGb=4&request=ubuntu%40%2A"
+	arm := newMachinesAPI(t, exchange{Method: "GET", Status: 200, Answer: rec.Resolution.Answer, Path: path})
+	out, errOut, err = runMachine(machineEnv(t), append([]string{"machine", "platforms", "ubuntu@*", "--arch", "arm64", "--min-cores", "2", "--min-memory", "4"}, arm.args()...)...)
+	if err != nil || errOut != "" || !strings.HasPrefix(out, "ubuntu 24.04 arm64 on digitalocean do-test: ") {
+		t.Errorf("arm64 resolution = %q, %q, %v (%v)", out, errOut, err, arm.seen())
+	}
 }
 
 func TestMachinePlatformsFlags(t *testing.T) {
@@ -214,6 +221,8 @@ func TestMachinePlatformsFlags(t *testing.T) {
 	}
 	for _, argv := range [][]string{
 		{"machine", "platforms", "--min-cores", "2"},
+		{"machine", "platforms", "--arch", "arm64"},
+		{"machine", "platforms", "ubuntu", "--arch", "arm64", "--arch", "x64"},
 		{"machine", "platforms", "ubuntu", "--min-cores", "0"},
 		{"machine", "platforms", "ubuntu", "--min-memory", "x"},
 		{"machine", "platforms", "a", "b"},
@@ -420,7 +429,7 @@ func TestMachineHelp(t *testing.T) {
 			t.Errorf("help lacks %q: %q, %v", sub, out, err)
 		}
 	}
-	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>]") ||
+	if err != nil || !strings.Contains(out, "mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>] [--arch <arch>]") ||
 		!strings.Contains(out, "mason machine create <os>@<range> --ttl <duration> [--region <region>] [--cpu-class <class>]") {
 		t.Errorf("help = %q, %v", out, err)
 	}

@@ -1,3 +1,4 @@
+import type { Duplex } from 'node:stream'
 import type { TestMachineCpuClass } from '../../shared/api/testMachines.js'
 import type { CloudAccount } from '../cloud/accounts.js'
 import {
@@ -78,6 +79,11 @@ export interface MachineProvider {
   list(tag: string): Promise<ProviderMachine[]>
   /** A size's CPU class, when the slug alone does not tell it (the fixture provider's entries). */
   cpuClassOf?(size: string): TestMachineCpuClass
+  /**
+   * A stream to a machine's port, for a provider whose machines only it
+   * reaches (a VM host's, at `vm:<name>`, through the host's link).
+   */
+  tunnel?(id: string, port: number): Duplex
 }
 
 /** A cloud provider as test machines use it: every offer is inbound. */
@@ -147,14 +153,17 @@ export interface MachineProvidersOptions {
    * offers' `addressPair`); the fixture provider is never wrapped.
    */
   wrap?: (provider: MachineProvider) => MachineProvider
+  /** The VM hosts' providers (`host:<fingerprint>`), in node order. */
+  vmHosts?: () => MachineProvider[]
 }
 
 /**
  * The providers test machines are made in, in order: the fixture provider
  * when the master runs it, then each DigitalOcean account the
  * `testMachines` setting names (by default every DigitalOcean account, in
- * stored order). An account with no key is left out; a NoMac account is
- * never one.
+ * stored order), then the VM hosts: those the setting names, in its order,
+ * or every one when it names none. An account with no key is left out; a
+ * NoMac account is never one.
  */
 export class MachineProviders {
   constructor(private readonly options: MachineProvidersOptions) {}
@@ -190,6 +199,12 @@ export class MachineProviders {
       const provider = machineProvider(cloud, account.id)
       out.push(this.options.wrap?.(provider) ?? provider)
     }
+    const hosts = this.options.vmHosts?.() ?? []
+    const hostsNamed = named?.filter((id) => id.startsWith('host:')) ?? []
+    if (hostsNamed.length === 0) out.push(...hosts)
+    else
+      for (const id of hostsNamed)
+        out.push(...hosts.filter((host) => host.account === id))
     return out
   }
 
@@ -200,20 +215,29 @@ export class MachineProviders {
    * follows the fixture file the master runs with now: a master restarted
    * without the entry (or with its class changed) answers the slug's class
    * (`regular` for a fixture name) or the new one. A DigitalOcean slug's
-   * class never changes.
+   * class never changes; a VM host's size is `regular`.
    */
   cpuClass(provider: string, size: string): TestMachineCpuClass {
+    // A VM host's sizes are its own vCPUs, all one class.
+    if (provider === 'tart' || provider === 'proxmox') return 'regular'
     const fixture =
       provider === 'fixture' ? this.options.fixture?.() : undefined
     return fixture?.cpuClassOf?.(size) ?? cpuClassOf(size)
   }
 
   /**
-   * Asks every provider for its offers at once. One that fails is left out
-   * of this request only and named in `failed`; nothing is cached here.
+   * Asks every provider for its offers at once (with `vmHostsOnly`, only
+   * the VM hosts). One that fails is left out of this request only and
+   * named in `failed`; nothing is cached here.
    */
-  async gather(): Promise<GatheredOffers> {
-    const providers = this.list()
+  async gather(
+    options: { vmHostsOnly?: boolean } = {},
+  ): Promise<GatheredOffers> {
+    const providers = this.list().filter(
+      (provider) =>
+        options.vmHostsOnly !== true ||
+        provider.account?.startsWith('host:') === true,
+    )
     const settled = await Promise.allSettled(
       providers.map(async (provider) => await provider.platforms()),
     )

@@ -1,5 +1,11 @@
 import type { Duplex } from 'node:stream'
-import { LinkError, streamDuplex, type MethodTable } from '../link/link.js'
+import {
+  LinkError,
+  streamDuplex,
+  type Handler,
+  type Link,
+  type MethodTable,
+} from '../link/link.js'
 import type {
   ProxmoxStepResult,
   TartInstallResult,
@@ -28,6 +34,16 @@ export interface VmHostService {
 
 const MAX_SCRIPT = 1024 * 1024
 
+/** The requests that only read: an update does not wait for them. */
+const READS = new Set([
+  'vmhost.facts',
+  'vmhost.get',
+  'vmhost.list',
+  'vmhost.hasSnapshot',
+  'vmhost.snapshots',
+  'vmhost.vnc',
+])
+
 function field(params: unknown, key: string): unknown {
   return (params as Record<string, unknown> | null | undefined)?.[key]
 }
@@ -52,12 +68,15 @@ function whole(params: unknown, key: string, min: number, max: number): number {
 
 /**
  * The `vmhost.*` requests and the `vmhost.tunnel` stream: the master's hands
- * on this node's VMs. A VM that does not fit is refused (`refused`), which
- * the master reads as a lack of capacity.
+ * on this node's VMs. A VM that does not fit is refused with `capacity`,
+ * which the master reads as a lack of room; any other refusal is `refused`.
  */
-export function vmHostMethods(
-  service: VmHostService,
-): Required<Pick<MethodTable, 'requests' | 'streams'>> {
+export function vmHostMethods(service: VmHostService): Required<
+  Pick<MethodTable, 'requests' | 'streams'>
+> & {
+  /** Whether a request that changes the node's VMs or setup is in flight. */
+  busy: () => boolean
+} {
   const host = (): AnyVmHost => {
     const found = service.host()
     if (found == null)
@@ -72,8 +91,37 @@ export function vmHostMethods(
   const changed = (): void => {
     void service.changed().catch(() => undefined)
   }
+  /**
+   * Creates still under way, by VM name. A create goes on when the link
+   * that asked for it drops (an image pull can take an hour), and the master
+   * then counts it failed: a VM whose destroy came meanwhile, or whose
+   * answer has no link left to go to, is removed once it is made, so none
+   * is left that the master does not know of.
+   */
+  const creating = new Map<string, { destroy: boolean }>()
+  // An update restarts the worker: one in the middle of a create, restore
+  // or setup would leave its VM half made or set aside. Those count as
+  // busy, and the update waits for them as it does for a stage.
+  let inFlight = 0
+  const counted = (table: Record<string, Handler>): Record<string, Handler> =>
+    Object.fromEntries(
+      Object.entries(table).map(([name, handler]) => [
+        name,
+        READS.has(name)
+          ? handler
+          : async (params: unknown, link: Link): Promise<unknown> => {
+              inFlight++
+              try {
+                return await handler(params, link)
+              } finally {
+                inFlight--
+              }
+            },
+      ]),
+    )
   return {
-    requests: {
+    busy: () => inFlight > 0,
+    requests: counted({
       'vmhost.facts': async () => await host().facts(),
       'vmhost.installTart': async (): Promise<unknown> => {
         if (host() instanceof ProxmoxHost)
@@ -95,13 +143,17 @@ export function vmHostMethods(
         await host().pull(text(params, 'image'))
         return await service.changed()
       },
-      'vmhost.create': async (params): Promise<unknown> => {
+      'vmhost.create': async (params, link): Promise<unknown> => {
         const image = field(params, 'image')
         const from = field(params, 'from')
         const userData = field(params, 'userData')
+        const name = text(params, 'name')
+        const entry = { destroy: false }
+        creating.set(name, entry)
+        let made: unknown
         try {
-          const made = await host().create({
-            name: text(params, 'name'),
+          made = await host().create({
+            name,
             ...(image == null ? {} : { image: text(params, 'image') }),
             ...(from == null ? {} : { from: text(params, 'from') }),
             ...(userData == null
@@ -111,13 +163,25 @@ export function vmHostMethods(
             memoryGb: whole(params, 'memoryGb', 1, 4096),
             diskGb: whole(params, 'diskGb', 1, 100_000),
           })
-          changed()
-          return made
         } catch (error) {
           if (error instanceof CapacityError)
-            throw new LinkError(error.message, 'refused')
+            throw new LinkError(error.message, 'capacity')
           throw error
+        } finally {
+          creating.delete(name)
         }
+        if (entry.destroy || link.closed) {
+          await host()
+            .destroy(name)
+            .catch(() => undefined)
+          changed()
+          throw new LinkError(
+            `${name} was removed: the master gave up on it while it was made`,
+            'refused',
+          )
+        }
+        changed()
+        return made
       },
       'vmhost.provision': async (params) =>
         await host().provision(
@@ -134,17 +198,52 @@ export function vmHostMethods(
         return null
       },
       'vmhost.destroy': async (params): Promise<null> => {
-        await host().destroy(text(params, 'name'))
+        const name = text(params, 'name')
+        // Still being made: it goes as soon as it is.
+        const making = creating.get(name)
+        if (making != null) {
+          making.destroy = true
+          return null
+        }
+        await host().destroy(name)
         changed()
         return null
+      },
+      'vmhost.start': async (params): Promise<unknown> => {
+        try {
+          const started = await host().start(text(params, 'name'))
+          changed()
+          return started
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'capacity')
+          throw error
+        }
       },
       'vmhost.snapshot': async (params): Promise<unknown> => {
         const made = await host().snapshot(
           text(params, 'name'),
           text(params, 'snapshot'),
+          { keep: field(params, 'keep') === true },
         )
         changed()
         return made
+      },
+      'vmhost.restore': async (params): Promise<unknown> => {
+        // The VM is gone when its new clone fails, but not when it is
+        // refused for room beforehand.
+        try {
+          return await host().restore(
+            text(params, 'name'),
+            text(params, 'snapshot'),
+          )
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'capacity')
+          throw error
+        } finally {
+          changed()
+        }
       },
       'vmhost.deleteSnapshot': async (params): Promise<null> => {
         await host().deleteSnapshot(text(params, 'snapshot'))
@@ -155,7 +254,7 @@ export function vmHostMethods(
       'vmhost.snapshots': async (params) =>
         await host().snapshots(text(params, 'prefix')),
       'vmhost.vnc': async (params) => await host().vnc(text(params, 'name')),
-    },
+    }),
     streams: {
       /** Bytes to a port of one of this node's VMs, or to its VNC server (`vnc: true`). */
       'vmhost.tunnel': async (stream, params): Promise<void> => {

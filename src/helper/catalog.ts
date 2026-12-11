@@ -1,8 +1,11 @@
-import { createPublicKey, type KeyObject } from 'node:crypto'
+import { createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import {
+  chmodSync,
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -11,6 +14,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import {
   compareSemver,
   installTarball,
@@ -19,9 +25,19 @@ import {
   type ReleaseManifest,
 } from '../release/install.js'
 import {
+  ownedBy,
+  SOFTNET,
+  SOFTNET_DIR,
+  softnetReady,
+} from '../vmhost/softnet.js'
+import {
+  hashOf,
   ProxmoxRefused,
   proxmoxLedger,
   proxmoxSetup,
+  proxmoxCapacity,
+  proxmoxSnippetRemove,
+  proxmoxSnippetWrite,
   proxmoxTemplate,
 } from './proxmox.js'
 
@@ -51,11 +67,15 @@ export interface HelperContext {
     pveCert?: string
     /** An uploaded or ACME API certificate: /etc/pve/local/pveproxy-ssl.pem. */
     pveProxyCert?: string
-    /** The `mason-snippets` storage's directory: /var/lib/mason/snippets. */
+    /** The `mason-snippets` storage's directory: /var/lib/mason-snippets. */
     snippets?: string
+    /** Softnet's directory: /Library/Application Support/Mason/softnet. */
+    softnet?: string
   }
   /** Downloads; tests answer them. */
   fetch?: (url: string) => Promise<Response>
+  /** The softnet release to install: Mason's pin; tests give their own. */
+  softnetRelease?: typeof SOFTNET
   /** Runs a command as root, or as the service's user with `asUser`. */
   run(
     command: string,
@@ -224,6 +244,71 @@ async function brewInstall(
       trustedFormulae.push(formula)
     }
   }
+}
+
+/**
+ * Installs Mason's pinned softnet (`SOFTNET`) set-user-ID root in root's
+ * own directory, where Tart finds it first and runs it without a password.
+ * The release is checked by its SHA-256 before it is unpacked, and the
+ * program by its own; one already in place and unchanged is kept.
+ */
+export async function installSoftnet(context: HelperContext): Promise<string> {
+  const release = context.softnetRelease ?? SOFTNET
+  const dir = context.paths.softnet ?? SOFTNET_DIR
+  const owner = process.getuid?.() ?? 0
+  for (const each of [path.dirname(dir), dir]) {
+    if (!existsSync(each)) mkdirSync(each, { mode: 0o755 })
+    const stat = lstatSync(each)
+    if (!stat.isDirectory() || !ownedBy(stat, owner))
+      throw new Refused(`${each} is not root's own directory`)
+  }
+  const program = path.join(dir, 'softnet')
+  if (
+    softnetReady(dir, owner) &&
+    (await hashOf(program, 'sha256')) === release.binarySha256
+  )
+    return `softnet ${release.version} is already in ${dir}`
+  mkdirSync(context.paths.work, { recursive: true, mode: 0o700 })
+  const scratch = mkdtempSync(path.join(context.paths.work, 'softnet-'))
+  try {
+    const tarball = path.join(scratch, 'softnet.tar.gz')
+    const response = await (context.fetch ?? fetch)(release.url)
+    if (!response.ok || response.body == null)
+      throw new Refused(
+        `softnet ${release.version} could not be downloaded: ${release.url} answered ${response.status}`,
+      )
+    await pipeline(
+      Readable.fromWeb(response.body as WebReadableStream<Uint8Array>),
+      createWriteStream(tarball),
+    )
+    const got = await hashOf(tarball, 'sha256')
+    if (got !== release.tarballSha256)
+      throw new Refused(
+        `${release.url} does not match Mason's pin: sha256 ${got}, expected ${release.tarballSha256}`,
+      )
+    await context.run('tar', ['-xzof', tarball, '-C', scratch, 'softnet'])
+    const unpacked = path.join(scratch, 'softnet')
+    if (
+      !lstatSync(unpacked).isFile() ||
+      (await hashOf(unpacked, 'sha256')) !== release.binarySha256
+    )
+      throw new Refused(
+        `The softnet program in ${release.url} does not match Mason's pin`,
+      )
+    // A new file the helper writes is root's own: tar, as root, keeps the
+    // archive's owner, and a copy keeps the unpacked file's. It is renamed
+    // over whatever was there.
+    const temporary = `${program}.${randomBytes(6).toString('hex')}.new`
+    writeFileSync(temporary, readFileSync(unpacked), {
+      mode: 0o700,
+      flag: 'wx',
+    })
+    chmodSync(temporary, 0o4755)
+    renameSync(temporary, program)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+  return `Installed softnet ${release.version} in ${dir}, set-user-ID root`
 }
 
 /**
@@ -592,7 +677,8 @@ export const operations: Record<string, Operation> = {
   },
   /**
    * Tart, from its tap, with Homebrew installed first when missing. Tart's
-   * formula needs `openai/tools/softnet` from the same tap, trusted alone.
+   * formula needs `openai/tools/softnet` from the same tap, trusted alone;
+   * the softnet Tart runs is the helper's own (`installSoftnet`).
    */
   'tart.install': async (_args, context) => {
     const homebrew = await bootstrapHomebrew(context)
@@ -624,6 +710,7 @@ export const operations: Record<string, Operation> = {
           `Tart was installed but does not run: ${lastLine(error)}`,
         )
       })
+    steps.push(await installSoftnet(context))
     return {
       tartVersion: stdout.trim(),
       homebrew: homebrew.version,
@@ -634,9 +721,17 @@ export const operations: Record<string, Operation> = {
   /** A Proxmox node's VMs, storages and bridges, which Mason's token cannot read. */
   'proxmox.ledger': async (_args, context) =>
     await refusing(async () => await proxmoxLedger(context)),
+  /** A Proxmox node's VMs and storages only, for a fit checked under the worker's lock. */
+  'proxmox.capacity': async (args, context) =>
+    await refusing(async () => await proxmoxCapacity(args, context)),
   /** Set up Proxmox: Mason's user, pool, token, grants and snippets storage. */
   'proxmox.setup': async (args, context) =>
     await refusing(async () => await proxmoxSetup(args, context)),
+  /** A Mason VM's user data, as the snippet Proxmox reads as root. */
+  'proxmox.snippet.write': async (args, context) =>
+    await refusing(async () => proxmoxSnippetWrite(args, context)),
+  'proxmox.snippet.remove': async (args, context) =>
+    await refusing(async () => proxmoxSnippetRemove(args, context)),
   /** Add template: a distribution's cloud image as Mason's template. */
   'proxmox.template': async (args, context) =>
     await refusing(async () => await proxmoxTemplate(args, context)),

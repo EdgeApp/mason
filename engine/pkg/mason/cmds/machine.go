@@ -18,7 +18,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/mason/client"
 )
 
-const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
+const machineUsage = `mason machine platforms [<os>@<range>] [--region <region>] [--cpu-class <class>] [--arch <arch>] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--lts] [--public-ip] [--address-pair] [--snapshot] [--json]
    mason machine create <os>@<range> --ttl <duration> [--region <region>] [--cpu-class <class>] [--arch <arch>] [--lts] [--min-cores <n>] [--min-memory <gb>] [--min-disk <gb>] [--purpose <text>] [--label <label>]... [--init <file>] [--public-ip] [--address-pair] [--address-pair-name <name>] [--address-pair-label <label>] [--snapshot] [--no-wait] [--json]
    mason machine create --from-snapshot <s> --ttl <duration> [<os>@<range>] [the create options above]
    mason machine list [--all] [--json]
@@ -52,7 +52,8 @@ offers, for the listing and the resolution alike. --cpu-class <class>
 general-purpose, memory-optimized, storage-optimized, gpu, other) lists
 only the platforms with a size of that class and resolves to the cheapest
 size of that class meeting the minimums; the resolution names the size's
-class either way.
+class either way. --arch <arch> (arm64) resolves for that architecture,
+as create does; without it a request resolves for x64.
 
 create asks for a machine for --ttl (30m, 2h; whole minutes, rounded up)
 and prints its id, then follows it: the init script's (--init) output and
@@ -195,7 +196,7 @@ func machine(env Env, argv []string) error {
 	action, rest := argv[0], argv[1:]
 	switch action {
 	case "platforms":
-		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk", "--region", "--cpu-class"),
+		a, err := parseArgs(rest, valued("--min-cores", "--min-memory", "--min-disk", "--region", "--cpu-class", "--arch"),
 			[]string{"--json", "--lts", "--public-ip", "--address-pair", "--snapshot"})
 		if err != nil {
 			return err
@@ -341,6 +342,15 @@ func machinePlatformsCommand(env Env, a *args) error {
 			query.Set(f[1], "true")
 		}
 	}
+	arch, err := a.single("--arch")
+	if err != nil {
+		return err
+	}
+	if arch != "" {
+		query.Set("arch", arch)
+	} else {
+		arch = "x64"
+	}
 	if len(a.positional) == 0 && len(query) != 0 {
 		return usagef("the minimums and flags need <os>@<range>: %s", machineLine)
 	}
@@ -376,7 +386,7 @@ func machinePlatformsCommand(env Env, a *args) error {
 		return printCompact(env.Stdout, answer)
 	}
 	if res := p.Resolution; res != nil {
-		name, arch := a.positional[0], "x64"
+		name := a.positional[0]
 		if at := strings.IndexByte(name, '@'); at != -1 {
 			name = name[:at]
 		}

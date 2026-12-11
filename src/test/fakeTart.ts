@@ -26,10 +26,7 @@ export class FakeTart {
     string,
     { os: 'linux' | 'darwin'; diskGb: number; sizeGb: number }
   >([
-    [
-      'ghcr.io/cirruslabs/ubuntu:latest',
-      { os: 'linux', diskGb: 20, sizeGb: 5 },
-    ],
+    ['ghcr.io/cirruslabs/ubuntu:24.04', { os: 'linux', diskGb: 20, sizeGb: 5 }],
     [
       'ghcr.io/cirruslabs/debian:latest',
       { os: 'linux', diskGb: 20, sizeGb: 4 },
@@ -43,10 +40,16 @@ export class FakeTart {
   readonly vms = new Map<string, FakeVm>()
   installed = true
   version = '2.43.0'
+  /** Whether the helper's softnet is in place. */
+  softnet = true
   /** Pull failures to answer before a pull succeeds, by stderr. */
   readonly pullFailures: string[] = []
+  /** A pull waits for this before it ends: a slow pull. */
+  pullWaits: Promise<void> | undefined
   /** Whether `tart run` prints its VNC line. */
   printsVnc = true
+  /** VMs whose `tart delete` fails, as a locked disk does. */
+  readonly deleteFails = new Set<string>()
   private ips = 2
   private macs = 0
   private serials = 0
@@ -134,6 +137,7 @@ export class FakeTart {
         )
       }
       case 'pull': {
+        await this.pullWaits
         const failure = this.pullFailures.shift()
         if (failure != null) return fail(failure)
         if (!this.registry.has(rest[0]!)) return fail('manifest unknown')
@@ -198,7 +202,19 @@ export class FakeTart {
         vm.state = 'stopped'
         return ok()
       }
+      case 'rename': {
+        const [name, to] = rest as [string, string]
+        const vm = this.vms.get(name)
+        if (vm == null) return fail(`the specified VM "${name}" does not exist`)
+        if (vm.state === 'running') return fail('VM is running')
+        if (this.vms.has(to)) return fail(`VM "${to}" already exists`)
+        this.vms.delete(name)
+        this.vms.set(to, vm)
+        return ok()
+      }
       case 'delete': {
+        if (this.deleteFails.has(rest[0]!))
+          return fail(`the VM "${rest[0]!}" is locked`)
         if (!this.vms.delete(rest[0]!))
           return fail(`the specified VM "${rest[0]!}" does not exist`)
         return ok()
@@ -235,6 +251,7 @@ export class FakeTart {
       program: () => 'tart',
       spawn: this.spawn,
       sleep: async () => undefined,
+      softnet: () => this.softnet,
     })
   }
 

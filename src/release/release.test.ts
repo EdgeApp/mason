@@ -3572,7 +3572,7 @@ describe('Releases, install.sh and updates', function () {
       )
       assert.match(
         refused({ busy: () => true }),
-        /stage or a WebDriverAgent build is running/,
+        /A stage, a WebDriverAgent build or work on its VMs is running/,
       )
 
       // A system install goes to the helper, which checks the signature again.

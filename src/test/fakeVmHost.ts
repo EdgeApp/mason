@@ -14,8 +14,10 @@ import type {
 } from '../vmhost/host.js'
 import {
   LINUX_IDENTITY_RESET,
+  LINUX_MACHINE_ID_RESET,
   MACOS_BEFORE_COPY,
 } from '../vmhost/identity.js'
+import type { VmHostFacts } from '../shared/api/vmHosts.js'
 import { imageById } from '../vmhost/images.js'
 import { FakeCloud } from './fakeCloud.js'
 import { quietMac } from './fakeMac.js'
@@ -65,6 +67,12 @@ export class FakeVmHost {
    * image pull, or throw as a link that dropped mid-create.
    */
   afterCreate: ((spec: VmCreate) => void) | undefined
+  readonly fingerprint = 'fake-vm-host'
+  /** What `facts()` answers. */
+  reported: VmHostFacts | undefined
+  /** Every VM started again, and every restore: VM and snapshot. */
+  readonly started: string[] = []
+  readonly restores: Array<[string, string]> = []
   private nextIp = 2
   private vncServer: Server | undefined
   private vncPort = 0
@@ -79,10 +87,16 @@ export class FakeVmHost {
     return this.kind
   }
 
-  /** An error `get` or `destroy` throws while set, as a host failing to answer. */
-  failing: Partial<Record<'get' | 'destroy', Error>> = {}
+  async facts(): Promise<VmHostFacts> {
+    this.check()
+    if (this.reported == null) throw new Error('The fake VM host has no facts')
+    return this.reported
+  }
 
-  private check(call?: 'get' | 'destroy'): void {
+  /** An error a call throws while set, as a host failing to answer. */
+  failing: Partial<Record<'get' | 'destroy' | 'provision', Error>> = {}
+
+  private check(call?: 'get' | 'destroy' | 'provision'): void {
     if (!this.online) throw new VmHostUnavailable('The fake VM host is offline')
     const error = call == null ? undefined : this.failing[call]
     if (error != null) throw error
@@ -149,12 +163,17 @@ export class FakeVmHost {
     script: string,
     options: { asRoot?: boolean } = {},
   ): Promise<ProvisionResult> {
-    this.check()
+    this.check('provision')
     const vm = this.own(name)
     this.scripts.push({ name, script, asRoot: options.asRoot === true })
     // How a Proxmox VM's first boot ended, read through its guest agent.
     if (script.includes('/var/lib/mason-first-boot/'))
       return { code: 0, output: this.firstBoot }
+    if (script === LINUX_MACHINE_ID_RESET) {
+      if (this.failReset) return { code: 1, output: 'read-only file system\n' }
+      vm.machineId = ''
+      return { code: 0, output: '' }
+    }
     // A macOS VM quieted before it is copied.
     if (script === MACOS_BEFORE_COPY) return { code: 0, output: '' }
     // A clone's own identity: a new machine ID and its name as host name.
@@ -165,6 +184,8 @@ export class FakeVmHost {
       vm.hostName = name
       return { code: 0, output: '' }
     }
+    // A test machine's first-boot script: nothing here runs it.
+    if (script.includes('/etc/mason-machine')) return { code: 0, output: '' }
     if (script === LINUX_IDENTITY_RESET) {
       if (this.failReset)
         return { code: 1, output: 'The machine ID is still set\n' }
@@ -228,6 +249,30 @@ export class FakeVmHost {
     vm.node = undefined
   }
 
+  async start(name: string): Promise<VmState> {
+    this.check()
+    const vm = this.own(name)
+    this.started.push(name)
+    vm.state = 'running'
+    if (vm.machineId === '') vm.machineId = this.random()
+    return { name, state: 'running', os: vm.os, ip: vm.ip }
+  }
+
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    this.check()
+    const vm = this.own(name)
+    const from = this.own(snapshot)
+    if (from.snapshot !== true) throw new Error(`${snapshot} is not a snapshot`)
+    this.restores.push([name, snapshot])
+    Object.assign(vm, {
+      state: 'running',
+      from: snapshot,
+      mac: this.random(),
+      machineId: from.machineId === '' ? this.random() : from.machineId,
+    })
+    return { name, state: 'running', os: vm.os, ip: vm.ip }
+  }
+
   /** Destroys asked for, failed ones included. */
   destroys = 0
   async destroy(name: string): Promise<void> {
@@ -237,9 +282,11 @@ export class FakeVmHost {
     this.vms.delete(name)
   }
 
+  /** A stopped copy; the VM stays, stopped (`keep` changes nothing on Tart). */
   async snapshot(
     name: string,
     snapshot: string,
+    _options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     this.check()
     const vm = this.own(name)

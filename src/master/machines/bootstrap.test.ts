@@ -3,7 +3,12 @@ import { spawnSync } from 'node:child_process'
 import { describe, it } from 'mocha'
 import { bootstrapFile } from '../../test/fakeMachine.js'
 import { sshKeyPair } from '../relay/onward.js'
-import { bootstrapScript, machineTags, SSHD_DROP_IN } from './bootstrap.js'
+import {
+  bootstrapScript,
+  machineTags,
+  macosBootstrapScript,
+  SSHD_DROP_IN,
+} from './bootstrap.js'
 
 describe('The bootstrap script', () => {
   const machine = sshKeyPair('mason')
@@ -124,6 +129,72 @@ describe('The bootstrap script', () => {
     assert.throws(
       () =>
         bootstrapScript({ ...input, machinePublicKey: 'MASON_BOOTSTRAP_EOF' }),
+      /holds MASON_BOOTSTRAP_EOF/,
+    )
+  })
+
+  it('U6.9 writes a macOS VM’s keys, id and drop-in through sudo, locks root’s password and restarts sshd', () => {
+    const script = macosBootstrapScript(input)
+    assert.equal(spawnSync('bash', ['-n'], { input: script }).status, 0)
+    /** A file the script writes through `sudo tee`, and the mode it sets. */
+    const written = (target: string): [string, string] => {
+      const quoted = target.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+      const match = new RegExp(
+        `sudo tee ${quoted} >/dev/null <<'MASON_BOOTSTRAP_EOF'\\n([\\s\\S]*?)\\nMASON_BOOTSTRAP_EOF\\nsudo chmod (\\d+) ${quoted}\\n`,
+      ).exec(script)
+      assert(match != null, `the script writes ${target}`)
+      return [match[1]!, match[2]!]
+    }
+    assert.deepEqual(written('/var/root/.ssh/authorized_keys'), [
+      machine.public.trimEnd(),
+      '600',
+    ])
+    assert.deepEqual(written('/etc/ssh/ssh_host_ed25519_key'), [
+      host.private.trimEnd(),
+      '600',
+    ])
+    assert.deepEqual(written('/etc/ssh/ssh_host_ed25519_key.pub'), [
+      host.public.trimEnd(),
+      '644',
+    ])
+    assert.deepEqual(written('/etc/mason-machine'), ['tm-abcdefgh23', '644'])
+    assert.deepEqual(written('/etc/ssh/sshd_config.d/00-mason.conf'), [
+      SSHD_DROP_IN.trimEnd(),
+      '644',
+    ])
+    const lines = script.trimEnd().split('\n')
+    assert.equal(lines[0], '#!/bin/bash')
+    assert.ok(lines.includes("sudo dscl . -create /Users/root Password '*'"))
+    assert.ok(lines.includes('sudo chmod 700 /var/root/.ssh'))
+    // The old host keys go before the pinned one is written.
+    assert.ok(
+      lines.indexOf('sudo rm -f /etc/ssh/ssh_host_*') <
+        lines.indexOf(
+          "sudo tee /etc/ssh/ssh_host_ed25519_key >/dev/null <<'MASON_BOOTSTRAP_EOF'",
+        ),
+    )
+    assert.equal(
+      lines.at(-1),
+      'sudo launchctl kickstart -k system/com.openssh.sshd',
+    )
+    assert.throws(
+      () =>
+        macosBootstrapScript({
+          ...input,
+          outbound: { origin: 'https://m', pin: 'p', token: 't' },
+        }),
+      /A macOS test machine is reached inbound only/,
+    )
+    assert.throws(
+      () => macosBootstrapScript({ ...input, id: 'tm-1' }),
+      /tm-1 is not a test machine id/,
+    )
+    assert.throws(
+      () =>
+        macosBootstrapScript({
+          ...input,
+          machinePublicKey: 'MASON_BOOTSTRAP_EOF',
+        }),
       /holds MASON_BOOTSTRAP_EOF/,
     )
   })

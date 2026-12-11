@@ -727,6 +727,24 @@ describe('Master-dialed links', function () {
     assert.throws(() => toWorker.openStream('x'), /closed/)
   })
 
+  it('drops the late answer to a request that timed out, once, and still closes on any other unknown response', async () => {
+    const wire = new TestWire()
+    const link = new Link(wire, {
+      localRole: 'master',
+      peerRole: 'worker',
+      dialer: true,
+      methods: {},
+    })
+    await assert.rejects(link.request('vmhost.facts', {}, 5), /timed out/)
+    const { id } = JSON.parse(wire.sent.at(-1) as string) as { id: number }
+    wire.inject(JSON.stringify({ kind: 'response', id, result: {} }))
+    assert.deepEqual(wire.closes, [])
+    assert(!link.closed)
+    // Only once: a second answer to the same id is a violation.
+    wire.inject(JSON.stringify({ kind: 'response', id, result: {} }))
+    assert.deepEqual(wire.closes, [CLOSE.protocol])
+  })
+
   it('closes on malformed, oversize, unknown or duplicate messages', async () => {
     const cases: Array<[string, Frame]> = [
       ['malformed', '{not json'],
