@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 2.4.0 (2026-12-10)
+
+- added: `assertScreenshot` takes `regions: {include, exclude}`, boxes in the screenshot's own pixels: only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Masking is done in memory for the comparison only, so the reference, a new baseline and `captureOut` stay as captured. The outcome reports the boxes applied as `appliedRegions`. Each list takes at most 64 boxes, and with `regions` or `mask` a reference and capture of different sizes fail `SIZE_MISMATCH` (EdgeApp/mason#45).
+- added: `assertWithAI` takes `reference`, a PNG or JPEG the screen is compared with: the Claude stages get the reference and then the screen under a comparison prompt, and the assertion says what must match and what may differ. Jev takes one image, so it is skipped and reported with reason `unsupported`. `reference` is a file field, uploaded by `--target-hub` and the JavaScript clients and packed by `pack --flow` (EdgeApp/mason#45).
+- added: Mason's own Masonfile builds by request only. The `mason` stage produces the service tarball and `mason-cli` the CLI tarball, each for linux-x64 (Linux x86_64), linux-arm64, darwin-arm64 and darwin-x64. A request with `publish` uploads them with `gh release create`, using the project's `GITHUB_TOKEN` secret, the same assets as a release cut by hand. `scripts/release.ts --product mason|cli` builds one of the two.
+- changed: `assertScreenshot`'s element `mask:` pixels no longer count toward `totalPixels`, so `matchPercentage` moves for a masked step with differences. `mask` or `regions` with `cropOn`, and masks that leave no pixel to compare, answer `USAGE` (EdgeApp/mason#45).
+- changed: `assertWithAI` and `assertNoDefectsWithAI` judge a settled frame: the screen is re-captured until two frames in a row agree, for up to 2 s, so an animation is no longer judged half drawn (EdgeApp/mason#45).
 - changed: A worker's start no longer waits for its keychain sweep, which could block on `security`. The sweep runs in the background, and each stage still sweeps before it makes a keychain (EdgeApp/mason#43).
 - fixed: A node's shutdown no longer waits forever on a link or WebSocket peer that reconnects while it closes: closing a listener now also ends its upgraded connections (EdgeApp/mason#43).
 

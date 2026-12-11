@@ -50,6 +50,7 @@ import { releasesRepository, repository, repositoryName } from '../version.js'
 import {
   buildRelease,
   cliArchiveName,
+  normalizeProducts,
   releaseCreateArgs,
   releaseMain,
   releaseVersion,
@@ -2782,6 +2783,92 @@ describe('Releases, install.sh and updates', function () {
         buildRelease({ repo: work, version: '0.1.8', out }),
         /Build lib\/ first/,
       )
+    })
+
+    it('normalizeProducts defaults to both archives and refuses an unknown one', () => {
+      assert.deepEqual(normalizeProducts(undefined), ['mason', 'cli'])
+      assert.deepEqual(normalizeProducts([]), ['mason', 'cli'])
+      assert.deepEqual(normalizeProducts(['cli', 'cli']), ['cli'])
+      assert.deepEqual(normalizeProducts(['mason', 'cli', 'mason']), [
+        'mason',
+        'cli',
+      ])
+      assert.throws(() => normalizeProducts(['rpm']), /Unknown product rpm/)
+    })
+
+    it('U9.1 --product builds one archive family and does not pack npm packages', async () => {
+      const current = (
+        JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8')) as {
+          version: string
+        }
+      ).version
+      const packed: string[] = []
+      const pack = async (): Promise<string[]> => {
+        packed.push('packed')
+        return []
+      }
+      const cliOut = path.join(work, 'cli-only')
+      assert.equal(
+        await releaseMain(
+          ['--out', cliOut, '--platform', 'linux-x64', '--product', 'cli'],
+          repo,
+          { build: { binaries }, pack },
+        ),
+        0,
+      )
+      assert.deepEqual(packed, [])
+      assert(
+        existsSync(path.join(cliOut, cliArchiveName(current, 'linux-x64'))),
+      )
+      assert(existsSync(path.join(cliOut, 'SHA256SUMS.cli')))
+      assert(!existsSync(path.join(cliOut, 'SHA256SUMS')))
+      assert(!existsSync(path.join(cliOut, 'install.sh')))
+      assert(!existsSync(path.join(cliOut, tarballName(current, 'linux-x64'))))
+      const modules = path.join(work, 'tiny-modules')
+      mkdirSync(path.join(modules, 'leftpad'), { recursive: true })
+      writeFileSync(path.join(modules, 'leftpad', 'LICENSE'), 'MIT\n')
+      const masonOut = path.join(work, 'mason-only')
+      assert.equal(
+        await releaseMain(
+          ['--out', masonOut, '--platform', 'linux-x64', '--product', 'mason'],
+          repo,
+          {
+            build: {
+              nodeVersion: '24.22.0',
+              nodeSource: distBase,
+              binaries,
+              modules,
+            },
+            pack,
+          },
+        ),
+        0,
+      )
+      assert.deepEqual(packed, [])
+      assert(existsSync(path.join(masonOut, tarballName(current, 'linux-x64'))))
+      assert(existsSync(path.join(masonOut, 'install.sh')))
+      assert(existsSync(path.join(masonOut, 'SHA256SUMS')))
+      assert(!existsSync(path.join(masonOut, 'SHA256SUMS.cli')))
+      assert(
+        !existsSync(path.join(masonOut, cliArchiveName(current, 'linux-x64'))),
+      )
+      const sums = readFileSync(path.join(masonOut, 'SHA256SUMS'), 'utf8')
+      assert(sums.includes(tarballName(current, 'linux-x64')))
+      assert(sums.includes('install.sh'))
+      const bad = path.join(work, 'bad-product')
+      await assert.rejects(
+        releaseMain(['--out', bad, '--product', 'nope'], repo),
+        /Unknown product nope/,
+      )
+      await assert.rejects(
+        releaseMain(['--out', bad, '--product'], repo),
+        /--product needs mason or cli/,
+      )
+      await assert.rejects(
+        releaseMain(['--out', bad, '--product', '--platform'], repo),
+        /--product needs mason or cli/,
+      )
+      assert(!existsSync(bad))
     })
 
     it('U9.1 cuts a release only as the version package.json carries, or a prerelease of it, tagged v<version>', async () => {

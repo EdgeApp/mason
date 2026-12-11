@@ -1,0 +1,187 @@
+import type { ParamValue, Setup, Stage } from '@mason/types'
+
+/**
+ * Release tarballs. `linux-x64` is Linux x86_64 (`uname` reports `x86_64`
+ * or `amd64`). The others are Linux ARM64, macOS ARM64 and macOS x64.
+ * There is no 32-bit build: Node 24 publishes none, and install.sh accepts
+ * only arm64 and x86_64.
+ */
+const platforms = ['linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64']
+
+/** Either Mac builds every platform. Go is cross-compiled and Node is downloaded. */
+const onMac = [
+  { os: 'macos' as const, arch: 'arm64' as const },
+  { os: 'macos' as const, arch: 'x64' as const },
+]
+
+const tools = { node: '24', go: '1.24' }
+
+/**
+ * The version a request builds: package.json, or a prerelease of it. The
+ * same rule as `releaseVersion`, so the tarball names and the GitHub tag match.
+ */
+function askedVersion(
+  repoVersion: string,
+  params: Readonly<Record<string, ParamValue>>,
+): { version: string; prerelease: boolean } {
+  const asked = params.version
+  const version =
+    typeof asked === 'string' && asked !== '' ? asked : repoVersion
+  if (version !== repoVersion && !version.startsWith(`${repoVersion}-`))
+    throw new Error(
+      `package.json says ${repoVersion}: release ${repoVersion} or a prerelease of it such as ${repoVersion}-dev.1, not ${version}`,
+    )
+  return { version, prerelease: version.includes('-') }
+}
+
+async function packageVersion(ctx: Stage): Promise<string> {
+  const pkg = JSON.parse(await ctx.fs.read('package.json')) as {
+    version: string
+  }
+  return pkg.version
+}
+
+/** One archive family. `npm run build` compiles `lib/`, which `scripts/release.ts` imports. */
+async function buildProduct(
+  ctx: Stage,
+  product: 'mason' | 'cli',
+): Promise<void> {
+  const out = product === 'mason' ? 'dist/mason' : 'dist/cli'
+  await ctx.exec('npm', ['ci'])
+  await ctx.exec('npm', ['run', 'build'])
+  const version = await packageVersion(ctx)
+  const { version: release } = askedVersion(version, ctx.run.params)
+  const args = [
+    'scripts/release.ts',
+    '--out',
+    out,
+    '--product',
+    product,
+    ...(release === version ? [] : ['--version', release]),
+  ]
+  for (const platform of platforms) args.push('--platform', platform)
+  await ctx.exec('node', args)
+  const files = await ctx.fs.glob(
+    product === 'mason'
+      ? [`${out}/mason-*.tar.gz`, `${out}/install.sh`, `${out}/SHA256SUMS`]
+      : [`${out}/mason-cli-*.tar.gz`, `${out}/SHA256SUMS.cli`],
+  )
+  await ctx.artifacts.save(product === 'mason' ? 'mason' : 'mason-cli', files)
+  if (ctx.run.params.publish === true) await ctx.stash(product, files)
+}
+
+export async function buildMason(ctx: Stage): Promise<void> {
+  await buildProduct(ctx, 'mason')
+}
+
+export async function buildCli(ctx: Stage): Promise<void> {
+  await buildProduct(ctx, 'cli')
+}
+
+/**
+ * Uploads both archive families with `gh release create`, the same arguments
+ * `releaseCreateArgs` uses: title and notes `Mason <version>`, tag
+ * `v<version>`, and a prerelease is never latest. `GH_TOKEN` is the
+ * project's `GITHUB_TOKEN` secret, which this stage declares.
+ */
+export async function publishGitHub(ctx: Stage): Promise<void> {
+  await ctx.unstash('mason')
+  await ctx.unstash('cli')
+  const masonTarballs = await ctx.fs.glob('dist/mason/mason-*.tar.gz')
+  const cliTarballs = await ctx.fs.glob('dist/cli/mason-cli-*.tar.gz')
+  const sums = await ctx.fs.glob([
+    'dist/mason/install.sh',
+    'dist/mason/SHA256SUMS',
+    'dist/cli/SHA256SUMS.cli',
+  ])
+  if (masonTarballs.length !== platforms.length)
+    throw new Error(
+      `expected ${platforms.length} Mason tarballs, found ${masonTarballs.length}`,
+    )
+  if (cliTarballs.length !== platforms.length)
+    throw new Error(
+      `expected ${platforms.length} Mason CLI tarballs, found ${cliTarballs.length}`,
+    )
+  if (sums.length !== 3)
+    throw new Error(
+      `expected install.sh and both checksum files, found ${sums.length}`,
+    )
+  const pkg = JSON.parse(await ctx.fs.read('package.json')) as {
+    version: string
+    masonReleases?: string
+  }
+  if (typeof pkg.masonReleases !== 'string')
+    throw new Error('package.json names no masonReleases repository')
+  const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
+  await ctx.exec(
+    'gh',
+    [
+      'release',
+      'create',
+      `v${version}`,
+      '--repo',
+      pkg.masonReleases,
+      '--title',
+      `Mason ${version}`,
+      '--notes',
+      `Mason ${version}`,
+      ...(prerelease ? ['--prerelease', '--latest=false'] : []),
+      ...masonTarballs,
+      ...sums,
+      ...cliTarballs,
+    ],
+    { env: { GH_TOKEN: ctx.secret('GITHUB_TOKEN') } },
+  )
+}
+
+export function setup(m: Setup): void {
+  m.apiVersion(1)
+  m.workflow(
+    'build',
+    {
+      triggers: [{ request: true }],
+      params: {
+        publish: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Upload the tarballs to the GitHub release for this version.',
+        },
+        version: {
+          type: 'string',
+          default: '',
+          pattern: '^$|^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$',
+          description:
+            'Empty uses package.json. A prerelease is that version plus a suffix, such as 2.3.1-dev.1.',
+        },
+      },
+      timeout: '6h',
+      concurrency: { group: 'project', cancelPrevious: false },
+    },
+    (w) => {
+      const mason = w.stage('mason', {
+        needs: [],
+        on: onMac,
+        tools,
+        timeout: '3h',
+        run: buildMason,
+      })
+      const cli = w.stage('mason-cli', {
+        needs: [],
+        on: onMac,
+        tools,
+        timeout: '3h',
+        run: buildCli,
+      })
+      if (m.params.publish === true)
+        w.stage('github', {
+          needs: [mason, cli],
+          on: onMac,
+          tools: { brew: ['gh'] },
+          secrets: ['GITHUB_TOKEN'],
+          timeout: '1h',
+          run: publishGitHub,
+        })
+    },
+  )
+}

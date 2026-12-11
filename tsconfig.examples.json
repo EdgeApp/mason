@@ -15,5 +15,9 @@
       "@mason/types": ["types/mason/index.d.ts"]
     }
   },
-  "include": ["test/masonfile-examples/**/*.ts", "types/mason/index.d.ts"]
+  "include": [
+    "Masonfile.ts",
+    "test/masonfile-examples/**/*.ts",
+    "types/mason/index.d.ts"
+  ]
 }
