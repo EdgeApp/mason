@@ -69,6 +69,8 @@ describe('Clone identity', () => {
     assert.equal(read(dir, 'etc/machine-id'), '')
     assert(!existsSync(path.join(dir, 'var/lib/dbus/machine-id')))
     assert(existsSync(path.join(dir, 'etc/ssh/ssh_host_ed25519_key')))
+    // Written to disk before the VM is powered off.
+    assert.match(LINUX_IDENTITY_RESET, /\nsync\n$/)
   })
 
   it('U4.12 with cloud-init runs its clean and removes the host keys it makes again', () => {

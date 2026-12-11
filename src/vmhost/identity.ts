@@ -10,7 +10,8 @@
  * - Without it, `/etc/machine-id` is emptied and the host keys stay.
  * - `/var/lib/dbus/machine-id` goes in both cases.
  *
- * Run as root. It exits non-zero unless the machine ID is cleared.
+ * Run as root. It exits non-zero unless the machine ID is cleared, and
+ * syncs, since the VM is powered off right after (a hard stop on Proxmox).
  * `MASON_IDENTITY_ROOT` prefixes every path, for tests.
  */
 export const LINUX_IDENTITY_RESET = `set -eu
@@ -27,6 +28,7 @@ if [ -n "$id" ] && [ "$id" != uninitialized ]; then
   echo "The machine ID is still set" >&2
   exit 1
 fi
+sync
 `
 
 /**
