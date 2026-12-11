@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -27,7 +34,12 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
-import { VmHostProvider } from '../cloud/vmhost.js'
+import {
+  firstBootError,
+  firstBootStatus,
+  proxmoxFirstBoot,
+  VmHostProvider,
+} from '../cloud/vmhost.js'
 import { MasterDatabase } from '../database.js'
 import { OnwardConnections } from '../relay/onward.js'
 import type { Actor } from '../roles.js'
@@ -637,6 +649,118 @@ describe('Test machines on VM hosts', () => {
       { answered: [digitalocean, espresso2] },
     )
     assert.equal(reachable.answer.provider, 'digitalocean do')
+  })
+
+  it('U6.12 a Proxmox VM runs its identity and first boot through cloud-init, and is active, or failed, as its guest agent reports', async () => {
+    const fake = new FakeVmHost(root())
+    fake.kind = 'proxmox'
+    fake.add({ name: 'mason-pool-t', snapshot: true, state: 'stopped' })
+    const cloud = new VmHostProvider(vmHost(fake), { firstBootPollMs: 5 })
+    const spec = (name: string): MachineSpec => ({
+      name,
+      region: 'local-espresso2',
+      size: '2c-2g-20d',
+      image: 'mason-pool-t',
+      tags: [],
+      userData: '#!/bin/bash\necho first boot\n',
+    })
+    const settle = async (id: string): Promise<unknown> => {
+      for (let tries = 0; tries < 200; tries++) {
+        const got = await cloud.get(id).catch((error: unknown) => error)
+        if (!(got instanceof Object && 'status' in got && got.status === 'new'))
+          return got
+        await delay(5)
+      }
+      return undefined
+    }
+    await cloud.create(spec('mason-pool-t-1'))
+    // Its cloud-init script sets its identity, then runs the pool's.
+    assert.equal(
+      fake.created.at(-1)!.userData,
+      proxmoxFirstBoot('mason-pool-t-1', spec('x').userData),
+    )
+    // New while the guest agent says it runs; active once it succeeded.
+    assert.equal((await cloud.get('mason-pool-t-1'))!.status, 'new')
+    assert.equal(fake.scripts.at(-1)!.script, firstBootStatus('mason-pool-t-1'))
+    fake.firstBoot = 'first-boot 0\nfirst boot\n'
+    const active = (await settle('mason-pool-t-1')) as ProviderMachine
+    assert.deepEqual(
+      [active.status, active.address],
+      ['active', 'vm:mason-pool-t-1'],
+    )
+    // A failed install or identity is a failed setup at once, with its last line.
+    fake.firstBoot =
+      'first-boot 1\ninstall.sh: EdgeApp/mason has no 2.5.0 release\n'
+    await cloud.create(spec('mason-pool-t-2'))
+    const failed = await settle('mason-pool-t-2')
+    assert(failed instanceof ProviderError, String(failed))
+    assert.deepEqual(
+      [failed.kind, failed.message],
+      [
+        'setup',
+        'Its first-boot script exited 1: install.sh: EdgeApp/mason has no 2.5.0 release',
+      ],
+    )
+    fake.firstBoot = 'identity 1\nmv: cannot move: Read-only file system\n'
+    await cloud.create(spec('mason-pool-t-3'))
+    assert.equal(
+      ((await settle('mason-pool-t-3')) as Error).message,
+      'Its identity could not be set (1): mv: cannot move: Read-only file system',
+    )
+    // A destroyed VM is no longer followed.
+    fake.firstBoot = 'running\n'
+    await cloud.create(spec('mason-pool-t-4'))
+    await cloud.destroy('mason-pool-t-4')
+    await delay(30)
+    const probes = fake.scripts.filter(
+      (entry) => entry.name === 'mason-pool-t-4',
+    ).length
+    await delay(30)
+    assert.equal(
+      fake.scripts.filter((entry) => entry.name === 'mason-pool-t-4').length,
+      probes,
+    )
+    assert.equal(firstBootError('running\n'), undefined)
+  })
+
+  it('U6.13 a Proxmox first boot logs both steps and records how it ended, under its own name', () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'first-boot-')))
+    const guest = path.join(dir, 'root')
+    for (const sub of ['etc', 'var/lib/dbus'])
+      mkdirSync(path.join(guest, sub), { recursive: true })
+    writeFileSync(path.join(guest, 'etc/hosts'), '127.0.1.1 ubuntu\n')
+    const boot = (name: string, userData: string): string =>
+      proxmoxFirstBoot(name, userData).replaceAll(
+        '/var/lib/mason-first-boot',
+        path.join(dir, 'boot'),
+      )
+    const run = (script: string): void => {
+      spawnSync('/bin/bash', ['-c', script], {
+        env: { MASON_IDENTITY_ROOT: guest, PATH: '/usr/bin:/bin' },
+        encoding: 'utf8',
+      })
+    }
+    run(boot('mason-pool-t-5', "#!/bin/bash\nset -e\necho 'it ran'\nexit 3\n"))
+    const read = (file: string): string =>
+      readFileSync(path.join(dir, 'boot', file), 'utf8')
+    assert.equal(read('mason-pool-t-5.exit'), 'first-boot 3\n')
+    assert.match(read('mason-pool-t-5.log'), /it ran/)
+    assert.equal(
+      readFileSync(path.join(guest, 'etc/hostname'), 'utf8'),
+      'mason-pool-t-5\n',
+    )
+    // The pool's script, heredocs and all, reaches the VM unchanged.
+    run(
+      boot(
+        'mason-pool-t-6',
+        '#!/bin/bash\ncat > "$MASON_IDENTITY_ROOT/p" <<\'MASON_PAIRING\'\n{"a": "$b"}\nMASON_PAIRING\n',
+      ),
+    )
+    assert.equal(read('mason-pool-t-6.exit'), 'first-boot 0\n')
+    assert.equal(readFileSync(path.join(guest, 'p'), 'utf8'), '{"a": "$b"}\n')
+    // Each VM reads only its own: an earlier VM's result is under its name.
+    assert.equal(read('mason-pool-t-5.exit'), 'first-boot 3\n')
+    assert.throws(() => proxmoxFirstBoot('bad name', ''), /not a Mason VM name/)
   })
 
   describe('a machine on a VM host', () => {
