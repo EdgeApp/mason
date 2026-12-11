@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 51
+export const MASTER_SCHEMA = 52
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1002,6 +1002,12 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       last_error TEXT,
       removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))
     ) STRICT;`),
+  // 52: pool machines by node, for the lookups every VM host, scheduler
+  // pick and pool pass make by fingerprint (destroyed rows are never deleted).
+  (db): void =>
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS cloud_machines_fingerprint ON cloud_machines(fingerprint);',
+    ),
 ]
 
 /**
