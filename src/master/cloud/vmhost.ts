@@ -22,16 +22,7 @@ import {
   type ProviderSnapshot,
 } from './digitalocean.js'
 
-/** A pool account on a VM host: `host:<fingerprint>`. */
-export const HOST_ACCOUNT = 'host:'
-
-/** The fingerprint of a `host:<fingerprint>` account. */
-export const hostOf = (
-  account: string | null | undefined,
-): string | undefined =>
-  account?.startsWith(HOST_ACCOUNT) === true
-    ? account.slice(HOST_ACCOUNT.length)
-    : undefined
+export { HOST_ACCOUNT, hostOf } from '../../shared/api/vmHosts.js'
 
 /** A VM host pool's machine size. */
 export interface LocalSize {
