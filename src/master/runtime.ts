@@ -1261,6 +1261,8 @@ export class Master {
       busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
       vmHost: (fingerprint): RemoteVmHost | undefined =>
         this.vmHosts.get(fingerprint),
+      vmHostBackend: (fingerprint): string | undefined =>
+        this.vmHosts.facts(fingerprint)?.backend,
       github: (): { repository: string; version: string } | undefined =>
         repository == null ? undefined : { repository, version },
       publicAddress: async (): Promise<string | undefined> => {

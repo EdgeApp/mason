@@ -21,7 +21,7 @@ import { VmHost } from '../../vmhost/host.js'
 import type { HostResources } from '../../vmhost/capacity.js'
 import { cloneIdentity, LINUX_IDENTITY_RESET } from '../../vmhost/identity.js'
 import { version } from '../../version.js'
-import type { VmHostFacts } from '../../shared/api/vmHosts.js'
+import type { TartFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
 import { MASTER_SESSION_COOKIE } from '../auth.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
@@ -44,7 +44,7 @@ const idOf = (fingerprint: string): string =>
   createHash('sha256').update(fingerprint).digest('hex').slice(0, 10)
 
 /** A Mac's facts as kefir's: 10 cores, 58 GB to give, Tart installed. */
-const facts = (extra: Partial<VmHostFacts> = {}): VmHostFacts => ({
+const facts = (extra: Partial<TartFacts> = {}): TartFacts => ({
   backend: 'tart',
   tartVersion: '2.43.0',
   brew: true,
@@ -134,10 +134,10 @@ describe('VM host pools', function () {
       validate({ image: 'macos-tahoe-base' }).pools[0]!.size,
       '2c-4g-50d',
     )
-    // Exactly full is accepted.
+    // Exactly full is accepted: disk up to what the Mac has free.
     assert.equal(
-      validate({ cpus: 10, memoryGb: 58, diskGb: 990 }).pools[0]!.size,
-      '10c-58g-990d',
+      validate({ cpus: 10, memoryGb: 58, diskGb: 290 }).pools[0]!.size,
+      '10c-58g-290d',
     )
     assert.throws(
       () => validate({ cpus: 11 }),
@@ -149,15 +149,15 @@ describe('VM host pools', function () {
     )
     assert.throws(
       () => validate({ diskGb: 35 }),
-      /pool.diskGb is a multiple of 10 from 20 to 994/,
+      /Pool linux-local: pool.diskGb is a multiple of 10 from 20 to 290/,
     )
     assert.throws(
       () => validate({ diskGb: 10 }),
-      /pool.diskGb is a whole number from 20 to 994/,
+      /pool.diskGb is a whole number from 20 to 290/,
     )
     assert.throws(
       () => validate({ image: 'macos-tahoe-base', diskGb: 40 }),
-      /from 50 to 994/,
+      /from 50 to 290/,
     )
     assert.equal(
       validate({ image: 'macos-tahoe-base', maxNodes: 2 }).pools[0]!.maxNodes,
@@ -184,6 +184,66 @@ describe('VM host pools', function () {
     )
     known = undefined
     assert.throws(() => validate({}), /no VM host kefir-fp/)
+  })
+
+  it('U4.20 a stored host pool saves again as it is after its host fills up or goes, and a changed one is checked afresh', () => {
+    let known: VmHostFacts | undefined = facts()
+    const area = cloudArea(
+      () => [],
+      (fingerprint) =>
+        fingerprint === 'kefir-fp' && known != null
+          ? { name: 'kefir', facts: known }
+          : undefined,
+    )
+    const pool = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+      name: 'linux-local',
+      type: 'linux-local',
+      account: 'host:kefir-fp',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 8,
+      diskGb: 200,
+      ...extra,
+    })
+    const other = (extra: Record<string, unknown> = {}): Record<string, unknown> =>
+      pool({ name: 'other', type: 'other', ...extra })
+    const save = (
+      pools: Array<Record<string, unknown>>,
+      previous?: CloudSetting,
+    ): CloudSetting =>
+      area.validate({ pools }, previous as never, {
+        actor: admin,
+        now: 0,
+      }) as unknown as CloudSetting
+    const stored = save([pool(), other()])
+    // The Mac fills up and then reports no Tart: both pools still save,
+    // and a change to one leaves the other as it was.
+    known = facts({ freeDiskGb: 50, freeCores: 1, tartVersion: null })
+    const renamed = save([pool({ ttlMinutes: 30 }), other()], stored)
+    assert.deepEqual(
+      renamed.pools.map((entry) => [entry.name, entry.size, entry.ttlMinutes]),
+      [
+        ['linux-local', '4c-8g-200d', 30],
+        ['other', '4c-8g-200d', 60],
+      ],
+    )
+    // Deleting one keeps the other, after the node is removed too.
+    known = undefined
+    assert.deepEqual(
+      save([other()], renamed).pools.map((entry) => entry.name),
+      ['other'],
+    )
+    // A new shape is checked against the host as it is now, naming the pool.
+    known = facts({ freeDiskGb: 50 })
+    assert.throws(
+      () => save([pool({ diskGb: 210 }), other()], stored),
+      /Pool linux-local: pool.diskGb is a whole number from 20 to 50/,
+    )
+    // A new pool on the full host is refused, too.
+    assert.throws(
+      () => save([pool(), other(), pool({ name: 'new', type: 'new' })], stored),
+      /Pool new: pool.diskGb is a whole number from 20 to 50/,
+    )
   })
 
   it('U4.10 a pool’s machines are Macs for NoMac and macOS images, and install the release for their platform', () => {

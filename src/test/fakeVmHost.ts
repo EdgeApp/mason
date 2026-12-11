@@ -71,6 +71,14 @@ export class FakeVmHost {
 
   constructor(private readonly root: string) {}
 
+  /** A Mac's Tart, as RemoteVmHost reports it from the node's facts, or a Proxmox node. */
+  kind: 'tart' | 'proxmox' = 'tart'
+  /** What a Proxmox VM's first boot reports through its guest agent. */
+  firstBoot = 'running\n'
+  backend(): 'tart' | 'proxmox' {
+    return this.kind
+  }
+
   private check(): void {
     if (!this.online) throw new VmHostUnavailable('The fake VM host is offline')
   }
@@ -139,6 +147,9 @@ export class FakeVmHost {
     this.check()
     const vm = this.own(name)
     this.scripts.push({ name, script, asRoot: options.asRoot === true })
+    // How a Proxmox VM's first boot ended, read through its guest agent.
+    if (script.includes('/var/lib/mason-first-boot/'))
+      return { code: 0, output: this.firstBoot }
     // A macOS VM quieted before it is copied.
     if (script === MACOS_BEFORE_COPY) return { code: 0, output: '' }
     // A clone's own identity: a new machine ID and its name as host name.
