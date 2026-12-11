@@ -185,11 +185,15 @@ export class VmHostProvider implements CloudProvider {
   /**
    * Clears a Linux VM's machine identity over SSH as root, before its
    * snapshot: for a guest whose Mason does not on `node.scrub`. A macOS
-   * clone needs nothing (Tart gives it a new serial number).
+   * clone keeps its identity (Tart gives it a new serial number); only
+   * Setup Assistant's update pane is kept off its clones' screens.
    */
   async resetIdentity(id: string): Promise<void> {
     const state = await this.host.get(id)
-    if (state.os === 'darwin') return
+    if (state.os === 'darwin') {
+      await this.quietMac(id)
+      return
+    }
     const result = await this.host.provision(id, LINUX_IDENTITY_RESET, {
       asRoot: true,
     })
@@ -197,6 +201,17 @@ export class VmHostProvider implements CloudProvider {
       throw new Error(
         `The identity reset exited ${result.code}: ${lastLine(result.output)}`,
       )
+  }
+
+  /**
+   * Keeps Setup Assistant's update pane off a running macOS VM's next
+   * logins, before it is copied. A VM that cannot be reached is copied as
+   * it is: the pane is in the way of screen sharing, not of stages.
+   */
+  private async quietMac(id: string): Promise<void> {
+    await this.host
+      .provision(id, MACOS_UPDATE_PROMPTS_OFF, { asRoot: false })
+      .catch(() => undefined)
   }
 
   /** A stopped clone; Tart's names are lower case. */

@@ -12,7 +12,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import { WorkerRuntime } from '../worker/stage.js'
-import { cloneIdentity, LINUX_IDENTITY_RESET } from './identity.js'
+import {
+  cloneIdentity,
+  LINUX_IDENTITY_RESET,
+  MACOS_UPDATE_PROMPTS_OFF,
+} from './identity.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -186,6 +190,13 @@ describe('Clone identity', () => {
       new RegExp(`'${'a'.repeat(62)}'`),
     )
     assert.equal(cloneIdentity('darwin', "x'; rm -rf /"), 'true\n')
+    // The update pane's setting is cleared; Setup Assistant is never quit,
+    // which would log the user out mid-login.
+    assert.match(
+      MACOS_UPDATE_PROMPTS_OFF,
+      /^defaults delete com\.apple\.loginwindow MiniBuddyLaunch 2>\/dev\/null \|\| true$/m,
+    )
+    assert.doesNotMatch(MACOS_UPDATE_PROMPTS_OFF, /pkill|killall/)
     const linux = cloneIdentity('linux', 'bad name')
     assert.match(linux, /machine-id/)
     assert.doesNotMatch(linux, /hostname/)

@@ -15,6 +15,7 @@ import type {
 import {
   LINUX_IDENTITY_RESET,
   LINUX_MACHINE_ID_RESET,
+  MACOS_UPDATE_PROMPTS_OFF,
 } from '../vmhost/identity.js'
 import type { VmHostFacts } from '../shared/api/vmHosts.js'
 import { imageById } from '../vmhost/images.js'
@@ -156,6 +157,8 @@ export class FakeVmHost {
       vm.machineId = ''
       return { code: 0, output: '' }
     }
+    // A macOS VM's update pane, kept off its next logins.
+    if (script === MACOS_UPDATE_PROMPTS_OFF) return { code: 0, output: '' }
     // A clone's own identity: a new machine ID and its name as host name.
     if (script.includes('/etc/machine-id.mason') || script.includes('scutil')) {
       if (this.failIdentity != null)
