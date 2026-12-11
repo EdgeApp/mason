@@ -154,6 +154,74 @@ describe('The form fields', () => {
     assert.deepEqual(checked, [true])
   })
 
+  it('U7.15 steps by its step, and rounds a typed number to a multiple of it within its range', () => {
+    function Storage(): JSX.Element {
+      const [gb, setGb] = useState(20)
+      return (
+        <StepperInput
+          label="Storage (GB)"
+          unit="GB"
+          min={20}
+          max={60}
+          step={10}
+          value={gb}
+          onChange={setGb}
+        />
+      )
+    }
+    render(<Storage />)
+    const fewer = screen.getByRole('button', { name: 'Fewer GB' })
+    const more = screen.getByRole('button', { name: 'More GB' })
+    const input = screen.getByRole('textbox', { name: 'Storage (GB)' })
+    assert.equal((fewer as HTMLButtonElement).disabled, true)
+    fireEvent.click(more)
+    assert.equal((input as HTMLInputElement).value, '30')
+    fireEvent.change(input, { target: { value: '44' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '40')
+    fireEvent.change(input, { target: { value: '45' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '50')
+    fireEvent.change(input, { target: { value: '7' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '20')
+    fireEvent.change(input, { target: { value: '500' } })
+    fireEvent.blur(input)
+    assert.equal((input as HTMLInputElement).value, '60')
+    assert.equal((more as HTMLButtonElement).disabled, true)
+    fireEvent.click(fewer)
+    assert.equal((input as HTMLInputElement).value, '50')
+  })
+
+  it('draws a select’s groups under their headings', () => {
+    let chosen = ''
+    render(
+      <SelectInput
+        label="Base image"
+        value="ubuntu"
+        onChange={(value) => {
+          chosen = value
+        }}
+        options={[
+          {
+            group: 'Linux ARM64',
+            options: [{ value: 'ubuntu', label: 'Ubuntu' }],
+          },
+          { group: 'macOS', options: ['macos-tahoe-base'] },
+        ]}
+      />,
+    )
+    const select = screen.getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.deepEqual(
+      [...select.querySelectorAll('optgroup')].map((group) => group.label),
+      ['Linux ARM64', 'macOS'],
+    )
+    fireEvent.change(select, { target: { value: 'macos-tahoe-base' } })
+    assert.equal(chosen, 'macos-tahoe-base')
+  })
+
   it('steps a number within its range and takes a typed one', () => {
     function Slots(): JSX.Element {
       const [slots, setSlots] = useState(1)

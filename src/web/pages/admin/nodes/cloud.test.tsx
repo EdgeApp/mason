@@ -8,6 +8,8 @@ import {
   doAccount,
   held,
   isBusy,
+  localPool,
+  macHost,
   macPool,
   nomacAccount,
   openNodes,
@@ -15,7 +17,12 @@ import {
   PATHS,
   pending,
   pool,
+  proxmoxFacts,
+  proxmoxHost,
+  proxmoxPool,
+  tartFacts,
 } from '../../../test/nodes.js'
+import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
 import { poolSummary } from './pools.js'
 
 afterEach(() => {
@@ -794,5 +801,681 @@ describe('Cloud pools', () => {
     assert.equal(size.options[0]!.text, 's-old')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Close' }))
     await until(() => screen.queryByRole('dialog') == null, 'closed')
+  })
+})
+
+describe('Pools on VM hosts', () => {
+  const hosts = { [PATHS.vmHosts]: [macHost(), proxmoxHost()] }
+
+  /** The sheet Add a pool on a host opens. */
+  const openSheet = async (name: string): Promise<HTMLElement> => {
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: `Add a pool on ${name}`,
+      }),
+    )
+    return await screen.findByRole('dialog', { name: `Add a pool on ${name}` })
+  }
+
+  const field = (sheet: HTMLElement, label: string): HTMLInputElement =>
+    within(sheet).getByRole('textbox', { name: label }) as HTMLInputElement
+
+  const helpOf = (input: HTMLElement): string =>
+    (input.getAttribute('aria-describedby') ?? '')
+      .split(' ')
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ')
+      .trim()
+
+  it('U7.1 offers Add a pool on each Mac and Proxmox node after the accounts, and summarizes their pools', async () => {
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [pool(), localPool(), proxmoxPool()],
+    })
+    const card = await poolsCard()
+    await within(card).findByRole('button', { name: 'Add a pool on kefir' })
+    assert.deepEqual(
+      within(card)
+        .getAllByRole('button', { name: /^Add a pool on / })
+        .map(text),
+      [
+        'Add a pool on DigitalOcean',
+        'Add a pool on NoMac',
+        'Add a pool on kefir',
+        'Add a pool on espresso2',
+      ],
+    )
+    const local = row(card, 'linux-local')
+    within(local).getByText(
+      'linux-arm64 · kefir · 2 vCPU · 2 GB · 20 GB · Ubuntu · setup',
+    )
+    // A VM's address is the master's way to it, not an address to use.
+    assert.equal(within(local).queryByText(/^vm:/), null)
+    within(local).getByRole('button', { name: 'Screen sharing 4' })
+    // A machine still being made has no screen to share yet.
+    assert.equal(
+      within(local).queryByRole('button', { name: 'Screen sharing 5' }),
+      null,
+    )
+    within(row(card, 'pve-local')).getByText(
+      'linux-x64 · espresso2 · 2 vCPU · 4 GB · 30 GB · Ubuntu 24.04 · setup',
+    )
+    // A cloud pool's machines show their addresses and offer no Screen sharing.
+    const cloud = row(card, 'linux-cloud')
+    within(cloud).getByText('164.92.1.18')
+    assert.equal(
+      within(cloud).queryByRole('button', { name: /Screen sharing/ }),
+      null,
+    )
+  })
+
+  it('U7.2 marks a pool whose host is offline, and one whose host is gone cannot be edited', async () => {
+    openNodes({
+      [PATHS.vmHosts]: [macHost({ online: false })],
+      [PATHS.pools]: [localPool(), proxmoxPool()],
+    })
+    const card = await poolsCard()
+    await within(card).findByText('kefir offline')
+    const gone = row(card, 'pve-local')
+    within(gone).getByText(
+      'linux-x64 · host:fp-espresso2 · 2 vCPU · 4 GB · 30 GB · 109 · setup',
+    )
+    const edit = within(gone).getByRole('button', {
+      name: 'Edit pve-local',
+    }) as HTMLButtonElement
+    assert.equal(edit.disabled, true)
+    assert.equal(edit.title, 'Its VM host is gone')
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Edit linux-local' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    within(sheet).getByText(
+      'kefir is offline: this is what it last reported, and its pools make no machines until it is back.',
+    )
+  })
+
+  it('U7.3 adds a Linux pool on a Mac: no region, steppers to its cores and memory, storage in tens', async () => {
+    const add = held()
+    const app = openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await openSheet('kefir')
+    within(sheet).getByText(
+      'Machines in this pool are VMs on this Mac: they cost nothing and count toward no budget.',
+    )
+    assert.equal(within(sheet).queryByText(/Monthly budget/), null)
+    assert.equal(within(sheet).queryByLabelText('Region'), null)
+    assert.equal(within(sheet).queryByLabelText('Size'), null)
+    assert.deepEqual([...sheet.querySelectorAll('legend')].map(text), [
+      'Machine',
+      'Capacity and retirement',
+    ])
+    const image = within(sheet).getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.equal(image.value, 'ubuntu')
+    assert.deepEqual(
+      [...image.querySelectorAll('optgroup')].map((group) => [
+        group.label,
+        [...group.querySelectorAll('option')].map(text),
+      ]),
+      [
+        ['Linux ARM64', ['Ubuntu']],
+        ['macOS', ['macOS Tahoe', 'macOS Sequoia (downloads when first used)']],
+      ],
+    )
+    const cpus = field(sheet, 'vCPUs')
+    assert.equal(cpus.value, '2')
+    assert.equal(helpOf(cpus), '1–10, the Mac’s cores.')
+    fireEvent.change(cpus, { target: { value: '99' } })
+    fireEvent.blur(cpus)
+    assert.equal(cpus.value, '10')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'More vCPUs',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.change(cpus, { target: { value: '4' } })
+    fireEvent.blur(cpus)
+    const memory = field(sheet, 'Memory (GB)')
+    assert.equal(memory.value, '2')
+    assert.equal(
+      helpOf(memory),
+      'Up to 58 GB: 6 GB is kept for the host, Mason and the VMs already running.',
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of memory' }),
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of memory' }),
+    )
+    assert.equal(memory.value, '4')
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '20')
+    assert.equal(helpOf(disk), '20–460, in tens: 212 GB is free.')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Fewer GB of storage',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More GB of storage' }),
+    )
+    assert.equal(disk.value, '30')
+    fireEvent.change(disk, { target: { value: '35' } })
+    fireEvent.blur(disk)
+    assert.equal(disk.value, '40')
+    const max = field(sheet, 'Max machines')
+    assert.equal(helpOf(max), '1–50. This host runs 2 of these at once.')
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'More machines' }),
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'linux-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-arm64' },
+    })
+    const button = within(sheet).getByRole('button', { name: 'Add pool' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-kefir',
+      name: 'linux-local',
+      type: 'linux-arm64',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 4,
+      diskGb: 40,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    const before = reads(app, PATHS.pools)
+    add.answer(201, localPool())
+    await screen.findByText('linux-local added')
+    await until(() => reads(app, PATHS.pools) > before, 'read again')
+  })
+
+  it('U7.4 a macOS image raises storage to its own and caps Max machines at two', async () => {
+    const add = held()
+    openNodes({ ...hosts, [`POST ${PATHS.pools}`]: add.reply })
+    const sheet = await openSheet('kefir')
+    for (let n = 0; n < 4; n++)
+      fireEvent.click(
+        within(sheet).getByRole('button', { name: 'More machines' }),
+      )
+    assert.equal(field(sheet, 'Max machines').value, '5')
+    fireEvent.change(
+      within(sheet).getByRole('combobox', { name: 'Base image' }),
+      {
+        target: { value: 'macos-tahoe-base' },
+      },
+    )
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '50')
+    assert.equal(helpOf(disk), '50–460, in tens: 212 GB is free.')
+    const max = field(sheet, 'Max machines')
+    assert.equal(max.value, '2')
+    assert.equal(
+      helpOf(max),
+      '1–2. This host runs 2 of these at once; a Mac runs at most two macOS VMs.',
+    )
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'More machines',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'mac-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'macos-arm64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-kefir',
+      name: 'mac-local',
+      type: 'macos-arm64',
+      image: 'macos-tahoe-base',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 50,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    add.answer(400, {
+      error: 'pool.memoryGb is a whole number from 1 to 58',
+    })
+    await within(sheet).findByText(
+      'pool.memoryGb is a whole number from 1 to 58',
+    )
+  })
+
+  it('U7.5 installs Tart, Homebrew first, from the banner, then offers the Mac’s images', async () => {
+    const install = held()
+    const bare = macHost({
+      facts: tartFacts({ tartVersion: null, brew: false, images: [] }),
+    })
+    const app = openNodes({
+      [PATHS.vmHosts]: [bare],
+      [`POST ${PATHS.vmHosts}/fp-kefir/tart`]: install.reply,
+    })
+    const sheet = await openSheet('kefir')
+    within(sheet).getByText('Install Tart on kefir')
+    within(sheet).getByText(
+      'Pools on this Mac run as Tart VMs. Mason installs Homebrew first, then Tart; it takes a few minutes.',
+    )
+    within(sheet).getByText(
+      'Install Tart above to choose this pool’s image and size.',
+    )
+    assert.equal(within(sheet).queryByLabelText('Base image'), null)
+    assert.equal(within(sheet).queryByLabelText('vCPUs'), null)
+    assert.equal(within(sheet).queryByLabelText('Max machines'), null)
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Add pool',
+        }) as HTMLButtonElement
+      ).disabled,
+      true,
+    )
+    const button = within(sheet).getByRole('button', { name: 'Install Tart' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    const before = reads(app, PATHS.vmHosts)
+    install.answer(200, {
+      ok: true,
+      log: '==> Installing tart',
+      facts: tartFacts(),
+    })
+    await screen.findByText('Tart installed on kefir')
+    await until(() => reads(app, PATHS.vmHosts) > before, 'read again')
+    assert.equal(within(sheet).queryByText('Install Tart on kefir'), null)
+    assert.equal(
+      (
+        within(sheet).getByRole('combobox', {
+          name: 'Base image',
+        }) as HTMLSelectElement
+      ).value,
+      'ubuntu',
+    )
+    assert.equal(field(sheet, 'Storage (GB)').value, '20')
+    assert.equal(
+      (
+        within(sheet).getByRole('button', {
+          name: 'Add pool',
+        }) as HTMLButtonElement
+      ).disabled,
+      false,
+    )
+  })
+
+  it('U7.6 keeps a failed Tart install’s error and log, and offers no install offline or without nodes.change', async () => {
+    const bare = macHost({ facts: tartFacts({ tartVersion: null }) })
+    openNodes({
+      [PATHS.vmHosts]: [bare],
+      [`POST ${PATHS.vmHosts}/fp-kefir/tart`]: {
+        ok: false,
+        error: 'brew install tart failed (exit 1)',
+        log: '==> Fetching tart\nError: no network',
+      },
+    })
+    let sheet = await openSheet('kefir')
+    within(sheet).getByText(
+      'Pools on this Mac run as Tart VMs. Mason installs Tart with Homebrew; it takes a minute or two.',
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Install Tart' }))
+    await within(sheet).findByText('brew install tart failed (exit 1)')
+    assert.match(
+      text(within(sheet).getByLabelText('The install log')),
+      /Error: no network/,
+    )
+    cleanup()
+    openNodes({ [PATHS.vmHosts]: [{ ...bare, online: false }] })
+    sheet = await openSheet('kefir')
+    const install = within(sheet).getByRole('button', {
+      name: 'Install Tart',
+    }) as HTMLButtonElement
+    assert.equal(install.disabled, true)
+    assert.equal(install.title, 'kefir is offline')
+    cleanup()
+    openNodesWithout(['nodes.change'], { [PATHS.vmHosts]: [bare] })
+    sheet = await openSheet('kefir')
+    within(sheet).getByText(/A manager who can change nodes installs it\./)
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Install Tart' }),
+      null,
+    )
+  })
+
+  it('U7.7 sets up Proxmox on the storage and bridge chosen, and shows what it did', async () => {
+    const setUp = held()
+    const fresh = proxmoxHost({
+      facts: proxmoxFacts({
+        setUp: false,
+        storage: null,
+        bridge: null,
+        images: [],
+      }),
+    })
+    openNodes({
+      [PATHS.vmHosts]: [fresh],
+      [`POST ${PATHS.vmHosts}/fp-espresso2/proxmox`]: setUp.reply,
+    })
+    const sheet = await openSheet('espresso2')
+    within(sheet).getByText('Set up Proxmox on espresso2')
+    within(sheet).getByText(
+      'Set up Proxmox above to choose this pool’s template and size.',
+    )
+    // Its fields are a section of the sheet's grid, like Machine's.
+    const setup = within(sheet).getByRole('group', { name: 'Proxmox setup' })
+    assert(setup.querySelector('.m-formsection__grid') != null)
+    const storage = within(setup).getByRole('combobox', {
+      name: 'VM storage',
+    }) as HTMLSelectElement
+    // Only storages that hold VM disks.
+    assert.deepEqual([...storage.options].map(text), [
+      'local-zfs (zfspool, 512 GB free)',
+      'tank (zfspool, 3000 GB free)',
+    ])
+    const bridge = within(sheet).getByRole('combobox', {
+      name: 'Network bridge',
+    }) as HTMLSelectElement
+    assert.deepEqual([...bridge.options].map(text), ['vmbr0', 'vmbr1'])
+    fireEvent.change(storage, { target: { value: 'tank' } })
+    fireEvent.change(bridge, { target: { value: 'vmbr1' } })
+    const button = within(sheet).getByRole('button', {
+      name: 'Set up Proxmox',
+    })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(setUp.body(), { storage: 'tank', bridge: 'vmbr1' })
+    setUp.answer(200, {
+      ok: true,
+      steps: ['Made the user mason@pve', 'Made the pool mason'],
+      facts: proxmoxFacts({ storage: 'tank', bridge: 'vmbr1', images: [] }),
+    })
+    await screen.findByText('espresso2 is set up')
+    assert.deepEqual(
+      [
+        ...within(sheet)
+          .getByLabelText('What setup did')
+          .querySelectorAll('li'),
+      ].map(text),
+      ['Made the user mason@pve', 'Made the pool mason'],
+    )
+    within(sheet).getByText(
+      'espresso2 has no Mason template yet: add one below.',
+    )
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-x64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await within(sheet).findByText('Choose a base image.')
+  })
+
+  it('U7.8 keeps a failed setup’s steps and error', async () => {
+    openNodes({
+      [PATHS.vmHosts]: [
+        proxmoxHost({ facts: proxmoxFacts({ setUp: false, images: [] }) }),
+      ],
+      [`POST ${PATHS.vmHosts}/fp-espresso2/proxmox`]: {
+        ok: false,
+        error: 'The token was refused',
+        steps: ['Made the user mason@pve'],
+      },
+    })
+    const sheet = await openSheet('espresso2')
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: 'Set up Proxmox' }),
+    )
+    await within(sheet).findByText('The token was refused')
+    within(sheet).getByText('Made the user mason@pve')
+    within(sheet).getByText('Set up Proxmox on espresso2')
+  })
+
+  it('U7.9 a Proxmox node’s sheet: templates, Add template with its progress, steppers to its free capacity', async () => {
+    const make = held()
+    const add = held()
+    openNodes({
+      ...hosts,
+      [`POST ${PATHS.vmHosts}/fp-espresso2/templates`]: make.reply,
+      [`POST ${PATHS.pools}`]: add.reply,
+    })
+    const sheet = await openSheet('espresso2')
+    assert.equal(within(sheet).queryByText(/Set up Proxmox/), null)
+    const image = within(sheet).getByRole('combobox', {
+      name: 'Base image',
+    }) as HTMLSelectElement
+    assert.deepEqual([...image.options].map(text), ['Ubuntu 24.04'])
+    assert.equal(image.querySelector('optgroup'), null)
+    const cpus = field(sheet, 'vCPUs')
+    assert.equal(
+      helpOf(cpus),
+      '1–10: the node’s 16 cores less what its other VMs hold.',
+    )
+    fireEvent.change(cpus, { target: { value: '12' } })
+    fireEvent.blur(cpus)
+    assert.equal(cpus.value, '10')
+    assert.equal(
+      helpOf(field(sheet, 'Memory (GB)')),
+      'Up to 30 GB: 34 GB is kept for the host, Mason, the ZFS cache and the VMs already running.',
+    )
+    const disk = field(sheet, 'Storage (GB)')
+    assert.equal(disk.value, '10')
+    assert.equal(helpOf(disk), '10–510, in tens: 512 GB is free on local-zfs.')
+    fireEvent.change(disk, { target: { value: '999' } })
+    fireEvent.blur(disk)
+    assert.equal(disk.value, '510')
+    assert.equal(
+      helpOf(field(sheet, 'Max machines')),
+      '1–50. This host runs 1 of these at once.',
+    )
+    const distro = within(sheet).getByRole('combobox', {
+      name: 'Add template',
+    }) as HTMLSelectElement
+    // Only what the node lacks.
+    assert.deepEqual([...distro.options].map(text), ['Debian 13'])
+    const button = within(sheet).getByRole('button', { name: 'Add template' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(make.body(), { distro: 'debian-13' })
+    within(sheet).getByText(
+      'Making the Debian 13 template on espresso2: downloading its cloud image can take a few minutes.',
+    )
+    const made = proxmoxFacts()
+    make.answer(200, {
+      ok: true,
+      steps: ['Downloaded trixie', 'Made template 110'],
+      facts: proxmoxFacts({
+        images: [
+          ...made.images,
+          {
+            id: '110',
+            label: 'Debian 13',
+            os: 'linux',
+            ref: 'mason-debian-13',
+            minDiskGb: 3,
+            pulled: true,
+          },
+        ],
+        distros: made.distros.map((entry) => ({ ...entry, made: true })),
+      }),
+    })
+    await screen.findByText('Debian 13 template made on espresso2')
+    assert.deepEqual([...image.options].map(text), [
+      'Ubuntu 24.04',
+      'Debian 13',
+    ])
+    within(sheet).getByText('Made template 110')
+    assert.equal(
+      within(sheet).queryByRole('combobox', { name: 'Add template' }),
+      null,
+    )
+    fireEvent.change(image, { target: { value: '110' } })
+    fireEvent.change(field(sheet, 'Name'), { target: { value: 'pve-local' } })
+    fireEvent.change(field(sheet, 'Node type'), {
+      target: { value: 'linux-x64' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add pool' }))
+    await until(() => add.body() != null, 'the request')
+    assert.deepEqual(add.body(), {
+      account: 'host:fp-espresso2',
+      name: 'pve-local',
+      type: 'linux-x64',
+      image: '110',
+      cpus: 10,
+      memoryGb: 2,
+      diskGb: 510,
+      labels: ['setup'],
+      maxNodes: 1,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+  })
+
+  it('U7.10 a failed Add template keeps its error; without nodes.change there is none', async () => {
+    openNodes({
+      ...hosts,
+      [`POST ${PATHS.vmHosts}/fp-espresso2/templates`]: {
+        ok: false,
+        error: 'The download failed',
+        steps: [],
+      },
+    })
+    let sheet = await openSheet('espresso2')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add template' }))
+    await within(sheet).findByText('The download failed')
+    cleanup()
+    openNodesWithout(['nodes.change'], hosts)
+    sheet = await openSheet('espresso2')
+    assert.equal(
+      within(sheet).queryByRole('button', { name: 'Add template' }),
+      null,
+    )
+  })
+
+  it('U7.11 edits a host pool with its size, which keeps its name', async () => {
+    const save = held()
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [localPool()],
+      [`PUT ${PATHS.pools}/linux-local`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit linux-local',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    assert.equal(within(sheet).queryByLabelText('Name'), null)
+    assert.equal(field(sheet, 'Max machines').value, '2')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'More vCPUs' }))
+    const button = within(sheet).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    assert.deepEqual(save.body(), {
+      account: 'host:fp-kefir',
+      name: 'linux-local',
+      type: 'linux-arm64',
+      image: 'ubuntu',
+      cpus: 3,
+      memoryGb: 2,
+      diskGb: 20,
+      labels: ['setup'],
+      maxNodes: 2,
+      slots: 1,
+      ttlMinutes: 60,
+      maxHoursPerNode: 24,
+    })
+    save.answer(200, localPool({ cpus: 3 }))
+    await screen.findByText('linux-local saved')
+  })
+
+  it('U7.12 Screen sharing shows the command that opens a pool machine’s screen; only for managers who change nodes', async () => {
+    openNodes({ ...hosts, [PATHS.pools]: [localPool()] })
+    const card = await poolsCard()
+    fireEvent.click(
+      await within(card).findByRole('button', { name: 'Screen sharing 4' }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Screen sharing 4',
+    })
+    within(sheet).getByText('mason pools vnc linux-local 4')
+    within(sheet).getByRole('button', {
+      name: 'Copy: the Screen sharing command',
+    })
+    within(sheet).getByText(
+      /Screen Sharing shows the mason-pool-ab-linux-local-4 screen/,
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }))
+    await until(() => screen.queryByRole('dialog') == null, 'closed')
+    cleanup()
+    openNodesWithout(['nodes.change'], {
+      ...hosts,
+      [PATHS.pools]: [localPool()],
+    })
+    const without = await poolsCard()
+    await within(without).findByText('linux-local')
+    assert.equal(
+      within(without).queryByRole('button', { name: /Screen sharing/ }),
+      null,
+    )
+  })
+
+  it('U7.13 says when the VM hosts cannot be read, with Retry, and offers no host then', async () => {
+    openNodes({
+      [PATHS.vmHosts]: { status: 500, body: { error: 'The master failed' } },
+    })
+    const card = await poolsCard()
+    await within(card).findByText(/The VM hosts/)
+    assert.equal(
+      within(card).queryByRole('button', { name: 'Add a pool on kefir' }),
+      null,
+    )
+    within(card).getByRole('button', { name: /Retry/ })
+  })
+
+  it('U7.14 counts what fits at once and the limits as the master does', () => {
+    const facts = tartFacts()
+    assert.equal(fitsAtOnce(facts, 2, 2, false), 5)
+    assert.equal(fitsAtOnce(facts, 1, 8, false), 7)
+    assert.equal(fitsAtOnce(facts, 2, 4, true), 2)
+    assert.equal(fitsAtOnce(tartFacts({ subscribableGb: 0 }), 1, 1, false), 0)
+    assert.deepEqual(hostLimits(facts, undefined), {
+      cpus: 10,
+      memoryGb: 58,
+      minDiskGb: 10,
+      maxDiskGb: 460,
+      maxNodes: 50,
+    })
+    assert.equal(
+      localPoolSummary(
+        localPool({
+          cpus: undefined,
+          memoryGb: undefined,
+          diskGb: undefined,
+          labels: [],
+        }),
+        undefined,
+      ),
+      'linux-arm64 · host:fp-kefir · ubuntu',
+    )
   })
 })
