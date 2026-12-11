@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
-import { Link } from '../link/link.js'
+import { Link, LinkError } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
 import type { TartFacts } from '../shared/api/vmHosts.js'
 import { FakeTart } from '../test/fakeTart.js'
@@ -118,6 +118,66 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 describe('a worker as a VM host', () => {
+  it('U6.10 starts, copies and restores a test machine’s VM over the link; a start that does not fit is refused', async () => {
+    const mac = worker()
+    mac.tart.installed = true
+    const create = async (name: string, cpus: number): Promise<void> => {
+      await mac.master.request('vmhost.create', {
+        name,
+        image: 'ubuntu',
+        cpus,
+        memoryGb: 2,
+        diskGb: 20,
+      })
+    }
+    await create('mason-m0-tm-a', 4)
+    await mac.master.request('vmhost.stop', { name: 'mason-m0-tm-a' })
+    await mac.master.request('vmhost.snapshot', {
+      name: 'mason-m0-tm-a',
+      snapshot: 'mason-tm-m0-s1',
+      keep: true,
+    })
+    await create('mason-m0-tm-b', 8)
+    await assert.rejects(
+      mac.master.request('vmhost.start', { name: 'mason-m0-tm-a' }),
+      (error: unknown) =>
+        error instanceof LinkError &&
+        error.code === 'capacity' &&
+        /vCPUs do not fit/.test(error.message),
+    )
+    // Nor restored: refused for room before the VM is deleted.
+    await assert.rejects(
+      mac.master.request('vmhost.restore', {
+        name: 'mason-m0-tm-a',
+        snapshot: 'mason-tm-m0-s1',
+      }),
+      (error: unknown) =>
+        error instanceof LinkError && error.code === 'capacity',
+    )
+    await mac.master.request('vmhost.destroy', { name: 'mason-m0-tm-b' })
+    const started = (await mac.master.request('vmhost.start', {
+      name: 'mason-m0-tm-a',
+    })) as { state: string }
+    assert.equal(started.state, 'running')
+    const restored = (await mac.master.request('vmhost.restore', {
+      name: 'mason-m0-tm-a',
+      snapshot: 'mason-tm-m0-s1',
+    })) as { name: string; state: string }
+    assert.deepEqual(
+      [restored.name, restored.state],
+      ['mason-m0-tm-a', 'running'],
+    )
+    assert.equal(mac.tart.vms.get('mason-m0-tm-a')!.source, 'mason-tm-m0-s1')
+    await assert.rejects(
+      mac.master.request('vmhost.restore', {
+        name: 'mason-m0-tm-a',
+        snapshot: 'mason-tm-m0-none',
+      }),
+      /did not make mason-tm-m0-none/,
+    )
+    await mac.runtime.stop()
+  })
+
   it('U3.5 reports its VM host in its inventory, Tart missing until installed, and installs Tart through the helper', async () => {
     const { runtime, master, inventories, helperOps } = worker()
     await runtime.refreshSystem()
