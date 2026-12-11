@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import type { HelperContext } from '../../helper/catalog.js'
+import {
+  proxmoxSnippetRemove,
+  proxmoxSnippetWrite,
+} from '../../helper/proxmox.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeProxmox } from '../../test/fakeProxmox.js'
 import { ProxmoxApi, ProxmoxHost } from '../../vmhost/proxmox.js'
@@ -46,8 +51,15 @@ describe('Proxmox VM host on a master', function () {
     const vmDir = path.join(dir, 'vmhost')
     const host = new ProxmoxHost({
       dir: vmDir,
-      helper: async (): Promise<unknown> =>
-        fake.nodeInfo({ user: made, pool: true, snippets: made }),
+      helper: async (op, args): Promise<unknown> => {
+        // The helper's own snippet operations, in a directory of the test's.
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        if (op === 'proxmox.snippet.remove')
+          return proxmoxSnippetRemove(args, snippets as HelperContext)
+        return fake.nodeInfo({ user: made, pool: true, snippets: made })
+      },
       api: (config): ProxmoxApi =>
         new ProxmoxApi(config, {
           base: fake.base,
@@ -58,7 +70,6 @@ describe('Proxmox VM host on a master', function () {
         memoryMb: 62 * 1024,
       }),
       zfsCacheMb: (): number => 6415,
-      snippetsDir: path.join(dir, 'snippets'),
       arch: 'x64',
       sleep: async (): Promise<void> => undefined,
     })
@@ -388,9 +399,6 @@ export async function work(ctx: Stage) {
         "INSERT INTO cloud_machines (pool,account,fingerprint,size,state,created_at) VALUES ('deleted',?,'fp-orphan','2c-2g-20d','ready',0)",
       )
       .run(`host:${fp}`)
-    assert.equal(
-      c.master.master!.pools.providerKindOf('fp-orphan'),
-      'proxmox',
-    )
+    assert.equal(c.master.master!.pools.providerKindOf('fp-orphan'), 'proxmox')
   })
 })

@@ -6,7 +6,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -40,6 +42,8 @@ class PveNode {
     ['local', undefined],
     ['local-zfs', undefined],
   ])
+  /** A storage's directory, where it is not the snippets directory. */
+  storagePaths = new Map<string, string>()
   tokens = new Map<string, string>()
   acls: Array<{ path: string; roleid: string; ugid: string; type: string }> = []
   vms: Array<Record<string, unknown>> = [
@@ -47,6 +51,8 @@ class PveNode {
     { vmid: 301, name: 'jack3', node: 'espresso1', status: 'running' },
   ]
   nextid = 400
+  /** IDs `nextid` answers first, as for a caller that asked at the same time. */
+  nextids: number[] = []
   failTemplate = false
   files: Record<string, string | null> = {}
   served = new Map<string, Buffer>()
@@ -192,12 +198,16 @@ class PveNode {
               [...this.configured].map(([storage, nodes]) => ({
                 storage,
                 ...(nodes == null ? {} : { nodes }),
+                path:
+                  this.storagePaths.get(storage) ??
+                  path.join(this.root, 'snippets'),
               })),
             )
           if (route === '/access/users/mason@pve/token')
             return json([...this.tokens.keys()].map((tokenid) => ({ tokenid })))
           if (route === '/access/acl') return json(this.acls)
-          if (route === '/cluster/nextid') return json(String(this.nextid))
+          if (route === '/cluster/nextid')
+            return json(String(this.nextids.shift() ?? this.nextid))
           return fail(`no such route ${route}`)
         }
         if (command === 'pvesh' && args[0] === 'create') {
@@ -231,11 +241,22 @@ class PveNode {
         }
         if (command === 'pvesm') {
           const nodes = args[args.indexOf('--nodes') + 1]
-          if (args[0] === 'add') this.configured.set(args[2]!, nodes)
-          else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
+          if (args[0] === 'add') {
+            this.configured.set(args[2]!, nodes)
+            this.storagePaths.set(args[2]!, args[args.indexOf('--path') + 1]!)
+          } else if (args[0] === 'set') this.configured.set(args[1]!, nodes)
+          else if (args[0] === 'remove') {
+            this.configured.delete(args[1]!)
+            this.storagePaths.delete(args[1]!)
+          }
           return ok
         }
         if (command === 'qm') {
+          if (
+            args[0] === 'create' &&
+            this.vms.some((vm) => vm.vmid === Number(args[1]))
+          )
+            fail(`unable to create VM ${args[1]}: config file already exists`)
           if (args[0] === 'template' && this.failTemplate)
             fail('unable to create template')
           return ok
@@ -391,6 +412,8 @@ describe('Proxmox helper operations', () => {
       'pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles PVESDNUser --users mason@pve --tokens mason@pve!espresso2',
     ])
     assert.ok(existsSync(path.join(node.root, 'snippets', 'snippets')))
+    for (const dir of ['snippets', path.join('snippets', 'snippets')])
+      assert.equal(statSync(path.join(node.root, dir)).mode & 0o777, 0o700)
     assert.deepEqual(node.tokenFile(), {
       node: 'espresso2',
       tokenId: 'mason@pve!espresso2',
@@ -402,13 +425,14 @@ describe('Proxmox helper operations', () => {
     const file = path.join(node.dir, 'proxmox-token')
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.equal(existsSync(`${file}.new`), false)
-    // Everything in the user's own directories is done as the user: no
-    // root write, chown or chmod there.
+    // The token file, in the user's own directory, is written as the user;
+    // the snippets directories are root's own, which no link of the
+    // user's can stand in.
     assert.deepEqual(
       node.calls
         .filter((call) => call.startsWith('as mason: '))
         .map((call) => call.split(' ').slice(2, 4).join(' ')),
-      ['mkdir -p', 'chmod 700', 'sh -c'],
+      ['sh -c'],
     )
     assert(!node.calls.some((call) => /^(chown|chmod|mkdir|sh) /.test(call)))
   })
@@ -441,9 +465,14 @@ describe('Proxmox helper operations', () => {
       setUpArgs(node),
       node.context(),
     )) as { steps: string[] }
-    assert.equal(result.steps[0], 'Enabled the storage mason-snippets on espresso2')
+    assert.equal(
+      result.steps[0],
+      'Enabled the storage mason-snippets on espresso2',
+    )
     assert.ok(
-      node.calls.includes('pvesm set mason-snippets --nodes espresso1,espresso2'),
+      node.calls.includes(
+        'pvesm set mason-snippets --nodes espresso1,espresso2',
+      ),
     )
     assert.equal(node.configured.get('mason-snippets'), 'espresso1,espresso2')
     assert.equal(
@@ -464,6 +493,92 @@ describe('Proxmox helper operations', () => {
     )
   })
 
+  it('H5.17 moves a snippets storage in Mason’s user’s home to root’s own directory, for the nodes it had', async () => {
+    const node = new PveNode()
+    node.cluster = 'espresso'
+    node.users.add('mason@pve')
+    node.pools.add('mason')
+    node.configured.set('mason-snippets', 'espresso1,espresso2')
+    node.storagePaths.set('mason-snippets', '/var/lib/mason/snippets')
+    const ledger = async (): Promise<boolean> =>
+      (
+        (await perform('proxmox.ledger', {}, node.context())) as {
+          snippets: boolean
+        }
+      ).snippets
+    assert.equal(await ledger(), false)
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node),
+      node.context(),
+    )) as { steps: string[] }
+    const dir = path.join(node.root, 'snippets')
+    assert.deepEqual(result.steps.slice(0, 2), [
+      'Removed the storage mason-snippets at /var/lib/mason/snippets',
+      'Enabled the storage mason-snippets on espresso2',
+    ])
+    assert.deepEqual(
+      node.calls.filter((call) => call.startsWith('pvesm')),
+      [
+        'pvesm remove mason-snippets',
+        `pvesm add dir mason-snippets --path ${dir} --content snippets --nodes espresso1`,
+        'pvesm set mason-snippets --nodes espresso1,espresso2',
+      ],
+    )
+    assert.equal(await ledger(), true)
+    // Root's own, 0700, made by the helper itself.
+    for (const sub of [dir, path.join(dir, 'snippets')]) {
+      const stat = lstatSync(sub)
+      assert(stat.isDirectory() && !stat.isSymbolicLink())
+      assert.equal(stat.mode & 0o777, 0o700)
+    }
+  })
+
+  it('H5.18 writes and removes a VM’s snippet in root’s own directory, refusing other names and a link in its place', async () => {
+    const node = new PveNode()
+    const context = node.context()
+    const dir = path.join(node.root, 'snippets')
+    const file = path.join(dir, 'snippets', 'mason-pool-a-1.yaml')
+    await perform(
+      'proxmox.snippet.write',
+      { name: 'mason-pool-a-1', data: '#cloud-config\n' },
+      context,
+    )
+    assert.equal(readFileSync(file, 'utf8'), '#cloud-config\n')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    for (const name of ['../etc/passwd', 'other', 'mason-A', ''])
+      await assert.rejects(
+        perform('proxmox.snippet.write', { name, data: 'x' }, context),
+        (error: Error) =>
+          error instanceof Refused && /Mason VM name/.test(error.message),
+      )
+    await assert.rejects(
+      perform(
+        'proxmox.snippet.write',
+        { name: 'mason-pool-a-1', data: 'x'.repeat(1024 * 1024 + 1) },
+        context,
+      ),
+      /at most 1 MiB/,
+    )
+    await perform('proxmox.snippet.remove', { name: 'mason-pool-a-1' }, context)
+    assert.equal(existsSync(file), false)
+    await perform('proxmox.snippet.remove', { name: 'mason-pool-a-1' }, context)
+    // A link standing in for the directory is refused, never followed.
+    const elsewhere = path.join(node.root, 'elsewhere')
+    mkdirSync(elsewhere)
+    rmSync(path.join(dir, 'snippets'), { recursive: true })
+    symlinkSync(elsewhere, path.join(dir, 'snippets'))
+    await assert.rejects(
+      perform(
+        'proxmox.snippet.write',
+        { name: 'mason-pool-a-1', data: 'x' },
+        context,
+      ),
+      /is not root's own directory/,
+    )
+    assert.deepEqual(readdirSync(elsewhere), [])
+  })
+
   it('H5.13 pins the uploaded or ACME certificate pveproxy serves when there is one, and the ledger reports the pin', async () => {
     const node = new PveNode()
     const acme = createCertificate(['127.0.0.1']).cert
@@ -478,6 +593,41 @@ describe('Proxmox helper operations', () => {
     )
     await perform('proxmox.setup', setUpArgs(node), context)
     assert.equal(node.tokenFile().pin, publicKeyPin(acme))
+  })
+
+  it('H5.14 reads only the qemu list and the storages for a fit, and refuses a bad node or a Mac', async () => {
+    const node = new PveNode()
+    node.pools.add('mason')
+    const ledger = (await perform('proxmox.ledger', {}, node.context())) as {
+      vms: unknown
+      storages: unknown
+    }
+    node.calls.length = 0
+    const capacity = (await perform(
+      'proxmox.capacity',
+      { node: 'espresso2' },
+      node.context(),
+    )) as { vms: unknown; storages: unknown }
+    assert.deepEqual(capacity, {
+      vms: ledger.vms,
+      storages: ledger.storages,
+    })
+    assert.deepEqual([...node.calls].sort(), [
+      'pvesh get /nodes/espresso2/qemu --output-format json',
+      'pvesh get /nodes/espresso2/storage --output-format json',
+    ])
+    await assert.rejects(
+      perform('proxmox.capacity', { node: '../x' }, node.context()),
+      Refused,
+    )
+    await assert.rejects(
+      perform(
+        'proxmox.capacity',
+        { node: 'espresso2' },
+        new PveNode('darwin').context(),
+      ),
+      Refused,
+    )
   })
 
   it('H5.4 changes nothing the second time', async () => {
@@ -584,6 +734,20 @@ describe('Proxmox helper operations', () => {
       `qm create 400 --name mason-ubuntu-2404 --pool mason --tags mason --ostype l26 --scsihw virtio-scsi-pci --scsi0 local-zfs:0,import-from=${image} --ide2 local-zfs:cloudinit --agent enabled=1 --vga std --net0 virtio,bridge=vmbr0 --boot order=scsi0`,
       'qm template 400',
     ])
+  })
+
+  it('H5.15 asks again for an ID another caller took, and leaves that caller’s VM', async () => {
+    const node = new PveNode()
+    node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    node.nextids.push(101)
+    const result = (await perform(
+      'proxmox.template',
+      { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmbr0' },
+      node.context(),
+    )) as { vmid: number }
+    assert.equal(result.vmid, 400)
+    assert.ok(!node.calls.some((call) => call.startsWith('qm destroy')))
+    assert.ok(node.calls.includes('qm template 400'))
   })
 
   it('H5.9 keeps an image that matches its sums, and a template the node has', async () => {

@@ -58,7 +58,9 @@ export class LinkError extends Error {
       | 'failed'
       | 'closed'
       | 'timeout'
-      | 'refused' = 'failed',
+      | 'refused'
+      /** A VM host has no room for the VM: a kind of refusal. */
+      | 'capacity' = 'failed',
   ) {
     super(message)
   }
@@ -575,8 +577,9 @@ export class Link extends EventEmitter {
           kind: 'response',
           id,
           error: error instanceof Error ? error.message : 'Request failed',
-          ...(error instanceof LinkError && error.code === 'refused'
-            ? { code: 'refused' }
+          ...(error instanceof LinkError &&
+          (error.code === 'refused' || error.code === 'capacity')
+            ? { code: error.code }
             : {}),
         })
       }
@@ -594,7 +597,9 @@ export class Link extends EventEmitter {
       pending.reject(
         new LinkError(
           message.error,
-          message.code === 'not_allowed' || message.code === 'refused'
+          message.code === 'not_allowed' ||
+            message.code === 'refused' ||
+            message.code === 'capacity'
             ? message.code
             : 'failed',
         ),

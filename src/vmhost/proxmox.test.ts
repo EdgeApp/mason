@@ -12,6 +12,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { afterEach, beforeEach, describe, it } from 'mocha'
+import type { HelperContext } from '../helper/catalog.js'
+import { proxmoxSnippetRemove, proxmoxSnippetWrite } from '../helper/proxmox.js'
 import { createCertificate, publicKeyPin } from '../node/certificate.js'
 import { FakeProxmox } from '../test/fakeProxmox.js'
 import { CapacityError } from './capacity.js'
@@ -60,8 +62,14 @@ describe('Proxmox VM host', () => {
   ): ProxmoxHost =>
     new ProxmoxHost({
       dir: path.join(dir, 'vmhost'),
-      helper: async (op): Promise<unknown> => {
+      helper: async (op, args): Promise<unknown> => {
         helperCalls.push(op)
+        // The helper's own snippet operations, in a directory of the test's.
+        const snippets = { paths: { snippets: path.join(dir, 'snippets') } }
+        if (op === 'proxmox.snippet.write')
+          return proxmoxSnippetWrite(args, snippets as HelperContext)
+        if (op === 'proxmox.snippet.remove')
+          return proxmoxSnippetRemove(args, snippets as HelperContext)
         return fake.nodeInfo(info)
       },
       api: (config) =>
@@ -71,7 +79,6 @@ describe('Proxmox VM host', () => {
         }),
       resources: () => ({ cores: 12, memoryMb: 62 * 1024 }),
       zfsCacheMb: () => 6 * 1024,
-      snippetsDir: path.join(dir, 'snippets'),
       arch: 'x64',
       sleep: async () => undefined,
       ...extra,
@@ -311,10 +318,20 @@ describe('Proxmox VM host', () => {
       vm.config.cicustom,
       'user=mason-snippets:snippets/mason-pool-abc-linux-1.yaml',
     )
-    const snippet = readFileSync(
-      path.join(dir, 'snippets', 'snippets', 'mason-pool-abc-linux-1.yaml'),
-      'utf8',
+    const snippetFile = path.join(
+      dir,
+      'snippets',
+      'snippets',
+      'mason-pool-abc-linux-1.yaml',
     )
+    const snippet = readFileSync(snippetFile, 'utf8')
+    // It holds the VM's secrets: only its writer and root read it. The
+    // helper writes it in root's own directory; the worker keeps a copy.
+    assert.equal(statSync(snippetFile).mode & 0o777, 0o600)
+    assert(helperCalls.includes('proxmox.snippet.write'))
+    const copy = path.join(dir, 'vmhost', 'mason-pool-abc-linux-1.user-data')
+    assert.equal(readFileSync(copy, 'utf8'), snippet)
+    assert.equal(statSync(copy).mode & 0o777, 0o600)
     assert.ok(snippet.startsWith('#!/bin/bash\n'))
     assert.ok(
       snippet.indexOf('qemu-guest-agent') < snippet.indexOf('echo pair'),
@@ -626,14 +643,19 @@ describe('Proxmox VM host', () => {
       true,
     )
     assert.equal(await host().hasSnapshot('Not a name'), false)
+    const listed = fake.calls.length
     assert.deepEqual(await host().snapshots('mason-pool-x-'), [
       {
         name: 'mason-pool-x-2026-12-11t11-18-19-764z',
         os: 'linux',
         diskGb: 10,
-        createdAt: (1_797_000_000 + 200) * 1000,
       },
     ])
+    // The list alone: no template's config is read for it.
+    assert.deepEqual(
+      fake.calls.slice(listed).filter((call) => call.includes('/config')),
+      [],
+    )
     assert.deepEqual(await host().list('mason-pool-x-'), [])
     // The next machine is a linked clone of the snapshot.
     await host().create({
@@ -670,6 +692,44 @@ describe('Proxmox VM host', () => {
       host().snapshot('mason-pool-x-3', 'Bad'),
       /not a Mason snapshot name/,
     )
+  })
+
+  it('U5.32 a removed clone sweeps only its own superseded snapshot', async () => {
+    host()
+    setUp()
+    const make = async (name: string, from?: string): Promise<number> => {
+      const made = await host().create({
+        name,
+        ...(from == null ? { image: '9000' } : { from }),
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      })
+      return [...fake.vms.values()].find((vm) => vm.name === made.name)!.vmid
+    }
+    // Two snapshots, each superseded while a clone still uses it.
+    const superseded: number[] = []
+    for (const pool of ['a', 'b']) {
+      await make(`mason-pool-${pool}-1`)
+      await host().snapshot(`mason-pool-${pool}-1`, `mason-pool-${pool}-s`)
+      const clone = await make(`mason-pool-${pool}-2`, `mason-pool-${pool}-s`)
+      superseded.push(fake.vms.get(clone)!.parent!)
+      await host().deleteSnapshot(`mason-pool-${pool}-s`)
+    }
+    const [a, b] = superseded as [number, number]
+    const before = fake.calls.length
+    await host().destroy('mason-pool-a-2')
+    const deletes = fake.calls
+      .slice(before)
+      .filter((call) => call.startsWith('DELETE'))
+    assert.ok(deletes.some((call) => call.includes(`/qemu/${a} `)))
+    assert.ok(!deletes.some((call) => call.includes(`/qemu/${b} `)))
+    assert.equal(fake.vms.get(a), undefined)
+    assert.equal(fake.vms.get(b)!.name, `mason-superseded-${b}`)
+    // Its own last clone gone, the other goes too.
+    await host().destroy('mason-pool-b-2')
+    assert.equal(fake.vms.get(b), undefined)
   })
 
   it('U5.26 copies a clone of a snapshot whole when it retires, so the snapshot before it can go at once', async () => {
@@ -736,6 +796,246 @@ describe('Proxmox VM host', () => {
     assert.equal(fake.vms.get(204), undefined)
     assert.equal(fake.vms.get(203)!.name, 'mason-c-3')
     assert.equal(await host().hasSnapshot('mason-c-snap-c'), false)
+  })
+
+  it('U5.27 a test machine’s snapshot copies the VM whole and keeps it; start brings a stopped VM back if it fits', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-m0-tm-a',
+      image: '9000',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 20,
+      userData: '#!/bin/sh\necho tm-a\n',
+    })
+    await host().stop('mason-m0-tm-a')
+    await host().snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    const vm = fake.vms.get(200)!
+    const copy = fake.vms.get(201)!
+    assert.deepEqual(
+      [vm.name, vm.template, vm.config.cicustom],
+      [
+        'mason-m0-tm-a',
+        false,
+        'user=mason-snippets:snippets/mason-m0-tm-a.yaml',
+      ],
+    )
+    assert.deepEqual(
+      [copy.name, copy.template, copy.tags, copy.parent, copy.config.cicustom],
+      ['mason-tm-m0-s1', true, 'mason;mason-snapshot', undefined, undefined],
+    )
+    assert.ok(
+      existsSync(path.join(dir, 'snippets', 'snippets', 'mason-m0-tm-a.yaml')),
+    )
+    // The VM is not shut down for it: the master stopped it first.
+    assert.ok(!fake.calls.some((call) => call.includes('/200/status/shutdown')))
+    // Started again: a running VM is left as it is.
+    await host().start('mason-m0-tm-a')
+    assert.equal(fake.vms.get(200)!.status, 'running')
+    const starts = fake.calls.filter((call) =>
+      call.includes('/200/status/start'),
+    )
+    await host().start('mason-m0-tm-a')
+    assert.equal(
+      fake.calls.filter((call) => call.includes('/200/status/start')).length,
+      starts.length,
+    )
+    // One that no longer fits is refused: 5 of the 12 cores are Mason's.
+    await host().stop('mason-m0-tm-a')
+    await host().create({
+      name: 'mason-m0-tm-b',
+      image: '9000',
+      cpus: 4,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    })
+    await assert.rejects(host().start('mason-m0-tm-a'), CapacityError)
+    // A snapshot is no VM of the host's.
+    await assert.rejects(host().start('mason-tm-m0-s1'), /did not make/)
+  })
+
+  it('U5.33 holds the lock only to start a clone: creates overlap, each counted at its size until it runs', async () => {
+    const proxmox = host()
+    setUp()
+    let release!: () => void
+    fake.holdTasks = new Promise((resolve) => (release = resolve))
+    const clones = (): number =>
+      fake.calls.filter((call) => /^POST \S+\/qemu\/9000\/clone/.test(call))
+        .length
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let tries = 0; !check(); tries++) {
+        if (tries > 500) throw new Error('Timed out')
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    }
+    const create = (name: string): Promise<unknown> =>
+      proxmox.create({
+        name,
+        image: '9000',
+        cpus: 2,
+        memoryGb: 3,
+        diskGb: 10,
+        userData: 'x',
+      })
+    const first = create('mason-pool-x-1')
+    await until(() => clones() === 1)
+    // The first copy is still running: the second starts its own.
+    const second = create('mason-pool-x-2')
+    await until(() => clones() === 2)
+    const starting = (await proxmox.ledger()).filter((vm) =>
+      vm.name.startsWith('mason-pool-x-'),
+    )
+    assert.deepEqual(
+      starting.map((vm) => [vm.name, vm.cpus, vm.memoryMb, vm.running]),
+      [
+        ['mason-pool-x-1', 2, 3072, true],
+        ['mason-pool-x-2', 2, 3072, true],
+      ],
+    )
+    // A name still starting is taken.
+    await assert.rejects(create('mason-pool-x-1'), /already exists/)
+    release()
+    await Promise.all([first, second])
+    assert.deepEqual(
+      (await proxmox.ledger())
+        .filter((vm) => vm.name.startsWith('mason-pool-x-'))
+        .map((vm) => [vm.name, vm.running]),
+      [
+        ['mason-pool-x-1', true],
+        ['mason-pool-x-2', true],
+      ],
+    )
+  })
+
+  it('U5.30 checks a create or start under the lock against the VMs and storages alone, and falls back on an older helper', async () => {
+    host()
+    setUp()
+    helperCalls.length = 0
+    const shape = {
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    }
+    await host().create({ name: 'mason-m0-fit-a', ...shape })
+    assert.ok(helperCalls.includes('proxmox.capacity'))
+    await host().stop('mason-m0-fit-a')
+    helperCalls.length = 0
+    await host().start('mason-m0-fit-a')
+    assert.deepEqual(helperCalls, ['proxmox.capacity'])
+    // A helper from before the narrow read answers with the whole ledger.
+    const older = host({
+      helper: async (op): Promise<unknown> => {
+        helperCalls.push(op)
+        if (op === 'proxmox.capacity')
+          throw new Error(`${op} is not a helper operation`)
+        return fake.nodeInfo(info)
+      },
+    })
+    helperCalls.length = 0
+    await older.create({ name: 'mason-m0-fit-b', ...shape })
+    assert.deepEqual(
+      helperCalls.filter((op) => op.startsWith('proxmox.capacity')).length,
+      1,
+    )
+    assert.ok(helperCalls.includes('proxmox.ledger'))
+    assert.ok(fake.calls.some((call) => call.includes('/status/start')))
+  })
+
+  it('U5.31 asks again for an ID another caller took, and never removes that caller’s VM', async () => {
+    host()
+    setUp()
+    const shape = {
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    }
+    await host().create({ name: 'mason-m0-id-a', ...shape })
+    const first = [...fake.vms.values()].find(
+      (vm) => vm.name === 'mason-m0-id-a',
+    )!
+    // Proxmox answers the ID it just gave mason-m0-id-a, as it does for two
+    // callers that ask together: the clone is refused, and asked again.
+    fake.takenIds.push(first.vmid)
+    await host().create({ name: 'mason-m0-id-b', ...shape })
+    assert.equal(fake.vms.get(first.vmid)?.name, 'mason-m0-id-a')
+    assert.ok([...fake.vms.values()].some((vm) => vm.name === 'mason-m0-id-b'))
+    // A test machine's snapshot copy too.
+    await host().stop('mason-m0-id-b')
+    fake.takenIds.push(first.vmid)
+    await host().snapshot('mason-m0-id-b', 'mason-tm-m0-id', { keep: true })
+    assert.equal(fake.vms.get(first.vmid)?.name, 'mason-m0-id-a')
+    assert.ok([...fake.vms.values()].some((vm) => vm.name === 'mason-tm-m0-id'))
+  })
+
+  it('U5.28 restores a VM from its snapshot under its own name, size and user data', async () => {
+    host()
+    setUp()
+    await host().create({
+      name: 'mason-m0-tm-a',
+      image: '9000',
+      cpus: 2,
+      memoryGb: 3,
+      diskGb: 30,
+      userData: '#!/bin/sh\necho tm-a\n',
+    })
+    const snippet = path.join(dir, 'snippets', 'snippets', 'mason-m0-tm-a.yaml')
+    const userData = readFileSync(snippet, 'utf8')
+    await host().stop('mason-m0-tm-a')
+    await host().snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    // While it is stopped another VM takes the node's last cores: it is
+    // not restored, and is left as it was.
+    await host().create({
+      name: 'mason-m0-tm-b',
+      image: '9000',
+      cpus: 5,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: '#!/bin/sh\n',
+    })
+    await assert.rejects(
+      host().restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      CapacityError,
+    )
+    assert.equal(
+      [...fake.vms.values()].find((entry) => entry.name === 'mason-m0-tm-a')
+        ?.status,
+      'stopped',
+    )
+    await host().destroy('mason-m0-tm-b')
+    await host().start('mason-m0-tm-a')
+    const restored = await host().restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.deepEqual(restored, {
+      name: 'mason-m0-tm-a',
+      state: 'running',
+      os: 'linux',
+    })
+    assert.equal(fake.vms.get(200), undefined)
+    const vm = [...fake.vms.values()].find(
+      (entry) => entry.name === 'mason-m0-tm-a',
+    )!
+    assert.deepEqual(
+      [vm.parent, vm.cores, vm.memory, vm.disk / GIB, vm.status],
+      [201, 2, 3072, 30, 'running'],
+    )
+    assert.equal(
+      vm.config.cicustom,
+      'user=mason-snippets:snippets/mason-m0-tm-a.yaml',
+    )
+    assert.equal(readFileSync(snippet, 'utf8'), userData)
+    await assert.rejects(
+      host().restore('mason-m0-tm-a', 'mason-tm-m0-none'),
+      /is not a snapshot on this node/,
+    )
+    await assert.rejects(
+      host().restore('mason-tm-m0-s1', 'mason-tm-m0-s1'),
+      /did not make/,
+    )
   })
 
   it('U5.12 replaces a snapshot of the same name, and a failed delete other than a clone throws', async () => {

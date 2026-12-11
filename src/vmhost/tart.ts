@@ -2,6 +2,7 @@ import { spawn as spawnChild } from 'node:child_process'
 import { closeSync, existsSync, openSync } from 'node:fs'
 import { baseEnvironment } from '../builder/config.js'
 import type { SystemRun } from '../worker/system/index.js'
+import { SOFTNET_DIR, softnetReady } from './softnet.js'
 
 /** A VM as `tart list --format json` lists it. */
 export interface TartListEntry {
@@ -93,13 +94,17 @@ export interface TartOptions {
   spawn?: SpawnDetached
   /** Waits between pull attempts (backoff × attempt). */
   sleep?: (ms: number) => Promise<void>
+  /** The helper's softnet directory; tests give their own. */
+  softnetDir?: string
+  /** Whether the helper's softnet is in place; tests answer. */
+  softnet?: () => boolean
   pullBackoffMs?: number
 }
 
 /**
  * The `tart` command line. Every call carries `TART_NO_AUTO_PRUNE=1`, so a
  * clone or pull on a full disk never evicts cached base images or another
- * pool's snapshot.
+ * pool's snapshot, and finds the helper's softnet before any other.
  */
 export class TartCli {
   constructor(private readonly options: TartOptions) {}
@@ -109,7 +114,22 @@ export class TartCli {
   }
 
   env(): NodeJS.ProcessEnv {
-    return { ...baseEnvironment(), TART_NO_AUTO_PRUNE: '1' }
+    const base = baseEnvironment()
+    return {
+      ...base,
+      PATH: [this.options.softnetDir ?? SOFTNET_DIR, base.PATH]
+        .filter((part) => part != null && part !== '')
+        .join(':'),
+      TART_NO_AUTO_PRUNE: '1',
+    }
+  }
+
+  /** Whether the helper's softnet is in place: without it, no VM runs. */
+  softnet(): boolean {
+    return (
+      this.options.softnet ??
+      ((): boolean => softnetReady(this.options.softnetDir ?? SOFTNET_DIR))
+    )()
   }
 
   private async tart(args: string[], timeoutMs = 10 * 60_000): Promise<string> {
@@ -201,11 +221,15 @@ export class TartCli {
     ])
   }
 
-  /** Starts a VM headless with its VNC server, apart from the worker; its output goes to `log`. */
+  /**
+   * Starts a VM headless with its VNC server, apart from the worker; its
+   * output goes to `log`. Softnet keeps it from every other VM: on Tart's
+   * shared network, VMs reach each other.
+   */
   run(name: string, log: string): number | undefined {
     return (this.options.spawn ?? spawnDetached)(
       this.program,
-      ['run', name, '--no-graphics', '--vnc-experimental'],
+      ['run', name, '--no-graphics', '--vnc-experimental', '--net-softnet'],
       { env: this.env(), log },
     )
   }

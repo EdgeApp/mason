@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   createReadStream,
   createWriteStream,
   existsSync,
@@ -8,6 +9,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -35,6 +37,10 @@ import type { HelperContext } from './catalog.js'
 export class ProxmoxRefused extends Error {}
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+/** A VM name the worker gives: the only snippets the helper writes. */
+const VM_NAME = /^mason-[a-z0-9][a-z0-9-]{0,99}$/
+/** The most user data one snippet holds. */
+const SNIPPET_MAX_BYTES = 1024 * 1024
 const CERT = '/etc/pve/local/pve-ssl.pem'
 /** An uploaded or ACME certificate, which pveproxy serves instead of pve-ssl.pem. */
 const PROXY_CERT = '/etc/pve/local/pveproxy-ssl.pem'
@@ -50,6 +56,12 @@ function apiCertPin(context: HelperContext): string {
 /** Whether a storage's `nodes` list (none means every node) has this node. */
 const onNode = (nodes: string | undefined, node: string): boolean =>
   nodes == null || nodes.trim() === '' || nodes.split(',').includes(node)
+
+const text = (value: unknown, what: string): string => {
+  if (typeof value !== 'string' || !NAME.test(value))
+    throw new ProxmoxRefused(`${what} must be a Proxmox name`)
+  return value
+}
 
 async function pvesh<T>(context: HelperContext, args: string[]): Promise<T> {
   const { stdout } = await context.run('pvesh', [
@@ -77,6 +89,79 @@ async function whereAmI(
   }
 }
 
+type ListedVm = {
+  vmid: number
+  name?: string
+  status: string
+  template?: number
+  cpus?: number
+  maxmem?: number
+  maxdisk?: number
+  tags?: string
+}
+
+/** The node's own list of its VMs, as Mason reads them; `members` are in Mason's pool. */
+function vmsOf(
+  listed: ListedVm[],
+  members: Set<number | undefined>,
+): ProxmoxVm[] {
+  return listed
+    .filter((vm) => vm.vmid != null)
+    .map((vm) => ({
+      vmid: Number(vm.vmid),
+      name: vm.name ?? `vm${vm.vmid}`,
+      status: vm.status,
+      template: Number(vm.template ?? 0) === 1,
+      cpus: vm.cpus ?? 0,
+      maxmem: vm.maxmem ?? 0,
+      maxdisk: vm.maxdisk ?? 0,
+      tags: vm.tags ?? '',
+      ...(members.has(Number(vm.vmid)) ? { pool: PROXMOX_POOL } : {}),
+    }))
+    .sort((a, b) => a.vmid - b.vmid)
+}
+
+const storagesOf = (
+  storages: Array<{
+    storage: string
+    type: string
+    content?: string
+    total?: number
+    avail?: number
+    active?: number
+  }>,
+): ProxmoxNodeInfo['storages'] =>
+  storages.map((entry) => ({
+    storage: entry.storage,
+    type: entry.type,
+    content: entry.content ?? '',
+    total: entry.total ?? 0,
+    avail: entry.avail ?? 0,
+    active: Boolean(entry.active),
+  }))
+
+/**
+ * What a VM's fit is checked against while the worker holds the node's
+ * lock: the node's VMs and storages, read at once, and nothing else.
+ */
+export async function proxmoxCapacity(
+  args: Record<string, unknown>,
+  context: HelperContext,
+): Promise<Pick<ProxmoxNodeInfo, 'vms' | 'storages'>> {
+  if (context.platform !== 'linux')
+    throw new ProxmoxRefused('This computer is not a Proxmox node')
+  const node = text(args.node, 'node')
+  const [listed, storages] = await Promise.all([
+    pvesh<ListedVm[]>(context, ['get', `/nodes/${node}/qemu`]),
+    pvesh<Parameters<typeof storagesOf>[0]>(context, [
+      'get',
+      `/nodes/${node}/storage`,
+    ]),
+  ])
+  // A fit counts every VM, Mason's or not, so pool membership is not read.
+  return { vms: vmsOf(listed, new Set()), storages: storagesOf(storages) }
+}
+
 /**
  * The node's VMs (every one, Mason's or not), storages and bridges, and
  * whether Mason's user, pool and snippets storage exist: what Mason's own
@@ -92,19 +177,11 @@ export async function proxmoxLedger(
   // The node's own list reads each VM's config, so a VM made or turned into
   // a template a moment ago is as it is now; /cluster/resources lags until
   // the status daemon's next pass.
-  const listed = await pvesh<
-    Array<{
-      vmid: number
-      name?: string
-      status: string
-      template?: number
-      cpus?: number
-      maxmem?: number
-      maxdisk?: number
-      tags?: string
-    }>
-  >(context, ['get', `/nodes/${node}/qemu`])
-  const storages = await pvesh<ProxmoxNodeInfo['storages']>(context, [
+  const listed = await pvesh<ListedVm[]>(context, [
+    'get',
+    `/nodes/${node}/qemu`,
+  ])
+  const storages = await pvesh<Parameters<typeof storagesOf>[0]>(context, [
     'get',
     `/nodes/${node}/storage`,
   ])
@@ -135,45 +212,29 @@ export async function proxmoxLedger(
         ).map((member) => member.vmid)
       : [],
   )
-  const vms: ProxmoxVm[] = listed
-    .filter((vm) => vm.vmid != null)
-    .map((vm) => ({
-      vmid: Number(vm.vmid),
-      name: vm.name ?? `vm${vm.vmid}`,
-      status: vm.status,
-      template: Number(vm.template ?? 0) === 1,
-      cpus: vm.cpus ?? 0,
-      maxmem: vm.maxmem ?? 0,
-      maxdisk: vm.maxdisk ?? 0,
-      tags: vm.tags ?? '',
-      ...(members.has(Number(vm.vmid)) ? { pool: PROXMOX_POOL } : {}),
-    }))
-    .sort((a, b) => a.vmid - b.vmid)
-  const configured = await pvesh<Array<{ storage: string; nodes?: string }>>(
-    context,
-    ['get', '/storage'],
-  )
+  const vms = vmsOf(listed, members)
+  const configured = await pvesh<
+    Array<{ storage: string; nodes?: string; path?: string }>
+  >(context, ['get', '/storage'])
   const snippets = configured.find(
     (entry) => entry.storage === SNIPPETS_STORAGE,
   )
+  const snippetsDir = context.paths.snippets ?? SNIPPETS_DIR
   return {
     pveVersion: /pve-manager\/([0-9.]+)/.exec(version)?.[1] ?? version.trim(),
     node,
     cluster,
     vms,
-    storages: storages.map((entry) => ({
-      storage: entry.storage,
-      type: entry.type,
-      content: entry.content ?? '',
-      total: entry.total ?? 0,
-      avail: entry.avail ?? 0,
-      active: Boolean(entry.active),
-    })),
+    storages: storagesOf(storages),
     bridges: bridges.map((entry) => entry.iface).sort(),
     user: users.some((entry) => entry.userid === PROXMOX_USER),
     pool: hasPool,
     // Cluster-wide, so on another node it may exist without this one.
-    snippets: snippets != null && onNode(snippets.nodes, node),
+    // At root's own directory: one at an earlier path is set up again.
+    snippets:
+      snippets != null &&
+      onNode(snippets.nodes, node) &&
+      snippets.path === snippetsDir,
     pin: apiCertPin(context),
   }
 }
@@ -181,6 +242,60 @@ export async function proxmoxLedger(
 /** The worker's `vmhost` directory: a real directory its user owns. */
 /** A command run as the service's user, with only that user's rights. */
 const AS_USER = { asUser: true } as const
+
+/**
+ * The snippets storage's directory and its `snippets`, made root's own and
+ * 0700: anything else there (a link, another's directory) is refused.
+ */
+function snippetDirs(context: HelperContext): string {
+  const root = context.paths.snippets ?? SNIPPETS_DIR
+  for (const dir of [root, path.join(root, 'snippets')]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const stat = lstatSync(dir)
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isDirectory() ||
+      stat.uid !== (process.getuid?.() ?? 0)
+    )
+      throw new ProxmoxRefused(`${dir} is not root's own directory`)
+    chmodSync(dir, 0o700)
+  }
+  return root
+}
+
+/** The snippet file of a VM named in `args.name`. */
+function snippetFile(context: HelperContext, value: unknown): string {
+  if (typeof value !== 'string' || !VM_NAME.test(value))
+    throw new ProxmoxRefused('name must be a Mason VM name')
+  return path.join(snippetDirs(context), 'snippets', `${value}.yaml`)
+}
+
+/**
+ * Writes a Mason VM's cloud-init user data as its snippet, for Proxmox to
+ * read as root: a new file in root's own directory, renamed into place.
+ */
+export function proxmoxSnippetWrite(
+  args: Record<string, unknown>,
+  context: HelperContext,
+): null {
+  const file = snippetFile(context, args.name)
+  const data = args.data
+  if (typeof data !== 'string' || Buffer.byteLength(data) > SNIPPET_MAX_BYTES)
+    throw new ProxmoxRefused('data must be user data of at most 1 MiB')
+  const temporary = `${file}.${randomBytes(6).toString('hex')}.new`
+  writeFileSync(temporary, data, { mode: 0o600, flag: 'wx' })
+  renameSync(temporary, file)
+  return null
+}
+
+/** Removes a Mason VM's snippet; one that is not there is removed already. */
+export function proxmoxSnippetRemove(
+  args: Record<string, unknown>,
+  context: HelperContext,
+): null {
+  rmSync(snippetFile(context, args.name), { force: true })
+  return null
+}
 
 function workerDir(context: HelperContext, value: unknown): string {
   if (
@@ -194,12 +309,6 @@ function workerDir(context: HelperContext, value: unknown): string {
     throw new ProxmoxRefused(`${value} is not a directory`)
   if (stat.uid !== context.user.uid)
     throw new ProxmoxRefused(`${value} is not ${context.user.name}'s`)
-  return value
-}
-
-const text = (value: unknown, what: string): string => {
-  if (typeof value !== 'string' || !NAME.test(value))
-    throw new ProxmoxRefused(`${what} must be a Proxmox name`)
   return value
 }
 
@@ -246,22 +355,43 @@ export async function proxmoxSetup(
     ])
     steps.push(`Added the pool ${PROXMOX_POOL}`)
   }
-  const snippetsDir = context.paths.snippets ?? SNIPPETS_DIR
-  const snippetFiles = path.join(snippetsDir, 'snippets')
-  // A VM's user data holds its pairing secret, TLS key or SSH host key:
-  // only Mason's user (which writes it) and root (Proxmox) may read it.
-  // The directories are in that user's home, so they are made as the
-  // user: a link planted there reaches nothing the user could not.
-  await context.run('mkdir', ['-p', '-m', '700', snippetFiles], AS_USER)
-  await context.run('chmod', ['700', snippetsDir, snippetFiles], AS_USER)
+  const snippetsDir = snippetDirs(context)
   if (!info.snippets) {
     // Storage is cluster-wide: a second node adds itself to the list.
-    const existing = (
-      await pvesh<Array<{ storage: string; nodes?: string }>>(context, [
-        'get',
-        '/storage',
-      ])
+    let existing = (
+      await pvesh<Array<{ storage: string; nodes?: string; path?: string }>>(
+        context,
+        ['get', '/storage'],
+      )
     ).find((entry) => entry.storage === SNIPPETS_STORAGE)
+    // One at an earlier path (in Mason's user's home, where that user
+    // could put a link for Proxmox to read as root) is made again at
+    // root's own, for the same nodes.
+    if (existing != null && existing.path !== snippetsDir) {
+      await context.run('pvesm', ['remove', SNIPPETS_STORAGE])
+      steps.push(`Removed the storage ${SNIPPETS_STORAGE} at ${existing.path}`)
+      const nodes = (existing.nodes ?? '')
+        .split(',')
+        .filter((entry) => entry !== '' && entry !== node)
+      if (nodes.length > 0) {
+        await context.run('pvesm', [
+          'add',
+          'dir',
+          SNIPPETS_STORAGE,
+          '--path',
+          snippetsDir,
+          '--content',
+          'snippets',
+          '--nodes',
+          nodes.join(','),
+        ])
+        existing = {
+          storage: SNIPPETS_STORAGE,
+          nodes: nodes.join(','),
+          path: snippetsDir,
+        }
+      } else existing = undefined
+    }
     if (existing == null) {
       await context.run('pvesm', [
         'add',
@@ -380,7 +510,8 @@ export async function proxmoxSetup(
   return { steps }
 }
 
-async function hashOf(
+/** A file's digest, in hex. */
+export async function hashOf(
   file: string,
   hash: 'sha256' | 'sha512',
 ): Promise<string> {
@@ -449,35 +580,50 @@ export async function proxmoxTemplate(
     steps.push(
       `${file} is already in ${path.dirname(image)} and matches ${distro.sums.file}`,
     )
-  const vmid = Number(
-    await pvesh<string | number>(context, ['get', '/cluster/nextid']),
-  )
-  await context.run('qm', [
-    'create',
-    String(vmid),
-    '--name',
-    distro.template,
-    '--pool',
-    PROXMOX_POOL,
-    '--tags',
-    MASON_TAG,
-    '--ostype',
-    'l26',
-    '--scsihw',
-    'virtio-scsi-pci',
-    '--scsi0',
-    `${storage}:0,import-from=${image}`,
-    '--ide2',
-    `${storage}:cloudinit`,
-    '--agent',
-    'enabled=1',
-    '--vga',
-    'std',
-    '--net0',
-    `virtio,bridge=${bridge}`,
-    '--boot',
-    'order=scsi0',
-  ])
+  const qmCreate = async (vmid: number): Promise<void> => {
+    await context.run('qm', [
+      'create',
+      String(vmid),
+      '--name',
+      distro.template,
+      '--pool',
+      PROXMOX_POOL,
+      '--tags',
+      MASON_TAG,
+      '--ostype',
+      'l26',
+      '--scsihw',
+      'virtio-scsi-pci',
+      '--scsi0',
+      `${storage}:0,import-from=${image}`,
+      '--ide2',
+      `${storage}:cloudinit`,
+      '--agent',
+      'enabled=1',
+      '--vga',
+      'std',
+      '--net0',
+      `virtio,bridge=${bridge}`,
+      '--boot',
+      'order=scsi0',
+    ])
+  }
+  // Proxmox gives the same next ID to callers that ask together (the
+  // worker's own clones): an ID taken meanwhile is asked for again, and a
+  // create that failed made nothing to remove.
+  let vmid = 0
+  for (let attempt = 1; ; attempt++) {
+    vmid = Number(
+      await pvesh<string | number>(context, ['get', '/cluster/nextid']),
+    )
+    try {
+      await qmCreate(vmid)
+      break
+    } catch (error) {
+      const said = `${(error as { stderr?: string }).stderr ?? ''} ${(error as Error).message}`
+      if (attempt >= 3 || !/already exists/i.test(said)) throw error
+    }
+  }
   try {
     await context.run('qm', ['template', String(vmid)])
   } catch (error) {

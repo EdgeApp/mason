@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'mocha'
+import { softnetReady } from '../vmhost/softnet.js'
 import {
+  installSoftnet,
   newestCommandLineTools,
   perform,
   Refused,
@@ -19,6 +26,34 @@ import {
 } from './catalog.js'
 import { systemContext } from './server.js'
 
+const sha256 = (data: Buffer): string =>
+  createHash('sha256').update(data).digest('hex')
+
+/** A softnet release of a one-line program, packed as the real one is. */
+function softnetRelease(root: string): {
+  release: NonNullable<HelperContext['softnetRelease']>
+  tarball: Buffer
+} {
+  const dir = path.join(root, 'release')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(path.join(dir, 'softnet'), '#!/bin/sh\nexit 0\n', {
+    mode: 0o755,
+  })
+  writeFileSync(path.join(dir, 'README.md'), 'softnet\n')
+  const file = path.join(root, 'softnet.tar.gz')
+  execFileSync('tar', ['-czf', file, '-C', dir, 'softnet', 'README.md'])
+  const tarball = readFileSync(file)
+  return {
+    release: {
+      version: '0.26.0',
+      url: 'https://softnet.test/0.26.0/softnet.tar.gz',
+      tarballSha256: sha256(tarball),
+      binarySha256: sha256(readFileSync(path.join(dir, 'softnet'))),
+    },
+    tarball,
+  }
+}
+
 /** A Mac without Homebrew: every command is recorded, git and brew simulated. */
 class BrewMac {
   readonly root = mkdtempSync(
@@ -26,6 +61,12 @@ class BrewMac {
   )
   readonly prefix = path.join(this.root, 'homebrew')
   readonly home = path.join(this.root, 'home')
+  /** Where the helper keeps softnet: support/softnet. */
+  readonly softnetDir = path.join(this.root, 'support', 'softnet')
+  readonly softnet = softnetRelease(this.root)
+  /** What the release's URL answers. */
+  softnetBody: Buffer = this.softnet.tarball
+  softnetFetches = 0
   readonly calls: Array<{
     command: string
     args: string[]
@@ -70,6 +111,14 @@ class BrewMac {
         applications: path.join(this.root, 'Applications'),
         work: path.join(this.root, 'work'),
         homebrew: this.prefix,
+        softnet: this.softnetDir,
+      },
+      softnetRelease: this.softnet.release,
+      fetch: async (url): Promise<Response> => {
+        if (url !== this.softnet.release.url)
+          return new Response('', { status: 404 })
+        this.softnetFetches += 1
+        return new Response(new Uint8Array(this.softnetBody))
       },
       run: async (
         command,
@@ -143,6 +192,9 @@ class BrewMac {
             return { stdout: '2.43.0\n', stderr: '' }
           case 'chown':
           case 'chmod':
+            return ok
+          case 'tar':
+            execFileSync('tar', args, { stdio: 'pipe' })
             return ok
           default:
             return fail(`${command} is not on this Mac`)
@@ -490,7 +542,11 @@ describe('Homebrew through the helper', () => {
       tartVersion: '2.43.0',
       homebrew: '7.0.20',
       homebrewInstalled: true,
-      steps: ['Trusted openai/tools/softnet', 'Installed openai/tools/tart'],
+      steps: [
+        'Trusted openai/tools/softnet',
+        'Installed openai/tools/tart',
+        `Installed softnet 0.26.0 in ${mac.softnetDir}, set-user-ID root`,
+      ],
     })
     const lines = mac.lines()
     const at = (pattern: RegExp): number =>
@@ -500,14 +556,17 @@ describe('Homebrew through the helper', () => {
       at(/trust --formula openai\/tools\/softnet$/) <
         at(/install .*openai\/tools\/tart/),
     )
-    assert.equal(lines.at(-1), '$PREFIX/bin/tart --version')
+    assert(at(/^\$PREFIX\/bin\/tart --version$/) < at(/^tar -xzof /))
     assert.deepEqual(mac.installed, ['openai/tools/tart'])
     assert(
       mac.calls
         .slice(at(/^git clone/))
         .every(
           (call) =>
-            call.asUser || call.command === 'chown' || call.command === 'chmod',
+            call.asUser ||
+            call.command === 'chown' ||
+            call.command === 'chmod' ||
+            call.command === 'tar',
         ),
     )
   })
@@ -544,6 +603,7 @@ describe('Homebrew through the helper', () => {
         'Could not trust openai/tools/softnet yet: Error: No available tap openai/tools.',
         'Trusted openai/tools/softnet, which Homebrew refused untrusted',
         'Installed openai/tools/tart',
+        `Installed softnet 0.26.0 in ${mac.softnetDir}, set-user-ID root`,
       ],
     })
     assert(!mac.lines().some((line) => line.startsWith('git ')))
@@ -576,5 +636,98 @@ describe('Homebrew through the helper', () => {
       perform('tart.install', {}, context),
       /Tart was installed but does not run: .*No such file/,
     )
+  })
+
+  it('U1.14 installs softnet set-user-ID in its own directory, keeps it unchanged, and replaces a changed one', async () => {
+    const mac = new BrewMac()
+    const owner = process.getuid?.() ?? 0
+    const program = path.join(mac.softnetDir, 'softnet')
+    assert.equal(softnetReady(mac.softnetDir, owner), false)
+    assert.equal(
+      await installSoftnet(mac.context()),
+      `Installed softnet 0.26.0 in ${mac.softnetDir}, set-user-ID root`,
+    )
+    assert.equal(lstatSync(program).mode & 0o7777, 0o4755)
+    assert.equal(softnetReady(mac.softnetDir, owner), true)
+    // Root's own elsewhere: another account's program is not ready.
+    assert.equal(softnetReady(mac.softnetDir, owner + 1), false)
+    assert.equal(
+      sha256(readFileSync(program)),
+      mac.softnet.release.binarySha256,
+    )
+    // Its scratch is gone.
+    assert.deepEqual(readdirSync(path.join(mac.root, 'work')), [])
+    assert.equal(
+      await installSoftnet(mac.context()),
+      `softnet 0.26.0 is already in ${mac.softnetDir}`,
+    )
+    assert.equal(mac.softnetFetches, 1)
+    // A program changed in place, or without its set-user-ID bit, is installed again.
+    writeFileSync(program, 'changed')
+    assert.match(await installSoftnet(mac.context()), /^Installed softnet/)
+    chmodSync(program, 0o755)
+    assert.equal(softnetReady(mac.softnetDir, owner), false)
+    assert.match(await installSoftnet(mac.context()), /^Installed softnet/)
+    assert.equal(
+      sha256(readFileSync(program)),
+      mac.softnet.release.binarySha256,
+    )
+    assert.equal(softnetReady(mac.softnetDir, owner), true)
+    assert.equal(mac.softnetFetches, 3)
+  })
+
+  it('U1.15 refuses a softnet release or program that does not match the pin, and installs none', async () => {
+    const mac = new BrewMac()
+    mac.softnetBody = Buffer.from('not the release')
+    await assert.rejects(
+      installSoftnet(mac.context()),
+      /softnet\.tar\.gz does not match Mason's pin: sha256 [0-9a-f]{64}/,
+    )
+    assert(!mac.lines().some((line) => line.startsWith('tar ')))
+    const wrongProgram = new BrewMac()
+    const context = wrongProgram.context()
+    context.softnetRelease = {
+      ...wrongProgram.softnet.release,
+      binarySha256: '0'.repeat(64),
+    }
+    await assert.rejects(
+      installSoftnet(context),
+      /The softnet program in .* does not match Mason's pin/,
+    )
+    const unreachable = new BrewMac()
+    const offline = unreachable.context()
+    offline.fetch = async (): Promise<Response> =>
+      new Response('', { status: 503 })
+    await assert.rejects(
+      installSoftnet(offline),
+      /softnet 0\.26\.0 could not be downloaded: .* answered 503/,
+    )
+    for (const each of [mac, wrongProgram, unreachable]) {
+      assert(!existsSync(path.join(each.softnetDir, 'softnet')))
+      assert.deepEqual(readdirSync(each.softnetDir), [])
+      assert.deepEqual(readdirSync(path.join(each.root, 'work')), [])
+    }
+  })
+
+  it('U1.16 refuses a softnet directory that is a link or another account can change', async () => {
+    const linked = new BrewMac()
+    const elsewhere = path.join(linked.root, 'elsewhere')
+    mkdirSync(path.dirname(linked.softnetDir))
+    mkdirSync(elsewhere)
+    symlinkSync(elsewhere, linked.softnetDir)
+    await assert.rejects(
+      installSoftnet(linked.context()),
+      /softnet is not root's own directory/,
+    )
+    assert.deepEqual(readdirSync(elsewhere), [])
+    const writable = new BrewMac()
+    mkdirSync(path.dirname(writable.softnetDir))
+    chmodSync(path.dirname(writable.softnetDir), 0o777)
+    await assert.rejects(
+      installSoftnet(writable.context()),
+      /support is not root's own directory/,
+    )
+    assert(!existsSync(writable.softnetDir))
+    assert.equal(linked.softnetFetches + writable.softnetFetches, 0)
   })
 })
