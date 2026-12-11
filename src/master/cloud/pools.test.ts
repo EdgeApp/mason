@@ -321,7 +321,7 @@ export async function work(ctx: Stage) {
     assert.match(
       spec.userData,
       new RegExp(
-        `curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh -o /root/mason-install.sh\nbash /root/mason-install.sh --version ${version.replaceAll('.', '\\.')}\n`,
+        `curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh -o /root/mason-install.sh\n  bash /root/mason-install.sh --version ${version.replaceAll('.', '\\.')}\n`,
       ),
     )
     assert(!spec.userData.includes('builds.example.test'))
@@ -803,7 +803,7 @@ export async function work(ctx: Stage) {
     assert.equal(cloud.created.length, created + 1)
     assert.match(
       cloud.created.at(-1)!.userData,
-      /releases\/latest\/download\/install\.sh -o \/root\/mason-install\.sh\nbash \/root\/mason-install\.sh --version 9\.9\.9\n/,
+      /releases\/latest\/download\/install\.sh -o \/root\/mason-install\.sh\n  bash \/root\/mason-install\.sh --version 9\.9\.9\n/,
     )
     gitHub = { repository: 'EdgeApp/mason', version }
     assets = releaseAssets
@@ -921,7 +921,7 @@ export async function work(ctx: Stage) {
       assert.match(
         spec.userData,
         new RegExp(
-          `curl -fsSL https://github.com/[\\w.-]+/[\\w.-]+/releases/latest/download/install.sh -o /root/mason-install.sh\nbash /root/mason-install.sh --version 9\\.9\\.8\n`,
+          `curl -fsSL https://github.com/[\\w.-]+/[\\w.-]+/releases/latest/download/install.sh -o /root/mason-install.sh\n  bash /root/mason-install.sh --version 9\\.9\\.8\n`,
         ),
       )
       assert.match(spec.userData, /# Mason 9\.9\.8/)

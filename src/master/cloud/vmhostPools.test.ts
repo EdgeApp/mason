@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { pinnedFetch } from '../../node/pinnedFetch.js'
@@ -16,6 +25,7 @@ import { MASTER_SESSION_COOKIE } from '../auth.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
   cloudArea,
+  installRelease,
   poolMakesMacs,
   poolPlatform,
   providerLabel,
@@ -200,6 +210,56 @@ describe('VM host pools', function () {
     assert.equal(
       providerLabel('mason-pool-x-1', 'tart'),
       'Tart: mason-pool-x-1',
+    )
+  })
+
+  it('U4.19 a machine that already runs the release, a clone of its pool’s snapshot, does not download it again', () => {
+    const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'install-')))
+    // A curl that only says it was asked: no GitHub in a test.
+    mkdirSync(path.join(home, 'bin'))
+    writeFileSync(
+      path.join(home, 'bin/curl'),
+      `#!/bin/sh\necho curl >> "${home}/asked"\nexit 22\n`,
+      { mode: 0o755 },
+    )
+    const install = (): { code: number | null; stdout: string } => {
+      const result = spawnSync(
+        '/bin/bash',
+        [
+          '-c',
+          `set -euo pipefail\n${installRelease({ repository: 'EdgeApp/mason', version: '2.5.0' }, true)}`,
+        ],
+        {
+          env: { HOME: home, PATH: `${home}/bin:/usr/bin:/bin` },
+          encoding: 'utf8',
+        },
+      )
+      return { code: result.status, stdout: result.stdout }
+    }
+    // A new VM downloads install.sh.
+    assert.notEqual(install().code, 0)
+    assert.equal(readFileSync(path.join(home, 'asked'), 'utf8'), 'curl\n')
+    // A clone already has it: nothing is asked of GitHub.
+    const app = path.join(home, '.mason/app')
+    mkdirSync(path.join(app, '2.5.0/bin'), { recursive: true })
+    writeFileSync(path.join(app, '2.5.0/bin/mason'), '#!/bin/sh\n', {
+      mode: 0o755,
+    })
+    symlinkSync('2.5.0', path.join(app, 'current'))
+    assert.deepEqual(install(), {
+      code: 0,
+      stdout: 'Mason 2.5.0 is already installed\n',
+    })
+    assert.equal(readFileSync(path.join(home, 'asked'), 'utf8'), 'curl\n')
+    // Another release is installed over it.
+    const other = installRelease(
+      { repository: 'EdgeApp/mason', version: '2.6.0' },
+      false,
+    )
+    assert.match(other, /readlink "\/opt\/mason\/current"/)
+    assert.match(
+      other,
+      /\n {2}bash \/root\/mason-install\.sh --version 2\.6\.0\n/,
     )
   })
 

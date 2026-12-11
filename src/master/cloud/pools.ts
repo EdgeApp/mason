@@ -431,6 +431,26 @@ export interface PoolsOptions {
 /** The GitHub release a machine installs Mason from. */
 type Installer = { repository: string; version: string }
 
+/**
+ * Installs a release with its install.sh, unless the machine already runs
+ * it, as a clone of its pool's snapshot does. install.sh reads the release
+ * from GitHub's API, whose limit for requests without a token (60 an hour)
+ * every machine behind one address shares: a VM host's VMs, and the rest
+ * of its site.
+ */
+export function installRelease(installer: Installer, user: boolean): string {
+  const prefix = user ? '$HOME/.mason/app' : '/opt/mason'
+  const file = user ? '~/mason-install.sh' : '/root/mason-install.sh'
+  const version = installer.version
+  return `if [ "$(readlink "${prefix}/current" 2>/dev/null)" = '${version}' ] && [ -x "${prefix}/${version}/bin/mason" ]; then
+  echo "Mason ${version} is already installed"
+else
+  curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o ${file}
+  bash ${file} ${user ? '--user ' : ''}--version ${version}
+  rm -f ${file}
+fi`
+}
+
 /** A release's asset names from the GitHub API (public repositories need no token). */
 async function gitHubReleaseAssets(
   repository: string,
@@ -1027,17 +1047,15 @@ export class Pools {
   }
 
   /**
-   * First-boot data: install the master's own release of Mason from GitHub,
-   * then pair with the material the master made.
+   * First-boot data: install the master's own release of Mason from GitHub
+   * (a clone of the pool's snapshot already has it), then pair with the
+   * material the master made.
    */
   userData(installer: Installer, pairing: string, slots: number): string {
     const port = this.options.linkPort ?? 9310
-    const install = `curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o /root/mason-install.sh
-bash /root/mason-install.sh --version ${installer.version}`
     return `#!/bin/bash
 set -euo pipefail
-${install}
-rm -f /root/mason-install.sh
+${installRelease(installer, false)}
 umask 077
 cat > /root/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
@@ -1076,11 +1094,12 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
   /**
    * A macOS VM's first boot, run over SSH as the image's account (who has
    * passwordless sudo): Mason installed for the user from the master's
-   * GitHub release, then the worker installed as a LaunchAgent, with the
-   * privileged helper. A VM made from the pool's snapshot still runs the
-   * worker it retired with: it is stopped first, and the install waits
-   * until launchd has let it go, since a bootstrap straight after a
-   * bootout fails with "Bootstrap failed: 5".
+   * GitHub release (a clone of the pool's snapshot already has it), then
+   * the worker installed as a LaunchAgent, with the privileged helper. A
+   * VM made from the pool's snapshot still runs the worker it retired
+   * with: it is stopped first, and the install waits until launchd has let
+   * it go, since a bootstrap straight after a bootout fails with
+   * "Bootstrap failed: 5".
    */
   macUserData(installer: Installer, pairing: string, slots: number): string {
     const port = this.options.linkPort ?? 9310
@@ -1095,9 +1114,7 @@ if launchctl print "$worker" >/dev/null 2>&1; then
 fi
 mkdir -p ~/.mason
 chmod 700 ~/.mason
-curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o ~/mason-install.sh
-bash ~/mason-install.sh --user --version ${installer.version}
-rm -f ~/mason-install.sh
+${installRelease(installer, true)}
 umask 077
 cat > ~/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
