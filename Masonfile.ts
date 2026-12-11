@@ -79,10 +79,12 @@ export async function buildCli(ctx: Stage): Promise<void> {
 }
 
 /**
- * Uploads both archive families with `gh release create`, the same arguments
- * `releaseCreateArgs` uses: title and notes `Mason <version>`, tag
- * `v<version>`, and a prerelease is never latest. `GH_TOKEN` is the
- * project's `GITHUB_TOKEN` secret, which this stage declares.
+ * Uploads both archive families to the GitHub release `v<version>`, tagged
+ * at the run's commit, with title and notes `Mason <version>`; a prerelease
+ * is never latest. `src/release/githubPublish.ts` publishes over GitHub's
+ * REST API with Node alone (no gh, no build): it creates a draft, uploads
+ * every file, then publishes it. `GH_TOKEN` is the project's `GITHUB_TOKEN`
+ * secret, which this stage declares.
  */
 export async function publishGitHub(ctx: Stage): Promise<void> {
   await ctx.unstash('mason')
@@ -114,18 +116,20 @@ export async function publishGitHub(ctx: Stage): Promise<void> {
     throw new Error('package.json names no masonReleases repository')
   const { version, prerelease } = askedVersion(pkg.version, ctx.run.params)
   await ctx.exec(
-    'gh',
+    'node',
     [
-      'release',
-      'create',
-      `v${version}`,
+      'src/release/githubPublish.ts',
       '--repo',
       pkg.masonReleases,
+      '--tag',
+      `v${version}`,
+      '--target',
+      ctx.run.commit,
       '--title',
       `Mason ${version}`,
       '--notes',
       `Mason ${version}`,
-      ...(prerelease ? ['--prerelease', '--latest=false'] : []),
+      ...(prerelease ? ['--prerelease'] : []),
       ...masonTarballs,
       ...sums,
       ...cliTarballs,
@@ -177,7 +181,7 @@ export function setup(m: Setup): void {
         w.stage('github', {
           needs: [mason, cli],
           on: onMac,
-          tools: { brew: ['gh'] },
+          tools: { node: tools.node },
           secrets: ['GITHUB_TOKEN'],
           timeout: '1h',
           run: publishGitHub,
