@@ -37,6 +37,9 @@ export interface VncView {
 
 type VncTarget = Awaited<ReturnType<Pools['vnc']>>
 
+/** The sentence that refuses screen sharing without an API key. */
+const NEEDS_KEY = 'Screen sharing needs an API key: Authorization: Bearer <key>'
+
 /** The token of an `Authorization: Bearer` header. */
 const bearer = (header: string | undefined): string | undefined =>
   header == null ? undefined : /^Bearer (\S+)$/.exec(header)?.[1]
@@ -61,7 +64,7 @@ export async function vncCaller(
   if (key == null)
     return {
       status: 401,
-      message: 'Screen sharing needs an API key: Authorization: Bearer <key>',
+      message: NEEDS_KEY,
     }
   let actor: Actor
   try {
@@ -159,11 +162,19 @@ export function serveVnc(
 
 /**
  * `GET /api/v2/vnc/<pool>/<machine>`: a pool machine's VNC password, for
- * the client that then opens the WebSocket on the same path. Managers only
- * (`nodes.change`).
+ * the client that then opens the WebSocket on the same path. Managers' API
+ * keys only (`nodes.change`): like the upgrade, a browser session's cookie
+ * is refused.
  */
 export function vncApi(master: Master): Router {
   const router = Router()
+  router.use('/api/v2/vnc', (req, res, next) => {
+    if (req.get('authorization') == null) {
+      res.status(401).json({ error: NEEDS_KEY })
+      return
+    }
+    next()
+  })
   router.use('/api/v2/vnc', authenticate(master))
   router.get(
     '/api/v2/vnc/:pool/:machine',

@@ -1,6 +1,8 @@
 import {
+  cloneIdentity,
   LINUX_IDENTITY_RESET,
   LINUX_MACHINE_ID_RESET,
+  MACOS_UPDATE_PROMPTS_OFF,
 } from '../../vmhost/identity.js'
 import {
   VmHostCapacity,
@@ -113,18 +115,28 @@ export class VmHostProvider implements CloudProvider {
       return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
     const setup: { error?: string } = {}
     this.setups.set(spec.name, setup)
-    void this.host
-      .provision(spec.name, spec.userData, { asRoot: made.os !== 'darwin' })
-      .then(
-        (result) => {
-          if (result.code === 0) this.setups.delete(spec.name)
-          else
-            setup.error = `Its first-boot script exited ${result.code}: ${lastLine(result.output)}`
-        },
-        (error: unknown) => {
-          setup.error = `Its first-boot script did not run: ${(error as Error).message}`
-        },
-      )
+    // An identity of its own first (and, on a Mac, no update prompts on
+    // its screen), then its first-boot script.
+    const os = made.os ?? 'linux'
+    const asRoot = os !== 'darwin'
+    const prelude =
+      cloneIdentity(os, spec.name) +
+      (os === 'darwin' ? MACOS_UPDATE_PROMPTS_OFF : '')
+    void (async (): Promise<void> => {
+      const named = await this.host.provision(spec.name, prelude, { asRoot })
+      if (named.code !== 0) {
+        setup.error = `Its identity could not be set (${named.code}): ${lastLine(named.output)}`
+        return
+      }
+      const result = await this.host.provision(spec.name, spec.userData, {
+        asRoot,
+      })
+      if (result.code === 0) this.setups.delete(spec.name)
+      else
+        setup.error = `Its first-boot script exited ${result.code}: ${lastLine(result.output)}`
+    })().catch((error: unknown) => {
+      setup.error = `Its first-boot script did not run: ${(error as Error).message}`
+    })
     return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
   }
 

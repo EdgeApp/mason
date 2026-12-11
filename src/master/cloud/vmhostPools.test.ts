@@ -3,14 +3,16 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import { pinnedFetch } from '../../node/pinnedFetch.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeTart } from '../../test/fakeTart.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
 import { VmHost } from '../../vmhost/host.js'
 import type { HostResources } from '../../vmhost/capacity.js'
-import { LINUX_IDENTITY_RESET } from '../../vmhost/identity.js'
+import { cloneIdentity, LINUX_IDENTITY_RESET } from '../../vmhost/identity.js'
 import { version } from '../../version.js'
 import type { TartFacts, VmHostFacts } from '../../shared/api/vmHosts.js'
+import { MASTER_SESSION_COOKIE } from '../auth.js'
 import type { RemoteVmHost } from '../vmhosts.js'
 import {
   cloudArea,
@@ -374,7 +376,16 @@ export async function work(ctx: Stage) {
         [spec.image, spec.from, spec.cpus, spec.memoryGb, spec.diskGb],
         ['ubuntu', undefined, 2, 2, 20],
       )
-      const boot = fake.scripts[0]!
+      // An identity of its own, then its first boot, both as root.
+      const [named, boot] = fake.scripts as [
+        (typeof fake.scripts)[0],
+        (typeof fake.scripts)[0],
+      ]
+      assert.deepEqual(
+        [named.script, named.asRoot],
+        [cloneIdentity('linux', spec.name), true],
+      )
+      assert.equal(fake.vms.get(spec.name)!.hostName, spec.name)
       assert.equal(boot.asRoot, true)
       assert.match(boot.script, /bash \/root\/mason-install\.sh --version /)
       assert.match(boot.script, /mason worker --install --pairing-file /)
@@ -402,6 +413,25 @@ export async function work(ctx: Stage) {
         (await c.api('GET', `/api/v2/vnc/linux-local/${spec.name}`)).json
           .password,
         `vnc-${spec.name}`,
+      )
+      // A signed-in browser's cookie is refused, like the upgrade's.
+      const admin = c.master
+        .master!.database.db.prepare(
+          "SELECT id FROM accounts WHERE role='admin' LIMIT 1",
+        )
+        .get() as { id: number }
+      const browser = await pinnedFetch(
+        `${c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')}/api/v2/vnc/linux-local/${row.id}`,
+        {
+          headers: {
+            cookie: `${MASTER_SESSION_COOKIE}=${c.master.master!.auth.start(admin.id, '127.0.0.1').token}`,
+          },
+        },
+        c.master.identity.pin,
+      )
+      assert.deepEqual(
+        [browser.status, ((await browser.json()) as { error: string }).error],
+        [401, 'Screen sharing needs an API key: Authorization: Bearer <key>'],
       )
       const missing = await c.api('GET', '/api/v2/vnc/linux-local/999')
       assert.deepEqual(

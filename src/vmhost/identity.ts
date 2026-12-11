@@ -41,3 +41,66 @@ R="\${MASON_IDENTITY_ROOT:-}"
 rm -f "$R/var/lib/dbus/machine-id"
 sync
 `
+
+/**
+ * Gives a VM cloned on a Tart host an identity of its own, before its
+ * first-boot script runs: a clone of a base image boots with the image's
+ * machine ID and host name, so machines up at once would share them.
+ *
+ * - Linux (run as root): a new random `/etc/machine-id` (D-Bus reads it
+ *   once its own copy is gone), and the VM's name as its host name, in
+ *   `/etc/hostname` and on `/etc/hosts`' `127.0.1.1` line, so `sudo` still
+ *   resolves it.
+ * - macOS (run as the image's admin, with `sudo`): the VM's name as its
+ *   host, local host and computer name.
+ *
+ * The name is cut to 63 characters, a host name's limit. A name that is
+ * not letters, digits and dashes changes no host name. `MASON_IDENTITY_ROOT`
+ * prefixes every Linux path and leaves the running host name alone, for
+ * tests.
+ */
+export function cloneIdentity(os: 'linux' | 'darwin', name: string): string {
+  const host = /^[A-Za-z0-9-]+$/.test(name)
+    ? name.slice(0, 63).replace(/-+$/, '')
+    : undefined
+  if (os === 'darwin')
+    return host == null
+      ? 'true\n'
+      : `set -eu
+for key in HostName LocalHostName ComputerName; do
+  sudo -n scutil --set "$key" '${host}'
+done
+`
+  const naming =
+    host == null
+      ? ''
+      : `printf '%s\\n' '${host}' > "$R/etc/hostname"
+if [ -f "$R/etc/hosts" ]; then
+  awk -v n='${host}' '$1 == "127.0.1.1" { next } { print } END { print "127.0.1.1 " n }' "$R/etc/hosts" > "$R/etc/hosts.mason"
+  cat "$R/etc/hosts.mason" > "$R/etc/hosts"
+  rm -f "$R/etc/hosts.mason"
+fi
+if [ -z "$R" ]; then
+  hostnamectl set-hostname '${host}' 2>/dev/null || hostname '${host}'
+fi
+`
+  return `set -eu
+R="\${MASON_IDENTITY_ROOT:-}"
+od -An -N16 -tx1 /dev/urandom | tr -d ' \\n' > "$R/etc/machine-id.mason"
+echo >> "$R/etc/machine-id.mason"
+mv "$R/etc/machine-id.mason" "$R/etc/machine-id"
+rm -f "$R/var/lib/dbus/machine-id"
+${naming}`
+}
+
+/**
+ * Keeps Software Update's prompts off a macOS VM's screen, run as the
+ * image's admin with `sudo`: once its background scan finds an update,
+ * Setup Assistant opens its full-screen update pane at the next login, over
+ * the desktop screen sharing shows. Updates are no longer downloaded on
+ * their own, and a Setup Assistant already open is quit. A clone of the VM's
+ * snapshot logs in to its desktop.
+ */
+export const MACOS_UPDATE_PROMPTS_OFF = `sudo -n defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
+pkill -x 'Setup Assistant' || true
+`

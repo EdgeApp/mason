@@ -12,7 +12,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
 import { WorkerRuntime } from '../worker/stage.js'
-import { LINUX_IDENTITY_RESET } from './identity.js'
+import { cloneIdentity, LINUX_IDENTITY_RESET } from './identity.js'
 
 const root = (): string =>
   mkdtempSync(
@@ -130,5 +130,64 @@ describe('Clone identity', () => {
       remaining: [],
     })
     assert.equal(calls, 3)
+  })
+
+  it('U4.17 gives a Linux clone a new machine ID and its name as host name, on /etc/hosts too', () => {
+    const dir = guest()
+    writeFileSync(
+      path.join(dir, 'etc/hosts'),
+      '127.0.0.1 localhost\n127.0.1.1 ubuntu\n::1 ip6-localhost\n',
+    )
+    const name = 'mason-pool-2aff45d3c6-linux-local-28'
+    const run = (): { code: number | null; stderr: string } => {
+      const result = spawnSync(
+        '/bin/bash',
+        ['-c', cloneIdentity('linux', name)],
+        {
+          env: { MASON_IDENTITY_ROOT: dir, PATH: '/usr/bin:/bin' },
+          encoding: 'utf8',
+        },
+      )
+      return { code: result.status, stderr: result.stderr }
+    }
+    assert.deepEqual(run(), { code: 0, stderr: '' })
+    const first = read(dir, 'etc/machine-id')
+    assert.match(first, /^[0-9a-f]{32}\n$/)
+    assert.notEqual(first, 'b0c1d2e3f4\n')
+    assert(!existsSync(path.join(dir, 'var/lib/dbus/machine-id')))
+    assert.equal(read(dir, 'etc/hostname'), `${name}\n`)
+    assert.equal(
+      read(dir, 'etc/hosts'),
+      `127.0.0.1 localhost\n::1 ip6-localhost\n127.0.1.1 ${name}\n`,
+    )
+    // Each run is a new machine; the hosts line is not repeated.
+    assert.deepEqual(run(), { code: 0, stderr: '' })
+    assert.notEqual(read(dir, 'etc/machine-id'), first)
+    assert.equal(
+      read(dir, 'etc/hosts')
+        .split('\n')
+        .filter((line) => /^127\.0\.1\.1 /.test(line)).length,
+      1,
+    )
+    assert(!existsSync(path.join(dir, 'etc/hosts.mason')))
+    assert(!existsSync(path.join(dir, 'etc/machine-id.mason')))
+  })
+
+  it('U4.18 names a macOS clone with scutil, cuts a long name to 63 characters, and names nothing it cannot', () => {
+    const mac = cloneIdentity('darwin', 'mason-pool-2aff45d3c6-mac-local-27')
+    assert.match(mac, /for key in HostName LocalHostName ComputerName; do/)
+    assert.match(
+      mac,
+      /sudo -n scutil --set "\$key" 'mason-pool-2aff45d3c6-mac-local-27'/,
+    )
+    const long = `${'a'.repeat(62)}-b`
+    assert.match(
+      cloneIdentity('darwin', long),
+      new RegExp(`'${'a'.repeat(62)}'`),
+    )
+    assert.equal(cloneIdentity('darwin', "x'; rm -rf /"), 'true\n')
+    const linux = cloneIdentity('linux', 'bad name')
+    assert.match(linux, /machine-id/)
+    assert.doesNotMatch(linux, /hostname/)
   })
 })

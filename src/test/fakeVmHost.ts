@@ -32,6 +32,8 @@ export interface FakeVm {
   mac: string
   ip: string
   machineId: string
+  /** The host name its clone identity gave it. */
+  hostName?: string
   /** The worker its first-boot script started. */
   node?: RunningNode
 }
@@ -55,6 +57,8 @@ export class FakeVmHost {
   failSetup: string | undefined
   /** The identity reset fails. */
   failReset = false
+  /** Set to fail each clone identity script with this output. */
+  failIdentity: string | undefined
   /** The workers it boots clear their own machine ID on `node.scrub` with `clone`. */
   workerResets = false
   readonly fingerprint = 'fake-vm-host'
@@ -150,6 +154,14 @@ export class FakeVmHost {
     if (script === LINUX_MACHINE_ID_RESET) {
       if (this.failReset) return { code: 1, output: 'read-only file system\n' }
       vm.machineId = ''
+      return { code: 0, output: '' }
+    }
+    // A clone's own identity: a new machine ID and its name as host name.
+    if (script.includes('/etc/machine-id.mason') || script.includes('scutil')) {
+      if (this.failIdentity != null)
+        return { code: 1, output: this.failIdentity }
+      vm.machineId = this.random()
+      vm.hostName = name
       return { code: 0, output: '' }
     }
     // A test machine's first-boot script: nothing here runs it.
