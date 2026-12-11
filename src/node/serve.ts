@@ -61,6 +61,9 @@ import type { NodeRegistry } from '../master/nodes.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
+import { systemRun } from '../worker/system/index.js'
+import { canHostVms, VmHost } from '../vmhost/host.js'
+import { TartCli } from '../vmhost/tart.js'
 import { workerApp, workerSessionKey } from '../worker/web.js'
 import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
 import {
@@ -210,6 +213,7 @@ export interface NodeOptions {
     | 'helperWatchMs'
     | 'home'
     | 'reconnectGraceMs'
+    | 'vmHost'
   >
 }
 
@@ -936,6 +940,24 @@ export async function startNode(
         // An update waits for a WebDriverAgent build too.
         wdaBusy: (): boolean => testDevicesNode.wdaBusy(),
         log,
+        // A Mac with Apple silicon hosts Tart VMs as the worker's user.
+        ...(options.workerOptions?.vmHost === undefined && canHostVms()
+          ? {
+              vmHost: new VmHost({
+                dir: path.join(workerDir, 'vmhost'),
+                tart: new TartCli({
+                  run: options.workerOptions?.systemRun ?? systemRun,
+                }),
+                brew: (): boolean =>
+                  existsSync('/opt/homebrew/bin/brew') ||
+                  existsSync('/usr/local/bin/brew'),
+              }),
+            }
+          : {}),
+        // A helper of its own, for a node beside another Mason's.
+        ...(process.env.MASON_HELPER_SOCKET == null
+          ? {}
+          : { helperSocket: process.env.MASON_HELPER_SOCKET }),
         ...options.workerOptions,
       })
       await worker.start()

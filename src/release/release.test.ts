@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import {
   chmodSync,
   cpSync,
@@ -3411,6 +3411,54 @@ describe('Releases, install.sh and updates', function () {
       const root0 = io({ system: () => fake(0) })
       assert.equal(await nodeMain(['helper'], root0), 1)
       assert.match(root0.errors.join('\n'), /Usage: mason helper --user <name>/)
+    })
+
+    it('U3.9 mason helper serves at the socket, key file and work directory it is given', async () => {
+      const dir = mkdtempSync(path.join(root(), 'helper-at-'))
+      const socket = path.join(dir, 'run', 'helper.sock')
+      const keyFile = path.join(dir, 'master.pub')
+      let stop!: () => void
+      const stopped = new Promise<void>((resolve) => {
+        stop = resolve
+      })
+      const cli = io({
+        system: () =>
+          ({
+            euid: 0,
+            platform: 'darwin',
+            user: () => ({
+              uid: process.getuid!(),
+              gid: process.getgid!(),
+              home: dir,
+            }),
+          }) as unknown as ServiceSystem,
+        stopped: async () => await stopped,
+      })
+      const serving = nodeMain(
+        [
+          'helper',
+          '--user',
+          'mason',
+          '--socket',
+          socket,
+          '--key-file',
+          keyFile,
+          '--work',
+          path.join(dir, 'work'),
+        ],
+        cli,
+      )
+      const { publicKey } = generateKeyPairSync('ed25519')
+      const der = publicKey
+        .export({ type: 'spki', format: 'der' })
+        .toString('base64')
+      for (let tries = 0; !existsSync(socket) && tries < 200; tries++)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      await helperRequest(socket, 'key.set', { publicKey: der })
+      assert(existsSync(keyFile), 'the master key is kept where it was told')
+      stop()
+      assert.equal(await serving, 0)
+      assert.deepEqual(cli.lines, ['Mason helper serving mason'])
     })
 
     it('U9.14 mason releases list, add and current through the master', async () => {

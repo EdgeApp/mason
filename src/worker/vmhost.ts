@@ -1,0 +1,150 @@
+import type { Duplex } from 'node:stream'
+import { LinkError, streamDuplex, type MethodTable } from '../link/link.js'
+import type { TartInstallResult, VmHostFacts } from '../shared/api/vmHosts.js'
+import { CapacityError } from '../vmhost/capacity.js'
+import type { VmHost } from '../vmhost/host.js'
+
+/** What a worker gives its VM host's requests. */
+export interface VmHostService {
+  /** This node's VM host; none on a node that cannot host VMs. */
+  host: () => VmHost | undefined
+  /** Installs Tart (Homebrew first) through the helper, one install at a time. */
+  installTart: () => Promise<TartInstallResult>
+  /** After a VM came or went: the node reads its facts again and tells the master. */
+  changed: () => Promise<VmHostFacts | undefined>
+}
+
+const MAX_SCRIPT = 1024 * 1024
+
+function field(params: unknown, key: string): unknown {
+  return (params as Record<string, unknown> | null | undefined)?.[key]
+}
+
+function text(params: unknown, key: string, max = 200): string {
+  const value = field(params, key)
+  if (typeof value !== 'string' || value === '' || value.length > max)
+    throw new Error(`${key} must be a string`)
+  return value
+}
+
+function whole(params: unknown, key: string, min: number, max: number): number {
+  const value = field(params, key)
+  if (
+    !Number.isInteger(value) ||
+    (value as number) < min ||
+    (value as number) > max
+  )
+    throw new Error(`${key} must be a whole number from ${min} to ${max}`)
+  return value as number
+}
+
+/**
+ * The `vmhost.*` requests and the `vmhost.tunnel` stream: the master's hands
+ * on this node's VMs. A VM that does not fit is refused (`refused`), which
+ * the master reads as a lack of capacity.
+ */
+export function vmHostMethods(
+  service: VmHostService,
+): Required<Pick<MethodTable, 'requests' | 'streams'>> {
+  const host = (): VmHost => {
+    const found = service.host()
+    if (found == null)
+      throw new LinkError('This node does not host VMs', 'refused')
+    return found
+  }
+  /** Tells the master of a VM that came or went, without holding up the answer. */
+  const changed = (): void => {
+    void service.changed().catch(() => undefined)
+  }
+  return {
+    requests: {
+      'vmhost.facts': async () => await host().facts(),
+      'vmhost.installTart': async (): Promise<unknown> => {
+        host()
+        return await service.installTart()
+      },
+      'vmhost.pull': async (params): Promise<unknown> => {
+        await host().pull(text(params, 'image'))
+        return await service.changed()
+      },
+      'vmhost.create': async (params): Promise<unknown> => {
+        const image = field(params, 'image')
+        const from = field(params, 'from')
+        try {
+          const made = await host().create({
+            name: text(params, 'name'),
+            ...(image == null ? {} : { image: text(params, 'image') }),
+            ...(from == null ? {} : { from: text(params, 'from') }),
+            cpus: whole(params, 'cpus', 1, 1024),
+            memoryGb: whole(params, 'memoryGb', 1, 4096),
+            diskGb: whole(params, 'diskGb', 1, 100_000),
+          })
+          changed()
+          return made
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'refused')
+          throw error
+        }
+      },
+      'vmhost.provision': async (params) =>
+        await host().provision(
+          text(params, 'name'),
+          text(params, 'script', MAX_SCRIPT),
+          { asRoot: field(params, 'asRoot') === true },
+        ),
+      'vmhost.get': async (params) => await host().get(text(params, 'name')),
+      'vmhost.list': async (params) =>
+        await host().list(text(params, 'prefix')),
+      'vmhost.stop': async (params): Promise<null> => {
+        await host().stop(text(params, 'name'))
+        changed()
+        return null
+      },
+      'vmhost.destroy': async (params): Promise<null> => {
+        await host().destroy(text(params, 'name'))
+        changed()
+        return null
+      },
+      'vmhost.snapshot': async (params): Promise<unknown> => {
+        const made = await host().snapshot(
+          text(params, 'name'),
+          text(params, 'snapshot'),
+        )
+        changed()
+        return made
+      },
+      'vmhost.deleteSnapshot': async (params): Promise<null> => {
+        await host().deleteSnapshot(text(params, 'snapshot'))
+        return null
+      },
+      'vmhost.hasSnapshot': async (params) =>
+        await host().hasSnapshot(text(params, 'snapshot')),
+      'vmhost.vnc': (params) => host().vnc(text(params, 'name')),
+    },
+    streams: {
+      /** Bytes to a port of one of this node's VMs, or to its VNC server (`vnc: true`). */
+      'vmhost.tunnel': async (stream, params): Promise<void> => {
+        // Read at once: bytes the master sends while the VM is dialled wait here.
+        const near = streamDuplex(stream)
+        near.on('error', () => undefined)
+        const vnc = field(params, 'vnc') === true
+        let socket: Duplex
+        try {
+          socket = await host().tunnel(
+            text(params, 'name'),
+            vnc ? 0 : whole(params, 'port', 1, 65535),
+            vnc,
+          )
+        } catch (error) {
+          stream.abort((error as Error).message)
+          return
+        }
+        near.on('error', () => socket.destroy())
+        socket.on('error', () => near.destroy())
+        near.pipe(socket)
+        socket.pipe(near)
+      },
+    },
+  }
+}

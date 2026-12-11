@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { createServer, type AddressInfo, type Server } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { after, describe, it } from 'mocha'
+import { Link, type MethodTable } from '../link/link.js'
+import { memoryPair } from '../link/wire.js'
+import type { TartFacts, VmHostFacts } from '../shared/api/vmHosts.js'
+import { FakeTart } from '../test/fakeTart.js'
+import { VmHost } from '../vmhost/host.js'
+import { vmHostMethods } from '../worker/vmhost.js'
+import {
+  RemoteVmHost,
+  VmHostCapacity,
+  VmHosts,
+  VmHostUnavailable,
+} from './vmhosts.js'
+
+const resources = {
+  cores: 10,
+  memoryMb: 64 * 1024,
+  diskGb: 994,
+  freeDiskGb: 290,
+}
+
+function linkPair(worker: MethodTable): [Link, Link] {
+  const [a, b] = memoryPair()
+  return [
+    new Link(a, {
+      localRole: 'master',
+      peerRole: 'worker',
+      dialer: true,
+      methods: {},
+    }),
+    new Link(b, {
+      localRole: 'worker',
+      peerRole: 'master',
+      dialer: false,
+      methods: worker,
+    }),
+  ]
+}
+
+/** A worker's VM host over FakeTart, reached through a real link. */
+function node(options: { hosts?: boolean } = {}): {
+  tart: FakeTart
+  host: VmHost
+  master: Link
+  worker: Link
+  changes: number[]
+  installs: number[]
+} {
+  const tart = new FakeTart()
+  const host = new VmHost({
+    dir: mkdtempSync(
+      path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'vmhosts-'),
+    ),
+    tart: tart.cli(),
+    resources: (): typeof resources => resources,
+    brew: (): boolean => true,
+    sleep: async (): Promise<void> => undefined,
+  })
+  const changes: number[] = []
+  const installs: number[] = []
+  const [master, worker] = linkPair(
+    vmHostMethods({
+      host: () => (options.hosts === false ? undefined : host),
+      installTart: async () => {
+        installs.push(1)
+        return {
+          ok: true,
+          log: 'Installed Tart 2.43.0\n',
+          facts: await host.facts(),
+        }
+      },
+      changed: async () => {
+        changes.push(1)
+        return await host.facts()
+      },
+    }),
+  )
+  return { tart, host, master, worker, changes, installs }
+}
+
+const facts = (extra: Partial<TartFacts> = {}): TartFacts => ({
+  backend: 'tart',
+  tartVersion: '2.43.0',
+  brew: true,
+  cores: 10,
+  freeCores: 10,
+  memoryGb: 64,
+  subscribableGb: 58,
+  freeMemoryGb: 58,
+  keptGb: 6,
+  diskGb: 994,
+  freeDiskGb: 290,
+  macosGuests: 0,
+  maxMacosGuests: 2,
+  vms: [],
+  images: [],
+  ...extra,
+})
+
+describe('VM hosts on the master', () => {
+  const servers: Server[] = []
+  after(() => {
+    for (const server of servers) server.close()
+  })
+
+  it('U3.1 lists the workers that report a VM host, an online one fresh and an offline one as last reported', async () => {
+    const online = node()
+    online.tart.foreign('dev', { os: 'darwin', cpus: 4, memoryMb: 8192 })
+    const stored = new Map<string, { vmHost?: TartFacts }>([
+      ['fp-kefir', { vmHost: facts({ freeCores: 9 }) }],
+      ['fp-away', { vmHost: facts({ tartVersion: null }) }],
+      ['fp-linux', {}],
+    ])
+    const hosts = new VmHosts({
+      nodes: {
+        list: (): Array<{
+          fingerprint: string
+          name: string
+          role: string
+        }> => [
+          { fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' },
+          { fingerprint: 'fp-away', name: 'away', role: 'worker' },
+          { fingerprint: 'fp-linux', name: 'linux', role: 'worker' },
+          { fingerprint: 'fp-new', name: 'new', role: 'worker' },
+          { fingerprint: 'fp-host', name: 'host', role: 'host' },
+        ],
+        link: (fingerprint): Link | undefined =>
+          fingerprint === 'fp-kefir' ? online.master : undefined,
+      },
+      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
+        stored.get(fingerprint),
+    })
+    const views = await hosts.list()
+    assert.deepEqual(
+      views.map((view) => [
+        view.name,
+        view.online,
+        view.facts.freeCores,
+        view.facts.tartVersion,
+      ]),
+      [
+        ['kefir', true, 6, '2.43.0'],
+        ['away', false, 10, null],
+      ],
+    )
+    assert.equal(hosts.facts('fp-away')?.tartVersion, null)
+    assert.equal(hosts.get('fp-linux'), undefined)
+    assert.equal(hosts.get('fp-host'), undefined)
+    assert(hosts.get('fp-kefir') instanceof RemoteVmHost)
+    await assert.rejects(hosts.get('fp-away')!.facts(), VmHostUnavailable)
+    assert.throws(
+      () => hosts.get('fp-away')!.tunnel('mason-x', 22),
+      VmHostUnavailable,
+    )
+    // A host that does not answer in time is listed with what it reported.
+    const silent = new VmHosts({
+      nodes: {
+        list: (): Array<{
+          fingerprint: string
+          name: string
+          role: string
+        }> => [{ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }],
+        link: (): Link => node({ hosts: false }).master,
+      },
+      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
+        stored.get(fingerprint),
+      factsTimeoutMs: 1000,
+    })
+    assert.equal((await silent.list())[0]!.facts.freeCores, 9)
+  })
+
+  it('U3.2 makes, provisions, snapshots and destroys a VM through the worker, and reads a refusal as capacity', async () => {
+    const { tart, master, changes, installs } = node()
+    const remote = new RemoteVmHost('fp', () => master)
+    assert.equal((await remote.facts()).cores, 10)
+    assert.equal(
+      (await remote.pull('ubuntu')).images.find(
+        (image) => image.id === 'ubuntu',
+      )?.pulled,
+      true,
+    )
+    const made = await remote.create({
+      name: 'mason-a-1',
+      image: 'ubuntu',
+      cpus: 2,
+      memoryGb: 2,
+      diskGb: 20,
+    })
+    assert.deepEqual(made, {
+      name: 'mason-a-1',
+      state: 'running',
+      os: 'linux',
+      ip: '192.168.64.2',
+    })
+    assert.deepEqual(await remote.get('mason-a-1'), made)
+    assert.deepEqual(
+      (await remote.list('mason-a-')).map((vm) => vm.name),
+      ['mason-a-1'],
+    )
+    assert.deepEqual(await remote.vnc('mason-a-1'), {
+      port: 5900,
+      password: 'pw-mason-a-1',
+    })
+    await assert.rejects(
+      remote.create({
+        name: 'mason-big',
+        image: 'ubuntu',
+        cpus: 9,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      (error: Error) =>
+        error instanceof VmHostCapacity &&
+        /9 vCPUs do not fit/.test(error.message),
+    )
+    await assert.rejects(
+      remote.create({
+        name: 'Bad',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      (error: Error) =>
+        !(error instanceof VmHostCapacity) &&
+        /not a Mason VM name/.test(error.message),
+    )
+    await assert.rejects(
+      remote.create({
+        name: 'mason-c',
+        image: 'ubuntu',
+        cpus: 1.5,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      /cpus must be a whole number from 1 to 1024/,
+    )
+    assert.deepEqual(await remote.snapshot('mason-a-1', 'mason-a-snap'), {
+      name: 'mason-a-snap',
+      diskGb: 20,
+    })
+    assert.equal(await remote.hasSnapshot('mason-a-snap'), true)
+    await remote.stop('mason-a-1')
+    await remote.destroy('mason-a-1')
+    const next = await remote.create({
+      name: 'mason-a-2',
+      from: 'mason-a-snap',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    assert.equal(next.os, 'linux')
+    await remote.deleteSnapshot('mason-a-snap')
+    assert.equal(await remote.hasSnapshot('mason-a-snap'), false)
+    assert(!tart.vms.has('mason-a-1'))
+    // Each VM made, stopped, destroyed or snapshotted told the master.
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(changes.length, 6)
+    assert.deepEqual(await remote.installTart(), {
+      ok: true,
+      log: 'Installed Tart 2.43.0\n',
+      facts: await remote.facts(),
+    })
+    assert.equal(installs.length, 1)
+    await assert.rejects(
+      remote.provision('mason-a-2', ''),
+      /script must be a string/,
+    )
+    await assert.rejects(remote.get(''), /name must be a string/)
+  })
+
+  it('U3.3 a node that hosts no VMs refuses every request', async () => {
+    const { master } = node({ hosts: false })
+    const remote = new RemoteVmHost('fp', () => master)
+    await assert.rejects(remote.facts(), /This node does not host VMs/)
+    await assert.rejects(remote.installTart(), /This node does not host VMs/)
+    const stream = remote.tunnel('mason-x', 22)
+    await new Promise<void>((resolve) => {
+      stream.once('error', (error) => {
+        assert.match(error.message, /This node does not host VMs/)
+        resolve()
+      })
+      stream.once('close', () => resolve())
+      stream.resume()
+    })
+  })
+
+  it('U3.4 tunnels bytes to a VM’s port and its VNC server, and refuses a VM that is not Mason’s', async () => {
+    const { tart, master } = node()
+    const echo = createServer((socket) => socket.pipe(socket))
+    servers.push(echo)
+    await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', resolve))
+    const port = (echo.address() as AddressInfo).port
+    tart.vncPort = port
+    const remote = new RemoteVmHost('fp', () => master)
+    await remote.create({
+      name: 'mason-t',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    tart.vms.get('mason-t')!.ip = '127.0.0.1'
+    for (const vnc of [false, true]) {
+      const stream = remote.tunnel('mason-t', vnc ? 0 : port, vnc)
+      const answer = new Promise<string>((resolve) =>
+        stream.once('data', (chunk: Buffer) => resolve(chunk.toString())),
+      )
+      stream.write(`hello ${String(vnc)}`)
+      assert.equal(await answer, `hello ${String(vnc)}`)
+      stream.destroy()
+    }
+    tart.foreign('dev', { os: 'linux', ip: '127.0.0.1' })
+    const refused = remote.tunnel('dev', port)
+    const error = await new Promise<Error | undefined>((resolve) => {
+      refused.once('error', resolve)
+      refused.once('close', () => resolve(undefined))
+      refused.resume()
+    })
+    assert.match(error?.message ?? 'closed', /not a Mason VM|closed/)
+  })
+})
