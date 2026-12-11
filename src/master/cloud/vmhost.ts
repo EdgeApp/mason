@@ -1,6 +1,7 @@
 import {
   cloneIdentity,
   LINUX_IDENTITY_RESET,
+  LINUX_MACHINE_ID_RESET,
   MACOS_UPDATE_PROMPTS_OFF,
 } from '../../vmhost/identity.js'
 import {
@@ -14,6 +15,7 @@ import {
   type CloudProvider,
   type FirewallRule,
   type MachineSpec,
+  type ProviderAction,
   type ProviderMachine,
   type ProviderSnapshot,
 } from './digitalocean.js'
@@ -84,6 +86,9 @@ export class VmHostProvider implements CloudProvider {
   readonly pairTimeoutMs = VM_PAIR_TIMEOUT_MS
   /** First-boot scripts still running, or how one failed, by VM. */
   private readonly setups = new Map<string, { error?: string }>()
+  /** Test-machine snapshots and restores still running, by action id. */
+  private readonly actions = new Map<string, Promise<unknown>>()
+  private actionCount = 0
 
   constructor(
     readonly host: RemoteVmHost,
@@ -242,6 +247,83 @@ export class VmHostProvider implements CloudProvider {
 
   async priceHourly(): Promise<number> {
     return 0
+  }
+
+  /**
+   * A test machine's stop snapshot turns it off this way: a Linux VM's
+   * machine ID is cleared first (as root, by the host), so the machine and
+   * each clone of the snapshot boot with new ones; then the VM stops.
+   */
+  async shutdown(id: string): Promise<void> {
+    const state = await this.host.get(id).catch((error: unknown) => {
+      throw providerError(error)
+    })
+    if (state.state === 'running' && state.os !== 'darwin') {
+      const result = await this.host.provision(id, LINUX_MACHINE_ID_RESET, {
+        asRoot: true,
+      })
+      if (result.code !== 0)
+        throw new Error(
+          `The machine ID reset exited ${result.code}: ${lastLine(result.output)}`,
+        )
+    }
+    await this.host.stop(id)
+  }
+
+  /** Starts a stopped VM again; one that no longer fits is `capacity`. */
+  async powerOn(id: string): Promise<void> {
+    await this.host.start(id).catch((error: unknown) => {
+      throw providerError(error)
+    })
+  }
+
+  /**
+   * A test machine's snapshot: a copy of the stopped VM that leaves the VM
+   * as it was. It runs while the snapshot waits on `waitAction`.
+   */
+  async startSnapshot(id: string, name: string): Promise<ProviderAction> {
+    const state = await this.host.get(id).catch((error: unknown) => {
+      throw providerError(error)
+    })
+    if (state.state === 'running')
+      throw new ProviderError(
+        `A VM host copies a stopped VM: take the snapshot of ${id} with mode stop`,
+        'other',
+      )
+    return this.act(this.host.snapshot(id, name, { keep: true }))
+  }
+
+  /** A test machine put back as one of its snapshots was, under its own name. */
+  async startRestore(id: string, snapshotId: string): Promise<ProviderAction> {
+    return this.act(this.host.restore(id, snapshotId))
+  }
+
+  /**
+   * Waits for a snapshot or restore this provider started. One a master
+   * restart cut off is unknown, and fails.
+   */
+  async waitAction(actionId: string): Promise<void> {
+    const work = this.actions.get(actionId)
+    if (work == null)
+      throw new ProviderError(
+        `The VM host's action ${actionId} was cut off by a master restart`,
+        'other',
+      )
+    try {
+      await work
+    } catch (error) {
+      throw providerError(error)
+    } finally {
+      this.actions.delete(actionId)
+    }
+  }
+
+  private act(work: Promise<unknown>): ProviderAction {
+    const startedAt = this.now()
+    const actionId = `vmhost-${startedAt}-${++this.actionCount}`
+    work.catch(() => undefined)
+    this.actions.set(actionId, work)
+    return { actionId, startedAt }
   }
 
   /** Only the host reaches its VMs: there is nothing to open. */
