@@ -780,11 +780,12 @@ describe('Test machines on VM hosts', () => {
     })
 
     /** A Mac's provider whose VMs are one fake machine, reached only through its tunnel. */
-    async function rig(): Promise<{
+    async function rig(budget = 0): Promise<{
       machines: TestMachines
       machine: FakeMachine
       creates: MachineSpec[]
       tunnels: Array<[string, number]>
+      spend: CloudSpend
     }> {
       const machine = new FakeMachine()
       await machine.start()
@@ -832,7 +833,7 @@ describe('Test machines on VM hosts', () => {
         }),
         setting: (): undefined => undefined,
         // Spent: a VM host's machine costs nothing, so it is made anyway.
-        budget: (): number => 0,
+        budget: (): number => budget,
         spend,
         onward: new OnwardConnections(),
         masterId: 'm0',
@@ -845,7 +846,7 @@ describe('Test machines on VM hosts', () => {
         await machines.stop()
         await machine.close()
       })
-      return { machines, machine, creates, tunnels }
+      return { machines, machine, creates, tunnels, spend }
     }
 
     it('U6.7 resolves to the Mac at $0, bootstraps as root and is reached through the host’s tunnel; macOS gets its own bootstrap', async () => {
@@ -888,6 +889,24 @@ describe('Test machines on VM hosts', () => {
         userData,
         /launchctl kickstart -k system\/com\.openssh\.sshd/,
       )
+    })
+
+    it('U6.14 a spend that cannot be read holds back no VM host’s machine', async () => {
+      const r = await rig(100)
+      // DigitalOcean cannot be asked what this month cost.
+      r.spend.register({
+        kind: 'testMachines',
+        spends: () => true,
+        rows: async () => {
+          throw new Error('DigitalOcean answered 503')
+        },
+      })
+      const made = await r.machines.create(lease, {
+        platform: { os: 'ubuntu', arch: 'arm64' },
+        ttlMinutes: 30,
+        purpose: 'E9',
+      })
+      assert.equal(made.provider, 'tart host:fp')
     })
   })
 })

@@ -753,7 +753,12 @@ export class TestMachines extends EventEmitter {
     try {
       await this.options.spend.checkBudget(budget, 'testMachines', 0)
     } catch (error) {
-      if (!(error instanceof BudgetRefusal) || error.status !== 409) throw error
+      // 409 spent, 503 unreadable: both are held until the resolution.
+      if (
+        !(error instanceof BudgetRefusal) ||
+        (error.status !== 409 && error.status !== 503)
+      )
+        throw error
       spent = error
     }
     // The address pool's filter, for a request with a pair: a named pair
