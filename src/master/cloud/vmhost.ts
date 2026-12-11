@@ -120,6 +120,12 @@ function providerError(error: unknown): unknown {
   return error
 }
 
+/**
+ * A VM's machine ID could not be cleared before its stop snapshot: the
+ * snapshot is refused, not taken with the machine's ID after a power-off.
+ */
+export class IdentityResetFailed extends Error {}
+
 /** The host's answer for a VM or snapshot it has no record of. */
 const unknownVm = (error: unknown): boolean =>
   /did not make|is not a Mason VM/.test((error as Error).message)
@@ -389,7 +395,7 @@ export class VmHostProvider implements CloudProvider {
         asRoot: true,
       })
       if (result.code !== 0)
-        throw new Error(
+        throw new IdentityResetFailed(
           `The machine ID reset exited ${result.code}: ${lastLine(result.output)}`,
         )
     }

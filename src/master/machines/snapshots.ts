@@ -18,7 +18,7 @@ import {
   type CloudProvider,
   type ProviderSnapshot,
 } from '../cloud/digitalocean.js'
-import { hostOf } from '../cloud/vmhost.js'
+import { hostOf, IdentityResetFailed } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import type { Actor } from '../roles.js'
@@ -626,7 +626,9 @@ export class TestSnapshots implements SnapshotUse {
         return
       } catch (error) {
         this.live()
-        if (this.signal.aborted) throw error
+        // A VM whose machine ID stays set is not copied at all.
+        if (this.signal.aborted || error instanceof IdentityResetFailed)
+          throw error
         this.log(
           `Graceful shutdown of droplet ${droplet} failed, so it is powered off: ${(error as Error).message}`,
         )
@@ -1875,6 +1877,8 @@ export class TestSnapshots implements SnapshotUse {
     cloud: CloudProvider,
     droplet: string,
   ): Promise<string | undefined> {
+    // A VM host lists no actions: a row it did not save has none to resume.
+    if (cloud.dropletActions == null) return undefined
     const floor = Math.floor(since / 1000) * 1000 - 60_000
     const claimed = new Set(
       (
