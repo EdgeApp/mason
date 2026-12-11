@@ -79,8 +79,24 @@ export function systemContext(
       options = {},
     ): Promise<{ stdout: string; stderr: string }> {
       const env = { ...baseEnvironment(), ...options.env }
+      // sudo resets the environment, so the user's command gets its own
+      // variables through env(1), after sudo.
+      const assigned = Object.entries(options.env ?? {}).map(
+        ([name, value]) => `${name}=${value}`,
+      )
       const [file, argv] = options.asUser
-        ? ['sudo', ['-u', user.name, '-H', '--', command, ...args]]
+        ? [
+            'sudo',
+            [
+              '-u',
+              user.name,
+              '-H',
+              '--',
+              ...(assigned.length > 0 ? ['env', ...assigned] : []),
+              command,
+              ...args,
+            ],
+          ]
         : [command, args]
       return await program(file, argv, {
         env,
