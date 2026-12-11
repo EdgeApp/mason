@@ -80,6 +80,11 @@ export interface VmCreate {
   cpus: number
   memoryGb: number
   diskGb: number
+  /**
+   * A first-boot script. A Proxmox VM runs it through cloud-init; a Tart
+   * VM ignores it and is provisioned over SSH instead.
+   */
+  userData?: string
 }
 
 export interface VmState {
