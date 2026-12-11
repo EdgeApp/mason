@@ -1061,10 +1061,9 @@ export class Pools {
         `No machine ${machine} in the ${poolName} pool`,
       )
     const provider = this.providerOf(this.accountOf(row))
+    // The machine is there, but has no console: a conflict, not a 404.
     if (!(provider instanceof VmHostProvider))
-      throw new PoolMachineMissing(
-        `The ${poolName} pool's machines have no screen to share`,
-      )
+      throw new Error(`The ${poolName} pool's machines have no screen to share`)
     const { password, stream } = await provider.vnc(row.provider_id)
     return { name: row.provider_id, password, stream }
   }

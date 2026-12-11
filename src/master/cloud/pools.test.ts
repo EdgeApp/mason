@@ -387,6 +387,12 @@ export async function work(ctx: Stage) {
     // The same machine took both stages and kept its workspace.
     assert.equal(stage(later).output.node, stage(done).output.node)
     assert.equal(stage(later).output.seen, true)
+    // A droplet has no console to share: 409, as for a machine without one.
+    const vnc = await c.api('GET', `/api/v2/vnc/linux-cloud/${machine.id}`)
+    assert.deepEqual(
+      [vnc.status, vnc.json.error],
+      [409, "The linux-cloud pool's machines have no screen to share"],
+    )
   })
 
   it('U11.3 refuses an endpoint with another certificate, a missing secret and a reused one', async () => {
