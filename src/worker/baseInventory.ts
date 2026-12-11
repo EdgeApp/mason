@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { statfsSync } from 'node:fs'
 import os from 'node:os'
 import type { Arch, Os } from '../../types/mason/index.js'
+import type { VmHostFacts } from '../shared/api/vmHosts.js'
 
 /** What a worker reports when its master's link opens; stored in `worker_inventory`. */
 export interface Inventory {
@@ -20,6 +21,8 @@ export interface Inventory {
   version: string
   /** Why the guardian could not prove a stage's processes stopped; no stages are assigned until `recover`. */
   quarantine?: string
+  /** What this node can host as VMs: a Mac's Tart. */
+  vmHost?: VmHostFacts
 }
 
 export function platformOs(platform = process.platform): Os {
