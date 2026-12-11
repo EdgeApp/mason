@@ -595,6 +595,16 @@ describe('Test machines on VM hosts', () => {
         ),
       /no VM host host:a/,
     )
+    // A host already in the setting stays when its node is gone, so the
+    // setting's other fields can still change.
+    assert.deepEqual(
+      testMachinesArea(() => []).validate(
+        { accounts: ['host:a'], maxTtlMinutes: 60 },
+        { accounts: ['host:a'] },
+        context,
+      ),
+      { accounts: ['host:a'], maxTtlMinutes: 60 },
+    )
   })
 
   it('U6.11 an x64 request goes to a Proxmox node at $0, and to DigitalOcean without one', () => {

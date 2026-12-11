@@ -41,8 +41,11 @@ export function testMachinesArea(
 ): SettingsArea {
   return {
     permission: 'testMachines.manage',
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
+      const stored = new Set(
+        (previous as TestMachinesSetting | undefined)?.accounts ?? [],
+      )
       const out: TestMachinesSetting = {}
       if (value.accounts != null) {
         if (
@@ -55,7 +58,8 @@ export function testMachinesArea(
         const known = accounts()
         for (const id of value.accounts as string[]) {
           if (id.startsWith('host:')) {
-            if (!vmHost(id.slice('host:'.length)))
+            // A host already named stays named after its node is removed.
+            if (!stored.has(id) && !vmHost(id.slice('host:'.length)))
               throw new Error(`testMachines.accounts: no VM host ${id}`)
             continue
           }
