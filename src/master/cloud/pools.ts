@@ -787,10 +787,11 @@ export class Pools {
       created_at: number
       destroyed_at: number | null
     }>) {
+      const account = row.account ?? this.pool(row.pool)?.account
+      // A VM host's machine costs nothing, so it adds no spend row.
+      if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.providerOf(
-        row.account ?? this.pool(row.pool)?.account,
-      )
+      const provider = this.providerOf(account)
       if (provider == null) continue
       const hours = hoursWithin(
         row.created_at,

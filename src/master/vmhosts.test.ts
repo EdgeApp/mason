@@ -118,24 +118,31 @@ describe('VM hosts on the master', () => {
       ['fp-away', { vmHost: facts({ tartVersion: null }) }],
       ['fp-linux', {}],
     ])
+    stored.set('fp-pool', { vmHost: facts() })
+    const records = [
+      { fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' },
+      { fingerprint: 'fp-away', name: 'away', role: 'worker' },
+      { fingerprint: 'fp-linux', name: 'linux', role: 'worker' },
+      { fingerprint: 'fp-new', name: 'new', role: 'worker' },
+      { fingerprint: 'fp-host', name: 'host', role: 'host' },
+      // A pool machine of this master's, a rented Mac, never hosts VMs.
+      { fingerprint: 'fp-pool', name: 'rented', role: 'worker' },
+    ]
     const hosts = new VmHosts({
       nodes: {
         list: (): Array<{
           fingerprint: string
           name: string
           role: string
-        }> => [
-          { fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' },
-          { fingerprint: 'fp-away', name: 'away', role: 'worker' },
-          { fingerprint: 'fp-linux', name: 'linux', role: 'worker' },
-          { fingerprint: 'fp-new', name: 'new', role: 'worker' },
-          { fingerprint: 'fp-host', name: 'host', role: 'host' },
-        ],
+        }> => records,
+        get: (fingerprint) =>
+          records.find((record) => record.fingerprint === fingerprint),
         link: (fingerprint): Link | undefined =>
           fingerprint === 'fp-kefir' ? online.master : undefined,
       },
-      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
-        stored.get(fingerprint),
+      vmHost: (fingerprint): VmHostFacts | undefined =>
+        stored.get(fingerprint)?.vmHost,
+      excluded: (fingerprint): boolean => fingerprint === 'fp-pool',
     })
     const views = await hosts.list()
     assert.deepEqual(
@@ -153,6 +160,8 @@ describe('VM hosts on the master', () => {
     assert.equal((hosts.facts('fp-away') as TartFacts).tartVersion, null)
     assert.equal(hosts.get('fp-linux'), undefined)
     assert.equal(hosts.get('fp-host'), undefined)
+    assert.equal(hosts.get('fp-pool'), undefined)
+    assert.equal(hosts.named('fp-pool'), undefined)
     assert(hosts.get('fp-kefir') instanceof RemoteVmHost)
     await assert.rejects(hosts.get('fp-away')!.facts(), VmHostUnavailable)
     assert.throws(
@@ -167,10 +176,11 @@ describe('VM hosts on the master', () => {
           name: string
           role: string
         }> => [{ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }],
+        get: () => ({ fingerprint: 'fp-kefir', name: 'kefir', role: 'worker' }),
         link: (): Link => node({ hosts: false }).master,
       },
-      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined =>
-        stored.get(fingerprint),
+      vmHost: (fingerprint): VmHostFacts | undefined =>
+        stored.get(fingerprint)?.vmHost,
       factsTimeoutMs: 1000,
     })
     assert.equal((await silent.list())[0]!.facts.freeCores, 9)

@@ -21,13 +21,21 @@ export class VmHostCapacity extends Error {}
 /** The registry, as the VM hosts read it. */
 export interface VmHostNodes {
   list: () => Array<{ fingerprint: string; name: string; role: string }>
+  get: (
+    fingerprint: string,
+  ) => { fingerprint: string; name: string; role: string } | undefined
   link: (fingerprint: string) => Link | undefined
 }
 
 export interface VmHostsOptions {
   nodes: VmHostNodes
-  /** A node's last stored inventory. */
-  inventory: (fingerprint: string) => { vmHost?: VmHostFacts } | undefined
+  /** The VM host facts in a node's last stored inventory. */
+  vmHost: (fingerprint: string) => VmHostFacts | undefined
+  /**
+   * Nodes that never serve as VM hosts: the master's own pool machines,
+   * which their pool wipes and recycles.
+   */
+  excluded?: (fingerprint: string) => boolean
   /** How long a listing waits for an online node's fresh facts. */
   factsTimeoutMs?: number
 }
@@ -176,19 +184,29 @@ export class RemoteVmHost {
 export class VmHosts {
   constructor(private readonly options: VmHostsOptions) {}
 
+  /** A node that hosts VMs, with its name and last reported facts. */
+  private hostingNode(node: {
+    fingerprint: string
+    name: string
+    role: string
+  }): { fingerprint: string; name: string; facts: VmHostFacts } | undefined {
+    if (node.role !== 'worker') return undefined
+    if (this.options.excluded?.(node.fingerprint) === true) return undefined
+    const facts = this.options.vmHost(node.fingerprint)
+    return facts == null
+      ? undefined
+      : { fingerprint: node.fingerprint, name: node.name, facts }
+  }
+
   private hosting(): Array<{
     fingerprint: string
     name: string
     facts: VmHostFacts
   }> {
-    const out = []
-    for (const node of this.options.nodes.list()) {
-      if (node.role !== 'worker') continue
-      const facts = this.options.inventory(node.fingerprint)?.vmHost
-      if (facts != null)
-        out.push({ fingerprint: node.fingerprint, name: node.name, facts })
-    }
-    return out
+    return this.options.nodes.list().flatMap((node) => {
+      const hosting = this.hostingNode(node)
+      return hosting == null ? [] : [hosting]
+    })
   }
 
   /** Every VM host's fingerprint and node name, in node order. */
@@ -201,8 +219,7 @@ export class VmHosts {
 
   /** A node's VM host, when the node reports one. */
   get(fingerprint: string): RemoteVmHost | undefined {
-    if (!this.hosting().some((node) => node.fingerprint === fingerprint))
-      return undefined
+    if (this.named(fingerprint) == null) return undefined
     return new RemoteVmHost(
       fingerprint,
       () => this.options.nodes.link(fingerprint),
@@ -217,9 +234,8 @@ export class VmHosts {
 
   /** A node's name and last reported facts, when it hosts VMs. */
   named(fingerprint: string): { name: string; facts: VmHostFacts } | undefined {
-    const node = this.hosting().find(
-      (entry) => entry.fingerprint === fingerprint,
-    )
+    const record = this.options.nodes.get(fingerprint)
+    const node = record == null ? undefined : this.hostingNode(record)
     return node == null ? undefined : { name: node.name, facts: node.facts }
   }
 

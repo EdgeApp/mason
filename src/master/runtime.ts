@@ -544,14 +544,18 @@ export class Master {
     })
     this.vmHosts = new VmHosts({
       nodes: this.registry,
-      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined => {
+      // Only the VM host's part of the inventory, not its package lists.
+      vmHost: (fingerprint): VmHostFacts | undefined => {
         const row = db
-          .prepare('SELECT inventory FROM worker_inventory WHERE fingerprint=?')
-          .get(fingerprint) as { inventory: string } | undefined
-        return row == null
+          .prepare(
+            "SELECT json_extract(inventory,'$.vmHost') AS facts FROM worker_inventory WHERE fingerprint=?",
+          )
+          .get(fingerprint) as { facts: string | null } | undefined
+        return row?.facts == null
           ? undefined
-          : (JSON.parse(row.inventory) as { vmHost?: VmHostFacts })
+          : (JSON.parse(row.facts) as VmHostFacts)
       },
+      excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
     })
     this.logs = new LogService(
       options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
