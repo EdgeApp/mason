@@ -1,0 +1,482 @@
+import { randomBytes } from 'node:crypto'
+import https from 'node:https'
+import {
+  createServer as createTcpServer,
+  type AddressInfo,
+  type Server,
+} from 'node:net'
+import { createCertificate, publicKeyPin } from '../node/certificate.js'
+import type { ProxmoxConfig, ProxmoxNodeInfo } from '../vmhost/proxmox.js'
+import { vncResponse } from '../vmhost/rfb.js'
+
+const GIB = 1024 ** 3
+
+/** A VM on the fake node. */
+export interface FakeProxmoxVm {
+  vmid: number
+  name: string
+  status: 'running' | 'stopped'
+  template: boolean
+  cores: number
+  /** MB. */
+  memory: number
+  /** Bytes. */
+  disk: number
+  tags: string
+  pool?: string
+  /** The template a linked clone came from. */
+  parent?: number
+  config: Record<string, string>
+  ctime: number
+  ip?: string
+  agent: boolean
+}
+
+/**
+ * A Proxmox VE node's API over HTTPS with a self-signed certificate, for
+ * `ProxmoxHost` and `ProxmoxApi`: VMs, linked clones and templates, tasks,
+ * the guest agent, and `vncproxy` ports that speak RFB with a one-time
+ * password. Every request carries Mason's token or is refused.
+ */
+export class FakeProxmox {
+  readonly node = 'espresso2'
+  readonly tokenId = 'mason@pve!espresso2'
+  readonly secret = 'token-secret'
+  readonly vms = new Map<number, FakeProxmoxVm>()
+  /** Every call, as `METHOD path form`. */
+  readonly calls: string[] = []
+  /** Each form body by path, for encoding checks. */
+  readonly bodies: Array<{ method: string; path: string; body: string }> = []
+  private nextId = 200
+  private tasks = new Map<string, string>()
+  private task = 0
+  private servers: Server[] = []
+  /** The next task of this kind ends with this status instead of OK. */
+  failNext = new Map<string, string>()
+  /** The guest agent's answers to `exec`. */
+  execResult = { exitcode: 0, out: 'done\n', err: '' }
+  /** `exec` calls refused before one is taken (an agent still starting). */
+  agentDown = 0
+  /** Scripts run through the agent. */
+  readonly scripts: string[] = []
+  /** Connections each `vncproxy` port took. */
+  vncConnections = 0
+  private readonly server: https.Server
+  readonly pin: string
+  port = 0
+
+  constructor() {
+    const cert = createCertificate(['127.0.0.1'])
+    this.pin = publicKeyPin(cert.cert)
+    this.server = https.createServer(
+      { cert: cert.cert, key: cert.key },
+      (req, res) => {
+        let body = ''
+        req.on('data', (chunk: Buffer) => {
+          body += chunk.toString()
+        })
+        req.on('end', () => {
+          void this.answer(
+            req.method ?? 'GET',
+            req.url ?? '/',
+            body,
+            String(req.headers.authorization ?? ''),
+          ).then(
+            ({ status, data, errors }) => {
+              res.writeHead(status, status === 200 ? 'OK' : 'Error', {
+                'Content-Type': 'application/json',
+              })
+              res.end(
+                JSON.stringify(
+                  errors == null ? { data } : { data: null, errors },
+                ),
+              )
+            },
+            (error: unknown) => {
+              res.writeHead(
+                500,
+                String((error as Error).message).replace(/[^\x20-\x7e]/g, ''),
+              )
+              res.end(JSON.stringify({ data: null }))
+            },
+          )
+        })
+      },
+    )
+  }
+
+  async start(): Promise<void> {
+    await new Promise<void>((resolve) =>
+      this.server.listen(0, '127.0.0.1', resolve),
+    )
+    this.port = (this.server.address() as AddressInfo).port
+  }
+
+  async stop(): Promise<void> {
+    for (const server of this.servers) server.close()
+    this.server.closeAllConnections()
+    await new Promise<void>((resolve) => this.server.close(() => resolve()))
+  }
+
+  get base(): string {
+    return `https://127.0.0.1:${this.port}/api2/json`
+  }
+
+  /** The token file Set up Proxmox writes. */
+  config(extra: Partial<ProxmoxConfig> = {}): ProxmoxConfig {
+    return {
+      node: this.node,
+      tokenId: this.tokenId,
+      secret: this.secret,
+      pin: this.pin,
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+      ...extra,
+    }
+  }
+
+  /** Adds a VM; foreign ones (not in `mason`) only the helper's read sees. */
+  add(
+    vm: Partial<FakeProxmoxVm> & { vmid: number; name: string },
+  ): FakeProxmoxVm {
+    const made: FakeProxmoxVm = {
+      status: 'stopped',
+      template: false,
+      cores: 1,
+      memory: 2048,
+      disk: 3.5 * GIB,
+      tags: '',
+      config: {},
+      ctime: 1_796_900_000,
+      agent: false,
+      ...vm,
+    }
+    this.vms.set(made.vmid, made)
+    return made
+  }
+
+  /** What the helper's `proxmox.ledger` reads as root. */
+  nodeInfo(extra: Partial<ProxmoxNodeInfo> = {}): ProxmoxNodeInfo {
+    return {
+      pveVersion: '8.4.0',
+      node: this.node,
+      cluster: null,
+      vms: [...this.vms.values()].map((vm) => ({
+        vmid: vm.vmid,
+        name: vm.name,
+        status: vm.status,
+        template: vm.template,
+        cpus: vm.cores,
+        maxmem: vm.memory * 1024 ** 2,
+        maxdisk: vm.disk,
+        tags: vm.tags,
+        ...(vm.pool == null ? {} : { pool: vm.pool }),
+      })),
+      storages: [
+        {
+          storage: 'local',
+          type: 'dir',
+          content: 'iso,vztmpl,backup',
+          total: 700 * GIB,
+          avail: 680 * GIB,
+          active: true,
+        },
+        {
+          storage: 'local-zfs',
+          type: 'zfspool',
+          content: 'images,rootdir',
+          total: 900 * GIB,
+          avail: 650 * GIB,
+          active: true,
+        },
+      ],
+      bridges: ['vmbr0'],
+      user: true,
+      pool: true,
+      snippets: true,
+      ...extra,
+    }
+  }
+
+  private newTask(kind: string): string {
+    const upid = `UPID:${this.node}:0000${++this.task}:${kind}:mason@pve!${this.node}:`
+    const fail = this.failNext.get(kind)
+    this.failNext.delete(kind)
+    this.tasks.set(upid, fail ?? 'OK')
+    return upid
+  }
+
+  private vm(id: string): FakeProxmoxVm {
+    const vm = this.vms.get(Number(id))
+    if (vm == null) throw new Error(`VM ${id} does not exist`)
+    return vm
+  }
+
+  private async answer(
+    method: string,
+    url: string,
+    body: string,
+    auth: string,
+  ): Promise<{
+    status: number
+    data?: unknown
+    errors?: Record<string, string>
+  }> {
+    const parsed = new URL(url, 'https://x')
+    const route = parsed.pathname.replace(/^\/api2\/json/, '')
+    const form = new URLSearchParams(
+      method === 'GET' || method === 'DELETE' ? parsed.search : body,
+    )
+    this.calls.push(
+      `${method} ${route}${[...form.keys()].length > 0 ? ` ${[...form.entries()].map(([k, v]) => `${k}=${v}`).join(' ')}` : ''}`,
+    )
+    if (method !== 'GET')
+      this.bodies.push({
+        method,
+        path: route,
+        body: method === 'DELETE' ? parsed.search : body,
+      })
+    if (auth !== `PVEAPIToken=${this.tokenId}=${this.secret}`)
+      return { status: 401, errors: { token: 'invalid token' } }
+    const n = `/nodes/${this.node}`
+    let match: RegExpExecArray | null
+    if (method === 'GET' && route === '/cluster/nextid')
+      return { status: 200, data: String(this.nextId++) }
+    if (
+      method === 'GET' &&
+      (match = new RegExp(`^${n}/tasks/([^/]+)/status$`).exec(route)) != null
+    ) {
+      const exit = this.tasks.get(decodeURIComponent(match[1]!))
+      return { status: 200, data: { status: 'stopped', exitstatus: exit } }
+    }
+    if (method === 'GET' && route === `${n}/qemu`)
+      return {
+        status: 200,
+        data: [...this.vms.values()]
+          .filter((vm) => vm.pool === 'mason')
+          .map((vm) => ({
+            vmid: vm.vmid,
+            name: vm.name,
+            status: vm.status,
+            cpus: vm.cores,
+            maxmem: vm.memory * 1024 ** 2,
+            maxdisk: vm.disk,
+            tags: vm.tags,
+            ...(vm.template ? { template: 1 } : {}),
+          })),
+      }
+    match = new RegExp(`^${n}/qemu/(\\d+)(/.*)?$`).exec(route)
+    if (match == null)
+      return { status: 501, errors: { path: `no route ${route}` } }
+    const id = match[1]!
+    const rest = match[2] ?? ''
+    if (this.vms.get(Number(id))?.pool !== 'mason')
+      return { status: 403, errors: { vmid: 'Permission check failed' } }
+    if (method === 'POST' && rest === '/clone') {
+      const source = this.vm(id)
+      const newid = Number(form.get('newid'))
+      this.add({
+        vmid: newid,
+        name: form.get('name') ?? `vm${newid}`,
+        pool: form.get('pool') ?? undefined,
+        cores: source.cores,
+        memory: source.memory,
+        disk: source.disk,
+        tags: source.tags,
+        ...(form.get('full') === '1' ? {} : { parent: Number(id) }),
+        config: { ...source.config },
+        ctime: 1_797_000_000 + newid,
+      })
+      return { status: 200, data: this.newTask('qmclone') }
+    }
+    if (method === 'GET' && rest === '/config') {
+      const vm = this.vm(id)
+      // A linked clone's disk names its template's base volume first.
+      const own = `${vm.template ? 'base' : 'vm'}-${vm.vmid}-disk-0`
+      const scsi0 = `local-zfs:${vm.parent == null ? '' : `base-${vm.parent}-disk-0/`}${own},size=${Math.round(vm.disk / GIB)}G`
+      return {
+        status: 200,
+        data: {
+          scsi0,
+          ...vm.config,
+          meta: `creation-qemu=9.0.2,ctime=${vm.ctime}`,
+        },
+      }
+    }
+    if (method === 'PUT' && rest === '/config') {
+      const vm = this.vm(id)
+      for (const [key, value] of form) {
+        if (key === 'cores') vm.cores = Number(value)
+        else if (key === 'memory') vm.memory = Number(value)
+        else if (key === 'name') vm.name = value
+        else if (key === 'tags') vm.tags = value
+        else if (key === 'delete')
+          for (const field of value.split(',')) delete vm.config[field]
+        else vm.config[key] = value
+      }
+      return { status: 200, data: null }
+    }
+    if (method === 'PUT' && rest === '/resize') {
+      const size = /^(\d+)G$/.exec(form.get('size') ?? '')
+      if (size == null) return { status: 400, errors: { size: 'invalid' } }
+      this.vm(id).disk = Number(size[1]) * GIB
+      return { status: 200, data: null }
+    }
+    if (method === 'POST' && rest === '/status/start') {
+      const upid = this.newTask('qmstart')
+      if (this.tasks.get(upid) === 'OK') {
+        const vm = this.vm(id)
+        vm.status = 'running'
+        vm.ip = `10.10.8.${vm.vmid % 250}`
+      }
+      return { status: 200, data: upid }
+    }
+    if (
+      method === 'POST' &&
+      (rest === '/status/stop' || rest === '/status/shutdown')
+    ) {
+      const vm = this.vm(id)
+      vm.status = 'stopped'
+      vm.agent = false
+      return {
+        status: 200,
+        data: this.newTask(rest === '/status/stop' ? 'qmstop' : 'qmshutdown'),
+      }
+    }
+    if (method === 'POST' && rest === '/template') {
+      this.vm(id).template = true
+      return { status: 200, data: null }
+    }
+    if (method === 'DELETE' && rest === '') {
+      const clones = [...this.vms.values()].filter(
+        (vm) => vm.parent === Number(id),
+      )
+      if (clones.length > 0) {
+        this.failNext.set(
+          'qmdestroy',
+          `base volume 'local-zfs:base-${id}-disk-0/base-${id}-disk-0' is still in use by linked cloned`,
+        )
+        return { status: 200, data: this.newTask('qmdestroy') }
+      }
+      this.vms.delete(Number(id))
+      return { status: 200, data: this.newTask('qmdestroy') }
+    }
+    if (method === 'GET' && rest === '/agent/network-get-interfaces') {
+      const vm = this.vm(id)
+      if (!vm.agent || vm.ip == null)
+        return {
+          status: 500,
+          errors: { agent: 'QEMU guest agent is not running' },
+        }
+      return {
+        status: 200,
+        data: {
+          result: [
+            {
+              name: 'lo',
+              'ip-addresses': [
+                { 'ip-address-type': 'ipv4', 'ip-address': '127.0.0.1' },
+              ],
+            },
+            {
+              name: 'eth0',
+              'ip-addresses': [
+                { 'ip-address-type': 'ipv6', 'ip-address': 'fe80::1' },
+                { 'ip-address-type': 'ipv4', 'ip-address': vm.ip },
+              ],
+            },
+          ],
+        },
+      }
+    }
+    if (method === 'POST' && rest === '/agent/exec') {
+      if (this.agentDown > 0) {
+        this.agentDown--
+        return {
+          status: 500,
+          errors: { agent: 'QEMU guest agent is not running' },
+        }
+      }
+      this.scripts.push(form.get('input-data') ?? '')
+      return { status: 200, data: { pid: 4242 } }
+    }
+    if (method === 'GET' && rest === '/agent/exec-status')
+      return {
+        status: 200,
+        data: {
+          exited: 1,
+          exitcode: this.execResult.exitcode,
+          'out-data': this.execResult.out,
+          'err-data': this.execResult.err,
+        },
+      }
+    if (method === 'POST' && rest === '/vncproxy') {
+      const password = randomBytes(6).toString('base64').slice(0, 8)
+      const port = await this.vncProxy(password)
+      return {
+        status: 200,
+        data: {
+          port: String(port),
+          password,
+          ticket: 'PVEVNC:x',
+          user: this.tokenId,
+        },
+      }
+    }
+    return { status: 501, errors: { path: `no route ${method} ${route}` } }
+  }
+
+  /** A one-connection RFB 3.8 port with VNC authentication, as `qm vncproxy` gives. */
+  private async vncProxy(password: string): Promise<number> {
+    const server = createTcpServer((socket) => {
+      server.close()
+      this.vncConnections++
+      socket.write('RFB 003.008\n')
+      let stage = 0
+      let buffer = Buffer.alloc(0)
+      const challenge = randomBytes(16)
+      socket.on('data', (chunk: Buffer) => {
+        buffer = Buffer.concat([buffer, chunk])
+        for (;;) {
+          if (stage === 0 && buffer.length >= 12) {
+            buffer = buffer.subarray(12)
+            socket.write(Buffer.from([1, 2]))
+            stage = 1
+          } else if (stage === 1 && buffer.length >= 1) {
+            buffer = buffer.subarray(1)
+            socket.write(challenge)
+            stage = 2
+          } else if (stage === 2 && buffer.length >= 16) {
+            const ok = buffer
+              .subarray(0, 16)
+              .equals(vncResponse(challenge, password))
+            buffer = buffer.subarray(16)
+            socket.write(Buffer.from([0, 0, 0, ok ? 0 : 1]))
+            if (!ok) {
+              socket.end()
+              return
+            }
+            stage = 3
+          } else if (stage === 3 && buffer.length >= 1) {
+            // ClientInit: the server's init names the console.
+            buffer = buffer.subarray(1)
+            const name = Buffer.from('VM console')
+            const init = Buffer.alloc(24)
+            init.writeUInt16BE(640, 0)
+            init.writeUInt16BE(480, 2)
+            init.writeUInt32BE(name.length, 20)
+            socket.write(Buffer.concat([init, name]))
+            stage = 4
+          } else if (stage === 4 && buffer.length > 0) {
+            // Echoes whatever follows, so a test sees bytes both ways.
+            socket.write(buffer)
+            buffer = Buffer.alloc(0)
+          } else return
+        }
+      })
+    })
+    this.servers.push(server)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    return (server.address() as AddressInfo).port
+  }
+}
