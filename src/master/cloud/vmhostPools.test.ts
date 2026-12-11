@@ -191,7 +191,7 @@ describe('VM host pools', function () {
     known = facts({ tartVersion: null })
     assert.throws(
       () => validate({}),
-      /macmini has no Tart yet: install it on the Cloud page first/,
+      /macmini has no Tart yet: install it from Add a pool on macmini, on the Nodes page, first/,
     )
     known = undefined
     assert.throws(() => validate({}), /no VM host macmini-fp/)

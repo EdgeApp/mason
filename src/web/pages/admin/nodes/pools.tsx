@@ -1,8 +1,10 @@
 // Cloud pools (screen-09-nodes, screen-09b-nodes-host): machines made on
 // demand for a node type, with the monthly budget and its notice. Each pool
-// lists its machines; Add a pool on an account and Edit are a large sheet
-// (Machine; Capacity and retirement), NoMac's variant without region, size
-// and image; Remove is a tier-2 Alert.
+// lists its machines; Add a pool on an account or a VM host and Edit are a
+// large sheet (Machine; Capacity and retirement), NoMac's variant without
+// region, size and image, a host's with its vCPUs, memory and storage
+// (hostPools.tsx); Remove is a tier-2 Alert. A VM host pool's machines
+// offer Screen sharing.
 import { useId, useMemo, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import { asUnknown } from 'cleaners'
@@ -10,11 +12,17 @@ import type { CloudBudget } from '../../../../shared/api/admin.js'
 import { NOMAC_MAX_MACS } from '../../../../master/cloud/nomacLimits.js'
 import type { CloudAccountView } from '../../../../shared/api/cloud.js'
 import {
+  HOST_ACCOUNT,
+  type VmHostFacts,
+  type VmHostView,
+} from '../../../../shared/api/vmHosts.js'
+import {
   asPool,
   CLOUD_POOLS_PATH,
   cloudPoolPath,
   SETUP_LABEL,
   type Pool,
+  type PoolMachine,
   type PoolRequest,
 } from '../../../../shared/api/nodes.js'
 import { useApi } from '../../../api/context.js'
@@ -28,6 +36,19 @@ import { Icon } from '../../../ui/Icon.js'
 import { FormSection, LargeSheet, useDraft } from '../../../ui/LargeSheet.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
+import {
+  canShareScreen,
+  HostSetup,
+  hostLimits,
+  hostOfPool,
+  hostReady,
+  localPoolSummary,
+  localStart,
+  LocalMachineFields,
+  LocalMaxMachines,
+  onVmHost,
+  ScreenSharingSheet,
+} from './hostPools.js'
 import {
   CardError,
   CardLoading,
@@ -62,6 +83,11 @@ export const poolSummary = (
     .filter((part) => part !== '')
     .join(' · ')
 
+/** Where a pool's machines are made: a cloud account, or a VM host of the master's. */
+export type PoolTarget =
+  | { kind: 'account'; account: CloudAccountView }
+  | { kind: 'host'; host: VmHostView }
+
 /** The pool sheet's fields, numbers as typed. */
 interface PoolForm {
   name: string
@@ -74,20 +100,39 @@ interface PoolForm {
   slots: number
   ttlMinutes: string
   maxHoursPerNode: string
+  /** A VM host pool's. */
+  cpus: number
+  memoryGb: number
+  diskGb: number
 }
 
-const poolStart = (mac: boolean, pool: Pool | undefined): PoolForm => ({
-  name: pool?.name ?? (mac ? 'macos-cloud' : ''),
-  type: pool?.type ?? (mac ? 'macos-arm64' : ''),
-  region: pool?.region ?? 'sfo3',
-  size: pool?.size ?? 's-2vcpu-4gb',
-  image: pool?.image ?? 'ubuntu-24-04-x64',
-  labels: (pool?.labels ?? [SETUP_LABEL]).join(', '),
-  maxNodes: pool?.maxNodes ?? 1,
-  slots: pool?.slots ?? 1,
-  ttlMinutes: String(pool?.ttlMinutes ?? 60),
-  maxHoursPerNode: String(pool?.maxHoursPerNode ?? (mac ? 8 : 24)),
-})
+function poolStart(target: PoolTarget, pool: Pool | undefined): PoolForm {
+  const mac = target.kind === 'account' && target.account.provider === 'nomac'
+  const local = target.kind === 'host' ? localStart(target.host.facts) : null
+  return {
+    name: pool?.name ?? (mac ? 'macos-cloud' : ''),
+    type: pool?.type ?? (mac ? 'macos-arm64' : ''),
+    region: pool?.region ?? 'sfo3',
+    size: pool?.size ?? 's-2vcpu-4gb',
+    image: pool?.image ?? local?.image ?? 'ubuntu-24-04-x64',
+    labels: (pool?.labels ?? [SETUP_LABEL]).join(', '),
+    maxNodes: pool?.maxNodes ?? 1,
+    slots: pool?.slots ?? 1,
+    ttlMinutes: String(pool?.ttlMinutes ?? 60),
+    maxHoursPerNode: String(pool?.maxHoursPerNode ?? (mac ? 8 : 24)),
+    cpus: pool?.cpus ?? local?.cpus ?? 2,
+    memoryGb: pool?.memoryGb ?? local?.memoryGb ?? 2,
+    diskGb: pool?.diskGb ?? local?.diskGb ?? 20,
+  }
+}
+
+/** A target's id for its sheet's draft, and its name for the title. */
+const targetKey = (target: PoolTarget): string =>
+  target.kind === 'account'
+    ? target.account.id
+    : `${HOST_ACCOUNT}${target.host.fingerprint}`
+const targetName = (target: PoolTarget): string =>
+  target.kind === 'account' ? target.account.name : target.host.name
 
 /** A whole number in a range, or why not. */
 const whole = (text: string, min: number, max: number): string | undefined =>
@@ -95,35 +140,47 @@ const whole = (text: string, min: number, max: number): string | undefined =>
     ? undefined
     : `A whole number from ${min} to ${max}.`
 
-/** Add a pool on an account, or edit one (it keeps its name). */
+/** Add a pool on an account or a VM host, or edit one (it keeps its name). */
 export function PoolSheet({
-  account,
+  target,
   pool,
   open,
   budget,
+  canSetUp = false,
   onClose,
   onSaved,
+  onHostChanged,
 }: {
-  account: CloudAccountView
+  target: PoolTarget
   /** The pool edited; none adds one. */
   pool: Pool | undefined
   open: boolean
   budget: CloudBudget | undefined
+  /** Whether Install Tart, Set up Proxmox and Add template are offered (`nodes.change`). */
+  canSetUp?: boolean
   onClose: () => void
   onSaved: () => void
+  /** A host's facts changed: Tart installed, Proxmox set up, a template made. */
+  onHostChanged?: () => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const submit = useSubmit()
   const formId = useId()
-  const mac = account.provider === 'nomac'
+  const account = target.kind === 'account' ? target.account : undefined
+  const host = target.kind === 'host' ? target.host : undefined
+  const mac = account?.provider === 'nomac'
+  // What a setup step answered, until the host's next read says the same.
+  const [fresh, setFresh] = useState<VmHostFacts | undefined>()
+  const facts = host == null ? undefined : (fresh ?? host.facts)
+  const ready = facts == null || hostReady(facts)
   // Taken when the sheet opens: useDraft adopts it as its key changes.
-  const start = useMemo(() => poolStart(mac, pool), [mac, pool])
+  const start = useMemo(() => poolStart(target, pool), [target, pool])
   const draft = useDraft<PoolForm>(
-    open ? `pool:${account.id}:${pool?.name ?? ''}` : null,
+    open ? `pool:${targetKey(target)}:${pool?.name ?? ''}` : null,
     start,
   )
-  const catalog = useCatalog(account, open && !mac)
+  const catalog = useCatalog(account, open && account != null && !mac)
   const [errors, setErrors] = useState<Partial<Record<keyof PoolForm, string>>>(
     {},
   )
@@ -135,7 +192,17 @@ export function PoolSheet({
     draft.clear()
     setErrors({})
     submit.clear()
+    setFresh(undefined)
     onClose()
+  }
+  const onFacts = (next: VmHostFacts): void => {
+    setFresh(next)
+    // A host made ready (or given a template) offers its images now.
+    if (facts != null && !hostReady(facts) && hostReady(next))
+      set(localStart(next))
+    else if (form.image === '' && next.images.length > 0)
+      set({ image: next.images[0]!.id })
+    onHostChanged?.()
   }
   const save = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -148,18 +215,43 @@ export function PoolSheet({
       ...(ttl == null ? {} : { ttlMinutes: ttl }),
       ...(hours == null ? {} : { maxHoursPerNode: hours }),
     }
+    const limits =
+      facts == null
+        ? undefined
+        : hostLimits(
+            facts,
+            facts.images.find((image) => image.id === form.image),
+            pool,
+          )
+    if (facts != null && form.image === '') wrong.image = 'Choose a base image.'
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
     const name = pool?.name ?? form.name
+    const local =
+      limits == null
+        ? {}
+        : {
+            image: form.image,
+            cpus: Math.min(form.cpus, limits.cpus),
+            memoryGb: Math.min(form.memoryGb, limits.memoryGb),
+            diskGb: Math.max(
+              limits.minDiskGb,
+              Math.min(form.diskGb, limits.maxDiskGb),
+            ),
+          }
     const body: PoolRequest = {
-      account: account.id,
+      account: targetKey(target),
       name,
       type: form.type,
-      ...(mac
-        ? {}
+      ...(mac || host != null
+        ? local
         : { region: form.region, size: form.size, image: form.image }),
       labels: listOf(form.labels),
-      maxNodes: mac ? Math.min(form.maxNodes, NOMAC_MAX_MACS) : form.maxNodes,
+      maxNodes: mac
+        ? Math.min(form.maxNodes, NOMAC_MAX_MACS)
+        : limits == null
+          ? form.maxNodes
+          : Math.min(form.maxNodes, limits.maxNodes),
       slots: form.slots,
       ttlMinutes: Number(form.ttlMinutes),
       maxHoursPerNode: Number(form.maxHoursPerNode),
@@ -183,7 +275,9 @@ export function PoolSheet({
       open={open}
       onClose={close}
       title={
-        pool == null ? `Add a pool on ${account.name}` : `Edit ${pool.name}`
+        pool == null
+          ? `Add a pool on ${targetName(target)}`
+          : `Edit ${pool.name}`
       }
       dirty={draft.dirty}
       footer={(requestClose) => (
@@ -197,6 +291,7 @@ export function PoolSheet({
             form={formId}
             icon={pool == null ? 'add' : 'check'}
             busy={submit.busy}
+            disabled={!ready}
           >
             {pool == null ? 'Add pool' : 'Save'}
           </Button>
@@ -209,7 +304,14 @@ export function PoolSheet({
         className="m-stack"
         onSubmit={(event) => void save(event)}
       >
-        {budget?.notice != null ? (
+        {host != null && facts != null ? (
+          <HostSetup
+            host={host}
+            facts={facts}
+            canSetUp={canSetUp}
+            onFacts={onFacts}
+          />
+        ) : budget?.notice != null ? (
           <Banner
             tone="warning"
             icon="monitoring"
@@ -223,6 +325,13 @@ export function PoolSheet({
           </p>
         ) : null}
         <FormSection legend="Machine">
+          {host != null && facts != null && !ready && (
+            <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
+              {facts.backend === 'tart'
+                ? 'Install Tart above to choose this pool’s image and size.'
+                : 'Set up Proxmox above to choose this pool’s template and size.'}
+            </p>
+          )}
           {pool == null && (
             <TextInput
               label="Name"
@@ -232,7 +341,7 @@ export function PoolSheet({
               mono
               verbatim
               autoComplete="off"
-              placeholder="linux-cloud"
+              placeholder={host == null ? 'linux-cloud' : 'linux-local'}
               help="The pool’s name on this master."
               error={errors.name}
             />
@@ -245,24 +354,49 @@ export function PoolSheet({
             mono
             verbatim
             autoComplete="off"
-            placeholder="linux-x86"
+            placeholder={
+              facts == null
+                ? 'linux-x86'
+                : facts.backend === 'tart'
+                  ? 'linux-arm64'
+                  : `linux-${facts.arch}`
+            }
             help="Type of node as specified in the Masonfile."
             error={errors.type}
           />
-          {mac ? (
+          {host != null && facts != null ? (
+            ready && (
+              <LocalMachineFields
+                host={host}
+                facts={facts}
+                value={form}
+                onChange={(fields) => set(fields)}
+                canSetUp={canSetUp}
+                onFacts={onFacts}
+                stored={pool}
+              />
+            )
+          ) : mac ? (
             <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
               NoMac runs an Apple silicon Mac with Xcode for up to eight hours,
               and two at once when the account has bought credit and NoMac has a
               Mac to spare.
             </p>
           ) : (
-            <MachineFields
-              account={account}
-              catalog={catalog}
-              value={form}
-              onChange={(choice) => set(choice)}
-              imageLabel="Base image"
-            />
+            account != null && (
+              <MachineFields
+                account={account}
+                catalog={catalog}
+                value={form}
+                onChange={(choice) => set(choice)}
+                imageLabel="Base image"
+              />
+            )
+          )}
+          {errors.image != null && host != null && (
+            <p className="m-nodes__error m-nodes__wide" role="alert">
+              {errors.image}
+            </p>
           )}
           <TextInput
             label="Labels"
@@ -276,7 +410,15 @@ export function PoolSheet({
           />
         </FormSection>
         <FormSection legend="Capacity and retirement">
-          {mac ? (
+          {host != null && facts != null ? (
+            ready && (
+              <LocalMaxMachines
+                facts={facts}
+                value={form}
+                onChange={(fields) => set(fields)}
+              />
+            )
+          ) : mac ? (
             <StepperInput
               label="Max machines"
               value={Math.min(form.maxNodes, NOMAC_MAX_MACS)}
@@ -339,27 +481,50 @@ export function PoolSheet({
 function PoolRow({
   pool,
   account,
+  host,
   canChange,
+  canSetUp,
   budget,
   onChanged,
+  onHostChanged,
 }: {
   pool: Pool
   account: CloudAccountView | undefined
+  /** A VM host pool's host, while the master knows it. */
+  host: VmHostView | undefined
   canChange: boolean
+  canSetUp: boolean
   budget: CloudBudget | undefined
   onChanged: () => void
+  onHostChanged: () => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const remove = useSubmit()
   const [editing, setEditing] = useState(false)
   const [removing, setRemoving] = useState(false)
+  const [sharing, setSharing] = useState<PoolMachine | undefined>()
+  const local = onVmHost(pool)
+  const target: PoolTarget | undefined = useMemo(
+    () =>
+      host != null
+        ? { kind: 'host', host }
+        : account != null
+          ? { kind: 'account', account }
+          : undefined,
+    [host, account],
+  )
   return (
     <li className="m-list__row m-nodes__row" data-pool={pool.name}>
       <span className="m-list__main m-stack m-nodes__tight">
-        <span className="m-t-mono m-nodes__name">{pool.name}</span>
+        <span className="m-row">
+          <span className="m-t-mono m-nodes__name">{pool.name}</span>
+          {host != null && !host.online && (
+            <StatusPill status="offline" label={`${host.name} offline`} />
+          )}
+        </span>
         <span className="m-list__sub m-t-mono-sm">
-          {poolSummary(pool, account)}
+          {local ? localPoolSummary(pool, host) : poolSummary(pool, account)}
         </span>
         <span className="m-list__sub">{poolCapacity(pool)}</span>
         {pool.machines.length > 0 && (
@@ -371,10 +536,22 @@ function PoolRow({
               <li key={machine.id} className="m-row">
                 <span className="m-chip m-chip--mono">{machine.id}</span>
                 <StatusPill status={machine.state} quiet />
-                {machine.address != null && (
+                {machine.address != null && !local && (
                   <span className="m-t-mono-sm m-tertiary">
                     {machine.address}
                   </span>
+                )}
+                {canSetUp && canShareScreen(pool, machine) && (
+                  <Button
+                    variant="plain"
+                    size="sm"
+                    icon="desktop_mac"
+                    aria-haspopup="dialog"
+                    aria-label={`Screen sharing ${machine.id}`}
+                    onClick={() => setSharing(machine)}
+                  >
+                    Screen sharing
+                  </Button>
                 )}
               </li>
             ))}
@@ -390,8 +567,14 @@ function PoolRow({
             icon="edit"
             aria-haspopup="dialog"
             aria-label={`Edit ${pool.name}`}
-            disabled={account == null}
-            title={account == null ? 'Its cloud account is gone' : undefined}
+            disabled={target == null}
+            title={
+              target != null
+                ? undefined
+                : local
+                  ? 'Its VM host is gone'
+                  : 'Its cloud account is gone'
+            }
             onClick={() => setEditing(true)}
           >
             Edit
@@ -409,14 +592,24 @@ function PoolRow({
           </Button>
         </span>
       )}
-      {canChange && account != null && (
+      {canChange && target != null && (
         <PoolSheet
-          account={account}
+          target={target}
           pool={pool}
           open={editing}
           budget={budget}
+          canSetUp={canSetUp}
           onClose={() => setEditing(false)}
           onSaved={onChanged}
+          onHostChanged={onHostChanged}
+        />
+      )}
+      {sharing != null && (
+        <ScreenSharingSheet
+          pool={pool}
+          machine={sharing}
+          open
+          onClose={() => setSharing(undefined)}
         />
       )}
       {canChange && (
@@ -475,25 +668,46 @@ function budgetLine(money: CloudBudget): string {
   return ` This month: ${dollars(money.spent)} of $${money.monthly}${shares.length === 0 ? '' : `: ${shares.join(', ')}`}.`
 }
 
-/** The Cloud pools card: the budget, every pool, and Add a pool per account. */
+/** The Cloud pools card: the budget, every pool, and Add a pool per account and per VM host. */
 export function PoolsCard({
   read,
   budget,
   accounts,
+  vmHosts,
   canChange,
+  canSetUp = false,
   onChanged,
+  onHostsChanged = (): void => undefined,
 }: {
   read: Resource<Pool[]>
   budget: Resource<CloudBudget>
   accounts: Resource<CloudAccountView[]>
+  /** The Macs and Proxmox nodes that host VMs. */
+  vmHosts?: Resource<VmHostView[]>
   canChange: boolean
+  /** Whether a host's Install Tart, Set up Proxmox, Add template and Screen sharing are offered. */
+  canSetUp?: boolean
   onChanged: () => void
+  onHostsChanged?: () => void
 }): JSX.Element {
   const [adding, setAdding] = useState<string | undefined>()
   // Pools run on DigitalOcean and NoMac only; an AWS account is Device Farm's.
-  const all = (accounts.data ?? []).filter(
-    (account) =>
-      account.provider === 'digitalocean' || account.provider === 'nomac',
+  const all = useMemo(
+    () =>
+      (accounts.data ?? []).filter(
+        (account) =>
+          account.provider === 'digitalocean' || account.provider === 'nomac',
+      ),
+    [accounts.data],
+  )
+  const hosts = useMemo(() => vmHosts?.data ?? [], [vmHosts?.data])
+  // Kept across renders, so an open sheet's draft keeps its start.
+  const targets = useMemo(
+    () => [
+      ...all.map((account): PoolTarget => ({ kind: 'account', account })),
+      ...hosts.map((host): PoolTarget => ({ kind: 'host', host })),
+    ],
+    [all, hosts],
   )
   const money = budget.data
   return (
@@ -508,18 +722,18 @@ export function PoolsCard({
             <span className="m-count">Budget ${money.monthly} / month</span>
           )}
         </div>
-        {canChange && all.length > 0 && (
+        {canChange && targets.length > 0 && (
           <div className="m-btngroup">
-            {all.map((account) => (
+            {targets.map((target) => (
               <Button
-                key={account.id}
+                key={targetKey(target)}
                 variant="tinted"
                 size="sm"
                 icon="add"
                 aria-haspopup="dialog"
-                onClick={() => setAdding(account.id)}
+                onClick={() => setAdding(targetKey(target))}
               >
-                Add a pool on {account.name}
+                Add a pool on {targetName(target)}
               </Button>
             ))}
           </div>
@@ -549,8 +763,16 @@ export function PoolsCard({
         {canChange && accounts.data != null && all.length === 0 && (
           <p className="m-t-subhead m-secondary m-nodes__flush">
             Add a DigitalOcean or NoMac account on the{' '}
-            <Link to="/cloud">Cloud</Link> page to make pools.
+            <Link to="/cloud">Cloud</Link> page to make pools
+            {hosts.length > 0 ? ' in the cloud' : ''}.
           </p>
+        )}
+        {vmHosts?.error != null && (
+          <CardError
+            what="The VM hosts"
+            message={vmHosts.error.message}
+            retry={vmHosts.reload}
+          />
         )}
         {accounts.error != null && (
           <CardError
@@ -579,23 +801,28 @@ export function PoolsCard({
               key={pool.name}
               pool={pool}
               account={all.find((account) => account.id === pool.account)}
+              host={hostOfPool(pool, hosts)}
               canChange={canChange}
+              canSetUp={canSetUp}
               budget={money}
               onChanged={onChanged}
+              onHostChanged={onHostsChanged}
             />
           ))}
         </ul>
       )}
       {canChange &&
-        all.map((account) => (
+        targets.map((target) => (
           <PoolSheet
-            key={account.id}
-            account={account}
+            key={targetKey(target)}
+            target={target}
             pool={undefined}
-            open={adding === account.id}
+            open={adding === targetKey(target)}
             budget={money}
+            canSetUp={canSetUp}
             onClose={() => setAdding(undefined)}
             onSaved={onChanged}
+            onHostChanged={onHostsChanged}
           />
         ))}
     </section>

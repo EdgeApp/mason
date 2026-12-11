@@ -216,7 +216,7 @@ export interface CloudNodeRequest {
   image: string
 }
 
-/** `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac pools leave region, size and image out). */
+/** `POST /api/v2/cloud/pools`, `PUT …/:name` (NoMac and VM host pools leave region and size out). */
 export interface PoolRequest {
   account: string
   name: string
@@ -229,6 +229,10 @@ export interface PoolRequest {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A VM host pool's (`account` is `host:<fingerprint>`): its VMs' vCPUs, memory and disk. */
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
 }
 
 /** `POST …/hosts/:name/space`. */

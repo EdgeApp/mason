@@ -1,4 +1,4 @@
-import type { VmImageOffer } from '../shared/api/vmHosts.js'
+import { MACOS_LEAST, type VmImageOffer } from '../shared/api/vmHosts.js'
 import type { TartListEntry } from './tart.js'
 
 /** A base image a local pool or test machine can start from. */
@@ -55,8 +55,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
     minDiskGb: 50,
-    minCpus: 2,
-    minMemoryGb: 4,
+    minCpus: MACOS_LEAST.cpus,
+    minMemoryGb: MACOS_LEAST.memoryGb,
     version: '26',
   },
   {
@@ -65,8 +65,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-tahoe-xcode:latest',
     minDiskGb: 120,
-    minCpus: 2,
-    minMemoryGb: 4,
+    minCpus: MACOS_LEAST.cpus,
+    minMemoryGb: MACOS_LEAST.memoryGb,
   },
   {
     id: 'macos-sequoia-base',
@@ -74,8 +74,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-sequoia-base:latest',
     minDiskGb: 50,
-    minCpus: 2,
-    minMemoryGb: 4,
+    minCpus: MACOS_LEAST.cpus,
+    minMemoryGb: MACOS_LEAST.memoryGb,
     version: '15',
   },
   {
@@ -84,8 +84,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-sequoia-xcode:latest',
     minDiskGb: 120,
-    minCpus: 2,
-    minMemoryGb: 4,
+    minCpus: MACOS_LEAST.cpus,
+    minMemoryGb: MACOS_LEAST.memoryGb,
   },
 ]
 

@@ -238,7 +238,7 @@ export async function work(ctx: Stage) {
     assert.equal(unready.status, 400)
     assert.match(
       unready.text,
-      /lanpve2 is not set up for Mason yet: run Set up Proxmox on the Cloud page first/,
+      /lanpve2 is not set up for Mason yet: run Set up Proxmox in Add a pool on lanpve2, on the Nodes page, first/,
     )
 
     assert.equal(
