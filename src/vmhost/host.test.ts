@@ -195,7 +195,7 @@ describe('a Mac as a VM host', () => {
     const plain = new VmHost({
       dir: root(),
       tart: bare.cli(),
-      resources: () => resources,
+      resources: (): typeof resources => resources,
     })
     assert.equal((await plain.facts()).brew, false)
   })

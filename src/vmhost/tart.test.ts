@@ -122,13 +122,17 @@ describe('the tart command line', () => {
   it('U2.9 passes a timeout to each command', async () => {
     const timeouts: Array<number | undefined> = []
     const cli = new TartCli({
-      run: async (_command, args, options) => {
+      run: async (
+        _command,
+        args,
+        options,
+      ): Promise<{ code: number; stdout: string; stderr: string }> => {
         timeouts.push(options?.timeoutMs)
         if (args[0] === 'ip')
           return { code: 1, stdout: '', stderr: 'timed out' }
         return { code: 0, stdout: '[]', stderr: '' }
       },
-      program: () => 'tart',
+      program: (): string => 'tart',
     })
     await cli.list()
     await assert.rejects(cli.ip('a', 30), /timed out/)
@@ -170,8 +174,8 @@ describe('the tart command line', () => {
     timed.pullFailures.push('503')
     await new TartCli({
       run: timed.run,
-      program: () => 'tart',
-      sleep: async (ms) => {
+      program: (): string => 'tart',
+      sleep: async (ms): Promise<void> => {
         waits.push(ms)
       },
     }).pull('ghcr.io/cirruslabs/ubuntu:latest')
