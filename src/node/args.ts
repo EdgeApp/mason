@@ -108,6 +108,7 @@ const roleSwitches = [
   '--install',
   '--uninstall',
   '--worker',
+  '--vm-host',
 ] as const
 
 export interface RoleCommand {
@@ -141,6 +142,10 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
     engine: {},
   }
   if (args.flags.has('--worker')) options.coWorker = true
+  if (args.flags.has('--vm-host')) {
+    if (role !== 'worker') throw new Error('--vm-host is for a worker')
+    options.vmHostOnly = true
+  }
   const portValue = port(single(args, '--port'), '--port')
   if (portValue != null) options.port = portValue
   const linkPort = port(single(args, '--link-port'), '--link-port')
@@ -191,7 +196,12 @@ export function parseRoleCommand(role: Role, argv: string[]): RoleCommand {
   ])
     for (const value of args.values.get(name) ?? [])
       serviceArgs.push(name, value)
-  for (const name of ['--web-plain', '--test-endpoints', '--worker'])
+  for (const name of [
+    '--web-plain',
+    '--test-endpoints',
+    '--worker',
+    '--vm-host',
+  ])
     if (args.flags.has(name)) serviceArgs.push(name)
   const user = single(args, '--user')
   const dataFlag = single(args, '--data')

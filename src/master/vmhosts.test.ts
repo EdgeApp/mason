@@ -66,6 +66,8 @@ function node(options: { hosts?: boolean } = {}): {
   const [master, worker] = linkPair(
     vmHostMethods({
       host: () => (options.hosts === false ? undefined : host),
+      proxmoxSetup: async () => ({ ok: false, steps: [] }),
+      proxmoxTemplate: async () => ({ ok: false, steps: [] }),
       installTart: async () => {
         installs.push(1)
         return {
@@ -150,14 +152,14 @@ describe('VM hosts on the master', () => {
         view.name,
         view.online,
         view.facts.freeCores,
-        view.facts.tartVersion,
+        (view.facts as TartFacts).tartVersion,
       ]),
       [
         ['kefir', true, 6, '2.43.0'],
         ['away', false, 10, null],
       ],
     )
-    assert.equal(hosts.facts('fp-away')?.tartVersion, null)
+    assert.equal((hosts.facts('fp-away') as TartFacts).tartVersion, null)
     assert.equal(hosts.get('fp-linux'), undefined)
     assert.equal(hosts.get('fp-host'), undefined)
     assert.equal(hosts.get('fp-pool'), undefined)
