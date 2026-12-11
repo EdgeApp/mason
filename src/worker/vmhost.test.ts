@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -9,6 +9,7 @@ import { memoryPair } from '../link/wire.js'
 import type { TartFacts } from '../shared/api/vmHosts.js'
 import { FakeTart } from '../test/fakeTart.js'
 import { VmHost } from '../vmhost/host.js'
+import { ProxmoxHost } from '../vmhost/proxmox.js'
 import { WorkerRuntime } from './stage.js'
 
 const root = (): string =>
@@ -18,13 +19,20 @@ const root = (): string =>
 
 /** A worker with a VM host over FakeTart, its helper faked, linked to a master. */
 function worker(
-  options: { helper?: boolean; hosts?: boolean; installFails?: string } = {},
+  options: {
+    helper?: boolean
+    hosts?: boolean
+    installFails?: string
+    proxmox?: (dir: string) => ProxmoxHost
+    helperFails?: string
+  } = {},
 ): {
   runtime: WorkerRuntime
   tart: FakeTart
   master: Link
   inventories: Array<{ vmHost?: TartFacts }>
   helperOps: string[]
+  helperArgs: unknown[]
 } {
   const dir = root()
   const tart = new FakeTart()
@@ -32,6 +40,7 @@ function worker(
   const socket = path.join(dir, 'helper.sock')
   if (options.helper !== false) writeFileSync(socket, '')
   const helperOps: string[] = []
+  const helperArgs: unknown[] = []
   const inventories: Array<{ vmHost?: TartFacts }> = []
   const [a, b] = memoryPair()
   const master = new Link(a, {
@@ -59,8 +68,11 @@ function worker(
     helperSocket: socket,
     helperWatchMs: 60_000,
     systemRun: async () => ({ code: 1, stdout: '', stderr: 'not here' }),
-    helper: async (op): Promise<unknown> => {
+    helper: async (op, args): Promise<unknown> => {
       helperOps.push(op)
+      helperArgs.push(args)
+      if (options.helperFails != null) throw new Error(options.helperFails)
+      if (op === 'proxmox.setup') return { steps: ['Added the user mason@pve'] }
       if (op !== 'tart.install') return null
       if (options.installFails != null) throw new Error(options.installFails)
       tart.installed = true
@@ -73,19 +85,21 @@ function worker(
     },
     ...(options.hosts === false
       ? {}
-      : {
-          vmHost: new VmHost({
-            dir: path.join(dir, 'vmhost'),
-            tart: tart.cli(),
-            resources: () => ({
-              cores: 10,
-              memoryMb: 65536,
-              diskGb: 994,
-              freeDiskGb: 290,
+      : options.proxmox != null
+        ? { vmHost: options.proxmox(path.join(dir, 'vmhost')) }
+        : {
+            vmHost: new VmHost({
+              dir: path.join(dir, 'vmhost'),
+              tart: tart.cli(),
+              resources: () => ({
+                cores: 10,
+                memoryMb: 65536,
+                diskGb: 994,
+                freeDiskGb: 290,
+              }),
+              sleep: async () => undefined,
             }),
-            sleep: async () => undefined,
           }),
-        }),
   })
   held.link = new Link(b, {
     localRole: 'worker',
@@ -93,7 +107,7 @@ function worker(
     dialer: false,
     methods: runtime.methods(),
   })
-  return { runtime, tart, master, inventories, helperOps }
+  return { runtime, tart, master, inventories, helperOps, helperArgs }
 }
 
 async function until(check: () => boolean): Promise<void> {
@@ -107,7 +121,10 @@ describe('a worker as a VM host', () => {
   it('U3.5 reports its VM host in its inventory, Tart missing until installed, and installs Tart through the helper', async () => {
     const { runtime, master, inventories, helperOps } = worker()
     await runtime.refreshSystem()
-    assert.equal(runtime.inventory().vmHost?.tartVersion, null)
+    assert.equal(
+      (runtime.inventory().vmHost as TartFacts | undefined)?.tartVersion,
+      null,
+    )
     await until(() => inventories.length > 0)
     assert.equal(inventories.at(-1)?.vmHost?.cores, 10)
     const result = (await master.request('vmhost.installTart', {})) as {
@@ -122,8 +139,15 @@ describe('a worker as a VM host', () => {
     )
     assert.equal(result.facts.tartVersion, '2.43.0')
     assert.deepEqual(helperOps, ['tart.install'])
-    assert.equal(runtime.inventory().vmHost?.tartVersion, '2.43.0')
-    await until(() => inventories.at(-1)?.vmHost?.tartVersion === '2.43.0')
+    assert.equal(
+      (runtime.inventory().vmHost as TartFacts | undefined)?.tartVersion,
+      '2.43.0',
+    )
+    await until(
+      () =>
+        (inventories.at(-1)?.vmHost as TartFacts | undefined)?.tartVersion ===
+        '2.43.0',
+    )
     // A VM made through the worker is in the facts the master is told of next.
     await master.request('vmhost.create', {
       name: 'mason-w-1',
@@ -171,5 +195,94 @@ describe('a worker as a VM host', () => {
       /does not host VMs/,
     )
     await none.runtime.stop()
+  })
+
+  it('U5.25 takes Proxmox steps only on a Proxmox node, through the helper, and Tart only on a Mac', async () => {
+    const mac = worker()
+    for (const [method, params] of [
+      ['vmhost.proxmoxSetup', { storage: 'local-zfs', bridge: 'vmbr0' }],
+      ['vmhost.proxmoxTemplate', { distro: 'ubuntu-24.04' }],
+    ] as const)
+      await assert.rejects(
+        mac.master.request(method, params),
+        /This node is not a Proxmox node/,
+      )
+    await mac.runtime.stop()
+
+    let made: ProxmoxHost | undefined
+    const proxmox = (dir: string): ProxmoxHost => {
+      mkdirSync(dir, { recursive: true })
+      made = new ProxmoxHost({
+        dir,
+        helper: async (): Promise<never> => {
+          throw new Error('no node here')
+        },
+      })
+      return made
+    }
+    const node = worker({ proxmox })
+    await assert.rejects(
+      node.master.request('vmhost.installTart', {}),
+      /A Proxmox node runs no Tart/,
+    )
+    const setup = (await node.master.request('vmhost.proxmoxSetup', {
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+    })) as { ok: boolean; steps: string[] }
+    assert.deepEqual(
+      [setup.ok, setup.steps],
+      [true, ['Added the user mason@pve']],
+    )
+    assert.deepEqual(node.helperArgs[0], {
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+      dir: made!.dir,
+    })
+    const early = (await node.master.request('vmhost.proxmoxTemplate', {
+      distro: 'ubuntu-24.04',
+    })) as { ok: boolean; error: string }
+    assert.deepEqual(
+      [early.ok, early.error],
+      [false, 'Set up Proxmox first: Mason has no token yet'],
+    )
+    writeFileSync(
+      path.join(made!.dir, 'proxmox-token'),
+      JSON.stringify({
+        node: 'espresso2',
+        tokenId: 'mason@pve!espresso2',
+        secret: 's',
+        pin: 'sha256//x',
+        storage: 'local-zfs',
+        bridge: 'vmbr0',
+      }),
+    )
+    await node.master.request('vmhost.proxmoxTemplate', {
+      distro: 'ubuntu-24.04',
+    })
+    assert.deepEqual(node.helperArgs[1], {
+      distro: 'ubuntu-24.04',
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+    })
+    await node.runtime.stop()
+
+    const failing = worker({ proxmox, helperFails: 'pveum: no such user' })
+    const failed = (await failing.master.request('vmhost.proxmoxSetup', {
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+    })) as { ok: boolean; error: string }
+    assert.deepEqual([failed.ok, failed.error], [false, 'pveum: no such user'])
+    await failing.runtime.stop()
+    const bare = worker({ proxmox, helper: false })
+    const refused = (await bare.master.request('vmhost.proxmoxSetup', {
+      storage: 'local-zfs',
+      bridge: 'vmbr0',
+    })) as { ok: boolean; error: string }
+    assert.deepEqual(
+      [refused.ok, refused.error],
+      [false, 'The helper is not installed: run sudo mason worker --install'],
+    )
+    assert.deepEqual(bare.helperOps, [])
+    await bare.runtime.stop()
   })
 })

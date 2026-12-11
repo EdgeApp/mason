@@ -75,7 +75,8 @@ const unknownVm = (error: unknown): boolean =>
 /**
  * A VM host as a pool's cloud provider. A machine is a VM made from the
  * pool's image or its snapshot, then its first-boot script run over SSH
- * (as root for Linux); it is `active` once that script finished. Its
+ * (as root for Linux) on a Mac, or by cloud-init on a Proxmox node; it is
+ * `active` once that script finished (on Proxmox, once it runs). Its
  * address is `vm:<name>`, reached through the host's link. Machines cost
  * nothing, and there is no firewall: only the host reaches its VMs.
  */
@@ -102,11 +103,21 @@ export class VmHostProvider implements CloudProvider {
     const source = spec.image.startsWith('mason-')
       ? { from: spec.image }
       : { image: spec.image }
+    // A Proxmox VM runs its first-boot script through cloud-init; a Tart
+    // VM gets it over SSH once it is up.
+    const proxmox = this.host.backend() === 'proxmox'
     const made = await this.host
-      .create({ name: spec.name, ...source, ...size })
+      .create({
+        name: spec.name,
+        ...source,
+        ...size,
+        ...(proxmox ? { userData: spec.userData } : {}),
+      })
       .catch((error: unknown) => {
         throw providerError(error)
       })
+    if (proxmox)
+      return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
     const setup: { error?: string } = {}
     this.setups.set(spec.name, setup)
     // An identity of its own first (and, on a Mac, no update prompts on
