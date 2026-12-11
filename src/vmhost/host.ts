@@ -728,8 +728,19 @@ export class VmHost {
       try {
         return await new Promise<ssh2.Client>((resolve, reject) => {
           const client = new ssh2.Client()
-          client.once('ready', () => resolve(client))
-          client.once('error', reject)
+          let ready = false
+          // Every error is heard, never thrown: a handshake that times out
+          // is followed by "Connection lost before handshake", and an error
+          // once logged in ends the script's stream (see exec).
+          client.on('error', (error) => {
+            if (ready) return
+            client.end()
+            reject(error)
+          })
+          client.once('ready', () => {
+            ready = true
+            resolve(client)
+          })
           client.connect({
             host,
             port: this.options.ssh?.port ?? 22,
@@ -756,8 +767,13 @@ export class VmHost {
     input?: string,
   ): Promise<ProvisionResult> {
     return await new Promise<ProvisionResult>((resolve, reject) => {
+      // A connection lost mid-script fails it, rather than leaving it waiting.
+      const lost = (): void =>
+        reject(new Error('The SSH connection closed before the script ended'))
+      client.once('close', lost)
       client.exec(command, (error, stream) => {
         if (error != null) {
+          client.removeListener('close', lost)
           reject(error)
           return
         }
@@ -768,6 +784,7 @@ export class VmHost {
         stream.on('data', keep)
         stream.stderr.on('data', keep)
         stream.once('close', (code: number | null) => {
+          client.removeListener('close', lost)
           resolve({ code: code ?? 255, output })
         })
         stream.end(input ?? '')

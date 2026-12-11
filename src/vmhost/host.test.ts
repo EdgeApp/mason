@@ -62,6 +62,8 @@ class FakeSshd {
   authorized: ssh2.ParsedKey | undefined
   /** Exit code for the next script. */
   scriptCode = 0
+  /** A command whose connection is dropped as it starts, as by a VM that dies. */
+  dropOn: string | undefined
   private server: ssh2.Server
   port = 0
 
@@ -97,6 +99,10 @@ class FakeSshd {
           session.on('exec', (acceptExec, _reject, info) => {
             const stream = acceptExec()
             this.commands.push(info.command)
+            if (info.command === this.dropOn) {
+              client.end()
+              return
+            }
             let input = ''
             stream.on('data', (chunk: Buffer) => {
               input += chunk.toString()
@@ -649,6 +655,57 @@ describe('a Mac as a VM host', () => {
     await assert.rejects(
       closed.host.provision('mason-c', 'true\n'),
       /Could not log in to 127\.0\.0\.1: .*ECONNREFUSED/,
+    )
+  })
+
+  it('U2.21 survives an sshd that takes the connection but never answers, and one that drops mid-script', async () => {
+    // A booting macOS guest: the port is open, the banner never comes. The
+    // handshake times out, then ssh2 reports the lost connection as well.
+    const silent = createServer(() => undefined)
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+    const silentPort = (silent.address() as AddressInfo).port
+    try {
+      const mute = host(undefined, {
+        ssh: {
+          port: silentPort,
+          host: () => '127.0.0.1',
+          attempts: 2,
+          connectTimeoutMs: 100,
+        },
+      })
+      await mute.host.create({
+        name: 'mason-s',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      })
+      await assert.rejects(
+        mute.host.provision('mason-s', 'true\n'),
+        /Could not log in to 127\.0\.0\.1: Timed out while waiting for handshake/,
+      )
+      // Let the second error land: nothing may be left to throw it.
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    } finally {
+      silent.close()
+    }
+    const sshd = new FakeSshd()
+    await sshd.listen()
+    servers.push(sshd)
+    const { host: vmhost } = host(undefined, {
+      ssh: { port: sshd.port, host: () => '127.0.0.1', attempts: 2 },
+    })
+    await vmhost.create({
+      name: 'mason-d',
+      image: 'ubuntu',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    sshd.dropOn = 'bash -s'
+    await assert.rejects(
+      vmhost.provision('mason-d', 'sleep 60\n'),
+      /The SSH connection closed before the script ended/,
     )
   })
 
