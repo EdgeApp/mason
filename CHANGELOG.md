@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Mason's own Masonfile publishes a requested release with Node alone, over GitHub's REST API (`src/release/githubPublish.ts`), instead of `gh` from Homebrew, which a Mac worker without Homebrew could not install. The release is created as a draft at the run's commit, every file is uploaded, and only then is it published, so a failed upload never leaves a release missing files.
+
 ## 2.4.0 (2026-12-10)
 
 - added: `assertScreenshot` takes `regions: {include, exclude}`, boxes in the screenshot's own pixels: only pixels inside an include box (every pixel when there is none) and outside every exclude box are compared. Masking is done in memory for the comparison only, so the reference, a new baseline and `captureOut` stay as captured. The outcome reports the boxes applied as `appliedRegions`. Each list takes at most 64 boxes, and with `regions` or `mask` a reference and capture of different sizes fail `SIZE_MISMATCH` (EdgeApp/mason#45).
