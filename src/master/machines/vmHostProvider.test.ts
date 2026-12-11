@@ -446,10 +446,24 @@ describe('Test machines on VM hosts', () => {
         ],
         ['', 'stopped'],
       )
-      // A macOS VM keeps its identity (each clone gets a new serial number).
-      const scripts = fake.scripts.length
+      // A macOS VM keeps its identity (each clone gets a new serial number);
+      // only Setup Assistant's update pane is kept off its clones' logins,
+      // before a pool's snapshot and a test machine's alike.
+      await cloud.resetIdentity('mason-m0-tm-mac')
+      assert.deepEqual(fake.scripts.at(-1), {
+        name: 'mason-m0-tm-mac',
+        script: MACOS_UPDATE_PROMPTS_OFF,
+        asRoot: false,
+      })
+      const before = fake.scripts.length
       await cloud.shutdown('mason-m0-tm-mac')
-      assert.equal(fake.scripts.length, scripts)
+      assert.equal(fake.scripts.length, before + 1)
+      assert.deepEqual(fake.scripts.at(-1), {
+        name: 'mason-m0-tm-mac',
+        script: MACOS_UPDATE_PROMPTS_OFF,
+        asRoot: false,
+      })
+      assert.equal(fake.vms.get('mason-m0-tm-mac')!.state, 'stopped')
       // A failed reset fails the shutdown, which the snapshot answers with a power-off.
       fake.add({ name: 'mason-m0-tm-b' })
       fake.failReset = true

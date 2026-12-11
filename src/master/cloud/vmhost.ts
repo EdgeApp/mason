@@ -258,13 +258,16 @@ export class VmHostProvider implements CloudProvider {
   /**
    * A test machine's stop snapshot turns it off this way: a Linux VM's
    * machine ID is cleared first (as root, by the host), so the machine and
-   * each clone of the snapshot boot with new ones; then the VM stops.
+   * each clone of the snapshot boot with new ones, and a macOS VM's update
+   * pane is kept off its clones' screens; then the VM stops.
    */
   async shutdown(id: string): Promise<void> {
     const state = await this.host.get(id).catch((error: unknown) => {
       throw providerError(error)
     })
-    if (state.state === 'running' && state.os !== 'darwin') {
+    if (state.state === 'running' && state.os === 'darwin')
+      await this.quietMac(id)
+    else if (state.state === 'running') {
       const result = await this.host.provision(id, LINUX_MACHINE_ID_RESET, {
         asRoot: true,
       })
