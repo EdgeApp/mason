@@ -11,6 +11,12 @@ interface CatalogEntry {
   ref: string
   /** The disk before the image is pulled; the pulled image's own after. */
   minDiskGb: number
+  /**
+   * The fewest vCPUs and GB of memory Tart runs it with: a macOS image's
+   * `cpuCountMin` and `memorySizeMin`, 2 and 4 GB. 1 and 1 when absent.
+   */
+  minCpus?: number
+  minMemoryGb?: number
 }
 
 /** Cirrus Labs' images: account `admin`, password `admin`, passwordless sudo. */
@@ -42,6 +48,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
     minDiskGb: 50,
+    minCpus: 2,
+    minMemoryGb: 4,
   },
   {
     id: 'macos-tahoe-xcode',
@@ -49,6 +57,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-tahoe-xcode:latest',
     minDiskGb: 120,
+    minCpus: 2,
+    minMemoryGb: 4,
   },
   {
     id: 'macos-sequoia-base',
@@ -56,6 +66,8 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-sequoia-base:latest',
     minDiskGb: 50,
+    minCpus: 2,
+    minMemoryGb: 4,
   },
   {
     id: 'macos-sequoia-xcode',
@@ -63,11 +75,21 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-sequoia-xcode:latest',
     minDiskGb: 120,
+    minCpus: 2,
+    minMemoryGb: 4,
   },
 ]
 
 export const imageById = (id: string): CatalogEntry | undefined =>
   IMAGE_CATALOG.find((entry) => entry.id === id)
+
+/** The fewest vCPUs and GB of memory an image runs with. */
+export const imageMinimums = (
+  id: string,
+): { cpus: number; memoryGb: number } => {
+  const entry = imageById(id)
+  return { cpus: entry?.minCpus ?? 1, memoryGb: entry?.minMemoryGb ?? 1 }
+}
 
 /** The catalog, with each image's pulled state and, once pulled, its own disk size. */
 export function imageOffers(pulled: TartListEntry[]): ImageOffer[] {

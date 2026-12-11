@@ -249,6 +249,99 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 52 indexes pool machines by node, so a lookup by fingerprint does not scan the table', () => {
+    const db = new DatabaseSync(path.join(root, 'fingerprint.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP INDEX cloud_machines_fingerprint;
+      UPDATE meta SET value='51' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 52)
+    const plan = db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+      )
+      .all('fp') as Array<{ detail: string }>
+    assert.ok(
+      plan.some((step) => step.detail.includes('cloud_machines_fingerprint')),
+      JSON.stringify(plan),
+    )
+    db.close()
+  })
+
+  it('migration 53 records the base image of pool machines and their snapshots, and replays over a database that has it', () => {
+    const db = new DatabaseSync(path.join(root, 'image.sqlite'))
+    migrateMaster(db)
+    db.exec(`ALTER TABLE cloud_machines DROP COLUMN image;
+      ALTER TABLE cloud_snapshots DROP COLUMN image;
+      UPDATE meta SET value='52' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 53)
+    const has = (table: string): boolean =>
+      (
+        db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+          name: string
+        }>
+      ).some((column) => column.name === 'image')
+    assert(has('cloud_machines') && has('cloud_snapshots'))
+    // Replaying from 52 keeps the columns.
+    db.exec("UPDATE meta SET value='52' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert(has('cloud_machines') && has('cloud_snapshots'))
+    // A pool's live snapshots, and all live ones, are read through the
+    // partial index, not the whole history.
+    for (const query of [
+      'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND deleted_at IS NULL AND (image IS NULL OR image=?) ORDER BY id DESC LIMIT 1',
+      'SELECT id,pool,account,provider_id,image FROM cloud_snapshots WHERE deleted_at IS NULL',
+    ]) {
+      const plan = db
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all(...Array.from(query.matchAll(/\?/g), () => 'x')) as Array<{
+        detail: string
+      }>
+      assert.ok(
+        plan.some((step) => step.detail.includes('cloud_snapshots_live')),
+        JSON.stringify(plan),
+      )
+    }
+    db.close()
+  })
+
+  it('migration 53 gives rows from before their pool’s image, and none to a gone pool’s', () => {
+    const db = new DatabaseSync(path.join(root, 'image-backfill.sqlite'))
+    migrateMaster(db)
+    db.exec(`ALTER TABLE cloud_machines DROP COLUMN image;
+      ALTER TABLE cloud_snapshots DROP COLUMN image;
+      UPDATE meta SET value='52' WHERE key='master_schema';`)
+    db.prepare(
+      "INSERT INTO settings(area,value,updated_at,updated_by) VALUES('cloud',?,1,'test') ON CONFLICT(area) DO UPDATE SET value=excluded.value",
+    ).run(
+      JSON.stringify({
+        pools: [{ name: 'linux', image: 'ubuntu-24-04-x64' }, { name: 'odd' }],
+      }),
+    )
+    for (const pool of ['linux', 'gone']) {
+      db.prepare(
+        "INSERT INTO cloud_snapshots(pool,provider_id,size_gb,version,created_at) VALUES(?,?,1,'2.7.0',1)",
+      ).run(pool, `snap-${pool}`)
+      db.prepare(
+        "INSERT INTO cloud_machines(pool,size,state,created_at) VALUES(?,'s-1vcpu-1gb','ready',1)",
+      ).run(pool)
+    }
+    migrateMaster(db)
+    for (const table of ['cloud_machines', 'cloud_snapshots'])
+      assert.deepEqual(
+        db
+          .prepare(`SELECT pool,image FROM ${table} ORDER BY id`)
+          .all()
+          .map((row) => ({ ...row })),
+        [
+          { pool: 'linux', image: 'ubuntu-24-04-x64' },
+          { pool: 'gone', image: null },
+        ],
+      )
+    db.close()
+  })
+
   it('migration 39 adds test_storage, with its index and state checks, to a schema 38 database', () => {
     const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
     migrateMaster(db)

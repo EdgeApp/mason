@@ -146,6 +146,7 @@ func Commands(version string) []*cli.Command {
 		keysCommand(version),
 		projectsCommand(version),
 		cloudCommand(version),
+		poolsCommand(version),
 		nodesCommand(version),
 		conditionersCommand(version),
 		peopleCommand("people", version),

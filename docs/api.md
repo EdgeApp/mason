@@ -1606,7 +1606,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201.                                                                                                 | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name.                                                                               | `settings.change` |
-| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire.                                                                              | `settings.change` |
+| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                           | `settings.change` |
 
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |

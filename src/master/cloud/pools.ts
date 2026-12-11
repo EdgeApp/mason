@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { LinkError } from '../../link/link.js'
 import { createCertificate, certificateHash } from '../../node/certificate.js'
 import type { MasterDatabase } from '../database.js'
 import type { NodeRegistry } from '../nodes.js'
@@ -6,9 +7,14 @@ import type { SettingsArea, SettingValue } from '../settings.js'
 import type { Duplex } from 'node:stream'
 import type { CloudAccount, CloudProviderName } from './accounts.js'
 import { NoMac, type NoMacOptions } from './nomac.js'
+import { HOST_ACCOUNT, hostOf, localSize, VmHostProvider } from './vmhost.js'
+import type { RemoteVmHost } from '../vmhosts.js'
+import type { VmHostFacts } from '../../shared/api/vmHosts.js'
+import { imageById, imageMinimums } from '../../vmhost/images.js'
 import { NOMAC_MAX_MACS } from './nomacLimits.js'
 import {
   DigitalOcean,
+  isTransient,
   ProviderError,
   SNAPSHOT_GB_MONTH,
   type Catalog,
@@ -34,9 +40,9 @@ export interface PoolSetting {
   name: string
   /** The node type its machines serve. */
   type: string
-  /** The cloud account its machines are made in. */
+  /** The cloud account its machines are made in, or `host:<fingerprint>` for a VM host's. */
   account: string
-  provider: 'digitalocean' | 'nomac'
+  provider: 'digitalocean' | 'nomac' | 'tart'
   region: string
   size: string
   /** The base image a machine starts from when the pool has no snapshot. */
@@ -46,7 +52,19 @@ export interface PoolSetting {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A VM host pool's vCPUs, GB of memory and GB of disk; `size` spells them. */
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
 }
+
+/** A VM host's name and last reported facts, by fingerprint. */
+export type VmHostLookup = (
+  fingerprint: string,
+) => { name: string; facts: VmHostFacts } | undefined
+
+/** The most VMs of one Linux pool a host runs. */
+const MAX_LOCAL_LINUX = 50
 
 export interface CloudSetting {
   /** Dollars per calendar month: the one cloud budget (pools, test machines, test storage, Device Farm). */
@@ -58,7 +76,11 @@ export interface CloudSetting {
 
 const slug = /^[a-z0-9][a-z0-9-]{0,39}$/
 
-function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
+function asPool(
+  value: unknown,
+  accounts: CloudAccount[],
+  hosts?: VmHostLookup,
+): PoolSetting {
   const input = (value ?? {}) as Record<string, unknown>
   const text = (
     field: string,
@@ -85,6 +107,73 @@ function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
       throw new Error(`pool.${field} is a whole number from ${min} to ${max}`)
     return out
   }
+  // A pool's machines run setup unless its labels leave the label out.
+  const labels = input.labels ?? [SETUP_LABEL]
+  if (
+    !Array.isArray(labels) ||
+    labels.some((label) => typeof label !== 'string' || !slug.test(label))
+  )
+    throw new Error('pool.labels is a list of labels')
+  const fingerprint = hostOf(
+    typeof input.account === 'string' ? input.account : undefined,
+  )
+  if (fingerprint != null) {
+    const host = hosts?.(fingerprint)
+    if (host == null) throw new Error(`pool.account: no VM host ${fingerprint}`)
+    const facts = host.facts
+    if (facts.tartVersion == null)
+      throw new Error(
+        `${host.name} has no Tart yet: install it on the Cloud page first`,
+      )
+    const image = text('image', /^[a-z0-9][a-z0-9-]{0,59}$/)
+    const offer = facts.images.find((entry) => entry.id === image)
+    if (offer == null)
+      throw new Error(`pool.image: ${host.name} offers no image ${image}`)
+    const macos = offer.os === 'darwin'
+    // Tart runs a macOS VM with 2 vCPUs and 4 GB at the least.
+    const least = imageMinimums(image)
+    const minDisk = Math.ceil(offer.minDiskGb / 10) * 10
+    const size = {
+      cpus: count(
+        'cpus',
+        Math.max(least.cpus, Math.min(2, facts.cores)),
+        least.cpus,
+        facts.cores,
+      ),
+      memoryGb: count(
+        'memoryGb',
+        Math.max(least.memoryGb, Math.min(macos ? 4 : 2, facts.subscribableGb)),
+        least.memoryGb,
+        facts.subscribableGb,
+      ),
+      diskGb: count('diskGb', minDisk, minDisk, facts.diskGb),
+    }
+    if (size.diskGb % 10 !== 0)
+      throw new Error(
+        `pool.diskGb is a multiple of 10 from ${minDisk} to ${facts.diskGb}`,
+      )
+    return {
+      name: text('name', slug),
+      type: text('type', slug),
+      account: `${HOST_ACCOUNT}${fingerprint}`,
+      provider: 'tart',
+      region: 'local',
+      size: localSize(size),
+      image,
+      labels: labels as string[],
+      // A Mac runs at most two macOS VMs at once (Apple's licence).
+      maxNodes: count(
+        'maxNodes',
+        1,
+        1,
+        macos ? facts.maxMacosGuests : MAX_LOCAL_LINUX,
+      ),
+      slots: count('slots', 1, 1, 64),
+      ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+      maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
+      ...size,
+    }
+  }
   if (
     input.provider != null &&
     input.provider !== 'digitalocean' &&
@@ -106,13 +195,6 @@ function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
   // NoMac runs a Mac for up to eight hours, in its one profile, and an
   // account two at once: the second starts beside the first (`parallel`).
   const nomac = account.provider === 'nomac'
-  // A pool's machines run setup unless its labels leave the label out.
-  const labels = input.labels ?? [SETUP_LABEL]
-  if (
-    !Array.isArray(labels) ||
-    labels.some((label) => typeof label !== 'string' || !slug.test(label))
-  )
-    throw new Error('pool.labels is a list of labels')
   return {
     name: text('name', slug),
     type: text('type', slug),
@@ -133,6 +215,12 @@ function asPool(value: unknown, accounts: CloudAccount[]): PoolSetting {
     ),
   }
 }
+
+/** How many first boots in a row a pool's snapshot may fail before it is dropped. */
+const SNAPSHOT_SETUP_FAILURES = 3
+
+/** A pool, or a machine in it, that is not there. */
+export class PoolMachineMissing extends Error {}
 
 /**
  * How long a pool waits after the provider refused or failed a new machine:
@@ -157,6 +245,7 @@ const PROVIDER_PREFIXES: Record<string, string> = {
   aws: 'AWS',
   digitalocean: 'DO',
   nomac: 'NoMac',
+  tart: 'Tart',
 }
 
 /** A node's name with its cloud provider's, as `NoMac: <session>`; unchanged for any other node. */
@@ -165,7 +254,10 @@ export function providerLabel(name: string, provider?: string): string {
   return prefix == null ? name : `${prefix}: ${name}`
 }
 
-export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
+export function cloudArea(
+  accounts: () => CloudAccount[],
+  hosts?: VmHostLookup,
+): SettingsArea {
   return {
     validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
@@ -180,7 +272,7 @@ export function cloudArea(accounts: () => CloudAccount[]): SettingsArea {
         throw new Error('pools is a list')
       const known = accounts()
       const pools = ((value.pools ?? []) as unknown[]).map((pool) =>
-        asPool(pool, known),
+        asPool(pool, known, hosts),
       )
       const names = new Set<string>()
       for (const pool of pools) {
@@ -226,6 +318,8 @@ interface MachineRow {
   destroyed_at: number | null
   from_snapshot: number | null
   size: string
+  /** The pool's base image when it was made; none for a machine from before. */
+  image: string | null
   error: string | null
 }
 
@@ -251,6 +345,8 @@ export interface PoolsOptions {
   }
   /** A provider for a key; DigitalOcean by default. */
   provider?: (token: string) => CloudProvider
+  /** A worker's VM host, for `host:<fingerprint>` pools. */
+  vmHost?: (fingerprint: string) => RemoteVmHost | undefined
   /** Whether a worker is running or preparing a stage. */
   busy: (fingerprint: string) => boolean
   /** The master's own release on GitHub, which new machines install. */
@@ -284,6 +380,40 @@ export interface PoolsOptions {
 
 /** The GitHub release a machine installs Mason from. */
 type Installer = { repository: string; version: string }
+
+/**
+ * A Linux machine's first step: git, which a stage's checkout needs and
+ * some base images (Debian's, Fedora's) lack, from its package manager.
+ */
+export const INSTALL_GIT = `if ! command -v git >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -q
+    apt-get install -y -q git
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q git
+  fi
+fi`
+
+/**
+ * Installs a release with its install.sh, unless the machine already runs
+ * it, as a clone of its pool's snapshot does. install.sh reads the release
+ * from GitHub's API, whose limit for requests without a token (60 an hour)
+ * every machine behind one address shares: a VM host's VMs, and the rest
+ * of its site.
+ */
+export function installRelease(installer: Installer, user: boolean): string {
+  const prefix = user ? '$HOME/.mason/app' : '/opt/mason'
+  const file = user ? '~/mason-install.sh' : '/root/mason-install.sh'
+  const version = installer.version
+  return `if [ "$(readlink "${prefix}/current" 2>/dev/null)" = '${version}' ] && [ -x "${prefix}/${version}/bin/mason" ]; then
+  echo "Mason ${version} is already installed"
+else
+  curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o ${file}
+  bash ${file} ${user ? '--user ' : ''}--version ${version}
+  rm -f ${file}
+fi`
+}
 
 /** A release's asset names from the GitHub API (public repositories need no token). */
 async function gitHubReleaseAssets(
@@ -325,6 +455,39 @@ export function nomacLimits(pool: {
 /** Cloud machines are x86-64 Linux droplets. */
 const machinePlatform = 'linux-x64'
 
+/** Whether a pool's machines are VMs on one of the master's VM hosts. */
+export const onVmHost = (pool: Pick<PoolSetting, 'provider'>): boolean =>
+  pool.provider === 'tart'
+
+/** Whether a pool's machines are Macs: NoMac's, or macOS VMs on a Mac. */
+export const poolMakesMacs = (
+  pool: Pick<PoolSetting, 'provider' | 'image'>,
+): boolean =>
+  pool.provider === 'nomac' ||
+  (pool.provider === 'tart' && imageById(pool.image)?.os === 'darwin')
+
+/**
+ * The release tarball a pool's machines install: a NoMac Mac and a macOS
+ * VM are Apple silicon, a Linux VM on a Mac ARM64, a droplet x86-64.
+ */
+export function poolPlatform(
+  pool: Pick<PoolSetting, 'provider' | 'image'>,
+): string {
+  if (poolMakesMacs(pool)) return 'darwin-arm64'
+  return pool.provider === 'tart' ? 'linux-arm64' : machinePlatform
+}
+
+/**
+ * A failure the account's other machines meet too: a link that dropped or
+ * timed out, a VM host that is away, a provider's rate limit or outage. A
+ * VM host's own answer about one VM (code `host`) is not.
+ */
+const accountWide = (error: unknown): boolean =>
+  (isTransient(error) &&
+    !(error instanceof ProviderError && error.code === 'host')) ||
+  (error instanceof LinkError &&
+    (error.code === 'closed' || error.code === 'timeout'))
+
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -335,17 +498,41 @@ export class Pools {
   private timer: NodeJS.Timeout | undefined
   private ticking: Promise<void> | undefined
   private stopped = false
-  /** Pairing material of machines still booting, by machine ID; never stored. */
+  /**
+   * Pairing material of machines still booting, by machine ID, and when the
+   * provider's create returned (after any image pull); never stored.
+   */
   private readonly pending = new Map<
     number,
-    { certificateHash: string; secret: string }
+    { certificateHash: string; secret: string; since?: number }
   >()
+  /**
+   * Machines still to destroy, by provider ID with their account: VMs whose
+   * create failed after the host may have made them (the link dropped
+   * mid-create), and retired machines whose destroy failed, with their row,
+   * which counts until the destroy is done. Asked again on the next passes,
+   * while the provider is offline or rate-limited too.
+   */
+  private readonly strays = new Map<
+    string,
+    { account: string; row?: number; after?: number }
+  >()
+  /** Consecutive failed first boots of machines made from a snapshot, by snapshot. */
+  private readonly snapshotFailures = new Map<number, number>()
+  /** Gone pools' snapshots whose delete failed, by snapshot, until a time. */
+  private readonly goneSnapshots = new Map<number, number>()
   /** Pools waiting after a provider failure, until a time, with the reason. */
   private readonly backoff = new Map<
     string,
     { until: number; reason: string }
   >()
   private readonly retiring = new Set<number>()
+  /**
+   * VM-host accounts whose host did not answer when the master started: each
+   * pass reconciles them once their link is up, and their pools make no
+   * machine until then.
+   */
+  private readonly unreconciled = new Set<string>()
   /** The address each account's firewall admits, by account. */
   private readonly firewallFor = new Map<string, string>()
   private providers = new Map<string, CloudProvider>()
@@ -377,6 +564,20 @@ export class Pools {
    */
   providerOf(account: string | null | undefined): CloudProvider | undefined {
     if (account == null) return undefined
+    const fingerprint = hostOf(account)
+    if (fingerprint != null) {
+      const host = this.options.vmHost?.(fingerprint)
+      if (host == null) return undefined
+      let provider = this.providers.get(account)
+      if (provider == null) {
+        provider = new VmHostProvider(host, {
+          linkPort: this.options.linkPort ?? 9310,
+          now: (): number => this.now(),
+        })
+        this.providers.set(account, provider)
+      }
+      return provider
+    }
     const kind = this.options.accountProvider?.(account)
     if (kind != null && kind !== 'digitalocean' && kind !== 'nomac')
       return undefined
@@ -425,10 +626,10 @@ export class Pools {
     return this.pools().find((pool) => pool.type === type)
   }
 
-  /** Whether the pool for a type makes Macs (NoMac) rather than Linux machines. */
+  /** Whether the pool for a type makes Macs (NoMac's, or macOS VMs) rather than Linux machines. */
   makesMacs(type: string): boolean | undefined {
     const pool = this.forType(type)
-    return pool == null ? undefined : pool.provider === 'nomac'
+    return pool == null ? undefined : poolMakesMacs(pool)
   }
 
   machines(pool?: string): MachineRow[] {
@@ -454,6 +655,7 @@ export class Pools {
       .get(fingerprint) as MachineRow | undefined
     if (row == null) return undefined
     const account = this.accountOf(row)
+    if (hostOf(account) != null) return 'tart'
     return (
       (account == null ? undefined : this.options.accountProvider?.(account)) ??
       this.pool(row.pool)?.provider
@@ -583,10 +785,11 @@ export class Pools {
       created_at: number
       destroyed_at: number | null
     }>) {
+      const account = row.account ?? this.pool(row.pool)?.account
+      // A VM host's machine costs nothing, so it adds no spend row.
+      if (hostOf(account) != null) continue
       // A machine whose account is gone is priced as nothing: its key cannot be asked.
-      const provider = this.providerOf(
-        row.account ?? this.pool(row.pool)?.account,
-      )
+      const provider = this.providerOf(account)
       if (provider == null) continue
       const hours = hoursWithin(
         row.created_at,
@@ -604,14 +807,17 @@ export class Pools {
     const monthHours = (monthEnd(start) - start) / 3_600_000
     for (const row of this.db
       .prepare(
-        'SELECT pool,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+        'SELECT pool,account,size_gb,created_at,deleted_at FROM cloud_snapshots WHERE created_at<? AND (deleted_at IS NULL OR deleted_at>?)',
       )
       .all(end, start) as Array<{
       pool: string
+      account: string | null
       size_gb: number
       created_at: number
       deleted_at: number | null
     }>) {
+      // A VM host's snapshot is on the host's own disk.
+      if (hostOf(row.account ?? this.pool(row.pool)?.account) != null) continue
       const share =
         hoursWithin(row.created_at, row.deleted_at ?? end, start, end) /
         monthHours
@@ -667,12 +873,30 @@ export class Pools {
     const backoff = this.backoff.get(pool.name)
     if (backoff != null && backoff.until > this.now())
       return { reason: backoff.reason, serving: false }
-    const budget = this.budgetReason()
+    // A VM host's machines cost nothing: the budget does not hold them back.
+    const budget = onVmHost(pool) ? undefined : this.budgetReason()
     if (budget != null) return { reason: budget, serving: false }
     if (this.providerOf(pool.account) == null)
       return {
-        reason: `The ${pool.name} pool's cloud account ${pool.account} is gone: add it on the Cloud page`,
+        reason: onVmHost(pool)
+          ? this.hostRegistered(pool.account)
+            ? `The ${pool.name} pool's VM host ${this.options.registry.get(hostOf(pool.account)!)?.name ?? hostOf(pool.account)} reports no VMs yet`
+            : `The ${pool.name} pool's VM host ${hostOf(pool.account)} is gone`
+          : `The ${pool.name} pool's cloud account ${pool.account} is gone: add it on the Cloud page`,
         serving: false,
+      }
+    // An offline host's pool waits for it: a create could not reach it.
+    const host = hostOf(pool.account)
+    if (host != null && this.options.registry.link(host) == null)
+      return {
+        reason: `The ${pool.name} pool's VM host ${this.options.registry.get(host)?.name ?? host} is offline`,
+        serving: false,
+      }
+    // A reconcile would take a VM being made for one it has no record of.
+    if (this.unreconciled.has(pool.account))
+      return {
+        reason: `Waiting to reconcile the ${pool.name} pool's VM host ${this.options.registry.get(host!)?.name ?? host!}`,
+        serving: true,
       }
     const installer = this.installer(pool)
     if (typeof installer === 'string')
@@ -691,7 +915,11 @@ export class Pools {
     if (
       machines.filter(
         (machine) =>
-          machine.state !== 'retiring' && machine.state !== 'snapshotting',
+          // One retiring now goes soon; one whose destroy failed counts.
+          !(
+            (machine.state === 'retiring' && this.retiring.has(machine.id)) ||
+            machine.state === 'snapshotting'
+          ),
       ).length >= pool.maxNodes
     )
       return {
@@ -711,13 +939,31 @@ export class Pools {
     const pools = this.pools().filter((entry) =>
       entry.labels.includes(SETUP_LABEL),
     )
-    // A DigitalOcean pool's machine is cheaper and quicker for a setup than a Mac.
-    const pool = pools.find((entry) => entry.provider !== 'nomac') ?? pools[0]
+    // A Linux machine is cheaper and quicker for a setup than a Mac: a
+    // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
+    // its host's two macOS slots.
+    const pool = pools.find((entry) => !poolMakesMacs(entry)) ?? pools[0]
     return pool == null ? undefined : this.demand(pool.type)?.reason
   }
 
-  /** A stream to a NoMac machine's link port, by its `nomac:<session>` host. */
+  /**
+   * A stream to a machine's link port: a NoMac Mac's by its
+   * `nomac:<session>` host, a VM's by its `vm:<name>`, through its host.
+   */
   async tunnel(host: string, port: number): Promise<Duplex> {
+    if (host.startsWith('vm:')) {
+      const name = host.slice('vm:'.length)
+      const row = this.db
+        .prepare(
+          'SELECT * FROM cloud_machines WHERE provider_id=? ORDER BY id DESC',
+        )
+        .get(name) as MachineRow | undefined
+      const provider =
+        row == null ? undefined : this.providerOf(this.accountOf(row))
+      if (!(provider instanceof VmHostProvider))
+        throw new Error(`No VM host machine for ${host}`)
+      return provider.tunnel(name, port)
+    }
     const session = host.replace(/^nomac:/, '')
     const row = this.db
       .prepare(
@@ -729,6 +975,32 @@ export class Pools {
     if (!(provider instanceof NoMac))
       throw new Error(`No NoMac machine for ${host}`)
     return await provider.tunnel(session, port)
+  }
+
+  /**
+   * A pool machine's VNC console, by the machine's ID or its VM's name: its
+   * password, and a stream to it through the machine's host. Only a VM
+   * host's machines have one.
+   */
+  async vnc(
+    poolName: string,
+    machine: string,
+  ): Promise<{ name: string; password: string; stream: () => Duplex }> {
+    const pool = this.pool(poolName)
+    if (pool == null) throw new PoolMachineMissing(`No pool named ${poolName}`)
+    const row = this.machines(pool.name).find(
+      (entry) => String(entry.id) === machine || entry.provider_id === machine,
+    )
+    if (row?.provider_id == null)
+      throw new PoolMachineMissing(
+        `No machine ${machine} in the ${poolName} pool`,
+      )
+    const provider = this.providerOf(this.accountOf(row))
+    // The machine is there, but has no console: a conflict, not a 404.
+    if (!(provider instanceof VmHostProvider))
+      throw new Error(`The ${poolName} pool's machines have no screen to share`)
+    const { password, stream } = await provider.vnc(row.provider_id)
+    return { name: row.provider_id, password, stream }
   }
 
   /** GitHub release assets by `repository@version`, refreshed every ten minutes. */
@@ -743,9 +1015,7 @@ export class Pools {
    * public install command does, or why it cannot yet.
    */
   private installer(pool: PoolSetting): Installer | string {
-    // A NoMac Mac is Apple silicon; every other machine is x86-64 Linux.
-    const platform =
-      pool.provider === 'nomac' ? 'darwin-arm64' : machinePlatform
+    const platform = poolPlatform(pool)
     const github = this.options.github?.()
     if (github == null)
       return 'This master runs no GitHub release of Mason, so cloud machines have none to install'
@@ -796,17 +1066,16 @@ export class Pools {
   }
 
   /**
-   * First-boot data: install the master's own release of Mason from GitHub,
-   * then pair with the material the master made.
+   * First-boot data: install the master's own release of Mason from GitHub
+   * (a clone of the pool's snapshot already has it), then pair with the
+   * material the master made.
    */
   userData(installer: Installer, pairing: string, slots: number): string {
     const port = this.options.linkPort ?? 9310
-    const install = `curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o /root/mason-install.sh
-bash /root/mason-install.sh --version ${installer.version}`
     return `#!/bin/bash
 set -euo pipefail
-${install}
-rm -f /root/mason-install.sh
+${INSTALL_GIT}
+${installRelease(installer, false)}
 umask 077
 cat > /root/mason-pairing.json <<'MASON_PAIRING'
 ${pairing}
@@ -842,6 +1111,39 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
 `
   }
 
+  /**
+   * A macOS VM's first boot, run over SSH as the image's account (who has
+   * passwordless sudo): Mason installed for the user from the master's
+   * GitHub release (a clone of the pool's snapshot already has it), then
+   * the worker installed as a LaunchAgent, with the privileged helper. A
+   * VM made from the pool's snapshot still runs the worker it retired
+   * with: it is stopped first, and the install waits until launchd has let
+   * it go, since a bootstrap straight after a bootout fails with
+   * "Bootstrap failed: 5".
+   */
+  macUserData(installer: Installer, pairing: string, slots: number): string {
+    const port = this.options.linkPort ?? 9310
+    return `set -euo pipefail
+worker="gui/$(id -u)/app.mason.worker"
+if launchctl print "$worker" >/dev/null 2>&1; then
+  sudo -n launchctl bootout "$worker" || true
+  for _ in $(seq 1 60); do
+    launchctl print "$worker" >/dev/null 2>&1 || break
+    sleep 1
+  done
+fi
+mkdir -p ~/.mason
+chmod 700 ~/.mason
+${installRelease(installer, true)}
+umask 077
+cat > ~/mason-pairing.json <<'MASON_PAIRING'
+${pairing}
+MASON_PAIRING
+sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pairing.json" --link-port ${port} --listen 0.0.0.0 --slots ${slots}
+# Mason ${installer.version}
+`
+  }
+
   private async create(pool: PoolSetting, installer: Installer): Promise<void> {
     const provider = this.providerOf(pool.account)
     if (provider == null) return
@@ -849,13 +1151,15 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     const id = Number(
       this.db
         .prepare(
-          "INSERT INTO cloud_machines(pool,account,state,size,created_at) VALUES(?,?,'creating',?,?)",
+          "INSERT INTO cloud_machines(pool,account,state,size,image,created_at) VALUES(?,?,'creating',?,?,?)",
         )
-        .run(pool.name, pool.account, pool.size, now).lastInsertRowid,
+        .run(pool.name, pool.account, pool.size, pool.image, now)
+        .lastInsertRowid,
     )
-    // A NoMac session's idempotency key is its name: this master's own.
+    // A NoMac session's idempotency key is its name, and a VM host lists
+    // this master's VMs by theirs: this master's own.
     const name =
-      pool.provider === 'nomac'
+      pool.provider === 'nomac' || onVmHost(pool)
         ? `${this.tag()}-${pool.name}-${id}`
         : `mason-${pool.name}-${id}`
     const certificate = createCertificate([name])
@@ -870,12 +1174,40 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       secret,
     })
     try {
+      // A snapshot of another base image (the pool's image changed) is
+      // dropped: its machines would run the old system.
+      const stale = this.db
+        .prepare(
+          'SELECT id,provider_id,image FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND deleted_at IS NULL AND image IS NOT NULL AND image<>?',
+        )
+        .all(pool.name, pool.account, pool.image) as Array<{
+        id: number
+        provider_id: string
+        image: string
+      }>
+      for (const old of stale) {
+        // One not deleted now is asked again by each pass's sweep.
+        try {
+          await provider.deleteSnapshot(old.provider_id)
+        } catch (error) {
+          this.log(
+            `The ${pool.name} snapshot of ${old.image} was not deleted: ${(error as Error).message}`,
+          )
+          continue
+        }
+        this.db
+          .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
+          .run(this.now(), old.id)
+        this.log(
+          `Deleted the ${pool.name} snapshot of ${old.image}: the pool now starts from ${pool.image}`,
+        )
+      }
       // The pool's snapshot when the provider still has it; the base image otherwise.
       let snapshot = this.db
         .prepare(
-          'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND deleted_at IS NULL ORDER BY id DESC LIMIT 1',
+          'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND deleted_at IS NULL AND (image IS NULL OR image=?) ORDER BY id DESC LIMIT 1',
         )
-        .get(pool.name, pool.account) as
+        .get(pool.name, pool.account, pool.image) as
         | { id: number; provider_id: string }
         | undefined
       if (
@@ -899,7 +1231,9 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
         userData:
           pool.provider === 'nomac'
             ? this.nomacUserData(installer, pairing, pool.slots)
-            : this.userData(installer, pairing, pool.slots),
+            : poolMakesMacs(pool)
+              ? this.macUserData(installer, pairing, pool.slots)
+              : this.userData(installer, pairing, pool.slots),
         ...(pool.provider === 'nomac' ? { limits: nomacLimits(pool) } : {}),
       })
       this.db
@@ -907,6 +1241,9 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
           "UPDATE cloud_machines SET provider_id=?,state='pairing',from_snapshot=? WHERE id=?",
         )
         .run(machine.id, snapshot?.id ?? null, id)
+      // Pairing is timed from here: a VM host's create can pull an image for hours.
+      const material = this.pending.get(id)
+      if (material != null) material.since = this.now()
       this.log(
         `Created ${name} from ${snapshot == null ? pool.image : `snapshot ${snapshot.provider_id}`}`,
       )
@@ -917,6 +1254,13 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
           "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
         )
         .run(this.now(), (error as Error).message, id)
+      // A VM host goes on with a create whose link dropped mid-request; a
+      // provider's own refusal (no room, or the host offline before the
+      // request left) made nothing.
+      if (onVmHost(pool) && !(error instanceof ProviderError)) {
+        this.strays.set(name, { account: pool.account })
+        await this.sweepStrays()
+      }
       const reason =
         error instanceof ProviderError
           ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
@@ -927,6 +1271,204 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       })
       this.log(reason)
     }
+  }
+
+  /**
+   * Destroys the machines failed creates may have left and those whose
+   * destroy failed when they retired, each once its provider answers. A
+   * retired machine's row is destroyed with it, only once the destroy
+   * succeeds (a machine already gone is a success); until then it counts
+   * toward the pool's Max machines and the month's spend. A provider that
+   * refuses for good (a revoked token) is asked again an hour later. A
+   * master that restarted finds those rows still `retiring`. A cloud
+   * account removed from the master has no provider to ask: its machines
+   * are written off, rows destroyed, and stay with the provider.
+   */
+  private async sweepStrays(): Promise<void> {
+    for (const row of this.machines())
+      if (
+        row.state === 'retiring' &&
+        row.provider_id != null &&
+        !this.retiring.has(row.id) &&
+        !this.strays.has(row.provider_id)
+      ) {
+        const account = this.accountOf(row)
+        if (account != null)
+          this.strays.set(row.provider_id, { account, row: row.id })
+      }
+    // A provider that is offline, rate-limited or whose link dropped is
+    // asked once a pass.
+    const waiting = new Set<string>()
+    for (const [name, stray] of this.strays) {
+      const { account, row } = stray
+      if (waiting.has(account) || (stray.after ?? 0) > this.now()) continue
+      const provider = this.providerOf(account)
+      // A VM host whose facts are not back yet still has its VMs.
+      if (provider == null && this.hostRegistered(account)) {
+        waiting.add(account)
+        continue
+      }
+      if (provider != null)
+        try {
+          await provider.destroy(name)
+        } catch (error) {
+          // Asked again on the next pass.
+          if (accountWide(error)) {
+            waiting.add(account)
+            continue
+          }
+          // A VM host's answer about this VM alone (still being made, or
+          // locked): asked again a minute later, behind the host's others.
+          if (error instanceof ProviderError && error.code === 'host') {
+            stray.after = this.now() + 60_000
+            this.strays.delete(name)
+            this.strays.set(name, stray)
+            continue
+          }
+          // Any other answer is final for a VM a failed create may have
+          // left; a machine's row keeps it counted, and it is asked again
+          // an hour later.
+          if (row != null) {
+            const message = (error as Error).message
+            stray.after = this.now() + 3_600_000
+            this.db
+              .prepare(
+                "UPDATE cloud_machines SET error=? WHERE id=? AND state='retiring'",
+              )
+              .run(message, row)
+            this.log(
+              `Machine ${row} was not destroyed: ${message}; asking again in an hour`,
+            )
+            continue
+          }
+        }
+      this.strays.delete(name)
+      if (row != null)
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=? AND state='retiring'",
+          )
+          .run(this.now(), row)
+    }
+  }
+
+  /**
+   * Deletes the snapshots no pool clones again: those of a gone pool, of a
+   * pool that moved to another account, once none of its machines on the
+   * snapshot's account is left, those of a pool's earlier base image, and
+   * those a newer one of the same pool, account and image replaced (a
+   * retire whose delete failed leaves them).
+   * A cloud snapshot is paid for every month, and a VM host's holds its
+   * disk. An account without a provider now is asked on a later pass, as
+   * is one whose failure the account's other machines meet too (a link
+   * that dropped, a host away, a rate limit); any other failure is asked
+   * again an hour later.
+   */
+  private async dropGoneSnapshots(): Promise<void> {
+    const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
+    const stored = this.db
+      .prepare(
+        'SELECT id,pool,account,provider_id,image FROM cloud_snapshots WHERE deleted_at IS NULL',
+      )
+      .all() as Array<{
+      id: number
+      pool: string
+      account: string | null
+      provider_id: string
+      image: string | null
+    }>
+    // The one a pool's next machine on an account would clone: its newest.
+    const newest = new Map<string, number>()
+    for (const snapshot of stored) {
+      const key = `${snapshot.pool} ${snapshot.account ?? ''} ${snapshot.image ?? ''}`
+      newest.set(key, Math.max(newest.get(key) ?? 0, snapshot.id))
+    }
+    // Why no pool clones the snapshot again, and whether the pool's
+    // machines on its account would still retire into it.
+    const why = (snapshot: {
+      id: number
+      pool: string
+      account: string | null
+      image: string | null
+    }): { reason: string; waits: boolean } | undefined => {
+      const pool = pools.get(snapshot.pool)
+      if (pool == null) return { reason: 'its pool is gone', waits: true }
+      if (snapshot.account != null && snapshot.account !== pool.account)
+        return { reason: 'its pool moved to another account', waits: true }
+      if (snapshot.image != null && snapshot.image !== pool.image)
+        return {
+          reason: `its pool now starts from ${pool.image}`,
+          waits: false,
+        }
+      if (
+        newest.get(
+          `${snapshot.pool} ${snapshot.account ?? ''} ${snapshot.image ?? ''}`,
+        ) !== snapshot.id
+      )
+        return { reason: 'a newer snapshot replaced it', waits: false }
+      return undefined
+    }
+    const gone = stored.flatMap((snapshot) => {
+      const gone = why(snapshot)
+      return gone == null ? [] : [{ ...snapshot, ...gone }]
+    })
+    if (gone.length === 0) return
+    const live = new Set(
+      this.machines().map((row) => `${row.pool} ${this.accountOf(row) ?? ''}`),
+    )
+    // An account that failed for all its machines is asked once a pass.
+    const waiting = new Set<string>()
+    for (const snapshot of gone) {
+      if (this.stopped) return
+      if (snapshot.account == null || waiting.has(snapshot.account)) continue
+      if (snapshot.waits && live.has(`${snapshot.pool} ${snapshot.account}`))
+        continue
+      if ((this.goneSnapshots.get(snapshot.id) ?? 0) > this.now()) continue
+      const provider = this.providerOf(snapshot.account)
+      if (provider == null) continue
+      try {
+        await provider.deleteSnapshot(snapshot.provider_id)
+      } catch (error) {
+        if (accountWide(error)) waiting.add(snapshot.account)
+        else {
+          this.goneSnapshots.set(snapshot.id, this.now() + 3_600_000)
+          this.log(
+            `The ${snapshot.pool} snapshot ${snapshot.provider_id} was not deleted: ${(error as Error).message}; asking again in an hour`,
+          )
+        }
+        continue
+      }
+      this.goneSnapshots.delete(snapshot.id)
+      this.db
+        .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
+        .run(this.now(), snapshot.id)
+      this.log(
+        `Deleted the ${snapshot.pool} snapshot ${snapshot.provider_id}: ${snapshot.reason}`,
+      )
+    }
+  }
+
+  /**
+   * Drops the snapshot a machine was made from, so the pool's next machine
+   * starts from the base image.
+   */
+  private async dropSnapshot(
+    row: MachineRow,
+    provider: CloudProvider,
+    why: string,
+  ): Promise<void> {
+    if (row.from_snapshot == null) return
+    this.snapshotFailures.delete(row.from_snapshot)
+    this.db
+      .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
+      .run(this.now(), row.from_snapshot)
+    const stored = this.db
+      .prepare('SELECT provider_id FROM cloud_snapshots WHERE id=?')
+      .get(row.from_snapshot) as { provider_id: string }
+    await provider.deleteSnapshot(stored.provider_id).catch(() => undefined)
+    this.log(
+      `The ${row.pool} snapshot ${why}; the next machine starts from the base image`,
+    )
   }
 
   /** Pairs a machine once it has an address; gives up after the boot timeout and drops a bad snapshot. */
@@ -942,21 +1484,10 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       return
     }
     if (
-      this.now() - row.created_at >
-      (this.options.pairTimeoutMs ?? 15 * 60_000)
+      this.now() - (material.since ?? row.created_at) >
+      (this.options.pairTimeoutMs ?? provider.pairTimeoutMs ?? 15 * 60_000)
     ) {
-      if (row.from_snapshot != null) {
-        this.db
-          .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
-          .run(this.now(), row.from_snapshot)
-        const stored = this.db
-          .prepare('SELECT provider_id FROM cloud_snapshots WHERE id=?')
-          .get(row.from_snapshot) as { provider_id: string }
-        await provider.deleteSnapshot(stored.provider_id).catch(() => undefined)
-        this.log(
-          `The ${row.pool} snapshot did not boot or pair; the next machine starts from the base image`,
-        )
-      }
+      await this.dropSnapshot(row, provider, 'did not boot or pair')
       await this.discard(row, provider, 'It did not pair in time')
       return
     }
@@ -976,6 +1507,18 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
         return
       }
       if (error.kind !== 'setup') throw error
+      // A snapshot whose clones fail their first boot again and again keeps
+      // what breaks them: the third failure in a row drops it.
+      if (row.from_snapshot != null) {
+        const failures = (this.snapshotFailures.get(row.from_snapshot) ?? 0) + 1
+        this.snapshotFailures.set(row.from_snapshot, failures)
+        if (failures >= SNAPSHOT_SETUP_FAILURES)
+          await this.dropSnapshot(
+            row,
+            provider,
+            `failed its first boot ${failures} times in a row`,
+          )
+      }
       // The same setup would fail again on a new machine: wait before the next.
       await this.discard(row, provider, error.message)
       this.backoff.set(row.pool, {
@@ -997,6 +1540,8 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
         material.secret,
       )
       this.pending.delete(row.id)
+      if (row.from_snapshot != null)
+        this.snapshotFailures.delete(row.from_snapshot)
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
         type: pool.type,
@@ -1017,20 +1562,43 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     }
   }
 
+  /**
+   * Destroys a machine and marks it destroyed. Without a provider (a VM
+   * host whose facts are not back yet), or when the destroy fails, a machine
+   * with a VM stays `retiring` for the stray sweep.
+   */
   private async discard(
     row: MachineRow,
-    provider: CloudProvider,
+    provider: CloudProvider | undefined,
     why: string,
   ): Promise<void> {
     this.pending.delete(row.id)
+    let failed: string | undefined
     if (row.provider_id != null)
-      await provider.destroy(row.provider_id).catch(() => undefined)
+      if (provider == null) failed = 'its VM host reports no VMs yet'
+      else
+        await provider.destroy(row.provider_id).catch((error: unknown) => {
+          failed = (error as Error).message
+        })
     // A node a person already removed stays removed.
     if (
       row.fingerprint != null &&
       this.options.registry.get(row.fingerprint) != null
     )
       this.options.registry.remove(row.fingerprint)
+    // A destroy that failed (a VM host offline, say) leaves the machine
+    // `retiring`, still counted, to the stray sweep.
+    const account = this.accountOf(row)
+    if (failed != null && row.provider_id != null && account != null) {
+      this.db
+        .prepare(
+          "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
+        )
+        .run(`${why}; it was not destroyed: ${failed}`, row.id)
+      this.strays.set(row.provider_id, { account, row: row.id })
+      this.log(`Machine ${row.id} was not destroyed (${why}): ${failed}`)
+      return
+    }
     this.db
       .prepare(
         "UPDATE cloud_machines SET state='destroyed',destroyed_at=?,error=? WHERE id=?",
@@ -1065,17 +1633,29 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
         row.fingerprint == null
           ? undefined
           : this.options.registry.link(row.fingerprint)
+      // A VM host's snapshot is cloned again, so the guest's machine
+      // identity goes too: on the worker's own scrub, else over SSH.
+      const clone = hostOf(this.accountOf(row)) != null
       if (link != null)
         try {
-          const scrub = (await link.request('node.scrub', {}, 120_000)) as {
-            remaining: string[]
-          }
+          const scrub = (await link.request(
+            'node.scrub',
+            clone ? { clone: true } : {},
+            120_000,
+          )) as { removed?: string[]; remaining: string[] }
           clean = scrub.remaining.length === 0
           if (!clean)
             this.log(
               `Machine ${row.id} kept ${scrub.remaining.join(', ')}; it is not snapshotted`,
             )
+          else if (
+            clone &&
+            scrub.removed?.includes('machine-id') !== true &&
+            provider.resetIdentity != null
+          )
+            await provider.resetIdentity(row.provider_id)
         } catch (error) {
+          clean = false
           this.log(
             `Machine ${row.id} did not scrub: ${(error as Error).message}`,
           )
@@ -1087,8 +1667,18 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       )
         this.options.registry.remove(row.fingerprint)
       await provider.powerOff(row.provider_id).catch(() => undefined)
-      // A provider without snapshots (NoMac) just stops the machine.
-      if (clean && provider.supportsSnapshots !== false) {
+      // A provider without snapshots (NoMac) just stops the machine. A
+      // machine its pool would not make now (the pool is gone, starts from
+      // another image or is on another account) leaves nothing for a next
+      // machine.
+      const pool = this.pool(row.pool)
+      if (
+        clean &&
+        provider.supportsSnapshots !== false &&
+        pool != null &&
+        this.accountOf(row) === pool.account &&
+        (row.image == null || row.image === pool.image)
+      ) {
         this.db
           .prepare("UPDATE cloud_machines SET state='snapshotting' WHERE id=?")
           .run(row.id)
@@ -1097,14 +1687,20 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
             row.provider_id,
             `${this.tag()}-${row.pool}-${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}`,
           )
+          // Only this account's and image's: a pool that moved leaves its
+          // old account's snapshots to the sweep, through their own
+          // provider, as it does an earlier image's.
           const previous = this.db
             .prepare(
-              'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND deleted_at IS NULL',
+              'SELECT id,provider_id FROM cloud_snapshots WHERE pool=? AND (account IS NULL OR account=?) AND (image IS NULL OR image=?) AND deleted_at IS NULL',
             )
-            .all(row.pool) as Array<{ id: number; provider_id: string }>
+            .all(row.pool, this.accountOf(row) ?? null, pool.image) as Array<{
+            id: number
+            provider_id: string
+          }>
           this.db
             .prepare(
-              'INSERT INTO cloud_snapshots(pool,account,provider_id,source_machine,size_gb,version,created_at) VALUES(?,?,?,?,?,?,?)',
+              'INSERT INTO cloud_snapshots(pool,account,provider_id,source_machine,size_gb,version,image,created_at) VALUES(?,?,?,?,?,?,?,?)',
             )
             .run(
               row.pool,
@@ -1113,12 +1709,20 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
               row.id,
               snapshot.sizeGb,
               this.options.github?.()?.version ?? '',
+              row.image,
               this.now(),
             )
+          // One not deleted now stays live, and the sweep deletes it:
+          // a newer one replaced it.
           for (const old of previous) {
-            await provider
-              .deleteSnapshot(old.provider_id)
-              .catch(() => undefined)
+            try {
+              await provider.deleteSnapshot(old.provider_id)
+            } catch (error) {
+              this.log(
+                `The ${row.pool} snapshot ${old.provider_id} was not deleted: ${(error as Error).message}`,
+              )
+              continue
+            }
             this.db
               .prepare('UPDATE cloud_snapshots SET deleted_at=? WHERE id=?')
               .run(this.now(), old.id)
@@ -1129,12 +1733,28 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
           )
         }
       }
-      await provider.destroy(row.provider_id)
-      this.db
-        .prepare(
-          "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
-        )
-        .run(this.now(), row.id)
+      // A destroy that fails leaves the machine `retiring`, with why, to
+      // the stray sweep, which asks again while the failure is transient:
+      // the pass goes on, and the machine still counts until it is gone.
+      try {
+        await provider.destroy(row.provider_id)
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
+          )
+          .run(this.now(), row.id)
+      } catch (error) {
+        const failed = (error as Error).message
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='retiring',error=? WHERE id=?",
+          )
+          .run(failed, row.id)
+        const account = this.accountOf(row)
+        if (account != null)
+          this.strays.set(row.provider_id, { account, row: row.id })
+        this.log(`Machine ${row.id} was not destroyed: ${failed}`)
+      }
     } finally {
       this.retiring.delete(row.id)
     }
@@ -1174,6 +1794,9 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
 
   private async pass(): Promise<void> {
     if (this.stopped) return
+    // Before the early return: the last pool's snapshots outlive its last
+    // machine, and with them every account.
+    await this.dropGoneSnapshots()
     if (this.accounts().length === 0) {
       // No pool, but other spend (test machines and their snapshots, test
       // storage, Device Farm) still draws on the one budget: its warning
@@ -1187,10 +1810,13 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       return
     }
     await this.measure()
+    await this.reconcileHosts()
+    await this.sweepStrays()
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
     const overBudget = this.spendFailure == null && this.budgetReason() != null
     for (const account of new Set(this.pools().map((pool) => pool.account))) {
+      if (hostOf(account) != null) continue
       const provider = this.providerOf(account)
       if (provider != null) await this.firewall(account, provider)
     }
@@ -1216,7 +1842,8 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
       const age = this.now() - (row.ready_at ?? row.created_at)
       const outdated = this.outdated(row)
       if (pool == null) await this.retire(row, 'Its pool is gone')
-      else if (overBudget) await this.retire(row, 'The monthly budget is spent')
+      else if (overBudget && !onVmHost(pool))
+        await this.retire(row, 'The monthly budget is spent')
       // A stage that needs the master's release gets a machine that has it.
       else if (outdated?.replaceable === true)
         await this.retire(row, outdated.reason)
@@ -1263,65 +1890,149 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
     let snapshots = 0
     for (const account of this.accounts()) {
       const provider = this.providerOf(account)
-      if (provider == null) continue
-      const rows = this.machines().filter(
-        (row) => this.accountOf(row) === account,
-      )
-      const known = new Map(rows.map((row) => [row.provider_id, row]))
-      for (const machine of await provider.list(this.tag())) {
-        if (known.get(machine.id) == null) {
-          await provider.destroy(machine.id)
-          machines++
-          this.log(`Destroyed ${machine.name}: the master has no record of it`)
-        }
+      if (provider == null) {
+        // A VM host whose facts are not back yet is reconciled once they are.
+        if (this.hostRegistered(account))
+          machines += await this.reconcileLater(account, undefined)
+        continue
       }
-      for (const row of rows)
-        if (row.state === 'creating' || row.state === 'pairing') {
-          await this.discard(
-            row,
-            provider,
-            'The master restarted while it booted',
-          )
-          machines++
-        } else if (
-          row.provider_id != null &&
-          (await provider.get(row.provider_id).catch((error: unknown) => {
-            // A machine the provider failed (a NoMac session) is as gone.
-            if (
-              error instanceof ProviderError &&
-              (error.kind === 'capacity' || error.kind === 'other')
-            )
-              return undefined
-            throw error
-          })) == null
-        ) {
-          this.db
-            .prepare(
-              "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
-            )
-            .run(this.now(), row.id)
+      try {
+        const found = await this.reconcileAccount(account, provider)
+        machines += found.machines
+        snapshots += found.snapshots
+      } catch (error) {
+        const message = (error as Error).message
+        // One account's failure holds up no other's.
+        if (hostOf(account) == null) {
+          this.log(`Cloud account ${account} was not reconciled: ${message}`)
+          continue
         }
-      const recorded = new Set(
-        (
-          this.db
-            .prepare(
-              'SELECT provider_id FROM cloud_snapshots WHERE deleted_at IS NULL',
-            )
-            .all() as Array<{ provider_id: string }>
-        ).map((row) => row.provider_id),
-      )
-      for (const snapshot of await provider.snapshots())
-        if (
-          snapshot.name.startsWith(`${this.tag()}-`) &&
-          !recorded.has(snapshot.id)
-        ) {
-          await provider.deleteSnapshot(snapshot.id)
-          snapshots++
-          this.log(
-            `Deleted snapshot ${snapshot.name}: the master has no record of it`,
-          )
-        }
+        this.log(`VM host ${hostOf(account)} was not reconciled: ${message}`)
+        machines += await this.reconcileLater(account, provider)
+      }
     }
+    return { machines, snapshots }
+  }
+
+  /** Whether a VM host's node is still registered: a provider it lacks now comes back with its facts. */
+  private hostRegistered(account: string): boolean {
+    const host = hostOf(account)
+    return host != null && this.options.registry.get(host) != null
+  }
+
+  /**
+   * Leaves a VM host to a later pass. What it was making when the master
+   * stopped is dropped now: that create's link is gone, and its row would
+   * hold its pool waiting for it. A machine with a VM stays `retiring` for
+   * the stray sweep.
+   */
+  private async reconcileLater(
+    account: string,
+    provider: CloudProvider | undefined,
+  ): Promise<number> {
+    this.unreconciled.add(account)
+    let dropped = 0
+    for (const row of this.machines())
+      if (
+        this.accountOf(row) === account &&
+        (row.state === 'creating' || row.state === 'pairing')
+      ) {
+        await this.discard(
+          row,
+          provider,
+          'The master restarted while it booted',
+        )
+        dropped++
+      }
+    return dropped
+  }
+
+  /** Reconciles each VM host that did not answer at start, once it is linked. */
+  private async reconcileHosts(): Promise<void> {
+    for (const account of [...this.unreconciled]) {
+      const provider = this.providerOf(account)
+      const host = hostOf(account)!
+      if (provider == null) {
+        // Its facts are not back yet; a node that is gone is done with.
+        if (!this.hostRegistered(account)) this.unreconciled.delete(account)
+        continue
+      }
+      if (this.options.registry.link(host) == null) continue
+      try {
+        const found = await this.reconcileAccount(account, provider)
+        this.unreconciled.delete(account)
+        this.log(
+          `VM host ${host} was reconciled: ${found.machines} machines and ${found.snapshots} snapshots gone`,
+        )
+      } catch {
+        // Still not answering: the next pass asks again.
+      }
+    }
+  }
+
+  private async reconcileAccount(
+    account: string,
+    provider: CloudProvider,
+  ): Promise<{ machines: number; snapshots: number }> {
+    let machines = 0
+    let snapshots = 0
+    const rows = this.machines().filter(
+      (row) => this.accountOf(row) === account,
+    )
+    const known = new Map(rows.map((row) => [row.provider_id, row]))
+    for (const machine of await provider.list(this.tag())) {
+      if (known.get(machine.id) == null) {
+        await provider.destroy(machine.id)
+        machines++
+        this.log(`Destroyed ${machine.name}: the master has no record of it`)
+      }
+    }
+    for (const row of rows)
+      if (row.state === 'creating' || row.state === 'pairing') {
+        await this.discard(
+          row,
+          provider,
+          'The master restarted while it booted',
+        )
+        machines++
+      } else if (
+        row.provider_id != null &&
+        (await provider.get(row.provider_id).catch((error: unknown) => {
+          // A machine the provider failed (a NoMac session) is as gone.
+          if (
+            error instanceof ProviderError &&
+            (error.kind === 'capacity' || error.kind === 'other')
+          )
+            return undefined
+          throw error
+        })) == null
+      ) {
+        this.db
+          .prepare(
+            "UPDATE cloud_machines SET state='destroyed',destroyed_at=? WHERE id=?",
+          )
+          .run(this.now(), row.id)
+      }
+    const recorded = new Set(
+      (
+        this.db
+          .prepare(
+            'SELECT provider_id FROM cloud_snapshots WHERE deleted_at IS NULL',
+          )
+          .all() as Array<{ provider_id: string }>
+      ).map((row) => row.provider_id),
+    )
+    for (const snapshot of await provider.snapshots())
+      if (
+        snapshot.name.startsWith(`${this.tag()}-`) &&
+        !recorded.has(snapshot.id)
+      ) {
+        await provider.deleteSnapshot(snapshot.id)
+        snapshots++
+        this.log(
+          `Deleted snapshot ${snapshot.name}: the master has no record of it`,
+        )
+      }
     return { machines, snapshots }
   }
 

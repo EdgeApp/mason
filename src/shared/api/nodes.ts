@@ -132,6 +132,8 @@ export interface PoolMachine {
   /** `creating`, `pairing`, `ready`, `retiring`, `snapshotting`, `destroyed`. */
   state: string
   address?: string
+  /** The provider's name for it: a VM host pool's VM, for Screen Sharing. */
+  name?: string
 }
 
 /** A pool, as `GET /api/v2/cloud/pools` lists it. */
@@ -148,6 +150,10 @@ export interface Pool {
   slots: number
   ttlMinutes: number
   maxHoursPerNode: number
+  /** A VM host pool's vCPUs, memory and disk (`account` is `host:<fingerprint>`). */
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
   machines: PoolMachine[]
 }
 
@@ -308,6 +314,7 @@ export const asPoolMachine = asObject<PoolMachine>({
   id: asNumber,
   state: asString,
   address: asOptional(asString),
+  name: asOptional(asString),
 })
 
 export const asPool = asObject<Pool>({
@@ -323,6 +330,9 @@ export const asPool = asObject<Pool>({
   slots: asNumber,
   ttlMinutes: asNumber,
   maxHoursPerNode: asNumber,
+  cpus: asOptional(asNumber),
+  memoryGb: asOptional(asNumber),
+  diskGb: asOptional(asNumber),
   machines: asOptional(asArray(asPoolMachine), () => []),
 })
 export const asPools = asArray(asPool)

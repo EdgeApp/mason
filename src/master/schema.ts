@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 51
+export const MASTER_SCHEMA = 53
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1002,6 +1002,43 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       last_error TEXT,
       removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))
     ) STRICT;`),
+  // 52: pool machines by node, for the lookups every VM host, scheduler
+  // pick and pool pass make by fingerprint (destroyed rows are never deleted).
+  (db): void =>
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS cloud_machines_fingerprint ON cloud_machines(fingerprint);',
+    ),
+  // 53: the base image a pool machine was made from, and so its snapshot's,
+  // so a pool whose image changes does not clone a snapshot of the old one.
+  // Rows from before take their pool's image now, the one they were most
+  // likely made from; those of a pool that is gone keep none. The live
+  // snapshots by pool, for every create and the pass's sweep (deleted rows
+  // are never removed).
+  (db): void => {
+    for (const table of ['cloud_machines', 'cloud_snapshots']) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all()
+      // Replaying an older schema number keeps the column in place.
+      if (!columns.some((column) => column.name === 'image'))
+        db.exec(`ALTER TABLE ${table} ADD COLUMN image TEXT`)
+    }
+    const row = db
+      .prepare("SELECT value FROM settings WHERE area='cloud'")
+      .get() as { value: string } | undefined
+    const pools = (
+      row == null
+        ? []
+        : ((JSON.parse(row.value) as { pools?: unknown }).pools ?? [])
+    ) as Array<{ name?: unknown; image?: unknown }>
+    for (const pool of Array.isArray(pools) ? pools : [])
+      if (typeof pool.name === 'string' && typeof pool.image === 'string')
+        for (const table of ['cloud_machines', 'cloud_snapshots'])
+          db.prepare(
+            `UPDATE ${table} SET image=? WHERE pool=? AND image IS NULL`,
+          ).run(pool.image, pool.name)
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS cloud_snapshots_live ON cloud_snapshots(pool) WHERE deleted_at IS NULL;',
+    )
+  },
 ]
 
 /**

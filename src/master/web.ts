@@ -7,6 +7,7 @@ import { buildsApi } from './buildsApi.js'
 import { cloudApi } from './cloudApi.js'
 import { cloudHostsApi } from './cloudHostsApi.js'
 import { vmHostsApi } from './vmHostsApi.js'
+import { vncApi } from './cloud/vnc.js'
 import { storageApi } from './storageApi.js'
 import { testStorageApi } from './testStorageApi.js'
 import { testMachinesApi } from './testMachinesApi.js'
@@ -117,6 +118,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(backupApi(master))
   app.use(cloudHostsApi(master))
   app.use(vmHostsApi(master))
+  app.use(vncApi(master))
   app.use(storageApi(master, master.spacesOptions))
   app.use(testStorageApi(master))
   app.use(cloudApi(master))

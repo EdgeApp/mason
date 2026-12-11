@@ -59,6 +59,16 @@ interface VmRecord {
   os: 'linux' | 'darwin'
   image?: string
   from?: string
+  /** A stopped copy made by `snapshot`, never run itself. */
+  snapshot?: true
+  createdAt: number
+}
+
+/** A snapshot this host made, for a pool's next machine. */
+export interface VmSnapshot {
+  name: string
+  os: 'linux' | 'darwin'
+  diskGb: number
   createdAt: number
 }
 
@@ -296,7 +306,10 @@ export class VmHost {
       source = entry.ref
       vmOs = entry.os
     } else {
-      vmOs = this.own(spec.from!).os
+      const from = this.own(spec.from!)
+      if (from.snapshot !== true)
+        throw new Error(`${spec.from!} is not a snapshot`)
+      vmOs = from.os
       source = spec.from!
     }
     const name = spec.name
@@ -427,7 +440,7 @@ export class VmHost {
     }
   }
 
-  /** Mason's VMs whose names start with `prefix`. */
+  /** Mason's VMs whose names start with `prefix`; never its snapshots. */
   async list(prefix: string): Promise<VmState[]> {
     return (await this.options.tart.list())
       .filter(
@@ -435,13 +448,36 @@ export class VmHost {
           vm.Source.toLowerCase() === 'local' &&
           vm.Name.startsWith(prefix) &&
           MASON_NAME.test(vm.Name) &&
-          this.record(vm.Name) != null,
+          this.record(vm.Name) != null &&
+          this.record(vm.Name)!.snapshot !== true,
       )
       .map((vm) => ({
         name: vm.Name,
         state: vm.State === 'running' ? 'running' : 'stopped',
         os: this.record(vm.Name)!.os,
       }))
+  }
+
+  /** The snapshots this host made whose names start with `prefix`. */
+  async snapshots(prefix: string): Promise<VmSnapshot[]> {
+    const out: VmSnapshot[] = []
+    for (const vm of await this.options.tart.list()) {
+      if (
+        vm.Source.toLowerCase() !== 'local' ||
+        !vm.Name.startsWith(prefix) ||
+        !MASON_NAME.test(vm.Name)
+      )
+        continue
+      const record = this.record(vm.Name)
+      if (record?.snapshot !== true) continue
+      out.push({
+        name: vm.Name,
+        os: record.os,
+        diskGb: vm.Disk ?? 0,
+        createdAt: record.createdAt,
+      })
+    }
+    return out
   }
 
   async stop(name: string): Promise<void> {
@@ -497,6 +533,7 @@ export class VmHost {
         name: snapshot,
         os: record.os,
         from: name,
+        snapshot: true,
         createdAt: this.now(),
       } satisfies VmRecord),
       { mode: 0o600 },
@@ -508,13 +545,14 @@ export class VmHost {
   }
 
   async deleteSnapshot(snapshot: string): Promise<void> {
-    this.own(snapshot)
+    if (this.own(snapshot).snapshot !== true)
+      throw new Error(`${snapshot} is not a snapshot`)
     await this.remove(snapshot)
   }
 
   /** Whether this host made a snapshot of that name and Tart still has it. */
   async hasSnapshot(snapshot: string): Promise<boolean> {
-    if (!MASON_NAME.test(snapshot) || this.record(snapshot) == null)
+    if (!MASON_NAME.test(snapshot) || this.record(snapshot)?.snapshot !== true)
       return false
     return (await this.options.tart.list()).some(
       (vm) => vm.Name === snapshot && vm.Source.toLowerCase() === 'local',
