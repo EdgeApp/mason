@@ -1,6 +1,7 @@
 import type { Duplex } from 'node:stream'
 import { LinkError, streamDuplex, type Link } from '../link/link.js'
 import type {
+  ProxmoxStepResult,
   TartInstallResult,
   VmHostFacts,
   VmHostView,
@@ -50,7 +51,14 @@ export class RemoteVmHost {
   constructor(
     readonly fingerprint: string,
     private readonly link: () => Link | undefined,
+    /** The node's last reported facts, read when asked. */
+    private readonly lastFacts: () => VmHostFacts | undefined = () => undefined,
   ) {}
+
+  /** Tart on a Mac or a Proxmox node, as the node last reported. */
+  backend(): VmHostFacts['backend'] | undefined {
+    return this.lastFacts()?.backend
+  }
 
   private async request<T>(
     method: string,
@@ -129,6 +137,20 @@ export class RemoteVmHost {
   async installTart(): Promise<TartInstallResult> {
     return await this.request('vmhost.installTart', {}, 60 * MINUTE)
   }
+  async proxmoxSetup(
+    storage: string,
+    bridge: string,
+  ): Promise<ProxmoxStepResult> {
+    return await this.request(
+      'vmhost.proxmoxSetup',
+      { storage, bridge },
+      5 * MINUTE,
+    )
+  }
+  /** A cloud image is hundreds of MB. */
+  async proxmoxTemplate(distro: string): Promise<ProxmoxStepResult> {
+    return await this.request('vmhost.proxmoxTemplate', { distro }, 60 * MINUTE)
+  }
 
   /** A byte stream to a port of a VM, or to its VNC server. */
   tunnel(name: string, port: number, vnc = false): Duplex {
@@ -174,8 +196,10 @@ export class VmHosts {
   /** A node's VM host, when the node reports one. */
   get(fingerprint: string): RemoteVmHost | undefined {
     if (this.named(fingerprint) == null) return undefined
-    return new RemoteVmHost(fingerprint, () =>
-      this.options.nodes.link(fingerprint),
+    return new RemoteVmHost(
+      fingerprint,
+      () => this.options.nodes.link(fingerprint),
+      () => this.facts(fingerprint),
     )
   }
 
@@ -185,9 +209,7 @@ export class VmHosts {
   }
 
   /** A node's name and last reported facts, when it hosts VMs. */
-  named(
-    fingerprint: string,
-  ): { name: string; facts: VmHostFacts } | undefined {
+  named(fingerprint: string): { name: string; facts: VmHostFacts } | undefined {
     const record = this.options.nodes.get(fingerprint)
     const node = record == null ? undefined : this.hostingNode(record)
     return node == null ? undefined : { name: node.name, facts: node.facts }

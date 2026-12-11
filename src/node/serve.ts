@@ -64,6 +64,8 @@ import { privateDirectory } from '../config.js'
 import { WorkerRuntime, type WorkerOptions } from '../worker/stage.js'
 import { systemRun } from '../worker/system/index.js'
 import { canHostVms, VmHost } from '../vmhost/host.js'
+import { isProxmoxNode, ProxmoxHost } from '../vmhost/proxmox.js'
+import { helperPaths, helperRequest } from '../helper/server.js'
 import { TartCli } from '../vmhost/tart.js'
 import { workerApp, workerSessionKey } from '../worker/web.js'
 import { AuthReplica, ReplicaLink } from '../worker/authReplica.js'
@@ -124,6 +126,8 @@ export interface NodeOptions {
   role: Role
   /** `mason master --worker`: a worker in the master's process. */
   coWorker?: boolean
+  /** `mason worker --vm-host`: a worker that hosts VMs and runs no stages. */
+  vmHostOnly?: boolean
   data: string
   port?: number
   linkPort?: number
@@ -950,7 +954,9 @@ export async function startNode(
         // An update waits for a WebDriverAgent build too.
         wdaBusy: (): boolean => testDevicesNode.wdaBusy(),
         log,
-        // A Mac with Apple silicon hosts Tart VMs as the worker's user.
+        ...(options.vmHostOnly === true ? { vmHostOnly: true } : {}),
+        // A Mac with Apple silicon hosts Tart VMs as the worker's user; a
+        // Proxmox VE node hosts Proxmox VMs through Mason's token.
         ...(options.workerOptions?.vmHost === undefined && canHostVms()
           ? {
               vmHost: new VmHost({
@@ -963,7 +969,20 @@ export async function startNode(
                   existsSync('/usr/local/bin/brew'),
               }),
             }
-          : {}),
+          : options.workerOptions?.vmHost === undefined && isProxmoxNode()
+            ? {
+                vmHost: new ProxmoxHost({
+                  dir: path.join(workerDir, 'vmhost'),
+                  helper: async (op, args): Promise<unknown> =>
+                    await helperRequest(
+                      process.env.MASON_HELPER_SOCKET ??
+                        helperPaths('linux').socket,
+                      op,
+                      args,
+                    ),
+                }),
+              }
+            : {}),
         // A helper of its own, for a node beside another Mason's.
         ...(process.env.MASON_HELPER_SOCKET == null
           ? {}

@@ -111,6 +111,8 @@ export interface WorkerSpec {
   labels?: string[]
   /** Whether it runs setup, as a node does by default (the setup label). */
   setup?: boolean
+  /** `--vm-host`: it hosts VMs and runs no stages. */
+  vmHostOnly?: boolean
   slots?: number
   workspaceRoots?: string[]
   /** The public origin it reports for device tickets (`--web-origin`). */
@@ -274,6 +276,7 @@ export async function cluster(
         heartbeatMs: 0,
         ...engineFor(spec.name),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
+        ...(spec.vmHostOnly === true ? { vmHostOnly: true } : {}),
         ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
         // System commands go to a fake Mac unless a test brings its own.
         workerOptions: {

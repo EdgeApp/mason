@@ -21,8 +21,10 @@ export interface Inventory {
   version: string
   /** Why the guardian could not prove a stage's processes stopped; no stages are assigned until `recover`. */
   quarantine?: string
-  /** What this node can host as VMs: a Mac's Tart. */
+  /** What this node can host as VMs: a Mac's Tart or a Proxmox node's. */
   vmHost?: VmHostFacts
+  /** `false` on a `--vm-host` worker: it hosts VMs and runs no stages. */
+  stages?: false
 }
 
 export function platformOs(platform = process.platform): Os {

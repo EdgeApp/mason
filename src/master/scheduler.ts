@@ -810,12 +810,18 @@ export class Scheduler {
             node.connected &&
             node.labels.includes(SETUP_LABEL),
         )
-      const reason = labelled.some((node) => node.slots > 0)
+      // A `--vm-host` node runs no setup, whatever its labels.
+      const able = labelled.filter(
+        (node) => this.inventory(node.fingerprint)?.stages !== false,
+      )
+      const reason = able.some((node) => node.slots > 0)
         ? undefined
         : (this.options.cloud?.setupDemand?.() ??
-          (labelled.length > 0
+          (able.length > 0
             ? `Every connected node labelled ${SETUP_LABEL} is disabled (0 slots): give one a slot to run setup`
-            : `No connected node is labelled ${SETUP_LABEL}, and no cloud pool's machines are: label a node or pool ${SETUP_LABEL} to run setup`))
+            : labelled.length > 0
+              ? `Every connected node labelled ${SETUP_LABEL} only hosts VMs (--vm-host): label another node ${SETUP_LABEL} to run setup`
+              : `No connected node is labelled ${SETUP_LABEL}, and no cloud pool's machines are: label a node or pool ${SETUP_LABEL} to run setup`))
       if (reason != null && this.stage(id, SETUP)?.reason !== reason) {
         this.db
           .prepare(
@@ -1379,6 +1385,8 @@ export class Scheduler {
       const inventory = this.inventory(node.fingerprint)
       if (link == null || inventory == null || inventory.quarantine != null)
         continue
+      // A `--vm-host` node hosts VMs and runs no stages.
+      if (inventory.stages === false) continue
       if (this.options.cloud?.draining(node.fingerprint) === true) continue
       const load = Number(
         (
@@ -1732,8 +1740,9 @@ export class Scheduler {
     node: NodeRecord,
     inventory: FullInventory,
   ): boolean {
-    // A worker with no slots is disabled: it matches no stage.
-    if (node.slots === 0) return false
+    // A worker with no slots is disabled, and a `--vm-host` node runs no
+    // stages: neither matches any.
+    if (node.slots === 0 || inventory.stages === false) return false
     const choices = alternatives(stage.on)
     return (
       choices.length === 0 ||

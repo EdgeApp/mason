@@ -326,6 +326,58 @@ describe('Homebrew through the helper', () => {
     ])
   })
 
+  it('runs the user’s commands on Linux through runuser, since Proxmox VE has no sudo', async () => {
+    const ran: Array<{ file: string; args: string[] }> = []
+    const context = systemContext(
+      'linux',
+      { name: 'mason', uid: 998, gid: 998, home: '/var/lib/mason' },
+      {},
+      async (file, args) => {
+        ran.push({ file, args })
+        return { stdout: '', stderr: '' }
+      },
+    )
+    await context.run('sh', ['-c', 'cat > "$1"', 'sh', 'token.json'], {
+      asUser: true,
+    })
+    await context.run('git', ['--version'], {
+      asUser: true,
+      env: { LANG: 'C' },
+    })
+    await context.run('qm', ['list'])
+    assert.deepEqual(ran, [
+      {
+        file: 'runuser',
+        args: [
+          '-u',
+          'mason',
+          '--',
+          'env',
+          'HOME=/var/lib/mason',
+          'sh',
+          '-c',
+          'cat > "$1"',
+          'sh',
+          'token.json',
+        ],
+      },
+      {
+        file: 'runuser',
+        args: [
+          '-u',
+          'mason',
+          '--',
+          'env',
+          'HOME=/var/lib/mason',
+          'LANG=C',
+          'git',
+          '--version',
+        ],
+      },
+      { file: 'qm', args: ['list'] },
+    ])
+  })
+
   it('U1.4 a clone that fails leaves the prefix empty for the next try; a failed update is refused', async () => {
     const mac = new BrewMac()
     mac.clt = true
