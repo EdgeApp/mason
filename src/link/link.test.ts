@@ -227,9 +227,30 @@ describe('Master-dialed links', function () {
       assert.throws(() => parseAddress(bad), /Invalid/)
   })
 
-  it('U4.2 the registry dials a machine: node through relay.forward(id, port) and a nomac: node through pools.tunnel', async () => {
+  it('U4.3 parses vm:<mason VM>[:port], a VM reached through its host, and refuses another name', () => {
+    assert.deepEqual(parseAddress('vm:mason-pool-ab12-linux-local-3'), {
+      host: 'vm:mason-pool-ab12-linux-local-3',
+      port: 9310,
+    })
+    assert.deepEqual(parseAddress('vm:mason-pool-ab12-linux-local-3:9311'), {
+      host: 'vm:mason-pool-ab12-linux-local-3',
+      port: 9311,
+    })
+    for (const bad of [
+      'vm:',
+      'vm:dev',
+      'vm:mason-UPPER',
+      'vm:mason-a/b',
+      'vm:mason-a:0',
+      'vm:mason-a:70000',
+    ])
+      assert.throws(() => parseAddress(bad), /Invalid/)
+  })
+
+  it('U4.2 the registry dials a machine: node through relay.forward(id, port), and nomac: and vm: nodes through pools.tunnel', async () => {
     const relayedNode = await worker('relayed')
     const macNode = await worker('mac')
+    const vmNode = await worker('vm')
     const m = await master('m')
     try {
       const forwards: Array<[string, number]> = []
@@ -253,15 +274,23 @@ describe('Master-dialed links', function () {
         keyOf(macNode),
       )
       assert.equal(macRecord.host, 'nomac:ses_mac')
+      const vmRecord = await m.registry!.add(
+        `vm:mason-pool-x-1:${vmNode.link!.port}`,
+        keyOf(vmNode),
+      )
+      assert.equal(vmRecord.host, 'vm:mason-pool-x-1')
       await until(
         () =>
           m.registry!.link(relayedRecord.fingerprint) != null &&
-          m.registry!.link(macRecord.fingerprint) != null,
+          m.registry!.link(macRecord.fingerprint) != null &&
+          m.registry!.link(vmRecord.fingerprint) != null,
       )
       assert.deepEqual(forwards[0], ['tm-abcdef2345', relayedNode.link!.port])
       assert.deepEqual(tunnels[0], ['nomac:ses_mac', macNode.link!.port])
+      assert.deepEqual(tunnels[1], ['vm:mason-pool-x-1', vmNode.link!.port])
     } finally {
       await m.close()
+      await vmNode.close()
       await macNode.close()
       await relayedNode.close()
     }

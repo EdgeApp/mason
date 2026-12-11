@@ -167,13 +167,15 @@ describe('The outbound reach', function () {
     assert(isReachPath('/api/v2/test-machines/tm-abc/reach'))
     assert(!isReachPath('/api/v2/test-machines/tm-abc'))
     assert(!isReachPath('/api/v2/ssh/tm-abc'))
-    // The master leaves the reach and SSH paths to their handlers; a host only SSH.
+    // The master leaves the reach, SSH and VNC paths to their handlers; a host only SSH.
     for (const pathname of [
       '/api/v2/test-machines/tm-abc/reach',
       '/api/v2/ssh/tm-abc',
+      '/api/v2/vnc/linux-local/3',
     ])
       assert(liveOthers(true)(pathname), pathname)
     assert(!liveOthers(false)('/api/v2/test-machines/tm-abc/reach'))
+    assert(!liveOthers(false)('/api/v2/vnc/linux-local/3'))
     assert(liveOthers(false)('/api/v2/ssh/tm-abc'))
   })
 

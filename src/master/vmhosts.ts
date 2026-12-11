@@ -5,7 +5,12 @@ import type {
   VmHostFacts,
   VmHostView,
 } from '../shared/api/vmHosts.js'
-import type { ProvisionResult, VmCreate, VmState } from '../vmhost/host.js'
+import type {
+  ProvisionResult,
+  VmCreate,
+  VmSnapshot,
+  VmState,
+} from '../vmhost/host.js'
 
 /** A node that hosts VMs is offline, or reports no VM host. */
 export class VmHostUnavailable extends Error {}
@@ -106,6 +111,9 @@ export class RemoteVmHost {
   async hasSnapshot(snapshot: string): Promise<boolean> {
     return await this.request('vmhost.hasSnapshot', { snapshot }, MINUTE)
   }
+  async snapshots(prefix: string): Promise<VmSnapshot[]> {
+    return await this.request('vmhost.snapshots', { prefix }, MINUTE)
+  }
   async vnc(name: string): Promise<{ port: number; password: string }> {
     return await this.request('vmhost.vnc', { name }, MINUTE)
   }
@@ -156,8 +164,17 @@ export class VmHosts {
 
   /** A node's last reported facts. */
   facts(fingerprint: string): VmHostFacts | undefined {
-    return this.hosting().find((node) => node.fingerprint === fingerprint)
-      ?.facts
+    return this.named(fingerprint)?.facts
+  }
+
+  /** A node's name and last reported facts, when it hosts VMs. */
+  named(
+    fingerprint: string,
+  ): { name: string; facts: VmHostFacts } | undefined {
+    const node = this.hosting().find(
+      (entry) => entry.fingerprint === fingerprint,
+    )
+    return node == null ? undefined : { name: node.name, facts: node.facts }
   }
 
   /** Every VM host, each online one's facts asked afresh. */

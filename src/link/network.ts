@@ -30,6 +30,14 @@ export function parseAddress(
       host: nomac[1]!,
       port: nomac[2] == null ? defaultPort : Number(nomac[2]),
     }
+  // A VM on a VM host, reached through the host's link.
+  const vm = /^(vm:mason-[a-z0-9][a-z0-9-]{0,99})(?::(\d+))?$/.exec(value)
+  if (vm != null) {
+    const port = vm[2] == null ? defaultPort : Number(vm[2])
+    if (port < 1 || port > 65535) throw new Error(`Invalid port in ${value}`)
+    return { host: vm[1]!, port }
+  }
+  if (value.startsWith('vm:')) throw new Error(`Invalid node address ${value}`)
   // A test machine the master reaches only through its relay.
   const machine = /^(machine:tm-[a-z2-7]{10})(?::(\d+))?$/.exec(value)
   if (machine != null) {
