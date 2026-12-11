@@ -4770,8 +4770,8 @@ export const answer: TestMachinePlatforms = {
   (Sequoia); a Proxmox node offers each of its templates' distributions on
   its own architecture once set up (`ubuntu@24.04`, `debian@13`). A host's
   region is `local-<host name>`; its sizes double the vCPUs and memory up
-  to what it has free, with disks in steps of 10 GB, all of class
-  `regular` at $0. A host offers `snapshot` but neither `publicIp` nor
+  to what it has free, with disks in steps of 10 GB up to 200 GB, then
+  doubling, and its whole free disk last, all of class `regular` at $0. A host offers `snapshot` but neither `publicIp` nor
   `addressPair`. Its machines are reached through the host's link (the
   machine's view shows no address), and a macOS machine is reached as root
   with an SSH key.
@@ -4881,8 +4881,8 @@ export const request: TestMachineRequest = {
   budget cannot be checked: <why>`. The first check comes before any
   provider is asked; the first hour is reserved for two minutes once the
   request is resolved (section 12, "Cloud budget"). With the budget spent,
-  only VM hosts are asked, and a machine on one is made at $0 with no
-  reservation.
+  or its spend unreadable, only VM hosts are asked, and a machine on one is
+  made at $0 with no reservation.
 - **Resolution** is the platforms route's: 422 with the reason and
   `failed`, or 502 when no provider answered. Nothing is written then.
 
@@ -5045,7 +5045,9 @@ master's notices whether or not it has a pool.
 `testMachines.manage`) takes `{accounts?, regions?, maxTtlMinutes?,
 snapshotTtlHours?}`: `accounts`, the DigitalOcean cloud accounts and VM
 hosts (`host:<fingerprint>`) test machines use, in order (an unknown or
-NoMac account, or `no VM host host:<fingerprint>`, is refused); `regions`,
+NoMac account, or `no VM host host:<fingerprint>`, is refused, though a
+host the stored setting already names stays after its node is removed);
+`regions`,
 the regions that win a price tie, first first; `maxTtlMinutes`, the longest
 TTL a machine may ask for, 5 to 43200 (default 10080, seven days);
 `snapshotTtlHours`, the TTL of a snapshot taken without `ttlHours`, 1 to 720
@@ -5894,7 +5896,8 @@ export const request: TestSnapshotRequest = {
   machine made from the snapshot boots with a machine ID of its own. Its
   snapshots cost nothing, skip the budget check and count toward no spend.
   An action cut off by a master restart is lost: waiting on it fails with
-  `… cut off by a master restart`.
+  `… cut off by a master restart`, and one whose action was not saved yet
+  fails with `The master restarted before the action was sent`.
 - **Consistency.** A `live` snapshot is crash-consistent: it holds what had
   reached the disk when DigitalOcean took it, as after a power cut;
   `sync` first narrows what is lost, but anything written after it, and
