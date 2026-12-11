@@ -128,10 +128,51 @@ function proxmoxPool(
   }
 }
 
+/**
+ * A host pool whose host and machine shape are as stored: it keeps its
+ * shape, whatever its host now has free or reports, and only the fields
+ * that do not touch the host are checked again. A pool valid when saved
+ * stays saveable after its host fills up, loses Tart or is removed.
+ */
+function keptHostPool(
+  input: Record<string, unknown>,
+  stored: PoolSetting | undefined,
+  labels: string[],
+  text: (field: string, pattern?: RegExp) => string,
+  count: (field: string, fallback: number, min: number, max: number) => number,
+): PoolSetting | undefined {
+  if (
+    stored == null ||
+    !onVmHost(stored) ||
+    input.account !== stored.account ||
+    input.image !== stored.image
+  )
+    return undefined
+  for (const field of ['cpus', 'memoryGb', 'diskGb'] as const)
+    if ((input[field] ?? stored[field]) !== stored[field]) return undefined
+  const macos = poolMakesMacs(stored)
+  return {
+    ...stored,
+    name: text('name', slug),
+    type: text('type', slug),
+    labels,
+    maxNodes: count(
+      'maxNodes',
+      1,
+      1,
+      Math.max(stored.maxNodes, macos ? 2 : MAX_LOCAL_LINUX),
+    ),
+    slots: count('slots', 1, 1, 64),
+    ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
+    maxHoursPerNode: count('maxHoursPerNode', 24, 1, 24 * 30),
+  }
+}
+
 function asPool(
   value: unknown,
   accounts: CloudAccount[],
   hosts?: VmHostLookup,
+  stored?: PoolSetting,
 ): PoolSetting {
   const input = (value ?? {}) as Record<string, unknown>
   const text = (
@@ -170,6 +211,8 @@ function asPool(
     typeof input.account === 'string' ? input.account : undefined,
   )
   if (fingerprint != null) {
+    const kept = keptHostPool(input, stored, labels as string[], text, count)
+    if (kept != null) return kept
     const host = hosts?.(fingerprint)
     if (host == null) throw new Error(`pool.account: no VM host ${fingerprint}`)
     const facts = host.facts
@@ -192,6 +235,8 @@ function asPool(
       throw new Error(`pool.image: ${host.name} offers no image ${image}`)
     const macos = offer.os === 'darwin'
     const minDisk = Math.ceil(offer.minDiskGb / 10) * 10
+    // A VM's whole disk must fit what the Mac has free when it is made.
+    const maxDisk = Math.floor(facts.freeDiskGb / 10) * 10
     const size = {
       cpus: count('cpus', Math.min(2, facts.cores), 1, facts.cores),
       memoryGb: count(
@@ -200,11 +245,11 @@ function asPool(
         1,
         facts.subscribableGb,
       ),
-      diskGb: count('diskGb', minDisk, minDisk, facts.diskGb),
+      diskGb: count('diskGb', minDisk, minDisk, maxDisk),
     }
     if (size.diskGb % 10 !== 0)
       throw new Error(
-        `pool.diskGb is a multiple of 10 from ${minDisk} to ${facts.diskGb}`,
+        `pool.diskGb is a multiple of 10 from ${minDisk} to ${maxDisk}`,
       )
     return {
       name: text('name', slug),
@@ -323,9 +368,24 @@ export function cloudArea(
       if (value.pools != null && !Array.isArray(value.pools))
         throw new Error('pools is a list')
       const known = accounts()
-      const pools = ((value.pools ?? []) as unknown[]).map((pool) =>
-        asPool(pool, known, hosts),
-      )
+      const stored = (previous as { pools?: PoolSetting[] } | undefined)?.pools
+      const pools = ((value.pools ?? []) as unknown[]).map((pool) => {
+        const name = (pool as { name?: unknown } | null)?.name
+        try {
+          return asPool(
+            pool,
+            known,
+            hosts,
+            stored?.find((entry) => entry.name === name),
+          )
+        } catch (error) {
+          // Name the pool: a save carries every pool, not just the one changed.
+          const message = error instanceof Error ? error.message : String(error)
+          if (typeof name !== 'string' || message.includes(`pool ${name}`))
+            throw error
+          throw new Error(`Pool ${name}: ${message}`)
+        }
+      })
       const names = new Set<string>()
       for (const pool of pools) {
         if (names.has(pool.name))
