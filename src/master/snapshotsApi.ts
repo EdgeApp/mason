@@ -40,14 +40,21 @@ export function snapshotsApi(master: Master): Router {
       next()
     },
     express.json({ limit: '64kb' }),
-    json(async (req, res): Promise<TestSnapshot> => {
-      const snapshot = await master.testSnapshots.take(
-        actorOf(res),
-        String(req.params.id),
-        req.body as unknown,
-      )
-      res.status(202)
-      return snapshot
+    json(async (req, res): Promise<TestSnapshot | undefined> => {
+      try {
+        const snapshot = await master.testSnapshots.take(
+          actorOf(res),
+          String(req.params.id),
+          req.body as unknown,
+        )
+        res.status(202)
+        return snapshot
+      } catch (error) {
+        // A live snapshot of a VM host's machine, which is copied stopped.
+        if (!(error instanceof MachineRefusal)) throw error
+        res.status(error.status).json({ error: error.message })
+        return undefined
+      }
     }),
   )
   router.post(

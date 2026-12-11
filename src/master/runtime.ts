@@ -89,6 +89,8 @@ import {
 } from './machines/fixtureProvider.js'
 import { TestMachines, type TestMachinesOptions } from './machines/machines.js'
 import { TestSnapshots } from './machines/snapshots.js'
+import { vmHostMachineProvider } from './machines/vmHostProvider.js'
+import { HOST_ACCOUNT, VmHostProvider } from './cloud/vmhost.js'
 import { Reaper, reaperTick } from './machines/reaper.js'
 import { AddressPairs } from './addresses/pairs.js'
 import { addressPairsArea } from './addresses/settings.js'
@@ -854,7 +856,10 @@ export class Master {
     )
     this.settings.register(
       'testMachines',
-      testMachinesArea(() => this.cloudAccounts.all()),
+      testMachinesArea(
+        () => this.cloudAccounts.all(),
+        (fingerprint) => this.vmHosts.named(fingerprint) != null,
+      ),
     )
     this.fixtureProvider =
       options.testMachines?.fixture ??
@@ -879,6 +884,14 @@ export class Master {
         this.pools.providerOf(account),
       wrap: (provider): MachineProvider =>
         withAddressPairs(provider, this.addressPairs),
+      // Each over the pools' provider for the host, shared with its pools.
+      vmHosts: (): MachineProvider[] =>
+        this.vmHosts.hosts().flatMap(({ fingerprint, name }) => {
+          const cloud = this.pools.providerOf(`${HOST_ACCOUNT}${fingerprint}`)
+          return cloud instanceof VmHostProvider
+            ? [vmHostMachineProvider(cloud, name, this.masterId)]
+            : []
+        }),
     })
     this.settings.register('addressPairs', addressPairsArea)
     this.addressPairs = new AddressPairs({

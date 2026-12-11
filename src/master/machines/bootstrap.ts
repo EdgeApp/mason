@@ -113,6 +113,45 @@ export function bootstrapScript(input: BootstrapInput): string {
   return `${lines.join('\n')}\n`
 }
 
+/** A heredoc written as root through sudo, for an account that is not root. */
+function sudoFile(target: string, body: string, mode: string): string {
+  const marker = 'MASON_BOOTSTRAP_EOF'
+  if (body.includes(marker)) throw new Error(`${target} holds ${marker}`)
+  return `sudo tee ${target} >/dev/null <<'${marker}'\n${body.trimEnd()}\n${marker}\nsudo chmod ${mode} ${target}`
+}
+
+/**
+ * The first-boot script of a macOS VM on a Mac, which runs as the image's
+ * `admin` account (passwordless sudo in Cirrus Labs' images) rather than
+ * root: the same keys and machine id as `bootstrapScript`, root's
+ * authorized key in /var/root/.ssh, an sshd drop-in that keeps passwords
+ * off SSH (the image's own 100-macos.conf allows them), root's password
+ * locked with `*`, and sshd restarted. An outbound reach needs Linux's
+ * agent unit, so it is refused here.
+ */
+export function macosBootstrapScript(input: BootstrapInput): string {
+  if (!/^tm-[a-z2-7]{10}$/.test(input.id))
+    throw new Error(`${input.id} is not a test machine id`)
+  if (input.outbound != null)
+    throw new Error('A macOS test machine is reached inbound only')
+  const lines = [
+    '#!/bin/bash',
+    'set -euo pipefail',
+    'sudo mkdir -p /etc/ssh/sshd_config.d',
+    sudoFile('/etc/ssh/sshd_config.d/00-mason.conf', SSHD_DROP_IN, '644'),
+    sudoFile('/etc/mason-machine', input.id, '644'),
+    "sudo dscl . -create /Users/root Password '*'",
+    'sudo rm -f /etc/ssh/ssh_host_*',
+    sudoFile('/etc/ssh/ssh_host_ed25519_key', input.hostPrivateKey, '600'),
+    sudoFile('/etc/ssh/ssh_host_ed25519_key.pub', input.hostPublicKey, '644'),
+    'sudo mkdir -p /var/root/.ssh',
+    'sudo chmod 700 /var/root/.ssh',
+    sudoFile('/var/root/.ssh/authorized_keys', input.machinePublicKey, '600'),
+    'sudo launchctl kickstart -k system/com.openssh.sshd',
+  ]
+  return `${lines.join('\n')}\n`
+}
+
 /** DigitalOcean's tag rule: letters, digits, `:`, `-` and `_`, 1–255 long. */
 export const LABEL = /^[A-Za-z0-9:_-]{1,60}$/
 
