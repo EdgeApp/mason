@@ -381,5 +381,16 @@ export async function work(ctx: Stage) {
     for (const script of fake.scripts)
       assert.match(script, /\/var\/lib\/mason-first-boot\/mason-pool-/)
     await c.api('POST', `/api/v2/runs/${id}/cancel`, {})
+    // A machine whose pool was deleted is still named for the node's
+    // backend, Proxmox, while it finishes its stage.
+    c.master
+      .master!.database.db.prepare(
+        "INSERT INTO cloud_machines (pool,account,fingerprint,size,state,created_at) VALUES ('deleted',?,'fp-orphan','2c-2g-20d','ready',0)",
+      )
+      .run(`host:${fp}`)
+    assert.equal(
+      c.master.master!.pools.providerKindOf('fp-orphan'),
+      'proxmox',
+    )
   })
 })

@@ -397,6 +397,8 @@ export interface PoolsOptions {
   provider?: (token: string) => CloudProvider
   /** A worker's VM host, for `host:<fingerprint>` pools. */
   vmHost?: (fingerprint: string) => RemoteVmHost | undefined
+  /** Tart or Proxmox: the backend a VM host last reported. */
+  vmHostBackend?: (fingerprint: string) => string | undefined
   /** Whether a worker is running or preparing a stage. */
   busy: (fingerprint: string) => boolean
   /** The master's own release on GitHub, which new machines install. */
@@ -657,7 +659,14 @@ export class Pools {
       .get(fingerprint) as MachineRow | undefined
     if (row == null) return undefined
     const account = this.accountOf(row)
-    if (hostOf(account) != null) return this.pool(row.pool)?.provider ?? 'tart'
+    const host = hostOf(account)
+    if (host != null)
+      // The host's own backend, even after the pool is deleted.
+      return (
+        this.options.vmHostBackend?.(host) ??
+        this.pool(row.pool)?.provider ??
+        'tart'
+      )
     return (
       (account == null ? undefined : this.options.accountProvider?.(account)) ??
       this.pool(row.pool)?.provider
