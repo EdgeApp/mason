@@ -144,6 +144,11 @@ const HOMEBREW_DIRECTORIES = [
   'Frameworks',
 ]
 
+/** Tart's formula: it moved from cirruslabs/cli to openai/tools. */
+export const TART_FORMULA = 'openai/tools/tart'
+/** Tart's network helper, from the same tap. */
+const TART_SOFTNET = 'openai/tools/softnet'
+
 /** How many same-tap dependencies one install may trust, one formula at a time. */
 const MAX_TRUSTS = 10
 
@@ -159,13 +164,14 @@ async function brewInstall(
   context: HelperContext,
   args: string[],
   requested: string[],
-): Promise<void> {
+): Promise<string[]> {
   const brew = brewProgram(context)
   const taps = new Set(requested.map(tapOf).filter((tap) => tap != null))
+  const trustedFormulae: string[] = []
   for (let trusted = 0; ; trusted++) {
     try {
       await context.run(brew, ['install', ...args], asServiceUser(context))
-      return
+      return trustedFormulae
     } catch (error) {
       const refused =
         /Refusing to load formula (\S+?) from untrusted tap (\S+?)\.?(?:\s|$)/.exec(
@@ -187,6 +193,7 @@ async function brewInstall(
         ['trust', '--formula', formula],
         asServiceUser(context),
       )
+      trustedFormulae.push(formula)
     }
   }
 }
@@ -540,6 +547,47 @@ export const operations: Record<string, Operation> = {
     if (casks.length > 0)
       await brewInstall(context, ['--cask', ...casks], casks)
     return null
+  },
+  /**
+   * Tart, from its tap, with Homebrew installed first when missing. Tart's
+   * formula needs `openai/tools/softnet` from the same tap, trusted alone.
+   */
+  'tart.install': async (_args, context) => {
+    const homebrew = await bootstrapHomebrew(context)
+    const brew = brewProgram(context)
+    // What was done, for the installer's log.
+    const steps: string[] = []
+    // A tap not yet tapped cannot be trusted; the install trusts it then.
+    steps.push(
+      await context
+        .run(brew, ['trust', '--formula', TART_SOFTNET], asServiceUser(context))
+        .then(
+          () => `Trusted ${TART_SOFTNET}`,
+          (error: unknown) =>
+            `Could not trust ${TART_SOFTNET} yet: ${lastLine(error)}`,
+        ),
+    )
+    const trusted = await brewInstall(context, [TART_FORMULA], [TART_FORMULA])
+    for (const formula of trusted)
+      steps.push(`Trusted ${formula}, which Homebrew refused untrusted`)
+    steps.push(`Installed ${TART_FORMULA}`)
+    const { stdout } = await context
+      .run(
+        path.join(homebrewPrefix(context), 'bin', 'tart'),
+        ['--version'],
+        asServiceUser(context),
+      )
+      .catch((error: unknown) => {
+        throw new Refused(
+          `Tart was installed but does not run: ${lastLine(error)}`,
+        )
+      })
+    return {
+      tartVersion: stdout.trim(),
+      homebrew: homebrew.version,
+      homebrewInstalled: homebrew.installed,
+      steps,
+    }
   },
   'apt.install': async (args, context) => {
     const packages = names(args.packages, 'packages')
