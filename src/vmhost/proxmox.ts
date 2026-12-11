@@ -590,10 +590,15 @@ export class ProxmoxHost {
    * A linked clone of a template, sized, given its user data (the
    * snippet's text) and started under the host's lock.
    */
+  /**
+   * Clones, configures and starts a VM under the host's lock. A restored
+   * VM keeps the disk it already had, so its disk is not counted again.
+   */
   private async make(
     source: ProxmoxVm,
     spec: Omit<VmCreate, 'image' | 'from' | 'userData'>,
     snippet: string,
+    options: { keepsDisk?: boolean } = {},
   ): Promise<VmState> {
     const { config, api } = this.setUp()
     const name = spec.name
@@ -603,7 +608,12 @@ export class ProxmoxHost {
       if (info.vms.some((vm) => vm.name === name))
         throw new Error(`${name} already exists`)
       checkFits(
-        { os: 'linux', cpus: spec.cpus, memoryMb, diskGb: spec.diskGb },
+        {
+          os: 'linux',
+          cpus: spec.cpus,
+          memoryMb,
+          diskGb: options.keepsDisk === true ? 0 : spec.diskGb,
+        },
         this.resources(info, config.storage),
         this.ledgerOf(info),
         this.reserveMb(),
@@ -782,18 +792,25 @@ export class ProxmoxHost {
     if (source == null)
       throw new Error(`${snapshot} is not a snapshot on this node`)
     const snippet = readFileSync(this.snippet(name), 'utf8')
+    const spec = {
+      name,
+      cpus: vm.cpus,
+      memoryGb: Math.max(1, Math.round(vm.maxmem / GIB)),
+      diskGb: Math.ceil(vm.maxdisk / GIB),
+    }
+    // Refused while the VM is still there: it must fit once it is gone.
+    const { config } = this.setUp()
+    const info = await this.nodeInfo()
+    checkFits(
+      { os: 'linux', cpus: spec.cpus, memoryMb: spec.memoryGb * 1024, diskGb: 0 },
+      this.resources(info, config.storage),
+      this.ledgerOf(info).filter((entry) => entry.name !== name),
+      this.reserveMb(),
+      this.overheadMb,
+    )
     await this.remove(vm.vmid, name, vm.status === 'running')
     rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
-    return await this.make(
-      source,
-      {
-        name,
-        cpus: vm.cpus,
-        memoryGb: Math.max(1, Math.round(vm.maxmem / GIB)),
-        diskGb: Math.ceil(vm.maxdisk / GIB),
-      },
-      snippet,
-    )
+    return await this.make(source, spec, snippet, { keepsDisk: true })
   }
 
   async stop(name: string): Promise<void> {

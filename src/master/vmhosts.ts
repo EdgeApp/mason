@@ -83,7 +83,7 @@ export class RemoteVmHost {
     try {
       return await this.request('vmhost.create', { ...spec }, 6 * 60 * MINUTE)
     } catch (error) {
-      if (error instanceof LinkError && error.code === 'refused')
+      if (error instanceof LinkError && error.code === 'capacity')
         throw new VmHostCapacity(error.message)
       throw error
     }
@@ -128,7 +128,7 @@ export class RemoteVmHost {
     try {
       return await this.request('vmhost.start', { name }, 10 * MINUTE)
     } catch (error) {
-      if (error instanceof LinkError && error.code === 'refused')
+      if (error instanceof LinkError && error.code === 'capacity')
         throw new VmHostCapacity(error.message)
       throw error
     }

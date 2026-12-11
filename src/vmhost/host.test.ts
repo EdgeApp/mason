@@ -372,6 +372,12 @@ describe('a Mac as a VM host', () => {
       diskGb: 20,
     })
     await assert.rejects(vmhost.start('mason-m0-tm-a'), CapacityError)
+    // Nor can it be restored, and it is left as it was.
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      CapacityError,
+    )
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'stopped')
     await vmhost.destroy('mason-m0-tm-b')
     const started = await vmhost.start('mason-m0-tm-a')
     assert.equal(started.state, 'running')

@@ -142,8 +142,17 @@ describe('a worker as a VM host', () => {
       mac.master.request('vmhost.start', { name: 'mason-m0-tm-a' }),
       (error: unknown) =>
         error instanceof LinkError &&
-        error.code === 'refused' &&
+        error.code === 'capacity' &&
         /vCPUs do not fit/.test(error.message),
+    )
+    // Nor restored: refused for room before the VM is deleted.
+    await assert.rejects(
+      mac.master.request('vmhost.restore', {
+        name: 'mason-m0-tm-a',
+        snapshot: 'mason-tm-m0-s1',
+      }),
+      (error: unknown) =>
+        error instanceof LinkError && error.code === 'capacity',
     )
     await mac.master.request('vmhost.destroy', { name: 'mason-m0-tm-b' })
     const started = (await mac.master.request('vmhost.start', {

@@ -295,6 +295,23 @@ describe('VM hosts on the master', () => {
     const remote = new RemoteVmHost('fp', () => master)
     await assert.rejects(remote.facts(), /This node does not host VMs/)
     await assert.rejects(remote.installTart(), /This node does not host VMs/)
+    // A node that hosts no VMs is not short of room.
+    await assert.rejects(
+      remote.create({
+        name: 'mason-a-1',
+        image: 'ubuntu',
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 20,
+      }),
+      (error: Error) =>
+        !(error instanceof VmHostCapacity) &&
+        /This node does not host VMs/.test(error.message),
+    )
+    await assert.rejects(
+      remote.start('mason-a-1'),
+      (error: Error) => !(error instanceof VmHostCapacity),
+    )
     const stream = remote.tunnel('mason-x', 22)
     await new Promise<void>((resolve) => {
       stream.once('error', (error) => {

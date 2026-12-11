@@ -811,6 +811,26 @@ describe('Proxmox VM host', () => {
     const userData = readFileSync(snippet, 'utf8')
     await host().stop('mason-m0-tm-a')
     await host().snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    // While it is stopped another VM takes the node's last cores: it is
+    // not restored, and is left as it was.
+    await host().create({
+      name: 'mason-m0-tm-b',
+      image: '9000',
+      cpus: 5,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: '#!/bin/sh\n',
+    })
+    await assert.rejects(
+      host().restore('mason-m0-tm-a', 'mason-tm-m0-s1'),
+      CapacityError,
+    )
+    assert.equal(
+      [...fake.vms.values()].find((entry) => entry.name === 'mason-m0-tm-a')
+        ?.status,
+      'stopped',
+    )
+    await host().destroy('mason-m0-tm-b')
     await host().start('mason-m0-tm-a')
     const restored = await host().restore('mason-m0-tm-a', 'mason-tm-m0-s1')
     assert.deepEqual(restored, {
