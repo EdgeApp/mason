@@ -103,15 +103,31 @@ export class RemoteVmHost {
   async destroy(name: string): Promise<void> {
     await this.request('vmhost.destroy', { name }, 15 * MINUTE)
   }
+  /** With `keep`, the VM stays as it was (a test machine's snapshot). */
   async snapshot(
     name: string,
     snapshot: string,
+    options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     return await this.request(
       'vmhost.snapshot',
-      { name, snapshot },
+      { name, snapshot, ...(options.keep === true ? { keep: true } : {}) },
       60 * MINUTE,
     )
+  }
+  /** Starts a stopped VM; one that no longer fits fails with `VmHostCapacity`. */
+  async start(name: string): Promise<VmState> {
+    try {
+      return await this.request('vmhost.start', { name }, 10 * MINUTE)
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'refused')
+        throw new VmHostCapacity(error.message)
+      throw error
+    }
+  }
+  /** Puts a VM back as one of its snapshots was, under its own name. */
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    return await this.request('vmhost.restore', { name, snapshot }, 60 * MINUTE)
   }
   async deleteSnapshot(snapshot: string): Promise<void> {
     await this.request('vmhost.deleteSnapshot', { snapshot }, 15 * MINUTE)
@@ -173,6 +189,14 @@ export class VmHosts {
         out.push({ fingerprint: node.fingerprint, name: node.name, facts })
     }
     return out
+  }
+
+  /** Every VM host's fingerprint and node name, in node order. */
+  hosts(): Array<{ fingerprint: string; name: string }> {
+    return this.hosting().map(({ fingerprint, name }) => ({
+      fingerprint,
+      name,
+    }))
   }
 
   /** A node's VM host, when the node reports one. */
