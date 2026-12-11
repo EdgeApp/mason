@@ -1677,8 +1677,13 @@ first`) and a Proxmox node setup (`<host> is not set up for Mason yet: run
 Set up Proxmox in Add a pool on <host>, on the Nodes page, first`). `cpus`
 is 1 to the Mac's `cores` or the node's `maxCpus`, `memoryGb` 1 to
 `subscribableGb`, and `diskGb` from the image's `minDiskGb` (rounded up to
-10) to the Mac's `diskGb` or the node's `freeDiskGb`. A VM that does not fit
-when it is made (the other VMs running) waits, its stage queued.
+10) to the host's `freeDiskGb`, since each VM's whole disk must fit what is
+free when it is made. A stored pool whose host, image, `cpus`, `memoryGb`
+and `diskGb` are unchanged is kept as it is, whatever its host now has free
+or reports, so another pool or the budget can still be saved; a new or
+changed one is checked afresh, and an error names its pool (`Pool <name>:
+…`). A VM that does not fit when it is made (the other VMs running) waits,
+its stage queued.
 
 #### Screen sharing
 
