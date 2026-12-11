@@ -1,0 +1,268 @@
+import {
+  cloneIdentity,
+  LINUX_IDENTITY_RESET,
+  MACOS_UPDATE_PROMPTS_OFF,
+} from '../../vmhost/identity.js'
+import {
+  VmHostCapacity,
+  VmHostUnavailable,
+  type RemoteVmHost,
+} from '../vmhosts.js'
+import type { Duplex } from 'node:stream'
+import {
+  ProviderError,
+  type CloudProvider,
+  type FirewallRule,
+  type MachineSpec,
+  type ProviderMachine,
+  type ProviderSnapshot,
+} from './digitalocean.js'
+
+/** A pool account on a VM host: `host:<fingerprint>`. */
+export const HOST_ACCOUNT = 'host:'
+
+/** The fingerprint of a `host:<fingerprint>` account. */
+export const hostOf = (
+  account: string | null | undefined,
+): string | undefined =>
+  account?.startsWith(HOST_ACCOUNT) === true
+    ? account.slice(HOST_ACCOUNT.length)
+    : undefined
+
+/** A VM host pool's machine size. */
+export interface LocalSize {
+  cpus: number
+  memoryGb: number
+  diskGb: number
+}
+
+/** A VM host pool's size: `<cpus>c-<memoryGb>g-<diskGb>d`. */
+export const localSize = (size: LocalSize): string =>
+  `${size.cpus}c-${size.memoryGb}g-${size.diskGb}d`
+
+export function parseLocalSize(size: string): LocalSize | undefined {
+  const match = /^(\d{1,4})c-(\d{1,5})g-(\d{1,6})d$/.exec(size)
+  return match == null
+    ? undefined
+    : {
+        cpus: Number(match[1]),
+        memoryGb: Number(match[2]),
+        diskGb: Number(match[3]),
+      }
+}
+
+/** A machine's first boot can include pulling its image: tens of GB for macOS. */
+const VM_PAIR_TIMEOUT_MS = 90 * 60_000
+
+/** The last non-empty line of a command's output. */
+const lastLine = (output: string): string =>
+  output.trim().split('\n').at(-1)?.trim() ?? ''
+
+/** A host error as the pools read it: no room is `capacity`, an offline host `unavailable`. */
+function providerError(error: unknown): unknown {
+  if (error instanceof VmHostCapacity)
+    return new ProviderError(error.message, 'capacity')
+  if (error instanceof VmHostUnavailable)
+    return new ProviderError(error.message, 'unavailable')
+  return error
+}
+
+/** The host's answer for a VM or snapshot it has no record of. */
+const unknownVm = (error: unknown): boolean =>
+  /did not make|is not a Mason VM/.test((error as Error).message)
+
+/**
+ * A VM host as a pool's cloud provider. A machine is a VM made from the
+ * pool's image or its snapshot, then its first-boot script run over SSH
+ * (as root for Linux); it is `active` once that script finished. Its
+ * address is `vm:<name>`, reached through the host's link. Machines cost
+ * nothing, and there is no firewall: only the host reaches its VMs.
+ */
+export class VmHostProvider implements CloudProvider {
+  readonly supportsSnapshots = true
+  readonly pairTimeoutMs = VM_PAIR_TIMEOUT_MS
+  /** First-boot scripts still running, or how one failed, by VM. */
+  private readonly setups = new Map<string, { error?: string }>()
+
+  constructor(
+    readonly host: RemoteVmHost,
+    private readonly options: { linkPort?: number; now?: () => number } = {},
+  ) {}
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  async create(spec: MachineSpec): Promise<ProviderMachine> {
+    const size = parseLocalSize(spec.size)
+    if (size == null)
+      throw new ProviderError(`${spec.size} is not a VM size`, 'other')
+    // A pool's snapshot is a VM of this host's; an image is a catalog ID.
+    const source = spec.image.startsWith('mason-')
+      ? { from: spec.image }
+      : { image: spec.image }
+    const made = await this.host
+      .create({ name: spec.name, ...source, ...size })
+      .catch((error: unknown) => {
+        throw providerError(error)
+      })
+    const setup: { error?: string } = {}
+    this.setups.set(spec.name, setup)
+    // An identity of its own first (and, on a Mac, no update prompts on
+    // its screen), then its first-boot script.
+    const os = made.os ?? 'linux'
+    const asRoot = os !== 'darwin'
+    const prelude =
+      cloneIdentity(os, spec.name) +
+      (os === 'darwin' ? MACOS_UPDATE_PROMPTS_OFF : '')
+    void (async (): Promise<void> => {
+      const named = await this.host.provision(spec.name, prelude, { asRoot })
+      if (named.code !== 0) {
+        setup.error = `Its identity could not be set (${named.code}): ${lastLine(named.output)}`
+        return
+      }
+      const result = await this.host.provision(spec.name, spec.userData, {
+        asRoot,
+      })
+      if (result.code === 0) this.setups.delete(spec.name)
+      else
+        setup.error = `Its first-boot script exited ${result.code}: ${lastLine(result.output)}`
+    })().catch((error: unknown) => {
+      setup.error = `Its first-boot script did not run: ${(error as Error).message}`
+    })
+    return { id: spec.name, name: spec.name, status: 'new', tags: spec.tags }
+  }
+
+  async get(id: string): Promise<ProviderMachine | undefined> {
+    let state
+    try {
+      state = await this.host.get(id)
+    } catch (error) {
+      if (unknownVm(error)) return undefined
+      // An offline host's VMs are unknown, not gone.
+      if (error instanceof VmHostUnavailable)
+        return { id, name: id, status: 'new', tags: [] }
+      throw error
+    }
+    if (state.state === 'missing') return undefined
+    const setup = this.setups.get(id)
+    if (setup?.error != null) throw new ProviderError(setup.error, 'setup')
+    return {
+      id,
+      name: id,
+      status:
+        state.state === 'stopped' ? 'off' : setup == null ? 'active' : 'new',
+      address: `vm:${id}`,
+      port: this.options.linkPort ?? 9310,
+      tags: [],
+    }
+  }
+
+  async list(tag: string): Promise<ProviderMachine[]> {
+    const vms = await this.host.list(`${tag}-`).catch((error: unknown) => {
+      throw providerError(error)
+    })
+    return vms.map((vm) => ({
+      id: vm.name,
+      name: vm.name,
+      status: vm.state === 'running' ? 'active' : 'off',
+      address: `vm:${vm.name}`,
+      tags: [tag],
+    }))
+  }
+
+  async powerOff(id: string): Promise<void> {
+    await this.host.stop(id)
+  }
+
+  /**
+   * Clears a Linux VM's machine identity over SSH as root, before its
+   * snapshot: for a guest whose Mason does not on `node.scrub`. A macOS
+   * clone keeps its identity (Tart gives it a new serial number); only
+   * Setup Assistant's update pane is kept off its clones' screens.
+   */
+  async resetIdentity(id: string): Promise<void> {
+    const state = await this.host.get(id)
+    if (state.os === 'darwin') {
+      await this.quietMac(id)
+      return
+    }
+    const result = await this.host.provision(id, LINUX_IDENTITY_RESET, {
+      asRoot: true,
+    })
+    if (result.code !== 0)
+      throw new Error(
+        `The identity reset exited ${result.code}: ${lastLine(result.output)}`,
+      )
+  }
+
+  /**
+   * Keeps Setup Assistant's update pane off a running macOS VM's next
+   * logins, before it is copied. A VM that cannot be reached is copied as
+   * it is: the pane is in the way of screen sharing, not of stages.
+   */
+  private async quietMac(id: string): Promise<void> {
+    await this.host
+      .provision(id, MACOS_UPDATE_PROMPTS_OFF, { asRoot: false })
+      .catch(() => undefined)
+  }
+
+  /** A stopped clone; Tart's names are lower case. */
+  async snapshot(id: string, name: string): Promise<ProviderSnapshot> {
+    const made = await this.host.snapshot(id, name.toLowerCase())
+    return {
+      id: made.name,
+      name: made.name,
+      sizeGb: made.diskGb,
+      createdAt: this.now(),
+    }
+  }
+
+  async destroy(id: string): Promise<void> {
+    this.setups.delete(id)
+    await this.host.destroy(id).catch((error: unknown) => {
+      if (!unknownVm(error)) throw providerError(error)
+    })
+  }
+
+  async snapshots(): Promise<ProviderSnapshot[]> {
+    return (await this.host.snapshots('mason-')).map((snapshot) => ({
+      id: snapshot.name,
+      name: snapshot.name,
+      sizeGb: snapshot.diskGb,
+      createdAt: snapshot.createdAt,
+    }))
+  }
+
+  async hasSnapshot(id: string): Promise<boolean> {
+    return await this.host.hasSnapshot(id)
+  }
+
+  async deleteSnapshot(id: string): Promise<void> {
+    await this.host.deleteSnapshot(id).catch((error: unknown) => {
+      if (!unknownVm(error)) throw error
+    })
+  }
+
+  async priceHourly(): Promise<number> {
+    return 0
+  }
+
+  /** Only the host reaches its VMs: there is nothing to open. */
+  async firewall(
+    _name: string,
+    _rules: FirewallRule[],
+    _tag: string,
+  ): Promise<void> {}
+
+  /** A stream to a VM's port, through the host's link. */
+  tunnel(id: string, port: number): Duplex {
+    return this.host.tunnel(id, port)
+  }
+
+  /** A VM's VNC server: its password, and a stream to it. */
+  async vnc(id: string): Promise<{ password: string; stream: () => Duplex }> {
+    const { password } = await this.host.vnc(id)
+    return { password, stream: () => this.host.tunnel(id, 0, true) }
+  }
+}
