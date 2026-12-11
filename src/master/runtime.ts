@@ -80,7 +80,7 @@ import {
   type PoolAnswer,
   type PoolsOptions,
 } from './cloud/pools.js'
-import { VmHosts } from './vmhosts.js'
+import { VmHosts, type RemoteVmHost } from './vmhosts.js'
 import type { VmHostFacts } from '../shared/api/vmHosts.js'
 import { MachineProviders, type MachineProvider } from './machines/providers.js'
 import {
@@ -258,6 +258,7 @@ export interface MasterOptions {
     | 'github'
     | 'releaseAssets'
     | 'nomac'
+    | 'vmHost'
   >
   /** Cloud host internals for tests: the provider, the master's address, timings. */
   cloudHosts?: Pick<
@@ -500,10 +501,10 @@ export class Master {
         : { transport: options.providerFetch }),
     })
     this.registry = new NodeRegistry(db, identity, {
-      // A NoMac Mac is reached through NoMac's SSH gateway, a test machine
-      // no peer can dial through the SSH relay.
+      // A NoMac Mac is reached through NoMac's SSH gateway, a VM through its
+      // host's link, a test machine no peer can dial through the SSH relay.
       transport: (host, port): (() => Promise<Duplex>) | undefined => {
-        if (host.startsWith('nomac:'))
+        if (host.startsWith('nomac:') || host.startsWith('vm:'))
           return async (): Promise<Duplex> =>
             await this.pools.tunnel(host, port)
         const machine = relayed({ host })
@@ -541,14 +542,18 @@ export class Master {
     })
     this.vmHosts = new VmHosts({
       nodes: this.registry,
-      inventory: (fingerprint): { vmHost?: VmHostFacts } | undefined => {
+      // Only the VM host's part of the inventory, not its package lists.
+      vmHost: (fingerprint): VmHostFacts | undefined => {
         const row = db
-          .prepare('SELECT inventory FROM worker_inventory WHERE fingerprint=?')
-          .get(fingerprint) as { inventory: string } | undefined
-        return row == null
+          .prepare(
+            "SELECT json_extract(inventory,'$.vmHost') AS facts FROM worker_inventory WHERE fingerprint=?",
+          )
+          .get(fingerprint) as { facts: string | null } | undefined
+        return row?.facts == null
           ? undefined
-          : (JSON.parse(row.inventory) as { vmHost?: VmHostFacts })
+          : (JSON.parse(row.facts) as VmHostFacts)
       },
+      excluded: (fingerprint): boolean => this.pools.owns(fingerprint),
     })
     this.logs = new LogService(
       options.logOutbox ?? new LogOutbox(memoryLogsDb('master')),
@@ -841,7 +846,10 @@ export class Master {
       changed: (): void => this.deviceFarm.changed(),
     })
     this.settings.register('cloud', {
-      ...cloudArea(() => this.cloudAccounts.all()),
+      ...cloudArea(
+        () => this.cloudAccounts.all(),
+        (fingerprint) => this.vmHosts.named(fingerprint),
+      ),
       changed: (): void => this.deviceFarm.changed(),
     })
     this.settings.register(
@@ -1251,6 +1259,8 @@ export class Master {
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
       busy: (fingerprint): boolean => this.scheduler.busy(fingerprint),
+      vmHost: (fingerprint): RemoteVmHost | undefined =>
+        this.vmHosts.get(fingerprint),
       github: (): { repository: string; version: string } | undefined =>
         repository == null ? undefined : { repository, version },
       publicAddress: async (): Promise<string | undefined> => {
