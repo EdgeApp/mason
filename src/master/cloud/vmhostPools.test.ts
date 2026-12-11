@@ -179,7 +179,7 @@ describe('VM host pools', function () {
     known = facts({ tartVersion: null })
     assert.throws(
       () => validate({}),
-      /kefir has no Tart yet: install it on the Cloud page first/,
+      /kefir has no Tart yet: install it from Add a pool on kefir, on the Nodes page, first/,
     )
     known = undefined
     assert.throws(() => validate({}), /no VM host kefir-fp/)
