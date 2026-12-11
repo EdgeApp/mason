@@ -345,7 +345,10 @@ export class ProxmoxHost {
     return this.options.now?.() ?? Date.now()
   }
 
-  private resources(info: ProxmoxNodeInfo, storage?: string): HostResources {
+  private resources(
+    info: Pick<ProxmoxNodeInfo, 'storages'>,
+    storage?: string,
+  ): HostResources {
     const raw = (
       this.options.resources ??
       ((): { cores: number; memoryMb: number } => ({
@@ -384,6 +387,25 @@ export class ProxmoxHost {
   }
 
   /**
+   * Only the node's VMs and storages, read at once: what a fit is checked
+   * against while the host's lock is held, so creates on one node do not
+   * queue behind the whole ledger.
+   */
+  private async capacityInfo(
+    node: string,
+  ): Promise<Pick<ProxmoxNodeInfo, 'vms' | 'storages'>> {
+    try {
+      return (await this.options.helper('proxmox.capacity', {
+        node,
+      })) as Pick<ProxmoxNodeInfo, 'vms' | 'storages'>
+    } catch (error) {
+      // A helper from before this operation still answers the full read.
+      if (!/is not a helper operation/.test(String(error))) throw error
+      return await this.nodeInfo()
+    }
+  }
+
+  /**
    * Keeps the token file's pin on the certificate the API serves, as root
    * read it: a renewed or uploaded certificate is trusted from the next
    * ledger read on, without Set up Proxmox again.
@@ -398,7 +420,7 @@ export class ProxmoxHost {
     renameSync(temporary, this.tokenFile)
   }
 
-  private ledgerOf(info: ProxmoxNodeInfo): LedgerVm[] {
+  private ledgerOf(info: Pick<ProxmoxNodeInfo, 'vms'>): LedgerVm[] {
     return info.vms
       .filter((vm) => !vm.template)
       .map((vm) => ({
@@ -604,7 +626,7 @@ export class ProxmoxHost {
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
     await this.lock.run(async () => {
-      const info = await this.nodeInfo()
+      const info = await this.capacityInfo(config.node)
       if (info.vms.some((vm) => vm.name === name))
         throw new Error(`${name} already exists`)
       checkFits(
@@ -753,7 +775,7 @@ export class ProxmoxHost {
     if (vm.status === 'running') return { name, state: 'running', os: 'linux' }
     const { config, api } = this.setUp()
     await this.lock.run(async () => {
-      const info = await this.nodeInfo()
+      const info = await this.capacityInfo(config.node)
       checkFits(
         {
           os: 'linux',
@@ -800,9 +822,14 @@ export class ProxmoxHost {
     }
     // Refused while the VM is still there: it must fit once it is gone.
     const { config } = this.setUp()
-    const info = await this.nodeInfo()
+    const info = await this.capacityInfo(config.node)
     checkFits(
-      { os: 'linux', cpus: spec.cpus, memoryMb: spec.memoryGb * 1024, diskGb: 0 },
+      {
+        os: 'linux',
+        cpus: spec.cpus,
+        memoryMb: spec.memoryGb * 1024,
+        diskGb: 0,
+      },
       this.resources(info, config.storage),
       this.ledgerOf(info).filter((entry) => entry.name !== name),
       this.reserveMb(),

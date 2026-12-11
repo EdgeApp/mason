@@ -398,9 +398,14 @@ describe('Proxmox helper operations', () => {
       setUpArgs(node),
       node.context(),
     )) as { steps: string[] }
-    assert.equal(result.steps[0], 'Enabled the storage mason-snippets on espresso2')
+    assert.equal(
+      result.steps[0],
+      'Enabled the storage mason-snippets on espresso2',
+    )
     assert.ok(
-      node.calls.includes('pvesm set mason-snippets --nodes espresso1,espresso2'),
+      node.calls.includes(
+        'pvesm set mason-snippets --nodes espresso1,espresso2',
+      ),
     )
     assert.equal(node.configured.get('mason-snippets'), 'espresso1,espresso2')
     assert.equal(
@@ -435,6 +440,41 @@ describe('Proxmox helper operations', () => {
     )
     await perform('proxmox.setup', setUpArgs(node), context)
     assert.equal(node.tokenFile().pin, publicKeyPin(acme))
+  })
+
+  it('H5.14 reads only the qemu list and the storages for a fit, and refuses a bad node or a Mac', async () => {
+    const node = new PveNode()
+    node.pools.add('mason')
+    const ledger = (await perform('proxmox.ledger', {}, node.context())) as {
+      vms: unknown
+      storages: unknown
+    }
+    node.calls.length = 0
+    const capacity = (await perform(
+      'proxmox.capacity',
+      { node: 'espresso2' },
+      node.context(),
+    )) as { vms: unknown; storages: unknown }
+    assert.deepEqual(capacity, {
+      vms: ledger.vms,
+      storages: ledger.storages,
+    })
+    assert.deepEqual([...node.calls].sort(), [
+      'pvesh get /nodes/espresso2/qemu --output-format json',
+      'pvesh get /nodes/espresso2/storage --output-format json',
+    ])
+    await assert.rejects(
+      perform('proxmox.capacity', { node: '../x' }, node.context()),
+      Refused,
+    )
+    await assert.rejects(
+      perform(
+        'proxmox.capacity',
+        { node: 'espresso2' },
+        new PveNode('darwin').context(),
+      ),
+      Refused,
+    )
   })
 
   it('H5.4 changes nothing the second time', async () => {

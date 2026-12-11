@@ -796,6 +796,42 @@ describe('Proxmox VM host', () => {
     await assert.rejects(host().start('mason-tm-m0-s1'), /did not make/)
   })
 
+  it('U5.30 checks a create or start under the lock against the VMs and storages alone, and falls back on an older helper', async () => {
+    host()
+    setUp()
+    helperCalls.length = 0
+    const shape = {
+      image: '9000',
+      cpus: 1,
+      memoryGb: 1,
+      diskGb: 10,
+      userData: 'x',
+    }
+    await host().create({ name: 'mason-m0-fit-a', ...shape })
+    assert.ok(helperCalls.includes('proxmox.capacity'))
+    await host().stop('mason-m0-fit-a')
+    helperCalls.length = 0
+    await host().start('mason-m0-fit-a')
+    assert.deepEqual(helperCalls, ['proxmox.capacity'])
+    // A helper from before the narrow read answers with the whole ledger.
+    const older = host({
+      helper: async (op): Promise<unknown> => {
+        helperCalls.push(op)
+        if (op === 'proxmox.capacity')
+          throw new Error(`${op} is not a helper operation`)
+        return fake.nodeInfo(info)
+      },
+    })
+    helperCalls.length = 0
+    await older.create({ name: 'mason-m0-fit-b', ...shape })
+    assert.deepEqual(
+      helperCalls.filter((op) => op.startsWith('proxmox.capacity')).length,
+      1,
+    )
+    assert.ok(helperCalls.includes('proxmox.ledger'))
+    assert.ok(fake.calls.some((call) => call.includes('/status/start')))
+  })
+
   it('U5.28 restores a VM from its snapshot under its own name, size and user data', async () => {
     host()
     setUp()
