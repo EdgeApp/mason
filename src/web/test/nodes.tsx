@@ -5,6 +5,11 @@ import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
 import type { ConditionerView } from '../../shared/api/conditioners.js'
 import type { CloudMachine, NodeCard, Pool } from '../../shared/api/nodes.js'
 import type { Role } from '../../shared/permissions.js'
+import type {
+  ProxmoxFacts,
+  TartFacts,
+  VmHostView,
+} from '../../shared/api/vmHosts.js'
 import {
   nodeInfo,
   renderApp,
@@ -189,6 +194,165 @@ export const macPool = (fields: Partial<Pool> = {}): Pool =>
     ...fields,
   })
 
+/** kefir's facts: an M1 Max with 10 cores and 64 GB, Tart installed, two images pulled. */
+export const tartFacts = (fields: Partial<TartFacts> = {}): TartFacts => ({
+  backend: 'tart',
+  tartVersion: '2.43.0',
+  brew: true,
+  cores: 10,
+  freeCores: 10,
+  memoryGb: 64,
+  subscribableGb: 58,
+  freeMemoryGb: 58,
+  keptGb: 6,
+  diskGb: 465,
+  freeDiskGb: 212.4,
+  macosGuests: 0,
+  maxMacosGuests: 2,
+  vms: [],
+  images: [
+    {
+      id: 'ubuntu',
+      label: 'Ubuntu',
+      os: 'linux',
+      ref: 'ghcr.io/cirruslabs/ubuntu:latest',
+      minDiskGb: 20,
+      pulled: true,
+    },
+    {
+      id: 'macos-tahoe-base',
+      label: 'macOS Tahoe',
+      os: 'darwin',
+      ref: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
+      minDiskGb: 50,
+      pulled: true,
+    },
+    {
+      id: 'macos-sequoia-base',
+      label: 'macOS Sequoia',
+      os: 'darwin',
+      ref: 'ghcr.io/cirruslabs/macos-sequoia-base:latest',
+      minDiskGb: 50,
+      pulled: false,
+    },
+  ],
+  ...fields,
+})
+
+/** espresso2's facts: set up, 10 of 16 cores and 30 GB left by its other VMs, one template. */
+export const proxmoxFacts = (
+  fields: Partial<ProxmoxFacts> = {},
+): ProxmoxFacts => ({
+  backend: 'proxmox',
+  pveVersion: '9.1.2',
+  node: 'espresso2',
+  cluster: null,
+  arch: 'x64',
+  setUp: true,
+  storage: 'local-zfs',
+  bridge: 'vmbr0',
+  storages: [
+    {
+      id: 'local-zfs',
+      type: 'zfspool',
+      images: true,
+      totalGb: 899,
+      freeGb: 512,
+    },
+    { id: 'local', type: 'dir', images: false, totalGb: 99, freeGb: 80 },
+    { id: 'tank', type: 'zfspool', images: true, totalGb: 3600, freeGb: 3000 },
+  ],
+  bridges: ['vmbr0', 'vmbr1'],
+  cores: 16,
+  freeCores: 10,
+  maxCpus: 10,
+  memoryGb: 64,
+  subscribableGb: 30,
+  freeMemoryGb: 30,
+  keptGb: 34,
+  zfsCacheGb: 6,
+  diskGb: 899,
+  freeDiskGb: 512.6,
+  vms: [],
+  images: [
+    {
+      id: '109',
+      label: 'Ubuntu 24.04',
+      os: 'linux',
+      ref: 'mason-ubuntu-2404',
+      minDiskGb: 3.5,
+      pulled: true,
+    },
+  ],
+  distros: [
+    { distro: 'ubuntu-24.04', label: 'Ubuntu 24.04', made: true },
+    { distro: 'debian-13', label: 'Debian 13', made: false },
+  ],
+  ...fields,
+})
+
+/** A Mac worker that hosts Tart VMs. */
+export const macHost = (fields: Partial<VmHostView> = {}): VmHostView => ({
+  fingerprint: 'fp-kefir',
+  name: 'kefir',
+  online: true,
+  facts: tartFacts(),
+  ...fields,
+})
+
+/** A Proxmox node that hosts VMs. */
+export const proxmoxHost = (fields: Partial<VmHostView> = {}): VmHostView => ({
+  fingerprint: 'fp-espresso2',
+  name: 'espresso2',
+  online: true,
+  facts: proxmoxFacts(),
+  ...fields,
+})
+
+/** A pool of Linux VMs on kefir, one machine ready. */
+export const localPool = (fields: Partial<Pool> = {}): Pool =>
+  pool({
+    name: 'linux-local',
+    type: 'linux-arm64',
+    account: 'host:fp-kefir',
+    provider: 'tart',
+    region: 'local',
+    size: '2c-2g-20d',
+    image: 'ubuntu',
+    cpus: 2,
+    memoryGb: 2,
+    diskGb: 20,
+    maxNodes: 2,
+    machines: [
+      {
+        id: 4,
+        state: 'ready',
+        address: 'vm:mason-pool-ab-linux-local-4',
+        name: 'mason-pool-ab-linux-local-4',
+      },
+      { id: 5, state: 'creating' },
+    ],
+    ...fields,
+  })
+
+/** A pool on espresso2. */
+export const proxmoxPool = (fields: Partial<Pool> = {}): Pool =>
+  pool({
+    name: 'pve-local',
+    type: 'linux-x64',
+    account: 'host:fp-espresso2',
+    provider: 'proxmox',
+    region: 'local',
+    size: '2c-4g-30d',
+    image: '109',
+    cpus: 2,
+    memoryGb: 4,
+    diskGb: 30,
+    maxNodes: 1,
+    machines: [],
+    ...fields,
+  })
+
 /** A DigitalOcean account an administrator keyed. */
 export const doAccount = (
   fields: Partial<CloudAccountView> = {},
@@ -273,6 +437,7 @@ export const PATHS = {
   node: '/api/v2/node',
   catalog: '/api/v2/cloud/accounts/do-main/catalog',
   domains: '/api/v2/cloud/accounts/do-main/domains',
+  vmHosts: '/api/v2/cloud/vm-hosts',
 } as const
 
 /** The master's release, for the install commands. */
@@ -288,6 +453,7 @@ export const nodesReplies = (
   [PATHS.pools]: [pool(), macPool()],
   [PATHS.budget]: { monthly: 200 },
   [PATHS.accounts]: [doAccount(), nomacAccount()],
+  [PATHS.vmHosts]: [],
   [PATHS.types]: nodeTypes,
   [PATHS.host]: { origin: 'https://builds.example.com' },
   [PATHS.node]: nodeInfo('master', { release: RELEASE }),
