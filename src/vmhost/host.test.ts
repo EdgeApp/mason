@@ -349,6 +349,67 @@ describe('a Mac as a VM host', () => {
     assert.equal(await vmhost.hasSnapshot('dev'), false)
   })
 
+  it('U2.20 starts a stopped VM again if it fits, and restores one from its snapshot under its own name, size and key', async () => {
+    const { tart, host: vmhost, dir } = host()
+    await vmhost.create({
+      name: 'mason-m0-tm-a',
+      image: 'ubuntu',
+      cpus: 4,
+      memoryGb: 3,
+      diskGb: 30,
+    })
+    writeFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'KEY-A', {
+      mode: 0o600,
+    })
+    await vmhost.snapshot('mason-m0-tm-a', 'mason-tm-m0-s1', { keep: true })
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'stopped')
+    // While it is stopped another VM takes its cores: it cannot start.
+    await vmhost.create({
+      name: 'mason-m0-tm-b',
+      image: 'ubuntu',
+      cpus: 8,
+      memoryGb: 1,
+      diskGb: 20,
+    })
+    await assert.rejects(vmhost.start('mason-m0-tm-a'), CapacityError)
+    await vmhost.destroy('mason-m0-tm-b')
+    const started = await vmhost.start('mason-m0-tm-a')
+    assert.equal(started.state, 'running')
+    assert.equal(tart.vms.get('mason-m0-tm-a')!.state, 'running')
+    // A running VM is answered as it is.
+    assert.equal((await vmhost.start('mason-m0-tm-a')).state, 'running')
+    await assert.rejects(vmhost.start('mason-tm-m0-s1'), /is a snapshot/)
+    const mac = tart.vms.get('mason-m0-tm-a')!.mac
+    const restored = await vmhost.restore('mason-m0-tm-a', 'mason-tm-m0-s1')
+    assert.deepEqual(
+      [restored.name, restored.state, restored.os],
+      ['mason-m0-tm-a', 'running', 'linux'],
+    )
+    const vm = tart.vms.get('mason-m0-tm-a')!
+    assert.equal(vm.source, 'mason-tm-m0-s1')
+    assert.notEqual(vm.mac, mac)
+    assert.ok(
+      tart
+        .lines()
+        .includes('set mason-m0-tm-a --cpu 4 --memory 3072 --random-mac'),
+    )
+    assert.equal(
+      readFileSync(path.join(dir, 'mason-m0-tm-a.key'), 'utf8'),
+      'KEY-A',
+    )
+    await assert.rejects(
+      vmhost.restore('mason-m0-tm-a', 'mason-m0-tm-a'),
+      /mason-m0-tm-a is not a snapshot/,
+    )
+    await assert.rejects(
+      vmhost.restore('mason-tm-m0-s1', 'mason-tm-m0-s1'),
+      /is a snapshot/,
+    )
+    // Gone from Tart under it: it cannot start.
+    tart.vms.delete('mason-m0-tm-a')
+    await assert.rejects(vmhost.start('mason-m0-tm-a'), /is missing/)
+  })
+
   it('U2.14 refuses what does not fit, and of two creates racing for the last cores one wins', async () => {
     const { tart, host: vmhost } = host()
     tart.foreign('dev', { os: 'darwin', cpus: 6, memoryMb: 8192 })
