@@ -130,6 +130,53 @@ give each masond node on this computer its own --mesh-port`. A service
 installed by a release without the mesh carries no `--mesh-port`: install the
 second node's service again with one.
 
+### Macs and Proxmox nodes as VM hosts
+
+A worker on an Apple silicon Mac, the master's own `--worker` included, and
+a worker installed on a Proxmox VE node can host VMs: pool machines and test
+machines that cost nothing and count toward no budget. The Nodes page's
+Cloud pools card offers **Add a pool on <host>** for each one.
+
+- **A Mac** runs its VMs with [Tart](https://tart.run), as the worker's
+  user. Where Tart is missing, the sheet's **Install Tart** installs it from
+  Homebrew (and Homebrew first, below). An image is pulled the first time a
+  machine needs it. A pool's vCPUs may add up to the Mac's cores, and its
+  memory to what macOS (4 GB), Mason (1 GB) and the VMs already running
+  leave. A Mac runs at most two macOS VMs at once, Apple's licence. A macOS
+  test machine is reached as root with an SSH key, root's password locked.
+- **A Proxmox node** runs a worker that hosts VMs and runs no stages:
+
+  ```sh
+  curl -fsSL https://github.com/EdgeApp/mason/releases/latest/download/install.sh | bash -s -- worker --vm-host
+  ```
+
+  run as root on the node, then pair it like any worker. The sheet's
+  **Set up Proxmox** asks for the VM storage and bridge, and makes on the
+  cluster: the user `mason@pve`; the pool `mason`; the node's API token
+  `mason@pve!<node>`, privilege-separated, whose secret stays in the
+  worker's data directory; `PVEVMAdmin` on `/pool/mason`,
+  `PVEDatastoreUser` on the VM storage and on `mason-snippets`, and
+  `PVESDNUser` on the bridge, each for the user and the token; and the
+  `mason-snippets` storage (snippets only) at `/var/lib/mason/snippets`.
+  Running it again changes only what is missing. Mason changes no VM outside
+  the `mason` pool and never the cluster's firewall. **Add template**
+  downloads a distribution's cloud image (Ubuntu 24.04 or Debian 13),
+  checks it against the distribution's sums, and makes a template of it in
+  the pool. A pool's machines are linked clones of a template, each with
+  its own cloud-init snippet. Its vCPUs and memory may be what the node's
+  other VMs leave, and its storage what the VM storage has free.
+
+A pool's machine that sits idle past its TTL is stopped and kept as the
+next one's starting point, so its caches survive; each clone of it gets a
+machine ID of its own. Each machine's screen is
+shared with `mason pools vnc <pool> <machine>` (the **Screen sharing**
+button on its row shows the command). It listens on 127.0.0.1, prints the
+`vnc://` address that opens Screen Sharing, and carries the connection
+through the master and the host, so neither needs to be reachable.
+Test machines on a VM host cost $0, so `mason machine create` resolves to
+one whenever it offers the platform; a request for `publicIp` or
+`addressPair` still goes to a cloud.
+
 Nodes need no device configuration of their own. Which test devices a node
 shares, their names and limits, and the cluster's engine settings live on
 the master (`PUT /api/v2/nodes/<fingerprint>/devices`, see
@@ -236,6 +283,11 @@ keystore only the signing stage declares reaches only the signing node.
 Node types (`mason settings set nodeTypes`) list the software every node of
 that type keeps: Xcode versions, Node, Java, the Android SDK packages (their
 licences accepted by an administrator per type) and Homebrew or apt packages.
+On a macOS node whose type lists `brew` packages, or where Install Tart
+runs, and that has no Homebrew, the node's privileged helper installs
+Homebrew in `/opt/homebrew`, owned by the worker's user, with no password
+asked: Command Line Tools first when missing, then Homebrew's latest release
+and `brew update`. A Homebrew already there is left as it is.
 Each node's page lists what still needs a person, such as a macOS permission.
 
 `mason cluster check` reports every node: linked or not, its Mason version

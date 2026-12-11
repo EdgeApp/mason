@@ -1,3 +1,27 @@
+import {
+  asArray,
+  asBoolean,
+  asEither,
+  asNull,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asValue,
+  type Cleaner,
+} from 'cleaners'
+
+/** A pool account on a VM host: `host:<fingerprint>`. */
+export const HOST_ACCOUNT = 'host:'
+
+/** The fingerprint of a `host:<fingerprint>` account. */
+export const hostOf = (
+  account: string | null | undefined,
+): string | undefined =>
+  account?.startsWith(HOST_ACCOUNT) === true
+    ? account.slice(HOST_ACCOUNT.length)
+    : undefined
+
 /** `GET /api/v2/cloud/vm-hosts`: the nodes that can host VMs, managers only. */
 export const VM_HOSTS_PATH = '/api/v2/cloud/vm-hosts'
 /** `POST /api/v2/cloud/vm-hosts/:fingerprint/tart`: installs Tart (and Homebrew first). */
@@ -151,3 +175,108 @@ export interface TartInstallResult {
   log: string
   facts?: VmHostFacts
 }
+
+const asNullableString = asEither(asString, asNull)
+
+export const asVmLedgerEntry = asObject<VmLedgerEntry>({
+  name: asString,
+  os: asValue('linux', 'darwin'),
+  cpus: asNumber,
+  memoryMb: asNumber,
+  running: asBoolean,
+  mason: asBoolean,
+})
+
+export const asVmImageOffer = asObject<VmImageOffer>({
+  id: asString,
+  label: asString,
+  os: asValue('linux', 'darwin'),
+  ref: asString,
+  minDiskGb: asNumber,
+  pulled: asBoolean,
+})
+
+export const asTartFacts = asObject<TartFacts>({
+  backend: asValue('tart'),
+  tartVersion: asNullableString,
+  brew: asBoolean,
+  cores: asNumber,
+  freeCores: asNumber,
+  memoryGb: asNumber,
+  subscribableGb: asNumber,
+  freeMemoryGb: asNumber,
+  keptGb: asNumber,
+  diskGb: asNumber,
+  freeDiskGb: asNumber,
+  macosGuests: asNumber,
+  maxMacosGuests: asNumber,
+  vms: asArray(asVmLedgerEntry),
+  images: asArray(asVmImageOffer),
+})
+
+export const asProxmoxStorage = asObject<ProxmoxStorage>({
+  id: asString,
+  type: asString,
+  images: asBoolean,
+  totalGb: asNumber,
+  freeGb: asNumber,
+})
+
+export const asProxmoxDistroOffer = asObject<ProxmoxDistroOffer>({
+  distro: asString,
+  label: asString,
+  made: asBoolean,
+})
+
+export const asProxmoxFacts = asObject<ProxmoxFacts>({
+  backend: asValue('proxmox'),
+  pveVersion: asString,
+  node: asString,
+  cluster: asNullableString,
+  arch: asValue('x64', 'arm64'),
+  setUp: asBoolean,
+  storage: asNullableString,
+  bridge: asNullableString,
+  storages: asArray(asProxmoxStorage),
+  bridges: asArray(asString),
+  cores: asNumber,
+  freeCores: asNumber,
+  maxCpus: asNumber,
+  memoryGb: asNumber,
+  subscribableGb: asNumber,
+  freeMemoryGb: asNumber,
+  keptGb: asNumber,
+  zfsCacheGb: asNumber,
+  diskGb: asNumber,
+  freeDiskGb: asNumber,
+  vms: asArray(asVmLedgerEntry),
+  images: asArray(asVmImageOffer),
+  distros: asArray(asProxmoxDistroOffer),
+})
+
+export const asVmHostFacts: Cleaner<VmHostFacts> = asEither(
+  asTartFacts,
+  asProxmoxFacts,
+)
+
+export const asVmHostView = asObject<VmHostView>({
+  fingerprint: asString,
+  name: asString,
+  online: asBoolean,
+  facts: asVmHostFacts,
+})
+export const asVmHostViews = asArray(asVmHostView)
+
+export const asTartInstallResult = asObject<TartInstallResult>({
+  ok: asBoolean,
+  error: asOptional(asString),
+  log: asString,
+  facts: asOptional(asVmHostFacts),
+})
+
+export const asProxmoxStepResult = asObject<ProxmoxStepResult>({
+  ok: asBoolean,
+  error: asOptional(asString),
+  steps: asArray(asString),
+  facts: asOptional(asVmHostFacts),
+})

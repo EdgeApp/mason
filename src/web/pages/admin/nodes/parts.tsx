@@ -338,10 +338,13 @@ export interface MachineChoice {
 
 /** An account's catalog, read while its sheet is open. */
 export const useCatalog = (
-  account: CloudAccountView,
+  account: CloudAccountView | undefined,
   open: boolean,
 ): Resource<CloudCatalog> =>
-  useResource(open ? cloudCatalogPath(account.id) : null, asCloudCatalog)
+  useResource(
+    open && account != null ? cloudCatalogPath(account.id) : null,
+    asCloudCatalog,
+  )
 
 /** Options with a stored value the catalog no longer lists kept first. */
 const keeping = (
