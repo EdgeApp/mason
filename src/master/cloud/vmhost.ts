@@ -11,6 +11,7 @@ import {
   type RemoteVmHost,
 } from '../vmhosts.js'
 import type { Duplex } from 'node:stream'
+import type { VmHostFacts } from '../../shared/api/vmHosts.js'
 import {
   ProviderError,
   type CloudProvider,
@@ -120,6 +121,9 @@ function providerError(error: unknown): unknown {
   return error
 }
 
+/** How long a VM host's facts serve every caller before they are asked again. */
+const FACTS_MAX_AGE_MS = 5000
+
 /**
  * A VM's machine ID could not be cleared before its stop snapshot: the
  * snapshot is refused, not taken with the machine's ID after a power-off.
@@ -147,6 +151,8 @@ export class VmHostProvider implements CloudProvider {
   /** Test-machine snapshots and restores still running, by action id. */
   private readonly actions = new Map<string, Promise<unknown>>()
   private actionCount = 0
+  /** The host's last facts read, shared by every caller for a few seconds. */
+  private factsRead: { at: number; facts: Promise<VmHostFacts> } | undefined
 
   constructor(
     readonly host: RemoteVmHost,
@@ -160,6 +166,25 @@ export class VmHostProvider implements CloudProvider {
 
   private now(): number {
     return this.options.now?.() ?? Date.now()
+  }
+
+  /**
+   * The host's facts, asked over its link at most once every 5 s however
+   * many callers want them at once (a Proxmox node's are a dozen root
+   * commands). A create checks what fits again under the host's lock.
+   */
+  async facts(): Promise<VmHostFacts> {
+    const now = this.now()
+    if (this.factsRead == null || now - this.factsRead.at >= FACTS_MAX_AGE_MS) {
+      const facts = this.host.facts()
+      const read = { at: now, facts }
+      this.factsRead = read
+      // A failed read is not kept: the next caller asks again.
+      facts.catch(() => {
+        if (this.factsRead === read) this.factsRead = undefined
+      })
+    }
+    return await this.factsRead.facts
   }
 
   async create(spec: MachineSpec): Promise<ProviderMachine> {

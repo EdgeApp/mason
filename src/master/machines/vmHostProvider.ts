@@ -189,7 +189,7 @@ export function vmHostMachineProvider(
     name: host.backend() === 'proxmox' ? 'proxmox' : 'tart',
     account: `${HOST_ACCOUNT}${host.fingerprint}`,
     platforms: async (): Promise<PlatformCatalog> => ({
-      offers: vmHostOffers(await host.facts(), hostName),
+      offers: vmHostOffers(await vms.facts(), hostName),
       skipped: 0,
     }),
     create: async (spec, offer): Promise<ProviderMachine> => ({

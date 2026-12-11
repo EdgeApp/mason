@@ -324,14 +324,39 @@ describe('Test machines on VM hosts', () => {
   it('U6.4 makes, lists, reaches and destroys a VM named for the master and the machine, through the pools’ provider', async () => {
     const fake = new FakeVmHost(root())
     fake.reported = tart()
-    const cloud = new VmHostProvider(vmHost(fake))
+    let clock = 0
+    let asked = 0
+    const facts = fake.facts.bind(fake)
+    fake.facts = async (): ReturnType<FakeVmHost['facts']> => {
+      asked++
+      return await facts()
+    }
+    const cloud = new VmHostProvider(vmHost(fake), { now: () => clock })
     const provider = vmHostMachineProvider(cloud, 'kefir', 'm0')
     try {
       assert.deepEqual(
         [provider.name, provider.account],
         ['tart', 'host:fake-vm-host'],
       )
-      const catalog = await provider.platforms()
+      // Requests at once, or within 5 s, share one read of the host's facts.
+      const [catalog] = await Promise.all([
+        provider.platforms(),
+        provider.platforms(),
+        provider.platforms(),
+      ])
+      clock += 4999
+      await provider.platforms()
+      assert.equal(asked, 1)
+      clock += 1
+      await provider.platforms()
+      assert.equal(asked, 2)
+      // A failed read is asked again by the next caller.
+      clock += 5000
+      fake.online = false
+      await assert.rejects(provider.platforms(), /offline/)
+      fake.online = true
+      await provider.platforms()
+      assert.equal(asked, 4)
       assert.deepEqual(
         catalog.offers.map((offer) => offer.os),
         ['ubuntu', 'macos'],
