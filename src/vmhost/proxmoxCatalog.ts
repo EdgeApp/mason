@@ -2,6 +2,9 @@
 export interface ProxmoxDistro {
   distro: string
   label: string
+  /** The system and release a test machine made from it is offered as. */
+  os: string
+  version: string
   /** The template's name on the node. */
   template: string
   /** The image file, by architecture. */
@@ -17,6 +20,8 @@ export const PROXMOX_DISTROS: readonly ProxmoxDistro[] = [
   {
     distro: 'ubuntu-24.04',
     label: 'Ubuntu 24.04',
+    os: 'ubuntu',
+    version: '24.04',
     template: 'mason-ubuntu-2404',
     files: {
       x64: 'noble-server-cloudimg-amd64.img',
@@ -28,6 +33,8 @@ export const PROXMOX_DISTROS: readonly ProxmoxDistro[] = [
   {
     distro: 'debian-13',
     label: 'Debian 13',
+    os: 'debian',
+    version: '13',
     template: 'mason-debian-13',
     files: {
       x64: 'debian-13-genericcloud-amd64.qcow2',
@@ -54,9 +61,13 @@ export function sumFor(sums: string, file: string): string | undefined {
   return undefined
 }
 
-/** The storage Mason keeps VM user data in, and its directory. */
+/**
+ * The storage Mason keeps VM user data in, and its directory: root's own,
+ * outside Mason's user's home, since Proxmox reads each snippet as root.
+ * The worker writes and removes snippets only through the helper.
+ */
 export const SNIPPETS_STORAGE = 'mason-snippets'
-export const SNIPPETS_DIR = '/var/lib/mason/snippets'
+export const SNIPPETS_DIR = '/var/lib/mason-snippets'
 /** Proxmox's user, pool and tag for Mason. */
 export const PROXMOX_USER = 'mason@pve'
 export const PROXMOX_POOL = 'mason'

@@ -474,15 +474,21 @@ describe('The test-machine platforms route', function () {
     }
     const manager = await put({ maxTtlMinutes: 600 }, keys.manager)
     assert.equal(manager.status, 403)
+    // A VM host's region is local-<its name>, up to 40 characters.
+    const host = `local-${'a'.repeat(34)}`
+    assert.equal(
+      (await put({ regions: [`${host}a`] })).json.error,
+      'testMachines.regions is a list of region slugs',
+    )
     const saved = await put({
       accounts: ['do-test', 'do-test'],
-      regions: ['nyc3', 'ams3'],
+      regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
     assert.equal(saved.status, 200, saved.text)
     assert.deepEqual(master.settings.value('testMachines'), {
       accounts: ['do-test'],
-      regions: ['nyc3', 'ams3'],
+      regions: ['nyc3', 'ams3', host],
       maxTtlMinutes: 43200,
     })
     for (const hours of [1, 720]) {
