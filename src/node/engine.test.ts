@@ -381,6 +381,9 @@ describe('mason-engine supervision', function () {
         // Device Farm's fake and its short timings reach the engine; an AWS key never does.
         MAESTRO_D_DEVICEFARM_ENDPOINT: 'http://127.0.0.1:19710',
         MAESTRO_D_TEST_FAST_CLOUD: '1',
+        // The preparation timing overrides reach it too.
+        MASON_ENGINE_ADDRESS_STALE_SEC: '120',
+        MASON_ENGINE_PREPARE_RETRY_SEC: '60',
         AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
         AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
       }
@@ -429,6 +432,8 @@ describe('mason-engine supervision', function () {
         MASON_ENGINE_DISCOVERY: 'mock',
         MAESTRO_D_DEVICEFARM_ENDPOINT: 'http://127.0.0.1:19710',
         MAESTRO_D_TEST_FAST_CLOUD: '1',
+        MASON_ENGINE_ADDRESS_STALE_SEC: '120',
+        MASON_ENGINE_PREPARE_RETRY_SEC: '60',
       })
       for (const name of Object.keys(child.options.env!))
         assert((ENGINE_ENV as readonly string[]).includes(name))

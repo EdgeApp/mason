@@ -38,12 +38,15 @@ import {
   CAPTURE_PRIME_MAX_MS,
   discoveredReport,
   ownDevices,
+  reportKey,
   findXctestrun,
   parseXcodeMajor,
   runXcodebuild,
   seedConfig,
   signWdaTargets,
+  RELAY_SECRET,
   TestDevicesNode,
+  type RelayEndpoint,
   wdaBuildArguments,
   wdaCacheName,
   wdaProject,
@@ -121,6 +124,9 @@ async function harness(
     built?: (event: WdaBuilt) => boolean
     wda?: WdaBuildTools
     now?: () => number
+    relay?: () => RelayEndpoint | undefined
+    shapedOn?: () => number[]
+    applied?: () => void
   } = {},
 ): Promise<Harness> {
   const dir = root(`td-${name}-`)
@@ -168,6 +174,9 @@ async function harness(
     ...(options.built == null ? {} : { built: options.built }),
     ...(options.wda == null ? {} : { wda: options.wda }),
     ...(options.now == null ? {} : { now: options.now }),
+    ...(options.relay == null ? {} : { relay: options.relay }),
+    ...(options.shapedOn == null ? {} : { shapedOn: options.shapedOn }),
+    ...(options.applied == null ? {} : { applied: options.applied }),
   })
   holder.node = node
   const h = { dir, home, engine, node, reports, captures, lines, linked }
@@ -444,6 +453,179 @@ describe("A node's device configuration", function () {
     await until(() => h.reports.length === 4, 5000, 'the link-up report')
     assert.deepEqual(h.reports[3], [{ id: 'w-3' }])
     assert.deepEqual(ownDevices([{ id: 'a@w@x' }, 'x', { id: '' }], 'w'), [])
+  })
+
+  it('reports again when the conditioners the relay has addresses shaped on change, and says each applied push', async () => {
+    let shapedOn: number[] = []
+    let applied = 0
+    const h = await harness('shaped-on', {
+      shapedOn: () => shapedOn,
+      applied: () => applied++,
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          devices: [{ id: 'w-1@w', platform: 'mock' }],
+        }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(h.reports.length, 1, 'no report without a change')
+    shapedOn = [7]
+    h.node.reportNow()
+    await until(() => h.reports.length === 2, 5000, 'the shapedOn report')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(h.reports.length, 2)
+    assert.equal(applied, 0)
+    await h.node.apply(config(1))
+    assert.equal(applied, 1)
+  })
+
+  it('reports a phone’s prep and address; a re-read that only moves readAt is no new report', async () => {
+    const phone = (ipv4: string | undefined, readAt: string): unknown => ({
+      id: 'R5CT@w',
+      platform: 'android',
+      kind: 'device',
+      prep: {
+        state: 'ready',
+        ...(ipv4 == null
+          ? {
+              reason: 'no Wi-Fi IPv4 address; join the test network',
+              retryAt: '2030-01-01T00:05:00Z',
+            }
+          : {}),
+      },
+      ...(ipv4 == null
+        ? {}
+        : {
+            address: { ipv4, mac: 'aa:bb:cc:dd:ee:ff', source: 'adb', readAt },
+          }),
+    })
+    const h = await harness('prep', {
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          devices: [phone('10.10.5.23', '2030-01-01T00:00:00Z')],
+        }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    assert.deepEqual(h.reports[0], [
+      {
+        id: 'R5CT',
+        platform: 'android',
+        kind: 'device',
+        prep: { state: 'ready' },
+        address: {
+          ipv4: '10.10.5.23',
+          mac: 'aa:bb:cc:dd:ee:ff',
+          source: 'adb',
+          readAt: '2030-01-01T00:00:00Z',
+        },
+      },
+    ])
+    setFakeAdminListing(h.home, {
+      devices: [phone('10.10.5.23', '2030-01-01T00:30:00Z')],
+    })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(h.reports.length, 1, 'the same address read later')
+    setFakeAdminListing(h.home, { devices: [phone(undefined, '')] })
+    await until(() => h.reports.length === 2, 5000, 'the lost address')
+    assert.deepEqual(h.reports[1], [
+      {
+        id: 'R5CT',
+        platform: 'android',
+        kind: 'device',
+        prep: {
+          state: 'ready',
+          reason: 'no Wi-Fi IPv4 address; join the test network',
+          retryAt: '2030-01-01T00:05:00Z',
+        },
+      },
+    ])
+    // A malformed prep or address is dropped, not the device.
+    assert.deepEqual(
+      ownDevices(
+        [
+          {
+            id: 'x@w',
+            prep: { step: 'address' },
+            address: { ipv4: '10.0.0.1' },
+          },
+        ],
+        'w',
+      ),
+      [{ id: 'x' }],
+    )
+    assert.equal(
+      reportKey([
+        { id: 'a', address: { ipv4: '1.2.3.4', source: 'mock', readAt: '1' } },
+      ]),
+      reportKey([
+        { id: 'a', address: { ipv4: '1.2.3.4', source: 'mock', readAt: '2' } },
+      ]),
+    )
+  })
+
+  it('addressNow posts the engine’s address read and answers the device it lists, or throws with the engine’s words', async () => {
+    const h = await harness('address-now', {
+      before: ({ home }) =>
+        setFakeAdminListing(home, { devices: [{ id: 'px@${name}' }] }),
+    })
+    await until(() => h.reports.length >= 1, 10_000, 'the first report')
+    const sent: string[] = []
+    const answers: Array<{ status: number; body: string }> = []
+    const admin = h.engine.admin.bind(h.engine)
+    h.engine.admin = async (
+      method,
+      requestPath,
+      options,
+    ): Promise<{ status: number; body: string }> => {
+      if (!requestPath.endsWith('/address'))
+        return await admin(method, requestPath, options)
+      sent.push(`${method} ${requestPath}`)
+      return answers.shift() ?? { status: 500, body: '' }
+    }
+    answers.push({
+      status: 200,
+      body: JSON.stringify({
+        ok: true,
+        device: {
+          id: `px@${h.engine.name}`,
+          platform: 'android',
+          address: {
+            ipv4: '10.10.8.105',
+            mac: '72:cc:33:14:94:ad',
+            source: 'adb',
+            readAt: '2026-12-09T00:00:00Z',
+          },
+        },
+      }),
+    })
+    const device = await h.node.addressNow('p x')
+    assert.deepEqual(sent, ['POST /v1/devices/p%20x/address'])
+    assert.equal(device.id, 'px')
+    assert.equal(device.address?.ipv4, '10.10.8.105')
+    assert.equal(device.address?.mac, '72:cc:33:14:94:ad')
+    answers.push({
+      status: 409,
+      body: JSON.stringify({
+        ok: false,
+        error: {
+          code: 'DEVICE_IN_USE',
+          message: 'device px is having its address read; try again',
+        },
+      }),
+    })
+    await assert.rejects(h.node.addressNow('px'), {
+      message:
+        'the engine answered 409: device px is having its address read; try again',
+    })
+    answers.push({ status: 502, body: 'not json' })
+    await assert.rejects(h.node.addressNow('px'), {
+      message: 'the engine answered 502',
+    })
+    answers.push({ status: 200, body: JSON.stringify({ ok: true }) })
+    await assert.rejects(h.node.addressNow('px'), {
+      message: 'the engine answered no device it can name',
+    })
+    h.node.stop()
   })
 
   it('a listing that is not JSON is a skipped report, said once; the node goes on and reports the next listing', async () => {
@@ -975,6 +1157,221 @@ describe("A node's device configuration", function () {
     )
   })
 
+  describe('a device shaped through a conditioner', function () {
+    const FIXTURES = path.join(
+      import.meta.dirname,
+      '..',
+      '..',
+      'engine',
+      'pkg',
+      'netshape',
+      'testdata',
+    )
+    const CONDITIONER = {
+      host: '10.10.7.1',
+      port: 10443,
+      certHash: 'cert-hash',
+      keyId: 'mldsa65:w',
+      key: 'node-key',
+    }
+
+    it('generates exactly the netshape fixture for one conditioner device on relay port 41000', function () {
+      const node = new TestDevicesNode({
+        dir: '/var/lib/mason',
+        engine: (): undefined => undefined,
+        report: (): boolean => false,
+        log: (): undefined => undefined,
+        relay: (): RelayEndpoint => ({ port: 41000, token: 'token' }),
+      })
+      const text = node.configText({
+        revision: 1,
+        appliedAt: 0,
+        devices: [
+          { id: 'phone-1', shaping: { conditioner: 7 }, offered: true },
+        ],
+        engine: { ...ENGINE },
+        secretFiles: { shaping: true, jev: false, anthropic: false },
+      } as Parameters<TestDevicesNode['configText']>[0])
+      assert.equal(
+        text,
+        readFileSync(path.join(FIXTURES, 'conditioner-config.json'), 'utf8'),
+      )
+      // Without the relay up, the device is written unshaped.
+      const down = new TestDevicesNode({
+        dir: '/var/lib/mason',
+        engine: (): undefined => undefined,
+        report: (): boolean => false,
+        log: (): undefined => undefined,
+      })
+      assert.doesNotMatch(
+        down.configText({
+          revision: 1,
+          appliedAt: 0,
+          devices: [
+            { id: 'phone-1', shaping: { conditioner: 7 }, offered: true },
+          ],
+          engine: { ...ENGINE },
+          secretFiles: { shaping: false, jev: false, anthropic: false },
+        } as Parameters<TestDevicesNode['configText']>[0]),
+        /trafficShaping/,
+      )
+    })
+
+    it('writes conditioners.json at 0600 apart from shaping.json, which holds CONDITIONER_RELAY over a pushed one and still reads as names to strings', async () => {
+      const relay = { port: 41000, token: 'first-token' }
+      const h = await harness('relay', { relay: () => relay })
+      await h.node.apply(
+        config(1, {
+          devices: [
+            { id: 'w-1', shaping: { conditioner: 7 }, offered: true },
+            { id: 'w-2', shaping: SHAPING, offered: true },
+          ],
+          secrets: {
+            shaping: { ROUTER_TOKEN: 'router', [RELAY_SECRET]: 'pushed' },
+            conditioners: { '7': CONDITIONER },
+          },
+        }),
+      )
+      const secretsDir = path.join(h.dir, 'test-secrets')
+      const conditioners = path.join(secretsDir, 'conditioners.json')
+      assert.equal(mode(conditioners), 0o600)
+      assert.deepEqual(json(conditioners), { '7': CONDITIONER })
+      assert.deepEqual(h.node.conditioners(), { '7': CONDITIONER })
+      const shaping = path.join(secretsDir, 'shaping.json')
+      assert.equal(mode(shaping), 0o600)
+      assert.deepEqual(json(shaping), {
+        ROUTER_TOKEN: 'router',
+        [RELAY_SECRET]: 'first-token',
+      })
+      const written = json(path.join(h.home, 'config.json'))
+      assert.equal(written.secretsFile, shaping)
+      assert.doesNotMatch(
+        JSON.stringify(written),
+        /conditioners\.json|node-key/,
+      )
+      const hub = written.hubDevices as Array<{
+        id: string
+        trafficShaping?: {
+          setTrafficShape: { url: string }
+          needsAddress?: boolean
+        }
+      }>
+      assert.equal(
+        hub[0]!.trafficShaping!.setTrafficShape.url,
+        'http://127.0.0.1:41000/conditioners/7/devices/${deviceId}/shape',
+      )
+      // The engine lists the relay's device shapeable only with an address;
+      // a device's own calls carry no such marker.
+      assert.equal(hub[0]!.trafficShaping!.needsAddress, true)
+      assert.deepEqual(hub[1]!.trafficShaping, SHAPING)
+      assert.equal('needsAddress' in hub[1]!.trafficShaping!, false)
+      assert.equal(h.node.conditionerOf('w-1'), 7)
+      assert.equal(h.node.conditionerOf('w-2'), undefined)
+      // state.json keeps no secret.
+      assert.doesNotMatch(
+        readFileSync(path.join(testDevicesDir(h.dir), 'state.json'), 'utf8'),
+        /node-key|first-token|router/,
+      )
+      // A push without conditioner devices removes both.
+      await h.node.apply(config(2, { devices: [{ id: 'w-1', offered: true }] }))
+      assert(!existsSync(conditioners))
+      assert(!existsSync(shaping))
+      assert.deepEqual(h.node.conditioners(), {})
+    })
+
+    it('a masond restart with a new relay port and token rewrites shaping.json and config.json before the engine is spawned, with no push', async () => {
+      const relay = { port: 41000, token: 'first-token' }
+      const h = await harness('restart', { relay: () => relay })
+      await h.node.apply(
+        config(1, {
+          devices: [{ id: 'w-1', shaping: { conditioner: 7 }, offered: true }],
+          secrets: {
+            shaping: { ROUTER_TOKEN: 'router' },
+            conditioners: { '7': CONDITIONER },
+          },
+        }),
+      )
+      h.node.stop()
+      await h.engine.stop()
+      const next = { port: 42000, token: 'second-token' }
+      const again = new TestDevicesNode({
+        dir: h.dir,
+        engine: (): EngineSupervisor => h.engine,
+        report: (): boolean => true,
+        log: (line): void => {
+          h.lines.push(line)
+        },
+        relay: (): RelayEndpoint => next,
+      })
+      again.start()
+      const secretsDir = path.join(h.dir, 'test-secrets')
+      assert.deepEqual(json(path.join(secretsDir, 'shaping.json')), {
+        ROUTER_TOKEN: 'router',
+        [RELAY_SECRET]: 'second-token',
+      })
+      assert.equal(mode(path.join(secretsDir, 'shaping.json')), 0o600)
+      assert.match(
+        readFileSync(path.join(h.home, 'config.json'), 'utf8'),
+        /127\.0\.0\.1:42000\/conditioners\/7\//,
+      )
+      again.stop()
+      // A start with an unreadable shaping.json still writes the token.
+      writeFileSync(path.join(secretsDir, 'shaping.json'), 'not json', {
+        mode: 0o600,
+      })
+      const third = new TestDevicesNode({
+        dir: h.dir,
+        engine: (): EngineSupervisor => h.engine,
+        report: (): boolean => true,
+        log: (): undefined => undefined,
+        relay: (): RelayEndpoint => next,
+      })
+      third.start()
+      assert.deepEqual(json(path.join(secretsDir, 'shaping.json')), {
+        [RELAY_SECRET]: 'second-token',
+      })
+      third.stop()
+    })
+
+    it('a state written without a shaping file gets one at start once a device uses the relay', async () => {
+      const relay = { port: 41000, token: 'token-a' }
+      const h = await harness('nofile', { relay: () => relay })
+      await h.node.apply(
+        config(1, {
+          devices: [{ id: 'w-1', shaping: { conditioner: 7 }, offered: true }],
+        }),
+      )
+      h.node.stop()
+      await h.engine.stop()
+      // As if the state had been written before the relay was up.
+      const statePath = path.join(testDevicesDir(h.dir), 'state.json')
+      const state = json(statePath) as {
+        secretFiles: { shaping: boolean }
+      }
+      state.secretFiles.shaping = false
+      writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 })
+      rmSync(path.join(h.dir, 'test-secrets', 'shaping.json'))
+      const again = new TestDevicesNode({
+        dir: h.dir,
+        engine: (): EngineSupervisor => h.engine,
+        report: (): boolean => true,
+        log: (): undefined => undefined,
+        relay: (): RelayEndpoint => relay,
+      })
+      again.start()
+      assert.equal(
+        (json(statePath) as { secretFiles: { shaping: boolean } }).secretFiles
+          .shaping,
+        true,
+      )
+      assert.match(
+        readFileSync(path.join(h.home, 'config.json'), 'utf8'),
+        /"secretsFile"/,
+      )
+      again.stop()
+    })
+  })
+
   it('a node without an engine refuses a push', async () => {
     const dir = root('td-none-')
     const node = new TestDevicesNode({
@@ -1435,6 +1832,58 @@ describe("A node's WebDriverAgent build", function () {
       if (previous == null) delete process.env.MAESTRO_RUNNER_HOME
       else process.env.MAESTRO_RUNNER_HOME = previous
     }
+  })
+
+  it('prepares the shared iPhones that are failed or have no address again once a build is done, and none after a failed build', async () => {
+    const listing = {
+      devices: [
+        {
+          ...PHONES[0]!,
+          prep: { state: 'failed', step: 'webdriveragent', reason: 'x' },
+        },
+        {
+          ...PHONES[1]!,
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.6.20',
+            source: 'wda',
+            readAt: '2026-12-09T00:00:00Z',
+          },
+        },
+        {
+          ...PHONES[2]!,
+          prep: { state: 'ready', reason: 'Choose an Apple team' },
+        },
+        {
+          ...PHONES[3]!,
+          prep: { state: 'failed', step: 'webdriveragent', reason: 'x' },
+        },
+        PHONES[4]!,
+        { ...PHONES[5]!, prep: { state: 'ready' } },
+      ],
+    }
+    const prepares = (home: string): string[] =>
+      fakeAdminRequests(home)
+        .filter(
+          (request) =>
+            request.method === 'POST' && request.url.endsWith('/prepare'),
+        )
+        .map((request) => request.url)
+    const built = await wdaHarness('wdaprep')
+    setFakeAdminListing(built.h.home, listing)
+    await built.h.node.wdaBuild(wdaRequest())
+    await built.h.node.wdaIdle()
+    // Not UDID-2 (ready, with its address), UDID-4 (not shared), the
+    // simulator or the Pixel.
+    assert.deepEqual(prepares(built.h.home), [
+      '/v1/devices/IPAD-3/prepare',
+      '/v1/devices/UDID-1/prepare',
+    ])
+    const failed = await wdaHarness('wdaprepfail', { fail: 'error: no' })
+    setFakeAdminListing(failed.h.home, listing)
+    await failed.h.node.wdaBuild(wdaRequest())
+    await failed.h.node.wdaIdle()
+    assert.deepEqual(prepares(failed.h.home), [])
   })
 
   it('on Xcode 27 raises the deployment target; a failed build sends xcodebuild’s last lines and leaves nothing behind', async () => {

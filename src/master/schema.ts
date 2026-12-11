@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 50
+export const MASTER_SCHEMA = 51
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -983,6 +983,25 @@ const migrations: Array<(db: DatabaseSync) => void> = [
         "ALTER TABLE test_storage ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
       )
   },
+  // 51: the UDM conditioners the master paired, each with the root key
+  // both sides derived (plain text, as cloud_hosts keeps its pairing
+  // secret) and what its last signed health reported.
+  (db): void =>
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS conditioners (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL CHECK(port > 0 AND port <= 65535),
+      cert_hash TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      version TEXT,
+      interfaces TEXT,
+      added_at INTEGER NOT NULL,
+      last_seen INTEGER,
+      last_error TEXT,
+      removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))
+    ) STRICT;`),
 ]
 
 /**

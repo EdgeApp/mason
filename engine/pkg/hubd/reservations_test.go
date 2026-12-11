@@ -3,6 +3,7 @@ package hubd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -859,5 +860,47 @@ func TestReservations_ClientSendsTheOtherLease(t *testing.T) {
 	c.SetLease("mock-1", l.ID)
 	if _, err := c.Command(ctx, "mock-1", "tapOn", "x", true); !isCode(err, daemon.CodeLeaseExpired) {
 		t.Fatalf("no other lease: %v", err)
+	}
+}
+
+// A lease end's event says whether the lease had begun: a relay that
+// shaped the device for it resets it even when the next holder's lease
+// is already active, and leaves a running lease alone when only a
+// reservation on its device was cancelled or missed.
+func TestReservations_LeaseEndSaysWhetherItStarted(t *testing.T) {
+	env := newHubEnv(t, daemon.Config{})
+	ctx := context.Background()
+	ends := func() []string {
+		var out []string
+		for _, ev := range env.s.Events().Recent("", 0) {
+			if ev.Type == "lease.released" || ev.Type == "lease.expired" {
+				out = append(out, fmt.Sprintf("%s:%s:%t", ev.Type, ev.Device, ev.LeaseStarted))
+			}
+		}
+		return out
+	}
+	// Alice's lease expires, and the sweep starts Bob's reservation at once.
+	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", StartAt: env.at(0), TTLSec: 60, Holder: "alice"})
+	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", StartAt: env.at(60 * time.Second), TTLSec: 60, Holder: "bob"})
+	env.sweep()
+	env.clock.advance(60 * time.Second)
+	env.sweep()
+	waitFor(t, func() bool { return len(ends()) == 1 })
+	if got := ends(); !slices.Equal(got, []string{"lease.expired:mock-1:true"}) {
+		t.Fatalf("an expired lease: %v", got)
+	}
+	// A reservation cancelled while Bob's lease runs, and one missed.
+	r := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-1", StartAt: env.at(time.Hour), TTLSec: 60})
+	if _, err := env.remote.ReleaseLease(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.mustReserve(env.remote, daemon.ReservationRequest{Device: "mock-2", StartAt: env.at(time.Hour), TTLSec: 60})
+	env.clock.advance(2 * time.Hour)
+	env.sweep()
+	waitFor(t, func() bool { return len(ends()) == 4 })
+	got := ends()
+	slices.Sort(got[1:])
+	if want := []string{"lease.expired:mock-1:true", "lease.expired:mock-1:true", "lease.expired:mock-2:false", "lease.released:mock-1:false"}; !slices.Equal(got, want) {
+		t.Fatalf("lease ends %v, want %v", got, want)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,6 +226,37 @@ func TestCloudLease_IdleReleaseEndsTheLease(t *testing.T) {
 	if _, err := h.remote.Command(ctx, res.Lease.Device, "tapOn", "x", true); codeOf(t, err) != daemon.CodeDeviceNotFound {
 		t.Fatalf("a step without a lease: %v", err)
 	}
+}
+
+// A cloud device's idle clock does not run while its lease is granted: a
+// slow scan of the hub's local devices between the launch and the grant
+// (adb and simctl on a busy machine) does not let a short idle release
+// take the device before its lease exists.
+func TestCloudLease_IdleClockHeldUntilTheGrant(t *testing.T) {
+	h := newCloudHub(t, daemon.Config{})
+	ctx := context.Background()
+	var launched atomic.Bool
+	nrd := h.s.deps.NewRemoteDriver
+	h.s.deps.NewRemoteDriver = func(ctx context.Context, endpoint string, caps map[string]any) (daemon.RemoteDriver, daemon.DriverInfo, error) {
+		launched.Store(true)
+		return nrd(ctx, endpoint, caps)
+	}
+	h.hubEnv.mu.Lock()
+	h.onList = func() {
+		if launched.Load() {
+			time.Sleep(1500 * time.Millisecond)
+		}
+	}
+	h.hubEnv.mu.Unlock()
+	res, err := h.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: cloudSel(), Cloud: &cloudprov.CloudSpec{IdleReleaseSec: 1}})
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	h.hubEnv.mu.Lock()
+	h.onList = nil
+	h.hubEnv.mu.Unlock()
+	// The idle clock starts at the grant: the device then goes idle.
+	waitUntil(t, 5*time.Second, "the idle release", func() bool { return !h.s.held(res.Lease.Device) })
 }
 
 func TestCloudLease_ReleaseWaitsForWorkThenAnswers(t *testing.T) {

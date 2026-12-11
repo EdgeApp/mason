@@ -75,7 +75,7 @@ export class ContractError extends ApiError {
   override name = 'ContractError'
 }
 
-export type Method = 'GET' | 'POST' | 'PUT' | 'DELETE'
+export type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
 export interface ApiClientOptions {
   /**
@@ -185,6 +185,14 @@ export class ApiClient {
     options: RequestOptions = {},
   ): Promise<T> {
     return await this.request('PUT', path, cleaner, options)
+  }
+
+  async patch<T>(
+    path: string,
+    cleaner: Cleaner<T>,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    return await this.request('PATCH', path, cleaner, options)
   }
 
   async delete<T>(

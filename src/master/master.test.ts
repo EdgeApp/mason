@@ -196,6 +196,59 @@ describe('Master database, setup and import', function () {
     newer.close()
   })
 
+  it('migration 51 adds conditioners to a schema 50 database, keeping its nodes', () => {
+    const db = new DatabaseSync(path.join(root, 'udm.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP TABLE conditioners;
+      INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('fp','pk','ch','worker','127.0.0.1',1,'w1',0);
+      UPDATE meta SET value='50' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 51)
+    assert.equal(
+      (
+        db
+          .prepare("SELECT value FROM meta WHERE key='master_schema'")
+          .get() as { value: string }
+      ).value,
+      String(MASTER_SCHEMA),
+    )
+    assert.deepEqual(
+      db
+        .prepare('PRAGMA table_info(conditioners)')
+        .all()
+        .map((column) => column.name),
+      [
+        'id',
+        'name',
+        'host',
+        'port',
+        'cert_hash',
+        'root_key',
+        'version',
+        'interfaces',
+        'added_at',
+        'last_seen',
+        'last_error',
+        'removed',
+      ],
+    )
+    assert.equal(
+      (db.prepare('SELECT name FROM nodes').get() as { name: string }).name,
+      'w1',
+    )
+    db.exec(
+      "INSERT INTO conditioners(name,host,port,cert_hash,root_key,added_at) VALUES('UDM','10.10.7.1',10443,'h','k',0)",
+    )
+    assert.throws(
+      () =>
+        db.exec(
+          "INSERT INTO conditioners(name,host,port,cert_hash,root_key,added_at) VALUES('UDM','10.10.7.1',0,'h','k',0)",
+        ),
+      /CHECK/,
+    )
+    db.close()
+  })
+
   it('migration 39 adds test_storage, with its index and state checks, to a schema 38 database', () => {
     const db = new DatabaseSync(path.join(root, 'ts.sqlite'))
     migrateMaster(db)
@@ -1632,14 +1685,14 @@ describe('Master database, setup and import', function () {
     made.db.close()
     const db = new DatabaseSync(file)
     migrateMaster(db)
-    assert.equal(MASTER_SCHEMA, 50)
+    assert(MASTER_SCHEMA >= 50)
     assert.equal(
       (
         db
           .prepare("SELECT value FROM meta WHERE key='master_schema'")
           .get() as Json
       ).value,
-      '50',
+      String(MASTER_SCHEMA),
     )
     const labels = (): unknown =>
       (

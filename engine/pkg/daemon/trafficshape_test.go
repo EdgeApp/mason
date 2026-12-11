@@ -291,7 +291,7 @@ func hubDevicesJSON(t *testing.T, devices map[string]any) []byte {
 		e := map[string]any{"id": id}
 		shaping := map[string]any{}
 		for k, v := range devices[id].(map[string]any) {
-			if k == "setTrafficShape" || k == "resetTrafficShape" {
+			if k == "setTrafficShape" || k == "resetTrafficShape" || k == "needsAddress" {
 				shaping[k] = v
 			} else {
 				e[k] = v

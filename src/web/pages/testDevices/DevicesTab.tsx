@@ -1,12 +1,22 @@
 // The Test devices page's Devices tab, on the master and the host: every
 // device the cluster shares, with its type, its node, its current lease
 // (the holder's name, the label, the time left) and its upcoming
-// reservations; cards on a narrow screen. It follows the engine's events
-// (live.ts). A viewer with testDevices.lease leases a free device, releases
-// and views their own; testDevices.manage ends another's lease. "Open node"
-// opens a worker's own page through a device ticket.
-import { useCallback, useId, useMemo, useState, type JSX } from 'react'
-import { asNull } from 'cleaners'
+// reservations; cards on a narrow screen. A shared phone on a Mason node
+// shows its preparation (preparing, not ready, no address) or its Wi-Fi
+// address with its age. It follows the engine's events (live.ts). A viewer
+// with testDevices.lease leases a free device, releases and views their
+// own; testDevices.manage ends another's lease and retries a phone's
+// preparation. "Open node" opens a worker's own page through a device
+// ticket.
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type JSX,
+} from 'react'
+import { asNull, asUnknown } from 'cleaners'
 import { Link } from 'react-router'
 import {
   asDeviceWorkers,
@@ -17,6 +27,7 @@ import {
   DEVICE_WORKERS_PATH,
   PRINCIPALS_PATH,
   TEST_DEVICES_API,
+  type DevicePrep,
   type EngineDevice,
   type EngineHold,
   type EngineLease,
@@ -97,6 +108,79 @@ export function typeOf(device: EngineDevice): string {
     : `${platform} ${device.kind}`
 }
 
+/**
+ * How often the tab reads the devices again on its own: the engine sends
+ * no event when a phone's preparation moves on, so while one is preparing
+ * the tab polls quickly, and while any is prepared (a retry, a re-read, the
+ * address's age) slowly.
+ */
+export const prepTiming = { preparingMs: 3000, preparedMs: 30_000 }
+
+/** The tab's own polling interval for these devices; none when no device is prepared. */
+export function prepPollMs(
+  devices: readonly EngineDevice[],
+): number | undefined {
+  if (devices.some((device) => device.prep?.state === 'preparing'))
+    return prepTiming.preparingMs
+  if (devices.some((device) => device.prep != null))
+    return prepTiming.preparedMs
+  return undefined
+}
+
+/** The preparation step as the chip names it. */
+const STEPS: Record<string, string> = {
+  webdriveragent: 'WebDriverAgent',
+  address: 'address',
+}
+
+/** How long ago a time was: `just now`, `4 m ago`, `1 h 5 m ago`. */
+export function age(at: string, now: Date): string {
+  const ms = now.getTime() - Date.parse(at)
+  if (Number.isNaN(ms)) return ''
+  return ms < 60_000 ? 'just now' : `${duration(ms - 59_999)} ago`
+}
+
+/**
+ * A prepared phone's chip: the step under way, why it is not ready, why it
+ * has no address, or its address with its age. None for a device the
+ * engine does not prepare.
+ */
+export function prepChip(
+  device: Pick<EngineDevice, 'prep' | 'address'>,
+  now: Date,
+):
+  | { status: string; label: string; retry: boolean; address?: boolean }
+  | undefined {
+  const prep: DevicePrep | undefined = device.prep
+  if (prep == null) return undefined
+  if (prep.state === 'preparing')
+    return {
+      status: 'setting_up',
+      label: `Preparing — ${STEPS[prep.step ?? ''] ?? prep.step ?? 'starting'}`,
+      retry: false,
+    }
+  if (prep.state === 'failed')
+    return {
+      status: 'attention',
+      label: `Not ready: ${prep.reason ?? 'preparation failed'}`,
+      retry: true,
+    }
+  const ipv4 = device.address?.ipv4
+  if (ipv4 == null || ipv4 === '')
+    return {
+      status: 'unconfirmed',
+      label: `No address: ${prep.reason ?? 'not read yet'}`,
+      retry: true,
+    }
+  const ago = age(device.address?.readAt ?? '', now)
+  return {
+    status: 'ready',
+    label: ago === '' ? ipv4 : `${ipv4} · read ${ago}`,
+    retry: false,
+    address: true,
+  }
+}
+
 /** Every principal the table names. */
 const holdersOf = (devices: readonly EngineDevice[]): string[] =>
   [
@@ -117,6 +201,44 @@ interface Row {
   own: boolean
   /** The worker's fingerprint, for "Open node". */
   worker?: string
+}
+
+/** The preparation chip, and Retry for a manager on an idle phone that is not ready or has no address. */
+function Prep({
+  device,
+  now,
+  acts,
+}: {
+  device: EngineDevice
+  now: Date
+  acts: Acts
+}): JSX.Element | null {
+  const chip = prepChip(device, now)
+  if (chip == null) return null
+  const label = device.name ?? device.id
+  return (
+    <div className="m-testdevices__prep" data-prep={device.prep?.state}>
+      {chip.address === true ? (
+        <span className="m-t-caption m-secondary m-testdevices__address">
+          <Icon name="lan" size="sm" />
+          {chip.label}
+        </span>
+      ) : (
+        <StatusPill status={chip.status} label={chip.label} quiet />
+      )}
+      {chip.retry && acts.manage && device.lease == null && (
+        <Button
+          size="sm"
+          variant="plain"
+          icon="refresh"
+          aria-label={`Retry preparing ${label}`}
+          onClick={() => acts.onPrepare(device)}
+        >
+          Retry
+        </Button>
+      )}
+    </div>
+  )
 }
 
 function DeviceName({ device }: { device: EngineDevice }): JSX.Element {
@@ -152,6 +274,10 @@ function Current({
   if (hold == null) {
     if (device.state === 'offline' || device.ready === false)
       return <StatusPill status="offline" quiet />
+    if (device.prep?.state === 'preparing')
+      return <StatusPill status="setting_up" label="Preparing" quiet />
+    if (device.prep?.state === 'failed')
+      return <StatusPill status="attention" label="Not ready" quiet />
     if (device.available === false) return <StatusPill status="busy" quiet />
     return <StatusPill status="idle" label="Free" quiet />
   }
@@ -211,6 +337,8 @@ interface Acts {
   onRelease: (row: Row) => void
   onEnd: (row: Row) => void
   onView: (row: Row) => void
+  /** Retries a phone's preparation (testDevices.manage). */
+  onPrepare: (device: EngineDevice) => void
 }
 
 function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
@@ -220,7 +348,9 @@ function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
     device.lease == null &&
     device.available !== false &&
     device.ready !== false &&
-    device.state !== 'offline'
+    device.state !== 'offline' &&
+    device.prep?.state !== 'preparing' &&
+    device.prep?.state !== 'failed'
   return (
     <div className="m-table__actions m-testdevices__actions">
       {acts.lease && free && (
@@ -316,9 +446,10 @@ function DeviceTable({
             <tr key={row.device.id} data-device={row.device.id}>
               <td>
                 <DeviceName device={row.device} />
+                <Prep device={row.device} now={now} acts={acts} />
               </td>
-              <td>{typeOf(row.device)}</td>
-              <td>{nodeOf(row.device)}</td>
+              <td className="m-testdevices__fit">{typeOf(row.device)}</td>
+              <td className="m-testdevices__fit">{nodeOf(row.device)}</td>
               <td>
                 <Current
                   hold={row.device.lease}
@@ -365,6 +496,7 @@ function DeviceCards({
           data-device={row.device.id}
         >
           <DeviceName device={row.device} />
+          <Prep device={row.device} now={now} acts={acts} />
           <dl className="m-kv m-kv--sm">
             <dt>Type</dt>
             <dd>{typeOf(row.device)}</dd>
@@ -548,6 +680,13 @@ export function DevicesTab(): JSX.Element {
     if (workers.data != null && !knownMeshNames.has(node)) workers.reload()
   }
   useDeviceFeed(refresh, onEvent)
+  const pollMs = prepPollMs(list)
+  const reloadDevices = devices.reload
+  useEffect(() => {
+    if (pollMs == null) return
+    const timer = setInterval(reloadDevices, pollMs)
+    return (): void => clearInterval(timer)
+  }, [pollMs, reloadDevices])
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()
@@ -590,6 +729,21 @@ export function DevicesTab(): JSX.Element {
       setBusy(false)
     }
   }
+  const prepare = async (device: EngineDevice): Promise<void> => {
+    try {
+      await client.post(
+        `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/prepare`,
+        asUnknown,
+      )
+      toast({
+        text: `Preparing ${device.name ?? device.id}`,
+        icon: 'check_circle',
+      })
+      refresh()
+    } catch (failure) {
+      toast({ text: (failure as Error).message, icon: 'error' })
+    }
+  }
   const acts: Acts = {
     lease: may('testDevices.lease'),
     manage: may('testDevices.manage'),
@@ -598,6 +752,7 @@ export function DevicesTab(): JSX.Element {
     onRelease: (row) => void end(row, 'Released'),
     onEnd: setEnding,
     onView: setViewing,
+    onPrepare: (device) => void prepare(device),
   }
   const now = new Date()
   const nameMap = names.data ?? {}

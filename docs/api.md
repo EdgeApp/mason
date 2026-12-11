@@ -1398,6 +1398,98 @@ that has no mesh name yet.
 same preview and asks before it renames; without a terminal it renames only
 with `--yes`.
 
+### UDM conditioners
+
+A UDM conditioner is the traffic shaper on a UniFi Dream Machine Pro
+(`install.sh udm-conditioner`, [udm-conditioner/README.md](../udm-conditioner/README.md)).
+It is not a node: it runs no masond, joins no mesh and takes no work. The
+master pairs it from the `masonudm1:` key its install prints, and from then
+on every request to it is HMAC-signed ([udm-conditioner/docs/API.md](../udm-conditioner/docs/API.md#signed-requests)).
+
+| Method and path                  | What it does                                                                                | Permission                                    |
+| -------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| `POST /api/v2/nodes`             | With a `masonudm1:` key, pairs a conditioner instead of a node (below). 201.                | `nodes.change`                                |
+| `GET /api/v2/conditioners`       | The paired conditioners, with their last signed health.                                     | `nodes.read` or `testDevices.manage`          |
+| `PATCH /api/v2/conditioners/:id` | Renames one: `{ "name": "UDM lab" }`, 1–128 characters without control characters.         | `nodes.change`                                |
+| `DELETE /api/v2/conditioners/:id` | Removes one: it unpairs the gateway (best effort, so it prints a new key) and drops it.    | `nodes.change`                                |
+
+**Pairing.** `POST /api/v2/nodes` with `{ "address": "10.10.7.1:10443",
+"key": "masonudm1:<certHash>.<secret>" }` pairs over HTTPS pinned to the
+key's certificate hash; the address needs its port (10443 unless setup was
+given `--port`), and no other field is taken. The master and the gateway
+each derive a root key that never crosses the wire, and the master checks
+the gateway's proof of it. The answer names the kind:
+
+```ts
+import type { ConditionerPaired } from "@mason/api";
+
+export const paired: ConditionerPaired = {
+  kind: "udm-conditioner",
+  conditioner: {
+    id: 7,
+    name: "UDM 10.10.7.1",
+    host: "10.10.7.1",
+    port: 10443,
+    certHash: "q0Z0n3HkS1cQJ9g0bW6bq3k3pX4m7cQyq9oVd2iWm3E",
+    version: "2.0.0",
+  },
+};
+```
+
+`mason nodes add --address 10.10.7.1:10443 --key masonudm1:…` prints
+`Paired udm-conditioner <name> (<certHash>) at <host>:<port>`. 400 for a
+malformed key (it names the format) or an address without a port, and for
+a key the gateway refuses (not the key it printed, or spent); 409 `The
+conditioner at <address> is already paired; run \`mason-udm-conditioner
+--new-key\` on the gateway, then pair with the key it prints`; 502 when it
+does not answer or its certificate does not match the key. Pairing the same
+`host:port` again after `--new-key` keeps the conditioner's id and name, and
+pushes again the nodes whose devices use it.
+
+**A conditioner** as `GET /api/v2/conditioners` lists it:
+
+```ts
+import type { ConditionerView } from "@mason/api";
+
+export const conditioner: ConditionerView = {
+  id: 7,
+  name: "UDM lab",
+  host: "10.10.7.1",
+  port: 10443,
+  certHash: "q0Z0n3HkS1cQJ9g0bW6bq3k3pX4m7cQyq9oVd2iWm3E",
+  version: "2.0.0",
+  interfaces: [
+    { name: "br5", ssid: "spjr-test1", present: true, hooked: true },
+    { name: "br6", ssid: "spjr-test2", present: true, hooked: true },
+  ],
+  activeCount: 1,
+  maxSlots: 32,
+  addedAt: 1793450000000,
+  lastSeen: 1793453600000,
+  lastError: null,
+};
+```
+
+Every 60 s the master reads each conditioner's signed `GET /v1/health`:
+`version` and `interfaces` (each shaped bridge, its label, whether it exists
+and whether shaping is attached) are kept; `activeCount` (the devices it
+shapes now) and `maxSlots` (how many it can) come from the last health this
+master read since it started, and are `null` before one; `lastError` says
+why the last read failed, and is `null` once one succeeds. The same poll
+sends the conditioner its node key list (`PUT /v1/keys`): the fingerprints
+of the nodes, and the master's own engine, whose shared devices are shaped
+through it, so a node's derived key works only while its devices use the
+conditioner.
+
+**Removing.** `DELETE` is 409 while any device's traffic shaping names the
+conditioner: `conditioner <name> is used by <n> devices: <node>/<device>, …;
+set their traffic shaping to something else first`. 404 for an unknown id.
+A conditioner that does not answer is still removed. The control socket's
+`conditioners.list`, `conditioners.rename` and `conditioners.remove` do the
+same, and `mason conditioners list [--json]`, `rename <id|name> <name>` and
+`remove <id|name>` use them (or the API with `--target`); `mason nodes list`
+does not list conditioners.
+
 ## 9. Cloud accounts, pools, hosts and nodes
 
 The master makes machines on cloud providers: pools of workers made on
@@ -3791,6 +3883,86 @@ offered, but its holder keeps it until the lease or reservation ends; the
 master then deletes its row (`unshareAfterLease` is `true` meanwhile).
 `?endLeases=true` ends its leases at once and unshares it.
 
+**Shaping through a UDM conditioner.** A device's `shaping` may instead be
+`{ "conditioner": <id> }`, a [paired conditioner](#udm-conditioners)'s id
+(400 `Conditioner <id> is not paired` for any other). The node turns it
+into two calls to masond's own loopback relay, which shapes the device's
+Wi-Fi `address` (Device preparation, below) on the gateway:
+
+- The push carries, in `secrets.conditioners`, only the conditioners that
+  node's devices use: `{ host, port, certHash, keyId, key }`, where `keyId`
+  is the node's fingerprint and `key` the node's own key derived from the
+  conditioner's root key, which never leaves the master. masond keeps them
+  in `<data>/test-secrets/conditioners.json` (0600), which `config.json`
+  never names.
+- masond writes the device's calls into `config.json` as `POST` and
+  `DELETE http://127.0.0.1:<relay port>/conditioners/<id>/devices/${deviceId}/shape`
+  with `Authorization: Bearer {{secret:CONDITIONER_RELAY}}`; the port and
+  the token are new at each masond start, and masond writes the token into
+  `shaping.json` as `CONDITIONER_RELAY` (over any test secret of that name)
+  before its engine starts. The calls carry `"needsAddress": true`, so the
+  engine's device listing says `trafficShaping: true` only while the phone
+  can be shaped now: it has a Wi-Fi `address` and is neither `preparing`
+  nor `failed`. Otherwise `trafficShaping` is left out and
+  `trafficShapingReason` says why (`no Wi-Fi IPv4 address; join the test
+  network`, `preparing (address)`, `not ready: <reason>`). A device's own
+  calls stay `trafficShaping: true` whatever its state.
+- On a set, the relay takes the device's address, finds the gateway's own
+  entry for it in the conditioner's `GET /v1/devices` (by that address at
+  the first set in a lease, then by the MAC the gateway listed it under, so
+  a DHCP change during the lease is followed), maps `download`/`upload` to
+  the conditioner's `down`/`up`, and sends a signed
+  `POST /v1/shape {"merge": true, "shapes": [{ip, direction, mbit, latencyMs, jitterMs, lossPct}]}`.
+  `merge` leaves every other device's shape alone. A reset sends a bare
+  `{ip}` for each IP it shaped.
+- On Android, each set first reads the phone's Wi-Fi address and MAC again
+  over adb (one shell, no session, during the lease). Unchanged, it shapes
+  as above. Changed (the phone joined another SSID), it shapes the new
+  address only when the gateway lists the new MAC or address, clearing the
+  old address's shape and learning the new MAC; otherwise it fails closed:
+  409 `<device> is no longer on the network it was prepared on: …. Nothing
+  was shaped`, with what the lease shaped cleared. A phone with no Wi-Fi
+  address now fails the same way.
+- An iPhone's address is never read during a lease (that needs a
+  WebDriverAgent session), so a set goes by the MAC the gateway listed it
+  under: when the gateway lists nothing under it, the step fails closed
+  (`<device> is no longer at the address it was prepared with …`). The
+  limit: a gateway can keep a departed phone's neighbour entry `REACHABLE`
+  for minutes after it leaves, and for that time a set still shapes the
+  old address. An iPhone that changes SSID mid-lease may go unshaped
+  without the step failing; keep test iPhones on one SSID.
+- The step fails, with the reason, when the device has no address known
+  (`no address known for <device>: <reason>`), when the conditioner answers
+  with an error, or when its `warnings` say the IP is not on a shaped
+  network. Values that are not numbers ≥ 0, or a direction other than
+  `download`, `upload` or `both`, get 400 before any call.
+- A lease's end resets the device's shape (the session's own reset, and
+  masond again on `lease.released` or `lease.expired`); at the engine's
+  READY after a masond restart, masond resets each device it shaped whose
+  lease the engine did not restore. A lease restored across the restart
+  keeps its shape.
+- A device whose shaping is set to None, Custom calls or another
+  conditioner while its lease runs stays shaped on the old conditioner until
+  the lease ends (or, for another conditioner, until its next set), and is
+  then cleared there: the node's reports name the conditioners its relay
+  still has addresses shaped on (`shapedOn`), and the master keeps pushing
+  their credentials and keeps the node's key on their key lists until they
+  are cleared. A reset that failed is tried again after each push and at
+  the engine's next READY.
+
+Clients shape as for any device: `mason device <id> setTrafficShape
+--latencyMs 100`, `POST /api/v2/test-devices/devices/<id>/commands/setTrafficShape`
+with `X-Maestro-Lease`, or `device.setTrafficShape({ latencyMs: 100 })`.
+
+A node whose masond predates conditioner shaping (it does not report the
+`conditionerShaping` feature) is pushed such a device with no `shaping`:
+it stays shared and leasable, unshaped, and `notice` says `This node runs
+Mason <version>; conditioner shaping applies after it is upgraded`. Saving
+the form on its devices is allowed; once it reports the feature it gets the
+full form. A device whose conditioner was removed meanwhile is pushed with
+no `shaping`, and `deviceNotices` names it: `{ "<device>": "conditioner
+<id> is not paired" }`.
+
 **Local edits and the master away.** A hand edit of a node's `config.json`
 lasts until its next start or the next push. A node whose master is away
 keeps its last configuration and keeps sharing it; leases go on. Mason's
@@ -3814,6 +3986,51 @@ it), and a save of the node keeps it. A hub-wide `--lease-max`, `--reservation-l
 them); they are the cluster's `testDevices` settings and test secrets. A
 shaping call that carries a credential as written keeps working; the Nodes
 tab asks to move it to Test secrets (`literalCredential`).
+
+### Device preparation
+
+Each node's engine prepares a physical iPhone or Android phone it shares
+before anyone can lease it, and reads its Wi-Fi address
+([hub.md](../engine/docs/daemon/hub.md#device-preparation-masons-engine)).
+Simulators, emulators, cloud devices, TVs, the computer device and mock
+devices are never prepared. A prepared phone's listing entry in `GET
+/api/v2/test-devices/devices`, and in a node's `discovered`, carries:
+
+```ts
+import type { EngineDevice } from "@mason/api";
+
+export const phone: EngineDevice = {
+  id: "<serial>@bench",
+  platform: "android",
+  kind: "device",
+  name: "Pixel 8",
+  available: true,
+  prep: { state: "ready" },
+  address: {
+    ipv4: "10.10.5.23",
+    mac: "02:00:00:aa:bb:cc",
+    source: "adb",
+    readAt: "2026-12-06T10:00:00Z",
+  },
+};
+```
+
+| `prep.state` | Leasable | A lease's answer                                                          |
+| ------------ | -------- | ------------------------------------------------------------------------- |
+| `preparing`  | No       | 409 `device <id> is preparing (<step>)`, `step` `webdriveragent` or `address` |
+| `failed`     | No       | 409 `device <id> is not ready: <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects |
+| `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
+
+The address is read again every 30 minutes while nobody drives the phone,
+and when a lease ends on a phone whose address is that old, before it can be
+leased again; a lease that arrives during a read waits for it. `POST
+/api/v2/test-devices/devices/<id>/prepare` prepares a phone again now (a
+Retry), and needs `testDevices.manage`; `mason devices prepare <id>` sends
+it. A phone that is `ready` with no address leases, but its conditioner
+shaping fails with `no address known`. A lease the engine restores after a
+restart keeps the address its phone was prepared with (the engine keeps
+each phone's last read in `prepared.json`), so shaping goes on working in
+it.
 
 ### Engine settings
 

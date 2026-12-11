@@ -59,6 +59,7 @@ func daemonDeps() daemon.Deps {
 		PrimeCapture:       capture.Prime,
 		AppID:              appIDOf,
 		TVInfo:             physicalTVInfo,
+		MockProps:          daemonMockProps,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
 	}
@@ -135,8 +136,9 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 		OutputDir:          driverOutputDir(cfg),
 		ShutdownAfter:      false,
 		// An attached device streams and records: a physical iPhone's
-		// capture starts before WebDriverAgent (ios_capture.go).
-		ScreenCapture: true,
+		// capture starts before WebDriverAgent (ios_capture.go). The hub's
+		// maintenance session only reads WebDriverAgent's /status.
+		ScreenCapture: !cfg.Maintenance,
 		// Stopping an iPhone's capture can re-enumerate the other USB
 		// iPhones on the Mac, so the capture outlives the attachment.
 		KeepScreenCapture: true,
@@ -285,14 +287,7 @@ func mockDevices() []daemon.DeviceInfo {
 	if v == "" {
 		return nil
 	}
-	// Only listing metadata can be overridden. IDs and driver dispatch still
-	// come from the explicit mock device list.
-	var props map[string]struct{ Name, Platform, Kind, Model, DeviceType, OSVersion string }
-	if raw := os.Getenv("MAESTRO_D_MOCK_DEVICE_PROPS"); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &props); err != nil {
-			props = nil
-		}
-	}
+	props := mockDeviceProps()
 	var out []daemon.DeviceInfo
 	for _, id := range strings.Split(v, ",") {
 		if id = strings.TrimSpace(id); id != "" {
@@ -302,6 +297,38 @@ func mockDevices() []daemon.DeviceInfo {
 		}
 	}
 	return out
+}
+
+// mockProps are the fields MAESTRO_D_MOCK_DEVICE_PROPS may give a mock:
+// listing metadata, and the address and preparation state a hub that
+// prepares devices reports for it (daemon.MockProps).
+type mockProps struct {
+	Name, Platform, Kind, Model, DeviceType, OSVersion string
+	Address                                            string
+	Prep                                               *daemon.DevicePrep
+}
+
+// mockDeviceProps reads MAESTRO_D_MOCK_DEVICE_PROPS: only listing
+// metadata and those hub fields can be given. IDs and driver dispatch
+// still come from the explicit mock device list.
+func mockDeviceProps() map[string]mockProps {
+	var props map[string]mockProps
+	if raw := os.Getenv("MAESTRO_D_MOCK_DEVICE_PROPS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &props); err != nil {
+			props = nil
+		}
+	}
+	return props
+}
+
+// daemonMockProps is daemon.Deps.MockProps: whether id is a listed mock,
+// and its Address and Prep props.
+func daemonMockProps(id string) (daemon.MockProps, bool) {
+	if !isMockDevice(id) {
+		return daemon.MockProps{}, false
+	}
+	p := mockDeviceProps()[id]
+	return daemon.MockProps{Address: p.Address, Prep: p.Prep}, true
 }
 
 // isMockDevice reports whether id is one of the listed mock devices.

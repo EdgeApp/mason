@@ -3,17 +3,23 @@ import { LinkError, type Link } from '../link/link.js'
 import {
   asArray,
   asMaybe,
+  asNumber,
   asObject,
   asOptional,
   asValue,
   asEither,
   asNull,
+  asString,
 } from 'cleaners'
 import {
   asCapturePermissionView,
   type CapturePermissionView,
   asDiscoveredDevice,
   COMPUTER_DEVICE,
+  CONDITIONER_SHAPING_FEATURE,
+  isConditionerShaping,
+  type NodeShaping,
+  type PushedConditioner,
   DEVICE_WORKERS_PATH,
   type DeviceShaping,
   type DeviceWorker,
@@ -58,6 +64,13 @@ import {
 export const PUSH_DEBOUNCE_MS = 200
 /** The wait before a node whose seed could not be read is asked again. */
 export const SEED_RETRY_MS = 10_000
+/**
+ * How long a node whose devices name a conditioner waits, after its link
+ * comes up, for the discovery report that says whether it has
+ * `conditionerShaping`, before it is pushed without it. Its features are
+ * in memory only, so this covers a master restart.
+ */
+export const FEATURES_WAIT_MS = 10_000
 /** How long a shared iPhone missing from a node's reports still counts as shared (a cable replugged, a reboot). */
 export const IPHONE_GONE_MS = 15 * 60 * 1000
 
@@ -314,6 +327,42 @@ export function deviceShaping(
   return shaping
 }
 
+/**
+ * A shared device's traffic shaping as a manager saves it: a paired
+ * conditioner, `{"conditioner": <id>}`, or its own two calls
+ * (`deviceShaping`).
+ */
+export function nodeShaping(
+  raw: unknown,
+  known: (name: string) => boolean,
+  paired: (id: number) => boolean,
+): NodeShaping {
+  if (
+    raw != null &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    'conditioner' in raw
+  ) {
+    const value = raw as Record<string, unknown>
+    for (const field of Object.keys(value))
+      if (field !== 'conditioner')
+        throw new NodeDevicesRefusal(
+          `shaping {conditioner} has no field ${field.slice(0, 40)}`,
+        )
+    const id = value.conditioner
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
+      throw new NodeDevicesRefusal(
+        "shaping's conditioner is a paired conditioner's id, a whole number",
+      )
+    if (!paired(id))
+      throw new NodeDevicesRefusal(
+        `Conditioner ${id} is not paired; pick a paired conditioner`,
+      )
+    return { conditioner: id }
+  }
+  return deviceShaping(raw, known)
+}
+
 /** A query string part decoded, or as it stands when it does not decode. */
 function decodeLoosely(text: string): string {
   try {
@@ -331,8 +380,8 @@ const CREDENTIAL_NAME =
  * from a maestro-d configuration): a credential-like header or query
  * parameter whose value is more than placeholders.
  */
-export function literalCredential(shaping: DeviceShaping | undefined): boolean {
-  if (shaping == null) return false
+export function literalCredential(shaping: NodeShaping | undefined): boolean {
+  if (shaping == null || isConditionerShaping(shaping)) return false
   const literal = (value: string): boolean =>
     value
       .replace(ANY_PLACEHOLDER, '')
@@ -415,6 +464,20 @@ export class NodeDevices {
     Map<string, { device: DiscoveredDevice; missingSince?: number }>
   >()
   private readonly iphoneTimers = new Map<string, NodeJS.Timeout>()
+  /**
+   * The capabilities each node reported in its latest `testDevices.discovered`
+   * (`conditionerShaping`), kept in memory.
+   */
+  private readonly features = new Map<string, Set<string>>()
+  /**
+   * The conditioners each node's relay still has addresses shaped on, from
+   * its latest report: the node keeps their credentials and its key stays
+   * allowed there until it has cleared them, even once no device's shaping
+   * names that conditioner.
+   */
+  private readonly shapedOn = new Map<string, number[]>()
+  /** Nodes whose push waits for their first report's features (FEATURES_WAIT_MS). */
+  private readonly featuresWait = new Map<string, NodeJS.Timeout>()
   /** Nodes whose seed was settled on their current link: pushes may go. */
   private readonly ready = new Set<string>()
   private listening = false
@@ -438,7 +501,20 @@ export class NodeDevices {
       pushed?: (fingerprint: string) => void
       /** The web address a worker reported, which a device ticket opens. */
       workerWeb?: (fingerprint: string) => { url: string } | undefined
+      /**
+       * The paired UDM conditioners: whether an id is one, and a node's
+       * credentials for it (its derived key, never the root key).
+       */
+      conditioners?: {
+        paired: (id: number) => boolean
+        credentials: (
+          id: number,
+          fingerprint: string,
+        ) => PushedConditioner | undefined
+      }
       log: (line: string) => void
+      /** A node's relay reported other conditioners it has addresses shaped on: their key lists may change. */
+      shapedOnChanged?: () => void
       /** `IPHONE_GONE_MS`; a test shortens it. */
       iphoneGoneMs?: number
     },
@@ -475,8 +551,10 @@ export class NodeDevices {
       ...this.timers.values(),
       ...this.retries.values(),
       ...this.iphoneTimers.values(),
+      ...this.featuresWait.values(),
     ])
       clearTimeout(timer)
+    this.featuresWait.clear()
     this.timers.clear()
     this.retries.clear()
     this.iphoneTimers.clear()
@@ -492,6 +570,10 @@ export class NodeDevices {
     this.notices.delete(fingerprint)
     this.reports.delete(fingerprint)
     this.captures.delete(fingerprint)
+    this.features.delete(fingerprint)
+    this.shapedOn.delete(fingerprint)
+    clearTimeout(this.featuresWait.get(fingerprint))
+    this.featuresWait.delete(fingerprint)
     this.iphones.delete(fingerprint)
     clearTimeout(this.iphoneTimers.get(fingerprint))
     this.iphoneTimers.delete(fingerprint)
@@ -612,7 +694,32 @@ export class NodeDevices {
       return
     }
     this.ready.add(fingerprint)
+    if (this.awaitFeatures(fingerprint)) return
     await this.push(fingerprint)
+  }
+
+  /**
+   * Holds back the push of a node whose devices name a conditioner until
+   * its first report says whether it turns them into relay calls (or
+   * FEATURES_WAIT_MS passes), so a master restart never pushes such a node
+   * its devices unshaped and without its conditioner credentials. False
+   * when there is nothing to wait for.
+   */
+  private awaitFeatures(fingerprint: string): boolean {
+    if (this.featuresWait.has(fingerprint)) return true
+    if (this.features.has(fingerprint)) return false
+    const names = this.rows(fingerprint).some(
+      (row) =>
+        row.shaping != null && isConditionerShaping(JSON.parse(row.shaping)),
+    )
+    if (!names) return false
+    const timer = setTimeout(() => {
+      this.featuresWait.delete(fingerprint)
+      void this.push(fingerprint)
+    }, FEATURES_WAIT_MS)
+    timer.unref()
+    this.featuresWait.set(fingerprint, timer)
+    return true
   }
 
   private retry(
@@ -821,33 +928,101 @@ export class NodeDevices {
     return out
   }
 
+  /** Whether a node turns `{conditioner}` shaping into relay calls: the master's own engine, or a node that reported it. */
+  conditionerShaping(fingerprint: string): boolean {
+    return (
+      fingerprint === this.options.fingerprint ||
+      this.features.get(fingerprint)?.has(CONDITIONER_SHAPING_FEATURE) === true
+    )
+  }
+
+  /**
+   * The shaping a device is pushed with: a `{conditioner}` form goes only
+   * to a node that has the feature and only while that conditioner is
+   * paired; otherwise the device is pushed unshaped, and `why` says so.
+   */
+  private pushedShaping(
+    fingerprint: string,
+    row: Row,
+  ): { shaping?: NodeShaping; conditioner?: number; why?: string } {
+    if (row.shaping == null) return {}
+    const shaping = JSON.parse(row.shaping) as NodeShaping
+    if (!isConditionerShaping(shaping)) return { shaping }
+    const id = shaping.conditioner
+    if (!this.conditionerShaping(fingerprint))
+      return { why: this.gateNotice(fingerprint) }
+    if (this.options.conditioners?.paired(id) !== true)
+      return { why: `conditioner ${id} is not paired` }
+    return { shaping, conditioner: id }
+  }
+
+  private gateNotice(fingerprint: string): string {
+    const version = this.options.registry.get(fingerprint)?.version ?? '?'
+    return `This node runs Mason ${version}; conditioner shaping applies after it is upgraded`
+  }
+
+  /**
+   * Why the node's devices are pushed without their shaping: the
+   * older-node notice for the node (one whose masond reported no
+   * `conditionerShaping`), and each device naming a conditioner that is
+   * not paired.
+   */
+  shapingNotices(fingerprint: string): {
+    node?: string
+    devices: Record<string, string>
+  } {
+    const devices: Record<string, string> = {}
+    let node: string | undefined
+    for (const row of this.rows(fingerprint)) {
+      const { why } = this.pushedShaping(fingerprint, row)
+      if (why == null) continue
+      if (this.conditionerShaping(fingerprint)) devices[row.device] = why
+      // A node that has not reported since the master started may well be
+      // up to date: it gets the older-node notice once it reports.
+      else if (this.features.has(fingerprint)) node = why
+    }
+    return { ...(node == null ? {} : { node }), devices }
+  }
+
   /** A node's whole configuration as it is pushed, `revision` included. */
   configFor(fingerprint: string, revision: number): TestDevicesConfig {
     const rows = this.rows(fingerprint)
     const setting = this.setting()
     const leaseMaxSeconds = setting.leaseMaxMinutes * 60
-    const devices: PushedDevice[] = rows.map((row) => ({
-      id: row.device,
-      ...(row.name == null ? {} : { name: row.name }),
-      ...(row.description === '' ? {} : { description: row.description }),
-      ...(row.capabilities == null
-        ? {}
-        : {
-            capabilities: JSON.parse(row.capabilities) as Record<
-              string,
-              unknown
-            >,
-          }),
-      ...(row.shaping == null
-        ? {}
-        : { shaping: JSON.parse(row.shaping) as DeviceShaping }),
-      ...(row.lease_max_seconds == null
-        ? {}
-        : {
-            leaseMaxSeconds: Math.min(row.lease_max_seconds, leaseMaxSeconds),
-          }),
-      offered: row.unshare_after_lease === 0,
-    }))
+    const conditioners: Record<string, PushedConditioner> = {}
+    const devices: PushedDevice[] = rows.map((row) => {
+      const pushed = this.pushedShaping(fingerprint, row)
+      if (
+        pushed.conditioner != null &&
+        conditioners[pushed.conditioner] == null
+      ) {
+        const credentials = this.options.conditioners?.credentials(
+          pushed.conditioner,
+          fingerprint,
+        )
+        if (credentials != null) conditioners[pushed.conditioner] = credentials
+      }
+      return {
+        id: row.device,
+        ...(row.name == null ? {} : { name: row.name }),
+        ...(row.description === '' ? {} : { description: row.description }),
+        ...(row.capabilities == null
+          ? {}
+          : {
+              capabilities: JSON.parse(row.capabilities) as Record<
+                string,
+                unknown
+              >,
+            }),
+        ...(pushed.shaping == null ? {} : { shaping: pushed.shaping }),
+        ...(row.lease_max_seconds == null
+          ? {}
+          : {
+              leaseMaxSeconds: Math.min(row.lease_max_seconds, leaseMaxSeconds),
+            }),
+        offered: row.unshare_after_lease === 0,
+      }
+    })
     const wda = this.options.wda?.(fingerprint)
     const engine = this.engineSettings(fingerprint)
     const stored = this.secrets()
@@ -867,6 +1042,20 @@ export class NodeDevices {
         .map((name) => [name, stored.shaping[name]!]),
     )
     if (Object.keys(shaping).length > 0) secrets.shaping = shaping
+    // A conditioner the node's relay still has addresses shaped on keeps
+    // its credentials after no device's shaping names it, so the lease's
+    // end can clear them there.
+    if (this.conditionerShaping(fingerprint))
+      for (const id of this.shapedOn.get(fingerprint) ?? []) {
+        if (conditioners[id] != null) continue
+        const credentials = this.options.conditioners?.credentials(
+          id,
+          fingerprint,
+        )
+        if (credentials != null) conditioners[id] = credentials
+      }
+    if (Object.keys(conditioners).length > 0)
+      secrets.conditioners = conditioners
     if (
       setting.aiChecks &&
       (stored.ai.jev != null || stored.ai.anthropic != null)
@@ -924,7 +1113,12 @@ export class NodeDevices {
   }
 
   private async pushNow(fingerprint: string): Promise<void> {
-    if (this.stopped || !this.ready.has(fingerprint)) return
+    if (
+      this.stopped ||
+      !this.ready.has(fingerprint) ||
+      this.featuresWait.has(fingerprint)
+    )
+      return
     const own = fingerprint === this.options.fingerprint
     const link = own ? undefined : this.options.registry.link(fingerprint)
     if (!own && link == null) return
@@ -935,6 +1129,12 @@ export class NodeDevices {
       // The configuration is built from the stored rows: one that cannot
       // be built is the push's error, like an answer that refuses it.
       const body = this.configFor(fingerprint, revision)
+      for (const [device, why] of Object.entries(
+        this.shapingNotices(fingerprint).devices,
+      ))
+        this.options.log(
+          `testDevices: ${fingerprint}/${device} is pushed without shaping: ${why}`,
+        )
       const answer = asAppliedAnswer(
         own
           ? await this.local!.apply(body)
@@ -968,6 +1168,14 @@ export class NodeDevices {
     }
   }
 
+  /** The nodes whose relay reported addresses shaped on the conditioner, by fingerprint. */
+  nodesShapedOn(id: number): string[] {
+    return [...this.shapedOn]
+      .filter(([, ids]) => ids.includes(id))
+      .map(([fingerprint]) => fingerprint)
+      .sort()
+  }
+
   /**
    * A node's discovery report: kept as its last, and a device waiting to
    * be unshared goes once the report shows it with neither a lease nor a
@@ -981,6 +1189,44 @@ export class NodeDevices {
     )
       .filter((device): device is DiscoveredDevice => device != null)
       .slice(0, 1000)
+    // The node's capabilities: one that now turns `{conditioner}` shaping
+    // into relay calls gets the full form at once.
+    const features = new Set(
+      asMaybe(asObject({ features: asArray(asString) }))(params)?.features ??
+        [],
+    )
+    const hadShaping = this.conditionerShaping(fingerprint)
+    this.features.set(fingerprint, features)
+    const waited = this.featuresWait.get(fingerprint)
+    if (waited != null) {
+      clearTimeout(waited)
+      this.featuresWait.delete(fingerprint)
+      this.schedulePush(fingerprint)
+    } else if (
+      hadShaping !== this.conditionerShaping(fingerprint) &&
+      this.rows(fingerprint).some(
+        (row) =>
+          row.shaping != null && isConditionerShaping(JSON.parse(row.shaping)),
+      )
+    )
+      this.schedulePush(fingerprint)
+    // The conditioners its relay still has addresses shaped on: a change
+    // pushes their credentials again, or no longer, and their key lists.
+    const shapedOn = [
+      ...new Set(
+        (
+          asMaybe(asObject({ shapedOn: asArray(asNumber) }))(params)
+            ?.shapedOn ?? []
+        ).filter((id) => Number.isSafeInteger(id)),
+      ),
+    ].sort((a, b) => a - b)
+    const hadShapedOn = (this.shapedOn.get(fingerprint) ?? []).join(',')
+    if (shapedOn.length === 0) this.shapedOn.delete(fingerprint)
+    else this.shapedOn.set(fingerprint, shapedOn)
+    if (hadShapedOn !== shapedOn.join(',')) {
+      this.options.shapedOnChanged?.()
+      this.schedulePush(fingerprint)
+    }
     const before = this.iphoneShape(fingerprint)
     this.reports.set(fingerprint, devices)
     // An older node sends no capture; a malformed one is dropped, the devices kept.
@@ -1093,9 +1339,7 @@ export class NodeDevices {
 
   private deviceView(row: Row): NodeDevice {
     const shaping =
-      row.shaping == null
-        ? undefined
-        : (JSON.parse(row.shaping) as DeviceShaping)
+      row.shaping == null ? undefined : (JSON.parse(row.shaping) as NodeShaping)
     return {
       id: row.device,
       ...(row.name == null ? {} : { name: row.name }),
@@ -1131,6 +1375,8 @@ export class NodeDevices {
     const applied = this.applied.get(fingerprint) ?? null
     const wda = this.options.wdaStatus?.(fingerprint)
     const capture = this.captureView(fingerprint)
+    const shapingNotices = this.shapingNotices(fingerprint)
+    const shown = notice ?? shapingNotices.node
     return {
       node,
       shared: rows.map((row) => this.deviceView(row)),
@@ -1150,7 +1396,10 @@ export class NodeDevices {
         // once it is upgraded clears the notice.
         (notice == null &&
           (applied?.revision ?? 0) < (this.revisions.get(fingerprint) ?? 0)),
-      ...(notice == null ? {} : { notice }),
+      ...(shown == null ? {} : { notice: shown }),
+      ...(Object.keys(shapingNotices.devices).length === 0
+        ? {}
+        : { deviceNotices: shapingNotices.devices }),
       ...(wda == null ? {} : { wda }),
       ...(capture == null ? {} : { capture }),
     }
@@ -1262,7 +1511,12 @@ export class NodeDevices {
     }
     if (value.shaping != null) {
       const known = this.secrets().shaping
-      out.shaping = deviceShaping(value.shaping, (name) => known[name] != null)
+      out.shaping = nodeShaping(
+        value.shaping,
+        (name) => known[name] != null,
+        (conditioner) =>
+          this.options.conditioners?.paired(conditioner) === true,
+      )
     }
     if (value.leaseMaxSeconds != null) {
       const max = this.setting().leaseMaxMinutes * 60

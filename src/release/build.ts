@@ -96,6 +96,14 @@ export const cliArchiveName = (
   platform: ReleasePlatform,
 ): string => `mason-cli-${version}-${platform}.tar.gz`
 
+/**
+ * The UDM conditioner's tarball: the stdlib-only Python package and what it
+ * needs to run as a service on a UniFi Dream Machine, for any platform; the
+ * gateway's own python3 runs it.
+ */
+export const udmTarballName = (version: string): string =>
+  `mason-udm-conditioner-${version}-any.tar.gz`
+
 const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
 /** `bin/masond`: the release's own Node runs Mason's service (lib/cli.js). */
@@ -205,6 +213,72 @@ async function pack(
   })
 }
 
+/** Replaces the one line `pattern` matches in a file's text, or fails naming the file. */
+function stamp(
+  text: string,
+  pattern: RegExp,
+  line: string,
+  file: string,
+): string {
+  if (!pattern.test(text))
+    throw new Error(`${file} has no version line to stamp`)
+  return text.replace(pattern, line)
+}
+
+/**
+ * Packs `udm-conditioner/` as `mason-udm-conditioner-<version>-any.tar.gz`:
+ * `bin/mason-udm-conditioner`, the package's modules in
+ * `lib/mason_udm_conditioner/` (its `VERSION` stamped), `share/` (the unit
+ * and the on_boot.d hook), the stamped `pyproject.toml`, `README.md`, and
+ * Mason's LICENSE and NOTICE. No interpreter and no bytecode: the gateway's
+ * python3 runs it.
+ */
+async function packUdmConditioner(
+  repo: string,
+  version: string,
+  work: string,
+  out: string,
+): Promise<string> {
+  const source = path.join(repo, 'udm-conditioner')
+  const top = `mason-udm-conditioner-${version}`
+  const root = path.join(work, 'udm', top)
+  const lib = path.join(root, 'lib', 'mason_udm_conditioner')
+  mkdirSync(lib, { recursive: true })
+  const modules = path.join(source, 'src', 'mason_udm_conditioner')
+  for (const name of readdirSync(modules))
+    if (name.endsWith('.py'))
+      copyFileSync(path.join(modules, name), path.join(lib, name))
+  writeFileSync(
+    path.join(lib, '__init__.py'),
+    stamp(
+      readFileSync(path.join(lib, '__init__.py'), 'utf8'),
+      /^VERSION = ".*"$/m,
+      `VERSION = "${version}"`,
+      'udm-conditioner/src/mason_udm_conditioner/__init__.py',
+    ),
+  )
+  writeFileSync(
+    path.join(root, 'pyproject.toml'),
+    stamp(
+      readFileSync(path.join(source, 'pyproject.toml'), 'utf8'),
+      /^version = ".*"$/m,
+      `version = "${version}"`,
+      'udm-conditioner/pyproject.toml',
+    ),
+  )
+  for (const dir of ['bin', 'share'])
+    cpSync(path.join(source, dir), path.join(root, dir), { recursive: true })
+  // Whatever the checkout's modes, the launcher and the boot hook run.
+  chmodSync(path.join(root, 'bin', 'mason-udm-conditioner'), 0o755)
+  chmodSync(path.join(root, 'share', '10-mason-udm-conditioner.sh'), 0o755)
+  copyFileSync(path.join(source, 'README.md'), path.join(root, 'README.md'))
+  for (const name of ['LICENSE', 'NOTICE'])
+    copyFileSync(path.join(repo, name), path.join(root, name))
+  const tarball = path.join(out, udmTarballName(version))
+  await pack(tarball, path.dirname(root), top)
+  return tarball
+}
+
 /**
  * Builds a release: one self-contained tarball per platform (the official
  * Node.js runtime verified against its SHASUMS256.txt, Mason's `lib/`,
@@ -213,8 +287,10 @@ async function pack(
  * `bin/mason-engine` with their `drivers/`, and a root `mason` link to
  * `bin/mason` for 1.x links and services), `install.sh`, and `SHA256SUMS`
  * over them; and one CLI archive per platform (`bin/mason`, `drivers/`,
- * LICENSE and NOTICE) with `SHA256SUMS.cli` over those. The CLI archives
- * stay out of `SHA256SUMS`, which is all a 1.x master or install.sh reads.
+ * LICENSE and NOTICE) with `SHA256SUMS.cli` over those; and the UDM
+ * conditioner's tarball with `SHA256SUMS.udm` over it. The CLI archives and
+ * the conditioner stay out of `SHA256SUMS`, which is all a 1.x master or the
+ * master, worker and host installs read.
  */
 export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   if (!semver.test(options.version))
@@ -246,6 +322,11 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
   const legal = ['LICENSE', 'NOTICE']
   if (legal.some((name) => !existsSync(path.join(options.repo, name))))
     throw new Error(`LICENSE and NOTICE must be at the root of ${options.repo}`)
+  if (
+    wantMason &&
+    !existsSync(path.join(options.repo, 'udm-conditioner', 'pyproject.toml'))
+  )
+    throw new Error(`${options.repo} has no udm-conditioner/ to release`)
 
   // A CLI-only release carries neither the node nor production modules.
   let masonModules = ''
@@ -454,7 +535,19 @@ export async function buildRelease(options: ReleaseOptions): Promise<string[]> {
     return path.join(options.out, name)
   }
   const built: string[] = []
-  if (wantMason) built.push(...files, await sumsOf(files, 'SHA256SUMS'))
+  if (wantMason) {
+    built.push(...files, await sumsOf(files, 'SHA256SUMS'))
+    // The UDM conditioner ships with the service release: install.sh's
+    // udm-conditioner role downloads it from the same release.
+    const udm = await packUdmConditioner(
+      options.repo,
+      options.version,
+      work,
+      options.out,
+    )
+    log(`Built ${path.basename(udm)}\n`)
+    built.push(udm, await sumsOf([udm], 'SHA256SUMS.udm'))
+  }
   if (wantCli) built.push(...cliFiles, await sumsOf(cliFiles, 'SHA256SUMS.cli'))
   rmSync(work, { recursive: true, force: true })
   return built

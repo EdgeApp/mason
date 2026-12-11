@@ -30,7 +30,7 @@ func masonPath(path string) string {
 	switch {
 	case oneShot || slices.Contains([]string{"run", "get", "set", "eval", "commands", "hierarchy", "uninstall", "installApp", "shell"}, first):
 		return "device <id> " + path
-	case first == "device" && slices.Contains([]string{"catalog", "create", "delete", "start", "stop"}, rest):
+	case first == "device" && slices.Contains([]string{"catalog", "create", "delete", "start", "stop", "prepare"}, rest):
 		return "devices " + rest
 	case slices.Contains([]string{"start", "serve", "stop", "status", "ps", "attach", "detach", "gc"}, first):
 		return "daemon " + path

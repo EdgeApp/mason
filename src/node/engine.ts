@@ -122,6 +122,10 @@ export const ENGINE_ENV = [
   // Device Farm's endpoint and short timings, for its fake; unset in production.
   'MAESTRO_D_DEVICEFARM_ENDPOINT',
   'MAESTRO_D_TEST_FAST_CLOUD',
+  // The engine's shorter address re-read and preparation retry (whole
+  // seconds, at least 30), for end-to-end tests; unset in production.
+  'MASON_ENGINE_ADDRESS_STALE_SEC',
+  'MASON_ENGINE_PREPARE_RETRY_SEC',
 ] as const
 
 export const READY_TIMEOUT_MS = 30_000
@@ -151,6 +155,8 @@ export interface EngineEvent {
   type: string
   device?: string
   message?: string
+  /** On `lease.released` and `lease.expired`: the lease had begun, not a reservation that never did. */
+  leaseStarted?: boolean
   deviceMinutes?: { metered: number; total: number; estimated?: boolean }
   cloud?: {
     provider: string

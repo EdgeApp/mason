@@ -51,6 +51,13 @@ import { BudgetRefusal } from './machines/spend.js'
 import { MeshRefusal, relayed } from './mesh.js'
 import { asRole, Forbidden, type Actor } from './roles.js'
 import { methodsOf } from './hostSettings.js'
+import { isConditionerKey } from '../conditioner/pairingKey.js'
+import {
+  allowConditionerList,
+  ConditionerRefusal,
+  pairedAnswer,
+  type ConditionerRegistry,
+} from './conditioners.js'
 import { Settings, UnknownArea } from './settings.js'
 
 export class NotFound extends Error {}
@@ -87,6 +94,8 @@ export interface ApiContext {
   relayReaches?: (actor: Actor, machine: string) => boolean
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
   nodes?: () => unknown[]
+  /** The UDM conditioners: `masonudm1:` keys pair here, and `/api/v2/conditioners`. */
+  conditioners?: ConditionerRegistry
   /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
   mesh?: () => MeshStatus
   /** A member's new mesh name: the preview, or with `confirm` the rename (`POST /api/v2/nodes/:fingerprint/mesh-name`). */
@@ -108,6 +117,19 @@ export interface ApiContext {
     code(actor: Actor, code: unknown): Promise<unknown>
     resend(actor: Actor): Promise<unknown>
   }
+}
+
+function conditionersOf(context: ApiContext): ConditionerRegistry {
+  if (context.conditioners == null)
+    throw new ConditionerRefusal(404, 'This master pairs no UDM conditioners')
+  return context.conditioners
+}
+
+function conditionerId(text: unknown): number {
+  const id = Number(text)
+  if (!Number.isSafeInteger(id) || id < 1 || String(id) !== text)
+    throw new NotFound(`No conditioner ${String(text).slice(0, 40)}`)
+  return id
 }
 
 /** The test machine a node address is dialed through, if it names one. */
@@ -262,7 +284,7 @@ export const json =
 export const apiErrors: ErrorRequestHandler = (error, _req, res, _next) => {
   const message = error instanceof Error ? error.message : 'Request failed'
   const status =
-    error instanceof BudgetRefusal
+    error instanceof BudgetRefusal || error instanceof ConditionerRefusal
       ? error.status
       : error instanceof Unauthorized
         ? 401
@@ -541,6 +563,20 @@ export function masterApi(context: ApiContext): Router {
       const body = (req.body ?? {}) as Record<string, unknown>
       if (typeof body.address !== 'string' || typeof body.key !== 'string')
         throw new Error('Expected {address, key}')
+      if (isConditionerKey(body.key)) {
+        for (const field of Object.keys(body))
+          if (field !== 'address' && field !== 'key')
+            throw new Error(
+              `A UDM conditioner pairs with {address, key} only; it has no field ${field.slice(0, 40)}`,
+            )
+        const view = await conditionersOf(context).pair(
+          actorOf(res),
+          body.address,
+          body.key,
+        )
+        res.status(201)
+        return pairedAnswer(view)
+      }
       const assignment = nodeAssignment(body, true)
       // A node behind a test machine is dialed through that machine, so
       // pairing one needs the machine: refused, before any dial, like an
@@ -605,6 +641,43 @@ export function masterApi(context: ApiContext): Router {
       const manager = context.nodeManager?.(fingerprint)
       if (manager != null) throw new Conflict(MANAGED_NODES[manager])
       context.registry.remove(fingerprint)
+      return null
+    }),
+  )
+  // UDM conditioners: listed for the Nodes page and for NodeEditor's
+  // shaping picker, which a device manager opens; changed as nodes are.
+  router.get(
+    '/api/v2/conditioners',
+    json((_req, res) => {
+      allowConditionerList(actorOf(res))
+      return conditionersOf(context).list()
+    }),
+  )
+  router.patch(
+    '/api/v2/conditioners/:id',
+    json((req, res) => {
+      allow(actorOf(res), 'nodes.change')
+      const body = (req.body ?? {}) as Record<string, unknown>
+      for (const field of Object.keys(body))
+        if (field !== 'name')
+          throw new Error(
+            `A conditioner has no field ${field.slice(0, 40)} to change`,
+          )
+      return conditionersOf(context).rename(
+        actorOf(res),
+        conditionerId(req.params.id),
+        body.name,
+      )
+    }),
+  )
+  router.delete(
+    '/api/v2/conditioners/:id',
+    json(async (req, res) => {
+      allow(actorOf(res), 'nodes.change')
+      await conditionersOf(context).remove(
+        actorOf(res),
+        conditionerId(req.params.id),
+      )
       return null
     }),
   )

@@ -8,6 +8,7 @@ import type { Link, MethodTable, Stream } from '../link/link.js'
 import { parseAddress } from '../link/network.js'
 import type {
   DiscoveredDevice,
+  PushedConditioner,
   WdaBuildRequest,
   WdaStatus,
 } from '../shared/api/testDevices.js'
@@ -173,6 +174,14 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices } from './nodeDevices.js'
+import {
+  allowConditionerList,
+  ConditionerRegistry,
+  pairedAnswer,
+  type ConditionerPaired,
+  type ConditionerView,
+} from './conditioners.js'
+import { isConditionerKey } from '../conditioner/pairingKey.js'
 import { WdaSigning } from './wda.js'
 import { testDevicesArea, testSecretsArea } from './testDevicesSettings.js'
 
@@ -369,6 +378,8 @@ export class Master {
   readonly forwarder = new Forwarder()
   readonly settings: Settings
   readonly registry: NodeRegistry
+  /** The UDM conditioners this master paired. */
+  readonly conditioners: ConditionerRegistry
   readonly projects: Projects
   readonly jobs: Jobs
   readonly buildNumbers: BuildNumbers
@@ -995,7 +1006,36 @@ export class Master {
       // "Open node" on the Test devices page: a worker's reported address.
       workerWeb: (fingerprint): { url: string } | undefined =>
         this.workerAuth.web(fingerprint),
+      // A device shaped through a conditioner: the node gets its own key.
+      conditioners: {
+        paired: (id): boolean => this.conditioners.get(id) != null,
+        credentials: (id, fingerprint): PushedConditioner | undefined =>
+          this.conditioners.credentials(id, fingerprint),
+      },
+      shapedOnChanged: (): void => {
+        this.conditioners.syncChanged()
+      },
       log: (line): void => (options.log ?? console.log)(line),
+    })
+    this.conditioners = new ConditionerRegistry({
+      database: this.database,
+      masterId: identity.fingerprint,
+      // A re-paired conditioner's root key changed, and with it the keys
+      // derived for the nodes whose devices it shapes.
+      repush: async (fingerprints): Promise<void> => {
+        await Promise.all(
+          fingerprints.map(
+            async (fingerprint) => await this.nodeDevices.push(fingerprint),
+          ),
+        )
+      },
+      shapedOn: (id): string[] => this.nodeDevices.nodesShapedOn(id),
+      log: (line): void => (options.log ?? console.log)(line),
+    })
+    // A node added or removed, or a device's shaping saved, may change a
+    // conditioner's node key list.
+    this.database.edits.add(() => {
+      this.conditioners.syncChanged()
     })
     // The engine settings and the test secrets reach nodes in their pushes.
     this.settings.register(
@@ -1507,6 +1547,7 @@ export class Master {
     // In the background: an action may run for up to an hour.
     void this.testSnapshots.recover()
     this.reaper.start()
+    this.conditioners.start()
     this.cloudHosts.start()
     this.testStorage.start()
     // Expired builds and saved artifacts become deleting; the host removes the files.
@@ -1869,6 +1910,7 @@ export class Master {
     this.workerAuth.stop()
     clearInterval(this.expiry)
     await this.reaper.stop()
+    await this.conditioners.stop()
     // Before the relay and the machines end the onward connections, and
     // before the database closes: no snapshot task writes after it.
     await this.testSnapshots.stop()
@@ -2251,8 +2293,15 @@ export class Master {
         this.projects.remove(actor, String(args.slug ?? ''))
         return null
       },
-      'nodes.add': async (args): Promise<NodeRecord> => {
+      'nodes.add': async (args): Promise<NodeRecord | ConditionerPaired> => {
         const address = String(args.address ?? '')
+        // A UDM conditioner's key pairs a conditioner, not a node.
+        if (isConditionerKey(args.key)) {
+          allow(actor, 'nodes.change')
+          return pairedAnswer(
+            await this.conditioners.pair(actor, address, String(args.key)),
+          )
+        }
         // As over the API: a node behind a test machine pairs only through
         // a live machine the caller may reach.
         let machine: string | undefined
@@ -2266,6 +2315,26 @@ export class Master {
         return await this.registry.add(address, String(args.key ?? ''))
       },
       'nodes.list': () => this.registry.list(),
+      'conditioners.list': (): ConditionerView[] => {
+        allowConditionerList(actor)
+        return this.conditioners.list()
+      },
+      'conditioners.rename': (args): ConditionerView => {
+        allow(actor, 'nodes.change')
+        return this.conditioners.rename(
+          actor,
+          this.conditioners.find(String(args.conditioner ?? '')).id,
+          args.name,
+        )
+      },
+      'conditioners.remove': async (args): Promise<null> => {
+        allow(actor, 'nodes.change')
+        await this.conditioners.remove(
+          actor,
+          this.conditioners.find(String(args.conditioner ?? '')).id,
+        )
+        return null
+      },
       'cluster.check': async () => await clusterCheck(this),
       'mesh.status': (): MeshStatus => this.mesh.status(),
       'nodes.meshName': async (args): Promise<MeshRenamePreview> =>

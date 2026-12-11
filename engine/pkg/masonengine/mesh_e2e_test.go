@@ -232,6 +232,16 @@ func TestE2E_MasonEngineMesh(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(body["leases"]), "holder:key:7") {
 		t.Fatalf("b's leases: %v", body)
 	}
+	// The prepare route goes to the device's node, which checks the
+	// principal's testDevices.manage and answers for its mock.
+	if code, body := e.call(a.front(), "POST", "/v1/devices/b-1@b/prepare", a.sign("key:7", read...), nil); code != 403 {
+		t.Fatalf("prepare without manage across: %d %v", code, body)
+	}
+	manage := []string{daemon.PermTestDevicesRead, daemon.PermTestDevicesManage}
+	if code, body := e.call(a.front(), "POST", "/v1/devices/b-1@b/prepare", a.sign("key:1", manage...), nil); code != 400 ||
+		!strings.Contains(fmt.Sprint(body), "device b-1 is not prepared") {
+		t.Fatalf("prepare a mock across: %d %v", code, body)
+	}
 	id, _ := lease["id"].(string)
 	local, _, _ := strings.Cut(id, "@")
 	if code, body := e.call(a.front(), "POST", "/v1/leases/"+id+"/renew", a.sign("key:8", read...), map[string]any{}); code != 403 ||

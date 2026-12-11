@@ -16,12 +16,15 @@ import (
 
 // HubConfigDevice describes a config entry without exposing its shaping calls.
 type HubConfigDevice struct {
-	ID             string        `json:"id"`
-	Description    string        `json:"description,omitempty"`
-	TrafficShaping bool          `json:"trafficShaping"`
-	Listed         bool          `json:"listed"`
-	Lease          *DeviceLease  `json:"lease,omitempty"`
-	Reservations   []DeviceLease `json:"reservations,omitempty"`
+	ID             string `json:"id"`
+	Description    string `json:"description,omitempty"`
+	TrafficShaping bool   `json:"trafficShaping"`
+	// TrafficShapingReason is why a configured device whose calls need its
+	// Wi-Fi address cannot be shaped now (DeviceInfo.TrafficShapingReason).
+	TrafficShapingReason string        `json:"trafficShapingReason,omitempty"`
+	Listed               bool          `json:"listed"`
+	Lease                *DeviceLease  `json:"lease,omitempty"`
+	Reservations         []DeviceLease `json:"reservations,omitempty"`
 }
 
 type HubConfigListing struct {

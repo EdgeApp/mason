@@ -149,6 +149,9 @@ func TestE2E_MasonBinary(t *testing.T) {
 		!strings.Contains(r.stdout, "without a terminal it renames only with --yes") {
 		t.Errorf("nodes --help:\n%s", r.stdout)
 	}
+	if r = e.ok("conditioners", "--help"); !strings.Contains(r.stdout, "mason conditioners remove <name|id>") {
+		t.Errorf("conditioners --help:\n%s", r.stdout)
+	}
 
 	// The daemon: started, running, stopped, all under MASON_DAEMON_HOME.
 	if r = e.run(nil, "", "daemon", "status"); r.code != 3 {
@@ -182,6 +185,13 @@ func TestE2E_MasonBinary(t *testing.T) {
 	}
 	if r = e.run(nil, "", "devices", "create", "junk"); r.code != 2 || !strings.Contains(r.stderr, "usage: mason devices create --platform ios|android --name NAME") {
 		t.Errorf("devices create junk: exit %d %s", r.code, r.stderr)
+	}
+	// devices prepare is the engine's device prepare, spelled mason's way.
+	if r = e.ok("devices", "prepare", "--help"); !strings.Contains(r.stdout, "Prepare a shared phone again") || !strings.Contains(r.stdout, "mason devices prepare") {
+		t.Errorf("devices prepare --help:\n%s", r.stdout)
+	}
+	if r = e.run(nil, "", "devices", "prepare"); r.code != 2 || !strings.Contains(r.stderr, "usage: mason devices prepare <device-id>") {
+		t.Errorf("devices prepare: exit %d %s", r.code, r.stderr)
 	}
 	e.ok("daemon", "stop")
 	if r = e.run(nil, "", "daemon", "status"); r.code != 3 {

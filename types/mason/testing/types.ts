@@ -283,8 +283,19 @@ export interface DeviceInfo {
   machine?: string
   /** On a hub: the owning hub's advertised address, then that machine's non-loopback IPs. */
   addresses?: string[]
-  /** True when the device's host has a traffic shaper configured for it (setTrafficShape). */
+  /**
+   * True when the device can be shaped now (setTrafficShape): its host has
+   * a traffic shaper configured for it, and, for a phone shaped through a
+   * UDM conditioner, the phone has a Wi-Fi address and is neither preparing
+   * nor failed.
+   */
   trafficShaping?: boolean
+  /**
+   * Why a phone shaped through a UDM conditioner cannot be shaped now (no
+   * Wi-Fi IPv4 address, preparing, not ready); absent when it can be, and
+   * for a device with no shaper.
+   */
+  trafficShapingReason?: string
   /** Where the device is, relative to this computer: local, mesh or cloud. */
   location?: DeviceLocation
   /** The cloud provider that holds the device (`devicefarm`); absent otherwise. */
@@ -315,6 +326,40 @@ export interface DeviceInfo {
    * gives it no meaning; each installation defines its own convention.
    */
   capabilities?: unknown
+  /**
+   * On a Mason node: a shared physical phone's preparation. A phone is
+   * leasable only once it is `ready`.
+   */
+  prep?: DevicePrep
+  /**
+   * On a Mason node: the phone's own Wi-Fi address, read over its debug
+   * connection (`addresses` names its host machine instead).
+   */
+  address?: DeviceAddress
+}
+
+/**
+ * A prepared phone's state: `preparing` (`step` names the step under way),
+ * `failed` (an iPhone whose WebDriverAgent did not work; `reason` says why)
+ * or `ready` (leasable; `reason` says why it has no `address`).
+ */
+export interface DevicePrep {
+  state: 'preparing' | 'ready' | 'failed' | string
+  /** `webdriveragent` or `address`. */
+  step?: string
+  reason?: string
+  /** RFC 3339: the next attempt, for a `failed` phone or a `ready` one without an address. */
+  retryAt?: string
+}
+
+/** A phone's Wi-Fi IPv4 address and, on Android, the MAC it uses there. */
+export interface DeviceAddress {
+  ipv4?: string
+  mac?: string
+  /** Where it was read: `wda`, `adb` or `mock`. */
+  source: string
+  /** RFC 3339: when it was read. */
+  readAt: string
 }
 
 /** The device time a cloud session used. */
@@ -474,7 +519,10 @@ export interface CloudStatus {
 export interface HubConfigDevice {
   id: string
   description?: string
+  /** As a device listing's: configured, and for a conditioner's phone, shapeable now. */
   trafficShaping: boolean
+  /** Why a configured conditioner phone cannot be shaped now, as a device listing's. */
+  trafficShapingReason?: string
   /** Whether the hub currently discovers this configured device. */
   listed: boolean
   lease?: DeviceLease

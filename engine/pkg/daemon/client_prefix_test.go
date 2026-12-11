@@ -527,3 +527,31 @@ func TestClientWith_Node(t *testing.T) {
 		t.Errorf("unconfined sent %v", got)
 	}
 }
+
+// PrepareDevice posts to <prefix>/devices/<id>/prepare and returns the
+// listing it answers, or the node's error.
+func TestClientWith_PrepareDevice(t *testing.T) {
+	rec := &recorder{}
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.add(r)
+		if strings.Contains(r.URL.Path, "/busy/") {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"ok":false,"error":{"code":"DEVICE_IN_USE","message":"device busy is in use"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"device":{"id":"R5CT@kefir","platform":"android","prep":{"state":"preparing","step":"address"}}}`)
+	}))
+	defer hs.Close()
+	c := prefixedClient(hs)
+	res, err := c.PrepareDevice(context.Background(), "R5CT@kefir")
+	if err != nil || res.Device.Prep == nil || res.Device.Prep.Step != PrepStepAddress {
+		t.Fatalf("prepare: %+v %v", res, err)
+	}
+	if _, err := c.PrepareDevice(context.Background(), "busy"); err == nil || !strings.Contains(err.Error(), "device busy is in use") {
+		t.Fatalf("busy: %v", err)
+	}
+	seen := rec.all()
+	if len(seen) != 2 || seen[0].method != http.MethodPost || seen[0].path != testPrefix+"/devices/R5CT@kefir/prepare" {
+		t.Fatalf("requests: %+v", seen)
+	}
+}

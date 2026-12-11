@@ -65,6 +65,11 @@ type Deps struct {
 	// fails. nil means no TVs. A hub shares a TV only when its config names
 	// it.
 	TVInfo func(id string) (name string, ok bool)
+	// MockProps reports whether id is a MAESTRO_D_MOCK_DEVICES mock, and
+	// the address and preparation state MAESTRO_D_MOCK_DEVICE_PROPS gives
+	// it. A hub that prepares devices (Config.PrepareDevices) never
+	// prepares a mock: it lists these. nil means no mocks.
+	MockProps func(id string) (MockProps, bool)
 
 	// Providers maps a cloud provider's name ("devicefarm") to its
 	// constructor (cloud.go). A plain daemon constructs a provider on first
@@ -90,4 +95,11 @@ type RemoteDriver interface {
 	AppInstalled(appID string) (bool, error)
 	// Close ends the WebDriver session.
 	Close() error
+}
+
+// MockProps is what MAESTRO_D_MOCK_DEVICE_PROPS gives a mock beyond its
+// listing: an IPv4 address and a fixed preparation state.
+type MockProps struct {
+	Address string
+	Prep    *DevicePrep
 }

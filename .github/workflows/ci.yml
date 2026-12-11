@@ -78,6 +78,21 @@ jobs:
       - name: Unit tests with coverage
         run: npm run coverage
 
+  # The UDM conditioner (udm-conditioner/) under the Python the UDM Pro runs:
+  # its tests with branch coverage, failing under 90%.
+  udm-conditioner:
+    name: UDM conditioner (Python 3.13)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Tests with coverage
+        run: make udm-cover
+
   # The engine (maestro-d, at engine/) is checked by the jobs below, folded
   # from maestro-d's own workflows, which GitHub never runs below the root.
   # Its release, npm publishing and coverage upload are not carried over:

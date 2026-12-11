@@ -2,6 +2,7 @@ import {
   asArray,
   asBoolean,
   asEither,
+  asMaybe,
   asNull,
   asNumber,
   asObject,
@@ -51,6 +52,29 @@ export interface DeviceShaping {
   resetTrafficShape: ShapingCall
 }
 
+/**
+ * A device shaped through a paired UDM conditioner, by its id: the node
+ * turns it into calls to masond's loopback relay, which shapes the
+ * device's Wi-Fi address on the gateway.
+ */
+export interface ConditionerShaping {
+  conditioner: number
+}
+
+/** A shared device's traffic shaping: its own two calls, or a paired conditioner. */
+export type NodeShaping = DeviceShaping | ConditionerShaping
+
+/** Whether a device's shaping names a conditioner rather than its own calls. */
+export const isConditionerShaping = (
+  shaping: unknown,
+): shaping is ConditionerShaping =>
+  shaping != null &&
+  typeof shaping === 'object' &&
+  typeof (shaping as { conditioner?: unknown }).conditioner === 'number'
+
+/** The capability a node reports in `testDevices.discovered` once it turns `{conditioner}` shaping into relay calls. */
+export const CONDITIONER_SHAPING_FEATURE = 'conditionerShaping'
+
 /** A shared device as a manager sends it: everything but its id is optional. */
 export interface NodeDeviceInput {
   /** The engine's local id: serial, UDID, AVD, or `mac` for the node's own screen. */
@@ -60,7 +84,7 @@ export interface NodeDeviceInput {
   description?: string
   /** The engine's per-device capabilities, a JSON object. */
   capabilities?: Record<string, unknown>
-  shaping?: DeviceShaping
+  shaping?: NodeShaping
   /** This device's longest lease, 60 s up to the cluster's maximum; absent: the cluster's. */
   leaseMaxSeconds?: number
 }
@@ -84,6 +108,30 @@ export interface DeviceHold {
   expiresAt?: string
 }
 
+/**
+ * A shared phone's preparation on its node's engine: `preparing` (`step`
+ * is `webdriveragent` or `address`), `failed` (an iPhone whose
+ * WebDriverAgent did not work; `reason` says why) or `ready` (leasable;
+ * `reason` says why it has no address). `retryAt` (RFC 3339) is the next
+ * attempt for a `failed` phone or a `ready` one without an address.
+ */
+export interface DevicePrep {
+  state: string
+  step?: string
+  reason?: string
+  retryAt?: string
+}
+
+/** A phone's own Wi-Fi IPv4 address (and, on Android, its MAC there), read at `readAt` from `source`. */
+export interface DeviceAddress {
+  ipv4?: string
+  mac?: string
+  /** `wda`, `adb` or `mock`. */
+  source: string
+  /** RFC 3339. */
+  readAt: string
+}
+
 /** A device a node's engine found, from its last report. */
 export interface DiscoveredDevice {
   /** The engine's local id. */
@@ -96,6 +144,10 @@ export interface DiscoveredDevice {
   state?: string
   lease?: DeviceHold
   reservations?: DeviceHold[]
+  /** A shared phone's preparation; only Mason's engine reports it. */
+  prep?: DevicePrep
+  /** A prepared phone's own Wi-Fi address (not its host's). */
+  address?: DeviceAddress
 }
 
 /** A discovered device beside the configuration: whether it is shared. */
@@ -176,6 +228,8 @@ export interface NodeDevicesView {
   pending: boolean
   /** Why the node cannot apply its configuration yet (an older Mason). */
   notice?: string
+  /** Why a device is pushed without its shaping, by device id (`conditioner 7 is not paired`). */
+  deviceNotices?: Record<string, string>
   wda?: WdaStatus
   /** The host Mac's iPhone screen-capture permission, from the node's last report. */
   capture?: CapturePermissionView
@@ -217,7 +271,7 @@ export interface PushedDevice {
   name?: string
   description?: string
   capabilities?: Record<string, unknown>
-  shaping?: DeviceShaping
+  shaping?: NodeShaping
   leaseMaxSeconds?: number
   /** False while it waits for its lease to end: the engine stops offering it. */
   offered: boolean
@@ -232,11 +286,28 @@ export interface PushedEngine {
   aiMaxBudgetUsdPerCall?: number
 }
 
+/**
+ * A conditioner a node's devices shape through: where it is, its pinned
+ * certificate, and the node's own key for it (derived from the root key,
+ * which never leaves the master), signed as `keyId`.
+ */
+export interface PushedConditioner {
+  host: string
+  port: number
+  certHash: string
+  /** The node's identity fingerprint. */
+  keyId: string
+  /** base64url of the derived node key. */
+  key: string
+}
+
 /** The secrets a node uses, and only those. */
 export interface PushedSecrets {
   screen?: { vncPassword: string; macosPassword: string; macosUser?: string }
   shaping?: Record<string, string>
   ai?: { jev?: string; anthropic?: string }
+  /** The conditioners its devices use, by id. */
+  conditioners?: Record<string, PushedConditioner>
 }
 
 /** `POST /api/v2/nodes/:fingerprint/wda/build`: build WebDriverAgent again ("Build again"). */
@@ -377,12 +448,48 @@ export const asDeviceShaping = asObject<DeviceShaping>({
   resetTrafficShape: asShapingCall,
 })
 
+export const asConditionerShaping = asObject<ConditionerShaping>({
+  conditioner: asNumber,
+})
+
+export const asNodeShaping: Cleaner<NodeShaping> = asEither(
+  asConditionerShaping,
+  asDeviceShaping,
+)
+
+export const asPushedConditioner = asObject<PushedConditioner>({
+  host: asString,
+  port: asNumber,
+  certHash: asString,
+  keyId: asString,
+  key: asString,
+})
+
 const asDeviceHold = asObject<DeviceHold>({
   holder: asOptional(asString),
   label: asOptional(asString),
   startsAt: asOptional(asString),
   expiresAt: asOptional(asString),
 })
+
+/** A malformed `prep` or `address` is dropped, never the device that carries it. */
+export const asDevicePrep = asMaybe(
+  asObject<DevicePrep>({
+    state: asString,
+    step: asOptional(asString),
+    reason: asOptional(asString),
+    retryAt: asOptional(asString),
+  }),
+)
+
+export const asDeviceAddress = asMaybe(
+  asObject<DeviceAddress>({
+    ipv4: asOptional(asString),
+    mac: asOptional(asString),
+    source: asString,
+    readAt: asString,
+  }),
+)
 
 export const asDiscoveredDevice = asObject<DiscoveredDevice>({
   id: asString,
@@ -394,6 +501,8 @@ export const asDiscoveredDevice = asObject<DiscoveredDevice>({
   state: asOptional(asString),
   lease: asOptional(asDeviceHold),
   reservations: asOptional(asArray(asDeviceHold)),
+  prep: asDevicePrep,
+  address: asDeviceAddress,
 })
 
 export const asNodeDevice = asObject<NodeDevice>({
@@ -401,7 +510,7 @@ export const asNodeDevice = asObject<NodeDevice>({
   name: asOptional(asString),
   description: asString,
   capabilities: asOptional(asJsonObject),
-  shaping: asOptional(asDeviceShaping),
+  shaping: asOptional(asNodeShaping),
   leaseMaxSeconds: asOptional(asNumber),
   unshareAfterLease: asBoolean,
   literalCredential: asOptional(asBoolean),
@@ -470,6 +579,7 @@ export const asNodeDevicesView = asObject<NodeDevicesView>({
   ),
   pending: asBoolean,
   notice: asOptional(asString),
+  deviceNotices: asOptional(asRecordOf(asString)),
   wda: asOptional(asWdaStatus),
   capture: asOptional(asCapturePermissionView),
 })
@@ -557,6 +667,10 @@ export interface EngineDevice {
   reservations?: EngineHold[]
   available?: boolean
   maxSec?: number
+  /** A shared phone's preparation on Mason's engine; leasable only once `ready`. */
+  prep?: DevicePrep
+  /** A prepared phone's own Wi-Fi address. */
+  address?: DeviceAddress
 }
 
 /** A lease as `GET`/`POST /api/v2/test-devices/leases` answers it: its id is `X-Maestro-Lease`. */
@@ -598,6 +712,8 @@ export const asEngineDevice = asObject<EngineDevice>({
   reservations: asOptional(asArray(asEngineHold)),
   available: asOptional(asBoolean),
   maxSec: asOptional(asNumber),
+  prep: asDevicePrep,
+  address: asDeviceAddress,
 })
 
 export const asEngineLease = asObject<EngineLease>({

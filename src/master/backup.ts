@@ -243,6 +243,8 @@ export const DIGEST_LEAVES_OUT: {
     // A test Space's size, measured every hour; a restored master measures
     // again on its first pass.
     test_storage: ['bytes', 'measured_at'],
+    // What a UDM conditioner's 60 s health poll rewrites.
+    conditioners: ['last_seen', 'version', 'interfaces', 'last_error'],
   },
 }
 

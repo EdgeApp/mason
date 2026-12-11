@@ -32,7 +32,11 @@ import {
   asCapturePermissionView,
   type CapturePermissionView,
   COMPUTER_DEVICE,
+  isConditionerShaping,
+  asPushedConditioner,
   type DeviceShaping,
+  type ConditionerShaping,
+  type PushedConditioner,
   type DiscoveredDevice,
   type PushedDevice,
   type PushedEngine,
@@ -40,6 +44,8 @@ import {
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSeedAnswer,
+  asDeviceAddress,
+  asDevicePrep,
   asWdaBuildRequest,
   type WdaBuildAnswer,
   type WdaBuildRequest,
@@ -100,6 +106,60 @@ const DEFAULT_ENGINE: PushedEngine = {
   installAppHosts: [],
 }
 
+/**
+ * The shaping secret that carries masond's relay token: the engine fills
+ * `{{secret:CONDITIONER_RELAY}}` in a conditioner device's calls from
+ * `shaping.json`, and the relay checks it.
+ */
+export const RELAY_SECRET = 'CONDITIONER_RELAY'
+
+/** masond's loopback relay as this start runs it: its port and bearer token, new at each start. */
+export interface RelayEndpoint {
+  port: number
+  token: string
+}
+
+/**
+ * The two calls a device shaped through conditioner `id` runs: the engine
+ * sends them to masond's loopback relay, which signs a `merge` shape for
+ * the device's address. `needsAddress` tells the engine so: it lists the
+ * device shapeable only while the phone has a Wi-Fi address and is neither
+ * preparing nor failed, with a `trafficShapingReason` otherwise.
+ */
+export function relayCalls(
+  port: number,
+  id: number,
+): {
+  setTrafficShape: unknown
+  resetTrafficShape: unknown
+  needsAddress: true
+} {
+  const url = `http://127.0.0.1:${port}/conditioners/${id}/devices/\${deviceId}/shape`
+  const headers = { Authorization: `Bearer {{secret:${RELAY_SECRET}}}` }
+  return {
+    setTrafficShape: {
+      method: 'POST',
+      url,
+      headers,
+      body: {
+        mbit: '${mbit}',
+        lossPct: '${lossPct}',
+        latencyMs: '${latencyMs}',
+        jitterMs: '${jitterMs}',
+        direction: '${direction}',
+      },
+    },
+    resetTrafficShape: { method: 'DELETE', url, headers },
+    needsAddress: true,
+  }
+}
+
+/** Whether a configuration shapes any offered device through a conditioner. */
+const usesRelay = (devices: PushedDevice[]): boolean =>
+  devices.some(
+    (device) => device.offered && isConditionerShaping(device.shaping),
+  )
+
 /** `<data>/test-devices/state.json`: the last configuration applied, without its secrets. */
 interface State {
   revision: number
@@ -152,6 +212,7 @@ const asConfig = asObject({
           anthropic: asOptional(asString),
         }),
       ),
+      conditioners: asOptional(asObject(asPushedConditioner)),
     }),
   ),
 })
@@ -249,6 +310,15 @@ export class TestDevicesNode {
       built?: (event: WdaBuilt) => boolean
       /** The tools the WebDriverAgent build runs, and where. */
       wda?: WdaBuildTools
+      /** masond's conditioner relay, once it listens. */
+      relay?: () => RelayEndpoint | undefined
+      /**
+       * The conditioners the relay has addresses shaped on, which the
+       * report sends (`report` adds them): a change is reported.
+       */
+      shapedOn?: () => number[]
+      /** A push was applied (the relay retries a reset it could not do). */
+      applied?: () => void
     },
   ) {
     this.state = this.readState()
@@ -265,6 +335,61 @@ export class TestDevicesNode {
   }
   private home(): string | undefined {
     return this.options.engine()?.home
+  }
+  /** `<data>/test-secrets/conditioners.json`: the conditioners' node keys, which only the relay reads. */
+  get conditionersFile(): string {
+    return path.join(this.secretsDir, 'conditioners.json')
+  }
+
+  /** The conditioners the last push named, by id, from `conditioners.json`. */
+  conditioners(): Record<string, PushedConditioner> {
+    const text = readText(this.conditionersFile)
+    if (text == null) return {}
+    try {
+      return asObject(asPushedConditioner)(JSON.parse(text))
+    } catch {
+      return {}
+    }
+  }
+
+  /** The conditioner a device's applied shaping names, if it is shaped through one. */
+  conditionerOf(device: string): number | undefined {
+    const shaping = this.state?.devices.find(
+      (entry) => entry.id === device && entry.offered,
+    )?.shaping
+    return isConditionerShaping(shaping) ? shaping.conditioner : undefined
+  }
+
+  /**
+   * Writes `shaping.json` with the pushed names (when given; else the
+   * file's own) and, while a device is shaped through a conditioner, this
+   * start's relay token as `CONDITIONER_RELAY`, over any pushed secret of
+   * that name. Answers whether the file exists after.
+   */
+  private writeShapingSecrets(
+    devices: PushedDevice[],
+    pushed?: Record<string, string>,
+  ): boolean {
+    const file = path.join(this.secretsDir, 'shaping.json')
+    let names: Record<string, string> = {}
+    if (pushed != null) names = { ...pushed }
+    else {
+      const text = readText(file)
+      try {
+        if (text != null)
+          names = asObject(asString)(JSON.parse(text) as unknown)
+      } catch {}
+    }
+    delete names[RELAY_SECRET]
+    const relay = this.options.relay?.()
+    if (relay != null && usesRelay(devices)) names[RELAY_SECRET] = relay.token
+    if (Object.keys(names).length === 0) {
+      rmSync(file, { force: true })
+      return false
+    }
+    mkdirSync(this.secretsDir, { recursive: true, mode: 0o700 })
+    writeAtomic(file, JSON.stringify(names))
+    return true
   }
 
   private readState(): State | undefined {
@@ -303,6 +428,17 @@ export class TestDevicesNode {
     const engine = this.options.engine()
     if (engine == null || this.state == null) return
     engine.setPathPrefix(adbDirectory(this.state.adbPath), false)
+    // This start's relay token, before the engine can send a shape.
+    if (usesRelay(this.state.devices)) {
+      const shaping = this.writeShapingSecrets(this.state.devices)
+      if (shaping !== this.state.secretFiles.shaping) {
+        this.state = {
+          ...this.state,
+          secretFiles: { ...this.state.secretFiles, shaping },
+        }
+        writeAtomic(this.statePath, JSON.stringify(this.state) + '\n')
+      }
+    }
     this.rewriteConfig()
   }
 
@@ -358,6 +494,24 @@ export class TestDevicesNode {
     void this.discover(true)
   }
 
+  /** Something the report carries changed (the relay's `shapedOn`): it goes now if it differs. */
+  reportNow(): void {
+    if (this.poll != null) void this.discover(false)
+  }
+
+  /** A device's `trafficShaping`: its own calls, or the relay's for a conditioner (none while the relay is not up). */
+  private trafficShaping(device: PushedDevice): unknown {
+    if (device.shaping == null) return undefined
+    if (!isConditionerShaping(device.shaping)) return device.shaping
+    const relay = this.options.relay?.()
+    return relay == null
+      ? undefined
+      : relayCalls(
+          relay.port,
+          (device.shaping as ConditionerShaping).conditioner,
+        )
+  }
+
   /** `config.json`'s text for a state. */
   configText(state: State): string {
     const shaping = path.join(this.secretsDir, 'shaping.json')
@@ -373,7 +527,9 @@ export class TestDevicesNode {
           ...(device.capabilities == null
             ? {}
             : { capabilities: device.capabilities }),
-          ...(device.shaping == null ? {} : { trafficShaping: device.shaping }),
+          ...(this.trafficShaping(device) == null
+            ? {}
+            : { trafficShaping: this.trafficShaping(device) }),
           ...(device.leaseMaxSeconds == null
             ? {}
             : { leaseMax: seconds(device.leaseMaxSeconds) }),
@@ -454,11 +610,13 @@ export class TestDevicesNode {
     // The secrets this node uses, and only those.
     const secrets = config.secrets ?? {}
     const shaping =
-      secrets.shaping != null &&
-      typeof secrets.shaping === 'object' &&
-      Object.keys(secrets.shaping).length > 0
+      secrets.shaping != null && typeof secrets.shaping === 'object'
         ? (secrets.shaping as Record<string, string>)
-        : undefined
+        : {}
+    const devices = config.devices.map((device) => ({
+      ...device,
+      offered: device.offered !== false,
+    }))
     mkdirSync(this.secretsDir, { recursive: true, mode: 0o700 })
     chmodSync(this.secretsDir, 0o700)
     const secretFile = (name: string, value: string | undefined): boolean => {
@@ -470,11 +628,16 @@ export class TestDevicesNode {
       writeAtomic(file, value)
       return true
     }
+    // The conditioners' node keys: the relay's alone, never named by config.json.
+    secretFile(
+      'conditioners.json',
+      secrets.conditioners == null ||
+        Object.keys(secrets.conditioners).length === 0
+        ? undefined
+        : JSON.stringify(secrets.conditioners),
+    )
     const secretFiles = {
-      shaping: secretFile(
-        'shaping.json',
-        shaping == null ? undefined : JSON.stringify(shaping),
-      ),
+      shaping: this.writeShapingSecrets(devices, shaping),
       jev: secretFile('jev.key', secrets.ai?.jev),
       anthropic: secretFile('anthropic.key', secrets.ai?.anthropic),
     }
@@ -499,10 +662,7 @@ export class TestDevicesNode {
     const state: State = {
       revision: config.revision,
       appliedAt: Date.now(),
-      devices: config.devices.map((device) => ({
-        ...device,
-        offered: device.offered !== false,
-      })),
+      devices,
       engine: {
         ...config.engine,
         installAppHosts: config.engine.installAppHosts ?? [],
@@ -529,6 +689,7 @@ export class TestDevicesNode {
     if (adbDirectory(previous?.adbPath) !== adbDirectory(state.adbPath))
       engine.setPathPrefix(adbDirectory(state.adbPath), true)
     if (warning != null) this.options.log(`testDevices: ${warning}`)
+    this.options.applied?.()
     return {
       revision: state.revision,
       appliedAt: state.appliedAt,
@@ -909,6 +1070,50 @@ export class TestDevicesNode {
     }
     if (this.options.built?.(event) !== true)
       log('WebDriverAgent: the master is away; it did not hear the build end')
+    if (event.error == null) await this.prepareIphones()
+  }
+
+  /**
+   * After a WebDriverAgent build: each shared iPhone the engine lists as
+   * `failed`, or `ready` with no address, is prepared again at once with
+   * the build, rather than at its next retry. A refusal (the phone is in
+   * use, an engine without the route) is logged and left to the retry.
+   */
+  private async prepareIphones(): Promise<void> {
+    const engine = this.options.engine()
+    if (engine == null) return
+    const offered = new Set(
+      (this.state?.devices ?? [])
+        .filter((device) => device.offered)
+        .map((device) => device.id),
+    )
+    for (const device of (await this.ownDevices()) ?? []) {
+      if (
+        device.platform !== 'ios' ||
+        device.kind !== 'device' ||
+        !offered.has(device.id) ||
+        !(
+          device.prep?.state === 'failed' ||
+          (device.prep?.state === 'ready' && device.address == null)
+        )
+      )
+        continue
+      try {
+        const answer = await engine.admin(
+          'POST',
+          `/v1/devices/${encodeURIComponent(device.id)}/prepare`,
+        )
+        this.options.log(
+          answer.status === 200
+            ? `WebDriverAgent: preparing ${device.id} again with the new build`
+            : `WebDriverAgent: ${device.id} was not prepared again (${answer.status}); its retry will`,
+        )
+      } catch (error) {
+        this.options.log(
+          `WebDriverAgent: ${device.id} was not prepared again: ${(error as Error)?.message ?? String(error)}`,
+        )
+      }
+    }
   }
 
   /** The engine's own devices (no cloud device, no mesh peer's), as the master is told of them. */
@@ -943,6 +1148,45 @@ export class TestDevicesNode {
   }
 
   /**
+   * An Android phone as the engine lists it after reading its Wi-Fi
+   * address and MAC again now (`POST /v1/devices/{id}/address`: one adb
+   * shell, also during a lease). Throws when the engine is not running or
+   * does not answer 200, with its words.
+   */
+  async addressNow(id: string): Promise<DiscoveredDevice> {
+    const engine = this.options.engine()
+    if (engine == null || engine.status().state !== 'running')
+      throw new Error('the engine is not running')
+    const answer = await engine.admin(
+      'POST',
+      `/v1/devices/${encodeURIComponent(id)}/address`,
+    )
+    let body: unknown
+    try {
+      body = JSON.parse(answer.body) as unknown
+    } catch {
+      body = undefined
+    }
+    const object =
+      body != null && typeof body === 'object'
+        ? (body as { device?: unknown; error?: { message?: unknown } })
+        : {}
+    if (answer.status !== 200) {
+      const message = object.error?.message
+      throw new Error(
+        `the engine answered ${answer.status}${typeof message === 'string' ? `: ${message}` : ''}`,
+      )
+    }
+    const device = ownDevices(
+      object.device == null ? [] : [object.device],
+      engine.name,
+    )[0]
+    if (device == null)
+      throw new Error('the engine answered no device it can name')
+    return device
+  }
+
+  /**
    * Reports the engine's devices when they changed (or always, at link up).
    * Never rejects: its callers do not wait for it.
    */
@@ -954,7 +1198,12 @@ export class TestDevicesNode {
       const capture = devices.some(isPhysicalIos)
         ? await this.capturePermission()
         : undefined
-      const text = JSON.stringify({ devices, capture })
+      // A changed address read time alone is not news (reportKey).
+      const text = JSON.stringify({
+        devices: reportKey(devices),
+        capture,
+        shapedOn: this.options.shapedOn?.(),
+      })
       if (!force && text === this.lastReport) return
       if (this.options.report(devices, capture)) this.lastReport = text
     } catch (error) {
@@ -1248,6 +1497,20 @@ function seedDevicesOf(devices: PushedDevice[]): SeedDevice[] {
   }))
 }
 
+/**
+ * What makes a report new: the devices without their address's `readAt`,
+ * which a re-read that finds the same address (or a mock, at every
+ * listing) moves without changing anything the master uses.
+ */
+export const reportKey = (devices: DiscoveredDevice[]): string =>
+  JSON.stringify(
+    devices.map((device) =>
+      device.address == null
+        ? device
+        : { ...device, address: { ...device.address, readAt: undefined } },
+    ),
+  )
+
 /** An object without its undefined fields, as JSON carries it. */
 function definedOnly<T extends object>(value: T | undefined): T | undefined {
   if (value == null) return undefined
@@ -1294,6 +1557,8 @@ export function ownDevices(
           return hold == null ? [] : [hold]
         })
       : []
+    const prep = definedOnly(asDevicePrep(entry.prep))
+    const address = definedOnly(asDeviceAddress(entry.address))
     out.push({
       id,
       ...text('name'),
@@ -1304,6 +1569,8 @@ export function ownDevices(
       ...text('state'),
       ...(lease == null ? {} : { lease }),
       ...(reservations.length === 0 ? {} : { reservations }),
+      ...(prep == null ? {} : { prep }),
+      ...(address == null ? {} : { address }),
     })
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))

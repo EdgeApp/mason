@@ -1,11 +1,19 @@
-// The paired nodes (screen-09-nodes): a card per node with its status, what
-// it runs and reported, and its checklist; Edit as a form sheet (a host has
-// only its name); and Pair a node, the how-to and its fields in a sheet.
+// The paired nodes (screen-09-nodes): a card per node with its kind,
+// platform, type, slots and labels under its name, its status, what it runs
+// and reported, and its checklist; Edit as a form sheet, what it cannot
+// change above its fields (a host has only its name); and Pair a node, the
+// how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
 import { useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
 import {
+  asPairAnswer,
+  CONDITIONER_PORT,
+  isConditionerKey,
+} from '../../../../shared/api/conditioners.js'
+import {
   asNamed,
+  IN_PROCESS,
   nodePath,
   SETUP_LABEL,
   type NodeCard as Node,
@@ -28,6 +36,7 @@ import { useToast } from '../../../ui/Toast.js'
 import {
   CardError,
   CardLoading,
+  ConditionerInstallStep,
   InstallStep,
   listOf,
   NODE_TYPE,
@@ -44,11 +53,31 @@ const OS_NAMES: Record<string, string> = {
   windows: 'Windows',
 }
 
-/** `worker · macos-arm64 · 2 slots · setup, mac-signing`; `disabled` for no slots. */
+/** Its operating system as people write it: `macOS`, `Linux`, `plan9`. */
+const osName = (os: string): string => OS_NAMES[os] ?? os
+
+/** `macOS arm64`, `Linux x64`: the platform it reported; empty before it reports. */
+export const nodePlatform = (node: Node): string =>
+  [
+    node.inventory?.os == null ? '' : osName(node.inventory.os),
+    node.inventory?.arch ?? '',
+  ]
+    .filter((part) => part !== '')
+    .join(' ')
+
+/** A node's kind, the role it was installed as: `Worker` or `Host`. */
+export const nodeKind = (node: Node): string =>
+  node.role === 'host' ? 'Host' : 'Worker'
+
+/**
+ * `worker · macOS arm64 · type macos-arm64 · 2 slots · setup, mac-signing`:
+ * its kind, platform, type, slots (`disabled` for none) and labels.
+ */
 export const nodeSummary = (node: Node): string =>
   [
     node.role,
-    node.type,
+    nodePlatform(node),
+    node.type === '' ? '' : `type ${node.type}`,
     node.role !== 'worker'
       ? ''
       : node.slots === 0
@@ -59,24 +88,79 @@ export const nodeSummary = (node: Node): string =>
     .filter((part) => part !== '')
     .join(' · ')
 
-/** `Mason 0.6.0 · macOS 15.1 arm64 · 120.4 GB free`: what it runs and reported. */
-export const nodeFacts = (node: Node): string[] => {
+/** `macOS 15.1 arm64`: its system, version and architecture; empty with no system. */
+const nodeSystem = (node: Node): string => {
   const inventory = node.inventory
-  const os =
-    inventory?.os == null
-      ? ''
-      : [
-          OS_NAMES[inventory.os] ?? inventory.os,
-          inventory.osVersion ?? '',
-          inventory.arch ?? '',
-        ]
-          .filter((part) => part !== '')
-          .join(' ')
-  return [
+  return inventory?.os == null
+    ? ''
+    : [osName(inventory.os), inventory.osVersion ?? '', inventory.arch ?? '']
+        .filter((part) => part !== '')
+        .join(' ')
+}
+
+/** `Mason 0.6.0 · macOS 15.1 arm64 · 120.4 GB free`: what it runs and reported. */
+export const nodeFacts = (node: Node): string[] =>
+  [
     node.version === '' ? '' : `Mason ${node.version}`,
-    os,
-    inventory?.freeDisk == null ? '' : `${bytes(inventory.freeDisk)} free`,
+    nodeSystem(node),
+    node.inventory?.freeDisk == null
+      ? ''
+      : `${bytes(node.inventory.freeDisk)} free`,
   ].filter((part) => part !== '')
+
+/**
+ * Where the master reaches it: `192.168.1.20:9310`, `[fd00::1]:9310`, or a
+ * NoMac or test-machine node's `nomac:<session>:9310` / `machine:<id>:9310`
+ * as pairing takes it; the master's own in-process worker has no address.
+ */
+export const nodeAddress = (node: Node): string => {
+  if (node.host === IN_PROCESS) return 'This master (in process)'
+  // An IPv6 literal (two or more colons, hex digits, an optional zone), not
+  // a `nomac:` or `machine:` host, which has one colon and letters.
+  const ipv6 = /^[0-9a-f:.]+(%.+)?$/i.test(node.host) && /:.*:/.test(node.host)
+  return `${ipv6 ? `[${node.host}]` : node.host}:${node.port}`
+}
+
+/**
+ * What the edit sheet shows above its fields and cannot change: the kind
+ * (fixed by how the node was installed, and checked at every handshake),
+ * the platform, Mason, the address and the fingerprint; a host's type and
+ * labels too, which it does not take.
+ */
+function NodeAbout({ node }: { node: Node }): JSX.Element {
+  const system = nodeSystem(node)
+  const platform = system === '' ? nodePlatform(node) : system
+  const worker = node.role === 'worker'
+  return (
+    <dl className="m-kv m-kv--sm" aria-label={`About ${node.name}`}>
+      <dt>Kind</dt>
+      <dd>{nodeKind(node)}</dd>
+      <dt>Platform</dt>
+      <dd>{platform === '' ? 'Not reported yet' : platform}</dd>
+      {node.version !== '' && (
+        <>
+          <dt>Mason</dt>
+          <dd className="m-t-mono-sm">{node.version}</dd>
+        </>
+      )}
+      <dt>Address</dt>
+      <dd className="m-t-mono-sm">{nodeAddress(node)}</dd>
+      <dt>Fingerprint</dt>
+      <dd className="m-t-mono-sm">{node.fingerprint}</dd>
+      {!worker && node.type !== '' && (
+        <>
+          <dt>Type</dt>
+          <dd className="m-t-mono-sm">{node.type}</dd>
+        </>
+      )}
+      {!worker && node.labels.length > 0 && (
+        <>
+          <dt>Labels</dt>
+          <dd className="m-t-mono-sm">{node.labels.join(', ')}</dd>
+        </>
+      )}
+    </dl>
+  )
 }
 
 /** Up to six tools and their versions: `node 24.1 · java 21`. */
@@ -207,7 +291,7 @@ export function NodeCard({
   )
 }
 
-/** Edit a node: its name; a worker's type, labels and slots too; or remove it. */
+/** Edit a node: its name; a worker's type, labels and slots too; or remove it. Its kind, platform and address show above, read-only. */
 export function EditNodeSheet({
   node,
   onClose,
@@ -353,6 +437,7 @@ export function EditNodeSheet({
         className="m-stack"
         onSubmit={(e) => void save(e)}
       >
+        {node != null && <NodeAbout node={node} />}
         <TextInput
           label="Name"
           value={form.name}
@@ -403,7 +488,22 @@ export function EditNodeSheet({
   )
 }
 
-/** Pair a node: install it, then its address, key, and optionally its type and labels. */
+/**
+ * A conditioner's address as it is paired: `:10443` appended to a host typed
+ * without a port (a bracketed IPv6 address too); one with a port as typed.
+ */
+export const conditionerAddress = (address: string): string => {
+  const typed = address.trim()
+  return typed.includes(':') && !/^\[[^\]]*\]$/.test(typed)
+    ? typed
+    : `${typed}:${CONDITIONER_PORT}`
+}
+
+/**
+ * Pair a node: install it, then its address, key, and optionally its type
+ * and labels. A `masonudm1:` key pairs a UDM conditioner instead: the sheet
+ * gives the gateway's install command, and asks only its address.
+ */
 export function PairNodeSheet({
   open,
   release,
@@ -418,7 +518,13 @@ export function PairNodeSheet({
   const client = useApi()
   const toast = useToast()
   const submit = useSubmit()
-  const blank = { address: '', key: '', type: '', labels: SETUP_LABEL }
+  const blank = {
+    address: '',
+    key: '',
+    type: '',
+    labels: SETUP_LABEL,
+    bridges: '',
+  }
   const [form, setForm] = useState(blank)
   const [errors, setErrors] = useState<{
     address?: string
@@ -426,6 +532,7 @@ export function PairNodeSheet({
     type?: string
   }>({})
   const dirty = JSON.stringify(form) !== JSON.stringify(blank)
+  const conditioner = isConditionerKey(form.key)
   const close = (): void => {
     setForm(blank)
     setErrors({})
@@ -436,10 +543,14 @@ export function PairNodeSheet({
     event.preventDefault()
     const wrong = {
       ...(form.address.trim() === ''
-        ? { address: 'Enter the node’s address and port.' }
+        ? {
+            address: conditioner
+              ? 'Enter the gateway’s address.'
+              : 'Enter the node’s address and port.',
+          }
         : {}),
       ...(form.key.trim() === '' ? { key: 'Enter the pairing key.' } : {}),
-      ...(form.type !== '' && !NODE_TYPE.test(form.type)
+      ...(!conditioner && form.type !== '' && !NODE_TYPE.test(form.type)
         ? {
             type: 'Up to 64 letters, digits, dots, dashes and underscores.',
           }
@@ -447,19 +558,25 @@ export function PairNodeSheet({
     }
     setErrors(wrong)
     if (Object.keys(wrong).length > 0) return
-    const body: NodePairing = {
-      address: form.address.trim(),
-      key: form.key.trim(),
-      ...(form.type === '' ? {} : { type: form.type }),
-      labels: listOf(form.labels),
-    }
+    // A conditioner pairs with its address and key only.
+    const body: NodePairing = conditioner
+      ? { address: conditionerAddress(form.address), key: form.key.trim() }
+      : {
+          address: form.address.trim(),
+          key: form.key.trim(),
+          ...(form.type === '' ? {} : { type: form.type }),
+          labels: listOf(form.labels),
+        }
     let name: string | undefined
     if (
       await submit.run(async () => {
-        name = (await client.post(NODES_PATH, asNamed, { body })).name
+        name = (await client.post(NODES_PATH, asPairAnswer, { body })).name
       })
     ) {
-      toast({ text: `${name ?? 'The node'} paired`, icon: 'lan' })
+      toast({
+        text: `${name ?? (conditioner ? 'The conditioner' : 'The node')} paired`,
+        icon: 'lan',
+      })
       close()
       onPaired()
     }
@@ -482,23 +599,31 @@ export function PairNodeSheet({
             icon="lan"
             busy={submit.busy}
           >
-            Pair node
+            {conditioner ? 'Pair conditioner' : 'Pair node'}
           </Button>
         </>
       )}
     >
       <p className="m-t-subhead m-secondary m-nodes__flush">
-        Add a node, which Mason can use for building, signing, and testing apps,
-        or any other pipeline tasks. Run the following commands to start Mason
-        on a Linux or macOS computer (Windows coming).
+        {conditioner
+          ? 'Add a UDM conditioner, which shapes the network of the test devices on the gateway’s test networks. Install it on the gateway, then pair it with the key it prints.'
+          : 'Add a node, which Mason can use for building, signing, and testing apps, or any other pipeline tasks. Run the following commands to start Mason on a Linux or macOS computer (Windows coming).'}
       </p>
       <form noValidate id="node-pair" onSubmit={(e) => void pair(e)}>
         <ol className="m-howto">
-          <InstallStep
-            release={release}
-            role="worker"
-            where="On the new computer."
-          />
+          {conditioner ? (
+            <ConditionerInstallStep
+              release={release}
+              bridges={form.bridges}
+              onBridges={(bridges) => setForm({ ...form, bridges })}
+            />
+          ) : (
+            <InstallStep
+              release={release}
+              role="worker"
+              where="On the new computer."
+            />
+          )}
           <li>
             <div>
               <span className="m-t-headline">Pair it here</span>
@@ -510,7 +635,11 @@ export function PairNodeSheet({
                 mono
                 verbatim
                 autoComplete="off"
-                placeholder="192.168.1.20:9310"
+                placeholder={
+                  conditioner
+                    ? `10.10.7.1:${CONDITIONER_PORT}`
+                    : '192.168.1.20:9310'
+                }
                 error={errors.address}
               />
               <TextInput
@@ -524,28 +653,32 @@ export function PairNodeSheet({
                 placeholder="mason1:…"
                 error={errors.key}
               />
-              <TextInput
-                label="Node type"
-                optional
-                value={form.type}
-                onChange={(type) => setForm({ ...form, type })}
-                mono
-                verbatim
-                autoComplete="off"
-                placeholder="linux-x86"
-                help="The type a Masonfile selects it by."
-                error={errors.type}
-              />
-              <TextInput
-                label="Labels"
-                optional
-                value={form.labels}
-                onChange={(labels) => setForm({ ...form, labels })}
-                mono
-                verbatim
-                autoComplete="off"
-                help={`Comma-separated. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
-              />
+              {!conditioner && (
+                <>
+                  <TextInput
+                    label="Node type"
+                    optional
+                    value={form.type}
+                    onChange={(type) => setForm({ ...form, type })}
+                    mono
+                    verbatim
+                    autoComplete="off"
+                    placeholder="linux-x86"
+                    help="The type a Masonfile selects it by."
+                    error={errors.type}
+                  />
+                  <TextInput
+                    label="Labels"
+                    optional
+                    value={form.labels}
+                    onChange={(labels) => setForm({ ...form, labels })}
+                    mono
+                    verbatim
+                    autoComplete="off"
+                    help={`Comma-separated. A node labelled ${SETUP_LABEL} runs setup; a dedicated node leaves it out.`}
+                  />
+                </>
+              )}
               <SubmitError submit={submit} />
             </div>
           </li>

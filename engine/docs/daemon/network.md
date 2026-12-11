@@ -149,6 +149,35 @@ Remote callers never see the config.
 for a device whose host has both calls configured; a hub's merged listing
 carries each hub's own answer.
 
+On Mason's engine each shared physical phone's listing also carries its
+own Wi-Fi `address` (`ipv4`, and on Android `mac`), read over its debug
+connection when the phone is prepared and again while nobody drives it
+([Device preparation](hub.md#device-preparation-masons-engine)). Mason's
+UDM conditioner shapes a phone by that address; a phone without one is
+leasable but cannot be shaped that way. Calls whose `trafficShaping` entry
+has `"needsAddress": true` shape by that address, so for such a device
+`trafficShaping` means it can be shaped now: `true` only while the phone
+has an `address` and is neither `preparing` nor `failed`. Otherwise it is
+left out and `trafficShapingReason` says why (`preparing (address)`, `not
+ready: <reason>`, `no Wi-Fi IPv4 address; join the test network`). That
+is a report, not a gate: a `setTrafficShape` call still goes out, and
+masond's relay does not refuse it because of the preparation state, so a
+phone with a usable address is shaped even while it prepares again. The
+relay refuses (409) when it has no usable address for the phone, the phone
+left the conditioner's network or the gateway does not know it, the
+gateway answers with a warning for the phone's address (`No free slot for
+<ip>`), the device has no conditioner, or the conditioner is not paired
+for the node. Calls without it
+stay `trafficShaping: true` whatever the phone's state. A device the master sets to
+`{"conditioner": <id>}` gets ordinary calls in `config.json`: `POST` and
+`DELETE http://127.0.0.1:<port>/conditioners/<id>/devices/${deviceId}/shape`
+to masond's loopback relay, with `Authorization: Bearer
+{{secret:CONDITIONER_RELAY}}` filled from `secretsFile` and
+`"needsAddress": true`. The relay signs a
+`merge` shape for the device's address, so the engine needs nothing more
+than its usual calls and session-end reset (Mason's docs/api.md, Node
+device configuration).
+
 ## Cleanup at session end
 
 A shaper has no expiry, so maestro-d undoes what a session set. When the

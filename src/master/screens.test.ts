@@ -35,8 +35,12 @@ import { startNode, type RunningNode } from '../node/serve.js'
 import { digest } from '../store.js'
 import { cluster, type Cluster } from '../test/cluster.js'
 import { DF_KEY_ID, DF_SECRET } from '../test/deviceFarmMaster.js'
+import {
+  fakeConditioner,
+  type FakeConditioner,
+} from '../test/fakeConditioner.js'
 import { FakeDeviceFarm } from '../test/fakeDeviceFarm.js'
-import { fakeEngineBinary } from '../test/fakeEngine.js'
+import { fakeEngineBinary, setFakeFrontListing } from '../test/fakeEngine.js'
 import { seedSecret } from '../test/secrets.js'
 import { localOperator } from './roles.js'
 
@@ -525,6 +529,7 @@ describe('Every Mason screen at three widths', function () {
   let gate: string
   let deviceFarm: FakeDeviceFarm | undefined
   let farmEngine: EngineSupervisor | undefined
+  let gateway: FakeConditioner | undefined
   const fixtures: Record<string, string> = {}
   const people: Record<string, number> = {}
   /** One line per capture: screen, width, the page's final address and heading. */
@@ -563,12 +568,72 @@ describe('Every Mason screen at three widths', function () {
       engine: { binary: fakeEngineBinary(path.join(root, 'bin')) },
     })
     host = await c.startHost('host')
+    // The Devices tab's phones in each preparation state, beside the mocks:
+    // ready with its address, not ready with xcodebuild's one line, and no
+    // address with its reason.
+    setFakeFrontListing(path.join(root, 'cluster', 'master-daemon'), [
+      { id: 'mock-1', platform: 'mock' },
+      { id: 'mock-2', platform: 'mock' },
+      ...[
+        {
+          id: '00008110-0006098A02FA801E',
+          name: 'iPhone 13 Pro',
+          platform: 'ios',
+          model: 'iPhone14,2',
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.6.23',
+            source: 'wda',
+            readAt: new Date().toISOString(),
+          },
+        },
+        {
+          id: '00008110-000A1B2C3D4E5F60',
+          name: 'iPhone 15',
+          platform: 'ios',
+          model: 'iPhone15,4',
+          prep: {
+            state: 'failed',
+            step: 'webdriveragent',
+            reason:
+              'Signing for "WebDriverAgentRunner" requires a development team. Select a development team in the Signing & Capabilities editor.',
+          },
+        },
+        {
+          id: '3A181FDJH004WG',
+          name: 'Pixel 8 Black',
+          platform: 'android',
+          model: 'Pixel 8',
+          prep: {
+            state: 'ready',
+            reason: 'no Wi-Fi IPv4 address; join the test network',
+          },
+        },
+      ].map((phone) => ({
+        kind: 'device',
+        state: 'connected',
+        ready: true,
+        available: phone.prep.state === 'ready',
+        ...phone,
+      })),
+    ])
     const master = c.master.master!
     await master.settings.set(localOperator, 'host', {
       origin: origin(host),
       workerOrigin: host.web!.url,
     })
     await master.settings.set(localOperator, 'nodeTypes', { mac: {} })
+    // A paired UDM conditioner shaping one device, read once, for the
+    // Nodes page's UDM conditioners card.
+    gateway = await fakeConditioner()
+    gateway.activeCount = 1
+    const paired = await master.conditioners.pair(
+      localOperator,
+      gateway.address,
+      gateway.key,
+    )
+    master.conditioners.rename(localOperator, paired.id, 'UDM lab')
+    await master.conditioners.poll(paired.id)
     // An `aws` account serving Device Farm on a fake engine attached as
     // serve.ts attaches the master's own, with one closed session this month.
     await master.cloudAccounts.add(localOperator, {
@@ -900,6 +965,7 @@ describe('Every Mason screen at three widths', function () {
     await c?.close()
     await farmEngine?.stop()
     await deviceFarm?.close()
+    await gateway?.stop()
   })
 
   /** A screen's path with its fixtures filled in. */
@@ -1234,6 +1300,34 @@ describe('Every Mason screen at three widths', function () {
       }
     }
     assert.deepEqual(problems, [], problems.join('\n'))
+  })
+
+  it('captures the node edit sheet an admin opens from Nodes', async function () {
+    if (only != null && !only.includes('node-editor')) return this.skip()
+    const [width, height] = WIDTHS[2]!
+    const b = await browser(`screens-node-editor-${width}`, width, height)
+    try {
+      await signIn(b, 'admin', c.master)
+      await b.open(origin(c.master) + prefix + '/nodes')
+      await b.script(settle)
+      const edit = 'article[data-node="mac-mini-1"] button[aria-haspopup]'
+      await until(b, `document.querySelector('${edit}') != null`, edit)
+      await b.tap(edit)
+      await until(
+        b,
+        "document.querySelector('.m-formsheet input') != null",
+        'the edit sheet',
+      )
+      // Let the sheet's entrance finish before the capture.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const file = `node-editor-${width}-${variant}.png`
+      writeFileSync(path.join(artifacts!, file), await b.shot())
+      manifest.push(`${file}\tadmin@master\t/nodes\t${edit} → .m-formsheet`)
+      if (variant !== 'before')
+        assert.deepEqual(JSON.parse(await b.script(SURFACE_CHECK)), [])
+    } finally {
+      await b.close()
+    }
   })
 
   it('slides and drags the slider pills on a real master and host', async function () {

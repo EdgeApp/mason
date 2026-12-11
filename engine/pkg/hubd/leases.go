@@ -105,6 +105,10 @@ type leaseEntry struct {
 	recorded      bool
 	unrecordedEnd string
 	endedBy       *audit.Origin
+	// missedWhy says why a reservation whose start came could not start
+	// (its phone failed preparation, or was still preparing after
+	// reservationPrepWait); "" when its window passed.
+	missedWhy string
 }
 
 // The reasons a lease ends, as the hub logs them; leaseEndEvent names the
@@ -623,7 +627,7 @@ func (t *leaseTable) hasDue() bool {
 // whose earlier lease has ended (the sweeper ends expired leases first),
 // and drops one whose whole window passed before it could start (a hub
 // that was down). The caller holds Server.leaseMu.
-func (t *leaseTable) startDue(removing map[string]bool) (started, missed []*leaseEntry) {
+func (t *leaseTable) startDue(removing map[string]bool, hold func(*leaseEntry, time.Time) (wait bool, fail string)) (started, missed []*leaseEntry) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -633,15 +637,22 @@ func (t *leaseTable) startDue(removing map[string]bool) (started, missed []*leas
 		}
 		for len(list) > 0 && !list[0].starts.After(now) {
 			e := list[0]
-			if !now.Before(e.expires) {
+			wait, fail := false, ""
+			if hold != nil && now.Before(e.expires) {
+				wait, fail = hold(e, now)
+			}
+			if !now.Before(e.expires) || fail != "" {
 				list = list[1:]
 				delete(t.byID, e.id)
 				close(e.ended)
+				e.missedWhy = fail
 				missed = append(missed, e)
 				continue
 			}
-			if t.byDevice[device] != nil {
-				break // its predecessor has not ended yet
+			if t.byDevice[device] != nil || wait {
+				// Its predecessor has not ended yet, or its phone is
+				// preparing or having its address read.
+				break
 			}
 			list = list[1:]
 			e.started.Store(true)
@@ -1106,6 +1117,11 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 // a remote caller sees only the shared pool, and on a hub every entry
 // carries its lease state.
 func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.DeviceInfo {
+	if s.prep != nil {
+		// Every listing shows a phone that appeared; a whole one (no
+		// platform) also shows the ones that went.
+		s.prep.observe(devs, r.URL.Path == "/v1/devices" && r.URL.Query().Get("platform") == "")
+	}
 	return s.visible(devs, daemon.CallerFrom(r.Context()).Remote, r.Header.Get(daemon.HeaderLease))
 }
 
@@ -1149,6 +1165,8 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 			// Booting for a selector lease, or still being released.
 			d.Available = false
 		}
+		// Preparing, failed or under a probe hold: not available.
+		s.annotatePrep(d)
 	}
 }
 
@@ -1675,7 +1693,7 @@ const (
 func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, ttlSec int, claim bootClaim, bind ...func(*leaseEntry)) (*leaseEntry, *daemon.Error) {
 	device := d.ID
 	for range 3 {
-		s.leaseMu.Lock()
+		s.lockOutsideHold(device)
 		old := s.leases.expiredOn(d)
 		if old == nil {
 			defer s.leaseMu.Unlock()
@@ -1711,6 +1729,9 @@ func (s *Server) leaseDevice(remote bool, d daemon.DeviceInfo, holder string, tt
 // which would hold leaseMu, and every other lease call, for seconds.
 func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, holder string, ttlSec int, claim bootClaim) (*leaseEntry, *daemon.Error) {
 	if e := s.admitConfigDevice(remote, d); e != nil {
+		return nil, e
+	}
+	if e := s.prepRefusal(d.ID); e != nil {
 		return nil, e
 	}
 	device := d.ID
@@ -2275,6 +2296,13 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	if pending {
 		return s.endReservationLocked(e, reason)
 	}
+	// A released or expired lease on a phone whose address is due holds
+	// the phone for a read from here; every other end leaves it to the
+	// idle ticker.
+	var read func()
+	if s.prep != nil && (reason == endReleased || reason == endExpired) {
+		read = s.prep.teardownHold(e.device)
+	}
 	s.leases.mu.Lock()
 	key := e.tableKey()
 	s.leases.beginEndingLocked(key, e.avd)
@@ -2311,6 +2339,15 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 		}
 		if e.booted && !e.stopped.Load() {
 			s.dischargeBoot(e.duty(), reason)
+		}
+		if read != nil {
+			// The release's answer does not wait for the read; the hold
+			// keeps the phone from a new lease until it is done.
+			s.teardowns.add()
+			go func() {
+				defer s.teardowns.done()
+				read()
+			}()
 		}
 		s.publishLeaseEnd(e, reason)
 	}
@@ -2448,7 +2485,7 @@ func (s *Server) sweepLeases() {
 	// Then the reservations whose start has come, now that the leases
 	// before them have ended: their teardowns may still run, and dev()
 	// holds the new lease's requests until they are done.
-	started, missed := s.leases.startDue(s.removing)
+	started, missed := s.leases.startDue(s.removing, s.reservationHold)
 	// A missed reservation that held the shutdown of a device an earlier
 	// lease booted passes it on, as a cancel does: to a lease that has
 	// started (one may have in this very sweep) or one starting soon, else
@@ -2472,7 +2509,11 @@ func (s *Server) sweepLeases() {
 		logger.Warn("persisting lease sweep: %v", err)
 	}
 	for _, e := range missed {
-		logger.Info("lease %s: the window of the reservation on %s passed before it could start", e.id, e.device)
+		if e.missedWhy != "" {
+			logger.Info("lease %s: the reservation on %s could not start: %s", e.id, e.device, e.missedWhy)
+		} else {
+			logger.Info("lease %s: the window of the reservation on %s passed before it could start", e.id, e.device)
+		}
 		s.Events().Publish(daemon.Event{Type: "lease.expired", Device: e.device, Message: daemon.HolderName(e.holder)})
 		// It never reaches publishLeaseEnd: its end is recorded here.
 		s.recordLeaseEnd(e, e.device, endExpired)

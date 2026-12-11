@@ -30,6 +30,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -262,6 +263,7 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		mesh.RegisterTransport(hub.ViaRelay, hub.Relay{Socket: o.MeshRelaySocket})
 	}
 	df := newDeviceFarm(mesh)
+	stale, retry := prepareTimings(os.Getenv, func(format string, args ...any) { logger.Warn(format, args...) })
 	srv := daemon.New(daemon.Config{
 		HubProcess: true,
 		// The hub daemon's name, as maestro-d-hub's: its journal is
@@ -284,18 +286,54 @@ func newServer(o Options, key []byte, deps daemon.Deps, ready io.Writer, sink au
 		// masond owns config.json: the engine serves no config API.
 		ConfiguredSharing: configured,
 		NoConfigAPI:       true,
-		WDAFromConfig:     wda,
-		MeshForwarding:    true,
-		HubCluster:        ClusterHandler(mesh, o.Name),
-		CloudAdmin:        df,
-		CloudWording:      &daemon.CloudWording{Unconfigured: DeviceFarmUnconfigured},
-		Audit:             sink,
+		// The engine prepares the phones it shares before they are
+		// leased, and reads their Wi-Fi addresses (hubd/prepare.go).
+		PrepareDevices: true,
+		AddressStale:   stale,
+		PrepareRetry:   retry,
+		WDAFromConfig:  wda,
+		MeshForwarding: true,
+		HubCluster:     ClusterHandler(mesh, o.Name),
+		CloudAdmin:     df,
+		CloudWording:   &daemon.CloudWording{Unconfigured: DeviceFarmUnconfigured},
+		Audit:          sink,
 		// masond limits daemon.log over the admin socket while its logs
 		// are shipped; maestro-d's own daemon has no such route.
 		LogLimit: logger.SizeLimit{},
 	}, deps)
 	df.srv = srv
 	return srv, nil
+}
+
+// The environment variables that shorten the engine's preparation cycle
+// (E8; unset in production): how old an idle phone's address gets before
+// it is read again, and how soon a failed iPhone or a phone without an
+// address is tried again. masond passes them through (ENGINE_ENV).
+const (
+	EnvAddressStaleSec = "MASON_ENGINE_ADDRESS_STALE_SEC"
+	EnvPrepareRetrySec = "MASON_ENGINE_PREPARE_RETRY_SEC"
+)
+
+// minPrepareOverride is the shortest value either variable takes.
+const minPrepareOverride = 30 * time.Second
+
+// prepareTimings reads EnvAddressStaleSec and EnvPrepareRetrySec: whole
+// seconds, at least 30. Anything else is ignored with a warning, and an
+// unset variable keeps the default (zero).
+func prepareTimings(getenv func(string) string, warn func(string, ...any)) (stale, retry time.Duration) {
+	read := func(name string) time.Duration {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return 0
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || time.Duration(n)*time.Second < minPrepareOverride {
+			warn("%s=%q: want whole seconds, at least %d; ignored", name, v, int(minPrepareOverride/time.Second))
+			return 0
+		}
+		return time.Duration(n) * time.Second
+	}
+	return read(EnvAddressStaleSec), read(EnvPrepareRetrySec)
 }
 
 // readKey reads the principal key file: exactly KeySize bytes.

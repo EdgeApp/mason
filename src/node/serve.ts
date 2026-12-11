@@ -82,12 +82,19 @@ import {
 } from './systemLog.js'
 import { LocalTail } from './localTail.js'
 import type { QueueGate } from '../master/logs/ingest.js'
-import { discoveredReport, TestDevicesNode } from './testDevicesConfig.js'
+import {
+  discoveredReport,
+  TestDevicesNode,
+  type RelayEndpoint,
+} from './testDevicesConfig.js'
+import { ConditionerRelay } from './conditionerRelay.js'
 import { recordSeed } from './testDevicesSeed.js'
-import type {
-  CapturePermissionView,
-  DiscoveredDevice,
-  WdaBuilt,
+import {
+  CONDITIONER_SHAPING_FEATURE,
+  type CapturePermissionView,
+  type DiscoveredDevice,
+  type PushedConditioner,
+  type WdaBuilt,
 } from '../shared/api/testDevices.js'
 
 export type Role = 'master' | 'worker' | 'host'
@@ -441,7 +448,10 @@ export async function startNode(
   const cleanup: Array<() => Promise<void> | void> = [
     (): void => lock.release(),
   ]
+  // What hears the stop before any cleanup runs.
+  const closing: Array<() => void> = []
   const close = async (): Promise<void> => {
+    for (const step of closing) step()
     for (const step of cleanup.reverse()) await step()
     cleanup.length = 0
   }
@@ -537,17 +547,55 @@ export async function startNode(
     ) => boolean = (): boolean => false
     // Where a WebDriverAgent build's end goes, the same way.
     let builtTo: (event: WdaBuilt) => boolean = (): boolean => false
-    const testDevicesNode = new TestDevicesNode({
+    // The loopback relay for devices shaped through a UDM conditioner: it
+    // listens before the engine is spawned, so config.json and shaping.json
+    // carry this start's port and token from the engine's first read.
+    const relay: ConditionerRelay | undefined =
+      options.engine == null
+        ? undefined
+        : new ConditionerRelay({
+            dir,
+            credentials: (): Record<string, PushedConditioner> =>
+              testDevicesNode.conditioners(),
+            device: async (id): Promise<DiscoveredDevice | undefined> =>
+              (await testDevicesNode.ownDevices())?.find(
+                (device) => device.id === id,
+              ),
+            addressNow: async (id): Promise<DiscoveredDevice> =>
+              await testDevicesNode.addressNow(id),
+            leases: async () => await engineLeases(engine),
+            activeLeases: async () =>
+              await engineLeases(engine, { active: true }),
+            engineRunning: (): boolean => engine?.status().state === 'running',
+            // The master keeps a conditioner's credentials, and this
+            // node's key there, while the relay has addresses shaped on it.
+            changed: (): void => {
+              testDevicesNode.reportNow()
+            },
+            log,
+          })
+    const testDevicesNode: TestDevicesNode = new TestDevicesNode({
       dir,
       engine: (): EngineSupervisor | undefined => engine,
       report: (devices, capture): boolean => reportTo(devices, capture),
       built: (event): boolean => builtTo(event),
+      relay: (): RelayEndpoint | undefined => relay?.endpoint,
+      shapedOn: (): number[] => relay?.shapedOn() ?? [],
+      applied: (): void => {
+        void relay?.retry()
+      },
       log,
     })
     // A stop ends a running WebDriverAgent build and waits for its cleanup.
     cleanup.push(async () => await testDevicesNode.stop())
     // What builds cut off by the last stop left goes before any build starts.
     void testDevicesNode.recoverWda()
+    if (relay != null) {
+      await relay.listen()
+      cleanup.push(async () => await relay.close())
+      // A lease the engine restores after this stop keeps its shape.
+      closing.push(() => relay.stopping())
+    }
     if (options.engine != null) {
       const saved = savedMeshName(dir)
       const tail = new LocalTail({
@@ -575,12 +623,22 @@ export async function startNode(
             auditPump?.wake()
             tail.engineReady()
             testDevicesNode.ready()
+            // After the engine restored its leases: reset what a lease
+            // that ended while masond was down left shaped.
+            void relay?.startReset()
           },
         },
         log,
       )
       engine = supervisor
       cleanup.push(async () => await supervisor.stop())
+      if (relay != null) {
+        // A lease's end resets its device's conditioner shape.
+        const stopFollowing = supervisor.events((event) => {
+          relay.onEvent(event)
+        })
+        cleanup.push(() => stopFollowing())
+      }
       // Cleanup runs in reverse: the tail stops just before the engine, so
       // nothing reaches it after its SIGTERM.
       cleanup.push(() => tail.stop())
@@ -1031,10 +1089,11 @@ export async function startNode(
       reportTo = (devices, capture): boolean => {
         const current = nodeLinks.current()
         if (current == null || current.closed) return false
-        current.event(
-          'testDevices.discovered',
-          discoveredReport(devices, capture),
-        )
+        current.event('testDevices.discovered', {
+          ...discoveredReport(devices, capture),
+          features: [CONDITIONER_SHAPING_FEATURE],
+          shapedOn: relay?.shapedOn() ?? [],
+        })
         return true
       }
       builtTo = (event): boolean => {
@@ -1107,10 +1166,10 @@ export async function startNode(
       // The master's own engine is configured under its fingerprint, in process.
       if (engine != null) {
         reportTo = (devices, capture): boolean => {
-          running.nodeDevices.discovered(
-            identity.fingerprint,
-            discoveredReport(devices, capture),
-          )
+          running.nodeDevices.discovered(identity.fingerprint, {
+            ...discoveredReport(devices, capture),
+            shapedOn: relay?.shapedOn() ?? [],
+          })
           return true
         }
         builtTo = (event): boolean => {
@@ -1278,6 +1337,31 @@ export async function startNode(
     await close()
     throw error
   }
+}
+
+/**
+ * The devices the engine's own leases hold, asked now; undefined unless it
+ * answers 200. `active`: only its started leases, not its reservations
+ * that have not begun.
+ */
+export async function engineLeases(
+  engine: EngineSupervisor | undefined,
+  options: { active?: boolean } = {},
+): Promise<string[] | undefined> {
+  if (engine == null || engine.status().state !== 'running') return undefined
+  const answer = await engine.admin('GET', '/v1/leases', {
+    headers: { 'Cache-Control': 'no-cache' },
+  })
+  if (answer.status !== 200) return undefined
+  const body = JSON.parse(answer.body) as {
+    leases?: Array<{ device?: unknown; state?: unknown }>
+  }
+  return (body.leases ?? []).flatMap((lease) =>
+    typeof lease.device === 'string' &&
+    (options.active !== true || lease.state === 'active')
+      ? [lease.device]
+      : [],
+  )
 }
 
 /**

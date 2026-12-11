@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs the conditioner from the release this launcher belongs to, with the gateway's python3 and
+# only that release's lib/ on the module path. The path is resolved physically, so a running
+# service keeps importing from its own release while `current` is repointed at another.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+PYTHONPATH="$here/lib"
+export PYTHONPATH
+exec python3 -m mason_udm_conditioner "$@"

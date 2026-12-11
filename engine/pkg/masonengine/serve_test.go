@@ -69,6 +69,8 @@ type engine struct {
 	stdin *io.PipeWriter
 	mu    sync.Mutex
 	boots []string
+	// extra are listed beside testDevices.
+	extra []daemon.DeviceInfo
 }
 
 func (e *engine) booted() []string {
@@ -104,7 +106,10 @@ func startEngine(t *testing.T, mutate func(*Options), mode string) *engine {
 			Version: "test",
 			ListDevices: func(platform string) []daemon.DeviceInfo {
 				var out []daemon.DeviceInfo
-				for _, d := range testDevices {
+				e.mu.Lock()
+				all := append(append([]daemon.DeviceInfo(nil), testDevices...), e.extra...)
+				e.mu.Unlock()
+				for _, d := range all {
 					if platform == "" || d.Platform == platform {
 						out = append(out, d)
 					}
@@ -118,6 +123,10 @@ func startEngine(t *testing.T, mutate func(*Options), mode string) *engine {
 				return "booted-" + name, nil
 			},
 			ShutdownDevice: func(daemon.DeviceInfo) error { return nil },
+			// The phones are mocks (MAESTRO_D_MOCK_DEVICES): never prepared.
+			MockProps: func(id string) (daemon.MockProps, bool) {
+				return daemon.MockProps{}, strings.HasPrefix(id, "mock-")
+			},
 			// Cloud devices (devicefarm_test.go) are driven by a mock.
 			NewRemoteDriver: func(context.Context, string, map[string]any) (daemon.RemoteDriver, daemon.DriverInfo, error) {
 				return &daemontest.RemoteDriver{Driver: mock.New(mock.Config{Platform: "android"})},
@@ -682,6 +691,8 @@ func startAuditEngine(t *testing.T) *engine {
 					{ID: "mock-2", Name: "Pixel Two", Model: "Pixel 8", Platform: "android", Kind: "device", Ready: true, State: "device"},
 				}
 			},
+			// Both are mocks: never prepared.
+			MockProps: func(id string) (daemon.MockProps, bool) { return daemon.MockProps{}, strings.HasPrefix(id, "mock-") },
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -904,5 +915,91 @@ func TestServe_MeshRelaySocket(t *testing.T) {
 			}
 			t.Logf("--mesh-relay-socket %t: a peer via relay: %q", withFlag, got)
 		})
+	}
+}
+
+// The engine prepares the physical phones config.json shares, with the
+// overrides of its preparation timings; mocks and the computer are never
+// prepared, and the prepare route needs testDevices.manage on the front
+// socket.
+func TestServe_PreparesSharedPhones(t *testing.T) {
+	t.Setenv(EnvAddressStaleSec, "120")
+	t.Setenv(EnvPrepareRetrySec, "10")
+	e := startEngine(t, nil, "")
+	e.mu.Lock()
+	e.extra = []daemon.DeviceInfo{{ID: "R5CTPREP01", Name: "Lab Pixel", Platform: "android", Kind: "device", Ready: true, State: "device"}}
+	e.mu.Unlock()
+	e.ready()
+	if err := os.WriteFile(filepath.Join(e.opts.Home, "config.json"), []byte(`{"hubDevices": [{"id": "mock-1"}, {"id": "R5CTPREP01"}, {"id": "mac"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prepOf := func(id string) map[string]any {
+		devs, _ := e.admin("GET", "/v1/devices", nil).body["devices"].([]any)
+		for _, d := range devs {
+			if m := d.(map[string]any); m["id"] == id+"@scratch" {
+				p, _ := m["prep"].(map[string]any)
+				return p
+			}
+		}
+		return nil
+	}
+	var prep map[string]any
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if prep = prepOf("R5CTPREP01"); prep != nil && prep["state"] == "ready" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// No adb device has that serial: ready, without an address, leasable.
+	if prep == nil || prep["state"] != "ready" || !strings.HasPrefix(fmt.Sprint(prep["reason"]), "adb: ") {
+		t.Fatalf("prep %v", prep)
+	}
+	for _, id := range []string{"mock-1", daemon.ComputerID} {
+		if p := prepOf(id); p != nil {
+			t.Fatalf("%s prepared: %v", id, p)
+		}
+	}
+	a := e.front("POST", "/v1/leases", map[string]any{"device": "R5CTPREP01", "ttlSec": 60})
+	if a.status != 200 {
+		t.Fatalf("lease: %+v", a)
+	}
+	if a := e.front("POST", "/v1/devices/R5CTPREP01/prepare", nil); a.status != 403 {
+		t.Fatalf("prepare without manage: %+v", a)
+	}
+	manage := e.header("key:1", "admin", daemon.PermTestDevicesRead, daemon.PermTestDevicesManage)
+	if a := e.call(e.opts.FrontSocket, "POST", "/v1/devices/R5CTPREP01/prepare", manage, nil); a.status != 409 || a.message() != "device R5CTPREP01 is in use" {
+		t.Fatalf("prepare a leased phone: %+v", a)
+	}
+	if a := e.admin("POST", "/v1/devices/mock-1/prepare", nil); a.status != 400 || a.message() != "device mock-1 is not prepared" {
+		t.Fatalf("prepare a mock: %+v", a)
+	}
+	log, _ := os.ReadFile(filepath.Join(daemon.HubRunDir(), "daemon.log"))
+	for _, want := range []string{EnvPrepareRetrySec + `="10": want whole seconds, at least 30; ignored`,
+		"prepares its shared phones (address read again after 2m0s idle, retried every 5m0s)"} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("daemon.log lacks %q", want)
+		}
+	}
+}
+
+func TestPrepareTimings(t *testing.T) {
+	for _, c := range []struct {
+		stale, retry string
+		want         [2]time.Duration
+		warnings     int
+	}{
+		{"", "", [2]time.Duration{}, 0},
+		{"120", "60", [2]time.Duration{2 * time.Minute, time.Minute}, 0},
+		{"30", " 45 ", [2]time.Duration{30 * time.Second, 45 * time.Second}, 0},
+		{"29", "abc", [2]time.Duration{}, 2},
+		{"-5", "1.5", [2]time.Duration{}, 2},
+	} {
+		env := map[string]string{EnvAddressStaleSec: c.stale, EnvPrepareRetrySec: c.retry}
+		var warned []string
+		stale, retry := prepareTimings(func(k string) string { return env[k] }, func(f string, a ...any) { warned = append(warned, fmt.Sprintf(f, a...)) })
+		if stale != c.want[0] || retry != c.want[1] || len(warned) != c.warnings {
+			t.Errorf("%q %q: %v %v %v", c.stale, c.retry, stale, retry, warned)
+		}
 	}
 }

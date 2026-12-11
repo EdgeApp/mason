@@ -109,9 +109,12 @@ func ConfigDescription(cfg *netshape.Config, d DeviceInfo) string {
 }
 
 // ApplyDeviceConfig sets, from the device config, each device's
-// description, capabilities and trafficShaping (whether this host can shape it). Each
+// description, capabilities and trafficShaping (whether this host can shape it now). Each
 // comes from the first of the device's entries that has one (see
-// configEntries), as the session's shaper picks its calls. A config that
+// configEntries), as the session's shaper picks its calls. For calls that
+// need the phone's Wi-Fi address, trafficShaping is reported only while
+// ShapingBlocked finds nothing, and trafficShapingReason says what it
+// found; this is a listing report, and the calls are made regardless. A config that
 // cannot be read sets neither, and is logged once per problem: listings
 // are polled, the shaping commands answer USAGE.
 func (s *Server) ApplyDeviceConfig(devs []DeviceInfo) {
@@ -131,16 +134,72 @@ func (s *Server) ApplyDeviceConfig(devs []DeviceInfo) {
 		}
 		shapingWarned.Delete(path)
 	}
+	prepSource, _ := s.cfg.Hub.(PrepSource)
 	for i := range devs {
 		dev := &devs[i]
-		dev.TrafficShaping, dev.Description, dev.Capabilities = false, ConfigDescription(cfg, *dev), nil
+		dev.TrafficShaping, dev.TrafficShapingReason, dev.Description, dev.Capabilities = false, "", ConfigDescription(cfg, *dev), nil
+		needsAddress := false
 		for _, e := range configEntries(cfg, *dev) {
-			dev.TrafficShaping = dev.TrafficShaping || e.Shapeable()
+			if e.Shapeable() && !dev.TrafficShaping {
+				// The shaper's calls: the first entry with both.
+				dev.TrafficShaping, needsAddress = true, e.NeedsAddress
+			}
 			if dev.Capabilities == nil {
 				dev.Capabilities = e.Capabilities
 			}
 		}
+		if needsAddress {
+			prep, addr := dev.Prep, dev.Address
+			if prep == nil && addr == nil && prepSource != nil {
+				// An answer the hub did not annotate (attach, boot).
+				prep, addr = prepSource.ShapingPrep(dev.ID)
+			}
+			if reason := ShapingBlocked(prep, addr); reason != "" {
+				dev.TrafficShaping, dev.TrafficShapingReason = false, reason
+			}
+		}
 	}
+}
+
+// PrepSource is a Hub that prepares shared phones (Mason's engine): a
+// device's prep and Wi-Fi address, as its listing carries them.
+type PrepSource interface {
+	ShapingPrep(id string) (*DevicePrep, *DeviceAddress)
+}
+
+// NoAddressReason is ShapingBlocked's reason for a phone with no Wi-Fi
+// address and no preparation reason for it.
+const NoAddressReason = "no Wi-Fi IPv4 address read yet"
+
+// NotConnectedReason is the config listing's reason for a needsAddress
+// device that is not connected and has no Wi-Fi address kept: the address
+// is read once it connects.
+const NotConnectedReason = "not connected"
+
+// ShapingBlocked is why a listing reports a device whose shaping calls need
+// its Wi-Fi address (config.json's needsAddress, which masond writes for a
+// phone shaped through a UDM conditioner) as not shapeable now: it is
+// preparing, its preparation failed, or it has no IPv4 address. "" when
+// none applies. It gates nothing: the calls are made, and the relay decides.
+func ShapingBlocked(prep *DevicePrep, addr *DeviceAddress) string {
+	switch {
+	case prep != nil && prep.State == PrepPreparing:
+		if prep.Step != "" {
+			return "preparing (" + prep.Step + ")"
+		}
+		return "preparing"
+	case prep != nil && prep.State == PrepFailed:
+		if prep.Reason != "" {
+			return "not ready: " + prep.Reason
+		}
+		return "not ready"
+	case addr == nil || addr.IPv4 == "":
+		if prep != nil && prep.Reason != "" {
+			return prep.Reason
+		}
+		return NoAddressReason
+	}
+	return ""
 }
 
 // withDeviceConfig is applyDeviceConfig for one device.

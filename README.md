@@ -73,6 +73,22 @@ this same release on them.
   updates it to the latest release (or `--version <x.y.z>`), never to an older
   one, keeping the release that ran before. `… | bash -s -- --cli uninstall`
   removes it; an uninstall removes only the links into its own install.
+- `… | bash -s -- udm-conditioner --ifaces br5:test1,br6:test2`, run on a
+  UniFi Dream Machine Pro, installs Mason's UDM conditioner (per-device
+  network shaping on the gateway's test VLANs; see
+  [udm-conditioner/README.md](udm-conditioner/README.md)) from the release's
+  `mason-udm-conditioner-<version>-any.tar.gz`, checked against
+  `SHA256SUMS.udm`. It holds no Python: the gateway's `python3` runs it. It
+  lives in `/persistent/mason-udm-conditioner`, migrates a 1.x
+  `udm-conditioner`, and ends by printing a `masonudm1:` pairing key. Running
+  it again upgrades in place, keeping the certificate, the pairing and the
+  active shapes. The service survives a UniFi OS update by itself: an update
+  keeps `/etc/systemd/system` and `/persistent`. When the gateway has
+  `/data/on_boot.d` (unifi-common's on-boot runner), it also installs a hook
+  there that puts the service back at boot should an update ever remove it;
+  without one, re-run the command if that happens.
+  `… | bash -s -- uninstall udm-conditioner` removes the service and the hook
+  and keeps `/persistent/mason-udm-conditioner`.
 
 ### A worker on the master's computer
 
@@ -167,6 +183,30 @@ mason nodes add --address 192.168.1.20:9310 --key mason1:…
 mason nodes set second --type mac-xcode --label setup --label apple-signing --slots 2
 mason settings set host --file host.json     # {"origin": "https://builds.example.test"}
 ```
+
+### A UDM conditioner
+
+A UniFi Dream Machine Pro that shapes the test phones' Wi-Fi traffic is paired
+the same way. `install.sh udm-conditioner` (Installing, above) ends by printing
+a `masonudm1:` key; paste it into **Admin → Nodes → Pair a node**, which shows
+the install command to run on the gateway first, or run:
+
+```sh
+mason nodes add --address 10.10.7.1:10443 --key masonudm1:…
+mason conditioners list
+```
+
+The master pairs it over HTTPS pinned to the key's certificate and keeps the
+root key both sides derived; the gateway then answers only signed requests,
+except an unsigned `GET /v1/health`. It appears on the Nodes page as a UDM
+conditioner with its version, interfaces and devices shaped, where it is
+renamed or removed (`mason conditioners rename|remove`; removal is refused
+while devices use it). A shared phone's **Traffic shaping** in the Test
+devices page's Nodes tab can then be **UDM conditioner**: `mason device <id>
+setTrafficShape --latencyMs 100` (or the REST and JavaScript equivalents)
+shapes exactly that phone's Wi-Fi address, and releasing the lease clears it
+(docs/api.md, Node device configuration). Each node shapes with its own key
+derived from the conditioner's, which it gets in its configuration push.
 
 A stage runs on a node that matches its `on` selector: the node's type, OS and
 architecture, and every label the selector names. A node's name, type, labels

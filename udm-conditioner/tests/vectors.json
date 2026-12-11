@@ -1,0 +1,95 @@
+{
+  "comment": "Fixed inputs and the values both sides must derive from them. Binary values are base64url without padding. Python's tests/test_auth.py and TypeScript's src/conditioner/sign.test.ts both check these.",
+  "hkdf": [
+    {
+      "comment": "RFC 5869 test case 1",
+      "ikm": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCw",
+      "salt": "AAECAwQFBgcICQoLDA",
+      "info": "8PHy8_T19vf4-Q",
+      "length": 42,
+      "okm": "PLJfJfqs1XqQQ09k0DYvKi0tCpDPGlpMXbAtVuzExb80AHII1biHGFhl"
+    },
+    {
+      "comment": "empty salt, as the node key uses",
+      "ikm": "T13Pdsjmmokz6yfLDVSa5HooPW4ui9GeYSAMYdePol8",
+      "salt": "",
+      "info": "bWFzb24tdWRtLW5vZGUtdjE6Ym05a1pTMW1hVzVuWlhKd2NtbHVkQzFtYjNJdGRHVnpkSE0",
+      "length": 32,
+      "okm": "SqAF58AoCouRxOlfQpfi_YpAfS1xXJXOvPzB-gQq1So"
+    }
+  ],
+  "pairing": {
+    "certHash": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM",
+    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "key": "masonudm1:ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "masterId": "Zm9yLXRlc3Qtb25seS1tYXN0ZXItZmluZ2VycHJpbnQ",
+    "masterNonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+    "conditionerNonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+    "pairingMac": "hVb9rPRySUp2VzpEGTs6cm-2VkQAMeJOea-ranagEuA",
+    "rootKey": "T13Pdsjmmokz6yfLDVSa5HooPW4ui9GeYSAMYdePol8",
+    "proof": "BDfIVy998getkkabT9-idfaY4TxfiKB-pimr8myZgB4"
+  },
+  "nodeKeys": [
+    {
+      "keyId": "bm9kZS1maW5nZXJwcmludC1mb3ItdGVzdHM",
+      "key": "SqAF58AoCouRxOlfQpfi_YpAfS1xXJXOvPzB-gQq1So"
+    }
+  ],
+  "requests": [
+    {
+      "keyId": "master",
+      "key": "T13Pdsjmmokz6yfLDVSa5HooPW4ui9GeYSAMYdePol8",
+      "method": "GET",
+      "path": "/v1/shape",
+      "time": "1764979200000",
+      "nonce": "AAECAwQFBgcICQoLDA0ODw",
+      "body": "",
+      "canonical": "mason-udm-v1\nGET\n/v1/shape\n1764979200000\nAAECAwQFBgcICQoLDA0ODw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "v1=3V3Jffp_moWsHw-nUds_eYYW8r9EjgbybWBKZc_cOa4"
+    },
+    {
+      "keyId": "master",
+      "key": "T13Pdsjmmokz6yfLDVSa5HooPW4ui9GeYSAMYdePol8",
+      "method": "POST",
+      "path": "/v1/shape",
+      "time": "1764979200001",
+      "nonce": "EBESExQVFhcYGRobHB0eHw",
+      "body": "{\"merge\":true,\"shapes\":[{\"ip\":\"10.10.5.20\",\"latencyMs\":100}]}",
+      "canonical": "mason-udm-v1\nPOST\n/v1/shape\n1764979200001\nEBESExQVFhcYGRobHB0eHw\n934691e11328b7a7908edfdbfeeb937a78ef2a03891880c00aa1dff76a877ffa",
+      "signature": "v1=zcL2IYZ8c60O-WxxjSnxTPOpid4e_Dprid87bIdxXIE"
+    },
+    {
+      "keyId": "master",
+      "key": "T13Pdsjmmokz6yfLDVSa5HooPW4ui9GeYSAMYdePol8",
+      "method": "PUT",
+      "path": "/v1/keys",
+      "time": "1764979200002",
+      "nonce": "ICEiIyQlJicoKSorLC0uLw",
+      "body": "{\"keyIds\":[\"bm9kZS1maW5nZXJwcmludC1mb3ItdGVzdHM\"]}",
+      "canonical": "mason-udm-v1\nPUT\n/v1/keys\n1764979200002\nICEiIyQlJicoKSorLC0uLw\nabfbf7949fd1ed98c33510d582e374dd09b750557f971edbf39c58c9cdac1727",
+      "signature": "v1=k23ZftytrNgxJkE1zgAMEJxKpfLiVyGT3aD497g4w9c"
+    },
+    {
+      "keyId": "bm9kZS1maW5nZXJwcmludC1mb3ItdGVzdHM",
+      "key": "SqAF58AoCouRxOlfQpfi_YpAfS1xXJXOvPzB-gQq1So",
+      "method": "GET",
+      "path": "/v1/history?limit=5",
+      "time": "1764979200003",
+      "nonce": "MDEyMzQ1Njc4OTo7PD0-Pw",
+      "body": "",
+      "canonical": "mason-udm-v1\nGET\n/v1/history?limit=5\n1764979200003\nMDEyMzQ1Njc4OTo7PD0-Pw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "v1=w6EQdXXCvDce0OiLtzZ3Oq6XNyv7fEE4HizDrE_mnGg"
+    },
+    {
+      "keyId": "bm9kZS1maW5nZXJwcmludC1mb3ItdGVzdHM",
+      "key": "SqAF58AoCouRxOlfQpfi_YpAfS1xXJXOvPzB-gQq1So",
+      "method": "DELETE",
+      "path": "/v1/shape",
+      "time": "1764979200004",
+      "nonce": "QEFCQ0RFRkdISUpLTE1OTw",
+      "body": "",
+      "canonical": "mason-udm-v1\nDELETE\n/v1/shape\n1764979200004\nQEFCQ0RFRkdISUpLTE1OTw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "v1=I12Z1djl0CcWfdhDh5euwSVhqIOBTmnBJQREJ_5uK78"
+    }
+  ]
+}

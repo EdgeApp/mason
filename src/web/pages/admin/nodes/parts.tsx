@@ -178,6 +178,102 @@ export function InstallStep({
   )
 }
 
+/** One `bridge[:label]` entry of a conditioner's `--ifaces`. */
+const BRIDGE = /^[A-Za-z0-9_.-]{1,15}(?::[A-Za-z0-9_.-]{1,64})?$/
+
+/**
+ * The Test network bridges field as setup checks `--ifaces`: comma-separated
+ * `bridge[:label]` entries, the main LAN's `br0` refused. Its entries joined
+ * with commas, or why they are wrong; empty is no bridges (an upgrade).
+ */
+export function conditionerBridges(
+  text: string,
+): { bridges: string } | { error: string } {
+  const entries = text
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '')
+  const wrong = entries.find((entry) => !BRIDGE.test(entry))
+  if (wrong != null)
+    return {
+      error: `“${wrong}” is not a bridge[:label] entry, like br5:test1: a bridge name of up to 15 letters, digits, dots, dashes and underscores, then an optional label.`,
+    }
+  if (entries.some((entry) => entry.split(':')[0] === 'br0'))
+    return {
+      error:
+        'br0 is the main LAN, which the conditioner never shapes: name only the test networks’ bridges.',
+    }
+  return { bridges: entries.join(',') }
+}
+
+/** The one line that installs or upgrades the UDM conditioner from the master's release, shaping `bridges` when given. */
+export const conditionerInstallCommand = (
+  release: { repository: string; version: string },
+  bridges: string,
+): string =>
+  `curl -fsSL https://github.com/${release.repository}/releases/download/v${release.version}/install.sh | bash -s -- --version ${release.version} udm-conditioner${bridges === '' ? '' : ` --ifaces '${bridges}'`}`
+
+/** The how-to's first step for a `masonudm1:` key: install the conditioner on the gateway. */
+export function ConditionerInstallStep({
+  release,
+  bridges,
+  onBridges,
+}: {
+  release: Release
+  /** The Test network bridges field, as typed. */
+  bridges: string
+  onBridges: (bridges: string) => void
+}): JSX.Element {
+  const checked = conditionerBridges(bridges)
+  return (
+    <li>
+      <div>
+        <span className="m-t-headline">Install the conditioner</span>
+        {release == null ? (
+          <p className="m-t-subhead m-secondary m-nodes__flush">
+            This master runs no GitHub release of Mason, so there is no install
+            command to give.
+          </p>
+        ) : (
+          <>
+            <span className="m-t-subhead m-secondary">
+              On the gateway (UDM Pro), signed in over SSH as root. It installs
+              the conditioner {release.version}, the master’s version, from
+              GitHub, and starts it as a systemd service. It runs as root, so it
+              asks for no password.
+            </span>
+            <TextInput
+              label="Test network bridges"
+              optional
+              value={bridges}
+              onChange={onBridges}
+              mono
+              verbatim
+              autoComplete="off"
+              placeholder="br5:test1,br6:test2"
+              help="bridge[:label], comma-separated: the test networks the conditioner shapes."
+              error={'error' in checked ? checked.error : undefined}
+            />
+            <CopyField
+              block
+              value={conditionerInstallCommand(
+                release,
+                'bridges' in checked ? checked.bridges : '',
+              )}
+              name="the conditioner install command"
+            />
+            <span className="m-t-subhead m-secondary">
+              A first install needs the bridges. Leave the field empty to
+              upgrade a gateway that already runs the conditioner, 1.x included:
+              setup keeps its interfaces. It prints the pairing key.
+            </span>
+          </>
+        )}
+      </div>
+    </li>
+  )
+}
+
 /** A host's DNS name, from its record and domain. */
 export const dnsName = (machine: CloudMachine): string | undefined =>
   machine.dns_domain == null || machine.dns_name == null

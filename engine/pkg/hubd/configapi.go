@@ -51,7 +51,21 @@ func configDeviceRow(id string, entry netshape.Device, listed bool) daemon.HubCo
 
 func (s *Server) configRow(cfg *netshape.Config, id string, devices []daemon.DeviceInfo) daemon.HubConfigDevice {
 	d, listed := listedConfigDevice(id, devices)
-	row := configDeviceRow(id, cfg.Devices[id], listed)
+	entry := cfg.Devices[id]
+	row := configDeviceRow(id, entry, listed)
+	if row.TrafficShaping && entry.NeedsAddress {
+		// Shapeable now, as the device listing says (daemon.ShapingBlocked).
+		prep, addr, _ := s.prepFor(d.ID)
+		reason := daemon.ShapingBlocked(prep, addr)
+		if !listed && (addr == nil || addr.IPv4 == "") {
+			// Not here and no address kept: whatever a not yet dropped
+			// preparation record says, the phone is simply not connected.
+			reason = daemon.NotConnectedReason
+		}
+		if reason != "" {
+			row.TrafficShaping, row.TrafficShapingReason = false, reason
+		}
+	}
 	row.Reservations = s.leases.reservations(d.ID)
 	if l, ok := s.leases.liveFor(s.leases.deviceKey(d)); ok {
 		row.Lease = &daemon.DeviceLease{Holder: l.Holder, Label: l.Label, Description: l.Description, StartsAt: l.StartsAt, ExpiresAt: l.ExpiresAt}
@@ -167,7 +181,7 @@ func (s *Server) publishLeaseEnd(e *leaseEntry, reason string) {
 	if device == "" && e.avd != "" {
 		device = daemon.AVDPrefix + strings.TrimPrefix(e.avd, "android:")
 	}
-	event := daemon.Event{Type: leaseEndEvent(reason), Device: device, Message: daemon.HolderName(e.holder)}
+	event := daemon.Event{Type: leaseEndEvent(reason), Device: device, Message: daemon.HolderName(e.holder), LeaseStarted: e.started.Load()}
 	if reason == endRemoved {
 		event.Reason = reason
 	}

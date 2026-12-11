@@ -13,7 +13,16 @@ import {
   type Harness,
   type Reply,
 } from '../../test/render.js'
-import { duration, nodeOf, startsAt, typeOf } from './DevicesTab.js'
+import {
+  age,
+  duration,
+  nodeOf,
+  prepChip,
+  prepPollMs,
+  prepTiming,
+  startsAt,
+  typeOf,
+} from './DevicesTab.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
@@ -638,6 +647,301 @@ describe('Test devices', () => {
     })
   })
 
+  describe('preparation', () => {
+    const minutesAgo = (minutes: number): string =>
+      new Date(Date.now() - minutes * 60_000).toISOString()
+    /** Five shared phones, one per preparation chip, and a mock with none. */
+    const prepared = (): unknown => ({
+      ok: true,
+      devices: [
+        {
+          id: 'ip@k',
+          hub: 'k',
+          localId: 'ip',
+          platform: 'ios',
+          kind: 'device',
+          name: 'iPhone 13 Pro',
+          ready: true,
+          prep: { state: 'preparing', step: 'webdriveragent' },
+        },
+        {
+          id: 'ip2@k',
+          hub: 'k',
+          localId: 'ip2',
+          platform: 'ios',
+          kind: 'device',
+          name: 'iPhone 15',
+          ready: true,
+          available: false,
+          prep: { state: 'preparing', step: 'address' },
+        },
+        {
+          id: 'mf@k',
+          hub: 'k',
+          localId: 'mf',
+          platform: 'mock',
+          name: 'mock-failed',
+          ready: true,
+          available: true,
+          prep: {
+            state: 'failed',
+            step: 'webdriveragent',
+            reason: 'developer profile not trusted',
+          },
+        },
+        {
+          id: 'px@k',
+          hub: 'k',
+          localId: 'px',
+          platform: 'android',
+          kind: 'device',
+          name: 'Pixel 8 Black',
+          ready: true,
+          available: true,
+          prep: {
+            state: 'ready',
+            reason: 'no Wi-Fi IPv4 address; join the test network',
+          },
+        },
+        {
+          id: 'gs@k',
+          hub: 'k',
+          localId: 'gs',
+          platform: 'android',
+          kind: 'device',
+          name: 'Galaxy S23',
+          ready: true,
+          available: true,
+          prep: { state: 'ready' },
+          address: {
+            ipv4: '10.10.5.23',
+            source: 'adb',
+            readAt: minutesAgo(4),
+          },
+        },
+        {
+          id: 'm-9@k',
+          hub: 'k',
+          localId: 'm-9',
+          platform: 'mock',
+          name: 'm-9',
+          ready: true,
+          available: true,
+        },
+      ],
+    })
+
+    it('shows each phone’s chip: preparing with its step, not ready, no address, or its address with its age', async () => {
+      open('manager', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+      })
+      await table()
+      await until(() => row('gs@k').textContent!.includes('10.10.5.23'))
+      assert.match(row('ip@k').textContent!, /Preparing — WebDriverAgent/)
+      assert.match(row('ip@k').textContent!, /Preparing(?! —)/)
+      assert.match(row('ip2@k').textContent!, /Preparing — address/)
+      assert.match(
+        row('mf@k').textContent!,
+        /Not ready: developer profile not trusted/,
+      )
+      assert.match(
+        row('px@k').textContent!,
+        /No address: no Wi-Fi IPv4 address; join the test network/,
+      )
+      assert.match(row('gs@k').textContent!, /10\.10\.5\.23 · read 4 m ago/)
+      assert.equal(row('m-9@k').querySelector('.m-testdevices__prep'), null)
+      const has = (name: string): boolean =>
+        screen.queryByRole('button', { name }) != null
+      // Retry on the not-ready and the no-address chips only.
+      assert.equal(has('Retry preparing mock-failed'), true)
+      assert.equal(has('Retry preparing Pixel 8 Black'), true)
+      assert.equal(has('Retry preparing iPhone 13 Pro'), false)
+      assert.equal(has('Retry preparing Galaxy S23'), false)
+      // The phone without an address is still leasable; a preparing one
+      // and the failed one are not, whatever the listing says of them.
+      assert.equal(has('Lease Pixel 8 Black'), true)
+      assert.equal(has('Lease iPhone 13 Pro'), false)
+      assert.equal(has('Lease mock-failed'), false)
+    })
+
+    it('Retry posts to the device’s prepare route, and shows the engine’s refusal', async () => {
+      const posted: string[] = []
+      open('manager', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+        [`POST ${API}/devices/px%40k/prepare`]: (url: string) => {
+          posted.push(url)
+          return new Response(
+            JSON.stringify({ ok: true, device: { id: 'px@k' } }),
+          )
+        },
+        [`POST ${API}/devices/mf%40k/prepare`]: (url: string) => {
+          posted.push(url)
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: { code: 'USAGE', message: 'device mf is not prepared' },
+            }),
+            { status: 400 },
+          )
+        },
+      })
+      await table()
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Retry preparing Pixel 8 Black',
+        }),
+      )
+      await screen.findByText('Preparing Pixel 8 Black')
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Retry preparing mock-failed' }),
+      )
+      await screen.findByText('device mf is not prepared')
+      assert.deepEqual(posted, [
+        `${API}/devices/px%40k/prepare`,
+        `${API}/devices/mf%40k/prepare`,
+      ])
+    })
+
+    it('offers Retry only to a manager, on cards too', async () => {
+      open('developer', 'master', {
+        [`${API}/devices`]: prepared(),
+        [`${API}/leases`]: { ok: true, leases: [] },
+      })
+      await table()
+      await until(() => row('mf@k').textContent!.includes('Not ready'))
+      assert.equal(
+        screen.queryByRole('button', { name: /^Retry preparing/ }) == null,
+        true,
+      )
+      cleanup()
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: prepared(),
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await screen.findByRole('list', { name: 'Shared devices' })
+        await until(() => row('px@k').textContent!.includes('No address'))
+        assert.equal(
+          screen.queryByRole('button', {
+            name: 'Retry preparing Pixel 8 Black',
+          }) != null,
+          true,
+        )
+      } finally {
+        restore()
+      }
+    })
+
+    it('reads the devices again on its own while a phone prepares, and shows each step as it comes', async () => {
+      const saved = { ...prepTiming }
+      prepTiming.preparingMs = 40
+      prepTiming.preparedMs = 60_000
+      const steps = [
+        { state: 'preparing', step: 'webdriveragent' },
+        { state: 'preparing', step: 'address' },
+        { state: 'ready' },
+      ]
+      let reads = 0
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: () => {
+            const prep = steps[Math.min(reads, steps.length - 1)]!
+            reads++
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                devices: [
+                  {
+                    id: 'ip@k',
+                    hub: 'k',
+                    platform: 'ios',
+                    kind: 'device',
+                    name: 'iPhone 13 Pro',
+                    ready: true,
+                    available: prep.state === 'ready',
+                    prep,
+                    ...(prep.state === 'ready'
+                      ? {
+                          address: {
+                            ipv4: '10.10.6.23',
+                            source: 'wda',
+                            readAt: new Date().toISOString(),
+                          },
+                        }
+                      : {}),
+                  },
+                ],
+              }),
+            )
+          },
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await table()
+        await until(() =>
+          row('ip@k').textContent!.includes('10.10.6.23 · read just now'),
+        )
+        const settled = reads
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        assert.equal(reads, settled, 'no quick poll once it is ready')
+      } finally {
+        Object.assign(prepTiming, saved)
+      }
+    })
+
+    it('polls quickly while a phone prepares, slowly while any is prepared, and not at all otherwise', () => {
+      assert.equal(prepPollMs([]), undefined)
+      assert.equal(prepPollMs([{ id: 'a', platform: 'mock' }]), undefined)
+      assert.equal(
+        prepPollMs([{ id: 'a', platform: 'ios', prep: { state: 'failed' } }]),
+        prepTiming.preparedMs,
+      )
+      assert.equal(
+        prepPollMs([
+          { id: 'a', platform: 'ios', prep: { state: 'failed' } },
+          { id: 'b', platform: 'ios', prep: { state: 'preparing' } },
+        ]),
+        prepTiming.preparingMs,
+      )
+    })
+
+    it('words the chip for each state, and an age', () => {
+      const now = new Date('2030-01-01T01:00:00Z')
+      assert.equal(prepChip({}, now), undefined)
+      assert.equal(
+        prepChip({ prep: { state: 'preparing' } }, now)?.label,
+        'Preparing — starting',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'preparing', step: 'other' } }, now)?.label,
+        'Preparing — other',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'failed' } }, now)?.label,
+        'Not ready: preparation failed',
+      )
+      assert.equal(
+        prepChip({ prep: { state: 'ready' } }, now)?.label,
+        'No address: not read yet',
+      )
+      assert.equal(
+        prepChip(
+          {
+            prep: { state: 'ready' },
+            address: { ipv4: '10.0.0.2', source: 'wda', readAt: 'junk' },
+          },
+          now,
+        )?.label,
+        '10.0.0.2',
+      )
+      assert.equal(age('2030-01-01T00:59:30Z', now), 'just now')
+      assert.equal(age('2030-01-01T00:55:00Z', now), '5 m ago')
+      assert.equal(age('2029-12-31T23:55:00Z', now), '1 h 5 m ago')
+    })
+  })
+
   describe('viewer', () => {
     const saved = { ...media }
     afterEach(() => Object.assign(media, saved))
@@ -997,7 +1301,15 @@ describe('Test devices → Nodes', () => {
     fireEvent.change(within(iphone).getByLabelText(/^Lease maximum/), {
       target: { value: '20' },
     })
+    // Custom calls name the shaping secrets; None sends no shaping.
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'custom' },
+    })
     within(iphone).getByText(/\{\{secret:ROUTER_TOKEN\}\}/)
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'none' },
+    })
+    assert.equal(within(iphone).queryByLabelText(/^Custom calls/), null)
     const screenBox = within(sheet).getByRole('checkbox', {
       name: 'Share this node’s screen',
     })
@@ -1618,6 +1930,147 @@ describe('Test devices → Nodes', () => {
         Object.assign(settling, saved)
       }
     })
+  })
+
+  it('chooses a device’s traffic shaping: a paired UDM conditioner, custom calls, or none; an unpaired id must change before it saves', async () => {
+    const puts: Array<{
+      devices: Array<{ id: string; shaping?: unknown }>
+    }> = []
+    const calls = {
+      setTrafficShape: { method: 'POST', url: 'https://shaper/set' },
+      resetTrafficShape: { method: 'POST', url: 'https://shaper/reset' },
+    }
+    const stored = workerView({
+      shared: [
+        {
+          id: 'a-1',
+          name: 'Pixel 8',
+          description: '',
+          shaping: { conditioner: 9 },
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'u-1',
+          name: 'iPhone',
+          description: '',
+          shaping: calls,
+          unshareAfterLease: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      deviceNotices: { 'a-1': 'conditioner 9 is not paired' },
+    }) as {
+      shared: Array<{ shaping?: unknown }>
+      deviceNotices?: Record<string, string>
+    }
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': stored,
+      '/api/v2/conditioners': [
+        {
+          id: 7,
+          name: 'UDM lab',
+          host: '10.10.7.1',
+          port: 10443,
+          certHash: 'h',
+          version: '2.0.0',
+          interfaces: [],
+          activeCount: 0,
+          maxSlots: 32,
+          addedAt: 1,
+          lastSeen: 1,
+          lastError: null,
+        },
+      ],
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        puts.push(JSON.parse(String(init.body)))
+        // The master stores what was saved.
+        stored.shared[0]!.shaping = { conditioner: 7 }
+        delete stored.deviceNotices
+        return new Response(JSON.stringify(stored))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    const kind = within(pixel).getByLabelText(/^Traffic shaping/)
+    assert.equal((kind as HTMLSelectElement).value, 'conditioner')
+    const picker = (
+      await within(pixel).findByRole('option', {
+        name: 'UDM lab (10.10.7.1)',
+      })
+    ).closest('select')!
+    assert.equal(picker.value, '9')
+    within(pixel).getByRole('option', { name: 'Conditioner 9 is not paired' })
+    within(pixel).getByText(/Conditioner 9 is not paired; pick another/)
+    within(pixel).getByText('conditioner 9 is not paired')
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(puts.length, 0)
+    fireEvent.change(picker, { target: { value: '7' } })
+    const iphone = within(sheet).getByRole('group', { name: 'iPhone' })
+    assert.equal(
+      (within(iphone).getByLabelText(/^Traffic shaping/) as HTMLSelectElement)
+        .value,
+      'custom',
+    )
+    assert.deepEqual(
+      JSON.parse(
+        (within(iphone).getByLabelText(/^Custom calls/) as HTMLTextAreaElement)
+          .value,
+      ),
+      calls,
+    )
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 1, 'the PUT')
+    assert.deepEqual(
+      puts[0]!.devices.map((device) => device.shaping),
+      [{ conditioner: 7 }, calls],
+    )
+    // A conditioner choice with none picked is refused; None sends nothing.
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'conditioner' },
+    })
+    within(iphone).getByRole('option', { name: 'Pick a conditioner' })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(iphone).findByText('Pick a paired conditioner.')
+    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'none' },
+    })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await until(() => puts.length === 2, 'the second PUT')
+    assert.equal(puts[1]!.devices[1]!.shaping, undefined)
+  })
+
+  it('says no conditioner is paired when none is', async () => {
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': workerView({
+        shared: [
+          {
+            id: 'a-1',
+            name: 'Pixel 8',
+            description: '',
+            unshareAfterLease: false,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      '/api/v2/conditioners': [],
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    const pixel = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    fireEvent.change(within(pixel).getByLabelText(/^Traffic shaping/), {
+      target: { value: 'conditioner' },
+    })
+    await within(pixel).findByText(/No conditioner is paired/)
   })
 
   it('shows the node’s error, and a save the master refuses', async () => {

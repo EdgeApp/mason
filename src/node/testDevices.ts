@@ -77,12 +77,16 @@ const READS = [
 /** Ending a lease or a reservation: `testDevices.lease`, or `testDevices.manage` for another principal's. */
 const END_LEASE = /^leases\/[^/]+$/
 
+/** Preparing a phone again (the Devices tab's Retry, `mason devices prepare`): `testDevices.manage`. */
+const PREPARE = /^devices\/[^/]+\/prepare$/
+
 /**
  * Why the actor may not make this request, or none when it may:
  * `testDevices.read` for a read, `testDevices.lease` (or
  * `testDevices.manage`, whose holder rule the engine applies) to end a
- * lease, and `testDevices.lease` for everything else. A key's project and
- * branch scopes play no part.
+ * lease, `testDevices.manage` to prepare a phone again, and
+ * `testDevices.lease` for everything else. A key's project and branch
+ * scopes play no part.
  */
 function refusal(
   actor: Actor,
@@ -95,6 +99,8 @@ function refusal(
     READS.some((path) => path.test(target))
   )
     needed = 'testDevices.read'
+  else if (method === 'POST' && PREPARE.test(target))
+    needed = 'testDevices.manage'
   else {
     needed = 'testDevices.lease'
     if (

@@ -266,7 +266,7 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
     assert.equal(payload().label, undefined)
   })
 
-  it('gates each request on testDevices.*: read to list, lease to use, lease or manage to end', async () => {
+  it('gates each request on testDevices.*: read to list, lease to use, lease or manage to end, manage to prepare', async () => {
     engine = running()
     /** The answers to a request, and the `perms` the engine was sent. */
     const ask = async (
@@ -415,6 +415,35 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
         status: 403,
         body: { error: LIST_LACKS_LEASE },
       })
+    // Preparing a phone again is manage's: a developer, who leases, is
+    // refused before the engine hears it; the manager key goes through,
+    // and GET on the path is no read.
+    assert.deepEqual(
+      await ask(
+        { role: 'developer', label: 'account:2' },
+        'POST',
+        '/devices/R5CT@kefir/prepare',
+      ),
+      {
+        status: 403,
+        body: { error: 'This needs the testDevices.manage permission' },
+      },
+    )
+    assert.deepEqual(await ask(readOnly, 'POST', '/devices/mock-1/prepare'), {
+      status: 403,
+      body: {
+        error: "This key's permission list does not include testDevices.manage",
+      },
+    })
+    assert.deepEqual(await ask(ender, 'POST', '/devices/mock-1/prepare'), {
+      status: 200,
+      body: { ok: true },
+      perms: ['testDevices.read', 'testDevices.manage'],
+    })
+    assert.deepEqual(await ask(ender, 'GET', '/devices/mock-1/prepare'), {
+      status: 403,
+      body: { error: LIST_LACKS_LEASE },
+    })
     // An admin with no list carries every test-device permission.
     assert.deepEqual(
       (await ask({ role: 'admin', label: 'account:1' }, 'GET', '/devices'))

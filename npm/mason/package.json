@@ -1,6 +1,6 @@
 {
   "name": "@edge.app/mason",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Mason's service, masond: the master, host, worker and helper roles. The mason command line comes with it.",
   "license": "Apache-2.0",
   "repository": {

@@ -308,7 +308,9 @@ is `capturing`, `unavailable` or `lost`, `error` the reason; an on-demand
 capture stopping when nobody watches is not published), `daemon.shutdown`,
 and on a hub `lease.scheduled` (a reservation was granted),
 `lease.granted` (a lease was granted, or a reservation started),
-`lease.released` and `lease.expired` (`message` names the holder).
+`lease.released` and `lease.expired` (`message` names the holder;
+`leaseStarted` is `true` when the lease had begun, absent for a reservation
+that never did).
 `lease.expired` is a lease whose window ran out; every other end of a lease
 is `lease.released`: a release, its device stopped or deleted, the attach in
 its `POST /v1/leases` failing, an explicit shutdown with `endLeases=true`, or a reservation cancelled or
@@ -364,7 +366,8 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | `reservations` | hub only: the device's [reservations](#post-v1reservations) that have not started, by start: `[{holder, description?, startsAt, expiresAt}]`, never their lease ids |
 | `description` | Free text the device's host gives it in its [config.json](config.md); omitted when it has none |
 | `capabilities` | The JSON value the device's host gives it in its [config.json](config.md) (`hubDevices[].capabilities`), byte for byte as written, through every hub of the mesh and in lease answers too; maestro-d gives it no meaning. Omitted when it has none |
-| `trafficShaping` | `true` when the device's host has both traffic-shaping calls configured for it in its [config.json](config.md) ([network](network.md)); omitted otherwise |
+| `trafficShaping` | `true` when the device can be shaped now: its host has both traffic-shaping calls configured for it in its [config.json](config.md) ([network](network.md)), and, when those calls carry `needsAddress` (a Mason UDM conditioner's), the phone has a Wi-Fi `address` and is neither `preparing` nor `failed`; omitted otherwise |
+| `trafficShapingReason` | for calls with `needsAddress` that cannot shape the phone now, why: `preparing (<step>)`, `not ready: <reason>`, or the phone's reason for having no address (`no Wi-Fi IPv4 address; join the test network`; `no Wi-Fi IPv4 address read yet` when it has none); omitted otherwise |
 | `available` | hub only: `true` for a ready device that is neither leased nor attached (here or by another daemon), nor still being released after its lease ended |
 | `maxSec` | hub only: the longest lease window the device takes (`--lease-max`; default 28800, 8 hours) |
 | `available` | on a plain daemon: `true` for a ready device that is attached by no daemon (an AVD that is not running is never available) |
@@ -416,7 +419,7 @@ These routes use the hub's Unix socket. Every TCP and mesh request returns
 
 | Request | Result |
 | --- | --- |
-| `GET /v1/config/devices` | 200 with `{ok, path, configError?, devices}`. Each configured row has `id`, optional `description`, `listed`, `trafficShaping` and any current lease or reservations. Only shaping availability is exposed. |
+| `GET /v1/config/devices` | 200 with `{ok, path, configError?, devices}`. Each configured row has `id`, optional `description`, `listed`, `trafficShaping` (and `trafficShapingReason`, as a device listing has them; `not connected` for a `needsAddress` device that is not listed and has no address kept) and any current lease or reservations. Only shaping availability is exposed. |
 | `PUT /v1/config/devices/{id}` | Send `{}` to share a device, or `{"description":"Rack 2"}` to set its description. Omission keeps the old description and an empty string clears it. Returns `{ok, device}` with 201 for a new entry or 200 for an update. |
 | `DELETE /v1/config/devices/{id}` | 200 with `{ok:true}`. A live lease or reservation returns 409 `DEVICE_IN_USE`. Use `?endLeases=true` to end all grants for that device. |
 

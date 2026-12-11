@@ -35,6 +35,7 @@ import { MeshCa } from './meshCa.js'
 import { detachedLogHost } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { FakeOpenSearch } from '../test/fakeOpenSearch.js'
+import { fakeConditioner } from '../test/fakeConditioner.js'
 import { EventEmitter } from 'node:events'
 import type { Link } from '../link/link.js'
 import { NodeDevices } from './nodeDevices.js'
@@ -69,6 +70,7 @@ const CONFIGURATION = [
   'build_number_schemes',
   'channels',
   'cloud_hosts',
+  'conditioners',
   'groups',
   'group_apps',
   'group_members',
@@ -608,6 +610,17 @@ describe('Backup coverage of the 1.x master schema', function () {
       master.storageLocations.remember(
         storage as Parameters<typeof master.storageLocations.remember>[0],
       )
+      // A UDM conditioner, paired over HTTPS.
+      const conditioner = await fakeConditioner()
+      try {
+        await master.conditioners.pair(
+          localOperator,
+          conditioner.address,
+          conditioner.key,
+        )
+      } finally {
+        await conditioner.stop()
+      }
       await master.cloudHosts.create({
         name: 'coverage',
         account: 'do',
@@ -1195,6 +1208,56 @@ describe('Backup coverage of the 1.x master schema', function () {
         )
       } finally {
         snapshot.close()
+      }
+    })
+
+    it('U13.24a pairing, renaming and removing a UDM conditioner each back up; its health poll does not, and leaves the digest unchanged', async () => {
+      const master = c.master.master!
+      const fake = await fakeConditioner()
+      try {
+        let id = 0
+        const steps: Array<[string, () => Promise<unknown>, number]> = [
+          [
+            'pair',
+            async (): Promise<number> =>
+              (id = (
+                await master.conditioners.pair(
+                  localOperator,
+                  fake.address,
+                  fake.key,
+                )
+              ).id),
+            1,
+          ],
+          [
+            'rename',
+            async (): Promise<unknown> =>
+              master.conditioners.rename(localOperator, id, 'Debounced UDM'),
+            1,
+          ],
+          [
+            'poll',
+            async (): Promise<void> => await master.conditioners.poll(id),
+            0,
+          ],
+          [
+            'remove',
+            async (): Promise<void> =>
+              await master.conditioners.remove(localOperator, id),
+            1,
+          ],
+        ]
+        for (const [step, run, scheduled] of steps) {
+          await quiet()
+          clock += 120_000
+          const before = digest()
+          await run()
+          assert.equal(live().length, scheduled, step)
+          if (scheduled === 0) assert.equal(digest(), before, step)
+          else assert.notEqual(digest(), before, step)
+        }
+      } finally {
+        await fake.stop()
       }
     })
 

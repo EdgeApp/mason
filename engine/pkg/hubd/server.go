@@ -29,6 +29,9 @@ type Server struct {
 	sharedIDs   map[string]bool
 	shareSeen   map[string]shareAnswer
 	shareGen    int
+	// prep, with Config.PrepareDevices (Mason's engine), prepares the
+	// shared phones and reads their addresses (prepare.go); nil otherwise.
+	prep *preparer
 }
 
 func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) {
@@ -39,6 +42,9 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 	s.removing = make(map[string]bool)
 	s.sharedIDs = make(map[string]bool)
 	s.shareSeen = make(map[string]shareAnswer)
+	if cfg.PrepareDevices {
+		s.prep = newPreparer(s)
+	}
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -54,6 +60,10 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	logger.Info("hub %q: leases on (max window %v%s); sharing %s; remote runShell %t", s.HubName(), s.hubLeaseMax(), leaseMaxNote(s.cfg.LeaseMaxDevices), share, s.cfg.AllowRemoteShell)
 	go s.runLeaseSweeper(ctx)
+	if s.prep != nil {
+		logger.Info("hub %q: prepares its shared phones (address read again after %v idle, retried every %v)", s.HubName(), s.prep.stale, s.prep.retry)
+		go s.prep.loop(ctx)
+	}
 	return nil
 }
 
@@ -73,6 +83,22 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/leases/{lid}", s.handleGetLease)
 	mux.HandleFunc("POST /v1/leases/{lid}/renew", s.handleRenewLease)
 	mux.HandleFunc("DELETE /v1/leases/{lid}", s.handleReleaseLease)
+	if s.prep != nil {
+		mux.HandleFunc("POST /v1/devices/{id}/prepare", s.handlePrepare)
+		mux.HandleFunc("POST /v1/devices/{id}/address", s.handleReadAddress)
+	} else {
+		mux.HandleFunc("POST /v1/devices/{id}/prepare", noPrepareRoute)
+		mux.HandleFunc("POST /v1/devices/{id}/address", noPrepareRoute)
+	}
+}
+
+// noPrepareRoute answers POST /v1/devices/{id}/prepare on a hub that does
+// not prepare its phones (no Config.PrepareDevices): 404, as a route it
+// does not have.
+func noPrepareRoute(w http.ResponseWriter, r *http.Request) {
+	e := daemon.Errorf(daemon.CodeUsage, "%s", daemon.NoRouteMessage(r.Method, r.URL.Path))
+	w.Header().Set(daemon.HeaderErrorCode, string(e.Code))
+	daemon.WriteJSON(w, http.StatusNotFound, daemon.FailureEnvelope(e))
 }
 
 // noConfigAPI answers every /v1/config/devices request on a hub with
@@ -95,6 +121,10 @@ func (s *Server) PrepareStop(endLeases bool) error {
 
 // Shutdown drains already-ending grants and suspends grants kept across restart.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.prep != nil {
+		// A read in flight is cancelled, its hold ended unread.
+		s.prep.shutdown(leaseShutdownWait)
+	}
 	return s.stopLeases(false)
 }
 

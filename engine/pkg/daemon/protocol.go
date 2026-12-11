@@ -550,9 +550,13 @@ type DeviceInfo struct {
 	// own to find the devices on its own machine, whichever hub it asked.
 	Machine   string   `json:"machine,omitempty"`
 	Addresses []string `json:"addresses,omitempty"`
-	// TrafficShaping is true when the device's host has both traffic-shaping
-	// calls configured for it in its config.json.
-	TrafficShaping bool `json:"trafficShaping,omitempty"`
+	// TrafficShaping is true when the device can be shaped now: its host
+	// has both traffic-shaping calls configured for it in its config.json,
+	// and, when those calls need the phone's Wi-Fi address (needsAddress:
+	// a UDM conditioner's), the phone has one and is neither preparing nor
+	// failed. TrafficShapingReason says why such a phone cannot be shaped.
+	TrafficShaping       bool   `json:"trafficShaping,omitempty"`
+	TrafficShapingReason string `json:"trafficShapingReason,omitempty"`
 	// Location is where the device is, relative to the caller's computer:
 	// local, mesh or cloud. It is computed per request (location.go).
 	Location string `json:"location,omitempty"`
@@ -586,6 +590,45 @@ type DeviceInfo struct {
 	// Capabilities is the JSON the device's host gives it in its
 	// config.json (hubDevices[].capabilities), passed on as written.
 	Capabilities json.RawMessage `json:"capabilities,omitempty"`
+	// Prep and Address, on Mason's engine (Config.PrepareDevices), are a
+	// shared physical phone's preparation and the Wi-Fi address read over
+	// its debug connection (hubd/prepare.go). Address is the phone's own;
+	// Addresses above name its host machine. Every other device has
+	// neither, except a mock given them by MAESTRO_D_MOCK_DEVICE_PROPS.
+	Prep    *DevicePrep    `json:"prep,omitempty"`
+	Address *DeviceAddress `json:"address,omitempty"`
+}
+
+// Preparation states (DevicePrep.State) and steps (DevicePrep.Step).
+const (
+	PrepPreparing = "preparing"
+	PrepReady     = "ready"
+	PrepFailed    = "failed"
+
+	PrepStepWDA     = "webdriveragent"
+	PrepStepAddress = "address"
+)
+
+// DevicePrep is a prepared phone's state: preparing (Step names the step
+// under way), failed (only an iPhone whose WebDriverAgent did not work;
+// Reason says why) or ready (leasable; Reason says why it has no
+// Address). RetryAt (RFC 3339) is the next attempt: the WebDriverAgent
+// step of a failed iPhone, the address read of a ready phone without one.
+type DevicePrep struct {
+	State   string `json:"state"`
+	Step    string `json:"step,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	RetryAt string `json:"retryAt,omitempty"`
+}
+
+// DeviceAddress is the IPv4 address a phone has on its Wi-Fi network,
+// and on Android the MAC it uses there, read at ReadAt (RFC 3339) from
+// Source: "wda" (WebDriverAgent's /status), "adb" or "mock".
+type DeviceAddress struct {
+	IPv4   string `json:"ipv4,omitempty"`
+	MAC    string `json:"mac,omitempty"`
+	Source string `json:"source"`
+	ReadAt string `json:"readAt"`
 }
 
 // AttachConfig is the body of POST /v1/devices/{id}/attach: the subset of
@@ -638,6 +681,9 @@ type AttachConfig struct {
 	// engine), set before the driver is made. It wins over TeamID and
 	// WDABundleID. Never part of the wire format.
 	ConfiguredWDA *ConfiguredWDA `json:"-"`
+	// Maintenance marks the hub's own maintenance session (MaintenanceStatus):
+	// no screen capture starts. Never read from a request body.
+	Maintenance bool `json:"-"`
 	// FlowDir is the base for relative paths in steps — the client's cwd.
 	FlowDir string `json:"flowDir,omitempty"`
 	// Extra holds driver-specific options the wiring may understand
@@ -844,6 +890,10 @@ type Event struct {
 	Error      string `json:"error,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	Message    string `json:"message,omitempty"`
+	// LeaseStarted, on lease.released and lease.expired, marks the end of
+	// a lease that had begun, not of a reservation that never did: a lease
+	// on the device after it is the next holder's.
+	LeaseStarted bool `json:"leaseStarted,omitempty"`
 	// DeviceMinutes, on device.released and session.abandoned, is the
 	// device time the cloud session used.
 	DeviceMinutes *cloudprov.DeviceMinutes `json:"deviceMinutes,omitempty"`
