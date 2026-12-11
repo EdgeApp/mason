@@ -86,6 +86,9 @@ const flag = (value: unknown, what: string): boolean => {
 }
 
 const packageName = /^[a-z0-9][a-z0-9@._+-]{0,99}$/
+/** A Homebrew formula or cask, which may name its tap: `owner/tap/formula`. */
+const brewName =
+  /^(?:[a-z0-9][a-z0-9_-]{0,38}\/[a-z0-9][a-z0-9._-]{0,49}\/)?[a-z0-9][a-z0-9@._+-]{0,99}$/
 
 /** Checks one node type's definition and fills its defaults. */
 export function asNodeType(
@@ -139,8 +142,8 @@ export function asNodeType(
       ),
       rosetta: flag(software.rosetta, 'software.rosetta'),
       brew: {
-        formulae: list(brew.formulae, 'software.brew.formulae', packageName),
-        casks: list(brew.casks, 'software.brew.casks', packageName),
+        formulae: list(brew.formulae, 'software.brew.formulae', brewName),
+        casks: list(brew.casks, 'software.brew.casks', brewName),
       },
       apt: list(software.apt, 'software.apt', packageName),
       dnf: list(software.dnf, 'software.dnf', packageName),

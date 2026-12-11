@@ -81,12 +81,14 @@ import {
   type SystemRun,
 } from './system/index.js'
 import {
+  BREW_BOOTSTRAP,
   checklist,
   freeBytes,
   performItem,
   reconcile,
   reconcilePlan,
   type ItemContext,
+  type Progress,
   type ReconcileItem,
 } from './system/reconcile.js'
 import {
@@ -292,6 +294,8 @@ export class WorkerRuntime {
   private stopped = false
   /** System software and settings, refreshed in the background. */
   private system: SystemInventory | undefined
+  /** Why the last Homebrew bootstrap failed; cleared once Homebrew is there. */
+  private brewError: string | undefined
   private refreshing: Promise<void> | undefined
   /** The node type's definition the master last sent. */
   private nodeType: NodeType | undefined
@@ -438,6 +442,9 @@ export class WorkerRuntime {
     const state = {
       inventory: { ...full, xcodes, ...(system == null ? {} : { system }) },
       inUse: [...this.inUse.values()],
+      ...(this.brewError == null || system?.brew != null
+        ? {}
+        : { brewError: this.brewError }),
     }
     return {
       ...state.inventory,
@@ -535,6 +542,7 @@ export class WorkerRuntime {
           freeDisk: () => freeBytes(this.options.dir),
           thresholdBytes: current.diskThresholdGb * 1024 ** 3,
         })
+        this.noteBrew(results)
         await this.refreshSystem()
         this.options.link()?.event('node.reconciled', {
           results,
@@ -626,6 +634,13 @@ export class WorkerRuntime {
     await done
   }
 
+  /** Keeps a failed Homebrew bootstrap's error for the checklist; a success clears it. */
+  private noteBrew(results: Progress[]): void {
+    const bootstrap = results.find((entry) => entry.item === BREW_BOOTSTRAP.id)
+    if (bootstrap?.state === 'done') this.brewError = undefined
+    else if (bootstrap?.state === 'failed') this.brewError = bootstrap.error
+  }
+
   /** A stage's system tools as reconciliation items: an Xcode, runtimes, packages. */
   private systemItems(request: {
     tool: string
@@ -649,11 +664,19 @@ export class WorkerRuntime {
           name,
         }))
       case 'brew':
-        return packages.map((formula) => ({
-          id: `brew:${formula}`,
-          kind: 'brew',
-          formula,
-        }))
+        return [
+          // Homebrew first, when the node has none.
+          ...(this.system != null && this.system.brew == null
+            ? [BREW_BOOTSTRAP]
+            : []),
+          ...packages.map(
+            (formula): ReconcileItem => ({
+              id: `brew:${formula}`,
+              kind: 'brew',
+              formula,
+            }),
+          ),
+        ]
       default:
         return packages.map((name) => ({
           id: `${request.tool}:${name}`,
