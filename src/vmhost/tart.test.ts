@@ -4,16 +4,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'mocha'
 import { FakeTart } from '../test/fakeTart.js'
-import { imageOffers } from './images.js'
+import { IMAGE_CATALOG, imageOffers } from './images.js'
 import { parseVnc, TartCli, TartError, tartProgram } from './tart.js'
 
 describe('the tart command line', () => {
   it('U2.5 passes TART_NO_AUTO_PRUNE on every call and builds each command', async () => {
     const tart = new FakeTart()
     const cli = tart.cli()
-    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:latest')
+    tart.pulledImages.add('ghcr.io/cirruslabs/ubuntu:24.04')
     assert.equal(await cli.version(), '2.43.0')
-    await cli.clone('ghcr.io/cirruslabs/ubuntu:latest', 'mason-a')
+    await cli.clone('ghcr.io/cirruslabs/ubuntu:24.04', 'mason-a')
     await cli.set('mason-a', {
       cpus: 2,
       memoryMb: 2048,
@@ -30,7 +30,7 @@ describe('the tart command line', () => {
     await cli.delete('mason-a')
     assert.deepEqual(tart.lines(), [
       '--version',
-      'clone ghcr.io/cirruslabs/ubuntu:latest mason-a',
+      'clone ghcr.io/cirruslabs/ubuntu:24.04 mason-a',
       'set mason-a --cpu 2 --memory 2048 --disk-size 30 --random-mac',
       'set mason-a --cpu 1 --memory 1024 --random-mac',
       'run mason-a --no-graphics --vnc-experimental',
@@ -88,11 +88,16 @@ describe('the tart command line', () => {
         id: 'ubuntu',
         label: 'Ubuntu',
         os: 'linux',
-        ref: 'ghcr.io/cirruslabs/ubuntu:latest',
+        ref: 'ghcr.io/cirruslabs/ubuntu:24.04',
         minDiskGb: 20,
         pulled: false,
       },
     )
+    // A Linux image offered at a release is pulled at that tag, never
+    // `latest`, so every host makes the release it is recorded as.
+    for (const entry of IMAGE_CATALOG)
+      if (entry.os === 'linux' && entry.version != null)
+        assert(entry.ref.endsWith(`:${entry.version}`), entry.ref)
     assert.deepEqual(
       parseVnc(
         'starting\nVNC server is running at vnc://:hello%20there@127.0.0.1:59123\n',
@@ -146,8 +151,8 @@ describe('the tart command line', () => {
       'Error: unexpected status code 503 Service Unavailable',
       'Error: 502 Bad Gateway',
     )
-    await cli.pull('ghcr.io/cirruslabs/ubuntu:latest')
-    assert(tart.pulledImages.has('ghcr.io/cirruslabs/ubuntu:latest'))
+    await cli.pull('ghcr.io/cirruslabs/ubuntu:24.04')
+    assert(tart.pulledImages.has('ghcr.io/cirruslabs/ubuntu:24.04'))
     assert.equal(
       tart.lines().filter((line) => line.startsWith('pull')).length,
       3,
@@ -156,7 +161,7 @@ describe('the tart command line', () => {
     const again = new FakeTart()
     again.pullFailures.push('503', '503', '503', '503')
     await assert.rejects(
-      again.cli().pull('ghcr.io/cirruslabs/ubuntu:latest'),
+      again.cli().pull('ghcr.io/cirruslabs/ubuntu:24.04'),
       TartError,
     )
     assert.equal(again.lines().length, 3)
@@ -178,7 +183,7 @@ describe('the tart command line', () => {
       sleep: async (ms): Promise<void> => {
         waits.push(ms)
       },
-    }).pull('ghcr.io/cirruslabs/ubuntu:latest')
+    }).pull('ghcr.io/cirruslabs/ubuntu:24.04')
     assert.deepEqual(waits, [30_000])
   })
 })

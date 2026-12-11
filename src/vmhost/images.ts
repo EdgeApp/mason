@@ -11,6 +11,12 @@ interface CatalogEntry {
   ref: string
   /** The disk before the image is pulled; the pulled image's own after. */
   minDiskGb: number
+  /**
+   * The release a test machine is offered as, only for images fixed to
+   * one: Ubuntu by its tag, macOS by its name (Tahoe is 26, Sequoia 15).
+   * Others serve pools only.
+   */
+  version?: string
 }
 
 /** Cirrus Labs' images: account `admin`, password `admin`, passwordless sudo. */
@@ -19,8 +25,9 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     id: 'ubuntu',
     label: 'Ubuntu',
     os: 'linux',
-    ref: 'ghcr.io/cirruslabs/ubuntu:latest',
+    ref: 'ghcr.io/cirruslabs/ubuntu:24.04',
     minDiskGb: 20,
+    version: '24.04',
   },
   {
     id: 'debian',
@@ -42,6 +49,7 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
     minDiskGb: 50,
+    version: '26',
   },
   {
     id: 'macos-tahoe-xcode',
@@ -56,6 +64,7 @@ export const IMAGE_CATALOG: readonly CatalogEntry[] = [
     os: 'darwin',
     ref: 'ghcr.io/cirruslabs/macos-sequoia-base:latest',
     minDiskGb: 50,
+    version: '15',
   },
   {
     id: 'macos-sequoia-xcode',
@@ -74,7 +83,10 @@ export function imageOffers(pulled: TartListEntry[]): ImageOffer[] {
   return IMAGE_CATALOG.map((entry) => {
     const local = pulled.find((image) => image.Name === entry.ref)
     return {
-      ...entry,
+      id: entry.id,
+      label: entry.label,
+      os: entry.os,
+      ref: entry.ref,
       minDiskGb: local?.Disk ?? entry.minDiskGb,
       pulled: local != null,
     }

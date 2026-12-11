@@ -48,6 +48,8 @@ export class FakeProxmox {
   /** Each form body by path, for encoding checks. */
   readonly bodies: Array<{ method: string; path: string; body: string }> = []
   private nextId = 200
+  /** IDs `nextid` answers first, as for a caller that asked at the same time. */
+  takenIds: number[] = []
   private tasks = new Map<string, string>()
   private task = 0
   private servers: Server[] = []
@@ -241,7 +243,10 @@ export class FakeProxmox {
     const n = `/nodes/${this.node}`
     let match: RegExpExecArray | null
     if (method === 'GET' && route === '/cluster/nextid')
-      return { status: 200, data: String(this.nextId++) }
+      return {
+        status: 200,
+        data: String(this.takenIds.shift() ?? this.nextId++),
+      }
     if (
       method === 'GET' &&
       (match = new RegExp(`^${n}/tasks/([^/]+)/status$`).exec(route)) != null
@@ -275,6 +280,13 @@ export class FakeProxmox {
     if (method === 'POST' && rest === '/clone') {
       const source = this.vm(id)
       const newid = Number(form.get('newid'))
+      if (this.vms.has(newid))
+        return {
+          status: 500,
+          errors: {
+            newid: `unable to create VM ${newid}: config file already exists`,
+          },
+        }
       this.add({
         vmid: newid,
         name: form.get('name') ?? `vm${newid}`,
@@ -297,6 +309,7 @@ export class FakeProxmox {
       return {
         status: 200,
         data: {
+          name: vm.name,
           scsi0,
           ...vm.config,
           meta: `creation-qemu=9.0.2,ctime=${vm.ctime}`,
