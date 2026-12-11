@@ -51,6 +51,12 @@ function apiCertPin(context: HelperContext): string {
 const onNode = (nodes: string | undefined, node: string): boolean =>
   nodes == null || nodes.trim() === '' || nodes.split(',').includes(node)
 
+const text = (value: unknown, what: string): string => {
+  if (typeof value !== 'string' || !NAME.test(value))
+    throw new ProxmoxRefused(`${what} must be a Proxmox name`)
+  return value
+}
+
 async function pvesh<T>(context: HelperContext, args: string[]): Promise<T> {
   const { stdout } = await context.run('pvesh', [
     ...args,
@@ -77,6 +83,79 @@ async function whereAmI(
   }
 }
 
+type ListedVm = {
+  vmid: number
+  name?: string
+  status: string
+  template?: number
+  cpus?: number
+  maxmem?: number
+  maxdisk?: number
+  tags?: string
+}
+
+/** The node's own list of its VMs, as Mason reads them; `members` are in Mason's pool. */
+function vmsOf(
+  listed: ListedVm[],
+  members: Set<number | undefined>,
+): ProxmoxVm[] {
+  return listed
+    .filter((vm) => vm.vmid != null)
+    .map((vm) => ({
+      vmid: Number(vm.vmid),
+      name: vm.name ?? `vm${vm.vmid}`,
+      status: vm.status,
+      template: Number(vm.template ?? 0) === 1,
+      cpus: vm.cpus ?? 0,
+      maxmem: vm.maxmem ?? 0,
+      maxdisk: vm.maxdisk ?? 0,
+      tags: vm.tags ?? '',
+      ...(members.has(Number(vm.vmid)) ? { pool: PROXMOX_POOL } : {}),
+    }))
+    .sort((a, b) => a.vmid - b.vmid)
+}
+
+const storagesOf = (
+  storages: Array<{
+    storage: string
+    type: string
+    content?: string
+    total?: number
+    avail?: number
+    active?: number
+  }>,
+): ProxmoxNodeInfo['storages'] =>
+  storages.map((entry) => ({
+    storage: entry.storage,
+    type: entry.type,
+    content: entry.content ?? '',
+    total: entry.total ?? 0,
+    avail: entry.avail ?? 0,
+    active: Boolean(entry.active),
+  }))
+
+/**
+ * What a VM's fit is checked against while the worker holds the node's
+ * lock: the node's VMs and storages, read at once, and nothing else.
+ */
+export async function proxmoxCapacity(
+  args: Record<string, unknown>,
+  context: HelperContext,
+): Promise<Pick<ProxmoxNodeInfo, 'vms' | 'storages'>> {
+  if (context.platform !== 'linux')
+    throw new ProxmoxRefused('This computer is not a Proxmox node')
+  const node = text(args.node, 'node')
+  const [listed, storages] = await Promise.all([
+    pvesh<ListedVm[]>(context, ['get', `/nodes/${node}/qemu`]),
+    pvesh<Parameters<typeof storagesOf>[0]>(context, [
+      'get',
+      `/nodes/${node}/storage`,
+    ]),
+  ])
+  // A fit counts every VM, Mason's or not, so pool membership is not read.
+  return { vms: vmsOf(listed, new Set()), storages: storagesOf(storages) }
+}
+
 /**
  * The node's VMs (every one, Mason's or not), storages and bridges, and
  * whether Mason's user, pool and snippets storage exist: what Mason's own
@@ -92,19 +171,11 @@ export async function proxmoxLedger(
   // The node's own list reads each VM's config, so a VM made or turned into
   // a template a moment ago is as it is now; /cluster/resources lags until
   // the status daemon's next pass.
-  const listed = await pvesh<
-    Array<{
-      vmid: number
-      name?: string
-      status: string
-      template?: number
-      cpus?: number
-      maxmem?: number
-      maxdisk?: number
-      tags?: string
-    }>
-  >(context, ['get', `/nodes/${node}/qemu`])
-  const storages = await pvesh<ProxmoxNodeInfo['storages']>(context, [
+  const listed = await pvesh<ListedVm[]>(context, [
+    'get',
+    `/nodes/${node}/qemu`,
+  ])
+  const storages = await pvesh<Parameters<typeof storagesOf>[0]>(context, [
     'get',
     `/nodes/${node}/storage`,
   ])
@@ -135,20 +206,7 @@ export async function proxmoxLedger(
         ).map((member) => member.vmid)
       : [],
   )
-  const vms: ProxmoxVm[] = listed
-    .filter((vm) => vm.vmid != null)
-    .map((vm) => ({
-      vmid: Number(vm.vmid),
-      name: vm.name ?? `vm${vm.vmid}`,
-      status: vm.status,
-      template: Number(vm.template ?? 0) === 1,
-      cpus: vm.cpus ?? 0,
-      maxmem: vm.maxmem ?? 0,
-      maxdisk: vm.maxdisk ?? 0,
-      tags: vm.tags ?? '',
-      ...(members.has(Number(vm.vmid)) ? { pool: PROXMOX_POOL } : {}),
-    }))
-    .sort((a, b) => a.vmid - b.vmid)
+  const vms = vmsOf(listed, members)
   const configured = await pvesh<Array<{ storage: string; nodes?: string }>>(
     context,
     ['get', '/storage'],
@@ -161,14 +219,7 @@ export async function proxmoxLedger(
     node,
     cluster,
     vms,
-    storages: storages.map((entry) => ({
-      storage: entry.storage,
-      type: entry.type,
-      content: entry.content ?? '',
-      total: entry.total ?? 0,
-      avail: entry.avail ?? 0,
-      active: Boolean(entry.active),
-    })),
+    storages: storagesOf(storages),
     bridges: bridges.map((entry) => entry.iface).sort(),
     user: users.some((entry) => entry.userid === PROXMOX_USER),
     pool: hasPool,
@@ -194,12 +245,6 @@ function workerDir(context: HelperContext, value: unknown): string {
     throw new ProxmoxRefused(`${value} is not a directory`)
   if (stat.uid !== context.user.uid)
     throw new ProxmoxRefused(`${value} is not ${context.user.name}'s`)
-  return value
-}
-
-const text = (value: unknown, what: string): string => {
-  if (typeof value !== 'string' || !NAME.test(value))
-    throw new ProxmoxRefused(`${what} must be a Proxmox name`)
   return value
 }
 
@@ -449,35 +494,50 @@ export async function proxmoxTemplate(
     steps.push(
       `${file} is already in ${path.dirname(image)} and matches ${distro.sums.file}`,
     )
-  const vmid = Number(
-    await pvesh<string | number>(context, ['get', '/cluster/nextid']),
-  )
-  await context.run('qm', [
-    'create',
-    String(vmid),
-    '--name',
-    distro.template,
-    '--pool',
-    PROXMOX_POOL,
-    '--tags',
-    MASON_TAG,
-    '--ostype',
-    'l26',
-    '--scsihw',
-    'virtio-scsi-pci',
-    '--scsi0',
-    `${storage}:0,import-from=${image}`,
-    '--ide2',
-    `${storage}:cloudinit`,
-    '--agent',
-    'enabled=1',
-    '--vga',
-    'std',
-    '--net0',
-    `virtio,bridge=${bridge}`,
-    '--boot',
-    'order=scsi0',
-  ])
+  const qmCreate = async (vmid: number): Promise<void> => {
+    await context.run('qm', [
+      'create',
+      String(vmid),
+      '--name',
+      distro.template,
+      '--pool',
+      PROXMOX_POOL,
+      '--tags',
+      MASON_TAG,
+      '--ostype',
+      'l26',
+      '--scsihw',
+      'virtio-scsi-pci',
+      '--scsi0',
+      `${storage}:0,import-from=${image}`,
+      '--ide2',
+      `${storage}:cloudinit`,
+      '--agent',
+      'enabled=1',
+      '--vga',
+      'std',
+      '--net0',
+      `virtio,bridge=${bridge}`,
+      '--boot',
+      'order=scsi0',
+    ])
+  }
+  // Proxmox gives the same next ID to callers that ask together (the
+  // worker's own clones): an ID taken meanwhile is asked for again, and a
+  // create that failed made nothing to remove.
+  let vmid = 0
+  for (let attempt = 1; ; attempt++) {
+    vmid = Number(
+      await pvesh<string | number>(context, ['get', '/cluster/nextid']),
+    )
+    try {
+      await qmCreate(vmid)
+      break
+    } catch (error) {
+      const said = `${(error as { stderr?: string }).stderr ?? ''} ${(error as Error).message}`
+      if (attempt >= 3 || !/already exists/i.test(said)) throw error
+    }
+  }
   try {
     await context.run('qm', ['template', String(vmid)])
   } catch (error) {

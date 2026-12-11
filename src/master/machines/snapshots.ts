@@ -18,6 +18,7 @@ import {
   type CloudProvider,
   type ProviderSnapshot,
 } from '../cloud/digitalocean.js'
+import { hostOf, IdentityResetFailed } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import type { Actor } from '../roles.js'
@@ -269,6 +270,9 @@ export interface TestSnapshotsOptions {
   sleep?: (ms: number) => Promise<void>
 }
 
+/** The snapshots storage is billed for: a VM host's copies cost nothing. */
+const BILLED = "(account IS NULL OR account NOT LIKE 'host:%')"
+
 /** Why a task stopped: the master is stopping, and nothing more is written. */
 class Stopped extends Error {}
 
@@ -463,13 +467,15 @@ export class TestSnapshots implements SnapshotUse {
 
   /**
    * The provider that snapshots a machine: its DigitalOcean account's,
-   * while the account has a key and the machine's record carries the
+   * while the account has a key, or its VM host's (`host:<fingerprint>`),
+   * while the node hosts VMs, and the machine's record carries the
    * snapshot capability. 409 for any other machine.
    */
   providerFor(row: MachineRow): CloudProvider {
     const capabilities = JSON.parse(row.capabilities) as { snapshot?: boolean }
+    const vmHost = hostOf(row.account) != null
     const cloud =
-      row.provider === 'digitalocean' &&
+      (row.provider === 'digitalocean' || vmHost) &&
       row.account != null &&
       capabilities.snapshot === true
         ? this.options.cloudOf(row.account)
@@ -478,7 +484,7 @@ export class TestSnapshots implements SnapshotUse {
       cloud?.startSnapshot == null ||
       cloud.startRestore == null ||
       cloud.waitAction == null ||
-      cloud.dropletActions == null
+      (!vmHost && cloud.dropletActions == null)
     )
       throw new Conflict(`Test machine ${row.id}'s provider takes no snapshots`)
     return cloud
@@ -522,12 +528,20 @@ export class TestSnapshots implements SnapshotUse {
     const machine = this.options.machines.access(actor, id)
     const request = snapshotRequest(input)
     this.providerFor(machine)
-    // A spent budget is 409, one that cannot be read 503; $0 reserves nothing.
-    await this.options.spend.checkBudget(
-      this.options.budget(),
-      'testSnapshots',
-      0,
-    )
+    const vmHost = hostOf(machine.account) != null
+    if (request.mode === 'live' && vmHost)
+      throw new MachineRefusal(
+        422,
+        `Test machine ${id} is a VM, which is copied stopped: ask for mode stop`,
+      )
+    // A spent budget is 409, one that cannot be read 503; $0 reserves
+    // nothing. A VM host's copy costs nothing: the budget does not hold it.
+    if (!vmHost)
+      await this.options.spend.checkBudget(
+        this.options.budget(),
+        'testSnapshots',
+        0,
+      )
     const row = this.options.database.transaction((): SnapshotRow => {
       const current = this.options.machines.row(id)!
       const busy = this.busy(id)
@@ -612,7 +626,9 @@ export class TestSnapshots implements SnapshotUse {
         return
       } catch (error) {
         this.live()
-        if (this.signal.aborted) throw error
+        // A VM whose machine ID stays set is not copied at all.
+        if (this.signal.aborted || error instanceof IdentityResetFailed)
+          throw error
         this.log(
           `Graceful shutdown of droplet ${droplet} failed, so it is powered off: ${(error as Error).message}`,
         )
@@ -1653,7 +1669,7 @@ export class TestSnapshots implements SnapshotUse {
           item.name,
         )
         this.log(
-          `Deleted orphan snapshot ${item.name} (digitalocean ${item.account} ${item.id})`,
+          `Deleted orphan snapshot ${item.name} (${hostOf(item.account) == null ? 'digitalocean' : 'VM host'} ${item.account} ${item.id})`,
         )
       },
     }
@@ -1699,7 +1715,7 @@ export class TestSnapshots implements SnapshotUse {
           (
             this.db
               .prepare(
-                'SELECT id,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?)',
+                `SELECT id,size_gb,completed_at,deleted_at FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND completed_at<? AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED}`,
               )
               .all(end, start) as Array<{
               id: string
@@ -1782,7 +1798,7 @@ export class TestSnapshots implements SnapshotUse {
     return (
       this.db
         .prepare(
-          'SELECT 1 FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND (deleted_at IS NULL OR deleted_at>?) LIMIT 1',
+          `SELECT 1 FROM test_snapshots WHERE completed_at IS NOT NULL AND size_gb IS NOT NULL AND (deleted_at IS NULL OR deleted_at>?) AND ${BILLED} LIMIT 1`,
         )
         .get(since) != null
     )
@@ -1861,6 +1877,8 @@ export class TestSnapshots implements SnapshotUse {
     cloud: CloudProvider,
     droplet: string,
   ): Promise<string | undefined> {
+    // A VM host lists no actions: a row it did not save has none to resume.
+    if (cloud.dropletActions == null) return undefined
     const floor = Math.floor(since / 1000) * 1000 - 60_000
     const claimed = new Set(
       (

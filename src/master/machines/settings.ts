@@ -1,9 +1,14 @@
 import type { CloudAccount } from '../cloud/accounts.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
+import { REGION_SLUG } from './catalog.js'
 
 /** The `testMachines` setting. */
 export interface TestMachinesSetting {
-  /** The DigitalOcean accounts test machines are made in, in order; every one when absent. */
+  /**
+   * The DigitalOcean accounts test machines are made in, in order, every
+   * one when absent; and the VM hosts (`host:<fingerprint>`), every one
+   * when it names none.
+   */
   accounts?: string[]
   /** Preferred regions, first first: they break price ties. */
   regions?: string[]
@@ -21,20 +26,25 @@ export const DEFAULT_SNAPSHOT_TTL_HOURS = 168
 /** The longest TTL a snapshot may have: 30 days. */
 export const MAX_SNAPSHOT_TTL_HOURS = 720
 
-const REGION = /^[a-z0-9-]{2,20}$/
-
 /**
  * The `testMachines` settings area: which cloud accounts and regions test
  * machines use, their longest TTL (5 minutes to 30 days), and a
  * snapshot's default TTL (1 to 720 hours). An account
- * must be a stored DigitalOcean account. Changing it needs
- * `testMachines.manage` besides `settings.change`.
+ * must be a stored DigitalOcean account, or a VM host's
+ * (`host:<fingerprint>`). Changing it needs `testMachines.manage`
+ * besides `settings.change`.
  */
-export function testMachinesArea(accounts: () => CloudAccount[]): SettingsArea {
+export function testMachinesArea(
+  accounts: () => CloudAccount[],
+  vmHost: (fingerprint: string) => boolean = () => false,
+): SettingsArea {
   return {
     permission: 'testMachines.manage',
-    validate: (input): SettingValue => {
+    validate: (input, previous): SettingValue => {
       const value = (input ?? {}) as Record<string, unknown>
+      const stored = new Set(
+        (previous as TestMachinesSetting | undefined)?.accounts ?? [],
+      )
       const out: TestMachinesSetting = {}
       if (value.accounts != null) {
         if (
@@ -46,6 +56,12 @@ export function testMachinesArea(accounts: () => CloudAccount[]): SettingsArea {
           )
         const known = accounts()
         for (const id of value.accounts as string[]) {
+          if (id.startsWith('host:')) {
+            // A host already named stays named after its node is removed.
+            if (!stored.has(id) && !vmHost(id.slice('host:'.length)))
+              throw new Error(`testMachines.accounts: no VM host ${id}`)
+            continue
+          }
           const account = known.find((entry) => entry.id === id)
           if (account == null)
             throw new Error(
@@ -62,7 +78,7 @@ export function testMachinesArea(accounts: () => CloudAccount[]): SettingsArea {
         if (
           !Array.isArray(value.regions) ||
           value.regions.some(
-            (entry) => typeof entry !== 'string' || !REGION.test(entry),
+            (entry) => typeof entry !== 'string' || !REGION_SLUG.test(entry),
           )
         )
           throw new Error('testMachines.regions is a list of region slugs')

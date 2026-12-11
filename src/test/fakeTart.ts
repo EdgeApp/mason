@@ -26,10 +26,7 @@ export class FakeTart {
     string,
     { os: 'linux' | 'darwin'; diskGb: number; sizeGb: number }
   >([
-    [
-      'ghcr.io/cirruslabs/ubuntu:latest',
-      { os: 'linux', diskGb: 20, sizeGb: 5 },
-    ],
+    ['ghcr.io/cirruslabs/ubuntu:24.04', { os: 'linux', diskGb: 20, sizeGb: 5 }],
     [
       'ghcr.io/cirruslabs/debian:latest',
       { os: 'linux', diskGb: 20, sizeGb: 4 },
@@ -45,6 +42,8 @@ export class FakeTart {
   version = '2.43.0'
   /** Pull failures to answer before a pull succeeds, by stderr. */
   readonly pullFailures: string[] = []
+  /** A pull waits for this before it ends: a slow pull. */
+  pullWaits: Promise<void> | undefined
   /** Whether `tart run` prints its VNC line. */
   printsVnc = true
   private ips = 2
@@ -134,6 +133,7 @@ export class FakeTart {
         )
       }
       case 'pull': {
+        await this.pullWaits
         const failure = this.pullFailures.shift()
         if (failure != null) return fail(failure)
         if (!this.registry.has(rest[0]!)) return fail('manifest unknown')

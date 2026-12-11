@@ -22,6 +22,7 @@ import {
   ProxmoxRefused,
   proxmoxLedger,
   proxmoxSetup,
+  proxmoxCapacity,
   proxmoxTemplate,
 } from './proxmox.js'
 
@@ -634,6 +635,9 @@ export const operations: Record<string, Operation> = {
   /** A Proxmox node's VMs, storages and bridges, which Mason's token cannot read. */
   'proxmox.ledger': async (_args, context) =>
     await refusing(async () => await proxmoxLedger(context)),
+  /** A Proxmox node's VMs and storages only, for a fit checked under the worker's lock. */
+  'proxmox.capacity': async (args, context) =>
+    await refusing(async () => await proxmoxCapacity(args, context)),
   /** Set up Proxmox: Mason's user, pool, token, grants and snippets storage. */
   'proxmox.setup': async (args, context) =>
     await refusing(async () => await proxmoxSetup(args, context)),

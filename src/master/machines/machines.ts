@@ -16,11 +16,17 @@ import type {
 import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
 import { isTransient, type ProviderError } from '../cloud/digitalocean.js'
+import { hostOf } from '../cloud/vmhost.js'
 import type { MasterDatabase } from '../database.js'
 import { pause } from '../pause.js'
 import { can } from '../permissions.js'
 import type { Actor } from '../roles.js'
-import { asLabels, bootstrapScript, machineTags } from './bootstrap.js'
+import {
+  asLabels,
+  bootstrapScript,
+  machineTags,
+  macosBootstrapScript,
+} from './bootstrap.js'
 import {
   cpuClassFrom,
   noneAnswered,
@@ -43,6 +49,7 @@ import {
 } from './settings.js'
 import type { ReapSource } from './reaper.js'
 import {
+  BudgetRefusal,
   hoursWithin,
   monthEnd,
   monthOf,
@@ -196,6 +203,8 @@ export interface SnapshotUse {
    * `testSnapshot.use` audit row.
    */
   use(actor: Actor, snapshot: string): void
+  /** A snapshot by id or name, whatever its state. */
+  find(key: string): { account: string | null } | undefined
 }
 
 /** A machine's latest `test_restores` row, as its answer's `restore` reads it. */
@@ -488,6 +497,12 @@ export class TestMachines extends EventEmitter {
   private readonly destroys = new Map<string, Promise<void>>()
   /** Machines the provider is making, until its answer is recorded. */
   private readonly making = new Map<string, Promise<void>>()
+  /**
+   * When the provider's answer came, by machine still creating: the stuck
+   * window runs from then, so an hour's image pull on a VM host is not
+   * counted against the machine's time to answer.
+   */
+  private readonly madeAt = new Map<string, number>()
   /** Why the latest attempt to reach a creating machine failed. */
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
@@ -606,7 +621,10 @@ export class TestMachines extends EventEmitter {
         ...(row.account == null ? {} : { account: row.account }),
       }),
       capabilities: JSON.parse(row.capabilities) as TestMachineCapabilities,
-      ...(row.reach === 'inbound' && row.address != null
+      // A VM host's machine (`vm:<name>`) has no address of its own.
+      ...(row.reach === 'inbound' &&
+      row.address != null &&
+      !row.address.startsWith('vm:')
         ? { address: row.address }
         : {}),
       ...this.pairView(row.id),
@@ -734,8 +752,21 @@ export class TestMachines extends EventEmitter {
       setting?.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES,
     )
     const budget = this.options.budget()
-    // Before any provider is asked: a spent or unreadable budget refuses.
-    await this.options.spend.checkBudget(budget, 'testMachines', 0)
+    // Before any provider is asked: a spent or unreadable budget refuses,
+    // unless the request resolves to a VM host, whose machines cost
+    // nothing: then only the VM hosts are asked.
+    let spent: BudgetRefusal | undefined
+    try {
+      await this.options.spend.checkBudget(budget, 'testMachines', 0)
+    } catch (error) {
+      // 409 spent, 503 unreadable: both are held until the resolution.
+      if (
+        !(error instanceof BudgetRefusal) ||
+        (error.status !== 409 && error.status !== 503)
+      )
+        throw error
+      spent = error
+    }
     // The address pool's filter, for a request with a pair: a named pair
     // that is unknown or not free is refused here, before any provider is
     // asked; it narrows either resolution to regions with a free pair.
@@ -743,25 +774,40 @@ export class TestMachines extends EventEmitter {
     const accept = addresses?.filter(request)
     let resolved: Resolved
     let snapshot: string | undefined
-    if (request.fromSnapshot != null) {
-      if (this.snapshots == null)
-        throw new NotFound(`No snapshot ${request.fromSnapshot}`)
-      ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
-        request.fromSnapshot,
-        request,
-        accept,
-      ))
-    } else resolved = await this.resolveRequest(request, accept)
+    try {
+      if (request.fromSnapshot != null) {
+        if (
+          spent != null &&
+          hostOf(this.snapshots?.find(request.fromSnapshot)?.account) == null
+        )
+          throw spent
+        if (this.snapshots == null)
+          throw new NotFound(`No snapshot ${request.fromSnapshot}`)
+        ;({ snapshot, resolved } = await this.snapshots.resolveFrom(
+          request.fromSnapshot,
+          request,
+          accept,
+        ))
+      } else
+        resolved = await this.resolveRequest(request, accept, spent != null)
+    } catch (error) {
+      throw spent ?? error
+    }
+    const onVmHost = hostOf(resolved.provider.account) != null
+    if (spent != null && !onVmHost) throw spent
     // The first hour at the resolved size's price, held for a fixed two
     // minutes: concurrent creates are checked one at a time, so the ones
     // past the budget are refused. The hold is no hand-off to the row's
     // own spend, which prorates its minutes: while it lasts the full hour
-    // is counted on top of them, an over-count that fails closed.
-    const reservation = await this.options.spend.checkBudget(
-      budget,
-      'testMachines',
-      resolved.size.priceHourly,
-    )
+    // is counted on top of them, an over-count that fails closed. A VM
+    // host's machine, at $0, holds nothing.
+    const reservation = !onVmHost
+      ? await this.options.spend.checkBudget(
+          budget,
+          'testMachines',
+          resolved.size.priceHourly,
+        )
+      : undefined
     try {
       // Re-checked after the last await, with nothing awaited before the
       // insert: a create that ran across stop() writes no row.
@@ -777,7 +823,7 @@ export class TestMachines extends EventEmitter {
         accept == null ? undefined : addresses,
       )
     } catch (error) {
-      reservation.release()
+      reservation?.release()
       throw error
     }
   }
@@ -786,9 +832,10 @@ export class TestMachines extends EventEmitter {
   private async resolveRequest(
     request: MachineRequest,
     accept: OfferFilter | undefined,
+    vmHostsOnly = false,
   ): Promise<Resolved> {
     const setting = this.options.setting()
-    const gathered = await this.options.providers.gather()
+    const gathered = await this.options.providers.gather({ vmHostsOnly })
     if (gathered.asked > 0 && gathered.answered.length === 0)
       throw new MachineRefusal(
         502,
@@ -902,7 +949,10 @@ export class TestMachines extends EventEmitter {
       // Re-checked after the last await: a snapshot deleted meanwhile rolls this back.
       if (snapshot != null) this.snapshots!.use(actor, snapshot)
     })
-    const userData = bootstrapScript({
+    // A macOS VM's script runs as its admin account, with sudo.
+    const userData = (
+      offer.os === 'macos' ? macosBootstrapScript : bootstrapScript
+    )({
       id,
       machinePublicKey: machineKey.public,
       hostPrivateKey: hostKey.private,
@@ -942,6 +992,38 @@ export class TestMachines extends EventEmitter {
       )
   }
 
+  /**
+   * An inbound machine's reach: its address, or for a VM host's machine
+   * (`vm:<name>`) a stream through the host's link.
+   */
+  private inbound(row: MachineRow): MachineReach {
+    const address = row.address!
+    const port = row.port ?? 22
+    if (!address.startsWith('vm:'))
+      return { kind: 'inbound', host: address, port }
+    return {
+      kind: 'tunnel',
+      stream: async (): Promise<Duplex> => {
+        const provider = this.providerOf(row)
+        if (provider?.tunnel == null)
+          throw new OnwardError(
+            `the VM host of machine ${row.id} is not known`,
+            'unreachable',
+          )
+        // A host whose link is down (its worker restarting) is tried
+        // again, as a machine that does not answer yet.
+        try {
+          return await provider.tunnel(address.slice('vm:'.length), port)
+        } catch (error) {
+          throw new OnwardError(
+            `the VM host of machine ${row.id} did not open a stream: ${(error as Error).message}`,
+            'unreachable',
+          )
+        }
+      },
+    }
+  }
+
   /** How the onward connection reaches a row's machine. */
   private target(row: MachineRow): OnwardTarget {
     const reach: MachineReach =
@@ -957,7 +1039,7 @@ export class TestMachines extends EventEmitter {
               return await this.options.outboundStream(row.id)
             },
           }
-        : { kind: 'inbound', host: row.address!, port: row.port ?? 22 }
+        : this.inbound(row)
     return {
       id: row.id,
       reach,
@@ -995,6 +1077,7 @@ export class TestMachines extends EventEmitter {
           'UPDATE test_machines SET provider_id=?, address=?, port=? WHERE id=?',
         )
         .run(made.id, made.address ?? null, made.port ?? null, id)
+      this.madeAt.set(id, this.now())
       made.recorded()
     }
     for (;;) {
@@ -1567,14 +1650,25 @@ export class TestMachines extends EventEmitter {
       },
       {
         kind: 'testMachines stuck',
-        due: (now): string[] =>
-          (
+        // Past the window since it was asked for and since the provider
+        // answered; never while the provider is still making it.
+        due: (now): string[] => {
+          for (const id of this.madeAt.keys())
+            if (this.creating(id) == null) this.madeAt.delete(id)
+          return (
             this.db
               .prepare(
                 "SELECT id FROM test_machines WHERE state='creating' AND created_at<=?",
               )
               .all(now - stuckMs) as Array<{ id: string }>
-          ).map((row) => row.id),
+          )
+            .map((row) => row.id)
+            .filter(
+              (id) =>
+                !this.making.has(id) &&
+                (this.madeAt.get(id) ?? 0) <= now - stuckMs,
+            )
+        },
         reap: async (id): Promise<void> => {
           await this.destroy(
             masterActor('reaper stuck'),
@@ -1920,6 +2014,10 @@ export class TestMachines extends EventEmitter {
         )
         continue
       }
+      // The provider answered before the restart, at a time not kept: the
+      // stuck window runs from now, so a machine whose create took longer
+      // than the window (an image pull) is not reaped while it boots.
+      this.madeAt.set(row.id, this.now())
       this.track(this.bringUp(row.id, provider))
     }
   }
