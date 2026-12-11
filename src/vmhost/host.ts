@@ -496,6 +496,71 @@ export class VmHost {
     rmSync(this.file(name, 'log'), { force: true })
   }
 
+  /**
+   * Starts a stopped VM again, under the host's lock, if it still fits:
+   * a stopped VM holds no CPUs or memory, so another may have taken them.
+   */
+  async start(name: string): Promise<VmState> {
+    const record = this.own(name)
+    if (record.snapshot === true) throw new Error(`${name} is a snapshot`)
+    const entry = (await this.options.tart.list()).find(
+      (vm) => vm.Name === name && vm.Source.toLowerCase() === 'local',
+    )
+    if (entry == null) throw new Error(`${name} is missing`)
+    if (entry.State === 'running') return await this.get(name)
+    const config = await this.options.tart.get(name)
+    await this.lock.run(async () => {
+      checkFits(
+        {
+          os: record.os,
+          cpus: config.CPU,
+          memoryMb: config.Memory,
+          diskGb: 0,
+        },
+        this.resources(),
+        await this.ledger(),
+      )
+      rmSync(this.file(name, 'log'), { force: true })
+      this.starting.set(name, {
+        name,
+        os: record.os,
+        cpus: config.CPU,
+        memoryMb: config.Memory,
+        running: true,
+        mason: true,
+      })
+      this.options.tart.run(name, this.file(name, 'log'))
+    })
+    try {
+      await this.waitVnc(name)
+      const ip = await this.options.tart.ip(name, 180)
+      return { name, state: 'running', os: record.os, ip }
+    } finally {
+      this.starting.delete(name)
+    }
+  }
+
+  /**
+   * Puts a VM back as one of its snapshots was: the VM is deleted and the
+   * snapshot cloned under its name, with the VM's CPUs, memory and disk,
+   * and started. The clone keeps the snapshot's key, the VM's own.
+   */
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    const record = this.own(name)
+    if (record.snapshot === true) throw new Error(`${name} is a snapshot`)
+    if (this.own(snapshot).snapshot !== true)
+      throw new Error(`${snapshot} is not a snapshot`)
+    const config = await this.options.tart.get(name)
+    await this.remove(name)
+    return await this.create({
+      name,
+      from: snapshot,
+      cpus: config.CPU,
+      memoryGb: Math.max(1, Math.round(config.Memory / 1024)),
+      diskGb: config.Disk,
+    })
+  }
+
   /** Stops and deletes a VM and everything kept beside it. */
   async destroy(name: string): Promise<void> {
     this.own(name)
@@ -525,6 +590,8 @@ export class VmHost {
   async snapshot(
     name: string,
     snapshot: string,
+    // The VM always stays: a pool's is destroyed after, a test machine's kept.
+    _options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     const record = this.own(name)
     if (!MASON_NAME.test(snapshot))
