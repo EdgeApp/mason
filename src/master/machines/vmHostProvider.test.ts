@@ -14,7 +14,11 @@ import type {
 } from '../../shared/api/vmHosts.js'
 import { FakeMachine } from '../../test/fakeMachine.js'
 import { FakeVmHost } from '../../test/fakeVmHost.js'
-import { LINUX_MACHINE_ID_RESET } from '../../vmhost/identity.js'
+import {
+  cloneIdentity,
+  LINUX_MACHINE_ID_RESET,
+  MACOS_UPDATE_PROMPTS_OFF,
+} from '../../vmhost/identity.js'
 import type { CloudAccount } from '../cloud/accounts.js'
 import {
   ProviderError,
@@ -324,11 +328,64 @@ describe('Test machines on VM hosts', () => {
         [got!.status, got!.address, got!.port],
         ['active', 'vm:mason-m0-tm-abc', 22],
       )
-      assert.deepEqual(fake.scripts.at(-1), {
-        name: 'mason-m0-tm-abc',
-        script: spec.userData,
-        asRoot: true,
-      })
+      // First an identity of its own: a new machine ID, its name as host name.
+      assert.deepEqual(
+        fake.scripts.slice(-2).map((entry) => [entry.script, entry.asRoot]),
+        [
+          [cloneIdentity('linux', 'mason-m0-tm-abc'), true],
+          [spec.userData, true],
+        ],
+      )
+      assert.equal(fake.vms.get('mason-m0-tm-abc')!.hostName, 'mason-m0-tm-abc')
+      // An identity that cannot be set is a failed setup; its first boot never runs.
+      fake.failIdentity = 'mv: cannot move: Read-only file system'
+      await provider.create(
+        { ...spec, name: 'tm-bad', tags: ['mason-tm', 'mason-tm-m0'] },
+        catalog.offers[0]!,
+      )
+      let failed: unknown
+      for (let tries = 0; failed == null && tries < 100; tries++) {
+        await provider.get('mason-m0-tm-bad').catch((error: unknown) => {
+          failed = error
+        })
+        await delay(5)
+      }
+      assert(failed instanceof ProviderError, String(failed))
+      assert.equal(
+        (failed as ProviderError).message,
+        'Its identity could not be set (1): mv: cannot move: Read-only file system',
+      )
+      assert.equal(
+        fake.scripts.filter((entry) => entry.name === 'mason-m0-tm-bad').length,
+        1,
+      )
+      fake.failIdentity = undefined
+      await provider.destroy('mason-m0-tm-bad')
+      // A Mac's identity runs as admin, and keeps update prompts off its screen.
+      await provider.create(
+        {
+          ...spec,
+          name: 'tm-mac',
+          image: 'macos-tahoe-base',
+          size: '2c-4g-50d',
+        },
+        catalog.offers[1]!,
+      )
+      await until(
+        () => fake.scripts.some((entry) => entry.name === 'mason-m0-tm-mac'),
+        'the Mac’s first script',
+      )
+      assert.deepEqual(
+        fake.scripts.find((entry) => entry.name === 'mason-m0-tm-mac'),
+        {
+          name: 'mason-m0-tm-mac',
+          script:
+            cloneIdentity('darwin', 'mason-m0-tm-mac') +
+            MACOS_UPDATE_PROMPTS_OFF,
+          asRoot: false,
+        },
+      )
+      await provider.destroy('mason-m0-tm-mac')
       // Listed by the master's tag, under the machine's id; a pool's VM is not one.
       fake.add({ name: 'mason-m0-pool-1' })
       fake.add({ name: 'mason-m9-tm-xyz' })
