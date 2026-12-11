@@ -129,6 +129,10 @@ class BrewMac {
             this.installed.push(...names)
             return ok
           }
+          case 'tart':
+            if (!this.installed.includes('openai/tools/tart'))
+              fail(`${command}: No such file or directory`)
+            return { stdout: '2.43.0\n', stderr: '' }
           case 'chown':
           case 'chmod':
             return ok
@@ -448,5 +452,102 @@ describe('Homebrew through the helper', () => {
       'Command Line Tools for Xcode-16.4',
     )
     assert.equal(newestCommandLineTools('* Label: Safari27.2\n'), undefined)
+  })
+
+  it('U1.10 installs Tart on a Mac without Homebrew: Homebrew first, softnet trusted, then openai/tools/tart', async () => {
+    const mac = new BrewMac()
+    mac.clt = true
+    mac.untrusted.add('openai/tools/softnet')
+    const result = await perform('tart.install', {}, mac.context())
+    assert.deepEqual(result, {
+      tartVersion: '2.43.0',
+      homebrew: '7.0.20',
+      homebrewInstalled: true,
+      steps: ['Trusted openai/tools/softnet', 'Installed openai/tools/tart'],
+    })
+    const lines = mac.lines()
+    const at = (pattern: RegExp): number =>
+      lines.findIndex((line) => pattern.test(line))
+    assert(at(/^git clone/) < at(/trust --formula openai\/tools\/softnet$/))
+    assert(
+      at(/trust --formula openai\/tools\/softnet$/) <
+        at(/install .*openai\/tools\/tart/),
+    )
+    assert.equal(lines.at(-1), '$PREFIX/bin/tart --version')
+    assert.deepEqual(mac.installed, ['openai/tools/tart'])
+    assert(
+      mac.calls
+        .slice(at(/^git clone/))
+        .every(
+          (call) =>
+            call.asUser || call.command === 'chown' || call.command === 'chmod',
+        ),
+    )
+  })
+
+  it('U1.11 installs Tart with Homebrew already there, and reports a Tart that does not run', async () => {
+    const mac = new BrewMac()
+    mkdirSync(path.join(mac.prefix, 'bin'), { recursive: true })
+    writeFileSync(path.join(mac.prefix, 'bin', 'brew'), '')
+    // The tap is not tapped yet: softnet is trusted when the install is refused.
+    mac.untrusted.add('openai/tools/softnet')
+    const context0 = mac.context()
+    const run0 = context0.run
+    let untapped = true
+    context0.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (untapped && args[0] === 'trust') {
+        untapped = false
+        throw Object.assign(new Error('Command failed'), {
+          stdout: '',
+          stderr: 'Error: No available tap openai/tools.',
+        })
+      }
+      return await run0(command, args, options)
+    }
+    const result = await perform('tart.install', {}, context0)
+    assert.deepEqual(result, {
+      tartVersion: '2.43.0',
+      homebrew: '7.0.20',
+      homebrewInstalled: false,
+      steps: [
+        'Could not trust openai/tools/softnet yet: Error: No available tap openai/tools.',
+        'Trusted openai/tools/softnet, which Homebrew refused untrusted',
+        'Installed openai/tools/tart',
+      ],
+    })
+    assert(!mac.lines().some((line) => line.startsWith('git ')))
+    // Off macOS there is no Tart.
+    await assert.rejects(
+      perform('tart.install', {}, new BrewMac('linux').context()),
+      /macOS/,
+    )
+    // A trust that fails before the tap exists is no failure; a Tart that does not run is.
+    const broken = new BrewMac()
+    mkdirSync(path.join(broken.prefix, 'bin'), { recursive: true })
+    writeFileSync(path.join(broken.prefix, 'bin', 'brew'), '')
+    const context = broken.context()
+    const run = context.run
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (path.basename(command) === 'brew' && args[0] === 'trust')
+        throw Object.assign(new Error('Command failed'), {
+          stdout: '',
+          stderr: 'tap not tapped',
+        })
+      if (path.basename(command) === 'brew' && args[0] === 'install')
+        return { stdout: '', stderr: '' }
+      return await run(command, args, options)
+    }
+    await assert.rejects(
+      perform('tart.install', {}, context),
+      /Tart was installed but does not run: .*No such file/,
+    )
   })
 })
