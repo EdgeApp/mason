@@ -11,7 +11,7 @@ export async function linux(ctx: Stage) {
   await ctx.sh('echo hello; uname -m')
   // The clone's identity, to compare a VM with the next one made from its snapshot.
   const id = await ctx.sh(
-    "echo machine-id $(cat /etc/machine-id); ip -o -4 addr show scope global | awk '{print \"ip\", $4}'; ip -o link | awk '/ether/ {print \"mac\", $17}'",
+    "echo machine-id $(cat /etc/machine-id); ip -o -4 addr show scope global | awk '{print \"ip\", $4}'; for f in /sys/class/net/e*/address; do echo mac $(cat $f); done",
   )
   return { identity: id.stdout.trim() }
 }
