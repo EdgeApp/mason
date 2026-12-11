@@ -1,0 +1,452 @@
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'mocha'
+import {
+  newestCommandLineTools,
+  perform,
+  Refused,
+  tapOf,
+  type HelperContext,
+} from './catalog.js'
+import { systemContext } from './server.js'
+
+/** A Mac without Homebrew: every command is recorded, git and brew simulated. */
+class BrewMac {
+  readonly root = mkdtempSync(
+    path.join(process.env.MASON_TEST_ROOT ?? os.tmpdir(), 'brew-'),
+  )
+  readonly prefix = path.join(this.root, 'homebrew')
+  readonly home = path.join(this.root, 'home')
+  readonly calls: Array<{
+    command: string
+    args: string[]
+    asUser: boolean
+    cwd?: string
+    env?: Record<string, string>
+  }> = []
+  clt = false
+  offline = false
+  /** Formulae Homebrew refuses until each is trusted, by name. */
+  readonly untrusted = new Set<string>()
+  readonly trusted: string[] = []
+  readonly installed: string[] = []
+  tags =
+    'aaaa\trefs/tags/7.0.20\nbbbb\trefs/tags/7.0.19\ncccc\trefs/tags/6.9.9\n'
+
+  constructor(readonly platform: 'darwin' | 'linux' = 'darwin') {
+    mkdirSync(this.home, { recursive: true })
+  }
+
+  line(index: number): string {
+    const call = this.calls[index]!
+    return [call.command, ...call.args].join(' ')
+  }
+  lines(): string[] {
+    return this.calls.map((_, index) => this.line(index))
+  }
+
+  arch = 'arm64'
+
+  context(): HelperContext {
+    return {
+      platform: this.platform,
+      arch: this.arch,
+      user: { name: 'mason', uid: 501, gid: 20, home: this.home },
+      paths: {
+        keyFile: path.join(this.root, 'master.pub'),
+        prefix: path.join(this.root, 'opt'),
+        bindir: path.join(this.root, 'bin'),
+        applications: path.join(this.root, 'Applications'),
+        work: path.join(this.root, 'work'),
+        homebrew: this.prefix,
+      },
+      run: async (
+        command,
+        args,
+        options = {},
+      ): ReturnType<HelperContext['run']> => {
+        this.calls.push({
+          command: command.startsWith(this.prefix)
+            ? `$PREFIX${command.slice(this.prefix.length)}`
+            : command,
+          args: args.map((arg) => arg.replace(this.prefix, '$PREFIX')),
+          asUser: options.asUser === true,
+          ...(options.cwd == null ? {} : { cwd: options.cwd }),
+          ...(options.env == null ? {} : { env: options.env }),
+        })
+        const ok = { stdout: '', stderr: '' }
+        const fail = (stderr: string): never => {
+          throw Object.assign(new Error('Command failed'), {
+            stdout: '',
+            stderr,
+          })
+        }
+        switch (path.basename(command)) {
+          case 'xcode-select':
+            return this.clt ? ok : fail('no developer tools')
+          case 'softwareupdate':
+            if (args[0] === '--list')
+              return {
+                stdout: '* Label: Command Line Tools for Xcode-26.1\n',
+                stderr: '',
+              }
+            this.clt = true
+            return ok
+          case 'git':
+            if (this.offline)
+              fail('fatal: unable to access: Could not resolve host')
+            if (args[0] === 'ls-remote')
+              return { stdout: this.tags, stderr: '' }
+            mkdirSync(path.join(this.prefix, 'bin'), { recursive: true })
+            mkdirSync(path.join(this.prefix, 'Library'), { recursive: true })
+            writeFileSync(path.join(this.prefix, 'bin', 'brew'), '')
+            return ok
+          case 'brew': {
+            if (args[0] === '--version')
+              return { stdout: 'Homebrew 7.0.20\n', stderr: '' }
+            if (args[0] === 'update') return ok
+            if (args[0] === 'trust') {
+              this.trusted.push(args[2]!)
+              this.untrusted.delete(args[2]!)
+              return ok
+            }
+            const names = args.filter((arg) => !arg.startsWith('-')).slice(1)
+            const refused = [...this.untrusted].find(
+              (name) => !names.includes(name),
+            )
+            if (refused != null)
+              fail(
+                `Error: Refusing to load formula ${refused} from untrusted tap ${tapOf(refused)!}.\nRun \`brew trust --formula ${refused}\``,
+              )
+            this.installed.push(...names)
+            return ok
+          }
+          case 'chown':
+          case 'chmod':
+            return ok
+          default:
+            return fail(`${command} is not on this Mac`)
+        }
+      },
+      restartService: async () => undefined,
+      restartHelper: async () => undefined,
+    }
+  }
+}
+
+describe('Homebrew through the helper', () => {
+  it('U1.1 installs Homebrew: Command Line Tools first, the prefix for the user, the latest release, brew update', async () => {
+    const mac = new BrewMac()
+    const result = await perform('brew.bootstrap', {}, mac.context())
+    assert.deepEqual(result, { installed: true, version: '7.0.20' })
+    const lines = mac.lines()
+    // Command Line Tools first, since xcode-select -p failed.
+    assert.equal(lines[0], 'xcode-select -p')
+    assert(
+      lines.indexOf(
+        'softwareupdate --install Command Line Tools for Xcode-26.1',
+      ) > 0,
+    )
+    // The prefix is the user's, group admin, 0775, before anything goes in.
+    const chown = lines.indexOf('chown mason:admin $PREFIX')
+    const clone = lines.findIndex((line) => line.startsWith('git clone'))
+    assert(chown > 0 && chown < clone)
+    assert(lines.includes('chmod 775 $PREFIX'))
+    // The newest tag, cloned shallow, as the user, from the user's home.
+    assert.equal(
+      lines[clone],
+      'git clone --quiet --depth 1 --branch 7.0.20 https://github.com/Homebrew/brew $PREFIX',
+    )
+    assert(
+      lines.some((line) =>
+        line.startsWith('git ls-remote --tags --refs --sort=-v:refname'),
+      ),
+    )
+    for (const call of mac.calls.filter(
+      (entry) => entry.command === 'git' || entry.command.endsWith('brew'),
+    )) {
+      assert.equal(call.asUser, true)
+      assert.equal(call.cwd, mac.home)
+      assert.equal(call.env?.HOMEBREW_NO_ANALYTICS, '1')
+    }
+    // The standard directories, made and handed to the user after the clone.
+    const dirs = lines.find((line) =>
+      line.startsWith('chown mason:admin $PREFIX/bin'),
+    )!
+    for (const name of [
+      'etc',
+      'include',
+      'lib',
+      'sbin',
+      'share',
+      'var',
+      'opt',
+      'Cellar',
+      'Caskroom',
+      'Frameworks',
+    ])
+      assert(dirs.includes(`$PREFIX/${name}`), name)
+    assert(lines.some((line) => line.startsWith('chmod 775 $PREFIX/bin')))
+    assert(existsSync(path.join(mac.prefix, 'Cellar')))
+    assert(lines.includes('$PREFIX/bin/brew update --force --quiet'))
+    assert.equal(lines.at(-1), '$PREFIX/bin/brew --version')
+  })
+
+  it('U1.2 leaves Homebrew that is there alone, and skips Command Line Tools that are', async () => {
+    const mac = new BrewMac()
+    mkdirSync(path.join(mac.prefix, 'bin'), { recursive: true })
+    writeFileSync(path.join(mac.prefix, 'bin', 'brew'), '')
+    assert.deepEqual(await perform('brew.bootstrap', {}, mac.context()), {
+      installed: false,
+      version: '7.0.20',
+    })
+    assert.deepEqual(mac.lines(), ['$PREFIX/bin/brew --version'])
+
+    const fresh = new BrewMac()
+    fresh.clt = true
+    await perform('brew.bootstrap', {}, fresh.context())
+    assert(!fresh.lines().some((line) => line.startsWith('softwareupdate')))
+  })
+
+  it('U1.3 refuses off macOS, without the network, with a list of no releases, and into a prefix holding files', async () => {
+    await assert.rejects(
+      perform('brew.bootstrap', {}, new BrewMac('linux').context()),
+      (error: Error) =>
+        error instanceof Refused && /macOS only/.test(error.message),
+    )
+    const offline = new BrewMac()
+    offline.clt = true
+    offline.offline = true
+    await assert.rejects(
+      perform('brew.bootstrap', {}, offline.context()),
+      (error: Error) =>
+        error instanceof Refused &&
+        /Could not read Homebrew's releases: .*Could not resolve host/.test(
+          error.message,
+        ),
+    )
+    const none = new BrewMac()
+    none.clt = true
+    none.tags = ''
+    await assert.rejects(
+      perform('brew.bootstrap', {}, none.context()),
+      /Homebrew lists no release/,
+    )
+    const busy = new BrewMac()
+    busy.clt = true
+    mkdirSync(path.join(busy.prefix, 'old'), { recursive: true })
+    await assert.rejects(
+      perform('brew.bootstrap', {}, busy.context()),
+      /holds files but no Homebrew/,
+    )
+    // An Intel Mac's Homebrew lives in /usr/local: installed by hand.
+    const intel = new BrewMac()
+    intel.arch = 'x64'
+    await assert.rejects(
+      perform('brew.bootstrap', {}, intel.context()),
+      (error: Error) =>
+        error instanceof Refused &&
+        /on this Intel Mac, install it from brew.sh by hand/.test(
+          error.message,
+        ),
+    )
+    assert.deepEqual(intel.calls, [])
+  })
+
+  it('U1.12 brew runs as the user with Homebrew’s analytics off, through sudo’s reset environment', async () => {
+    const ran: Array<{ file: string; args: string[] }> = []
+    const context = systemContext(
+      'darwin',
+      { name: 'mason', uid: 502, gid: 20, home: '/Users/mason' },
+      {},
+      async (file, args) => {
+        ran.push({ file, args })
+        return { stdout: '', stderr: '' }
+      },
+    )
+    await context.run('brew', ['update'], {
+      asUser: true,
+      env: { HOMEBREW_NO_ANALYTICS: '1' },
+    })
+    await context.run('git', ['--version'], { asUser: true })
+    assert.deepEqual(ran, [
+      {
+        file: 'sudo',
+        args: [
+          '-u',
+          'mason',
+          '-H',
+          '--',
+          'env',
+          'HOMEBREW_NO_ANALYTICS=1',
+          'brew',
+          'update',
+        ],
+      },
+      { file: 'sudo', args: ['-u', 'mason', '-H', '--', 'git', '--version'] },
+    ])
+  })
+
+  it('U1.4 a clone that fails leaves the prefix empty for the next try; a failed update is refused', async () => {
+    const mac = new BrewMac()
+    mac.clt = true
+    const context = mac.context()
+    const run = context.run
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (command === 'git' && args[0] === 'clone') {
+        writeFileSync(path.join(mac.prefix, 'partial'), '')
+        throw Object.assign(new Error('Command failed'), {
+          stderr: 'fatal: early EOF\n',
+        })
+      }
+      return await run(command, args, options)
+    }
+    await assert.rejects(
+      perform('brew.bootstrap', {}, context),
+      /Could not clone Homebrew 7\.0\.20: fatal: early EOF/,
+    )
+    assert.deepEqual(readdirSync(mac.prefix), [])
+
+    const stale = new BrewMac()
+    stale.clt = true
+    const staleContext = stale.context()
+    const staleRun = staleContext.run
+    staleContext.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (command.endsWith('/brew') && args[0] === 'update')
+        throw new Error(
+          'Command failed\nError: Failed to download portable Ruby',
+        )
+      return await staleRun(command, args, options)
+    }
+    await assert.rejects(
+      perform('brew.bootstrap', {}, staleContext),
+      /brew update failed: Error: Failed to download portable Ruby/,
+    )
+  })
+
+  it('U1.5 installs tap formulae, trusting same-tap dependencies one formula at a time', async () => {
+    const mac = new BrewMac()
+    mac.untrusted.add('openai/tools/softnet')
+    mac.untrusted.add('openai/tools/vnc-helper')
+    await perform(
+      'brew.install',
+      { formulae: ['openai/tools/tart'] },
+      mac.context(),
+    )
+    assert.deepEqual(mac.trusted, [
+      'openai/tools/softnet',
+      'openai/tools/vnc-helper',
+    ])
+    assert.deepEqual(mac.installed, ['openai/tools/tart'])
+    assert(!mac.lines().some((line) => /^brew trust (?!--formula)/.test(line)))
+    assert(mac.calls.every((call) => call.cwd === mac.home && call.asUser))
+  })
+
+  it('U1.6 never trusts a formula from a tap the request did not name, nor beyond ten', async () => {
+    const mac = new BrewMac()
+    mac.untrusted.add('evil/tap/thing')
+    await assert.rejects(
+      perform(
+        'brew.install',
+        { formulae: ['openai/tools/tart'] },
+        mac.context(),
+      ),
+      (error: Error) =>
+        error instanceof Refused &&
+        /evil\/tap\/thing from the untrusted tap evil\/tap/.test(error.message),
+    )
+    // A core formula names no tap: nothing is ever trusted for it.
+    const core = new BrewMac()
+    core.untrusted.add('openai/tools/softnet')
+    await assert.rejects(
+      perform('brew.install', { formulae: ['jq'] }, core.context()),
+      Refused,
+    )
+    assert.deepEqual(core.trusted, [])
+
+    const endless = new BrewMac()
+    const context = endless.context()
+    const run = context.run
+    let n = 0
+    context.run = async (
+      command,
+      args,
+      options,
+    ): ReturnType<HelperContext['run']> => {
+      if (args[0] === 'install') endless.untrusted.add(`openai/tools/dep${n++}`)
+      return await run(command, args, options)
+    }
+    await assert.rejects(
+      perform('brew.install', { formulae: ['openai/tools/tart'] }, context),
+      /still refuses formulae from openai\/tools after trusting 10/,
+    )
+    assert.equal(endless.trusted.length, 10)
+  })
+
+  it('U1.7 takes owner/tap/formula names and casks, and refuses three slashes and other failures as they are', async () => {
+    const mac = new BrewMac()
+    await perform(
+      'brew.install',
+      { formulae: ['jq', 'openai/tools/tart'], casks: ['owner/tap/app'] },
+      mac.context(),
+    )
+    assert.deepEqual(mac.lines(), [
+      'brew install jq openai/tools/tart',
+      'brew install --cask owner/tap/app',
+    ])
+    for (const bad of ['a/b/c/d', 'a//b', '/jq', 'jq/', 'Owner/tap/x'])
+      await assert.rejects(
+        perform('brew.install', { formulae: [bad] }, mac.context()),
+        /formulae must be a list of package names/,
+        bad,
+      )
+    const broken = new BrewMac()
+    const context = broken.context()
+    context.run = async (): ReturnType<HelperContext['run']> => {
+      throw new Error('Error: No available formula with the name "nope"')
+    }
+    await assert.rejects(
+      perform('brew.install', { formulae: ['nope'] }, context),
+      /No available formula/,
+    )
+    assert.equal(tapOf('jq'), undefined)
+    assert.equal(tapOf('openai/tools/tart'), 'openai/tools')
+  })
+
+  it('U1.9 picks the newest Command Line Tools in either label form', () => {
+    assert.equal(
+      newestCommandLineTools(
+        [
+          'Software Update found the following new or updated software:',
+          '* Label: Command Line Tools for Xcode 26.5-26.5',
+          '\tTitle: Command Line Tools for Xcode 26.5, Version: 26.5',
+          '* Label: Command Line Tools for Xcode 26.10-26.10',
+          '* Label: Command Line Tools for Xcode 26.6-26.6',
+          '* Label: macOS Tahoe 26.7.3-25G342',
+        ].join('\n'),
+      ),
+      'Command Line Tools for Xcode 26.10-26.10',
+    )
+    assert.equal(
+      newestCommandLineTools('* Label: Command Line Tools for Xcode-16.4\n'),
+      'Command Line Tools for Xcode-16.4',
+    )
+    assert.equal(newestCommandLineTools('* Label: Safari27.2\n'), undefined)
+  })
+})
