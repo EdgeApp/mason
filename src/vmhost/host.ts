@@ -296,7 +296,10 @@ export class VmHost {
    * address, and a macOS one a new serial number. A VM that does not fit is
    * refused with `CapacityError`.
    */
-  async create(spec: VmCreate): Promise<VmState> {
+  async create(
+    spec: VmCreate,
+    options: { keepsDisk?: boolean } = {},
+  ): Promise<VmState> {
     if (!MASON_NAME.test(spec.name))
       throw new Error(`${spec.name} is not a Mason VM name`)
     if ((spec.image == null) === (spec.from == null))
@@ -328,7 +331,12 @@ export class VmHost {
       const ledger = await this.ledger()
       if (ledger.some((vm) => vm.name === name))
         throw new Error(`${name} already exists`)
-      checkFits(shape, this.resources(), ledger)
+      // A restored VM keeps the disk it had, so it is not counted again.
+      checkFits(
+        { ...shape, diskGb: options.keepsDisk === true ? 0 : shape.diskGb },
+        this.resources(),
+        ledger,
+      )
       await this.options.tart.clone(source, name)
       try {
         const sourceDisk = (await this.options.tart.get(name)).Disk
@@ -496,6 +504,87 @@ export class VmHost {
     rmSync(this.file(name, 'log'), { force: true })
   }
 
+  /**
+   * Starts a stopped VM again, under the host's lock, if it still fits:
+   * a stopped VM holds no CPUs or memory, so another may have taken them.
+   */
+  async start(name: string): Promise<VmState> {
+    const record = this.own(name)
+    if (record.snapshot === true) throw new Error(`${name} is a snapshot`)
+    const entry = (await this.options.tart.list()).find(
+      (vm) => vm.Name === name && vm.Source.toLowerCase() === 'local',
+    )
+    if (entry == null) throw new Error(`${name} is missing`)
+    if (entry.State === 'running') return await this.get(name)
+    const config = await this.options.tart.get(name)
+    await this.lock.run(async () => {
+      checkFits(
+        {
+          os: record.os,
+          cpus: config.CPU,
+          memoryMb: config.Memory,
+          diskGb: 0,
+        },
+        this.resources(),
+        await this.ledger(),
+      )
+      rmSync(this.file(name, 'log'), { force: true })
+      this.starting.set(name, {
+        name,
+        os: record.os,
+        cpus: config.CPU,
+        memoryMb: config.Memory,
+        running: true,
+        mason: true,
+      })
+      this.options.tart.run(name, this.file(name, 'log'))
+    })
+    try {
+      await this.waitVnc(name)
+      const ip = await this.options.tart.ip(name, 180)
+      return { name, state: 'running', os: record.os, ip }
+    } finally {
+      this.starting.delete(name)
+    }
+  }
+
+  /**
+   * Puts a VM back as one of its snapshots was: the VM is deleted and the
+   * snapshot cloned under its name, with the VM's CPUs, memory and disk,
+   * and started. The clone keeps the snapshot's key, the VM's own. One
+   * that would not fit without the VM is refused before it is deleted.
+   */
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    const record = this.own(name)
+    if (record.snapshot === true) throw new Error(`${name} is a snapshot`)
+    if (this.own(snapshot).snapshot !== true)
+      throw new Error(`${snapshot} is not a snapshot`)
+    const config = await this.options.tart.get(name)
+    const memoryGb = Math.max(1, Math.round(config.Memory / 1024))
+    // Refused while the VM is still there: it must fit once it is gone.
+    checkFits(
+      {
+        os: this.own(snapshot).os,
+        cpus: config.CPU,
+        memoryMb: memoryGb * 1024,
+        diskGb: 0,
+      },
+      this.resources(),
+      (await this.ledger()).filter((vm) => vm.name !== name),
+    )
+    await this.remove(name)
+    return await this.create(
+      {
+        name,
+        from: snapshot,
+        cpus: config.CPU,
+        memoryGb,
+        diskGb: config.Disk,
+      },
+      { keepsDisk: true },
+    )
+  }
+
   /** Stops and deletes a VM and everything kept beside it. */
   async destroy(name: string): Promise<void> {
     this.own(name)
@@ -525,6 +614,8 @@ export class VmHost {
   async snapshot(
     name: string,
     snapshot: string,
+    // The VM always stays: a pool's is destroyed after, a test machine's kept.
+    _options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     const record = this.own(name)
     if (!MASON_NAME.test(snapshot))

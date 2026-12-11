@@ -52,8 +52,8 @@ function whole(params: unknown, key: string, min: number, max: number): number {
 
 /**
  * The `vmhost.*` requests and the `vmhost.tunnel` stream: the master's hands
- * on this node's VMs. A VM that does not fit is refused (`refused`), which
- * the master reads as a lack of capacity.
+ * on this node's VMs. A VM that does not fit is refused with `capacity`,
+ * which the master reads as a lack of room; any other refusal is `refused`.
  */
 export function vmHostMethods(
   service: VmHostService,
@@ -115,7 +115,7 @@ export function vmHostMethods(
           return made
         } catch (error) {
           if (error instanceof CapacityError)
-            throw new LinkError(error.message, 'refused')
+            throw new LinkError(error.message, 'capacity')
           throw error
         }
       },
@@ -138,13 +138,41 @@ export function vmHostMethods(
         changed()
         return null
       },
+      'vmhost.start': async (params): Promise<unknown> => {
+        try {
+          const started = await host().start(text(params, 'name'))
+          changed()
+          return started
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'capacity')
+          throw error
+        }
+      },
       'vmhost.snapshot': async (params): Promise<unknown> => {
         const made = await host().snapshot(
           text(params, 'name'),
           text(params, 'snapshot'),
+          { keep: field(params, 'keep') === true },
         )
         changed()
         return made
+      },
+      'vmhost.restore': async (params): Promise<unknown> => {
+        // The VM is gone when its new clone fails, but not when it is
+        // refused for room beforehand.
+        try {
+          return await host().restore(
+            text(params, 'name'),
+            text(params, 'snapshot'),
+          )
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'capacity')
+          throw error
+        } finally {
+          changed()
+        }
       },
       'vmhost.deleteSnapshot': async (params): Promise<null> => {
         await host().deleteSnapshot(text(params, 'snapshot'))
