@@ -138,13 +138,36 @@ export function vmHostMethods(
         changed()
         return null
       },
+      'vmhost.start': async (params): Promise<unknown> => {
+        try {
+          const started = await host().start(text(params, 'name'))
+          changed()
+          return started
+        } catch (error) {
+          if (error instanceof CapacityError)
+            throw new LinkError(error.message, 'refused')
+          throw error
+        }
+      },
       'vmhost.snapshot': async (params): Promise<unknown> => {
         const made = await host().snapshot(
           text(params, 'name'),
           text(params, 'snapshot'),
+          { keep: field(params, 'keep') === true },
         )
         changed()
         return made
+      },
+      'vmhost.restore': async (params): Promise<unknown> => {
+        // The VM is gone even when its new clone fails.
+        try {
+          return await host().restore(
+            text(params, 'name'),
+            text(params, 'snapshot'),
+          )
+        } finally {
+          changed()
+        }
       },
       'vmhost.deleteSnapshot': async (params): Promise<null> => {
         await host().deleteSnapshot(text(params, 'snapshot'))

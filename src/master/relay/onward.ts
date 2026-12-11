@@ -5,11 +5,13 @@ const { Client, utils } = ssh2
 
 /**
  * How the master reaches a machine's sshd: `inbound` dials its address;
- * `outbound` takes the stream the machine's agent opened to the master.
+ * `outbound` takes the stream the machine's agent opened to the master;
+ * `tunnel` opens a stream to it through its VM host's link.
  */
 export type MachineReach =
   | { kind: 'inbound'; host: string; port: number }
   | { kind: 'outbound'; stream: () => Promise<Duplex> }
+  | { kind: 'tunnel'; stream: () => Promise<Duplex> }
 
 /**
  * An ed25519 key pair in OpenSSH form. ssh2's `generateKeyPairSync` drops
@@ -101,7 +103,7 @@ export class OnwardConnections {
     const client = new Client()
     let mismatch = false
     const sock =
-      target.reach.kind === 'outbound' ? await target.reach.stream() : undefined
+      target.reach.kind === 'inbound' ? undefined : await target.reach.stream()
     return await new Promise<Shared>((resolve, reject) => {
       let ready = false
       // An outbound link is spent with its connection: the agent redials.

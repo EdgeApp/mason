@@ -532,7 +532,6 @@ export class ProxmoxHost {
    * the host's lock. Its address comes later, from its guest agent.
    */
   async create(spec: VmCreate): Promise<VmState> {
-    const { config, api } = this.setUp()
     if (!MASON_NAME.test(spec.name))
       throw new Error(`${spec.name} is not a Mason VM name`)
     if ((spec.image == null) === (spec.from == null))
@@ -561,6 +560,19 @@ export class ProxmoxHost {
           ? `${spec.image} is not one of Mason's templates on this node`
           : `${spec.from!} is not a snapshot on this node`,
       )
+    return await this.make(source, spec, withGuestAgent(spec.userData))
+  }
+
+  /**
+   * A linked clone of a template, sized, given its user data (the
+   * snippet's text) and started under the host's lock.
+   */
+  private async make(
+    source: ProxmoxVm,
+    spec: Omit<VmCreate, 'image' | 'from' | 'userData'>,
+    snippet: string,
+  ): Promise<VmState> {
+    const { config, api } = this.setUp()
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
     await this.lock.run(async () => {
@@ -584,7 +596,7 @@ export class ProxmoxHost {
         )
         const file = this.snippet(name)
         mkdirSync(path.dirname(file), { recursive: true })
-        writeFileSync(file, withGuestAgent(spec.userData!), { mode: 0o644 })
+        writeFileSync(file, snippet, { mode: 0o644 })
         await api.run('PUT', `${vm}/config`, {
           cores: spec.cpus,
           sockets: 1,
@@ -699,6 +711,68 @@ export class ProxmoxHost {
     return out
   }
 
+  /**
+   * Starts a stopped VM again, under the host's lock, if it still fits:
+   * a stopped VM holds no CPUs or memory, so another may have taken them.
+   */
+  async start(name: string): Promise<VmState> {
+    const vm = await this.own(name)
+    if (vm.status === 'running') return { name, state: 'running', os: 'linux' }
+    const { config, api } = this.setUp()
+    await this.lock.run(async () => {
+      const info = await this.nodeInfo()
+      checkFits(
+        {
+          os: 'linux',
+          cpus: vm.cpus,
+          memoryMb: Math.round(vm.maxmem / 1024 / 1024),
+          diskGb: 0,
+        },
+        this.resources(info, config.storage),
+        this.ledgerOf(info),
+        this.reserveMb(),
+        this.overheadMb,
+      )
+      await api.run(
+        'POST',
+        `/nodes/${config.node}/qemu/${vm.vmid}/status/start`,
+      )
+    })
+    return { name, state: 'running', os: 'linux' }
+  }
+
+  /**
+   * Puts a VM back as one of its snapshots was: the VM is deleted and a
+   * linked clone of the snapshot made under its name, with the VM's vCPUs,
+   * memory and disk and its own user data, and started. Its user data
+   * installs the same keys, if cloud-init runs it again.
+   */
+  async restore(name: string, snapshot: string): Promise<VmState> {
+    const vm = await this.own(name)
+    const source = (await this.vms()).find(
+      (entry) =>
+        entry.name === snapshot &&
+        entry.template &&
+        tagsOf(entry).includes(SNAPSHOT_TAG) &&
+        !tagsOf(entry).includes(SUPERSEDED_TAG),
+    )
+    if (source == null)
+      throw new Error(`${snapshot} is not a snapshot on this node`)
+    const snippet = readFileSync(this.snippet(name), 'utf8')
+    await this.remove(vm.vmid, name, vm.status === 'running')
+    rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+    return await this.make(
+      source,
+      {
+        name,
+        cpus: vm.cpus,
+        memoryGb: Math.max(1, Math.round(vm.maxmem / GIB)),
+        diskGb: Math.ceil(vm.maxdisk / GIB),
+      },
+      snippet,
+    )
+  }
+
   async stop(name: string): Promise<void> {
     const vm = await this.own(name)
     if (vm.status !== 'running') return
@@ -733,18 +807,21 @@ export class ProxmoxHost {
    * template, so the next machine is a linked clone of it. A VM cloned from
    * an earlier snapshot is copied whole into the new one first: a template
    * of a linked clone would keep the earlier snapshot alive as long as
-   * itself, and each retirement would lengthen the chain.
+   * itself, and each retirement would lengthen the chain. With `keep` (a
+   * test machine's snapshot) the VM stays as it was, and the snapshot is
+   * always a whole copy of it.
    */
   async snapshot(
     name: string,
     snapshot: string,
+    options: { keep?: boolean } = {},
   ): Promise<{ name: string; diskGb: number }> {
     if (!MASON_NAME.test(snapshot))
       throw new Error(`${snapshot} is not a Mason snapshot name`)
     const vm = await this.own(name)
     const { config, api } = this.setUp()
     const route = `/nodes/${config.node}/qemu/${vm.vmid}`
-    if (vm.status === 'running')
+    if (vm.status === 'running' && options.keep !== true)
       await api.run('POST', `${route}/status/shutdown`, {
         timeout: 120,
         forceStop: 1,
@@ -760,9 +837,11 @@ export class ProxmoxHost {
         (entry) =>
           entry.vmid === parent && tagsOf(entry).includes(SNAPSHOT_TAG),
       )
-    rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
+    const keep = options.keep === true
+    if (!keep)
+      rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
     let target = vm.vmid
-    if (fromSnapshot) {
+    if (fromSnapshot || keep) {
       target = Number(await api.get<string | number>('/cluster/nextid'))
       try {
         await api.run(
@@ -781,7 +860,7 @@ export class ProxmoxHost {
         await this.remove(target, snapshot, false).catch(() => undefined)
         throw error
       }
-      await this.remove(vm.vmid, name, false)
+      if (!keep) await this.remove(vm.vmid, name, false)
     }
     const made = `/nodes/${config.node}/qemu/${target}`
     await api.run('PUT', `${made}/config`, {
@@ -789,7 +868,7 @@ export class ProxmoxHost {
       tags: `${MASON_TAG};${SNAPSHOT_TAG}`,
       delete: 'cicustom',
     })
-    rmSync(this.snippet(name), { force: true })
+    if (!keep) rmSync(this.snippet(name), { force: true })
     await api.run('POST', `${made}/template`)
     return { name: snapshot, diskGb: Math.ceil(vm.maxdisk / GIB) }
   }
