@@ -144,6 +144,9 @@ const HOMEBREW_DIRECTORIES = [
   'Frameworks',
 ]
 
+/** Tart's formula: it moved from cirruslabs/cli to openai/tools. */
+export const TART_FORMULA = 'openai/tools/tart'
+
 /** How many same-tap dependencies one install may trust, one formula at a time. */
 const MAX_TRUSTS = 10
 
@@ -540,6 +543,39 @@ export const operations: Record<string, Operation> = {
     if (casks.length > 0)
       await brewInstall(context, ['--cask', ...casks], casks)
     return null
+  },
+  /**
+   * Tart, from its tap, with Homebrew installed first when missing. Tart's
+   * formula needs `openai/tools/softnet` from the same tap, trusted alone.
+   */
+  'tart.install': async (_args, context) => {
+    const homebrew = await bootstrapHomebrew(context)
+    const brew = brewProgram(context)
+    // A tap not yet tapped cannot be trusted; the install trusts it then.
+    await context
+      .run(
+        brew,
+        ['trust', '--formula', 'openai/tools/softnet'],
+        asServiceUser(context),
+      )
+      .catch(() => undefined)
+    await brewInstall(context, [TART_FORMULA], [TART_FORMULA])
+    const { stdout } = await context
+      .run(
+        path.join(homebrewPrefix(context), 'bin', 'tart'),
+        ['--version'],
+        asServiceUser(context),
+      )
+      .catch((error: unknown) => {
+        throw new Refused(
+          `Tart was installed but does not run: ${lastLine(error)}`,
+        )
+      })
+    return {
+      tartVersion: stdout.trim(),
+      homebrew: homebrew.version,
+      homebrewInstalled: homebrew.installed,
+    }
   },
   'apt.install': async (args, context) => {
     const packages = names(args.packages, 'packages')
