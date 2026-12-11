@@ -17,6 +17,7 @@ import { FakeVmHost } from '../../test/fakeVmHost.js'
 import {
   cloneIdentity,
   LINUX_MACHINE_ID_RESET,
+  MACOS_BEFORE_COPY,
   MACOS_UPDATE_PROMPTS_OFF,
 } from '../../vmhost/identity.js'
 import type { CloudAccount } from '../cloud/accounts.js'
@@ -447,12 +448,12 @@ describe('Test machines on VM hosts', () => {
         ['', 'stopped'],
       )
       // A macOS VM keeps its identity (each clone gets a new serial number);
-      // only Setup Assistant's update pane is kept off its clones' logins,
+      // only Setup Assistant is kept off its clones' logins,
       // before a pool's snapshot and a test machine's alike.
       await cloud.resetIdentity('mason-m0-tm-mac')
       assert.deepEqual(fake.scripts.at(-1), {
         name: 'mason-m0-tm-mac',
-        script: MACOS_UPDATE_PROMPTS_OFF,
+        script: MACOS_BEFORE_COPY,
         asRoot: false,
       })
       const before = fake.scripts.length
@@ -460,7 +461,7 @@ describe('Test machines on VM hosts', () => {
       assert.equal(fake.scripts.length, before + 1)
       assert.deepEqual(fake.scripts.at(-1), {
         name: 'mason-m0-tm-mac',
-        script: MACOS_UPDATE_PROMPTS_OFF,
+        script: MACOS_BEFORE_COPY,
         asRoot: false,
       })
       assert.equal(fake.vms.get('mason-m0-tm-mac')!.state, 'stopped')
