@@ -221,6 +221,7 @@ export function PoolSheet({
         : hostLimits(
             facts,
             facts.images.find((image) => image.id === form.image),
+            pool,
           )
     if (facts != null && form.image === '') wrong.image = 'Choose a base image.'
     setErrors(wrong)
@@ -372,6 +373,7 @@ export function PoolSheet({
                 onChange={(fields) => set(fields)}
                 canSetUp={canSetUp}
                 onFacts={onFacts}
+                stored={pool}
               />
             )
           ) : mac ? (

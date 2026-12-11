@@ -955,7 +955,7 @@ describe('Pools on VM hosts', () => {
     assert.equal(memory.value, '4')
     const disk = field(sheet, 'Storage (GB)')
     assert.equal(disk.value, '20')
-    assert.equal(helpOf(disk), '20–460, in tens: 212 GB is free.')
+    assert.equal(helpOf(disk), '20–210, in tens: 212 GB is free.')
     assert.equal(
       (
         within(sheet).getByRole('button', {
@@ -1020,7 +1020,7 @@ describe('Pools on VM hosts', () => {
     )
     const disk = field(sheet, 'Storage (GB)')
     assert.equal(disk.value, '50')
-    assert.equal(helpOf(disk), '50–460, in tens: 212 GB is free.')
+    assert.equal(helpOf(disk), '50–210, in tens: 212 GB is free.')
     const max = field(sheet, 'Max machines')
     assert.equal(max.value, '2')
     assert.equal(
@@ -1408,6 +1408,40 @@ describe('Pools on VM hosts', () => {
     await screen.findByText('linux-local saved')
   })
 
+  it('U7.15 saves a host pool bigger than its host now has free with the size it has', async () => {
+    const save = held()
+    const big = localPool({ cpus: 12, memoryGb: 4, diskGb: 300 })
+    openNodes({
+      ...hosts,
+      [PATHS.pools]: [big],
+      [`PUT ${PATHS.pools}/linux-local`]: save.reply,
+    })
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Edit linux-local',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Edit linux-local',
+    })
+    // kefir has 10 cores and 212 GB free; the pool keeps its 12 and 300.
+    assert.equal(field(sheet, 'vCPUs').value, '12')
+    assert.equal(field(sheet, 'Storage (GB)').value, '300')
+    fireEvent.change(field(sheet, 'Retire after idle minutes'), {
+      target: { value: '30' },
+    })
+    const button = within(sheet).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await until(() => isBusy(button), 'the busy button')
+    const body = save.body() as Record<string, unknown>
+    assert.deepEqual(
+      [body.cpus, body.memoryGb, body.diskGb, body.ttlMinutes],
+      [12, 4, 300, 30],
+    )
+    save.answer(200, big)
+    await screen.findByText('linux-local saved')
+  })
+
   it('U7.12 Screen sharing shows the command that opens a pool machine’s screen; only for managers who change nodes', async () => {
     openNodes({ ...hosts, [PATHS.pools]: [localPool()] })
     const card = await poolsCard()
@@ -1458,13 +1492,29 @@ describe('Pools on VM hosts', () => {
     assert.equal(fitsAtOnce(facts, 1, 8, false), 7)
     assert.equal(fitsAtOnce(facts, 2, 4, true), 2)
     assert.equal(fitsAtOnce(tartFacts({ subscribableGb: 0 }), 1, 1, false), 0)
+    // A VM's whole disk must fit the Mac's free disk (212.4 GB).
     assert.deepEqual(hostLimits(facts, undefined), {
       cpus: 10,
       memoryGb: 58,
       minDiskGb: 10,
-      maxDiskGb: 460,
+      maxDiskGb: 210,
       maxNodes: 50,
     })
+    // A stored pool of the same image keeps its own shape on a fuller host.
+    const ubuntu = facts.images.find((image) => image.os === 'linux')!
+    const stored = { image: ubuntu.id, cpus: 12, memoryGb: 4, diskGb: 300 }
+    assert.deepEqual(
+      [
+        hostLimits(facts, ubuntu, stored).cpus,
+        hostLimits(facts, ubuntu, stored).memoryGb,
+        hostLimits(facts, ubuntu, stored).maxDiskGb,
+      ],
+      [12, 58, 300],
+    )
+    assert.equal(
+      hostLimits(facts, ubuntu, { ...stored, image: 'other' }).maxDiskGb,
+      210,
+    )
     assert.equal(
       localPoolSummary(
         localPool({

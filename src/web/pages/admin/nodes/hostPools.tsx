@@ -64,10 +64,24 @@ export function minDiskOf(image: VmImageOffer | undefined): number {
   return Math.max(10, Math.ceil((image?.minDiskGb ?? 0) / 10) * 10)
 }
 
-/** What the master lets a pool on this host ask for, as it checks at save. */
+/** A stored pool's machine shape, which its sheet may keep as it is. */
+export interface StoredShape {
+  image?: string
+  cpus?: number
+  memoryGb?: number
+  diskGb?: number
+}
+
+/**
+ * What the master lets a pool on this host ask for, as it checks at save:
+ * a VM's whole disk must fit the host's free disk. A stored pool of the
+ * same image may keep its own shape, which the master keeps as it is
+ * after the host fills up.
+ */
 export function hostLimits(
   facts: VmHostFacts,
   image: VmImageOffer | undefined,
+  stored?: StoredShape,
 ): {
   cpus: number
   memoryGb: number
@@ -77,13 +91,20 @@ export function hostLimits(
 } {
   const macos = image?.os === 'darwin'
   const minDiskGb = minDiskOf(image)
-  const disk =
-    facts.backend === 'tart' ? facts.diskGb : Math.floor(facts.freeDiskGb)
+  const own = stored != null && image != null && stored.image === image.id
+  const atLeast = (live: number, kept: number | undefined): number =>
+    own && kept != null ? Math.max(live, kept) : live
   return {
-    cpus: Math.max(1, facts.backend === 'tart' ? facts.cores : facts.maxCpus),
-    memoryGb: Math.max(1, facts.subscribableGb),
+    cpus: atLeast(
+      Math.max(1, facts.backend === 'tart' ? facts.cores : facts.maxCpus),
+      stored?.cpus,
+    ),
+    memoryGb: atLeast(Math.max(1, facts.subscribableGb), stored?.memoryGb),
     minDiskGb,
-    maxDiskGb: Math.max(minDiskGb, Math.floor(disk / 10) * 10),
+    maxDiskGb: atLeast(
+      Math.max(minDiskGb, Math.floor(facts.freeDiskGb / 10) * 10),
+      stored?.diskGb,
+    ),
     maxNodes:
       facts.backend === 'tart' && macos
         ? facts.maxMacosGuests
@@ -195,6 +216,7 @@ export function LocalMachineFields({
   onChange,
   canSetUp,
   onFacts,
+  stored,
 }: {
   host: VmHostView
   facts: VmHostFacts
@@ -202,12 +224,14 @@ export function LocalMachineFields({
   onChange: (fields: Partial<LocalMachine>) => void
   canSetUp: boolean
   onFacts: (facts: VmHostFacts) => void
+  /** The pool's stored shape, when the sheet edits one. */
+  stored?: StoredShape
 }): JSX.Element {
   const image = facts.images.find((entry) => entry.id === value.image)
-  const limits = hostLimits(facts, image)
+  const limits = hostLimits(facts, image, stored)
   const choose = (id: string): void => {
     const next = facts.images.find((entry) => entry.id === id)
-    const nextLimits = hostLimits(facts, next)
+    const nextLimits = hostLimits(facts, next, stored)
     onChange({
       image: id,
       diskGb: Math.min(
