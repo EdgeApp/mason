@@ -89,7 +89,7 @@ function proxmoxPool(
 ): PoolSetting {
   if (!facts.setUp)
     throw new Error(
-      `${hostName} is not set up for Mason yet: run Set up Proxmox on the Cloud page first`,
+      `${hostName} is not set up for Mason yet: run Set up Proxmox in Add a pool on ${hostName}, on the Nodes page, first`,
     )
   const image = text('image', /^\d{1,9}$/)
   const offer = facts.images.find((entry) => entry.id === image)
@@ -184,7 +184,7 @@ function asPool(
       )
     if (facts.tartVersion == null)
       throw new Error(
-        `${host.name} has no Tart yet: install it on the Cloud page first`,
+        `${host.name} has no Tart yet: install it from Add a pool on ${host.name}, on the Nodes page, first`,
       )
     const image = text('image', /^[a-z0-9][a-z0-9-]{0,59}$/)
     const offer = facts.images.find((entry) => entry.id === image)
