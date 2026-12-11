@@ -28,3 +28,16 @@ if [ -n "$id" ] && [ "$id" != uninitialized ]; then
   exit 1
 fi
 `
+
+/**
+ * Clears only a Linux guest's machine ID, before a test machine's snapshot:
+ * the machine and every clone of the snapshot make a new one on their next
+ * boot (so a new DHCP client ID), while the SSH host keys, which Mason pins,
+ * stay. Run as root; it syncs, since the VM is stopped right after.
+ */
+export const LINUX_MACHINE_ID_RESET = `set -eu
+R="\${MASON_IDENTITY_ROOT:-}"
+: > "$R/etc/machine-id"
+rm -f "$R/var/lib/dbus/machine-id"
+sync
+`
