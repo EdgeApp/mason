@@ -558,6 +558,15 @@ export async function work(ctx: Stage) {
         userData,
         /bash ~\/mason-install\.sh --user --version 2\.5\.0/,
       )
+      // A VM from the pool's snapshot: the worker it retired with is stopped,
+      // and gone from launchd, before the install bootstraps the new one.
+      const stop = userData.indexOf('sudo -n launchctl bootout "$worker"')
+      const gone = userData.indexOf(
+        'launchctl print "$worker" >/dev/null 2>&1 || break',
+      )
+      const install = userData.indexOf('mason-install.sh')
+      assert.ok(stop > 0 && stop < gone && gone < install, userData)
+      assert.match(userData, /worker="gui\/\$\(id -u\)\/app\.mason\.worker"/)
       assert.match(
         userData,
         /sudo -n "\$HOME\/\.local\/bin\/mason" worker --install --pairing-file "\$HOME\/mason-pairing\.json" --link-port 9310 --listen 0\.0\.0\.0 --slots 1/,

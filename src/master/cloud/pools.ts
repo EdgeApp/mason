@@ -1077,11 +1077,22 @@ nomac-service start mason-worker -- ~/.local/bin/mason worker --pairing-file ~/m
    * A macOS VM's first boot, run over SSH as the image's account (who has
    * passwordless sudo): Mason installed for the user from the master's
    * GitHub release, then the worker installed as a LaunchAgent, with the
-   * privileged helper.
+   * privileged helper. A VM made from the pool's snapshot still runs the
+   * worker it retired with: it is stopped first, and the install waits
+   * until launchd has let it go, since a bootstrap straight after a
+   * bootout fails with "Bootstrap failed: 5".
    */
   macUserData(installer: Installer, pairing: string, slots: number): string {
     const port = this.options.linkPort ?? 9310
     return `set -euo pipefail
+worker="gui/$(id -u)/app.mason.worker"
+if launchctl print "$worker" >/dev/null 2>&1; then
+  sudo -n launchctl bootout "$worker" || true
+  for _ in $(seq 1 60); do
+    launchctl print "$worker" >/dev/null 2>&1 || break
+    sleep 1
+  done
+fi
 mkdir -p ~/.mason
 chmod 700 ~/.mason
 curl -fsSL https://github.com/${installer.repository}/releases/latest/download/install.sh -o ~/mason-install.sh
