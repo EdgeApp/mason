@@ -623,6 +623,12 @@ export class Pools {
     { until: number; reason: string }
   >()
   private readonly retiring = new Set<number>()
+  /**
+   * VM-host accounts whose host did not answer when the master started: each
+   * pass reconciles them once their link is up, and their pools make no
+   * machine until then.
+   */
+  private readonly unreconciled = new Set<string>()
   /** The address each account's firewall admits, by account. */
   private readonly firewallFor = new Map<string, string>()
   private providers = new Map<string, CloudProvider>()
@@ -986,6 +992,12 @@ export class Pools {
       return {
         reason: `The ${pool.name} pool's VM host ${this.options.registry.get(host)?.name ?? host} is offline`,
         serving: false,
+      }
+    // A reconcile would take a VM being made for one it has no record of.
+    if (this.unreconciled.has(pool.account))
+      return {
+        reason: `Waiting to reconcile the ${pool.name} pool's VM host ${this.options.registry.get(host!)?.name ?? host!}`,
+        serving: true,
       }
     const installer = this.installer(pool)
     if (typeof installer === 'string')
@@ -1732,6 +1744,7 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
       return
     }
     await this.measure()
+    await this.reconcileHosts()
     await this.sweepStrays()
     // Only a read spend past the budget retires machines; one that cannot be
     // read stops new machines (demand) and leaves the running ones alone.
@@ -1817,14 +1830,51 @@ sudo -n "$HOME/.local/bin/mason" worker --install --pairing-file "$HOME/mason-pa
         machines += found.machines
         snapshots += found.snapshots
       } catch (error) {
-        // An offline VM host is reconciled when the master next starts.
         if (hostOf(account) == null) throw error
+        // A VM host not linked yet is reconciled by a later pass. What it
+        // was making when the master stopped is dropped now: that create's
+        // link is gone, and its row would hold its pool waiting for it.
+        this.unreconciled.add(account)
         this.log(
           `VM host ${hostOf(account)} was not reconciled: ${(error as Error).message}`,
         )
+        for (const row of this.machines())
+          if (
+            this.accountOf(row) === account &&
+            (row.state === 'creating' || row.state === 'pairing')
+          ) {
+            await this.discard(
+              row,
+              provider,
+              'The master restarted while it booted',
+            )
+            machines++
+          }
       }
     }
     return { machines, snapshots }
+  }
+
+  /** Reconciles each VM host that did not answer at start, once it is linked. */
+  private async reconcileHosts(): Promise<void> {
+    for (const account of [...this.unreconciled]) {
+      const provider = this.providerOf(account)
+      const host = hostOf(account)!
+      if (provider == null) {
+        this.unreconciled.delete(account)
+        continue
+      }
+      if (this.options.registry.link(host) == null) continue
+      try {
+        const found = await this.reconcileAccount(account, provider)
+        this.unreconciled.delete(account)
+        this.log(
+          `VM host ${host} was reconciled: ${found.machines} machines and ${found.snapshots} snapshots gone`,
+        )
+      } catch {
+        // Still not answering: the next pass asks again.
+      }
+    }
   }
 
   private async reconcileAccount(

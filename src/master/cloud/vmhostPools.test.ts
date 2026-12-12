@@ -735,6 +735,15 @@ export async function work(ctx: Stage) {
         ),
       )
       fake.online = true
+      // A pass reconciles it once it answers.
+      await c.until(
+        () =>
+          logs.some((line) => line.startsWith(`VM host ${fp} was reconciled`))
+            ? true
+            : undefined,
+        20_000,
+        'the host is reconciled',
+      )
       await assert.rejects(
         pools().tunnel('vm:mason-nothing', 9310),
         /No VM host machine for vm:mason-nothing/,
@@ -971,6 +980,51 @@ export async function work(ctx: Stage) {
         20_000,
         'the VM is swept once the host answers',
       )
+    })
+
+    it('U4.27 a restart while a host does not answer drops the machine it was making, and reconciles the host once it does', async () => {
+      offset += 10 * MINUTE + 1000
+      // The master stopped while it made a VM; the host's half-made VM
+      // outlived the link.
+      const id = Number(
+        pools()
+          .db.prepare(
+            "INSERT INTO cloud_machines(pool,account,state,size,created_at) VALUES(?,?,'creating',?,?)",
+          )
+          .run('linux-local', account, 'local', 1).lastInsertRowid,
+      )
+      const halfMade = `${tag}-linux-local-${id}`
+      fake.add({ name: halfMade })
+      fake.online = false
+      try {
+        assert.deepEqual(await pools().reconcile(), {
+          machines: 1,
+          snapshots: 0,
+        })
+        const dropped = machines().find((row) => row.id === id)
+        assert.equal(dropped, undefined)
+        // Its pool makes nothing until the host is reconciled.
+        assert.deepEqual(pools().demand('linux-local'), {
+          reason: `Waiting to reconcile the linux-local pool's VM host ${c.master.master!.registry.get(fp)?.name ?? fp}`,
+          serving: true,
+        })
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        assert(fake.vms.has(halfMade))
+      } finally {
+        fake.online = true
+      }
+      await c.until(
+        () =>
+          logs.some((line) =>
+            line.startsWith(`VM host ${fp} was reconciled: 1 machines`),
+          )
+            ? true
+            : undefined,
+        20_000,
+        'the host is reconciled',
+      )
+      assert(!fake.vms.has(halfMade))
+      assert.equal((await finish(await run())).status, 'succeeded')
     })
 
     it('U4.25 a job’s setup goes to a Linux pool before a macOS pool listed first', async () => {
