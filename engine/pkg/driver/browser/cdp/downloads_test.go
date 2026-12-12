@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 )
@@ -164,4 +165,29 @@ func TestWebOnlyFakeMedia(t *testing.T) {
 	if l := browserLauncher(Config{Headless: true}, "/bin/true"); l.Has("use-fake-device-for-media-stream") {
 		t.Fatal("a local launch got fake media devices")
 	}
+}
+
+// A canceled download's partial file is removed even when Chrome leaves
+// it, or writes it once more after the cancel; other files stay.
+func TestRemovePartialDownloads(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"left-guid", "kept.bin"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go func() {
+		// Chrome writing the second download's file late.
+		time.Sleep(50 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(dir, "late-guid"), []byte("x"), 0o600)
+	}()
+	removePartialDownloads(dir, []string{"left-guid", "late-guid", "never-guid"})
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "kept.bin" {
+		t.Fatalf("dir holds %v", entries)
+	}
+	removePartialDownloads(dir, nil) // nothing to do, returns at once
 }
