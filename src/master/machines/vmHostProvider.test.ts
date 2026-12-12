@@ -38,6 +38,7 @@ import {
 import {
   firstBootError,
   firstBootStatus,
+  IdentityResetFailed,
   proxmoxFirstBoot,
   VmHostProvider,
 } from '../cloud/vmhost.js'
@@ -536,6 +537,18 @@ describe('Test machines on VM hosts', () => {
         /The machine ID reset exited 1: read-only file system/,
       )
       fake.failReset = false
+      // So does a reset that cannot run at all: no SSH login or guest agent.
+      fake.failing.provision = new Error(
+        "mason-m0-tm-b's guest agent did not answer: 500 QEMU guest agent is not running",
+      )
+      await assert.rejects(
+        cloud.shutdown('mason-m0-tm-b'),
+        (error: unknown) =>
+          error instanceof IdentityResetFailed &&
+          /did not run: .*guest agent did not answer/.test(error.message),
+      )
+      delete fake.failing.provision
+      assert.equal(fake.vms.get('mason-m0-tm-b')!.state, 'running')
       const action = await cloud.startSnapshot(
         'mason-m0-tm-a',
         'mason-tm-m0-s1',

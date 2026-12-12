@@ -442,9 +442,15 @@ export class VmHostProvider implements CloudProvider {
     if (state.state === 'running' && state.os === 'darwin')
       await this.quietMac(id)
     else if (state.state === 'running') {
-      const result = await this.host.provision(id, LINUX_MACHINE_ID_RESET, {
-        asRoot: true,
-      })
+      // A reset that could not run at all (no SSH login, no guest agent)
+      // refuses the copy too: a power-off would keep the machine ID.
+      const result = await this.host
+        .provision(id, LINUX_MACHINE_ID_RESET, { asRoot: true })
+        .catch((error: unknown) => {
+          throw new IdentityResetFailed(
+            `The machine ID reset did not run: ${(error as Error).message}`,
+          )
+        })
       if (result.code !== 0)
         throw new IdentityResetFailed(
           `The machine ID reset exited ${result.code}: ${lastLine(result.output)}`,
