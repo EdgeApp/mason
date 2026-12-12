@@ -740,30 +740,27 @@ export class ProxmoxHost {
   }
 
   /** The pools' snapshots whose names start with `prefix`. */
+  /**
+   * The node's live snapshots, from its VM list alone: a template's time is
+   * in its config, one read each, and no caller asks for it.
+   */
   async snapshots(prefix: string): Promise<VmSnapshot[]> {
-    const { config, api } = this.setUp()
-    const out: VmSnapshot[] = []
-    for (const vm of await this.vms()) {
-      const tags = tagsOf(vm)
-      if (
-        !vm.template ||
-        !vm.name.startsWith(prefix) ||
-        !tags.includes(SNAPSHOT_TAG) ||
-        tags.includes(SUPERSEDED_TAG)
-      )
-        continue
-      const settings = await api
-        .get<{ meta?: string }>(`/nodes/${config.node}/qemu/${vm.vmid}/config`)
-        .catch(() => undefined)
-      const ctime = Number(/ctime=(\d+)/.exec(settings?.meta ?? '')?.[1])
-      out.push({
+    this.setUp()
+    return (await this.vms())
+      .filter((vm) => {
+        const tags = tagsOf(vm)
+        return (
+          vm.template &&
+          vm.name.startsWith(prefix) &&
+          tags.includes(SNAPSHOT_TAG) &&
+          !tags.includes(SUPERSEDED_TAG)
+        )
+      })
+      .map((vm) => ({
         name: vm.name,
         os: 'linux',
         diskGb: Math.ceil(vm.maxdisk / GIB),
-        createdAt: Number.isFinite(ctime) ? ctime * 1000 : 0,
-      })
-    }
-    return out
+      }))
   }
 
   /**

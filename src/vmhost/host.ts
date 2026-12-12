@@ -69,7 +69,8 @@ export interface VmSnapshot {
   name: string
   os: 'linux' | 'darwin'
   diskGb: number
-  createdAt: number
+  /** When it was made, where the host's list says so: Tart's; not Proxmox's. */
+  createdAt?: number
 }
 
 export interface VmCreate {

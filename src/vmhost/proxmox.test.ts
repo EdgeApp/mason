@@ -626,14 +626,19 @@ describe('Proxmox VM host', () => {
       true,
     )
     assert.equal(await host().hasSnapshot('Not a name'), false)
+    const listed = fake.calls.length
     assert.deepEqual(await host().snapshots('mason-pool-x-'), [
       {
         name: 'mason-pool-x-2026-12-11t11-18-19-764z',
         os: 'linux',
         diskGb: 10,
-        createdAt: (1_797_000_000 + 200) * 1000,
       },
     ])
+    // The list alone: no template's config is read for it.
+    assert.deepEqual(
+      fake.calls.slice(listed).filter((call) => call.includes('/config')),
+      [],
+    )
     assert.deepEqual(await host().list('mason-pool-x-'), [])
     // The next machine is a linked clone of the snapshot.
     await host().create({

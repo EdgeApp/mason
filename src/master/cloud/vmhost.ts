@@ -385,7 +385,8 @@ export class VmHostProvider implements CloudProvider {
       id: snapshot.name,
       name: snapshot.name,
       sizeGb: snapshot.diskGb,
-      createdAt: snapshot.createdAt,
+      // A Proxmox node's list has no time; nothing reads a host's.
+      createdAt: snapshot.createdAt ?? 0,
     }))
   }
 
