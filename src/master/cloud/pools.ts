@@ -463,6 +463,8 @@ export interface PoolsOptions {
   vmHost?: (fingerprint: string) => RemoteVmHost | undefined
   /** Tart or Proxmox: the backend a VM host last reported. */
   vmHostBackend?: (fingerprint: string) => string | undefined
+  /** A Proxmox host's architecture, as it last reported it. */
+  vmHostArch?: (fingerprint: string) => 'x64' | 'arm64' | undefined
   /** Whether a worker is running or preparing a stage. */
   busy: (fingerprint: string) => boolean
   /** The master's own release on GitHub, which new machines install. */
@@ -570,14 +572,17 @@ export const poolMakesMacs = (
 
 /**
  * The release tarball a pool's machines install: a NoMac Mac and a macOS
- * VM are Apple silicon, a Linux VM on a Mac ARM64, a droplet and a VM on a
- * Proxmox node x86-64.
+ * VM are Apple silicon, a Linux VM on a Mac ARM64, a droplet x86-64, and a
+ * VM on a Proxmox node the node's own architecture (x86-64 until it says).
  */
 export function poolPlatform(
   pool: Pick<PoolSetting, 'provider' | 'image'>,
+  hostArch?: 'x64' | 'arm64',
 ): string {
   if (poolMakesMacs(pool)) return 'darwin-arm64'
-  return pool.provider === 'tart' ? 'linux-arm64' : machinePlatform
+  if (pool.provider === 'tart') return 'linux-arm64'
+  if (pool.provider === 'proxmox') return `linux-${hostArch ?? 'x64'}`
+  return machinePlatform
 }
 
 /**
@@ -1089,7 +1094,11 @@ export class Pools {
    * public install command does, or why it cannot yet.
    */
   private installer(pool: PoolSetting): Installer | string {
-    const platform = poolPlatform(pool)
+    const host = hostOf(pool.account)
+    const platform = poolPlatform(
+      pool,
+      host == null ? undefined : this.options.vmHostArch?.(host),
+    )
     const github = this.options.github?.()
     if (github == null)
       return 'This master runs no GitHub release of Mason, so cloud machines have none to install'

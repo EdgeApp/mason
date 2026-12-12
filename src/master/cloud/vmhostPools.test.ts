@@ -264,6 +264,11 @@ describe('VM host pools', function () {
     )
     assert.equal(poolPlatform(tart('macos-tahoe-base')), 'darwin-arm64')
     assert.equal(poolPlatform(tart('ubuntu')), 'linux-arm64')
+    // A Proxmox VM is the node's own architecture.
+    const proxmox = { provider: 'proxmox', image: '9000' } as const
+    assert.equal(poolPlatform(proxmox, 'arm64'), 'linux-arm64')
+    assert.equal(poolPlatform(proxmox, 'x64'), 'linux-x64')
+    assert.equal(poolPlatform(proxmox), 'linux-x64')
     assert.equal(
       poolPlatform({ provider: 'nomac', image: 'macos' }),
       'darwin-arm64',

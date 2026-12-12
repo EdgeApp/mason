@@ -1276,6 +1276,10 @@ export class Master {
         this.vmHosts.get(fingerprint),
       vmHostBackend: (fingerprint): string | undefined =>
         this.vmHosts.facts(fingerprint)?.backend,
+      vmHostArch: (fingerprint): 'x64' | 'arm64' | undefined => {
+        const facts = this.vmHosts.facts(fingerprint)
+        return facts?.backend === 'proxmox' ? facts.arch : undefined
+      },
       github: (): { repository: string; version: string } | undefined =>
         repository == null ? undefined : { repository, version },
       publicAddress: async (): Promise<string | undefined> => {
