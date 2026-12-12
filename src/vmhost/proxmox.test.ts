@@ -682,6 +682,44 @@ describe('Proxmox VM host', () => {
     )
   })
 
+  it('U5.32 a removed clone sweeps only its own superseded snapshot', async () => {
+    host()
+    setUp()
+    const make = async (name: string, from?: string): Promise<number> => {
+      const made = await host().create({
+        name,
+        ...(from == null ? { image: '9000' } : { from }),
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      })
+      return [...fake.vms.values()].find((vm) => vm.name === made.name)!.vmid
+    }
+    // Two snapshots, each superseded while a clone still uses it.
+    const superseded: number[] = []
+    for (const pool of ['a', 'b']) {
+      await make(`mason-pool-${pool}-1`)
+      await host().snapshot(`mason-pool-${pool}-1`, `mason-pool-${pool}-s`)
+      const clone = await make(`mason-pool-${pool}-2`, `mason-pool-${pool}-s`)
+      superseded.push(fake.vms.get(clone)!.parent!)
+      await host().deleteSnapshot(`mason-pool-${pool}-s`)
+    }
+    const [a, b] = superseded as [number, number]
+    const before = fake.calls.length
+    await host().destroy('mason-pool-a-2')
+    const deletes = fake.calls
+      .slice(before)
+      .filter((call) => call.startsWith('DELETE'))
+    assert.ok(deletes.some((call) => call.includes(`/qemu/${a} `)))
+    assert.ok(!deletes.some((call) => call.includes(`/qemu/${b} `)))
+    assert.equal(fake.vms.get(a), undefined)
+    assert.equal(fake.vms.get(b)!.name, `mason-superseded-${b}`)
+    // Its own last clone gone, the other goes too.
+    await host().destroy('mason-pool-b-2')
+    assert.equal(fake.vms.get(b), undefined)
+  })
+
   it('U5.26 copies a clone of a snapshot whole when it retires, so the snapshot before it can go at once', async () => {
     host()
     setUp()

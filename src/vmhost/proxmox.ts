@@ -899,15 +899,22 @@ export class ProxmoxHost {
     await api.run('POST', `/nodes/${config.node}/qemu/${vm.vmid}/status/stop`)
   }
 
-  /** Stops and deletes a VM, its disks and its user data. */
+  /**
+   * Stops and deletes a VM, its disks and its user data, and the snapshot
+   * it was a linked clone of when that was superseded and this was its last
+   * clone.
+   */
   async destroy(name: string): Promise<void> {
     const vm = await this.find(name)
     if (vm != null) await this.remove(vm.vmid, name, vm.status === 'running')
     rmSync(this.snippet(name), { force: true })
     rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
-    await this.sweep()
   }
 
+  /**
+   * Deletes a VM; then, when it was a linked clone of a superseded
+   * snapshot, that snapshot too if no other clone still uses it.
+   */
   private async remove(
     vmid: number,
     name: string,
@@ -915,10 +922,15 @@ export class ProxmoxHost {
   ): Promise<void> {
     const { config, api } = this.setUp()
     const vm = `/nodes/${config.node}/qemu/${vmid}`
+    const parent = await api
+      .get<Record<string, unknown>>(`${vm}/config`)
+      .then(linkedParent)
+      .catch(() => undefined)
     if (running)
       await api.run('POST', `${vm}/status/stop`).catch(() => undefined)
     await api.run('DELETE', vm, { purge: 1, 'destroy-unreferenced-disks': 1 })
     rmSync(this.snippet(name), { force: true })
+    if (parent != null) await this.sweep(parent).catch(() => undefined)
   }
 
   /**
@@ -1016,11 +1028,19 @@ export class ProxmoxHost {
     }
   }
 
-  /** Deletes the superseded snapshots no clone uses any more. */
-  async sweep(): Promise<void> {
+  /**
+   * Deletes a superseded snapshot once no clone uses it any more; Proxmox
+   * refuses while one does. Only the given one is tried: each removal
+   * sweeps the parent of the VM it removed, not every superseded snapshot.
+   */
+  private async sweep(vmid: number): Promise<void> {
     const { config, api } = this.setUp()
     for (const vm of await this.vms())
-      if (vm.template && tagsOf(vm).includes(SUPERSEDED_TAG))
+      if (
+        vm.vmid === vmid &&
+        vm.template &&
+        tagsOf(vm).includes(SUPERSEDED_TAG)
+      )
         await api
           .run('DELETE', `/nodes/${config.node}/qemu/${vm.vmid}`, {
             purge: 1,
