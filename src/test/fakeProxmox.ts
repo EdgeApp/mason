@@ -63,6 +63,11 @@ export class FakeProxmox {
   agentDown = 0
   /** Scripts run through the agent. */
   readonly scripts: string[] = []
+  /**
+   * Where VM disks live: `zfs` volumes on local-zfs, or qcow2 files on the
+   * directory storage `local`, whose linked clones name their base file.
+   */
+  disks: 'zfs' | 'dir' = 'zfs'
   /** Connections each `vncproxy` port took. */
   vncConnections = 0
   private readonly server: https.Server
@@ -137,6 +142,13 @@ export class FakeProxmox {
       bridge: 'vmbr0',
       ...extra,
     }
+  }
+
+  /** A disk's volume ID, its template's base volume first for a linked clone. */
+  private volume(vmid: number, own: string, parent?: number): string {
+    if (this.disks === 'dir')
+      return `local:${parent == null ? '' : `${parent}/base-${parent}-disk-0.qcow2/`}${vmid}/${own}.qcow2`
+    return `local-zfs:${parent == null ? '' : `base-${parent}-disk-0/`}${own}`
   }
 
   /** Adds a VM; foreign ones (not in `mason`) only the helper's read sees. */
@@ -308,7 +320,7 @@ export class FakeProxmox {
       const vm = this.vm(id)
       // A linked clone's disk names its template's base volume first.
       const own = `${vm.template ? 'base' : 'vm'}-${vm.vmid}-disk-0`
-      const scsi0 = `local-zfs:${vm.parent == null ? '' : `base-${vm.parent}-disk-0/`}${own},size=${Math.round(vm.disk / GIB)}G`
+      const scsi0 = `${this.volume(vm.vmid, own, vm.parent)},size=${Math.round(vm.disk / GIB)}G`
       return {
         status: 200,
         data: {
@@ -370,7 +382,7 @@ export class FakeProxmox {
       if (clones.length > 0) {
         this.failNext.set(
           'qmdestroy',
-          `base volume 'local-zfs:base-${id}-disk-0/base-${id}-disk-0' is still in use by linked cloned`,
+          `base volume '${this.volume(Number(id), `base-${id}-disk-0`, Number(id))}' is still in use by linked cloned`,
         )
         return { status: 200, data: this.newTask('qmdestroy') }
       }
