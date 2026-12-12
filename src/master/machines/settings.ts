@@ -1,5 +1,6 @@
 import type { CloudAccount } from '../cloud/accounts.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
+import { REGION_SLUG } from './catalog.js'
 
 /** The `testMachines` setting. */
 export interface TestMachinesSetting {
@@ -24,8 +25,6 @@ export const DEFAULT_MAX_TTL_MINUTES = 10080
 export const DEFAULT_SNAPSHOT_TTL_HOURS = 168
 /** The longest TTL a snapshot may have: 30 days. */
 export const MAX_SNAPSHOT_TTL_HOURS = 720
-
-const REGION = /^[a-z0-9-]{2,20}$/
 
 /**
  * The `testMachines` settings area: which cloud accounts and regions test
@@ -79,7 +78,7 @@ export function testMachinesArea(
         if (
           !Array.isArray(value.regions) ||
           value.regions.some(
-            (entry) => typeof entry !== 'string' || !REGION.test(entry),
+            (entry) => typeof entry !== 'string' || !REGION_SLUG.test(entry),
           )
         )
           throw new Error('testMachines.regions is a list of region slugs')
