@@ -170,6 +170,19 @@ export async function proxmoxCapacity(
 export async function proxmoxLedger(
   context: HelperContext,
 ): Promise<ProxmoxNodeInfo> {
+  return (await readLedger(context)).info
+}
+
+/** A bridge as the node lists it: a Linux bridge, an OVS bridge or an SDN vnet. */
+interface BridgeEntry {
+  iface: string
+  type?: string
+}
+
+/** The ledger, with the node's bridge entries as it listed them. */
+async function readLedger(
+  context: HelperContext,
+): Promise<{ info: ProxmoxNodeInfo; bridges: BridgeEntry[] }> {
   if (context.platform !== 'linux')
     throw new ProxmoxRefused('This computer is not a Proxmox node')
   const { node, cluster } = await whereAmI(context)
@@ -185,7 +198,7 @@ export async function proxmoxLedger(
     'get',
     `/nodes/${node}/storage`,
   ])
-  const bridges = await pvesh<Array<{ iface: string }>>(context, [
+  const bridges = await pvesh<BridgeEntry[]>(context, [
     'get',
     `/nodes/${node}/network`,
     '--type',
@@ -220,7 +233,7 @@ export async function proxmoxLedger(
     (entry) => entry.storage === SNIPPETS_STORAGE,
   )
   const snippetsDir = context.paths.snippets ?? SNIPPETS_DIR
-  return {
+  const info: ProxmoxNodeInfo = {
     pveVersion: /pve-manager\/([0-9.]+)/.exec(version)?.[1] ?? version.trim(),
     node,
     cluster,
@@ -237,7 +250,31 @@ export async function proxmoxLedger(
       snippets.path === snippetsDir,
     pin: apiCertPin(context),
   }
+  return { info, bridges }
 }
+
+/**
+ * Where a token is granted the use of a bridge: an SDN vnet's own path in
+ * its zone, and a plain bridge's in the local network.
+ */
+async function bridgeAclPath(
+  context: HelperContext,
+  bridges: BridgeEntry[],
+  bridge: string,
+): Promise<string> {
+  if (bridges.find((entry) => entry.iface === bridge)?.type !== 'vnet')
+    return `/sdn/zones/localnetwork/${bridge}`
+  const { zone } = await pvesh<{ zone?: unknown }>(context, [
+    'get',
+    `/cluster/sdn/vnets/${bridge}`,
+  ])
+  if (typeof zone !== 'string' || !NAME.test(zone))
+    throw new ProxmoxRefused(`${bridge} is an SDN vnet in no zone`)
+  return `/sdn/zones/${zone}/${bridge}`
+}
+
+/** Storages whose disks are files: a linked clone there needs a qcow2 base disk. */
+const FILE_STORAGES = new Set(['dir', 'nfs', 'cifs', 'glusterfs'])
 
 /** The worker's `vmhost` directory: a real directory its user owns. */
 /** A command run as the service's user, with only that user's rights. */
@@ -325,7 +362,7 @@ export async function proxmoxSetup(
   const dir = workerDir(context, args.dir)
   const storage = text(args.storage, 'storage')
   const bridge = text(args.bridge, 'bridge')
-  const info = await proxmoxLedger(context)
+  const { info, bridges } = await readLedger(context)
   const node = info.node
   const store = info.storages.find((entry) => entry.storage === storage)
   if (store == null || !store.content.split(',').includes('images'))
@@ -334,6 +371,7 @@ export async function proxmoxSetup(
     )
   if (!info.bridges.includes(bridge))
     throw new ProxmoxRefused(`${bridge} is not a bridge on ${node}`)
+  const bridgePath = await bridgeAclPath(context, bridges, bridge)
   const steps: string[] = []
   if (!info.user) {
     await context.run('pveum', [
@@ -461,7 +499,7 @@ export async function proxmoxSetup(
     [`/pool/${PROXMOX_POOL}`, 'PVEVMAdmin'],
     [`/storage/${storage}`, 'PVEDatastoreUser'],
     [`/storage/${SNIPPETS_STORAGE}`, 'PVEDatastoreUser'],
-    [`/sdn/zones/localnetwork/${bridge}`, 'PVESDNUser'],
+    [bridgePath, 'PVESDNUser'],
   ]
   for (const [aclPath, role] of grants) {
     const has = (ugid: string): boolean =>
@@ -580,6 +618,11 @@ export async function proxmoxTemplate(
     steps.push(
       `${file} is already in ${path.dirname(image)} and matches ${distro.sums.file}`,
     )
+  const format = FILE_STORAGES.has(
+    info.storages.find((entry) => entry.storage === storage)?.type ?? '',
+  )
+    ? ',format=qcow2'
+    : ''
   const qmCreate = async (vmid: number): Promise<void> => {
     await context.run('qm', [
       'create',
@@ -595,7 +638,7 @@ export async function proxmoxTemplate(
       '--scsihw',
       'virtio-scsi-pci',
       '--scsi0',
-      `${storage}:0,import-from=${image}`,
+      `${storage}:0,import-from=${image}${format}`,
       '--ide2',
       `${storage}:cloudinit`,
       '--agent',

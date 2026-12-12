@@ -732,6 +732,57 @@ describe('Proxmox VM host', () => {
     assert.equal(fake.vms.get(b), undefined)
   })
 
+  it('H1.4 clones linked from a qcow2 template on a directory storage, and sweeps its superseded snapshot by the base file it names', async () => {
+    fake.disks = 'dir'
+    info = {
+      storages: [
+        {
+          storage: 'local',
+          type: 'dir',
+          content: 'images,iso',
+          total: 700 * GIB,
+          avail: 680 * GIB,
+          active: true,
+        },
+      ],
+    }
+    host()
+    setUp({ storage: 'local' })
+    const make = async (name: string, from?: string): Promise<number> => {
+      const made = await host().create({
+        name,
+        ...(from == null ? { image: '9000' } : { from }),
+        cpus: 1,
+        memoryGb: 1,
+        diskGb: 10,
+        userData: 'x',
+      })
+      return [...fake.vms.values()].find((vm) => vm.name === made.name)!.vmid
+    }
+    const first = await make('mason-pool-q-1')
+    assert.equal(fake.vms.get(first)!.parent, 9000)
+    await host().snapshot('mason-pool-q-1', 'mason-pool-q-s')
+    const clone = await make('mason-pool-q-2', 'mason-pool-q-s')
+    const snapshot = fake.vms.get(clone)!.parent!
+    const config = await new ProxmoxApi(fake.config({ storage: 'local' }), {
+      base: fake.base,
+      sleep: async (): Promise<void> => undefined,
+    }).get<Record<string, unknown>>(`/nodes/${fake.node}/qemu/${clone}/config`)
+    assert.match(
+      String(config.scsi0),
+      new RegExp(
+        `^local:${snapshot}/base-${snapshot}-disk-0\\.qcow2/${clone}/vm-${clone}-disk-0\\.qcow2,`,
+      ),
+    )
+    assert.equal(linkedParent(config), snapshot)
+    // Superseded while its clone runs, the snapshot goes with that clone.
+    await host().deleteSnapshot('mason-pool-q-s')
+    assert.equal(fake.vms.get(snapshot)!.name, `mason-superseded-${snapshot}`)
+    await host().destroy('mason-pool-q-2')
+    assert.equal(fake.vms.get(clone), undefined)
+    assert.equal(fake.vms.get(snapshot), undefined)
+  })
+
   it('U5.26 copies a clone of a snapshot whole when it retires, so the snapshot before it can go at once', async () => {
     host()
     setUp()

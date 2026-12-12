@@ -50,6 +50,33 @@ class PveNode {
     { vmid: 101, name: 'refmanager', node: 'espresso2', status: 'running' },
     { vmid: 301, name: 'jack3', node: 'espresso1', status: 'running' },
   ]
+  /** The node's bridges, as `any_bridge` lists them. */
+  bridges: Array<{ iface: string; type: string }> = [
+    { iface: 'vmbr1', type: 'bridge' },
+    { iface: 'vmbr0', type: 'bridge' },
+  ]
+  /** SDN vnets by name, each with its zone. */
+  vnets = new Map<string, string | undefined>()
+  /** The node's storages, as `/nodes/<node>/storage` lists them. */
+  storages: Array<Record<string, unknown>> = [
+    {
+      storage: 'local',
+      type: 'dir',
+      content: 'iso,vztmpl,backup',
+      total: 100 * 2 ** 30,
+      avail: 50 * 2 ** 30,
+      active: 1,
+    },
+    {
+      storage: 'local-zfs',
+      type: 'zfspool',
+      content: 'images,rootdir',
+      total: 800 * 2 ** 30,
+      avail: 600 * 2 ** 30,
+      active: 1,
+    },
+    { storage: 'nfs', type: 'nfs', active: 0 },
+  ]
   nextid = 400
   /** IDs `nextid` answers first, as for a caller that asked at the same time. */
   nextids: number[] = []
@@ -168,27 +195,18 @@ class PveNode {
                 .map((vm) => ({ vmid: vm.vmid })),
             })
           if (route === `/nodes/${this.node}/storage`)
-            return json([
-              {
-                storage: 'local',
-                type: 'dir',
-                content: 'iso,vztmpl,backup',
-                total: 100 * 2 ** 30,
-                avail: 50 * 2 ** 30,
-                active: 1,
-              },
-              {
-                storage: 'local-zfs',
-                type: 'zfspool',
-                content: 'images,rootdir',
-                total: 800 * 2 ** 30,
-                avail: 600 * 2 ** 30,
-                active: 1,
-              },
-              { storage: 'nfs', type: 'nfs', active: 0 },
-            ])
-          if (route === `/nodes/${this.node}/network`)
-            return json([{ iface: 'vmbr1' }, { iface: 'vmbr0' }])
+            return json(this.storages)
+          if (route === `/nodes/${this.node}/network`) return json(this.bridges)
+          if (route.startsWith('/cluster/sdn/vnets/')) {
+            const vnet = route.split('/').pop()!
+            if (!this.vnets.has(vnet)) fail(`vnet '${vnet}' does not exist`)
+            const zone = this.vnets.get(vnet)
+            return json({
+              vnet,
+              type: 'vnet',
+              ...(zone == null ? {} : { zone }),
+            })
+          }
           if (route === '/access/users')
             return json([...this.users].map((userid) => ({ userid })))
           if (route === '/pools')
@@ -867,5 +885,127 @@ describe('Proxmox helper operations', () => {
       (error: Error) =>
         error instanceof Refused && /distro must be one/.test(error.message),
     )
+  })
+})
+
+describe('Proxmox helper on SDN vnets and directory storage', () => {
+  /** A node whose VM network is the SDN vnet `vmnet` in zone `agents`. */
+  const sdnNode = (): PveNode => {
+    const node = new PveNode()
+    node.bridges.push({ iface: 'vmnet', type: 'vnet' })
+    node.vnets.set('vmnet', 'agents')
+    return node
+  }
+
+  it("H1.1 grants a vnet on its own zone's path, and a plain bridge in the local network", async () => {
+    const node = sdnNode()
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )) as { steps: string[] }
+    assert.ok(
+      result.steps.includes('Granted PVESDNUser on /sdn/zones/agents/vmnet'),
+    )
+    assert.ok(
+      node.calls.includes(
+        'pveum acl modify /sdn/zones/agents/vmnet --roles PVESDNUser --users mason@pve --tokens mason@pve!espresso2',
+      ),
+    )
+    assert.ok(
+      node.calls.some((call) =>
+        call.startsWith('pvesh get /cluster/sdn/vnets/vmnet '),
+      ),
+    )
+    assert.equal(
+      node.calls.some((call) => call.includes('/sdn/zones/localnetwork/vmnet')),
+      false,
+    )
+    assert.equal(node.tokenFile().bridge, 'vmnet')
+    // A plain bridge on the same node keeps the local network's path, and
+    // asks nothing of SDN.
+    node.calls.length = 0
+    const plain = (await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmbr0' }),
+      node.context(),
+    )) as { steps: string[] }
+    assert.ok(
+      plain.steps.includes(
+        'Granted PVESDNUser on /sdn/zones/localnetwork/vmbr0',
+      ),
+    )
+    assert.equal(
+      node.calls.some((call) => call.includes('/cluster/sdn/')),
+      false,
+    )
+  })
+
+  it('H1.1 refuses a vnet in no zone before changing anything', async () => {
+    const node = sdnNode()
+    node.vnets.set('vmnet', undefined)
+    await assert.rejects(
+      perform(
+        'proxmox.setup',
+        setUpArgs(node, { bridge: 'vmnet' }),
+        node.context(),
+      ),
+      (error: Error) =>
+        error instanceof Refused &&
+        error.message === 'vmnet is an SDN vnet in no zone',
+    )
+    assert.deepEqual(node.writes(), [])
+  })
+
+  it('H1.2 changes nothing the second time on a vnet', async () => {
+    const node = sdnNode()
+    await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )
+    const file = path.join(node.dir, 'proxmox-token')
+    const before = statSync(file).mtimeMs
+    const writes = node.writes().length
+    const result = (await perform(
+      'proxmox.setup',
+      setUpArgs(node, { bridge: 'vmnet' }),
+      node.context(),
+    )) as { steps: string[] }
+    assert.deepEqual(result.steps, [])
+    assert.equal(node.writes().length, writes)
+    assert.equal(statSync(file).mtimeMs, before)
+  })
+
+  it('H1.3 imports a template disk as qcow2 on file-based storages, and as is on ZFS', async () => {
+    const node = sdnNode()
+    node.storages = [
+      { storage: 'local', type: 'dir', content: 'images,iso', active: 1 },
+      { storage: 'share', type: 'nfs', content: 'images', active: 1 },
+      { storage: 'local-zfs', type: 'zfspool', content: 'images', active: 1 },
+    ]
+    const file = node.serve('ubuntu-24.04', Buffer.from('ubuntu image'))
+    const image = path.join(node.root, 'iso', file)
+    const scsi0 = (storage: string): string | undefined => {
+      const create = node.calls.find((call) => call.startsWith('qm create'))
+      node.calls.length = 0
+      node.vms = node.vms.filter((vm) => vm.name !== 'mason-ubuntu-2404')
+      const args = create?.split(' ')
+      return args?.[args.indexOf('--scsi0') + 1]?.replace(`${storage}:0,`, '')
+    }
+    for (const storage of ['local', 'share']) {
+      await perform(
+        'proxmox.template',
+        { distro: 'ubuntu-24.04', storage, bridge: 'vmnet' },
+        node.context(),
+      )
+      assert.equal(scsi0(storage), `import-from=${image},format=qcow2`)
+    }
+    await perform(
+      'proxmox.template',
+      { distro: 'ubuntu-24.04', storage: 'local-zfs', bridge: 'vmnet' },
+      node.context(),
+    )
+    assert.equal(scsi0('local-zfs'), `import-from=${image}`)
   })
 })
