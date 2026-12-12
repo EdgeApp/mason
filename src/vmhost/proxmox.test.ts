@@ -844,6 +844,59 @@ describe('Proxmox VM host', () => {
     await assert.rejects(host().start('mason-tm-m0-s1'), /did not make/)
   })
 
+  it('U5.33 holds the lock only to start a clone: creates overlap, each counted at its size until it runs', async () => {
+    const proxmox = host()
+    setUp()
+    let release!: () => void
+    fake.holdTasks = new Promise((resolve) => (release = resolve))
+    const clones = (): number =>
+      fake.calls.filter((call) => /^POST \S+\/qemu\/9000\/clone/.test(call))
+        .length
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let tries = 0; !check(); tries++) {
+        if (tries > 500) throw new Error('Timed out')
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    }
+    const create = (name: string): Promise<unknown> =>
+      proxmox.create({
+        name,
+        image: '9000',
+        cpus: 2,
+        memoryGb: 3,
+        diskGb: 10,
+        userData: 'x',
+      })
+    const first = create('mason-pool-x-1')
+    await until(() => clones() === 1)
+    // The first copy is still running: the second starts its own.
+    const second = create('mason-pool-x-2')
+    await until(() => clones() === 2)
+    const starting = (await proxmox.ledger()).filter((vm) =>
+      vm.name.startsWith('mason-pool-x-'),
+    )
+    assert.deepEqual(
+      starting.map((vm) => [vm.name, vm.cpus, vm.memoryMb, vm.running]),
+      [
+        ['mason-pool-x-1', 2, 3072, true],
+        ['mason-pool-x-2', 2, 3072, true],
+      ],
+    )
+    // A name still starting is taken.
+    await assert.rejects(create('mason-pool-x-1'), /already exists/)
+    release()
+    await Promise.all([first, second])
+    assert.deepEqual(
+      (await proxmox.ledger())
+        .filter((vm) => vm.name.startsWith('mason-pool-x-'))
+        .map((vm) => [vm.name, vm.running]),
+      [
+        ['mason-pool-x-1', true],
+        ['mason-pool-x-2', true],
+      ],
+    )
+  })
+
   it('U5.30 checks a create or start under the lock against the VMs and storages alone, and falls back on an older helper', async () => {
     host()
     setUp()

@@ -310,6 +310,12 @@ const tagsOf = (vm: { tags?: string }): string[] =>
  */
 export class ProxmoxHost {
   private readonly lock = new Lock()
+  /**
+   * VMs whose clone was started under the lock and that are not running
+   * yet, at their size: the next create's room check counts them while
+   * their copy and start run outside the lock.
+   */
+  private readonly starting = new Map<string, LedgerVm>()
 
   constructor(private readonly options: ProxmoxHostOptions) {
     mkdirSync(options.dir, { recursive: true, mode: 0o700 })
@@ -434,7 +440,7 @@ export class ProxmoxHost {
   }
 
   private ledgerOf(info: Pick<ProxmoxNodeInfo, 'vms'>): LedgerVm[] {
-    return info.vms
+    const out: LedgerVm[] = info.vms
       .filter((vm) => !vm.template)
       .map((vm) => ({
         name: vm.name,
@@ -445,6 +451,13 @@ export class ProxmoxHost {
         running: vm.status === 'running',
         mason: tagsOf(vm).includes(MASON_TAG) && vm.pool === PROXMOX_POOL,
       }))
+    // A VM still being copied or started counts at its size, once.
+    for (const [name, vm] of this.starting) {
+      const listed = out.findIndex((entry) => entry.name === name)
+      if (listed < 0) out.push(vm)
+      else if (!out[listed]!.running) out[listed] = vm
+    }
+    return out
   }
 
   /** Every VM on the node, Mason's or not. */
@@ -622,14 +635,13 @@ export class ProxmoxHost {
   }
 
   /**
-   * A linked clone of a template, sized, given its user data (the
-   * snippet's text) and started under the host's lock.
-   */
-  /**
-   * Clones, configures and starts a VM under the host's lock. With
-   * `replaces` (a restore), the VM of that name is removed under the same
-   * hold once its copy fits without it, its disk not counted again, so no
-   * other create takes its room in between.
+   * Clones, configures and starts a VM. The room check, a restore's removal
+   * and the clone's start hold the host's lock; the VM then counts as
+   * starting at its size while its copy, settings and start run outside
+   * it, so creates on one node overlap. With `replaces` (a restore), the
+   * VM of that name is removed under the same hold once its copy fits
+   * without it, its disk not counted again, so no other create takes its
+   * room in between.
    */
   private async make(
     source: ProxmoxVm,
@@ -641,11 +653,14 @@ export class ProxmoxHost {
     const name = spec.name
     const memoryMb = spec.memoryGb * 1024
     const replaces = options.replaces
-    await this.lock.run(async () => {
+    const clone = await this.lock.run(async () => {
       const info = await this.capacityInfo(config.node)
       let ledger = this.ledgerOf(info)
       if (replaces != null) ledger = ledger.filter((vm) => vm.name !== name)
-      else if (info.vms.some((vm) => vm.name === name))
+      else if (
+        info.vms.some((vm) => vm.name === name) ||
+        this.starting.has(name)
+      )
         throw new Error(`${name} already exists`)
       checkFits(
         {
@@ -664,14 +679,25 @@ export class ProxmoxHost {
         await this.remove(replaces.vmid, name, replaces.status === 'running')
         rmSync(path.join(this.options.dir, `${name}.vnc`), { force: true })
       }
-      const { vmid, task } = await this.startClone(api, config, source.vmid, {
+      const started = await this.startClone(api, config, source.vmid, {
         name,
         pool: PROXMOX_POOL,
         full: 0,
       })
-      const vm = `/nodes/${config.node}/qemu/${vmid}`
+      this.starting.set(name, {
+        name,
+        os: 'linux',
+        cpus: spec.cpus,
+        memoryMb,
+        running: true,
+        mason: true,
+      })
+      return started
+    })
+    const vm = `/nodes/${config.node}/qemu/${clone.vmid}`
+    try {
       try {
-        if (task != null) await api.task(task, 10 * 60_000)
+        if (clone.task != null) await api.task(clone.task, 10 * 60_000)
         const file = this.snippet(name)
         // It holds the VM's secrets: Proxmox reads it as root.
         mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
@@ -701,10 +727,12 @@ export class ProxmoxHost {
           throw error
         })
       } catch (error) {
-        await this.removeOwn(vmid, name).catch(() => undefined)
+        await this.removeOwn(clone.vmid, name).catch(() => undefined)
         throw error
       }
-    })
+    } finally {
+      this.starting.delete(name)
+    }
     return { name, state: 'running', os: 'linux' }
   }
 

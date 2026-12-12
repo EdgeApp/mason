@@ -55,6 +55,8 @@ export class FakeProxmox {
   private servers: Server[] = []
   /** The next task of this kind ends with this status instead of OK. */
   failNext = new Map<string, string>()
+  /** A task's status is answered once this settles: a slow copy. */
+  holdTasks: Promise<void> | undefined
   /** The guest agent's answers to `exec`. */
   execResult = { exitcode: 0, out: 'done\n', err: '' }
   /** `exec` calls refused before one is taken (an agent still starting). */
@@ -251,6 +253,7 @@ export class FakeProxmox {
       method === 'GET' &&
       (match = new RegExp(`^${n}/tasks/([^/]+)/status$`).exec(route)) != null
     ) {
+      await this.holdTasks
       const exit = this.tasks.get(decodeURIComponent(match[1]!))
       return { status: 200, data: { status: 'stopped', exitstatus: exit } }
     }
