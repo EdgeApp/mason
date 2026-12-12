@@ -480,7 +480,7 @@ func TestPolicy_WaitForDownloadConfined(t *testing.T) {
 	// The file a download saves is one of the call's outputs, so the
 	// client fetches it: outputs/<saveTo>/<name>, not the directory, and
 	// not a file that was there before the call and is unchanged.
-	step, p := expand(remote, "files")
+	step, _ := expand(remote, "files")
 	stale := filepath.Join(step.SaveTo, "stale.txt")
 	if err := os.MkdirAll(step.SaveTo, 0o700); err != nil {
 		t.Fatal(err)
@@ -488,7 +488,7 @@ func TestPolicy_WaitForDownloadConfined(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	step, p = expand(remote, "files")
+	step, p := expand(remote, "files")
 	def, _ := expand(remote, "")
 	p.recordOutput(def.SaveTo)
 	if err := os.WriteFile(filepath.Join(step.SaveTo, "report.pdf"), []byte("pdf"), 0o600); err != nil {

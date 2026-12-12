@@ -210,7 +210,7 @@ func TestAttachAndEndLease(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("EndLease left %s", dir)
 	}
-	if !strings.HasPrefix(LocalLease(), "local-") || LocalLease() == LocalLease() {
+	if a, b := LocalLease(), LocalLease(); !strings.HasPrefix(a, "local-") || a == b {
 		t.Fatal("LocalLease")
 	}
 	// A probe that found no browser offers nothing to attach.
